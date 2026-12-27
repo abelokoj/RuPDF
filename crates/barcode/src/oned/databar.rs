@@ -2037,52 +2037,85 @@ pub(crate) fn decode_databar_expanded_row(runs: &[Run]) -> Option<RowDecode> {
     })
 }
 
-type StackedRowGroup = (Vec<Vec<DecodedExpPair>>, f32, f32, f32);
+#[derive(Clone)]
+struct StackedRowGroup {
+    cands: Vec<Vec<DecodedExpPair>>,
+    sx: f32,
+    ex: f32,
+    y_min: f32,
+    y_max: f32,
+    hits: usize,
+}
 
 /// Resolves per-row forward/reversed pair candidates against `FINDER_SEQ` and the Mod-211 check
-/// character so mirrored odd rows in ISO/IEC 24724 §7.2.7 stacked symbols decode unambiguously.
+/// character, filtering out thin separator-row false positives so mirrored odd rows in
+/// ISO/IEC 24724 §7.2.7 stacked symbols decode unambiguously.
 fn resolve_stacked_row_candidates(groups: &[StackedRowGroup]) -> Option<String> {
     fn dfs(
         groups: &[StackedRowGroup],
         row_idx: usize,
         expected_seq: &[usize],
         chosen: &mut Vec<DecodedExpPair>,
+        skips_left: usize,
     ) -> Option<String> {
-        if row_idx == groups.len() {
-            return if chosen.len() == expected_seq.len() {
-                finish_expanded_pairs(chosen)
-            } else {
-                None
-            };
+        if chosen.len() == expected_seq.len() {
+            return finish_expanded_pairs(chosen);
+        }
+        if row_idx >= groups.len() {
+            return None;
         }
         let offset = chosen.len();
-        for cand in &groups[row_idx].0 {
+        for cand in &groups[row_idx].cands {
             if offset + cand.len() > expected_seq.len() {
                 continue;
             }
             let fits_seq = cand.iter().enumerate().all(|(i, pair)| {
                 let pos = offset + i;
-                pair.finder_val == expected_seq[pos] && pair.is_odd_pattern == pos.is_multiple_of(2)
+                pair.finder_val == expected_seq[pos]
+                    && pair.is_odd_pattern == pos.is_multiple_of(2)
+                    && (pos + 1 == expected_seq.len() || pair.right.is_some())
             });
             if !fits_seq {
                 continue;
             }
             chosen.extend_from_slice(cand);
-            if let Some(text) = dfs(groups, row_idx + 1, expected_seq, chosen) {
+            if let Some(text) = dfs(groups, row_idx + 1, expected_seq, chosen, skips_left) {
                 return Some(text);
             }
             chosen.truncate(offset);
         }
+        if skips_left > 0 {
+            return dfs(groups, row_idx + 1, expected_seq, chosen, skips_left - 1);
+        }
         None
     }
 
-    let total_pairs: usize = groups.iter().map(|g| g.0[0].len()).sum();
-    if !(2..=11).contains(&total_pairs) {
-        return None;
+    let max_hits = groups.iter().map(|g| g.hits).max().unwrap_or(1);
+    let min_thick = max_hits.div_ceil(2).max(2);
+    let thick: Vec<StackedRowGroup> = groups
+        .iter()
+        .filter(|g| g.hits >= min_thick)
+        .cloned()
+        .collect();
+    let pools: [&[StackedRowGroup]; 2] = if thick.len() >= 2 {
+        [&thick, groups]
+    } else {
+        [groups, &[]]
+    };
+    for pool in pools {
+        if pool.len() < 2 {
+            continue;
+        }
+        let skips_cap = pool.len().min(8);
+        for target_pairs in (2..=11).rev() {
+            let expected_seq = FINDER_SEQ[target_pairs - 2];
+            let mut chosen = Vec::with_capacity(target_pairs);
+            if let Some(text) = dfs(pool, 0, expected_seq, &mut chosen, skips_cap) {
+                return Some(text);
+            }
+        }
     }
-    let expected_seq = FINDER_SEQ[total_pairs - 2];
-    let mut chosen = Vec::with_capacity(total_pairs);
-    dfs(groups, 0, expected_seq, &mut chosen)
+    None
 }
 
 /// Decodes a multi-row GS1 `DataBar` Expanded Stacked symbol from a binary image.
@@ -2093,7 +2126,7 @@ pub(crate) fn decode_stacked_expanded(
     if matrix.width < 36 || matrix.height < 16 {
         return Ok(None);
     }
-    let mut row_groups: Vec<(Vec<Vec<DecodedExpPair>>, f32, f32, f32)> = Vec::new();
+    let mut row_groups: Vec<StackedRowGroup> = Vec::new();
     let step = (matrix.height / 40).max(1);
     let mut y = 0_u32;
     while y < matrix.height {
@@ -2101,8 +2134,6 @@ pub(crate) fn decode_stacked_expanded(
             options.cancel.check()?;
         }
         let runs = extract_runs(matrix, y);
-        let fwd = extract_expanded_pairs_mode(&runs, false)
-            .or_else(|| extract_expanded_pairs_mode(&runs, true));
         let rev_runs: Vec<Run> = runs
             .iter()
             .rev()
@@ -2112,32 +2143,45 @@ pub(crate) fn decode_stacked_expanded(
                 dark: r.dark,
             })
             .collect();
-        let bwd = extract_expanded_pairs_mode(&rev_runs, false)
-            .or_else(|| extract_expanded_pairs_mode(&rev_runs, true))
-            .map(|(pairs, rx0, rx1)| {
-                let w = matrix.width as f32;
-                (pairs, (w - rx1).max(0.0), (w - rx0).min(w))
-            });
+        let w = matrix.width as f32;
+        let raw_hits = [
+            extract_expanded_pairs_mode(&runs, false),
+            extract_expanded_pairs_mode(&runs, true),
+            extract_expanded_pairs_mode(&rev_runs, false)
+                .map(|(pairs, rx0, rx1)| (pairs, (w - rx1).max(0.0), (w - rx0).min(w))),
+            extract_expanded_pairs_mode(&rev_runs, true)
+                .map(|(pairs, rx0, rx1)| (pairs, (w - rx1).max(0.0), (w - rx0).min(w))),
+        ];
 
-        let mut cands: Vec<Vec<DecodedExpPair>> = Vec::with_capacity(2);
+        let mut cands: Vec<Vec<DecodedExpPair>> = Vec::with_capacity(4);
         let mut sx = f32::INFINITY;
         let mut ex = f32::NEG_INFINITY;
-        if let Some((pairs, fsx, fex)) = fwd {
-            cands.push(pairs);
-            sx = sx.min(fsx);
-            ex = ex.max(fex);
-        }
-        if let Some((pairs, bsx, bex)) = bwd {
+        for hit in raw_hits.into_iter().flatten() {
+            let (pairs, hsx, hex) = hit;
             if !cands.contains(&pairs) {
                 cands.push(pairs);
             }
-            sx = sx.min(bsx);
-            ex = ex.max(bex);
+            sx = sx.min(hsx);
+            ex = ex.max(hex);
         }
         if !cands.is_empty() {
-            let duplicate = row_groups.last().is_some_and(|prev| prev.0 == cands);
-            if !duplicate {
-                row_groups.push((cands, sx, ex, y as f32));
+            let yf = y as f32;
+            if let Some(prev) = row_groups.last_mut()
+                && prev.cands == cands
+            {
+                prev.hits += 1;
+                prev.sx = prev.sx.min(sx);
+                prev.ex = prev.ex.max(ex);
+                prev.y_max = yf + 1.0;
+            } else {
+                row_groups.push(StackedRowGroup {
+                    cands,
+                    sx,
+                    ex,
+                    y_min: yf,
+                    y_max: yf + 1.0,
+                    hits: 1,
+                });
             }
         }
         y = y.saturating_add(step);
@@ -2146,15 +2190,26 @@ pub(crate) fn decode_stacked_expanded(
         return Ok(None);
     }
 
+    let max_hits = row_groups.iter().map(|g| g.hits).max().unwrap_or(1);
+    let min_thick = max_hits.div_ceil(2).max(2);
+    let bounds_iter: Vec<&StackedRowGroup> = {
+        let thick: Vec<&StackedRowGroup> =
+            row_groups.iter().filter(|g| g.hits >= min_thick).collect();
+        if thick.len() >= 2 {
+            thick
+        } else {
+            row_groups.iter().collect()
+        }
+    };
     let mut x0 = f32::INFINITY;
     let mut x1 = f32::NEG_INFINITY;
     let mut y0 = f32::INFINITY;
     let mut y1 = f32::NEG_INFINITY;
-    for (_, sx, ex, ry) in &row_groups {
-        x0 = x0.min(*sx);
-        x1 = x1.max(*ex);
-        y0 = y0.min(*ry);
-        y1 = y1.max(*ry + 1.0);
+    for g in bounds_iter {
+        x0 = x0.min(g.sx);
+        x1 = x1.max(g.ex);
+        y0 = y0.min(g.y_min);
+        y1 = y1.max(g.y_max);
     }
     let text_opt = resolve_stacked_row_candidates(&row_groups).or_else(|| {
         let mut rev_groups = row_groups.clone();
