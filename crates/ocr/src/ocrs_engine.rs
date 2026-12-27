@@ -854,10 +854,7 @@ fn enclose_rect(acc: Rect, next: Rect) -> Rect {
     )
 }
 
-fn group_lines_into_blocks(
-    lines: Vec<OcrLine>,
-    fallback_script: crate::lang::Script,
-) -> Vec<OcrBlock> {
+fn group_lines_into_blocks(lines: Vec<OcrLine>, fallback_script: Script) -> Vec<OcrBlock> {
     let mut blocks: Vec<OcrBlock> = Vec::new();
     let mut current_lines: Vec<OcrLine> = Vec::new();
 
@@ -883,7 +880,7 @@ fn group_lines_into_blocks(
     blocks
 }
 
-fn finish_block(lines: Vec<OcrLine>, fallback_script: crate::lang::Script) -> OcrBlock {
+fn finish_block(lines: Vec<OcrLine>, fallback_script: Script) -> OcrBlock {
     let bounds = lines
         .iter()
         .fold(Rect::INVALID, |acc, l| enclose_rect(acc, l.bounds));
@@ -893,7 +890,7 @@ fn finish_block(lines: Vec<OcrLine>, fallback_script: crate::lang::Script) -> Oc
     }
     let script = {
         let detected = detect_script(&block_text);
-        if detected == crate::lang::Script::Unknown {
+        if detected == Script::Unknown {
             fallback_script
         } else {
             detected

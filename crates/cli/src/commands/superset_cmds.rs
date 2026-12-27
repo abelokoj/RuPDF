@@ -717,7 +717,7 @@ fn load_policy_rules(path: &str) -> CliResult<Vec<PolicyRule>> {
                     })?;
                 PolicyRule::CustomInfoMatch {
                     key: key.to_owned(),
-                    expected: expected.to_owned(),
+                    expected_substring: expected.to_owned(),
                 }
             }
             other => {

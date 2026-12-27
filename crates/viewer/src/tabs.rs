@@ -6656,7 +6656,6 @@ mod tests {
         let _ = app.activate_link_target(&LinkTarget::File {
             path: "chapter2.pdf".to_owned(),
             destination: None,
-            new_window: false,
         });
         assert!(matches!(
             app.modal,

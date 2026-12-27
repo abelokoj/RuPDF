@@ -1371,7 +1371,7 @@ pub fn attach_protected_file(
     ef_stream_dict.set("DecodeParms", vec![Object::from(crypt_parms), Object::Null]);
     let mut params = Dict::new();
     params.set("Size", data.len() as i64);
-    params.set("CheckSum", PdfString::new_hex(&key_tag));
+    params.set("CheckSum", PdfString::new_hex(key_tag));
     ef_stream_dict.set("Params", params);
 
     let mut edit = Edit::new(file);
@@ -1417,7 +1417,7 @@ pub fn attach_protected_file(
     cf_entry.set("CFM", Object::name("AESV3"));
     cf_entry.set("AuthEvent", Object::name("EFOpen"));
     cf_entry.set("Length", 32i64);
-    cf_entry.set("Salt", PdfString::new_hex(&salt));
+    cf_entry.set("Salt", PdfString::new_hex(salt));
 
     let mut eff_cf = file
         .get(&root, "EFF")

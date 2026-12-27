@@ -1328,9 +1328,7 @@ fn classify_acroform(
     let old_dr = old_acro.get("DR").unwrap_or(&Object::Null);
     let new_dr = new_acro.get("DR").unwrap_or(&Object::Null);
     let dr_unchanged = cmp.is_equal(old_dr, new_dr);
-    if dr_unchanged {
-        collect_referenced_objects(newer, new_acro.get("DR"), classified, 0);
-    } else if allow_dr_growth && dr_grew_additively(cmp, old_dr, new_dr) {
+    if dr_unchanged || (allow_dr_growth && dr_grew_additively(cmp, old_dr, new_dr)) {
         collect_referenced_objects(newer, new_acro.get("DR"), classified, 0);
     } else {
         changes.push(RevisionChange::CatalogEntryChanged {

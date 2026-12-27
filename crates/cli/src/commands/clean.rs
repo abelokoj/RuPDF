@@ -4,8 +4,8 @@
 use std::fs;
 use std::sync::Arc;
 
+use rupdf_codec::encode_zlib_optimal;
 use rupdf_codec::image::encode::Jpeg2000Quality;
-use rupdf_codec::zopfli::encode_zlib_optimal;
 use rupdf_core::CancelToken;
 use rupdf_pdf::content::{Sanitizer, rewrite_pages};
 use rupdf_pdf::interactive::{Appearances, annotations};
@@ -422,7 +422,10 @@ fn zopfli_recompress_streams(file: &File, iterations: usize) -> (File, usize) {
             let mut new_dict = stream.dict.clone();
             new_dict.set("Filter", Object::name("FlateDecode"));
             new_dict.set("Length", Object::Int(compressed.len() as i64));
-            edit.set(id, Object::Stream(Stream::new(new_dict, compressed)));
+            edit.set(
+                id,
+                Object::Stream(Arc::new(Stream::new(new_dict, compressed))),
+            );
             optimized += 1;
         }
     }

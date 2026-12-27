@@ -1249,7 +1249,7 @@ impl McpServer {
 
     fn tool_intel(&self, args: &Map<String, Value>) -> Result<Vec<Value>, McpError> {
         let (_, doc) = self.open_document(args)?;
-        let pages_idx = self.select_pages(&doc, args.get("pages"))?;
+        let pages_idx = self.select_pages(args, doc.page_count())?;
         let cancel = CancelToken::new();
         let classifier = LayoutClassifier::new();
         let mut stext_opts = StextOptions::default();

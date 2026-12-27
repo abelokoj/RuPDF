@@ -1766,8 +1766,8 @@ fn parse_top_level_objects(
                             at.font_size = size.abs();
                         }
                     }
-                } else if let Some(at) = &mut active_text {
-                    if matches!(
+                } else if let Some(at) = &mut active_text
+                    && matches!(
                         op,
                         Operation::CharSpacing(_)
                             | Operation::WordSpacing(_)
@@ -1775,9 +1775,9 @@ fn parse_top_level_objects(
                             | Operation::Leading(_)
                             | Operation::TextMode(_)
                             | Operation::Rise(_)
-                    ) {
-                        at.inner_state_ops.push(op.clone());
-                    }
+                    )
+                {
+                    at.inner_state_ops.push(op.clone());
                 }
 
                 if op.shows_text() {

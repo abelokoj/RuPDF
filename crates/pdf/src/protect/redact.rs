@@ -3175,7 +3175,7 @@ fn scrub_outline_node(
                 && contains_any_term(&title, terms)
             {
                 let _ = edit.update_dict(cur_id, |d| {
-                    d.set("Title", PdfString::from_text("[Redacted]"))
+                    d.set("Title", PdfString::from_text("[Redacted]"));
                 });
                 *count += 1;
             }
@@ -3758,7 +3758,7 @@ fn record_replaced_image_refs(
     }
 }
 
-/// Collects resource `ObjRef`s (images, their masks, Form XObjects, and named `/Properties`)
+/// Collects resource `ObjRef`s (images, their masks, Form `XObjects`, and named `/Properties`)
 /// actually drawn by redacted pages and by unredacted pages.
 fn collect_drawn_resource_refs(
     file: &File,

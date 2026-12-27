@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rupdf::{
-    Conformance, Document, OpenOptions, OutputFormat, PdfALevel, PdfUaLevel, RenderConfig, Sink,
-    WriterOptions, create_writer, validate_pdf_detailed,
+    Conformance, Document, OutputFormat, PdfALevel, PdfUaLevel, RenderConfig, Sink, WriterOptions,
+    create_writer, validate_pdf_detailed,
 };
 use rupdf_codec::image::encode::Jpeg2000Quality;
 use rupdf_color::{ColorSpace, ColorSpaceKind, DefaultColorSpaces};
