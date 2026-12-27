@@ -806,8 +806,25 @@ impl Book {
         } else {
             0
         };
+        let logical_page = if let Some((reset_chap, start_num)) =
+            (0..=chapter).rev().find_map(|c| {
+                self.shared
+                    .chapters
+                    .get(c)?
+                    .page_number_start()
+                    .map(|s| (c, s))
+            }) {
+            let between: usize = if reset_chap < chapter {
+                self.counts(reset_chap..chapter, cancel)?.into_iter().sum()
+            } else {
+                0
+            };
+            start_num.saturating_add(between).saturating_add(own_page)
+        } else {
+            page + 1
+        };
         let numbers = PageNumbers {
-            page: page + 1,
+            page: logical_page,
             pages,
         };
         let content = layout

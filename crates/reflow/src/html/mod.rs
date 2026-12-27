@@ -145,6 +145,7 @@ enum ChapterText {
 /// One chapter of a [`Book`]. Every chapter starts on a new page.
 pub struct Chapter {
     text: ChapterText,
+    page_number_start: Option<usize>,
 }
 
 impl Chapter {
@@ -153,6 +154,7 @@ impl Chapter {
     pub const fn new(source: HtmlSource) -> Self {
         Self {
             text: ChapterText::Ready(source),
+            page_number_start: None,
         }
     }
 
@@ -171,7 +173,21 @@ impl Chapter {
                 base: base.into(),
                 load: Box::new(load),
             },
+            page_number_start: None,
         }
+    }
+
+    /// Resets the logical `@page` `counter(page)` to `start` at the first page of this chapter.
+    #[must_use]
+    pub(crate) const fn with_page_number_start(mut self, start: usize) -> Self {
+        self.page_number_start = Some(start);
+        self
+    }
+
+    /// Returns the explicit logical starting page number for this chapter, if any.
+    #[must_use]
+    pub(crate) const fn page_number_start(&self) -> Option<usize> {
+        self.page_number_start
     }
 
     /// Returns the path of the chapter in the archive.

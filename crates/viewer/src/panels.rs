@@ -2993,10 +2993,12 @@ mod tests {
         edit.insert_page(0, page).expect("insert page");
         let doc = Document::from_pdf_file(edit.commit(), &OpenOptions::default());
 
-        let mut panel = SearchPanel::default();
-        panel.fuzzy = false;
+        let mut panel = SearchPanel {
+            fuzzy: false,
+            query: "Revneue".to_owned(),
+            ..SearchPanel::default()
+        };
         // Exact search for "Revneue" (transposition typo) finds nothing.
-        panel.query = "Revneue".to_owned();
         let exact_hits = panel
             .execute(&doc, 0, &CancelToken::new())
             .expect("exact search");

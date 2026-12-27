@@ -1309,8 +1309,10 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let pages = parse_page_ranges(page_specs, doc.page_count())?;
     let cancel = CancelToken::new();
     let classifier = LayoutClassifier::new();
-    let mut stext_opts = StextOptions::default();
-    stext_opts.structured = true;
+    let stext_opts = StextOptions {
+        structured: true,
+        ..StextOptions::default()
+    };
 
     let mut pages_json = Vec::with_capacity(pages.len());
     let mut text_out = String::new();

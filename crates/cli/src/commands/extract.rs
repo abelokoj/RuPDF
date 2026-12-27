@@ -242,7 +242,7 @@ fn collect_page_content_bytes(file: &File, page_dict: &Dict) -> Vec<u8> {
     }
 }
 
-/// Maximum nested Form XObject recursion depth when scanning for inline images.
+/// Maximum nested Form `XObject` recursion depth when scanning for inline images.
 const MAX_FORM_DEPTH: usize = 64;
 
 #[allow(clippy::too_many_arguments)]

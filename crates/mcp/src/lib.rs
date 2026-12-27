@@ -1252,8 +1252,10 @@ impl McpServer {
         let pages_idx = self.select_pages(args, doc.page_count())?;
         let cancel = CancelToken::new();
         let classifier = LayoutClassifier::new();
-        let mut stext_opts = StextOptions::default();
-        stext_opts.structured = true;
+        let stext_opts = StextOptions {
+            structured: true,
+            ..StextOptions::default()
+        };
 
         let mut pages_json = Vec::with_capacity(pages_idx.len());
         for &page_idx in &pages_idx {

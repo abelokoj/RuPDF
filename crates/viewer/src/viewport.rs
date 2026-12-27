@@ -387,9 +387,7 @@ impl Viewport {
 
     /// Clears all per-page margin-crop overrides and restores full page bounds.
     pub fn clear_page_crops(&mut self) {
-        for slot in &mut self.page_crops {
-            *slot = None;
-        }
+        self.page_crops.fill(None);
         self.recompute_fit_immediate();
         self.clamp_scroll();
     }

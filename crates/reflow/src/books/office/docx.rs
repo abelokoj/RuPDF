@@ -325,7 +325,11 @@ pub fn open_with(
             source.css.push(page_css);
         }
         source.page = PageSizing::Document;
-        chapters.push(Chapter::new(source));
+        let mut chap = Chapter::new(source);
+        if let Some(start) = plan.page_start {
+            chap = chap.with_page_number_start(start);
+        }
+        chapters.push(chap);
     }
 
     // Append endnotes and (when enabled) comments as a dedicated notes chapter; cited footnotes
@@ -1757,6 +1761,7 @@ struct ChapterPlan<'doc> {
     title_pg: bool,
     is_rtl: bool,
     break_kind: Option<String>,
+    page_start: Option<usize>,
     pg_num_fmt: String,
 }
 
@@ -1792,12 +1797,18 @@ fn plan_chapters<'doc>(
     let mut prev_type: Option<&str> = None;
 
     for (idx, (nodes, sect_opt)) in raw_sections.iter().enumerate() {
+        let mut page_start = None;
         if let Some(sect) = *sect_opt {
             running_hf.update_from(sect, rels);
-            if let Some(pg_num) = sect.child("pgNumType")
-                && let Some(fmt) = attr_local(pg_num, "fmt")
-            {
-                running_fmt = fmt.to_owned();
+            if let Some(pg_num) = sect.child("pgNumType") {
+                if let Some(fmt) = attr_local(pg_num, "fmt") {
+                    running_fmt = fmt.to_owned();
+                }
+                if let Some(start) =
+                    attr_local(pg_num, "start").and_then(|v| v.parse::<usize>().ok())
+                {
+                    page_start = Some(start);
+                }
             }
         }
         let this_type = sect_break_type(*sect_opt);
@@ -1817,6 +1828,10 @@ fn plan_chapters<'doc>(
         if is_continuous && let Some(last) = chapters.last_mut() {
             last.hf = running_hf.clone();
             last.title_pg |= title_pg;
+            last.pg_num_fmt.clone_from(&running_fmt);
+            if page_start.is_some() {
+                last.page_start = page_start;
+            }
             last.segments.push(SectionSegment {
                 nodes: nodes.clone(),
                 columns,
@@ -1832,6 +1847,7 @@ fn plan_chapters<'doc>(
                 title_pg,
                 is_rtl,
                 break_kind: this_type.map(str::to_owned),
+                page_start,
                 pg_num_fmt: running_fmt.clone(),
             });
         }

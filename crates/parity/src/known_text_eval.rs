@@ -2,7 +2,7 @@
 //!
 //! Synthesizes all 200 deterministic known-text documents (150 tuning `kt-000`..`kt-149` and
 //! 50 held-out `kt-150`..`kt-199`), writes each document out to real PDF bytes via
-//! [`rupdf::create_pdf_writer`] with embedded subset CID-keyed fonts and `/ToUnicode` CMaps,
+//! [`rupdf::create_pdf_writer`] with embedded subset CID-keyed fonts and `/ToUnicode` `CMaps`,
 //! reopens the raw PDF bytes via [`rupdf::Document::from_bytes`], extracts structured text via
 //! [`rupdf::Page::text`] with [`StextOptions::semantic`], and enforces Gate 6
 //! (`heldout_word_f1 >= 0.95` and `heldout_order_accuracy >= 0.95`) without any external binary.
@@ -338,7 +338,7 @@ fn select_document_fonts(
 }
 
 /// Builds a valid TrueType font covering every non-control Unicode scalar in `text` (plus space
-/// and hyphen) so `PdfWriter` embeds a real subset CIDFontType2 with `/W` widths and `/ToUnicode`.
+/// and hyphen) so `PdfWriter` embeds a real subset `CIDFontType2` with `/W` widths and `/ToUnicode`.
 fn build_unicode_truetype_font(
     name: &str,
     text: &str,

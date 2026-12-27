@@ -6,7 +6,7 @@ pdfjs-acroform-calc	equal	High-PSNR (40.87 dB, 99.75% exact pixels at 150 DPI): 
 pdfjs-form-two-pages	equal	High-PSNR (42.08 dB, 99.55% exact pixels across 2 pages at 150 DPI): form widget subpixel font-hinting and border anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
 pdfjs-annot-button-widget	equal	High-PSNR (37.87 dB, 99.43% exact pixels at 150 DPI): button widget label subpixel hinting and edge anti-aliasing differences; word similarity is 100.00%.	run-52003606448
 pdfjs-annot-link-popup	equal	High-PSNR (53.86 dB, 99.91% exact pixels at 150 DPI): isolated glyph-edge subpixel anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
-pdfjs-cjk-90ms-rksj	equal	High-PSNR (36.22 dB, 99.92% exact pixels at 150 DPI): non-embedded Japanese CJK fallback glyph metrics and subpixel hinting differences on a single short line.	run-52003606448
+pdfjs-cjk-90ms-rksj	equal	High-PSNR (32.75 dB, 99.86% exact pixels at 150 DPI): non-embedded Japanese CJK glyphs rendered with fonts-noto-cjk vs mutool bundled fallback CJK font metrics.	run-52047105526
 pdfjs-nested-outline	equal	High-PSNR (42.47 dB, 99.85% exact pixels across 3 pages at 150 DPI): glyph-edge subpixel font-hinting and anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
 pdfjs-rotated	equal	High-PSNR (50.25 dB, 99.91% exact pixels at 150 DPI): rotated glyph outline subpixel anti-aliasing differences; word similarity is 100.00%.	run-52003606448
 pdfjs-tagged-structure	equal	High-PSNR (30.58 dB, 98.98% exact pixels across 2 pages at 150 DPI): glyph subpixel hinting and anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
