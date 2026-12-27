@@ -1770,7 +1770,7 @@ pub(crate) fn encode_databar_expanded(
             max_w = max_w.max(rv.len());
             row_vecs.push(rv);
         }
-        let row_h = 8_u32;
+        let row_h = 10_u32;
         let sep_h = 3_u32;
         let total_h = (num_rows as u32) * row_h + ((num_rows - 1) as u32) * sep_h;
         let mut modules = vec![0_u8; max_w * total_h as usize];
@@ -1783,12 +1783,25 @@ pub(crate) fn encode_databar_expanded(
             if r_idx + 1 < num_rows {
                 let sep_y = (base_y + row_h) as usize;
                 let next_rv = &row_vecs[r_idx + 1];
-                for x in 4..max_w.saturating_sub(4) {
-                    let top_b = rv.get(x).copied().unwrap_or(0);
-                    let bot_b = next_rv.get(x).copied().unwrap_or(0);
-                    modules[sep_y * max_w + x] = u8::from(top_b == 0);
-                    modules[(sep_y + 1) * max_w + x] = u8::from(x % 2 == 0);
-                    modules[(sep_y + 2) * max_w + x] = u8::from(bot_b == 0);
+                let top_end = rv.len().saturating_sub(4);
+                for x in 4..top_end {
+                    let top_b = rv[x];
+                    let near_bar =
+                        rv.get(x.wrapping_sub(1)) == Some(&1) || rv.get(x + 1) == Some(&1);
+                    modules[sep_y * max_w + x] =
+                        u8::from(top_b == 0 && (near_bar || x.is_multiple_of(2)));
+                }
+                let mid_end = rv.len().min(next_rv.len()).saturating_sub(4);
+                for x in 4..mid_end {
+                    modules[(sep_y + 1) * max_w + x] = u8::from(x.is_multiple_of(2));
+                }
+                let bot_end = next_rv.len().saturating_sub(4);
+                for x in 4..bot_end {
+                    let bot_b = next_rv[x];
+                    let near_bar = next_rv.get(x.wrapping_sub(1)) == Some(&1)
+                        || next_rv.get(x + 1) == Some(&1);
+                    modules[(sep_y + 2) * max_w + x] =
+                        u8::from(bot_b == 0 && (near_bar || !x.is_multiple_of(2)));
                 }
             }
         }
