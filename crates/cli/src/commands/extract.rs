@@ -185,6 +185,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 &content_bytes,
                 &resources,
                 page_idx,
+                0,
                 &mut inline_seq,
                 &mut visited_forms,
                 &extract_cfg,
@@ -241,6 +242,9 @@ fn collect_page_content_bytes(file: &File, page_dict: &Dict) -> Vec<u8> {
     }
 }
 
+/// Maximum nested Form XObject recursion depth when scanning for inline images.
+const MAX_FORM_DEPTH: usize = 64;
+
 #[allow(clippy::too_many_arguments)]
 fn scan_stream_for_inline_images(
     file: &File,
@@ -248,6 +252,7 @@ fn scan_stream_for_inline_images(
     content_bytes: &[u8],
     resources: &Dict,
     page_idx: usize,
+    depth: usize,
     inline_seq: &mut usize,
     visited_forms: &mut HashSet<u32>,
     cfg: &ExtractImageConfig<'_>,
@@ -257,7 +262,7 @@ fn scan_stream_for_inline_images(
     extracted: &mut Vec<Value>,
     errors: &mut Vec<String>,
 ) -> CliResult<()> {
-    if content_bytes.is_empty() {
+    if content_bytes.is_empty() || depth > MAX_FORM_DEPTH {
         return Ok(());
     }
     for op in OperationParser::new(content_bytes, 64) {
@@ -331,21 +336,24 @@ fn scan_stream_for_inline_images(
                     .and_then(|o| file.resolve(o).as_dict().cloned())
                     .unwrap_or_else(|| resources.clone());
                 let form_bytes = file.stream_bytes(&form_stream).data;
-                scan_stream_for_inline_images(
-                    file,
-                    loader,
-                    &form_bytes,
-                    &form_res,
-                    page_idx,
-                    inline_seq,
-                    visited_forms,
-                    cfg,
-                    cancel,
-                    json_mode,
-                    io,
-                    extracted,
-                    errors,
-                )?;
+                if depth < MAX_FORM_DEPTH {
+                    scan_stream_for_inline_images(
+                        file,
+                        loader,
+                        &form_bytes,
+                        &form_res,
+                        page_idx,
+                        depth + 1,
+                        inline_seq,
+                        visited_forms,
+                        cfg,
+                        cancel,
+                        json_mode,
+                        io,
+                        extracted,
+                        errors,
+                    )?;
+                }
             }
             _ => {}
         }

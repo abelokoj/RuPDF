@@ -2430,4 +2430,284 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert_eq!(info_p["invoice"]["invoice_number"], "INV-CLI-900");
         assert_eq!(info_p["invoice"]["grand_total"], "450.00");
     }
+
+    #[test]
+    fn js_add_ocr_layer_requires_model_dir_and_preserves_pdf_structure() {
+        let tmp = TempDir::new("n26_ocr_layer");
+        let markup = tmp.file("src.txt");
+        let src_pdf = tmp.file("src.pdf");
+        let out_pdf = tmp.file("ocr_out.pdf");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 200 100\n%%Font F1 Helvetica\nBT /F1 18 Tf 20 60 Td (HELLO) Tj ET\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &src_pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // Without modelDir/RUPDF_OCR_MODEL_DIR or explicit template: true, addOcrLayer must fail.
+        let cfg_fail = ScriptConfig {
+            script_args: vec![src_pdf.clone()],
+            ..ScriptConfig::default()
+        };
+        let fail_res = run_script(
+            "ocr_fail.js",
+            r#"
+                var doc = new PDFDocument(scriptArgs[0]);
+                doc.addOcrLayer();
+            "#,
+            cfg_fail,
+        );
+        assert!(
+            fail_res.is_err(),
+            "addOcrLayer without modelDir or template:true must return an error"
+        );
+
+        // With explicit {template: true}, addOcrLayer modifies the existing PDF cleanly in-place
+        // (preserving metadata and never gluing a second PDF onto saved bytes).
+        let cfg_ok = ScriptConfig {
+            script_args: vec![src_pdf, out_pdf.clone()],
+            ..ScriptConfig::default()
+        };
+        run_script(
+            "ocr_ok.js",
+            r#"
+                var doc = new PDFDocument(scriptArgs[0]);
+                doc.setMetaData("info:Title", "Preserved Title");
+                doc.setMetaData("info:CustomTag", "KeepMe");
+                doc.addOcrLayer({ template: true, dpi: 150 });
+                doc.save(scriptArgs[1]);
+            "#,
+            cfg_ok,
+        )
+        .expect("addOcrLayer({template:true}) should succeed");
+
+        let bytes = fs::read(&out_pdf).expect("read out pdf");
+        let pdf_headers = bytes.windows(5).filter(|w| *w == b"%PDF-").count();
+        assert_eq!(
+            pdf_headers, 1,
+            "output must be a single valid PDF, not two glued PDFs"
+        );
+        let reopened = rupdf_pdf::syntax::File::open(
+            std::sync::Arc::from(bytes),
+            &rupdf_pdf::syntax::OpenOptions::default(),
+        )
+        .expect("reopen out pdf");
+        let meta = rupdf_pdf::protect::read_metadata(&reopened);
+        assert_eq!(meta.title.as_deref(), Some("Preserved Title"));
+        assert_eq!(
+            meta.custom.get("CustomTag").map(String::as_str),
+            Some("KeepMe")
+        );
+    }
+
+    #[test]
+    fn js_save_encrypts_and_rejects_unknown_options() {
+        let tmp = TempDir::new("n29_save_opts");
+        let enc_pdf = tmp.file("enc.pdf");
+        let dec_pdf = tmp.file("dec.pdf");
+
+        let cfg = ScriptConfig {
+            script_args: vec![enc_pdf.clone(), dec_pdf.clone()],
+            ..ScriptConfig::default()
+        };
+        run_script(
+            "save_encrypt.js",
+            r#"
+                var doc = new PDFDocument();
+                var p = doc.addPage([0, 0, 200, 100], 0, doc.newDictionary(), "");
+                doc.insertPage(-1, p);
+                doc.save(scriptArgs[0], "encrypt=aes-256,user-password=secret,owner-password=owner");
+
+                var badThrew = false;
+                try {
+                    doc.save(scriptArgs[1], "encrytp=aes-256");
+                } catch (e) {
+                    badThrew = true;
+                }
+                if (!badThrew) throw new Error("misspelled option did not throw");
+            "#,
+            cfg,
+        )
+        .expect("js save encryption script should succeed");
+
+        let bytes: std::sync::Arc<[u8]> = fs::read(&enc_pdf).expect("read enc pdf").into();
+        let locked_doc = rupdf::Document::from_bytes(
+            std::sync::Arc::clone(&bytes),
+            Some("enc.pdf"),
+            &rupdf::OpenOptions::default(),
+        )
+        .expect("open encrypted header");
+        assert!(
+            locked_doc.needs_password(),
+            "PDF saved with encrypt=aes-256 must require password"
+        );
+        let unlocked = rupdf_pdf::syntax::File::open(
+            bytes,
+            &rupdf_pdf::syntax::OpenOptions {
+                password: Some("secret".to_owned()),
+                ..rupdf_pdf::syntax::OpenOptions::default()
+            },
+        )
+        .expect("unlock with user-password");
+        assert!(unlocked.is_encrypted());
+        assert_eq!(unlocked.page_count(), 1);
+    }
+
+    #[test]
+    fn js_post_sign_edits_are_not_lost_on_save() {
+        let tmp = TempDir::new("n30_post_sign");
+        let pfx_path = tmp.file("signer.pfx");
+        let out_pdf = tmp.file("signed_then_edited.pdf");
+        fs::write(&pfx_path, decode_base64_test(TEST_SIGNER_PFX_B64)).expect("write pfx");
+
+        let cfg = ScriptConfig {
+            script_args: vec![pfx_path, out_pdf.clone()],
+            ..ScriptConfig::default()
+        };
+        run_script(
+            "post_sign_edit.js",
+            r#"
+                var doc = new PDFDocument();
+                var p1 = doc.addPage([0, 0, 200, 100], 0, doc.newDictionary(), "");
+                doc.insertPage(-1, p1);
+                var page0 = doc.loadPage(0);
+                var sigW = page0.createWidget("Signature", "Sig1", [10, 10, 120, 40]);
+                var signer = new PDFPKCS7Signer(scriptArgs[0], "testpass");
+                sigW.sign(signer);
+
+                // Mutate document after signing, then save() with no options.
+                var p2 = doc.addPage([0, 0, 200, 100], 0, doc.newDictionary(), "");
+                doc.insertPage(-1, p2);
+                doc.save(scriptArgs[1]);
+            "#,
+            cfg,
+        )
+        .expect("js sign then edit script should succeed");
+
+        let bytes: std::sync::Arc<[u8]> = fs::read(&out_pdf).expect("read out pdf").into();
+        let reopened =
+            rupdf_pdf::syntax::File::open(bytes, &rupdf_pdf::syntax::OpenOptions::default())
+                .expect("reopen signed+edited pdf");
+        assert_eq!(
+            reopened.page_count(),
+            2,
+            "post-sign inserted page must not be lost by save()"
+        );
+    }
+
+    #[test]
+    fn job_preserves_binary_stdout_and_enforces_max_depth() {
+        let tmp = TempDir::new("n64_job");
+        let bin_job = tmp.file("binary_job.json");
+        fs::write(
+            &bin_job,
+            r#"{"steps":[{"command":"barcode","args":["-c","-F","qrcode","--stdout","HELLO"]}]}"#,
+        )
+        .expect("write binary job");
+
+        let mut raw_out = Vec::new();
+        let mut raw_err = Vec::new();
+        let code = {
+            let mut io = RunIo::new(&mut raw_out, &mut raw_err, "rupdf");
+            run_cli_with_io(&["job".to_owned(), bin_job], &mut io)
+        };
+        assert_eq!(
+            code,
+            EXIT_OK,
+            "binary job stderr: {}",
+            String::from_utf8_lossy(&raw_err)
+        );
+        assert!(
+            raw_out.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "job runner must preserve raw binary PNG bytes without UTF-8 lossy corruption"
+        );
+
+        // Self-recursive job must terminate with an error once MAX_JOB_DEPTH is exceeded.
+        let rec_job = tmp.file("recursive_job.json");
+        let rec_json = serde_json::json!({
+            "steps": [{"command": "job", "args": [rec_job]}]
+        });
+        fs::write(&rec_job, rec_json.to_string()).expect("write recursive job");
+        let (rec_code, _, rec_err) = exec(&["job", &rec_job]);
+        assert_ne!(rec_code, EXIT_OK, "recursive job must fail cleanly");
+        assert!(
+            rec_err.contains("maximum nested job depth"),
+            "expected depth limit error, got: {rec_err}"
+        );
+    }
+
+    #[test]
+    fn attachment_extraction_deduplicates_colliding_filenames() {
+        let tmp = TempDir::new("n65_attach_dedup");
+        let dir = &tmp.path;
+        // Pre-existing file on disk with the same name must not be overwritten.
+        fs::write(dir.join("invoice.xml"), b"existing").expect("write existing");
+
+        let mut used = std::collections::HashSet::new();
+        let p1 = commands::protect_cmds::unique_attachment_path(dir, "invoice.xml", &mut used);
+        let p2 = commands::protect_cmds::unique_attachment_path(dir, "invoice.xml", &mut used);
+        let p3 = commands::protect_cmds::unique_attachment_path(dir, "readme", &mut used);
+        let p4 = commands::protect_cmds::unique_attachment_path(dir, "readme", &mut used);
+
+        assert_eq!(
+            p1.file_name().and_then(|s| s.to_str()),
+            Some("invoice_2.xml")
+        );
+        assert_eq!(
+            p2.file_name().and_then(|s| s.to_str()),
+            Some("invoice_3.xml")
+        );
+        assert_eq!(p3.file_name().and_then(|s| s.to_str()), Some("readme"));
+        assert_eq!(p4.file_name().and_then(|s| s.to_str()), Some("readme_2"));
+        assert_eq!(
+            fs::read(dir.join("invoice.xml")).expect("read"),
+            b"existing"
+        );
+    }
+
+    #[test]
+    fn grep_index_refuses_to_overwrite_non_index_file() {
+        let tmp = TempDir::new("n75_grep_index");
+        let markup = tmp.file("doc.txt");
+        let pdf = tmp.file("doc.pdf");
+        let user_file = tmp.file("important.txt");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 200 100\n%%Font F1 Helvetica\nBT /F1 12 Tf 20 50 Td (Hello World) Tj ET\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        fs::write(&user_file, "precious user content").expect("write user file");
+        let (grep_code, _, grep_err) = exec(&["grep", "--index", &user_file, "Hello", &pdf]);
+        assert_ne!(
+            grep_code, EXIT_OK,
+            "grep --index must fail instead of overwriting a non-index file"
+        );
+        assert!(
+            grep_err.contains("non-index file"),
+            "expected non-index refusal message, got: {grep_err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&user_file).expect("read user file"),
+            "precious user content",
+            "user file must remain intact"
+        );
+    }
+
+    #[test]
+    fn separation_plate_filename_prefixes_index_to_prevent_collisions() {
+        let a = commands::phase19_20_cmds::separation_plate_filename(0, 4, "Spot / A");
+        let b = commands::phase19_20_cmds::separation_plate_filename(0, 5, "Spot: A");
+        let c = commands::phase19_20_cmds::separation_plate_filename(0, 6, "***");
+        let d = commands::phase19_20_cmds::separation_plate_filename(0, 7, "???");
+        assert_ne!(a, b);
+        assert_ne!(c, d);
+        assert_eq!(a, "page-1-05_spot_a.png");
+        assert_eq!(b, "page-1-06_spot_a.png");
+        assert_eq!(c, "page-1-07_spot.png");
+        assert_eq!(d, "page-1-08_spot.png");
+    }
 }

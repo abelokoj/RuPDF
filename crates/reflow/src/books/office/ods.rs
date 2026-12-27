@@ -15,8 +15,8 @@ use super::odt::{
     render_odf_vector_svg,
 };
 use super::{
-    MAX_CELLS, MAX_COLS, MAX_DEPTH, MAX_REPEATS, MAX_ROWS, MAX_SHEETS, attr_local,
-    check_manifest_encryption, odf_metadata,
+    MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_REPEATS, MAX_ROWS, MAX_SHEETS,
+    attr_local, check_manifest_encryption, odf_metadata,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -209,25 +209,35 @@ fn render_ods_sheet(
         }
     }
 
-    // Collect rows while trimming trailing empty rows and strictly bounding repeats.
+    // Collect rows while trimming trailing empty rows and strictly bounding repeats & HTML bytes.
     let mut rows: Vec<RenderedRow> = Vec::new();
     let mut pending_empty_rows: usize = 0;
     let mut total_cells: usize = 0;
+    let mut estimated_bytes: usize = 0;
     let mut max_cols: usize = 0;
+    let mut truncated_rows: usize = 0;
+    let mut truncated_cols = false;
+    let mut truncated_budget = false;
 
     let mut visit_row = |row: Node<'_>| {
-        if rows.len() >= MAX_ROWS || total_cells >= MAX_CELLS {
+        let repeat = attr_local(row, "number-rows-repeated")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1);
+        if rows.len() >= MAX_ROWS {
+            truncated_rows = truncated_rows.saturating_add(repeat);
+            return;
+        }
+        if total_cells >= MAX_CELLS || estimated_bytes >= MAX_CHAPTER_HTML_BYTES {
+            truncated_budget = true;
             return;
         }
         if !include_hidden && matches!(attr_local(row, "visibility"), Some("collapse" | "filter")) {
             return;
         }
-        let repeat = attr_local(row, "number-rows-repeated")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1);
         let row_height = attr_local(row, "style-name").and_then(|s| styles.row_height(s));
 
-        let parsed = parse_ods_row(row, package, styles, &col_hidden);
+        let (parsed, row_cols_truncated) = parse_ods_row(row, package, styles, &col_hidden);
+        truncated_cols |= row_cols_truncated;
         if parsed.is_empty() {
             pending_empty_rows = pending_empty_rows
                 .saturating_add(repeat.min(MAX_REPEATS))
@@ -246,19 +256,31 @@ fn render_ods_sheet(
         }
         pending_empty_rows = 0;
 
-        let effective_repeat = repeat
-            .min(MAX_REPEATS)
-            .min(MAX_ROWS.saturating_sub(rows.len()));
+        let avail_rows = MAX_ROWS.saturating_sub(rows.len());
+        if repeat > avail_rows {
+            truncated_rows = truncated_rows.saturating_add(repeat - avail_rows);
+        }
+        let effective_repeat = repeat.min(MAX_REPEATS).min(avail_rows);
         let row_cols = parsed.len();
         max_cols = max_cols.max(row_cols);
 
         let per_row = row_cols.max(1);
-        let budget = MAX_CELLS.saturating_sub(total_cells) / per_row;
-        let count = effective_repeat.min(budget);
+        let row_html_bytes: usize = parsed
+            .iter()
+            .map(|c| c.html.len() + c.style_attr.len() + 12)
+            .sum::<usize>()
+            .max(16);
+        let cell_budget = MAX_CELLS.saturating_sub(total_cells) / per_row;
+        let byte_budget = MAX_CHAPTER_HTML_BYTES.saturating_sub(estimated_bytes) / row_html_bytes;
+        let count = effective_repeat.min(cell_budget).min(byte_budget);
+        if count < effective_repeat {
+            truncated_budget = true;
+        }
         if count == 0 {
             return;
         }
         total_cells = total_cells.saturating_add(count.saturating_mul(per_row));
+        estimated_bytes = estimated_bytes.saturating_add(count.saturating_mul(row_html_bytes));
         for _ in 1..count {
             rows.push(RenderedRow {
                 height: row_height,
@@ -272,6 +294,22 @@ fn render_ods_sheet(
     };
 
     visit_row_containers(table, &mut visit_row, 0);
+
+    if truncated_rows > 0 {
+        package.diagnostics.warn(format!(
+            "ods sheet '{name}': truncated {truncated_rows} row(s) exceeding limit {MAX_ROWS}"
+        ));
+    }
+    if truncated_cols {
+        package.diagnostics.warn(format!(
+            "ods sheet '{name}': truncated column(s) exceeding limit {MAX_COLS}"
+        ));
+    }
+    if truncated_budget {
+        package.diagnostics.warn(format!(
+            "ods sheet '{name}': truncated cells or HTML byte budget at safety limit"
+        ));
+    }
 
     let mut html = String::new();
     html.push_str("<h2 class=\"sheet-title\">");
@@ -312,6 +350,9 @@ fn render_ods_sheet(
     html.push_str("</colgroup><tbody>");
 
     for row in rows {
+        if html.len() >= MAX_CHAPTER_HTML_BYTES {
+            break;
+        }
         if let Some(h) = row.height {
             let _ = write!(html, "<tr style=\"height:{};\">", Pt(h));
         } else {
@@ -376,18 +417,22 @@ fn parse_ods_row(
     package: &Package,
     styles: &OdfStyles,
     col_hidden: &[bool],
-) -> Vec<RenderedCell> {
+) -> (Vec<RenderedCell>, bool) {
     let mut cells: Vec<RenderedCell> = Vec::new();
     let mut raw_col = 0_usize;
     let mut last_non_empty = 0_usize;
+    let mut cols_truncated = false;
 
     for node in row.elements() {
-        if cells.len() >= MAX_COLS {
-            break;
-        }
         let is_covered = node.matches("covered-table-cell");
         if !is_covered && !node.matches("table-cell") {
             continue;
+        }
+        if cells.len() >= MAX_COLS {
+            if !is_covered && !node.text().trim().is_empty() {
+                cols_truncated = true;
+            }
+            break;
         }
         let repeat = attr_local(node, "number-columns-repeated")
             .and_then(|v| v.parse::<usize>().ok())
@@ -423,12 +468,14 @@ fn parse_ods_row(
             .clamp(1, MAX_ROWS);
         let is_empty = cell_html.is_empty() && colspan == 1 && rowspan == 1;
 
+        let avail = MAX_COLS.saturating_sub(cells.len());
+        if !is_empty && repeat > avail {
+            cols_truncated = true;
+        }
         let capped = if is_empty {
-            repeat.min(MAX_COLS.saturating_sub(cells.len()))
+            repeat.min(avail)
         } else {
-            repeat
-                .min(MAX_REPEATS)
-                .min(MAX_COLS.saturating_sub(cells.len()))
+            repeat.min(MAX_REPEATS).min(avail)
         };
 
         let mut css = styles.resolve_css("table-cell", style_name, StylePart::Cell);
@@ -460,7 +507,7 @@ fn parse_ods_row(
     }
 
     cells.truncate(last_non_empty);
-    cells
+    (cells, cols_truncated)
 }
 
 fn render_ods_cell_content(
@@ -974,5 +1021,55 @@ mod tests {
         let doc_all = open(file, &show_hidden).expect("opens ODS with hidden items");
         assert_eq!(doc_all.outline().len(), 2);
         assert_eq!(doc_all.outline()[1].title, "HiddenSheet");
+    }
+
+    #[test]
+    fn ods_applies_number_display_factor_scaling() {
+        let styles = br#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0">
+            <office:styles>
+              <number:number-style style:name="NThousands">
+                <number:number number:decimal-places="0" number:min-integer-digits="1" number:grouping="true" number:display-factor="1000"/>
+                <number:text> k</number:text>
+              </number:number-style>
+              <style:style style:name="ceK" style:family="table-cell" style:data-style-name="NThousands"/>
+            </office:styles>
+        </office:document-styles>"#;
+        let content = br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:body><office:spreadsheet>
+              <table:table table:name="Scaled">
+                <table:table-row>
+                  <table:table-cell table:style-name="ceK" office:value-type="float" office:value="1234000"/>
+                  <table:table-cell table:style-name="ceK" office:value-type="float" office:value="1234567"><text:p>1234567</text:p></table:table-cell>
+                </table:table-row>
+              </table:table>
+            </office:spreadsheet></office:body>
+        </office:document-content>"#;
+        let file = zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            ("styles.xml", styles),
+            ("content.xml", content),
+        ]);
+        let doc = open(file, &test_options()).expect("opens ODS");
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("renders page 0");
+        let mut text = String::new();
+        for event in list.events() {
+            if let Event::FillText { text: run, .. } = event {
+                for span in &run.spans {
+                    text.push_str(span.text());
+                }
+                text.push(' ');
+            }
+        }
+        assert!(text.contains("1,234 k"), "scaled 1234000 failed: {text}");
+        assert!(text.contains("1,235 k"), "scaled 1234567 failed: {text}");
     }
 }

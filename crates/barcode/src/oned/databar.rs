@@ -1044,9 +1044,18 @@ fn append_general_purpose_bits(raw: &[u8], bits: &mut Vec<u8>) -> Result<ExpMode
                 mode = ExpMode::Alnum;
             }
             ExpMode::Alnum => {
-                // If >= 4 consecutive digits follow, latch back to Numeric (`000`).
+                // Latch back to Numeric (`000`) when >= 4 consecutive digits follow, or when an
+                // FNC1 separator is followed by an odd run of >= 3 digits (pairing FNC1 with the
+                // first digit in Numeric mode saves 2 bits over `01111` + trailing pad).
                 let digit_run = raw[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-                if digit_run >= 4 {
+                let fnc1_odd_digits = raw[i] == 0x1D && {
+                    let after = raw[i + 1..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    after >= 3 && !after.is_multiple_of(2)
+                };
+                if digit_run >= 4 || fnc1_odd_digits {
                     push_msb(bits, 0, 3);
                     mode = ExpMode::Numeric;
                     continue;
@@ -1054,7 +1063,9 @@ fn append_general_purpose_bits(raw: &[u8], bits: &mut Vec<u8>) -> Result<ExpMode
                 let b = raw[i];
                 match b {
                     0x1D => {
+                        // ISO/IEC 24724 section 7.2.5.5.2: FNC1 (`01111`) latches back to Numeric.
                         push_msb(bits, 15, 5);
+                        mode = ExpMode::Numeric;
                         i += 1;
                     }
                     b'0'..=b'9' => {
@@ -1094,7 +1105,14 @@ fn append_general_purpose_bits(raw: &[u8], bits: &mut Vec<u8>) -> Result<ExpMode
             }
             ExpMode::Iso646 => {
                 let digit_run = raw[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-                if digit_run >= 4 {
+                let fnc1_odd_digits = raw[i] == 0x1D && {
+                    let after = raw[i + 1..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_digit())
+                        .count();
+                    after >= 3 && !after.is_multiple_of(2)
+                };
+                if digit_run >= 4 || fnc1_odd_digits {
                     push_msb(bits, 0, 3);
                     mode = ExpMode::Numeric;
                     continue;
@@ -1102,7 +1120,9 @@ fn append_general_purpose_bits(raw: &[u8], bits: &mut Vec<u8>) -> Result<ExpMode
                 let b = raw[i];
                 match b {
                     0x1D => {
+                        // ISO/IEC 24724 section 7.2.5.5.3: FNC1 (`01111`) latches back to Numeric.
                         push_msb(bits, 15, 5);
+                        mode = ExpMode::Numeric;
                         i += 1;
                     }
                     b'0'..=b'9' => {
@@ -1417,6 +1437,7 @@ fn decode_general_purpose_bits(bits: &[u8], start_pos: usize) -> Option<String> 
                 }
                 if p5 == 15 {
                     out.push('\u{001D}');
+                    mode = ExpMode::Numeric;
                     pos += 5;
                     continue;
                 }
@@ -1456,6 +1477,7 @@ fn decode_general_purpose_bits(bits: &[u8], start_pos: usize) -> Option<String> 
                 }
                 if p5 == 15 {
                     out.push('\u{001D}');
+                    mode = ExpMode::Numeric;
                     pos += 5;
                     continue;
                 }
@@ -1563,13 +1585,11 @@ fn decode_exp_bits(bits: &[u8]) -> Option<String> {
         return Some(format_gs1_element_string(cleaned));
     }
 
-    // Compressed fixed-weight/date methods `0100` (`3103`), `0101` (`3202`/`3203`), `01100xx` (`392x`/`393x`), `0111xxx` (`310x`/`320x` + date).
-    let m4 = read(1, 4)?;
-    if m4 == 4 || m4 == 5 {
+    let decode_gtin9 = |offset: usize| -> Option<String> {
         let mut digits = [0_u8; 14];
         digits[0] = 9;
         for grp in 0..4 {
-            let v = read(5 + grp * 10, 10)?;
+            let v = read(offset + grp * 10, 10)?;
             if v >= 1000 {
                 return None;
             }
@@ -1578,8 +1598,16 @@ fn decode_exp_bits(bits: &[u8]) -> Option<String> {
             digits[3 + grp * 3] = (v % 10) as u8;
         }
         digits[13] = mod10_check_digit(&digits[..13]);
+        Some(digits.iter().map(|&d| (b'0' + d) as char).collect())
+    };
+
+    // Compressed fixed-weight/price/date methods per ISO/IEC 24724 section 7.2.5.4:
+    // `0100` (`3103`), `0101` (`3202`/`3203`), `01100` (`392x`), `01101` (`393x`),
+    // and `0111000`..=`0111111` (`310x`/`320x` + optional `11`/`13`/`15`/`17` date).
+    let m4 = read(1, 4)?;
+    if m4 == 4 || m4 == 5 {
+        let gtin = decode_gtin9(5)?;
         let weight = read(45, 15)?;
-        let gtin: String = digits.iter().map(|&d| (b'0' + d) as char).collect();
         if m4 == 4 {
             return Some(format!("(01){gtin}(3103){weight:06}"));
         }
@@ -1589,6 +1617,62 @@ fn decode_exp_bits(bits: &[u8]) -> Option<String> {
             ("3203", weight - 10_000)
         };
         return Some(format!("(01){gtin}({ai}){w_val:06}"));
+    }
+
+    let m5 = read(1, 5)?;
+    if m5 == 0b01100 {
+        let gtin = decode_gtin9(8)?;
+        let last_digit = read(48, 2)?;
+        let tail = decode_general_purpose_bits(bits, 50)?;
+        let cleaned = tail.trim_end_matches('\u{001D}');
+        let raw = format!("01{gtin}392{last_digit}{cleaned}");
+        return Some(format_gs1_element_string(&raw));
+    }
+    if m5 == 0b01101 {
+        let gtin = decode_gtin9(8)?;
+        let last_digit = read(48, 2)?;
+        let currency = read(50, 10)?;
+        if currency >= 1000 {
+            return None;
+        }
+        let tail = decode_general_purpose_bits(bits, 60)?;
+        let cleaned = tail.trim_end_matches('\u{001D}');
+        let raw = format!("01{gtin}393{last_digit}{currency:03}{cleaned}");
+        return Some(format_gs1_element_string(&raw));
+    }
+
+    let m7 = read(1, 7)?;
+    if (0b0111000..=0b0111111).contains(&m7) {
+        let gtin = decode_gtin9(8)?;
+        let weight_raw = read(48, 20)?;
+        let decimal = weight_raw / 100_000;
+        if decimal > 9 {
+            return None;
+        }
+        let weight_val = weight_raw % 100_000;
+        let weight_prefix = if (m7 & 1) == 0 { "310" } else { "320" };
+        let date_ai = match (m7 - 0b0111000) / 2 {
+            0 => "11",
+            1 => "13",
+            2 => "15",
+            _ => "17",
+        };
+        let date_raw = read(68, 16)?;
+        if date_raw == 38_400 {
+            return Some(format!(
+                "(01){gtin}({weight_prefix}{decimal}){weight_val:06}"
+            ));
+        }
+        if date_raw > 38_400 {
+            return None;
+        }
+        let day = date_raw % 32;
+        let date_div = date_raw / 32;
+        let month = date_div % 12 + 1;
+        let year = date_div / 12;
+        return Some(format!(
+            "(01){gtin}({weight_prefix}{decimal}){weight_val:06}({date_ai}){year:02}{month:02}{day:02}"
+        ));
     }
 
     None
@@ -1677,7 +1761,12 @@ pub(crate) fn encode_databar_expanded(
         for r in 0..num_rows {
             let start_p = r * pairs_per_row;
             let end_p = (start_p + pairs_per_row).min(num_pairs);
-            let rv = emit_row(start_p..end_p);
+            let mut rv = emit_row(start_p..end_p);
+            // ISO/IEC 24724 section 7.2.7: with an even number of symbol character pairs per
+            // row, odd-numbered rows (`r % 2 == 1`) are encoded right-to-left (mirrored).
+            if pairs_per_row.is_multiple_of(2) && !r.is_multiple_of(2) {
+                rv.reverse();
+            }
             max_w = max_w.max(rv.len());
             row_vecs.push(rv);
         }
@@ -1965,7 +2054,24 @@ pub(crate) fn decode_stacked_expanded(
         }
         let runs = extract_runs(matrix, y);
         let found = extract_expanded_pairs_mode(&runs, false)
-            .or_else(|| extract_expanded_pairs_mode(&runs, true));
+            .or_else(|| extract_expanded_pairs_mode(&runs, true))
+            .or_else(|| {
+                let rev: Vec<Run> = runs
+                    .iter()
+                    .rev()
+                    .map(|r| Run {
+                        start: matrix.width.saturating_sub(r.start + r.len),
+                        len: r.len,
+                        dark: r.dark,
+                    })
+                    .collect();
+                extract_expanded_pairs_mode(&rev, false)
+                    .or_else(|| extract_expanded_pairs_mode(&rev, true))
+                    .map(|(pairs, rx0, rx1)| {
+                        let w = matrix.width as f32;
+                        (pairs, (w - rx1).max(0.0), (w - rx0).min(w))
+                    })
+            });
         if let Some((pairs, sx, ex)) = found {
             let duplicate = row_groups.last().is_some_and(|prev| prev.0 == pairs);
             if !duplicate {
@@ -2057,5 +2163,116 @@ mod tests {
             let s: u32 = row.iter().map(|&x| u32::from(x)).sum();
             assert_eq!(s, 18, "check pattern {idx} sum");
         }
+    }
+
+    #[test]
+    fn expanded_fnc1_switches_to_numeric_in_alnum_and_iso646() {
+        // Even digit count after FNC1 exercises `01111` followed directly by Numeric pairs.
+        for payload in [
+            "(10)ABC(21)1234",
+            "(10)abc(21)5678",
+            "(10)ABC(21)123",
+            "(10)abc(21)456",
+            "(01)09501101530003(10)LOT99(21)123456",
+        ] {
+            let bits = encode_exp_bits(payload).expect("encode_exp_bits");
+            let decoded = decode_exp_bits(&bits).expect("decode_exp_bits");
+            assert_eq!(decoded, payload, "bitstream roundtrip for {payload}");
+        }
+    }
+
+    #[test]
+    fn expanded_decodes_price_currency_and_weight_date_methods() {
+        let push_gtin9_core = |bits: &mut Vec<u8>, core: [u32; 4]| {
+            for grp in core {
+                push_msb(bits, grp, 10);
+            }
+        };
+
+        // Method `01100`: (01)90012345678908(3922)795
+        let mut b_392 = Vec::new();
+        b_392.push(0); // linkage
+        push_msb(&mut b_392, 0b01100, 5);
+        push_msb(&mut b_392, 0, 2); // var-len
+        push_gtin9_core(&mut b_392, [1, 234, 567, 890]);
+        push_msb(&mut b_392, 2, 2); // last AI digit = 2
+        push_msb(&mut b_392, 7 * 11 + 9 + 8, 7); // "79"
+        push_msb(&mut b_392, 5 * 11 + 10 + 8, 7); // "5" + FNC1
+        assert_eq!(
+            decode_exp_bits(&b_392).as_deref(),
+            Some("(01)90012345678908(3922)795")
+        );
+
+        // Method `01101`: (01)90012345678908(3932)0401234
+        let mut b_393 = Vec::new();
+        b_393.push(0); // linkage
+        push_msb(&mut b_393, 0b01101, 5);
+        push_msb(&mut b_393, 0, 2); // var-len
+        push_gtin9_core(&mut b_393, [1, 234, 567, 890]);
+        push_msb(&mut b_393, 2, 2); // last AI digit = 2
+        push_msb(&mut b_393, 40, 10); // currency 040
+        push_msb(&mut b_393, 1 * 11 + 2 + 8, 7); // "12"
+        push_msb(&mut b_393, 3 * 11 + 4 + 8, 7); // "34"
+        assert_eq!(
+            decode_exp_bits(&b_393).as_deref(),
+            Some("(01)90012345678908(3932)0401234")
+        );
+
+        // Methods `0111000`..=`0111111`: weight + date (and date omitted = 38400).
+        let cases = [
+            (0b0111000_u32, "3102", "11"),
+            (0b0111001, "3202", "11"),
+            (0b0111010, "3102", "13"),
+            (0b0111011, "3202", "13"),
+            (0b0111100, "3102", "15"),
+            (0b0111101, "3202", "15"),
+            (0b0111110, "3102", "17"),
+            (0b0111111, "3202", "17"),
+        ];
+        let date_100312 = (10 * 12 + 2) * 32 + 12;
+        for (method, weight_ai, date_ai) in cases {
+            let mut b = Vec::new();
+            b.push(0); // linkage
+            push_msb(&mut b, method, 7);
+            push_gtin9_core(&mut b, [1, 234, 567, 890]);
+            push_msb(&mut b, 201_750, 20); // decimal=2, weight=001750
+            push_msb(&mut b, date_100312, 16);
+            assert_eq!(
+                decode_exp_bits(&b).as_deref(),
+                Some(format!("(01)90012345678908({weight_ai})001750({date_ai})100312").as_str()),
+                "method {method:#09b}"
+            );
+        }
+
+        // Date = 38400 omits the date AI.
+        let mut b_nodate = Vec::new();
+        b_nodate.push(0);
+        push_msb(&mut b_nodate, 0b0111110, 7);
+        push_gtin9_core(&mut b_nodate, [1, 234, 567, 890]);
+        push_msb(&mut b_nodate, 201_750, 20);
+        push_msb(&mut b_nodate, 38_400, 16);
+        assert_eq!(
+            decode_exp_bits(&b_nodate).as_deref(),
+            Some("(01)90012345678908(3102)001750")
+        );
+    }
+
+    #[test]
+    fn expanded_stacked_reverses_odd_rows_and_roundtrips() {
+        let mut opts = EncodeOptions::default();
+        opts.stacked = StackedMode::Stacked;
+        let payload = "(01)09501101530003(17)261231(10)STACKED7";
+        let sym = encode_databar_expanded(payload, &opts).expect("encode stacked");
+        let pm = sym.to_pixmap(4).expect("pixmap");
+        let dec = crate::decode_pixmap(
+            &pm,
+            &DecodeOptions {
+                formats: vec![BarcodeFormat::DataBarExpanded],
+                ..DecodeOptions::default()
+            },
+        )
+        .expect("decode stacked");
+        assert_eq!(dec.len(), 1);
+        assert_eq!(dec[0].text, payload);
     }
 }

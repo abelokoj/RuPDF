@@ -328,16 +328,30 @@ pub fn rewrite_pages(
     filter: &mut dyn ContentFilter,
     cancel: &CancelToken,
 ) -> Result<(), ContentError> {
+    let _ = rewrite_pages_tracking(edit, loader, pages, filter, cancel)?;
+    Ok(())
+}
+
+/// Like [`rewrite_pages`], also returning `(original, replacement)` pairs for indirect streams
+/// rewritten into new objects.
+pub(crate) fn rewrite_pages_tracking(
+    edit: &mut Edit,
+    loader: &Loader,
+    pages: &[usize],
+    filter: &mut dyn ContentFilter,
+    cancel: &CancelToken,
+) -> Result<Vec<(ObjRef, ObjRef)>, ContentError> {
     let loader = loader.with_file(edit.file().clone());
     let mut work = edit.clone();
-    {
+    let replaced = {
         let mut rewriter = Rewriter::new(&loader, &mut work, filter, cancel, Mode::Rewrite);
         for page in pages {
             rewriter.page(*page)?;
         }
-    }
+        rewriter.replaced_streams
+    };
     *edit = work;
-    Ok(())
+    Ok(replaced)
 }
 
 /// Shows the content of a page to a filter without changing anything.
@@ -711,6 +725,8 @@ struct Rewriter<'a> {
     known: HashMap<StreamKey, Vec<Known>>,
     /// New fonts, with the objects whose addresses are in the keys.
     fonts: HashMap<FontKey, (Object, Arc<Dict>, Arc<Dict>)>,
+    /// Indirect streams (forms, patterns, masks, appearances) replaced by new objects.
+    replaced_streams: Vec<(ObjRef, ObjRef)>,
     steps: usize,
 }
 
@@ -735,6 +751,7 @@ impl<'a> Rewriter<'a> {
             active: Vec::new(),
             known: HashMap::new(),
             fonts: HashMap::new(),
+            replaced_streams: Vec::new(),
             steps: 0,
         }
     }
@@ -1248,6 +1265,14 @@ impl<'a> Rewriter<'a> {
                 }
             }
         };
+        if self.mode == Mode::Rewrite
+            && new.is_some()
+            && let Some(orig_id) = source.listed.as_reference()
+            && let Some(new_id) = object.as_reference()
+            && orig_id != new_id
+        {
+            self.replaced_streams.push((orig_id, new_id));
+        }
         if variants.len() >= MAX_VARIANTS {
             variants.remove(0);
         }

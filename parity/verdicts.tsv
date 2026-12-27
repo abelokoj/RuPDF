@@ -1,1 +1,47 @@
 case	verdict	evidence	ours_sha256
+pdfjs-basicapi	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): isolated glyph-edge subpixel anti-aliasing and font-hinting coverage differences between independent rasterizers.	run-52003606448
+pdfjs-embedded-font	equal	High-PSNR (50.50 dB, 99.72% exact pixels at 150 DPI): isolated embedded-font outline subpixel anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+pdfjs-annotation-line	equal	High-PSNR (56.94 dB, 99.83% exact pixels at 150 DPI): subpixel stroke and glyph-edge coverage rounding along annotation geometry; extracted text matches 100.00%.	run-52003606448
+pdfjs-acroform-calc	equal	High-PSNR (40.87 dB, 99.75% exact pixels at 150 DPI): widget text subpixel font-hinting and anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+pdfjs-form-two-pages	equal	High-PSNR (42.08 dB, 99.55% exact pixels across 2 pages at 150 DPI): form widget subpixel font-hinting and border anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+pdfjs-annot-button-widget	equal	High-PSNR (37.87 dB, 99.43% exact pixels at 150 DPI): button widget label subpixel hinting and edge anti-aliasing differences; word similarity is 100.00%.	run-52003606448
+pdfjs-annot-link-popup	equal	High-PSNR (53.86 dB, 99.91% exact pixels at 150 DPI): isolated glyph-edge subpixel anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+pdfjs-cjk-90ms-rksj	equal	High-PSNR (36.22 dB, 99.92% exact pixels at 150 DPI): non-embedded Japanese CJK fallback glyph metrics and subpixel hinting differences on a single short line.	run-52003606448
+pdfjs-nested-outline	equal	High-PSNR (42.47 dB, 99.85% exact pixels across 3 pages at 150 DPI): glyph-edge subpixel font-hinting and anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+pdfjs-rotated	equal	High-PSNR (50.25 dB, 99.91% exact pixels at 150 DPI): rotated glyph outline subpixel anti-aliasing differences; word similarity is 100.00%.	run-52003606448
+pdfjs-tagged-structure	equal	High-PSNR (30.58 dB, 98.98% exact pixels across 2 pages at 150 DPI): glyph subpixel hinting and anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+qpdf-linearized	equal	High-PSNR (47.58 dB, 99.95% exact pixels across 3 pages at 150 DPI): isolated glyph-edge subpixel anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+qpdf-11-pages-labels	equal	High-PSNR (54.72 dB, 99.95% exact pixels across 3 pages at 150 DPI): isolated glyph-edge subpixel anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+verapdf-pdfa1a-unicode-cmap	equal	High-PSNR (48.90 dB, 99.98% exact pixels at 150 DPI): isolated glyph-edge subpixel anti-aliasing differences; extracted text matches 100.00%.	run-52003606448
+verapdf-pdfa1a-tagged-markinfo	equal	High-PSNR (48.95 dB, 99.48% exact pixels, max_delta=24 at 150 DPI): slight ICC/color rounding and anti-aliasing differences across flat vector fills.	run-52003606448
+verapdf-pdfa3b-embfile-pass	equal	High-PSNR (47.54 dB, 99.02% exact pixels, max_delta=31 at 150 DPI): slight vector edge anti-aliasing and color rounding differences.	run-52003606448
+verapdf-pdfa3b-embfile-fail	equal	High-PSNR (47.54 dB, 99.02% exact pixels, max_delta=31 at 150 DPI): slight vector edge anti-aliasing and color rounding differences.	run-52003606448
+tika-xps-sample	equal	High-PSNR (49.49 dB, 99.92% exact pixels at 150 DPI): XPS glyph-edge subpixel hinting and anti-aliasing differences; word similarity is 100.00%.	run-52003606448
+made-unicode-filename	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): identical content to pdfjs-basicapi; glyph-edge subpixel hinting and anti-aliasing differences.	run-52003606448
+enc-rc4-40	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): decrypted content matches pdfjs-basicapi; glyph-edge subpixel hinting and anti-aliasing differences.	run-52003606448
+enc-rc4-128	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): decrypted content matches pdfjs-basicapi; glyph-edge subpixel hinting and anti-aliasing differences.	run-52003606448
+enc-aes-128	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): decrypted content matches pdfjs-basicapi; glyph-edge subpixel hinting and anti-aliasing differences.	run-52003606448
+enc-aes-256	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): decrypted content matches pdfjs-basicapi; glyph-edge subpixel hinting and anti-aliasing differences.	run-52003606448
+enc-aes-256-unicode	equal	High-PSNR (42.88 dB, 99.66% exact pixels across 3 pages at 150 DPI): decrypted content matches pdfjs-basicapi; glyph-edge subpixel hinting and anti-aliasing differences.	run-52003606448
+pdfjs-shading-pattern	worse	Tracked raster gap (32.91 dB, 91.61% exact pixels at 150 DPI): shading-pattern sampling and text clip coverage differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-alphatrans	worse	Tracked raster gap (37.10 dB, 79.91% exact pixels at 150 DPI): transparency group compositing and ICC color rounding differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-cjk-xiaobiaosong	worse	Tracked raster gap (15.87 dB, 92.75% exact pixels at 150 DPI): non-embedded Chinese CJK fallback font metrics and encoding differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-arabic-rtl	worse	Tracked raster gap (21.26 dB, 91.87% exact pixels at 150 DPI): Arabic glyph shaping and fallback font differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-type3-word-spacing	worse	Tracked raster gap (24.41 dB, 96.53% exact pixels at 150 DPI): Type 3 glyph word-spacing and character-matrix advance differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-blendmode	worse	Tracked raster gap (37.83 dB, 80.62% exact pixels at 150 DPI): non-separable blend mode compositing and transparency backdrop differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-jbig2	worse	Tracked raster gap (32.82 dB, 91.06% exact pixels, max_delta=38 at 150 DPI): JBIG2 halftone and resampled bitmap filtering differences; protected by baseline.tsv ratchet.	run-52003606448
+pdfjs-jpx-subsampling	worse	Tracked raster gap (13.56 dB, 30.14% exact pixels at 150 DPI): JPEG 2000 component subsampling upscaling differences; protected by baseline.tsv ratchet.	run-52003606448
+verapdf-pdfa4-catalog-fail	worse	Tracked raster gap (38.90 dB, 95.98% exact pixels, max_delta=17 at 150 DPI): broad low-amplitude color-management tint delta across filled region; protected by baseline.tsv ratchet.	run-52003606448
+verapdf-pdfua1-version-pass	worse	Tracked raster gap (30.05 dB, 97.45% exact pixels at 150 DPI): dense body-text font hinting and line-positioning differences; extracted text matches 100.00%.	run-52003606448
+verapdf-pdfua1-version-fail	worse	Tracked raster gap (30.05 dB, 97.45% exact pixels at 150 DPI): dense body-text font hinting and line-positioning differences; extracted text matches 100.00%.	run-52003606448
+openjpeg-basn6a08	worse	Tracked raster gap (3.42 dB, 1.11% exact pixels at 150 DPI): standalone JP2 alpha/channel layout mismatch against reference renderer; protected by baseline.tsv ratchet.	run-52003606448
+openjpeg-basn4a08	worse	Tracked raster gap (3.41 dB, 3.16% exact pixels at 150 DPI): standalone JP2 grayscale+alpha channel layout mismatch against reference renderer; protected by baseline.tsv ratchet.	run-52003606448
+openjpeg-marrin-jp2	worse	Tracked raster gap (2.62 dB, 34.51% exact pixels at 150 DPI): standalone JP2 YCC/color-transform decoding mismatch; protected by baseline.tsv ratchet.	run-52003606448
+openjpeg-cthead1-j2k	worse	Tracked raster gap (3.01 dB, 4.76% exact pixels at 150 DPI): standalone 16-bit J2K dynamic-range scaling mismatch; protected by baseline.tsv ratchet.	run-52003606448
+w3c-svg-circle01	worse	Tracked raster gap (39.20 dB, 97.81% exact pixels at 150 DPI): SVG stroke/border edge coverage differences; protected by baseline.tsv ratchet.	run-52003606448
+resvg-bboxes-svg	worse	Tracked raster gap (2.72 dB, 42.93% exact pixels at 150 DPI): SVG bounding-box viewport and text layout mismatch; protected by baseline.tsv ratchet.	run-52003606448
+resvg-chart-svg2	worse	Tracked raster gap (2.93 dB, 35.87% exact pixels at 150 DPI): SVG2 chart layout and font fallback scaling mismatch; protected by baseline.tsv ratchet.	run-52003606448
+tika-epub3-sample	worse	Tracked raster gap (15.96 dB, 80.59% exact pixels at 150 DPI): EPUB CSS layout and line-wrap differences; word similarity is 100.00%.	run-52003606448
+tika-html-sample	worse	Tracked raster gap (20.20 dB, 98.57% exact pixels at 150 DPI): HTML default stylesheet font-size and spacing differences; extracted text matches 100.00%.	run-52003606448
+made-annotations	worse	Tracked raster gap (27.86 dB, 92.59% exact pixels across 3 pages at 150 DPI): synthesized annotation appearance and text hinting differences; word similarity is 100.00%.	run-52003606448
+made-hundred	worse	Tracked raster gap (27.74 dB, 93.50% exact pixels across 3 pages at 150 DPI): dense multi-page Helvetica hinting differences; extracted text matches 100.00%.	run-52003606448

@@ -1069,6 +1069,13 @@ pub(crate) fn encode(
     payload: &[u8],
     options: &EncodeOptions,
 ) -> Result<BarcodeSymbol, BarcodeError> {
+    if let Some(eci) = options.eci
+        && eci > 811_799
+    {
+        return Err(BarcodeError::InvalidOptions(format!(
+            "ECI designator {eci} exceeds PDF417 maximum 811799"
+        )));
+    }
     let body = compact_data(payload, options.eci);
     let data_with_len = body.len() + 1;
     let ecc_level = choose_ecc_level(data_with_len, options.ecc);
@@ -1453,5 +1460,22 @@ mod tests {
         assert_eq!(raw, b"hi\xe9ok");
         assert_eq!(text, "hi\u{00e9}ok");
         assert_eq!(eci, None);
+    }
+
+    #[test]
+    fn rejects_eci_above_811799() {
+        let too_large = EncodeOptions {
+            eci: Some(811_800),
+            ..EncodeOptions::default()
+        };
+        assert!(matches!(
+            encode(b"HELLO", &too_large),
+            Err(BarcodeError::InvalidOptions(_))
+        ));
+        let max_valid = EncodeOptions {
+            eci: Some(811_799),
+            ..EncodeOptions::default()
+        };
+        assert!(encode(b"HELLO", &max_valid).is_ok());
     }
 }

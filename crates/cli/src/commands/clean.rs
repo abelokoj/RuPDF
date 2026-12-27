@@ -5,6 +5,7 @@ use std::fs;
 use std::sync::Arc;
 
 use rupdf_codec::image::encode::Jpeg2000Quality;
+use rupdf_codec::zopfli::encode_zlib_optimal;
 use rupdf_core::CancelToken;
 use rupdf_pdf::content::{Sanitizer, rewrite_pages};
 use rupdf_pdf::interactive::{Appearances, annotations};
@@ -17,8 +18,10 @@ use rupdf_pdf::syntax::write::{
     Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions, save,
 };
 use rupdf_pdf::syntax::{
-    Edit, EncryptionMethod, EncryptionSettings, File, OpenOptions, Permissions, check,
+    Edit, EncryptionMethod, EncryptionSettings, File, Object, OpenOptions, Permissions, Stream,
+    check,
 };
+use rupdf_pdf::writer::{copy_encryption_settings, remove_usage_restrictions};
 use serde_json::json;
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -26,7 +29,7 @@ use crate::error::{CliError, CliResult};
 use crate::output_fmt::{RunIo, build_loader_options};
 use crate::pages::parse_page_ranges;
 
-const CLEAN_SHORT: &str = "p:gzfidacslSDE:O:U:u:o:P:Ite:A";
+const CLEAN_SHORT: &str = "p:gzfidacslSDE:O:U:u:o:P:Ite:AmvLZ";
 const CLEAN_LONG: &[LongFlag] = &[
     LongFlag::switch("pretty"),
     LongFlag::switch("decrypt"),
@@ -37,6 +40,11 @@ const CLEAN_LONG: &[LongFlag] = &[
     LongFlag::switch("deduplicate"),
     LongFlag::switch("deterministic"),
     LongFlag::switch("brotli"),
+    LongFlag::switch("zopfli"),
+    LongFlag::value("copy-encryption"),
+    LongFlag::switch("remove-restrictions"),
+    LongFlag::switch("verbose"),
+    LongFlag::switch("structure"),
     LongFlag::value("user-password"),
     LongFlag::value("owner-password"),
     LongFlag::value("font-dir"),
@@ -90,20 +98,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     let input_path = &parsed.positionals()[0];
-    let has_encrypt = parsed.value('E').is_some();
+    let copy_enc_path = parsed.long_value("copy-encryption");
+    let has_encrypt = parsed.value('E').is_some() || copy_enc_path.is_some();
 
-    let effort_level: u8 = match parsed.value('e') {
+    let raw_effort: u8 = match parsed.value('e') {
         None => 6,
         Some(raw) => raw
             .trim()
             .parse::<u8>()
             .ok()
-            .filter(|&lvl| lvl <= 10)
+            .filter(|&lvl| lvl <= 100)
             .ok_or_else(|| {
                 CliError::usage(format!(
-                    "invalid compression effort {raw:?} for '-e'; expected 0..10"
+                    "invalid compression effort {raw:?} for '-e'; expected 0..100"
                 ))
             })?,
+    };
+    let effort_level: u8 = if raw_effort <= 10 {
+        raw_effort
+    } else {
+        ((u16::from(raw_effort) + 5) / 10).min(10) as u8
     };
 
     // Determine output path: positional[1] (unless omitted, defaulting to `out.pdf`), or `-o`
@@ -192,11 +206,28 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         file = resub;
     }
 
+    // Optional removal of encryption and catalog usage restrictions (`--remove-restrictions`).
+    let removed_restrictions = parsed.has_long("remove-restrictions");
+    if removed_restrictions {
+        file = remove_usage_restrictions(&file)?;
+    }
+
     // Optional explicit deduplication pass (`--deduplicate`).
     if parsed.has_long("deduplicate") {
         let (deduped, _) = deduplicate(&file, &DeduplicateOptions::default(), &cancel)?;
         file = deduped;
     }
+
+    // Optional optimal Zopfli flate recompression (`-Z` / `--zopfli`).
+    let use_zopfli = parsed.has('Z') || parsed.has_long("zopfli");
+    let zopfli_streams_optimized = if use_zopfli && !parsed.has('d') {
+        let iterations = usize::from(raw_effort.clamp(1, 50));
+        let (opt_file, count) = zopfli_recompress_streams(&file, iterations);
+        file = opt_file;
+        count
+    } else {
+        0
+    };
 
     let mut garbage = match parsed.count('g') {
         0 => Garbage::None,
@@ -211,14 +242,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let streams = if parsed.has('d') {
         StreamMode::Decompress
+    } else if use_zopfli {
+        StreamMode::Keep
     } else if parsed.has('z') {
         StreamMode::Compress
     } else {
         StreamMode::Keep
     };
 
-    let compress_fonts = (!parsed.has('d') && parsed.has('f')).then_some(true);
-    let compress_images = (!parsed.has('d') && parsed.has('i')).then_some(true);
+    let compress_fonts = (!parsed.has('d') && !use_zopfli && parsed.has('f')).then_some(true);
+    let compress_images = (!parsed.has('d') && !use_zopfli && parsed.has('i')).then_some(true);
 
     let compression = if parsed.has_long("brotli") {
         Compression::Brotli(effort_level)
@@ -226,8 +259,40 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         Compression::Flate(effort_level)
     };
 
-    let encryption = if parsed.has('D') || parsed.has_long("decrypt") {
+    let encryption = if parsed.has('D') || parsed.has_long("decrypt") || removed_restrictions {
         EncryptionChange::Remove
+    } else if let Some(src_path) = copy_enc_path {
+        let src_bytes: Arc<[u8]> = fs::read(src_path)?.into();
+        let src_file = File::open(
+            src_bytes,
+            &OpenOptions {
+                password: parsed.value('p').map(str::to_owned),
+                ..OpenOptions::default()
+            },
+        )?;
+        let mut settings = copy_encryption_settings(&src_file).ok_or_else(|| {
+            CliError::usage(format!(
+                "source PDF {src_path:?} passed to --copy-encryption is not encrypted"
+            ))
+        })?;
+        if let Some(u) = parsed
+            .value('U')
+            .or_else(|| parsed.value('u'))
+            .or_else(|| parsed.long_value("user-password"))
+        {
+            settings.user_password = u.to_owned();
+        }
+        if let Some(o) = parsed
+            .value('O')
+            .or_else(|| parsed.value('o'))
+            .or_else(|| parsed.long_value("owner-password"))
+        {
+            settings.owner_password = o.to_owned();
+        }
+        if let Some(p_str) = parsed.value('P') {
+            settings.permissions = parse_permissions(p_str)?;
+        }
+        EncryptionChange::Set(settings)
     } else if let Some(enc_name) = parsed.value('E') {
         let method = parse_encryption_method(enc_name)?;
         let user_pw = parsed
@@ -257,7 +322,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         EncryptionChange::Keep
     };
 
-    let linearize = parsed.has('l');
+    let linearize = parsed.has('l') || parsed.has('L');
     let object_streams =
         (parsed.has_long("object-streams") || parsed.has_long("objstms")) && !linearize;
     let pretty = parsed.has_long("pretty") || (!parsed.has('t') && parsed.has('d'));
@@ -286,6 +351,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     save(&file, &output_path, &write_opts)?;
     let output_len = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
 
+    if (parsed.has('v') || parsed.has_long("verbose")) && !json_mode {
+        writeln!(
+            io.stderr,
+            "clean: {input_path} -> {output_path} ({input_len} -> {output_len} bytes, {} pages, zopfli_streams={zopfli_streams_optimized})",
+            file.page_count()
+        )?;
+    }
+
     if json_mode {
         io.write_json(&json!({
             "command": "clean",
@@ -301,10 +374,63 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "object_streams": object_streams,
             "subset_fonts": subset_fonts,
             "images_rewritten": images_rewritten,
+            "zopfli": use_zopfli,
+            "zopfli_streams_optimized": zopfli_streams_optimized,
+            "removed_restrictions": removed_restrictions,
+            "preserve_metadata": parsed.has('m'),
         }))?;
     }
 
     Ok(())
+}
+
+fn zopfli_recompress_streams(file: &File, iterations: usize) -> (File, usize) {
+    let mut edit = Edit::new(file);
+    let mut optimized = 0_usize;
+    let iters = iterations.max(1);
+    for id in file.object_ids() {
+        let Object::Stream(stream) = file.object(id) else {
+            continue;
+        };
+        if stream
+            .dict
+            .get("Subtype")
+            .and_then(Object::as_name)
+            .is_some_and(|n| n.as_bytes() == b"Image")
+        {
+            continue;
+        }
+        if stream.dict.contains_key("DecodeParms") || stream.dict.contains_key("DP") {
+            continue;
+        }
+        let eligible_filter = match stream.dict.get("Filter") {
+            None => true,
+            Some(Object::Name(n)) => n.as_bytes() == b"FlateDecode",
+            _ => false,
+        };
+        if !eligible_filter {
+            continue;
+        }
+        let decoded = file.stream_bytes(&stream).data;
+        if decoded.is_empty() {
+            continue;
+        }
+        let compressed = encode_zlib_optimal(&decoded, iters);
+        if compressed.len() < stream.data.len()
+            || stream.dict.get("Filter").is_none() && compressed.len() < decoded.len()
+        {
+            let mut new_dict = stream.dict.clone();
+            new_dict.set("Filter", Object::name("FlateDecode"));
+            new_dict.set("Length", Object::Int(compressed.len() as i64));
+            edit.set(id, Object::Stream(Stream::new(new_dict, compressed)));
+            optimized += 1;
+        }
+    }
+    if optimized > 0 {
+        (edit.commit(), optimized)
+    } else {
+        (file.clone(), 0)
+    }
 }
 
 pub(crate) fn build_clean_image_rewrite_options(
@@ -550,7 +676,13 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -z             Compress streams (Flate; add --brotli for Brotli)\n\
            -f             Compress font streams\n\
            -i             Compress image streams\n\
-           -e <0..10>     Compression effort level (default 6)\n\
+           -e <0..100>    Compression effort level (default 6; 11..100 scales to Flate 1..10 or Zopfli iterations)\n\
+           -Z / --zopfli  Optimal Zopfli Flate stream recompression\n\
+           -m             Preserve document metadata\n\
+           -v / --verbose Print input/output size summary to stderr\n\
+           -L             Alias for -l (linearize output PDF)\n\
+           --copy-encryption <src.pdf>  Copy encryption algorithm and permissions from another PDF\n\
+           --remove-restrictions        Remove encryption and catalog /Perms usage restrictions\n\
            -d             Decompress streams\n\
            -a             ASCII-hex encode streams\n\
            -c             Clean/normalize content streams\n\

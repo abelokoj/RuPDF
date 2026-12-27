@@ -32,12 +32,13 @@ use rupdf_codec::image::{
 };
 use rupdf_core::number::format_real_f32;
 use rupdf_core::page_space::PageGeometry;
-use rupdf_core::{Matrix, Point, Quad, Rect};
+use rupdf_core::{CancelToken, Matrix, Point, Quad, Rect};
 use rupdf_display::{LinkTarget, OutlineItem, PagedDocument};
 use rupdf_font::FontLibrary;
 use rupdf_font::cmap::NoCMaps;
 
 use super::ProtectError;
+use super::bake::{BakeOptions, bake};
 use super::metadata::read_metadata;
 use super::poster::{HorizontalOrder, VerticalOrder};
 use super::read;
@@ -663,8 +664,9 @@ pub fn nup(file: &File, options: &NupOptions) -> Result<File, ProtectError> {
 
     let cell_order = nup_cell_positions(options.cols, options.rows, options.order);
 
+    let prepared = flatten_visible_annots_for_imposition(file, &selected);
     let mut dst = Edit::new(&File::empty());
-    let mut graft = Graft::new(file);
+    let mut graft = Graft::new(&prepared);
 
     // Pre-allocate destination sheet references so internal link annotations remap accurately.
     let sheet_refs: Vec<ObjRef> = (0..sheet_count).map(|_| dst.allocate()).collect();
@@ -688,7 +690,8 @@ pub fn nup(file: &File, options: &NupOptions) -> Result<File, ProtectError> {
 
         for (cell_slot, &src_page) in chunk.iter().enumerate() {
             let (col, row) = cell_order[cell_slot];
-            let form = cached_page_form(file, src_page, &mut dst, &mut graft, &mut form_cache)?;
+            let form =
+                cached_page_form(&prepared, src_page, &mut dst, &mut graft, &mut form_cache)?;
             let cell_rect = grid_cell_rect(
                 sheet_h,
                 options.margin,
@@ -742,6 +745,7 @@ pub fn nup(file: &File, options: &NupOptions) -> Result<File, ProtectError> {
         pages_to_insert.push((sheet_ref, page_dict));
     }
 
+    copy_oc_properties(&prepared, &mut dst, &mut graft);
     dst.insert_pages_as(0, pages_to_insert)?;
     Ok(dst.commit())
 }
@@ -990,8 +994,9 @@ pub fn booklet(file: &File, options: &BookletOptions) -> Result<File, ProtectErr
         return Err(ProtectError::LimitExceeded("booklet output sheet count"));
     }
 
+    let prepared = flatten_visible_annots_for_imposition(file, &selected);
     let mut dst = Edit::new(&File::empty());
-    let mut graft = Graft::new(file);
+    let mut graft = Graft::new(&prepared);
     let sheet_refs: Vec<ObjRef> = (0..sheet_sides.len()).map(|_| dst.allocate()).collect();
 
     let mut target_page_map: HashMap<usize, ObjRef> = HashMap::new();
@@ -1019,7 +1024,8 @@ pub fn booklet(file: &File, options: &BookletOptions) -> Result<File, ProtectErr
             let Some(src_page) = slot.source_page else {
                 continue;
             };
-            let form = cached_page_form(file, src_page, &mut dst, &mut graft, &mut form_cache)?;
+            let form =
+                cached_page_form(&prepared, src_page, &mut dst, &mut graft, &mut form_cache)?;
             let cell_rect = grid_cell_rect(
                 sheet_h,
                 options.margin,
@@ -1076,6 +1082,7 @@ pub fn booklet(file: &File, options: &BookletOptions) -> Result<File, ProtectErr
         pages_to_insert.push((sheet_ref, page_dict));
     }
 
+    copy_oc_properties(&prepared, &mut dst, &mut graft);
     dst.insert_pages_as(0, pages_to_insert)?;
     Ok(dst.commit())
 }
@@ -1543,8 +1550,22 @@ fn compose_overlay(
         return Ok(base.clone());
     }
 
+    let used_stamp_pages: Vec<usize> = {
+        let mut seen = HashSet::new();
+        let mut list = Vec::new();
+        for seq_idx in 0..selected.len() {
+            if let Some(sp) = pick_overlay_page(seq_idx, stamp_count, options.mode)
+                && seen.insert(sp)
+            {
+                list.push(sp);
+            }
+        }
+        list
+    };
+    let prepared_stamp = flatten_visible_annots_for_imposition(stamp_doc, &used_stamp_pages);
+
     let mut edit = Edit::new(base);
-    let mut graft = Graft::new(stamp_doc);
+    let mut graft = Graft::new(&prepared_stamp);
     let mut form_cache: HashMap<usize, PageFormObject> = HashMap::new();
     let gs_ref = (options.opacity < 1.0).then(|| add_opacity_gstate(&mut edit, options.opacity));
 
@@ -1553,7 +1574,7 @@ fn compose_overlay(
             continue;
         };
         let form = cached_page_form(
-            stamp_doc,
+            &prepared_stamp,
             stamp_page_idx,
             &mut edit,
             &mut graft,
@@ -1651,7 +1672,141 @@ fn compose_overlay(
         })?;
     }
 
+    copy_oc_properties(&prepared_stamp, &mut edit, &mut graft);
     Ok(edit.commit())
+}
+
+fn flatten_visible_annots_for_imposition(file: &File, pages: &[usize]) -> File {
+    let has_non_link_annot = pages.iter().any(|&p| {
+        file.page(p).ok().is_some_and(|page| {
+            read::array(file, page.dict(), "Annots")
+                .into_iter()
+                .any(|item| {
+                    file.resolve(&item)
+                        .as_dict()
+                        .and_then(|d| read::name(file, d, "Subtype"))
+                        .is_some_and(|sub| sub != "Link")
+                })
+        })
+    });
+    if !has_non_link_annot {
+        return file.clone();
+    }
+    let opts = BakeOptions {
+        annotations: true,
+        forms: true,
+        pages: Some(pages.to_vec()),
+        ..BakeOptions::default()
+    };
+    bake(file, &opts, &CancelToken::default())
+        .map(|(baked, _)| baked)
+        .unwrap_or_else(|_| file.clone())
+}
+
+fn copy_oc_properties(src: &File, dst: &mut Edit, graft: &mut Graft) {
+    let src_root = src.root();
+    let Some(src_ocp) = src_root.get("OCProperties") else {
+        return;
+    };
+    let grafted_ocp = graft.object(dst, src_ocp);
+    if grafted_ocp.is_null() {
+        return;
+    }
+    let snap = dst.file().clone();
+    let dst_root = snap.root();
+    let Some(mut target_ocp) = snap.get(&dst_root, "OCProperties").as_dict().cloned() else {
+        let ocp_ref = match grafted_ocp {
+            Object::Reference(r) => r,
+            other => dst.add(other),
+        };
+        dst.update_root(|root| root.set("OCProperties", ocp_ref));
+        return;
+    };
+    let Some(grafted_ocp_dict) = snap.resolve(&grafted_ocp).as_dict().cloned() else {
+        return;
+    };
+
+    let merge_refs = |a: &[Object], b: &[Object]| -> Vec<Object> {
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        let mut seen = HashSet::new();
+        for item in a.iter().chain(b.iter()) {
+            let keep = item.as_reference().is_none_or(|r| seen.insert(r.number));
+            if keep {
+                out.push(item.clone());
+            }
+        }
+        out
+    };
+    let eff_vis = |file: &File, ocgs: &[Object], d: &Dict| -> (Vec<Object>, Vec<Object>) {
+        let base_off = file
+            .get(d, "BaseState")
+            .as_name()
+            .is_some_and(|n| *n == "OFF");
+        let on_set: HashSet<u32> = read::array(file, d, "ON")
+            .iter()
+            .filter_map(|o| o.as_reference().map(|r| r.number))
+            .collect();
+        let off_set: HashSet<u32> = read::array(file, d, "OFF")
+            .iter()
+            .filter_map(|o| o.as_reference().map(|r| r.number))
+            .collect();
+        let mut on = Vec::new();
+        let mut off = Vec::new();
+        for ocg in ocgs {
+            if let Some(r) = ocg.as_reference() {
+                let visible = if base_off {
+                    on_set.contains(&r.number) && !off_set.contains(&r.number)
+                } else {
+                    !off_set.contains(&r.number)
+                };
+                if visible {
+                    on.push(Object::Reference(r));
+                } else {
+                    off.push(Object::Reference(r));
+                }
+            }
+        }
+        (on, off)
+    };
+
+    let target_ocgs = read::array(&snap, &target_ocp, "OCGs");
+    let grafted_ocgs = read::array(&snap, &grafted_ocp_dict, "OCGs");
+    target_ocp.set("OCGs", merge_refs(&target_ocgs, &grafted_ocgs));
+
+    let target_d_orig = read::dict(&snap, &target_ocp, "D");
+    let grafted_d = read::dict(&snap, &grafted_ocp_dict, "D");
+    let (t_on, t_off) = eff_vis(&snap, &target_ocgs, &target_d_orig);
+    let (g_on, g_off) = eff_vis(&snap, &grafted_ocgs, &grafted_d);
+    let m_on = merge_refs(&t_on, &g_on);
+    let m_off = merge_refs(&t_off, &g_off);
+    let mut target_d = target_d_orig.clone();
+    target_d.set("BaseState", Object::name("ON"));
+    if m_on.is_empty() {
+        target_d.remove("ON");
+    } else {
+        target_d.set("ON", m_on);
+    }
+    if m_off.is_empty() {
+        target_d.remove("OFF");
+    } else {
+        target_d.set("OFF", m_off);
+    }
+    let m_order = merge_refs(
+        &read::array(&snap, &target_d_orig, "Order"),
+        &read::array(&snap, &grafted_d, "Order"),
+    );
+    if !m_order.is_empty() {
+        target_d.set("Order", m_order);
+    }
+    target_ocp.set("D", target_d);
+
+    match dst_root.get("OCProperties").and_then(Object::as_reference) {
+        Some(r) => dst.set(r, target_ocp),
+        None => {
+            let r = dst.add(target_ocp);
+            dst.update_root(|root| root.set("OCProperties", r));
+        }
+    }
 }
 
 fn pick_overlay_page(seq_idx: usize, stamp_count: usize, mode: OverlayMode) -> Option<usize> {
@@ -3042,23 +3197,23 @@ pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, Protec
             "resize margin must be a finite non-negative number",
         ));
     }
-    let selected: HashSet<usize> = read::page_list(file, options.pages.as_deref())?
-        .into_iter()
-        .collect();
+    let selected_vec = read::page_list(file, options.pages.as_deref())?;
+    let selected: HashSet<usize> = selected_vec.iter().copied().collect();
     let total = file.page_count();
     if total == 0 || selected.is_empty() {
         return Ok(file.clone());
     }
 
+    let prepared = flatten_visible_annots_for_imposition(file, &selected_vec);
     let mut dst = Edit::new(&File::empty());
-    let mut graft = Graft::new(file);
+    let mut graft = Graft::new(&prepared);
     let out_refs: Vec<ObjRef> = (0..total).map(|_| dst.allocate()).collect();
     let target_page_map: HashMap<usize, ObjRef> = out_refs.iter().copied().enumerate().collect();
 
     let mut pages_to_insert: Vec<(ObjRef, Dict)> = Vec::with_capacity(total);
     for (page_idx, &out_ref) in out_refs.iter().enumerate() {
         if !selected.contains(&page_idx) {
-            let page = file.page(page_idx)?;
+            let page = prepared.page(page_idx)?;
             let mut standalone = page.to_standalone_dict();
             for key in ["Parent", "StructParents", "Tabs", "B"] {
                 standalone.remove(key);
@@ -3069,7 +3224,7 @@ pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, Protec
             continue;
         }
 
-        let form = page_as_form(file, page_idx, &mut dst, &mut graft)?;
+        let form = page_as_form(&prepared, page_idx, &mut dst, &mut graft)?;
         let orient = match options.orientation {
             SheetOrientation::Auto => {
                 if form.width > form.height {
@@ -3127,6 +3282,7 @@ pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, Protec
         pages_to_insert.push((out_ref, page_dict));
     }
 
+    copy_oc_properties(&prepared, &mut dst, &mut graft);
     dst.insert_pages_as(0, pages_to_insert)?;
     Ok(dst.commit())
 }
@@ -3764,7 +3920,7 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
 
     let mut edit = Edit::new(file);
     let orig_count = file.page_count();
-    let mut new_pages: Vec<Dict> = Vec::with_capacity(estimated);
+    let mut final_page_refs: Vec<ObjRef> = Vec::with_capacity(estimated);
 
     let col_indices: Vec<usize> = match options.horizontal {
         HorizontalOrder::LeftToRight => (0..x_spans.len()).collect(),
@@ -3777,16 +3933,27 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
 
     for page_index in 0..orig_count {
         let page = file.page(page_index)?;
-        let standalone = page.to_standalone_dict();
+        let mut standalone = page.to_standalone_dict();
+        standalone.remove("Parent");
         if !selected_set.contains(&page_index) {
-            new_pages.push(standalone);
+            // Preserve the original page ObjRef so existing bookmarks and internal links stay valid.
+            let kept_ref = match page.id() {
+                Some(orig_id) => {
+                    edit.set(orig_id, standalone);
+                    orig_id
+                }
+                None => edit.add(standalone),
+            };
+            final_page_refs.push(kept_ref);
             continue;
         }
 
+        let orig_page_id = page.id();
         let geom = page.geometry(file);
         let bounds = geom.bounds();
         let to_pdf = geom.to_pdf();
         let annots = read::array(file, &standalone, "Annots");
+        let mut tile_ordinal = 0_usize;
 
         for &r_idx in &row_indices {
             let (v0, v1) = y_spans[r_idx];
@@ -3847,18 +4014,22 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
                         tile_dict.set("Annots", tile_annots);
                     }
                 }
-                new_pages.push(tile_dict);
+                // Reuse the original page ObjRef for tile 0 so bookmarks/links to the page survive.
+                let tile_ref = if tile_ordinal == 0
+                    && let Some(orig_id) = orig_page_id
+                {
+                    edit.set(orig_id, tile_dict);
+                    orig_id
+                } else {
+                    edit.add(tile_dict)
+                };
+                tile_ordinal += 1;
+                final_page_refs.push(tile_ref);
             }
         }
     }
 
-    let insert_at = orig_count;
-    for (offset, dict) in new_pages.into_iter().enumerate() {
-        edit.insert_page(insert_at + offset, dict)?;
-    }
-    let total = edit.file().page_count();
-    let keep_order: Vec<usize> = (orig_count..total).collect();
-    edit.rearrange_pages(&keep_order)?;
+    edit.rebuild_page_tree(&final_page_refs)?;
     Ok(edit.commit())
 }
 
@@ -3996,9 +4167,11 @@ pub fn flatten_rotation(file: &File, pages: Option<&[usize]>) -> Result<File, Pr
         combined.extend_from_slice(b"\nQ\n");
         let new_contents = add_flate_stream(&mut edit, &combined);
 
-        // Transform all annotations on this page.
+        // Transform all annotations on this page in place under their original ObjRefs so
+        // /AcroForm /Fields, /Kids, /Popup, and /IRT references remain intact.
         let orig_annots = read::array(&snapshot, page.dict(), "Annots");
         let mut new_annots: Vec<Object> = Vec::with_capacity(orig_annots.len());
+        let mut annots_changed_inline = false;
         for item in orig_annots {
             let resolved = snapshot.resolve(&item);
             let Some(adict) = resolved.as_dict() else {
@@ -4007,9 +4180,21 @@ pub fn flatten_rotation(file: &File, pages: Option<&[usize]>) -> Result<File, Pr
             };
             let transformed =
                 transform_annotation_dict(&snapshot, &mut edit, adict, rot_matrix, rot_linear);
-            let new_ref = edit.add(transformed);
-            new_annots.push(new_ref.into());
+            match item.as_reference() {
+                Some(orig_id) => {
+                    edit.set(orig_id, transformed);
+                    new_annots.push(item);
+                }
+                None => {
+                    annots_changed_inline = true;
+                    new_annots.push(transformed.into());
+                }
+            }
         }
+
+        // Transform `/Pattern` matrices in page `/Resources` because pattern space maps to the
+        // page's initial default user space and is unaffected by the prepended `cm` operator.
+        let updated_resources = transform_page_patterns(&snapshot, &mut edit, &page, rot_matrix);
 
         // Preserve and transform optional auxiliary page boxes.
         let mut extra_boxes: Vec<(&'static str, Object)> = Vec::new();
@@ -4029,7 +4214,10 @@ pub fn flatten_rotation(file: &File, pages: Option<&[usize]>) -> Result<File, Pr
                 dict.set(key, val);
             }
             dict.set("Contents", new_contents);
-            if !new_annots.is_empty() {
+            if let Some(res) = updated_resources {
+                dict.set("Resources", res);
+            }
+            if annots_changed_inline && !new_annots.is_empty() {
                 dict.set("Annots", new_annots);
             }
         })?;
@@ -4039,6 +4227,51 @@ pub fn flatten_rotation(file: &File, pages: Option<&[usize]>) -> Result<File, Pr
         return Ok(file.clone());
     }
     Ok(edit.commit())
+}
+
+fn transform_page_patterns(
+    file: &File,
+    edit: &mut Edit,
+    page: &Page,
+    rot_matrix: Matrix,
+) -> Option<Dict> {
+    let orig_res = read::page_resources(file, page);
+    let patterns = read::dict(file, &orig_res, "Pattern");
+    if patterns.is_empty() {
+        return None;
+    }
+    let mut new_patterns = Dict::new();
+    let mut any_transformed = false;
+    for (name, val) in patterns.iter() {
+        match file.resolve(val) {
+            Object::Dict(pat_dict) => {
+                let mut copy = Dict::clone(&pat_dict);
+                let old_m = read::matrix(file, &copy, "Matrix");
+                copy.set("Matrix", matrix_object(old_m.concat(rot_matrix)));
+                let new_ref = edit.add(copy);
+                new_patterns.insert(name.clone(), new_ref.into());
+                any_transformed = true;
+            }
+            Object::Stream(pat_stream) => {
+                let mut copy = Stream::clone(&pat_stream);
+                let old_m = read::matrix(file, &copy.dict, "Matrix");
+                copy.dict
+                    .set("Matrix", matrix_object(old_m.concat(rot_matrix)));
+                let new_ref = edit.add(copy);
+                new_patterns.insert(name.clone(), new_ref.into());
+                any_transformed = true;
+            }
+            _ => {
+                new_patterns.insert(name.clone(), val.clone());
+            }
+        }
+    }
+    if !any_transformed {
+        return None;
+    }
+    let mut new_res = Dict::clone(&orig_res);
+    new_res.set("Pattern", new_patterns);
+    Some(new_res)
 }
 
 fn transform_annotation_dict(
@@ -5273,5 +5506,55 @@ mod tests {
         assert!(extract_page_text(&collected, 0).contains("Page-2 Hello"));
         assert!(extract_page_text(&collected, 1).contains("Page-1 Hello"));
         assert!(extract_page_text(&collected, 2).contains("Page-2 Hello"));
+    }
+
+    #[test]
+    fn flatten_rotation_preserves_widget_objrefs_and_rotates_pattern_matrices() {
+        let rot_file = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[5 0 R]>>>>endobj\n\
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]/Rotate 90\
+             /Resources<</Pattern<</P1 6 0 R>>>>/Contents 4 0 R/Annots[5 0 R]>>endobj\n\
+             4 0 obj{}endobj\n\
+             5 0 obj<</Type/Annot/Subtype/Widget/FT/Tx/T(field1)/Rect[10 20 50 40]>>endobj\n\
+             6 0 obj<</Type/Pattern/PatternType 2/Matrix[1 0 0 1 0 0]\
+             /Shading<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 10 0]\
+             /Function<</FunctionType 2/Domain[0 1]/C0[0]/C1[1]/N 1>>>>>>endobj\n",
+            stream("", "/Pattern cs /P1 scn 0 0 100 200 re f")
+        ));
+
+        let flat = flatten_rotation(&rot_file, None).expect("flattens rotation");
+        let p0 = flat.page(0).expect("page 0");
+        assert_eq!(p0.geometry(&flat).rotation(), 0);
+
+        // Page /Annots and /AcroForm /Fields must still reference the exact same ObjRef (5 0 R).
+        let page_annots = read::array(&flat, p0.dict(), "Annots");
+        let acro = read::dict(&flat, &flat.root(), "AcroForm");
+        let fields = read::array(&flat, &acro, "Fields");
+        assert_eq!(page_annots.len(), 1);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(page_annots[0], fields[0]);
+        assert_eq!(page_annots[0].as_reference(), Some(ObjRef::new(5, 0)));
+
+        // Widget /Rect under 5 0 R must be rotated into the flattened 200x100 space.
+        let w_dict = flat
+            .object(ObjRef::new(5, 0))
+            .as_dict()
+            .cloned()
+            .expect("widget");
+        let new_rect = read::rect(&flat, &w_dict, "Rect").expect("rotated rect");
+        assert_ne!(new_rect, Rect::new(10.0, 20.0, 50.0, 40.0));
+
+        // Page /Pattern /P1 must have its /Matrix transformed by the 90-degree rotation.
+        let res = read::page_resources(&flat, &p0);
+        let pats = read::dict(&flat, &res, "Pattern");
+        let p1_obj = pats.get("P1").expect("P1 pattern");
+        let p1_dict = flat.resolve(p1_obj).as_dict().cloned().expect("P1 dict");
+        let p1_mat = read::matrix(&flat, &p1_dict, "Matrix");
+        assert_ne!(
+            p1_mat,
+            Matrix::IDENTITY,
+            "pattern matrix must be rotated: {p1_mat:?}"
+        );
     }
 }

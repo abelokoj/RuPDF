@@ -9,10 +9,10 @@ use rupdf::Document;
 use rupdf_core::{CancelToken, Point, Quad, Rect};
 use rupdf_pdf::interactive::{
     AnnotationEdit, AnnotationKind, Appearances, Border, Color, DefaultAppearance, StampContent,
-    StandardStamp, TextIcon,
+    StandardStamp, TagEditor, TagNodeId, TextIcon,
 };
 use rupdf_pdf::resource::LoaderOptions;
-use rupdf_pdf::syntax::{Edit, File as PdfFile, ObjRef, Object, PdfString};
+use rupdf_pdf::syntax::{Edit, File as PdfFile, ObjRef, PdfString};
 use rupdf_stext::{BlockContent, StextOptions, TextPage, TextRole};
 use serde::{Deserialize, Serialize};
 
@@ -72,6 +72,8 @@ pub enum CanvasTool {
     MeasureArea,
     /// Drag a rectangular region for on-demand `OCR`.
     OcrRegion,
+    /// Drag a rectangular area to queue a permanent PDF redaction.
+    Redact,
 }
 
 impl CanvasTool {
@@ -93,6 +95,7 @@ impl CanvasTool {
         Self::MeasureDistance,
         Self::MeasureArea,
         Self::OcrRegion,
+        Self::Redact,
     ];
 
     /// Short display label for the toolbar and status announcements.
@@ -115,6 +118,7 @@ impl CanvasTool {
             Self::MeasureDistance => "Measure Distance",
             Self::MeasureArea => "Measure Area",
             Self::OcrRegion => "OCR Region",
+            Self::Redact => "Redact",
         }
     }
 
@@ -137,7 +141,8 @@ impl CanvasTool {
             | Self::SignatureImage
             | Self::MeasureDistance
             | Self::MeasureArea
-            | Self::OcrRegion => CursorKind::Crosshair,
+            | Self::OcrRegion
+            | Self::Redact => CursorKind::Crosshair,
         }
     }
 
@@ -301,6 +306,11 @@ impl CanvasToolState {
         } else {
             self.drag_points.push(point);
         }
+    }
+
+    /// Updates the active pointer or stylus drag with a new page-space sample.
+    pub fn update_drag(&mut self, point: Point, pressure: f32) {
+        self.push_point(point, pressure);
     }
 
     /// Discards any active uncommitted drag or ink strokes.
@@ -790,72 +800,67 @@ impl AltTextPanel {
     }
 
     /// Applies approved alt text descriptions onto matching `/Figure` structure elements inside
-    /// `file`'s `/StructTreeRoot` when present, returning the updated [`PdfFile`] snapshot.
+    /// `file`'s `/StructTreeRoot` via [`TagEditor`], creating `Figure` structure nodes when the
+    /// PDF does not yet contain matching ones, and returns the updated [`PdfFile`] snapshot.
     ///
     /// # Errors
     ///
-    /// Returns [`ViewerError`] if updating a structure element dictionary fails.
+    /// Returns [`ViewerError`] if updating or committing the structure tree fails.
     pub fn apply_approved_to_pdf(&self, file: &PdfFile) -> Result<PdfFile, ViewerError> {
-        let approved_alts: Vec<&str> = self
+        let approved_items: Vec<(usize, &str)> = self
             .items
             .iter()
             .filter(|item| item.approved)
-            .filter_map(|item| item.current_alt.as_deref())
+            .filter_map(|item| {
+                let text = item
+                    .current_alt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(item.suggested_alt.as_str());
+                (!text.trim().is_empty()).then_some((item.page, text))
+            })
             .collect();
-        if approved_alts.is_empty() {
+        if approved_items.is_empty() {
             return Ok(file.clone());
         }
-        let figure_refs = collect_figure_struct_refs(file);
-        if figure_refs.is_empty() {
-            return Ok(file.clone());
-        }
-        let mut edit = Edit::new(file);
-        for (obj_ref, alt) in figure_refs.into_iter().zip(approved_alts) {
-            edit.update_dict(obj_ref, |dict| {
-                dict.set("Alt", Object::String(PdfString::from_text(alt)));
-            })?;
-        }
-        Ok(edit.commit())
-    }
-}
 
-fn collect_figure_struct_refs(file: &PdfFile) -> Vec<ObjRef> {
-    let root = file.root();
-    let struct_root = file.get(&root, "StructTreeRoot");
-    let Some(struct_dict) = struct_root.as_dict() else {
-        return Vec::new();
-    };
-    let mut stack: Vec<Object> = Vec::new();
-    if let Some(kids) = struct_dict.get("K") {
-        stack.push(kids.clone());
-    }
-    let mut out = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(node) = stack.pop() {
-        if let Some(obj_ref) = node.as_reference() {
-            if !visited.insert(obj_ref.number) {
-                continue;
-            }
-            let resolved = file.object(obj_ref);
-            if let Some(dict) = resolved.as_dict() {
-                if dict
-                    .get("S")
-                    .and_then(Object::as_name)
-                    .is_some_and(|name| *name == *"Figure")
-                {
-                    out.push(obj_ref);
-                }
-                if let Some(kids) = dict.get("K") {
-                    stack.push(kids.clone());
-                }
-            }
-        } else if let Some(arr) = file.resolve(&node).as_array() {
-            for item in arr.iter().rev() {
-                stack.push(item.clone());
+        let mut editor = TagEditor::load(file);
+        let existing_figures: Vec<(TagNodeId, Option<usize>)> = editor
+            .preorder()
+            .into_iter()
+            .filter(|(_, node)| node.role == "Figure")
+            .map(|(_, node)| (node.id, node.page_index))
+            .collect();
+
+        let mut used_indices = vec![false; existing_figures.len()];
+        for (page, alt) in approved_items {
+            // Prefer an unused Figure node on the same page, then any unused Figure node.
+            let target_pos = existing_figures
+                .iter()
+                .enumerate()
+                .find(|(idx, (_, pg))| !used_indices[*idx] && *pg == Some(page))
+                .or_else(|| {
+                    existing_figures
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, _)| !used_indices[*idx])
+                })
+                .map(|(idx, _)| idx);
+
+            if let Some(pos) = target_pos {
+                used_indices[pos] = true;
+                let node_id = existing_figures[pos].0;
+                editor.set_alt_text(node_id, Some(alt.to_owned()))?;
+            } else {
+                let fig_id = editor.add_child(editor.root(), "Figure")?;
+                editor.set_page_mcids(fig_id, Some(page), Vec::new())?;
+                editor.set_alt_text(fig_id, Some(alt.to_owned()))?;
             }
         }
+
+        Ok(editor.commit(file)?)
     }
-    out
 }
 
 fn synthesize_alt_suggestion(
@@ -1366,7 +1371,7 @@ impl MeasureTool {
 #[cfg(test)]
 mod tests {
     use rupdf_pdf::interactive::annotations;
-    use rupdf_pdf::syntax::Dict;
+    use rupdf_pdf::syntax::{Dict, Object};
 
     use super::*;
 

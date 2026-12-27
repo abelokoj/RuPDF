@@ -291,7 +291,7 @@ class RuPdfTest {
         BarcodeInfo info = BarcodeInfo.encode(BarcodeInfo.FORMAT_QR, "https://rupdf.org", 4);
         assertTrue(info.toSVG().contains("<svg"));
         try (Pixmap qr = info.toPixmap();
-             OcrEngine ocr = OcrEngine.builtinLatin()) {
+             OcrEngine ocr = OcrEngine.template()) {
             List<BarcodeInfo> hits = BarcodeInfo.decode(qr);
             assertFalse(hits.isEmpty());
             assertEquals("https://rupdf.org", hits.get(0).getText());

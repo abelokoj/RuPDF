@@ -847,9 +847,10 @@ impl<'a> Painter<'a> {
                 .fallback(c, &query)
                 .or_else(|| library.fallback('a', &query))
         };
+        let default_family = default_generic_family(&style.families);
         for family in &*style.families {
-            let found = match family {
-                Family::Named(name) => {
+            let found = match classify_family(family) {
+                ClassifiedFamily::Named(name) => {
                     let has_named_face = self
                         .font_faces()
                         .iter()
@@ -862,13 +863,22 @@ impl<'a> Painter<'a> {
                             .filter(|font| font.glyph_for_char(c).is_some())
                     }
                 }
-                Family::Serif | Family::SansSerif | Family::Monospace => fallback(),
+                ClassifiedFamily::Generic(generic) => {
+                    let std_name = standard14_name(generic, style);
+                    library
+                        .standard14(std_name)
+                        .filter(|font| font.glyph_for_char(c).is_some())
+                        .or_else(fallback)
+                        .or_else(|| library.standard14(std_name))
+                }
             };
             if let Some(font) = found {
                 return Some(Self::imitate_font(style, font));
             }
         }
-        fallback().map(|font| Self::imitate_font(style, font))
+        fallback()
+            .or_else(|| library.standard14(standard14_name(default_family, style)))
+            .map(|font| Self::imitate_font(style, font))
     }
 
     fn find_font(&mut self, style: &Style, sample: &str) -> Option<Font> {
@@ -879,18 +889,21 @@ impl<'a> Painter<'a> {
                 .fallback('a', &query)
                 .or_else(|| sample.chars().find_map(|c| library.fallback(c, &query)))
         };
+        let default_family = default_generic_family(&style.families);
         for family in &*style.families {
-            let found = match family {
-                Family::Named(name) => self
+            let found = match classify_family(family) {
+                ClassifiedFamily::Named(name) => self
                     .own_face(name, style, None)
                     .or_else(|| library.find(name, &query)),
-                Family::Serif | Family::SansSerif | Family::Monospace => fallback(),
+                ClassifiedFamily::Generic(generic) => library
+                    .standard14(standard14_name(generic, style))
+                    .or_else(fallback),
             };
             if found.is_some() {
                 return found;
             }
         }
-        fallback()
+        fallback().or_else(|| library.standard14(standard14_name(default_family, style)))
     }
 
     /// Finds a font that a style sheet of the drawing brings along.
@@ -1328,6 +1341,71 @@ fn line_path(run: &[Placed], line: Line) -> Path {
         path.append(&outline.transformed(frame));
     }
     path
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GenericFamily {
+    Serif,
+    SansSerif,
+    Monospace,
+}
+
+enum ClassifiedFamily<'a> {
+    Named(&'a str),
+    Generic(GenericFamily),
+}
+
+fn classify_family(family: &Family) -> ClassifiedFamily<'_> {
+    match family {
+        Family::Serif => ClassifiedFamily::Generic(GenericFamily::Serif),
+        Family::SansSerif => ClassifiedFamily::Generic(GenericFamily::SansSerif),
+        Family::Monospace => ClassifiedFamily::Generic(GenericFamily::Monospace),
+        Family::Named(name) => {
+            if name.eq_ignore_ascii_case("sans-serif")
+                || name.eq_ignore_ascii_case("system-ui")
+                || name.eq_ignore_ascii_case("ui-sans-serif")
+                || name.eq_ignore_ascii_case("-apple-system")
+            {
+                ClassifiedFamily::Generic(GenericFamily::SansSerif)
+            } else if name.eq_ignore_ascii_case("serif") || name.eq_ignore_ascii_case("ui-serif") {
+                ClassifiedFamily::Generic(GenericFamily::Serif)
+            } else if name.eq_ignore_ascii_case("monospace")
+                || name.eq_ignore_ascii_case("ui-monospace")
+            {
+                ClassifiedFamily::Generic(GenericFamily::Monospace)
+            } else {
+                ClassifiedFamily::Named(name)
+            }
+        }
+    }
+}
+
+fn default_generic_family(families: &[Family]) -> GenericFamily {
+    for family in families {
+        if let ClassifiedFamily::Generic(generic) = classify_family(family) {
+            return generic;
+        }
+    }
+    GenericFamily::SansSerif
+}
+
+fn standard14_name(family: GenericFamily, style: &Style) -> &'static str {
+    let is_bold = style.weight >= BOLD;
+    let is_italic = style.is_italic;
+    match (family, is_bold, is_italic) {
+        (GenericFamily::Monospace, false, false) => "Courier",
+        (GenericFamily::Monospace, true, false) => "Courier-Bold",
+        (GenericFamily::Monospace, false, true) => "Courier-Oblique",
+        (GenericFamily::Monospace, true, true) => "Courier-BoldOblique",
+        (GenericFamily::Serif, false, false) => "Times-Roman",
+        (GenericFamily::Serif, true, false) => "Times-Bold",
+        (GenericFamily::Serif, false, true) => "Times-Italic",
+        (GenericFamily::Serif, true, true) => "Times-BoldItalic",
+        (GenericFamily::SansSerif, false, false) => "Helvetica",
+        (GenericFamily::SansSerif, true, false) => "Helvetica-Bold",
+        (GenericFamily::SansSerif, false, true) => "Helvetica-Oblique",
+        (GenericFamily::SansSerif, true, true) => "Helvetica-BoldOblique",
+    }
 }
 
 fn query(style: &Style) -> FallbackQuery {

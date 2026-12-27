@@ -23,15 +23,15 @@ use rupdf_pdf::interactive::{
     WritePolicy, annotations, delete_annotation, make_editable, set_popup,
 };
 use rupdf_pdf::protect::{
-    AuditReport, BakeOptions, Collection, CollectionView, DeduplicateOptions, EmbedInvoiceOptions,
-    ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions, ImageSubSettings,
-    ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory, PageBox,
-    PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea, ResubsetOptions,
-    SignOptions, SignatureCheck, TrimOptions, VerifyOptions, apply_redact_annotations, attach_file,
-    audit, bake, clear_signature, deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf,
-    import_xfdf, list_attachments, poster, read_invoice, recolor, redact, remove_attachment,
-    remove_collection, resubset_fonts, rewrite_images, set_collection, set_outline, sign_document,
-    trim, verify,
+    AuditReport, BakeOptions, ByteRangeCoverage, Collection, CollectionView, DeduplicateOptions,
+    EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions,
+    ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory,
+    PageBox, PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea,
+    ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck, SignatureReport, TrimOptions,
+    VerifyOptions, apply_redact_annotations, attach_file, audit, bake, clear_signature,
+    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
+    poster, read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
+    rewrite_images, set_collection, set_outline, sign_document, trim, verify,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::write::write as write_pdf_file;
@@ -638,12 +638,7 @@ impl PDFDocument {
     #[wasm_bindgen(js_name = rearrangePages)]
     pub fn rearrange_pages(&self, order: &[u32]) -> Result<(), JsError> {
         let indices: Vec<usize> = order.iter().map(|&i| i as usize).collect();
-        let file = self.pdf_file().map_err(to_js_error)?;
-        let mut edit = Edit::new(&file);
-        edit.rearrange_pages(&indices)
-            .map_err(|e| to_js_error(e.into()))?;
-        self.commit(edit.commit(), "rearrange pages")
-            .map_err(to_js_error)
+        self.rearrange_pages_inner(&indices).map_err(to_js_error)
     }
 
     /// Serializes the PDF to a `Uint8Array` using comma-separated options (e.g., `"compress,garbage=4"`).
@@ -1818,6 +1813,18 @@ impl PDFDocument {
         self.commit(edit.commit(), "move page")
     }
 
+    /// Pure-Rust page rearrangement helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if any page index in `order` is out of range.
+    pub fn rearrange_pages_inner(&self, order: &[usize]) -> WasmResult<()> {
+        let file = self.pdf_file()?;
+        let mut edit = Edit::new(&file);
+        edit.rearrange_pages(order)?;
+        self.commit(edit.commit(), "rearrange pages")
+    }
+
     /// Pure-Rust page loader.
     ///
     /// # Errors
@@ -2396,15 +2403,20 @@ impl PDFDocument {
             location: Option<String>,
             digest_matches: bool,
             signature_valid: bool,
+            crypto_valid: bool,
+            chain_trusted: bool,
+            intact: bool,
             is_valid: bool,
             has_later_changes: bool,
+            disallowed_changes: Vec<String>,
+            warnings: Vec<String>,
         }
         let file = self.pdf_file()?;
         let reports = verify(&file, &VerifyOptions::default())?;
         let dtos: Vec<SigReportDto> = reports
             .into_iter()
             .map(|rep| {
-                let sig_valid = rep.signature_check == SignatureCheck::Valid;
+                let flags = evaluate_signature_flags(&rep);
                 SigReportDto {
                     field_name: rep.field_name,
                     subfilter: rep.subfilter,
@@ -2412,9 +2424,14 @@ impl PDFDocument {
                     reason: rep.reason,
                     location: rep.location,
                     digest_matches: rep.digest_matches,
-                    signature_valid: sig_valid,
-                    is_valid: rep.digest_matches && sig_valid,
+                    signature_valid: flags.signature_valid,
+                    crypto_valid: flags.crypto_valid,
+                    chain_trusted: flags.chain_trusted,
+                    intact: flags.intact,
+                    is_valid: flags.is_valid,
                     has_later_changes: rep.later_changes.has_changes,
+                    disallowed_changes: rep.later_changes.disallowed_reasons,
+                    warnings: rep.warnings,
                 }
             })
             .collect();
@@ -2450,9 +2467,9 @@ impl PDFDocument {
     ///
     /// # Errors
     ///
-    /// Returns [`WasmError`] on write error.
+    /// Returns [`WasmError`] on invalid save options or write error.
     pub fn save_to_bytes_inner(&self, options: &str) -> WasmResult<Vec<u8>> {
-        let opts = parse_pdf_write_options(options);
+        let opts = parse_pdf_write_options(options)?;
         let file = self.pdf_file()?;
         let bytes = write_pdf_file(&file, &opts)?;
         if let Some(history) = &mut self.state.lock().expect("document lock poisoned").history {
@@ -5479,8 +5496,13 @@ impl PDFWidget {
             is_valid: bool,
             digest_matches: bool,
             signature_valid: bool,
+            crypto_valid: bool,
+            chain_trusted: bool,
             certificate_trusted: bool,
+            intact: bool,
             has_later_changes: bool,
+            disallowed_changes: Vec<String>,
+            warnings: Vec<String>,
             signer_name: Option<String>,
             reason: Option<String>,
             location: Option<String>,
@@ -5492,8 +5514,13 @@ impl PDFWidget {
                 is_valid: false,
                 digest_matches: false,
                 signature_valid: false,
+                crypto_valid: false,
+                chain_trusted: false,
                 certificate_trusted: false,
+                intact: false,
                 has_later_changes: false,
+                disallowed_changes: Vec::new(),
+                warnings: Vec::new(),
                 signer_name: None,
                 reason: None,
                 location: None,
@@ -5504,15 +5531,19 @@ impl PDFWidget {
             .into_iter()
             .find(|r| r.field_name == field.full_name());
         if let Some(rep) = found {
-            let sig_valid = rep.signature_check == SignatureCheck::Valid;
-            let cert_ok = rep.chain.as_ref().is_some_and(|c| c.problems.is_empty());
+            let flags = evaluate_signature_flags(&rep);
             Ok(serde_json::to_string(&WidgetVerifyDto {
                 is_signed: true,
-                is_valid: rep.digest_matches && sig_valid,
+                is_valid: flags.is_valid,
                 digest_matches: rep.digest_matches,
-                signature_valid: sig_valid,
-                certificate_trusted: cert_ok,
+                signature_valid: flags.signature_valid,
+                crypto_valid: flags.crypto_valid,
+                chain_trusted: flags.chain_trusted,
+                certificate_trusted: flags.chain_trusted,
+                intact: flags.intact,
                 has_later_changes: rep.later_changes.has_changes,
+                disallowed_changes: rep.later_changes.disallowed_reasons,
+                warnings: rep.warnings,
                 signer_name: rep.signer_name,
                 reason: rep.reason,
                 location: rep.location,
@@ -5523,8 +5554,13 @@ impl PDFWidget {
                 is_valid: false,
                 digest_matches: false,
                 signature_valid: false,
+                crypto_valid: false,
+                chain_trusted: false,
                 certificate_trusted: false,
+                intact: false,
                 has_later_changes: false,
+                disallowed_changes: Vec::new(),
+                warnings: Vec::new(),
                 signer_name: None,
                 reason: None,
                 location: None,
@@ -5776,6 +5812,41 @@ impl Story {
     }
 }
 
+struct SignatureFlags {
+    signature_valid: bool,
+    crypto_valid: bool,
+    chain_trusted: bool,
+    intact: bool,
+    is_valid: bool,
+}
+
+fn evaluate_signature_flags(rep: &SignatureReport) -> SignatureFlags {
+    let signature_valid = rep.signature_check == SignatureCheck::Valid;
+    let crypto_valid = rep.digest_matches && signature_valid;
+    let coverage_ok = matches!(
+        rep.coverage,
+        ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
+    );
+    let has_disallowed_changes =
+        rep.later_changes.has_changes && !rep.later_changes.allowed_by_locks;
+    let intact = coverage_ok && !has_disallowed_changes;
+    let chain_trusted = rep.chain.as_ref().is_some_and(|chain| {
+        chain.leads_to_supplied_root()
+            && !chain
+                .revocation
+                .iter()
+                .any(|rev| matches!(rev, RevocationStatus::Revoked { .. }))
+    });
+    let is_valid = crypto_valid && chain_trusted && intact;
+    SignatureFlags {
+        signature_valid,
+        crypto_valid,
+        chain_trusted,
+        intact,
+        is_valid,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6011,5 +6082,117 @@ mod tests {
             .place_inner(Rect::new(0.0, 0.0, 400.0, 600.0))
             .expect("place");
         assert_eq!(placed.len(), 6);
+    }
+
+    #[test]
+    fn strict_encrypted_save_unknown_options_and_rearrange_work_on_host() {
+        let pdf = PDFDocument::new();
+        pdf.insert_page_inner(0, 100.0, 100.0, 0).expect("p0");
+        pdf.insert_page_inner(1, 200.0, 100.0, 0).expect("p1");
+        pdf.insert_page_inner(2, 300.0, 100.0, 0).expect("p2");
+        pdf.rearrange_pages_inner(&[2, 0, 2]).expect("rearrange");
+        assert_eq!(pdf.as_document().count_pages_inner().expect("count"), 3);
+
+        // Unknown options and invalid encryption algorithms must return an error.
+        assert!(pdf.save_to_bytes_inner("bogus-option=yes").is_err());
+        assert!(
+            pdf.save_to_bytes_inner("encrypt=rot13,user-password=pw")
+                .is_err()
+        );
+        assert!(pdf.save_to_bytes_inner("decrypt,encrypt=aes-256").is_err());
+
+        // AES-256 encryption produces a password-protected PDF.
+        let enc_bytes = pdf
+            .save_to_bytes_inner("encrypt=aes-256,user-password=secret,owner-password=owner")
+            .expect("encrypted save");
+        let mut reopened = CoreDocument::from_bytes(
+            Arc::from(enc_bytes),
+            Some("enc.pdf"),
+            &OpenOptions::default(),
+        )
+        .expect("reopen encrypted");
+        assert!(reopened.needs_password());
+        assert!(!reopened.authenticate("wrong").expect("auth wrong"));
+        assert!(reopened.authenticate("secret").expect("auth ok"));
+        assert!(!reopened.needs_password());
+        assert_eq!(reopened.page_count(), 3);
+
+        // Honest signature verification: self-signed cert must never report is_valid == true.
+        let p12 = decode_test_b64(
+            "MIIEPgIBAzCCA+gGCSqGSIb3DQEHAaCCA9kEggPVMIID0TCCASgGCSqGSIb3DQEHAaCCARkEggEVMIIBETCCAQ0GCyqGSIb3\
+             DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQcUrVD8SjqmvjX7/lDX4SaSxskqgICJxACASAw\
+             DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPpwnV+pG6C7JySXjLMOBwYEUKBwqoxQj4JTazfh0SbPHqmjSpG8xJMppScM\
+             6lfP+LYaHasqWZZXS4rEqv1nZwgZ2dxOd55SmMzqbv1Cj+osWjlodvYqMa4BoSHKllyGCWGwMT4wGQYJKoZIhvcNAQkUMQwe\
+             CgByAHUAcABkAGYwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5ODMzNzI5ODU1MDCCAqEGCSqGSIb3DQEHBqCCApIwggKOAgEA\
+             MIIChwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSdkfUW7N5qW3SEMjUqP534PUVq6gICJxAC\
+             ASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEIpqANpda77MY5Pfcx7A5ZqAggIQ+wjDVBYHQqiqH32h9peUcGTo/v6N\
+             ATa7/NnnsFbfS6MDf/NMTBivnFkH7Id+0BrPQSmgcvTZVSfkftndO2KQawotJEjS35wSOH+odBJ4onnuySHEaPVwGSB0Fhcz\
+             D/Yn2snVkWKTw8BqEp9UctA8I2iTBmgQLXlLBc6+WGKhNngLYBoBBl0LnPU7R0noLUhRvMQxRBePvgw3ybd5Hr/xx16MKfmU\
+             ztxSW0zYJ7gglpdApWCc/zbd4bcgW9kWaUXPD6atMclvB3ywneUSGTF8CiE2Xhx7y9z7Xl5fj0oEU0rtTLmBsuokw8L8Cpw3S\
+             m+sbw8H+1TWZg212ek1fhV38YJmIcUDwe0HbwCojKEuMjfd5NGkvY2Qlj9knXKxc/WPRKfUUyIElfKgGALdLgkSrluGUW/Ob\
+             lfuH+YGnE6iEGCnIH+mRPhlAHOQBRwUDTq+7I8IyE1B8pNXAkXscJodsN1GESZzjUSVl9M1yJyiJUP6qpTLZbbizRB92rONv\
+             NXwkCnNJB+Khegs7MhE5Gqh7T0GYa2ATTcK0yyG5mbbMpQa4efJ0REDWrUcH8Vi3CtgIqWOcHXapA2ZxRNAYmoIta5ouIgCI\
+             bkhcPCoo7fwIRr9SDY1+H4nTNwH3DgSZ46dr+tAZ27slE6Y4d6L/GsPdlYR+M9N+KH66fcqK/szZpM4HGQAP3s94gpJXF12P\
+             U+lME0wMTANBglghkgBZQMEAgEFAAQgpFi+m0UUdJFag66AkRtU6o4EOMFu0xD8P3vq2AhjExYEFBk1Bx7nXiHgbPsOEHwi\
+             efhV8zd5AgInEA==",
+        );
+        let sign_pdf = PDFDocument::new();
+        sign_pdf
+            .insert_page_inner(0, 200.0, 100.0, 0)
+            .expect("page");
+        sign_pdf
+            .sign_pkcs12_inner(&p12, "testpw", Some("Sig1"), Some("Check"), Some("Lab"))
+            .expect("sign");
+        let json = sign_pdf
+            .verify_signatures_json_inner()
+            .expect("verify json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("parse json");
+        let first = &parsed[0];
+        assert_eq!(first["field_name"], "Sig1");
+        assert_eq!(first["crypto_valid"], true);
+        assert_eq!(first["intact"], true);
+        assert_eq!(first["chain_trusted"], false);
+        assert_eq!(first["is_valid"], false);
+
+        // Appending a disallowed page incrementally marks intact=false and is_valid=false.
+        sign_pdf
+            .insert_page_inner(1, 200.0, 100.0, 0)
+            .expect("tamper page");
+        let tampered_bytes = sign_pdf
+            .save_to_bytes_inner("incremental")
+            .expect("inc save");
+        let tampered_doc = Document::open_inner(&tampered_bytes, Some("t.pdf")).expect("open");
+        let tampered_pdf = tampered_doc.as_pdf_inner().expect("as pdf");
+        let tampered_json = tampered_pdf
+            .verify_signatures_json_inner()
+            .expect("verify tampered");
+        let tampered_parsed: serde_json::Value =
+            serde_json::from_str(&tampered_json).expect("parse tampered");
+        assert_eq!(tampered_parsed[0]["is_valid"], false);
+        assert_eq!(tampered_parsed[0]["intact"], false);
+    }
+
+    fn decode_test_b64(input: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits: u32 = 0;
+        for b in input.bytes() {
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+                _ => panic!("invalid base64 byte {b}"),
+            };
+            buf = (buf << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((buf >> bits) & 0xFF) as u8);
+            }
+        }
+        out
     }
 }

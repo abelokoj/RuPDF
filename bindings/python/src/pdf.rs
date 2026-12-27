@@ -21,14 +21,14 @@ use rupdf_pdf::interactive::{
     PopupState, WritePolicy, annotations as list_annotations, delete_annotation, make_editable,
 };
 use rupdf_pdf::protect::{
-    BakeOptions, Collection, CollectionView, DeduplicateOptions, EmbedInvoiceOptions,
-    ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions, ImageSubSettings,
-    ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory, PageBox,
-    PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea, ResubsetOptions,
-    SignOptions, SignatureCheck, SignatureReport, TrimOptions, VerifyOptions,
-    apply_redact_annotations, attach_file, audit, bake, clear_signature, deduplicate,
-    embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments, poster,
-    read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
+    BakeOptions, ByteRangeCoverage, Certificate, Collection, CollectionView, DeduplicateOptions,
+    EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions,
+    ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory,
+    PageBox, PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea,
+    ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck, SignatureReport, TrimOptions,
+    VerifyOptions, apply_redact_annotations, attach_file, audit, bake, clear_signature,
+    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
+    poster, read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
     rewrite_images, set_collection, set_outline, sign_document, trim, verify,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
@@ -936,8 +936,65 @@ impl PySignatureReport {
     }
 
     #[getter]
-    fn is_valid(&self) -> bool {
+    fn signature_valid(&self) -> bool {
+        self.inner.signature_check == SignatureCheck::Valid
+    }
+
+    /// Returns `True` when both the message digest and cryptographic signature match the
+    /// embedded certificate (independent of certificate trust or post-signing changes).
+    #[getter]
+    fn crypto_valid(&self) -> bool {
         self.inner.digest_matches && self.inner.signature_check == SignatureCheck::Valid
+    }
+
+    /// Returns `True` when the signer's certificate chain leads cleanly to a caller-supplied
+    /// trust anchor root with no validation or revocation problems.
+    #[getter]
+    fn chain_trusted(&self) -> bool {
+        self.inner.chain.as_ref().is_some_and(|chain| {
+            chain.leads_to_supplied_root()
+                && !chain
+                    .revocation
+                    .iter()
+                    .any(|rev| matches!(rev, RevocationStatus::Revoked { .. }))
+        })
+    }
+
+    /// Returns `True` when `/ByteRange` covers the signed revision cleanly and no disallowed
+    /// post-signing modifications were appended.
+    #[getter]
+    fn intact(&self) -> bool {
+        let coverage_ok = matches!(
+            self.inner.coverage,
+            ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
+        );
+        let has_disallowed =
+            self.inner.later_changes.has_changes && !self.inner.later_changes.allowed_by_locks;
+        coverage_ok && !has_disallowed
+    }
+
+    /// Returns `True` if any incremental revision was appended after signing.
+    #[getter]
+    const fn has_later_changes(&self) -> bool {
+        self.inner.later_changes.has_changes
+    }
+
+    /// Human-readable descriptions of any post-signing changes disallowed by signature locks.
+    #[getter]
+    fn disallowed_changes(&self) -> Vec<String> {
+        self.inner.later_changes.disallowed_reasons.clone()
+    }
+
+    /// Factual verification warnings (for example missing trust roots or legacy SHA-1 digests).
+    #[getter]
+    fn warnings(&self) -> Vec<String> {
+        self.inner.warnings.clone()
+    }
+
+    /// Returns `True` ONLY when `crypto_valid`, `chain_trusted`, and `intact` are all `True`.
+    #[getter]
+    fn is_valid(&self) -> bool {
+        self.crypto_valid() && self.chain_trusted() && self.intact()
     }
 
     fn __bool__(&self) -> bool {
@@ -946,9 +1003,12 @@ impl PySignatureReport {
 
     fn __repr__(&self) -> String {
         format!(
-            "SignatureReport(field={:?}, valid={})",
+            "SignatureReport(field={:?}, valid={}, crypto_valid={}, chain_trusted={}, intact={})",
             self.inner.field_name,
-            self.is_valid()
+            self.is_valid(),
+            self.crypto_valid(),
+            self.chain_trusted(),
+            self.intact()
         )
     }
 }
@@ -1594,6 +1654,17 @@ impl PyPdfDocument {
         Ok(())
     }
 
+    /// Rearranges pages according to the 0-based page index sequence `order`.
+    ///
+    /// Pages omitted from `order` are deleted; pages listed more than once are duplicated.
+    fn rearrange_pages(&self, order: Vec<usize>) -> PyResult<()> {
+        let mut guard = self.history.lock().expect("history lock poisoned");
+        let mut edit = guard.begin();
+        edit.rearrange_pages(&order).map_err(map_syntax_err)?;
+        guard.push("rearrange pages", edit.commit());
+        Ok(())
+    }
+
     /// Merges all pages from `source` (`PdfDocument` or `Document`) into `self` at `at` (default
     /// end), deduplicating shared resources.
     #[pyo3(signature = (source, *, at = None))]
@@ -1877,10 +1948,26 @@ impl PyPdfDocument {
     }
 
     /// Verifies all digital signatures in this PDF (releases the GIL).
-    fn verify_signatures(&self, py: Python<'_>) -> PyResult<Vec<PySignatureReport>> {
+    ///
+    /// Optionally accepts `trusted_roots` (DER- or PEM-encoded trust-anchor root certificates).
+    /// Without matching trusted roots, `SignatureReport.chain_trusted` and
+    /// `SignatureReport.is_valid` are always `False`.
+    #[pyo3(signature = (*, trusted_roots = None))]
+    fn verify_signatures(
+        &self,
+        py: Python<'_>,
+        trusted_roots: Option<Vec<Vec<u8>>>,
+    ) -> PyResult<Vec<PySignatureReport>> {
         let file = self.current_file();
+        let mut opts = VerifyOptions::default();
+        if let Some(roots) = trusted_roots {
+            for raw in roots {
+                let cert = Certificate::from_bytes(&raw).map_err(map_protect_err)?;
+                opts.roots.push(cert);
+            }
+        }
         let reports = py
-            .allow_threads(move || verify(&file, &VerifyOptions::default()))
+            .allow_threads(move || verify(&file, &opts))
             .map_err(map_protect_err)?;
         Ok(reports
             .into_iter()
@@ -2476,7 +2563,19 @@ impl PyPdfDocument {
     // =========================================================================
 
     /// Saves this PDF to `path` (releases the GIL).
-    #[pyo3(signature = (path, incremental = false, garbage = 0, compress = true))]
+    #[pyo3(signature = (
+        path,
+        incremental = false,
+        garbage = 0,
+        compress = true,
+        *,
+        encrypt = None,
+        user_password = None,
+        owner_password = None,
+        permissions = None,
+        decrypt = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn save(
         &self,
         py: Python<'_>,
@@ -2484,24 +2583,63 @@ impl PyPdfDocument {
         incremental: bool,
         garbage: u8,
         compress: bool,
+        encrypt: Option<&str>,
+        user_password: Option<&str>,
+        owner_password: Option<&str>,
+        permissions: Option<i32>,
+        decrypt: bool,
     ) -> PyResult<()> {
         let file = self.current_file();
-        let opts = make_write_options(incremental, garbage, compress);
+        let opts = make_write_options(
+            incremental,
+            garbage,
+            compress,
+            encrypt,
+            user_password,
+            owner_password,
+            permissions,
+            decrypt,
+        )?;
         py.allow_threads(move || save_pdf(&file, path, &opts))
             .map_err(map_syntax_err)
     }
 
     /// Serializes this PDF into `bytes` (releases the GIL).
-    #[pyo3(signature = (incremental = false, garbage = 0, compress = true))]
+    #[pyo3(signature = (
+        incremental = false,
+        garbage = 0,
+        compress = true,
+        *,
+        encrypt = None,
+        user_password = None,
+        owner_password = None,
+        permissions = None,
+        decrypt = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn tobytes<'py>(
         &self,
         py: Python<'py>,
         incremental: bool,
         garbage: u8,
         compress: bool,
+        encrypt: Option<&str>,
+        user_password: Option<&str>,
+        owner_password: Option<&str>,
+        permissions: Option<i32>,
+        decrypt: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let file = self.current_file();
-        let opts = make_write_options(incremental, garbage, compress);
+        let opts = make_write_options(
+            incremental,
+            garbage,
+            compress,
+            encrypt,
+            user_password,
+            owner_password,
+            permissions,
+            decrypt,
+        )?;
         let bytes = py
             .allow_threads(move || write_pdf(&file, &opts))
             .map_err(map_syntax_err)?;

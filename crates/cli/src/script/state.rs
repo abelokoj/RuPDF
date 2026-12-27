@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use rupdf_color::ColorSpace;
 use rupdf_core::{Limits, Matrix, Point, Quad, Rect};
@@ -15,6 +15,7 @@ use rupdf_pdf::syntax::{Dict, Object as PdfObject, PdfString};
 use rupdf_render::AntiAliasing;
 use serde_json::{Map, Value as JsonValue};
 
+use crate::output_fmt::build_font_library;
 use crate::script::draw::JsStrokeState;
 use crate::script::geometry::{JsBuffer, JsColorSpace, JsMatrix, JsQuad, JsRect};
 use crate::script::pdf::JsPdfObject;
@@ -37,9 +38,11 @@ pub(crate) struct ScriptState {
     pub(crate) file_access: FileAccess,
     pub(crate) base_dir: Option<PathBuf>,
     pub(crate) stdout: String,
+    pub(crate) stdout_tx: Option<mpsc::Sender<String>>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) limits: Limits,
     pub(crate) font_library: Arc<FontLibrary>,
+    pub(crate) cmap_dirs: Vec<PathBuf>,
     pub(crate) icc_enabled: bool,
     pub(crate) graphics_aa: AntiAliasing,
     pub(crate) text_aa: AntiAliasing,
@@ -54,19 +57,59 @@ impl ScriptState {
         file_access: FileAccess,
         base_dir: Option<PathBuf>,
         limits: Limits,
+        font_dirs: &[PathBuf],
+        cmap_dirs: Vec<PathBuf>,
+        stdout_tx: Option<mpsc::Sender<String>>,
     ) -> SharedScriptState {
+        let font_library = if font_dirs.is_empty() {
+            Arc::new(FontLibrary::bundled().with_system_fonts())
+        } else {
+            build_font_library(font_dirs)
+                .unwrap_or_else(|_| Arc::new(FontLibrary::bundled().with_system_fonts()))
+        };
         Rc::new(RefCell::new(Self {
             file_access,
             base_dir,
             stdout: String::new(),
+            stdout_tx,
             exit_code: None,
             limits,
-            font_library: Arc::new(FontLibrary::new().with_system_fonts()),
+            font_library,
+            cmap_dirs,
             icc_enabled: true,
             graphics_aa: AntiAliasing::Full,
             text_aa: AntiAliasing::Full,
             load_font_callback: None,
         }))
+    }
+
+    pub(crate) fn write_stdout(&mut self, text: &str) {
+        self.stdout.push_str(text);
+        if let Some(tx) = &self.stdout_tx {
+            let _ = tx.send(text.to_owned());
+        }
+    }
+
+    pub(crate) fn open_options(&self) -> rupdf::OpenOptions {
+        let mut opts = rupdf::OpenOptions::default().with_fonts(Arc::clone(&self.font_library));
+        opts.limits = self.limits;
+        if !self.cmap_dirs.is_empty() {
+            opts.cmaps = Some(Arc::new(crate::output_fmt::DirCMapSource::new(
+                self.cmap_dirs.clone(),
+            )));
+        }
+        opts
+    }
+
+    pub(crate) fn loader_options(&self) -> rupdf_pdf::resource::LoaderOptions {
+        let mut opts = rupdf_pdf::resource::LoaderOptions::default();
+        opts.fonts = Arc::clone(&self.font_library);
+        if !self.cmap_dirs.is_empty() {
+            opts.cmaps = Arc::new(crate::output_fmt::DirCMapSource::new(
+                self.cmap_dirs.clone(),
+            ));
+        }
+        opts
     }
 
     /// Validates and resolves `path` against the active [`FileAccess`] policy.

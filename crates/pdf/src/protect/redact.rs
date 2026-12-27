@@ -20,7 +20,8 @@ use super::metadata::{read_metadata, set_metadata};
 use super::read;
 use crate::content::{
     ContentError, ContentFilter, FilterContext, GlyphPainting, Operation, OperationParser,
-    PaintTarget, PathPainting, Properties, ResourceKind, Step, TextItem, TextState, rewrite_pages,
+    PaintTarget, PathPainting, Properties, ResourceKind, Step, StreamKind, TextItem, TextState,
+    rewrite_pages_tracking,
 };
 use crate::resource::{Loader, PdfFont};
 use crate::syntax::write::{Garbage, WriteMode, WriteOptions, write};
@@ -268,6 +269,9 @@ pub struct RedactionReport {
     /// text-redacted (for example when `scrub_attachments` is disabled, or binary/embedded PDF
     /// payloads that require separate inspection).
     pub uninspected_attachments: Vec<String>,
+    /// Non-fatal warnings recorded during redaction (for example when an original image remains
+    /// drawn by an unredacted page and therefore cannot be physically purged).
+    pub warnings: Vec<String>,
 }
 
 /// Redacts all `areas` from `file`, performs a full rewrite without earlier revisions, and
@@ -313,6 +317,9 @@ pub fn redact(
     }
 
     // 1. Rewrite each affected page's content streams, forms, patterns, and appearances.
+    let mut replaced_image_refs: HashSet<ObjRef> = HashSet::new();
+    let mut replaced_form_refs: HashSet<ObjRef> = HashSet::new();
+    let mut replaced_prop_refs: HashSet<ObjRef> = HashSet::new();
     for (&page_index, page_areas) in &by_page {
         cancel.check()?;
         let quads: Vec<Quad> = page_areas
@@ -329,7 +336,13 @@ pub fn redact(
             .map(|p| p.geometry(edit.file()).bounds())
             .unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
         let mut filter = PageRedactor::new(quads, page_bounds, options);
-        rewrite_pages(&mut edit, loader, &[page_index], &mut filter, cancel)?;
+        let replaced_streams =
+            rewrite_pages_tracking(&mut edit, loader, &[page_index], &mut filter, cancel)?;
+        for (orig_id, _new_id) in replaced_streams {
+            replaced_form_refs.insert(orig_id);
+        }
+        replaced_image_refs.extend(filter.replaced_images.iter().copied());
+        replaced_prop_refs.extend(filter.replaced_properties.iter().copied());
         filter.merge_into(&mut report, &mut unredacted_page_text);
     }
 
@@ -350,6 +363,49 @@ pub fn redact(
         draw_overlays(&mut edit, page_index, page_areas, options)?;
     }
 
+    // 2b. Purge replaced/removed image, Form XObject, and /Properties objects from any shared
+    // indirect /Resources or inherited /Pages /Resources when no page still draws them.
+    let mut purgeable_images: HashSet<ObjRef> = HashSet::new();
+    let mut purgeable_all: HashSet<ObjRef> = HashSet::new();
+    if !replaced_image_refs.is_empty()
+        || !replaced_form_refs.is_empty()
+        || !replaced_prop_refs.is_empty()
+    {
+        let (drawn_on_redacted, drawn_on_unredacted) =
+            collect_drawn_resource_refs(edit.file(), &by_page);
+        let mut sorted_images: Vec<ObjRef> = replaced_image_refs.iter().copied().collect();
+        sorted_images.sort_by_key(|id| (id.number, id.generation));
+        for id in sorted_images {
+            if drawn_on_unredacted.contains(&id) {
+                report.warnings.push(format!(
+                    "original image object {} is still drawn by an unredacted page and remains in the file",
+                    id.number
+                ));
+            } else if drawn_on_redacted.contains(&id) {
+                report.warnings.push(format!(
+                    "original image object {} is still drawn outside the redacted area and remains in the file",
+                    id.number
+                ));
+            } else {
+                purgeable_images.insert(id);
+                purgeable_all.insert(id);
+            }
+        }
+        for id in &replaced_form_refs {
+            if !drawn_on_unredacted.contains(id) && !drawn_on_redacted.contains(id) {
+                purgeable_all.insert(*id);
+            }
+        }
+        for id in &replaced_prop_refs {
+            if !drawn_on_unredacted.contains(id) && !drawn_on_redacted.contains(id) {
+                purgeable_all.insert(*id);
+            }
+        }
+        if !purgeable_all.is_empty() {
+            purge_unused_resource_refs(&mut edit, &purgeable_all);
+        }
+    }
+
     if !by_page.is_empty() {
         // Also strip catalog `/PieceInfo` so application private data cannot retain pre-redaction
         // page state.
@@ -359,6 +415,8 @@ pub fn redact(
     }
 
     // Collect terms to scrub from structure, metadata, outlines, form values, and attachments.
+    // Avoid auto-collecting very short fragments (fewer than 4 characters, such as "in") that
+    // would damage unrelated titles and bookmarks; always include caller-supplied extra_terms.
     let mut scrub_terms: Vec<String> = Vec::new();
     let mut strict_terms: Vec<String> = Vec::new();
     for term in &options.extra_terms {
@@ -375,7 +433,7 @@ pub fn redact(
     let folded_kept = fold_for_search(&unredacted_page_text);
     for run in &report.removed_text {
         let trimmed = run.trim();
-        if trimmed.chars().count() >= 2 && !scrub_terms.iter().any(|t| t == trimmed) {
+        if trimmed.chars().count() >= 4 && !scrub_terms.iter().any(|t| t == trimmed) {
             scrub_terms.push(trimmed.to_owned());
             let folded_run = fold_for_search(trimmed);
             let needle = folded_run.as_str().trim();
@@ -390,7 +448,7 @@ pub fn redact(
         report.scrubbed_structure_entries += scrub_structure_tree(&mut edit, &scrub_terms);
     }
 
-    // 4. Scrub metadata (/Info, XMP, and page /Metadata), outlines, and form field values.
+    // 4. Scrub metadata (/Info, XMP, page/image /Metadata), outlines, form fields, and JS.
     if options.scrub_metadata && !scrub_terms.is_empty() {
         report.scrubbed_metadata_entries += scrub_metadata_and_navigation(&mut edit, &scrub_terms);
     }
@@ -403,6 +461,17 @@ pub fn redact(
 
     // 6. Full clean rewrite without any earlier incremental revisions or unreachable objects.
     let committed = edit.commit();
+    if options.verify_removed && !purgeable_images.is_empty() {
+        let reachable: HashSet<ObjRef> = reachable_object_ids(&committed).into_iter().collect();
+        for id in &purgeable_images {
+            if reachable.contains(id) {
+                return Err(ProtectError::TextRemains(format!(
+                    "original redacted image object {} remains reachable",
+                    id.number
+                )));
+            }
+        }
+    }
     let rewritten_bytes = write(
         &committed,
         &WriteOptions {
@@ -614,7 +683,7 @@ pub fn verify_text_absent(
         }
     }
 
-    // 2. Form fields.
+    // 2. Form fields (values, default values, choice /Opt arrays).
     for field in read_fields(file) {
         cancel.check()?;
         if let Some(text) = file
@@ -627,11 +696,18 @@ pub fn verify_text_absent(
         if let Some(text) = read::text(file, &field.dict, "DV") {
             check_str(&format!("form field {} default value", field.name), &text)?;
         }
+        for opt_text in choice_opt_texts(file, &field.dict) {
+            check_str(&format!("form field {} /Opt", field.name), &opt_text)?;
+        }
     }
 
-    // 3. Info dictionary & XMP metadata.
+    // 3. Info dictionary (excluding CreationDate/ModDate), XMP metadata (parsed values),
+    // page/image /Metadata, and document JavaScript.
     if let Object::Dict(info) = file.get(file.trailer(), "Info") {
         for (key, value) in info.iter() {
+            if *key == "CreationDate" || *key == "ModDate" {
+                continue;
+            }
             if let Some(text) = file.resolve(value).as_string().map(PdfString::to_text) {
                 check_str(&format!("/Info /{key}"), &text)?;
             }
@@ -640,7 +716,22 @@ pub fn verify_text_absent(
     if let Object::Stream(xmp) = file.get(&file.root(), "Metadata") {
         let data = file.stream_bytes(&xmp).data;
         let text = String::from_utf8_lossy(&data);
-        check_str("XMP metadata", &text)?;
+        check_str("XMP metadata", &extract_xmp_text_values(&text))?;
+    }
+    for page_index in 0..file.page_count() {
+        if let Ok(page) = file.page(page_index)
+            && let Object::Stream(xmp) = file.get(page.dict(), "Metadata")
+        {
+            let data = file.stream_bytes(&xmp).data;
+            let text = String::from_utf8_lossy(&data);
+            check_str(
+                &format!("page {} /Metadata", page_index + 1),
+                &extract_xmp_text_values(&text),
+            )?;
+        }
+    }
+    for (place, js_text) in collect_document_javascript(file) {
+        check_str(&place, &js_text)?;
     }
 
     // 4. Outlines (bookmarks).
@@ -674,13 +765,23 @@ pub fn verify_text_absent(
         }
     }
 
-    // 7. Live reachable auxiliary text/XML streams (such as /XFA packets or JavaScript streams)
-    // and garbage-collected / raw file string & dead-revision inspection.
+    // 7. Live reachable auxiliary text/XML streams (such as /XFA packets, image /Metadata, or
+    // JavaScript streams) and garbage-collected / raw file string & dead-revision inspection.
     for id in reachable_object_ids(file) {
         cancel.check()?;
         if let Object::Stream(stream) = file.object(id) {
             let subtype = read::name(file, &stream.dict, "Subtype");
             let obj_type = read::name(file, &stream.dict, "Type");
+            if subtype.as_deref() == Some("Image")
+                && let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata")
+            {
+                let data = file.stream_bytes(&img_xmp).data;
+                let text = String::from_utf8_lossy(&data);
+                check_str(
+                    &format!("image {} /Metadata", id.number),
+                    &extract_xmp_text_values(&text),
+                )?;
+            }
             if matches!(obj_type.as_deref(), Some("XRef" | "ObjStm" | "Metadata"))
                 || matches!(
                     subtype.as_deref(),
@@ -693,13 +794,16 @@ pub fn verify_text_absent(
                 continue;
             }
             let decoded = file.stream_bytes(&stream);
-            // If it begins like XML/HTML (e.g. XFA packet), inspect its UTF-8 text; otherwise
-            // inspect any PDF string literals inside it.
+            // If it begins like XML/HTML (e.g. XFA packet), inspect its extracted text values;
+            // otherwise inspect any PDF string literals inside it.
             let trimmed_bytes = trim_ascii_ws(&decoded.data);
             if trimmed_bytes.starts_with(b"<")
                 && let Ok(xml_text) = std::str::from_utf8(&decoded.data)
             {
-                check_str(&format!("stream object {}", id.number), xml_text)?;
+                check_str(
+                    &format!("stream object {}", id.number),
+                    &extract_xmp_text_values(xml_text),
+                )?;
             } else {
                 scan_pdf_strings_in_bytes(
                     &decoded.data,
@@ -763,7 +867,7 @@ fn verify_non_page_places_absent(
         let folded = fold_for_search(text);
         let haystack = folded.as_str();
         for term in &folded_terms {
-            if haystack.contains(term.as_str()) {
+            if contains_whole_word(haystack, term.as_str()) {
                 return Err(ProtectError::TextRemains(format!("{place} ({term})")));
             }
         }
@@ -782,9 +886,15 @@ fn verify_non_page_places_absent(
             if let Some(text) = read::text(file, &field.dict, "DV") {
                 check_str(&format!("form field {} default value", field.name), &text)?;
             }
+            for opt_text in choice_opt_texts(file, &field.dict) {
+                check_str(&format!("form field {} /Opt", field.name), &opt_text)?;
+            }
         }
         if let Object::Dict(info) = file.get(file.trailer(), "Info") {
             for (key, value) in info.iter() {
+                if *key == "CreationDate" || *key == "ModDate" {
+                    continue;
+                }
                 if let Some(text) = file.resolve(value).as_string().map(PdfString::to_text) {
                     check_str(&format!("/Info /{key}"), &text)?;
                 }
@@ -792,7 +902,36 @@ fn verify_non_page_places_absent(
         }
         if let Object::Stream(xmp) = file.get(&file.root(), "Metadata") {
             let data = file.stream_bytes(&xmp).data;
-            check_str("XMP metadata", &String::from_utf8_lossy(&data))?;
+            let text = String::from_utf8_lossy(&data);
+            check_str("XMP metadata", &extract_xmp_text_values(&text))?;
+        }
+        for page_index in 0..file.page_count() {
+            if let Ok(page) = file.page(page_index)
+                && let Object::Stream(xmp) = file.get(page.dict(), "Metadata")
+            {
+                let data = file.stream_bytes(&xmp).data;
+                let text = String::from_utf8_lossy(&data);
+                check_str(
+                    &format!("page {} /Metadata", page_index + 1),
+                    &extract_xmp_text_values(&text),
+                )?;
+            }
+        }
+        for id in reachable_object_ids(file) {
+            if let Object::Stream(stream) = file.object(id)
+                && read::name(file, &stream.dict, "Subtype").as_deref() == Some("Image")
+                && let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata")
+            {
+                let data = file.stream_bytes(&img_xmp).data;
+                let text = String::from_utf8_lossy(&data);
+                check_str(
+                    &format!("image {} /Metadata", id.number),
+                    &extract_xmp_text_values(&text),
+                )?;
+            }
+        }
+        for (place, js_text) in collect_document_javascript(file) {
+            check_str(&place, &js_text)?;
         }
         let outlines = file.get(&file.root(), "Outlines");
         if let Some(dict) = outlines.as_dict() {
@@ -899,6 +1038,10 @@ fn verify_areas_clear(
                 });
             }
             Ok(Step::Keep)
+        }
+
+        fn enters(&self, kind: StreamKind) -> bool {
+            kind != StreamKind::Glyph
         }
 
         fn needs_position(&self) -> bool {
@@ -1014,6 +1157,7 @@ fn scan_raw_pdf_bytes(
     let mut prev_int2: Option<i64> = None;
     let mut last_dict_flate = false;
     let mut in_dict_depth = 0_usize;
+    let mut last_dict_key: Option<String> = None;
     let mut joined_strings = String::new();
 
     loop {
@@ -1024,25 +1168,35 @@ fn scan_raw_pdf_bytes(
             Token::Int(n) => {
                 prev_int1 = prev_int2;
                 prev_int2 = Some(n);
+                last_dict_key = None;
             }
             Token::DictOpen => {
                 if in_dict_depth == 0 {
                     last_dict_flate = false;
                 }
                 in_dict_depth += 1;
+                last_dict_key = None;
             }
             Token::DictClose => {
                 in_dict_depth = in_dict_depth.saturating_sub(1);
+                last_dict_key = None;
             }
             Token::Name(name) => {
-                if in_dict_depth > 0 && name == "FlateDecode" {
-                    last_dict_flate = true;
+                if in_dict_depth > 0 {
+                    if name == "FlateDecode" {
+                        last_dict_flate = true;
+                    }
+                    last_dict_key = Some(name.to_text().into_owned());
                 }
             }
             Token::String(s) => {
                 prev_int1 = None;
                 prev_int2 = None;
-                let skip = current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
+                let skip_date =
+                    matches!(last_dict_key.as_deref(), Some("CreationDate" | "ModDate"));
+                last_dict_key = None;
+                let skip =
+                    skip_date || current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
                 if !skip {
                     let text = s.to_text();
                     check_str("raw file bytes", &text)?;
@@ -1138,7 +1292,7 @@ fn scan_pdf_strings_in_bytes(
         && trimmed.starts_with(b"<")
         && let Ok(xml) = std::str::from_utf8(data)
     {
-        return check_str(place, xml);
+        return check_str(place, &extract_xmp_text_values(xml));
     }
     // Only lex streams that look like printable ASCII / PDF content rather than binary font/image data.
     if data
@@ -1254,6 +1408,8 @@ struct PageRedactor<'a> {
     removed_images: usize,
     removed_paths: usize,
     scrubbed_marked: usize,
+    replaced_images: HashSet<ObjRef>,
+    replaced_properties: HashSet<ObjRef>,
 }
 
 impl<'a> PageRedactor<'a> {
@@ -1274,6 +1430,8 @@ impl<'a> PageRedactor<'a> {
             removed_images: 0,
             removed_paths: 0,
             scrubbed_marked: 0,
+            replaced_images: HashSet::new(),
+            replaced_properties: HashSet::new(),
         }
     }
 
@@ -1543,6 +1701,7 @@ impl<'a> PageRedactor<'a> {
 
     fn redact_image(
         &mut self,
+        listed: Option<&Object>,
         stream: &Arc<Stream>,
         is_inline: bool,
         context: &mut FilterContext<'_>,
@@ -1559,6 +1718,7 @@ impl<'a> PageRedactor<'a> {
         match self.options.images {
             RedactImageMode::Keep => Ok(Step::Keep),
             RedactImageMode::Remove => {
+                record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
                 self.removed_images += 1;
                 Ok(Step::Drop)
             }
@@ -1566,6 +1726,7 @@ impl<'a> PageRedactor<'a> {
                 if context.state().fill_alpha <= 0.0 {
                     Ok(Step::Keep)
                 } else {
+                    record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
                     self.removed_images += 1;
                     Ok(Step::Drop)
                 }
@@ -1573,29 +1734,41 @@ impl<'a> PageRedactor<'a> {
             RedactImageMode::BlankPixels => {
                 // If completely covered by one redaction quad, simply drop the image draw call.
                 if self.covered_by_area(img_bounds) {
+                    record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
                     self.removed_images += 1;
                     return Ok(Step::Drop);
                 }
                 let Ok(image) = context.loader().image(stream, &context.resources()) else {
+                    record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
                     self.removed_images += 1;
                     return Ok(Step::Drop);
                 };
-                let Some(blanked) = blank_image_pixels(stream, &image, ctm, &self.quads, context)?
-                else {
-                    return Ok(Step::Keep);
-                };
-                self.blanked_images += 1;
-                if is_inline
-                    && !blanked.dict.contains_key("SMask")
-                    && !blanked.dict.contains_key("Mask")
-                {
-                    Ok(Step::Replace(vec![Operation::InlineImage(Arc::new(
-                        blanked,
-                    ))]))
-                } else {
-                    let obj = context.add_object(blanked);
-                    let name = context.add_resource(ResourceKind::XObject, obj);
-                    Ok(Step::Replace(vec![Operation::XObject(name)]))
+                match blank_image_pixels(stream, &image, ctm, &self.quads, context) {
+                    Ok(Some(blanked)) => {
+                        record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                        self.blanked_images += 1;
+                        if is_inline
+                            && !blanked.dict.contains_key("SMask")
+                            && !blanked.dict.contains_key("Mask")
+                        {
+                            Ok(Step::Replace(vec![Operation::InlineImage(Arc::new(
+                                blanked,
+                            ))]))
+                        } else {
+                            let obj = context.add_object(blanked);
+                            let name = context.add_resource(ResourceKind::XObject, obj);
+                            Ok(Step::Replace(vec![Operation::XObject(name)]))
+                        }
+                    }
+                    Ok(None) => Ok(Step::Keep),
+                    Err(ContentError::Cancelled) => Err(ContentError::Cancelled),
+                    Err(_) => {
+                        // Decoding a covered image failed; remove the image draw invocation
+                        // rather than aborting the whole redaction.
+                        record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                        self.removed_images += 1;
+                        Ok(Step::Drop)
+                    }
                 }
             }
         }
@@ -1603,11 +1776,20 @@ impl<'a> PageRedactor<'a> {
 }
 
 impl ContentFilter for PageRedactor<'_> {
+    fn enters(&self, kind: StreamKind) -> bool {
+        // Type 3 glyph programs execute in glyph em space, not page space; text redaction already
+        // removes covered Type 3 glyph invocations at the text-show operator level.
+        kind != StreamKind::Glyph
+    }
+
     fn operation(
         &mut self,
         operation: &Operation,
         context: &mut FilterContext<'_>,
     ) -> Result<Step, ContentError> {
+        if context.kind() == StreamKind::Glyph {
+            return Ok(Step::Keep);
+        }
         let depth = context.depth();
 
         // Track q / Q graphics state stack for active clip bounds used by `sh` shading redaction.
@@ -1705,12 +1887,12 @@ impl ContentFilter for PageRedactor<'_> {
                     if let Object::Stream(stream) = file.resolve(&listed)
                         && read::name(file, &stream.dict, "Subtype").as_deref() == Some("Image")
                     {
-                        return self.redact_image(&stream, false, context);
+                        return self.redact_image(Some(&listed), &stream, false, context);
                     }
                 }
             }
             Operation::InlineImage(stream) => {
-                return self.redact_image(stream, true, context);
+                return self.redact_image(None, stream, true, context);
             }
             Operation::Shading(name) if self.options.graphics != RedactGraphicsMode::Keep => {
                 let ctm = context.state().ctm;
@@ -1769,6 +1951,9 @@ impl ContentFilter for PageRedactor<'_> {
                             || dict.contains_key("Alt")
                             || dict.contains_key("E"))
                     {
+                        if let Some(prop_ref) = prop_obj.as_reference() {
+                            self.replaced_properties.insert(prop_ref);
+                        }
                         let mut cleaned = Dict::clone(dict);
                         cleaned.remove("ActualText");
                         cleaned.remove("Alt");
@@ -2317,6 +2502,11 @@ fn blank_image_pixels(
     dict.set("Subtype", Object::name("Image"));
     dict.set("Width", raster.width);
     dict.set("Height", raster.height);
+    for key in ["OC", "Intent", "Interpolate"] {
+        if let Some(val) = orig_stream.dict.get(key) {
+            dict.set(key, val.clone());
+        }
+    }
     if is_stencil {
         // ISO 32000-2 table 89 requires 1-bit samples for /ImageMask true.
         // With /Decode [1 0], bit 1 paints (original sample >= 128) and bit 0 is transparent.
@@ -2454,10 +2644,22 @@ fn remove_overlapping_annotations(
             });
         if rect_overlaps || quad_overlaps {
             removed += 1;
-            if let Some(parent_id) = dict.get("Parent").and_then(Object::as_reference) {
+            let subtype = read::name(&file, dict, "Subtype");
+            if subtype.as_deref() == Some("Widget")
+                && let Some(parent_id) = dict.get("Parent").and_then(Object::as_reference)
+            {
                 parent_field_ids.insert(parent_id.number);
             }
             if let Some(id) = item.as_reference() {
+                if subtype.as_deref() == Some("Popup")
+                    && let Some(parent_id) = dict.get("Parent").and_then(Object::as_reference)
+                {
+                    let _ = edit.update_dict(parent_id, |parent_dict| {
+                        if parent_dict.get("Popup").and_then(Object::as_reference) == Some(id) {
+                            parent_dict.remove("Popup");
+                        }
+                    });
+                }
                 removed_ids.insert(id.number);
                 edit.delete(id);
             }
@@ -2790,13 +2992,55 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
         let updated = set_metadata(edit.file(), &meta);
         *edit = Edit::new(&updated);
     } else if let Object::Stream(xmp) = edit.file().get(&edit.file().root(), "Metadata") {
-        // Also check raw XMP XML in case it had custom tags outside standard fields.
+        // Also check extracted XMP text values in case of custom tags outside standard fields.
         let data = edit.file().stream_bytes(&xmp).data;
         let text = String::from_utf8_lossy(&data);
-        if contains_any_term(&text, terms) {
+        if contains_any_term(&extract_xmp_text_values(&text), terms) {
             let updated = set_metadata(edit.file(), &meta);
             *edit = Edit::new(&updated);
             count += 1;
+        }
+    }
+
+    // 1b. Page-level and image-level `/Metadata` streams.
+    let snap = edit.file().clone();
+    for page_index in 0..snap.page_count() {
+        let Ok(page) = snap.page(page_index) else {
+            continue;
+        };
+        let Some(page_id) = page.id() else {
+            continue;
+        };
+        if let Object::Stream(xmp) = snap.get(page.dict(), "Metadata") {
+            let data = snap.stream_bytes(&xmp).data;
+            let text = String::from_utf8_lossy(&data);
+            if contains_any_term(&extract_xmp_text_values(&text), terms) {
+                if let Some(meta_ref) = page.dict().get("Metadata").and_then(Object::as_reference) {
+                    edit.delete(meta_ref);
+                }
+                let _ = edit.update_dict(page_id, |d| {
+                    d.remove("Metadata");
+                });
+                count += 1;
+            }
+        }
+    }
+    for id in reachable_object_ids(&snap) {
+        if let Object::Stream(stream) = snap.object(id)
+            && read::name(&snap, &stream.dict, "Subtype").as_deref() == Some("Image")
+            && let Object::Stream(xmp) = snap.get(&stream.dict, "Metadata")
+        {
+            let data = snap.stream_bytes(&xmp).data;
+            let text = String::from_utf8_lossy(&data);
+            if contains_any_term(&extract_xmp_text_values(&text), terms) {
+                if let Some(meta_ref) = stream.dict.get("Metadata").and_then(Object::as_reference) {
+                    edit.delete(meta_ref);
+                }
+                let mut updated = Stream::clone(&stream);
+                updated.dict.remove("Metadata");
+                edit.set(id, updated);
+                count += 1;
+            }
         }
     }
 
@@ -2807,7 +3051,7 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
         scrub_outline_node(edit, outline_ref, terms, &mut seen, &mut count);
     }
 
-    // 3. Form field values (/V, /DV, /RV, /TU) and /AcroForm /XFA.
+    // 3. Form field values (/V, /DV, /RV, /TU, choice /Opt), widget /Kids /AP, and /AcroForm /XFA.
     let mut scrubbed_any_field = false;
     let fields = read_fields(edit.file());
     for field in fields {
@@ -2825,8 +3069,15 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
             read::text(&file, &field.dict, "RV").is_some_and(|s| contains_any_term(&s, terms));
         let tu_hit =
             read::text(&file, &field.dict, "TU").is_some_and(|s| contains_any_term(&s, terms));
-        if val_hit || dv_hit || rv_hit || tu_hit {
+        let filtered_opt = scrub_choice_opt(&file, &field.dict, terms);
+        let opt_hit = filtered_opt.is_some();
+        if val_hit || dv_hit || rv_hit || tu_hit || opt_hit {
             scrubbed_any_field = true;
+            let kids = if val_hit {
+                read::array(&file, &field.dict, "Kids")
+            } else {
+                Vec::new()
+            };
             let _ = edit.update_dict(field_id, |dict| {
                 if val_hit {
                     dict.remove("V");
@@ -2845,11 +3096,29 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
                     dict.remove("TU");
                     count += 1;
                 }
+                if let Some(new_opt) = filtered_opt {
+                    if new_opt.is_empty() {
+                        dict.remove("Opt");
+                    } else {
+                        dict.set("Opt", new_opt);
+                    }
+                    count += 1;
+                }
             });
+            for kid in kids {
+                if let Some(kid_id) = kid.as_reference() {
+                    let _ = edit.update_dict(kid_id, |d| {
+                        d.remove("AP");
+                    });
+                }
+            }
         }
     }
 
-    // Check or strip `/AcroForm /XFA` if any field was scrubbed or XFA contains a redacted term.
+    // 4. Document-level JavaScript (`/OpenAction` and `/Names /JavaScript`).
+    count += scrub_javascript_entries(edit, terms);
+
+    // 5. Check or strip `/AcroForm /XFA` if any field was scrubbed or XFA contains a redacted term.
     let snap = edit.file().clone();
     let root = snap.root();
     let mut acro = read::dict(&snap, &root, "AcroForm");
@@ -2889,30 +3158,35 @@ fn xfa_contains_terms(file: &File, acro: &Dict, terms: &[String]) -> bool {
 
 fn scrub_outline_node(
     edit: &mut Edit,
-    id: ObjRef,
+    root_id: ObjRef,
     terms: &[String],
     seen: &mut HashSet<u32>,
     count: &mut usize,
 ) {
-    if !seen.insert(id.number) {
-        return;
-    }
-    let file = edit.file().clone();
-    let obj = file.object(id);
-    let Some(dict) = obj.as_dict() else {
-        return;
-    };
-    if let Some(title) = read::text(&file, dict, "Title")
-        && contains_any_term(&title, terms)
-    {
-        let _ = edit.update_dict(id, |d| d.set("Title", PdfString::from_text("[Redacted]")));
-        *count += 1;
-    }
-    if let Some(first) = dict.get("First").and_then(Object::as_reference) {
-        scrub_outline_node(edit, first, terms, seen, count);
-    }
-    if let Some(next) = dict.get("Next").and_then(Object::as_reference) {
-        scrub_outline_node(edit, next, terms, seen, count);
+    let mut stack = vec![root_id];
+    while let Some(mut cur_id) = stack.pop() {
+        while seen.insert(cur_id.number) {
+            let file = edit.file().clone();
+            let obj = file.object(cur_id);
+            let Some(dict) = obj.as_dict() else {
+                break;
+            };
+            if let Some(title) = read::text(&file, dict, "Title")
+                && contains_any_term(&title, terms)
+            {
+                let _ = edit.update_dict(cur_id, |d| {
+                    d.set("Title", PdfString::from_text("[Redacted]"))
+                });
+                *count += 1;
+            }
+            if let Some(first) = dict.get("First").and_then(Object::as_reference) {
+                stack.push(first);
+            }
+            match dict.get("Next").and_then(Object::as_reference) {
+                Some(next) => cur_id = next,
+                None => break,
+            }
+        }
     }
 }
 
@@ -3240,20 +3514,27 @@ fn check_outline_nodes(
     seen: &mut HashSet<u32>,
     check: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
 ) -> Result<(), ProtectError> {
-    let mut next = parent.get("First").and_then(Object::as_reference);
-    while let Some(id) = next {
-        if !seen.insert(id.number) {
-            break;
+    let mut stack = Vec::new();
+    if let Some(first) = parent.get("First").and_then(Object::as_reference) {
+        stack.push(first);
+    }
+    while let Some(mut cur_id) = stack.pop() {
+        while seen.insert(cur_id.number) {
+            let obj = file.object(cur_id);
+            let Some(dict) = obj.as_dict() else {
+                break;
+            };
+            if let Some(title) = read::text(file, dict, "Title") {
+                check("outline title", &title)?;
+            }
+            if let Some(first) = dict.get("First").and_then(Object::as_reference) {
+                stack.push(first);
+            }
+            match dict.get("Next").and_then(Object::as_reference) {
+                Some(next) => cur_id = next,
+                None => break,
+            }
         }
-        let obj = file.object(id);
-        let Some(dict) = obj.as_dict() else {
-            break;
-        };
-        if let Some(title) = read::text(file, dict, "Title") {
-            check("outline title", &title)?;
-        }
-        check_outline_nodes(file, dict, seen, check)?;
-        next = dict.get("Next").and_then(Object::as_reference);
     }
     Ok(())
 }
@@ -3292,14 +3573,717 @@ fn check_struct_node(
     Ok(())
 }
 
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let starts_alnum = needle.chars().next().is_some_and(char::is_alphanumeric);
+    let ends_alnum = needle.chars().last().is_some_and(char::is_alphanumeric);
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = !starts_alnum
+            || start == 0
+            || !haystack[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric);
+        let right_ok = !ends_alnum
+            || end == haystack.len()
+            || !haystack[end..]
+                .chars()
+                .next()
+                .is_some_and(char::is_alphanumeric);
+        if left_ok && right_ok {
+            return true;
+        }
+        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
+        offset = start + step;
+    }
+    false
+}
+
 fn contains_any_term(text: &str, terms: &[String]) -> bool {
     let folded = fold_for_search(text);
     let hay = folded.as_str();
     terms.iter().any(|term| {
         let needle = fold_for_search(term);
         let needle = needle.as_str().trim();
-        !needle.is_empty() && hay.contains(needle)
+        !needle.is_empty() && contains_whole_word(hay, needle)
     })
+}
+
+/// Extracts human-readable text values from an XMP or XML stream while ignoring XML tag names,
+/// namespace declarations, and technical date/identifier elements.
+fn extract_xmp_text_values(xml: &str) -> String {
+    fn is_ignored_local_name(name: &str) -> bool {
+        let local = name.rsplit(':').next().unwrap_or(name);
+        matches!(
+            local,
+            "CreateDate"
+                | "ModifyDate"
+                | "MetadataDate"
+                | "DocumentID"
+                | "InstanceID"
+                | "OriginalDocumentID"
+        )
+    }
+
+    fn unescape_xml(s: &str) -> String {
+        s.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+    }
+
+    let bytes = xml.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out = String::new();
+    let mut skip_depth = 0_usize;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if xml[i..].starts_with("<!--") {
+                i = xml[i + 4..].find("-->").map_or(len, |pos| i + 4 + pos + 3);
+                continue;
+            }
+            if xml[i..].starts_with("<?") {
+                i = xml[i + 2..].find("?>").map_or(len, |pos| i + 2 + pos + 2);
+                continue;
+            }
+            if xml[i..].starts_with("<![CDATA[") {
+                let start = i + 9;
+                let end = xml[start..].find("]]>").map_or(len, |pos| start + pos);
+                if skip_depth == 0 {
+                    let chunk = xml[start..end].trim();
+                    if !chunk.is_empty() {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
+                        out.push_str(chunk);
+                    }
+                }
+                i = (end + 3).min(len);
+                continue;
+            }
+            let Some(rel_gt) = xml[i + 1..].find('>') else {
+                break;
+            };
+            let tag_inner = xml[i + 1..i + 1 + rel_gt].trim();
+            i = i + 1 + rel_gt + 1;
+
+            if let Some(closing) = tag_inner.strip_prefix('/') {
+                let name = closing.split_whitespace().next().unwrap_or("");
+                if is_ignored_local_name(name) {
+                    skip_depth = skip_depth.saturating_sub(1);
+                }
+                continue;
+            }
+            let self_closing = tag_inner.ends_with('/');
+            let body = tag_inner.strip_suffix('/').unwrap_or(tag_inner).trim();
+            let mut parts = body.splitn(2, char::is_whitespace);
+            let tag_name = parts.next().unwrap_or("");
+            let attrs = parts.next().unwrap_or("").trim();
+            if !self_closing && is_ignored_local_name(tag_name) {
+                skip_depth += 1;
+            }
+            // Extract non-technical attribute values (e.g., `pdf:Keywords="..."` on rdf:Description).
+            if skip_depth == 0 && !attrs.is_empty() {
+                let mut rest = attrs;
+                while let Some(eq) = rest.find('=') {
+                    let attr_name = rest[..eq].trim();
+                    let after_eq = rest[eq + 1..].trim_start();
+                    let Some(quote) = after_eq.chars().next().filter(|&c| c == '"' || c == '\'')
+                    else {
+                        break;
+                    };
+                    let val_rest = &after_eq[1..];
+                    let Some(end_q) = val_rest.find(quote) else {
+                        break;
+                    };
+                    let val = &val_rest[..end_q];
+                    rest = val_rest[end_q + 1..].trim_start();
+                    let ignore_attr = attr_name == "xmlns"
+                        || attr_name.starts_with("xmlns:")
+                        || matches!(
+                            attr_name,
+                            "rdf:about" | "rdf:parseType" | "rdf:resource" | "xml:lang"
+                        )
+                        || is_ignored_local_name(attr_name);
+                    if !ignore_attr {
+                        let decoded = unescape_xml(val);
+                        let trimmed = decoded.trim();
+                        if !trimmed.is_empty() {
+                            if !out.is_empty() {
+                                out.push(' ');
+                            }
+                            out.push_str(trimmed);
+                        }
+                    }
+                }
+            }
+        } else {
+            let next_lt = xml[i..].find('<').map_or(len, |pos| i + pos);
+            if skip_depth == 0 {
+                let decoded = unescape_xml(&xml[i..next_lt]);
+                let trimmed = decoded.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(trimmed);
+                }
+            }
+            i = next_lt;
+        }
+    }
+    out
+}
+
+fn record_replaced_image_refs(
+    replaced: &mut HashSet<ObjRef>,
+    listed: Option<&Object>,
+    stream_dict: &Dict,
+) {
+    if let Some(id) = listed.and_then(Object::as_reference) {
+        replaced.insert(id);
+    }
+    for key in ["SMask", "Mask"] {
+        if let Some(mask_id) = stream_dict.get(key).and_then(Object::as_reference) {
+            replaced.insert(mask_id);
+        }
+    }
+}
+
+/// Collects resource `ObjRef`s (images, their masks, Form XObjects, and named `/Properties`)
+/// actually drawn by redacted pages and by unredacted pages.
+fn collect_drawn_resource_refs(
+    file: &File,
+    redacted_pages: &BTreeMap<usize, Vec<&RedactionArea>>,
+) -> (HashSet<ObjRef>, HashSet<ObjRef>) {
+    let mut on_redacted = HashSet::new();
+    let mut on_unredacted = HashSet::new();
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        let target = if redacted_pages.contains_key(&page_index) {
+            &mut on_redacted
+        } else {
+            &mut on_unredacted
+        };
+        let resources = read::page_resources(file, &page);
+        let mut visited_streams = HashSet::new();
+        if let Ok(bytes) = read::page_content(file, &page) {
+            collect_stream_drawn_refs(file, &bytes, &resources, &mut visited_streams, 0, target);
+        }
+        // Also inspect annotation appearances on the page.
+        for item in read::array(file, page.dict(), "Annots") {
+            let resolved = file.resolve(&item);
+            let Some(annot) = resolved.as_dict() else {
+                continue;
+            };
+            let Object::Dict(ap) = file.get(annot, "AP") else {
+                continue;
+            };
+            for (_, ap_val) in ap.iter() {
+                match file.resolve(ap_val) {
+                    Object::Stream(stream) => {
+                        if let Some(id) = ap_val.as_reference() {
+                            target.insert(id);
+                        }
+                        let ap_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(&resources),
+                        };
+                        let data = file.stream_bytes(&stream).data;
+                        collect_stream_drawn_refs(
+                            file,
+                            &data,
+                            &ap_res,
+                            &mut visited_streams,
+                            1,
+                            target,
+                        );
+                    }
+                    Object::Dict(states) => {
+                        for (_, st_val) in states.iter() {
+                            if let Object::Stream(stream) = file.resolve(st_val) {
+                                if let Some(id) = st_val.as_reference() {
+                                    target.insert(id);
+                                }
+                                let ap_res = match file.get(&stream.dict, "Resources") {
+                                    Object::Dict(d) => d,
+                                    _ => Arc::clone(&resources),
+                                };
+                                let data = file.stream_bytes(&stream).data;
+                                collect_stream_drawn_refs(
+                                    file,
+                                    &data,
+                                    &ap_res,
+                                    &mut visited_streams,
+                                    1,
+                                    target,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (on_redacted, on_unredacted)
+}
+
+fn collect_stream_drawn_refs(
+    file: &File,
+    bytes: &[u8],
+    resources: &Arc<Dict>,
+    visited_streams: &mut HashSet<u32>,
+    depth: usize,
+    out: &mut HashSet<ObjRef>,
+) {
+    if depth > 24 {
+        return;
+    }
+    let xobjects = read::dict(file, resources, "XObject");
+    let props = read::dict(file, resources, "Properties");
+    let extgstates = read::dict(file, resources, "ExtGState");
+    let patterns = read::dict(file, resources, "Pattern");
+
+    for op in OperationParser::new(bytes, file.limits().max_depth) {
+        match op {
+            Operation::XObject(name) => {
+                if let Some(obj) = xobjects.get_bytes(name.as_bytes()) {
+                    if let Some(id) = obj.as_reference() {
+                        out.insert(id);
+                    }
+                    if let Object::Stream(stream) = file.resolve(obj) {
+                        let subtype = read::name(file, &stream.dict, "Subtype");
+                        if subtype.as_deref() == Some("Image") {
+                            for key in ["SMask", "Mask"] {
+                                if let Some(mask_id) =
+                                    stream.dict.get(key).and_then(Object::as_reference)
+                                {
+                                    out.insert(mask_id);
+                                }
+                            }
+                        } else if subtype.as_deref() == Some("Form") {
+                            let proceed = obj
+                                .as_reference()
+                                .is_none_or(|id| visited_streams.insert(id.number));
+                            if proceed {
+                                let form_res = match file.get(&stream.dict, "Resources") {
+                                    Object::Dict(d) => d,
+                                    _ => Arc::clone(resources),
+                                };
+                                let data = file.stream_bytes(&stream).data;
+                                collect_stream_drawn_refs(
+                                    file,
+                                    &data,
+                                    &form_res,
+                                    visited_streams,
+                                    depth + 1,
+                                    out,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Operation::BeginMarked {
+                properties: Some(Properties::Named(name)),
+                ..
+            } => {
+                if let Some(obj) = props.get_bytes(name.as_bytes())
+                    && let Some(id) = obj.as_reference()
+                {
+                    out.insert(id);
+                }
+            }
+            Operation::ExtGState(name) => {
+                if let Some(obj) = extgstates.get_bytes(name.as_bytes())
+                    && let Object::Dict(gs) = file.resolve(obj)
+                    && let Object::Dict(smask) = file.get(&gs, "SMask")
+                    && let Some(g_obj) = smask.get("G")
+                    && let Object::Stream(stream) = file.resolve(g_obj)
+                {
+                    if let Some(id) = g_obj.as_reference() {
+                        out.insert(id);
+                    }
+                    let proceed = g_obj
+                        .as_reference()
+                        .is_none_or(|id| visited_streams.insert(id.number));
+                    if proceed {
+                        let g_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        let data = file.stream_bytes(&stream).data;
+                        collect_stream_drawn_refs(
+                            file,
+                            &data,
+                            &g_res,
+                            visited_streams,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+            Operation::Color {
+                pattern: Some(name),
+                ..
+            } => {
+                if let Some(obj) = patterns.get_bytes(name.as_bytes())
+                    && let Object::Stream(stream) = file.resolve(obj)
+                {
+                    if let Some(id) = obj.as_reference() {
+                        out.insert(id);
+                    }
+                    let proceed = obj
+                        .as_reference()
+                        .is_none_or(|id| visited_streams.insert(id.number));
+                    if proceed {
+                        let pat_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        let data = file.stream_bytes(&stream).data;
+                        collect_stream_drawn_refs(
+                            file,
+                            &data,
+                            &pat_res,
+                            visited_streams,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Removes references to `purgeable` objects from shared indirect `/Resources` dictionaries,
+/// inherited `/Pages /Resources`, page `/Resources`, and Form `XObject` `/Resources`, then deletes
+/// each object in `purgeable` so `Garbage::Compact` physically purges its stream bytes.
+fn purge_unused_resource_refs(edit: &mut Edit, purgeable: &HashSet<ObjRef>) {
+    fn filter_subdict(dict: &Dict, purgeable: &HashSet<ObjRef>) -> Option<Dict> {
+        let mut changed = false;
+        let mut out = Dict::new();
+        for (k, v) in dict.iter() {
+            if v.as_reference().is_some_and(|id| purgeable.contains(&id)) {
+                changed = true;
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        changed.then_some(out)
+    }
+
+    fn clean_resources_dict(
+        edit: &mut Edit,
+        snap: &File,
+        res_dict: &Dict,
+        purgeable: &HashSet<ObjRef>,
+        seen_subdicts: &mut HashSet<u32>,
+    ) -> Option<Dict> {
+        let mut changed = false;
+        let mut updated = res_dict.clone();
+        for category in ["XObject", "Properties"] {
+            let Some(entry) = res_dict.get(category) else {
+                continue;
+            };
+            if let Some(sub_id) = entry.as_reference() {
+                if seen_subdicts.insert(sub_id.number)
+                    && let Object::Dict(sub) = snap.object(sub_id)
+                    && let Some(filtered) = filter_subdict(&sub, purgeable)
+                {
+                    edit.set(sub_id, filtered);
+                }
+            } else if let Some(sub) = entry.as_dict()
+                && let Some(filtered) = filter_subdict(sub, purgeable)
+            {
+                updated.set(category, filtered);
+                changed = true;
+            }
+        }
+        changed.then_some(updated)
+    }
+
+    let snap = edit.file().clone();
+    let mut seen_res_dicts: HashSet<u32> = HashSet::new();
+    let mut seen_subdicts: HashSet<u32> = HashSet::new();
+
+    // 1. Walk the entire `/Pages` tree (both intermediate `/Pages` nodes with inherited
+    // `/Resources` and leaf `/Page` nodes).
+    if let Some(pages_root) = snap.root().get("Pages").and_then(Object::as_reference) {
+        let mut visited_nodes = HashSet::new();
+        let mut stack = vec![pages_root];
+        while let Some(node_id) = stack.pop() {
+            if !visited_nodes.insert(node_id.number) {
+                continue;
+            }
+            let Object::Dict(node_dict) = snap.object(node_id) else {
+                continue;
+            };
+            if let Some(res_entry) = node_dict.get("Resources") {
+                if let Some(res_id) = res_entry.as_reference() {
+                    if seen_res_dicts.insert(res_id.number)
+                        && let Object::Dict(res_dict) = snap.object(res_id)
+                        && let Some(updated_res) = clean_resources_dict(
+                            edit,
+                            &snap,
+                            &res_dict,
+                            purgeable,
+                            &mut seen_subdicts,
+                        )
+                    {
+                        edit.set(res_id, updated_res);
+                    }
+                } else if let Some(res_dict) = res_entry.as_dict()
+                    && let Some(updated_res) =
+                        clean_resources_dict(edit, &snap, res_dict, purgeable, &mut seen_subdicts)
+                {
+                    let mut updated_node = Dict::clone(&node_dict);
+                    updated_node.set("Resources", updated_res);
+                    edit.set(node_id, updated_node);
+                }
+            }
+            for kid in read::array(&snap, &node_dict, "Kids") {
+                if let Some(kid_id) = kid.as_reference() {
+                    stack.push(kid_id);
+                }
+            }
+        }
+    }
+
+    // 2. Also clean `/Resources` on any surviving indirect Form/Pattern streams.
+    for id in reachable_object_ids(&snap) {
+        if purgeable.contains(&id) {
+            continue;
+        }
+        if let Object::Stream(stream) = snap.object(id)
+            && let Some(res_entry) = stream.dict.get("Resources")
+        {
+            if let Some(res_id) = res_entry.as_reference() {
+                if seen_res_dicts.insert(res_id.number)
+                    && let Object::Dict(res_dict) = snap.object(res_id)
+                    && let Some(updated_res) =
+                        clean_resources_dict(edit, &snap, &res_dict, purgeable, &mut seen_subdicts)
+                {
+                    edit.set(res_id, updated_res);
+                }
+            } else if let Some(res_dict) = res_entry.as_dict()
+                && let Some(updated_res) =
+                    clean_resources_dict(edit, &snap, res_dict, purgeable, &mut seen_subdicts)
+            {
+                let mut updated_stream = Stream::clone(&stream);
+                updated_stream.dict.set("Resources", updated_res);
+                edit.set(id, updated_stream);
+            }
+        }
+    }
+
+    // 3. Delete the unreferenced indirect objects so they cannot survive compaction.
+    for &id in purgeable {
+        edit.delete(id);
+    }
+}
+
+fn choice_opt_texts(file: &File, dict: &Dict) -> Vec<String> {
+    let mut texts = Vec::new();
+    for item in read::array(file, dict, "Opt") {
+        match file.resolve(&item) {
+            Object::String(s) => texts.push(s.to_text()),
+            Object::Array(pair) => {
+                for elem in pair.iter() {
+                    if let Some(s) = file.resolve(elem).as_string() {
+                        texts.push(s.to_text());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    texts
+}
+
+fn scrub_choice_opt(file: &File, dict: &Dict, terms: &[String]) -> Option<Vec<Object>> {
+    if !dict.contains_key("Opt") {
+        return None;
+    }
+    let items = read::array(file, dict, "Opt");
+    let mut changed = false;
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let hit = match file.resolve(&item) {
+            Object::String(s) => contains_any_term(&s.to_text(), terms),
+            Object::Array(pair) => pair.iter().any(|elem| {
+                file.resolve(elem)
+                    .as_string()
+                    .is_some_and(|s| contains_any_term(&s.to_text(), terms))
+            }),
+            _ => false,
+        };
+        if hit {
+            changed = true;
+        } else {
+            kept.push(item);
+        }
+    }
+    changed.then_some(kept)
+}
+
+fn extract_js_action_text(file: &File, obj: &Object) -> Option<String> {
+    let resolved = file.resolve(obj);
+    let dict = resolved.as_dict()?;
+    if read::name(file, dict, "S").as_deref() != Some("JavaScript") {
+        return None;
+    }
+    match file.get(dict, "JS") {
+        Object::String(s) => Some(s.to_text()),
+        Object::Stream(stream) => {
+            let data = file.stream_bytes(&stream).data;
+            Some(String::from_utf8_lossy(&data).into_owned())
+        }
+        _ => None,
+    }
+}
+
+fn collect_name_tree_pairs(file: &File, node: &Dict) -> Vec<(String, Object)> {
+    let mut out = Vec::new();
+    let mut stack = vec![node.clone()];
+    let mut visited = HashSet::new();
+    let mut steps = 0_usize;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > 4096 {
+            break;
+        }
+        let names = read::array(file, &cur, "Names");
+        for pair in names.as_chunks::<2>().0 {
+            if let Some(key) = file.resolve(&pair[0]).as_string() {
+                out.push((key.to_text(), pair[1].clone()));
+            }
+        }
+        for kid in read::array(file, &cur, "Kids") {
+            let ok = kid
+                .as_reference()
+                .is_none_or(|id| visited.insert(id.number));
+            if ok && let Some(kid_dict) = file.resolve(&kid).as_dict() {
+                stack.push(kid_dict.clone());
+            }
+        }
+    }
+    out
+}
+
+fn collect_document_javascript(file: &File) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let root = file.root();
+    if let Some(oa) = root.get("OpenAction")
+        && let Some(js) = extract_js_action_text(file, oa)
+    {
+        found.push(("/OpenAction JavaScript".to_owned(), js));
+    }
+    if let Object::Dict(names) = file.get(&root, "Names")
+        && let Object::Dict(js_tree) = file.get(&names, "JavaScript")
+    {
+        for (name, action) in collect_name_tree_pairs(file, &js_tree) {
+            if let Some(js) = extract_js_action_text(file, &action) {
+                found.push((format!("/Names /JavaScript {name}"), js));
+            }
+        }
+    }
+    found
+}
+
+fn scrub_javascript_entries(edit: &mut Edit, terms: &[String]) -> usize {
+    let mut count = 0;
+    let snap = edit.file().clone();
+    let root = snap.root();
+
+    // 1. Catalog `/OpenAction` JavaScript.
+    if let Some(oa) = root.get("OpenAction")
+        && let Some(js) = extract_js_action_text(&snap, oa)
+        && contains_any_term(&js, terms)
+    {
+        if let Some(oa_ref) = oa.as_reference() {
+            if let Object::Dict(d) = snap.object(oa_ref)
+                && let Some(js_ref) = d.get("JS").and_then(Object::as_reference)
+            {
+                edit.delete(js_ref);
+            }
+            edit.delete(oa_ref);
+        }
+        edit.update_root(|r| {
+            r.remove("OpenAction");
+        });
+        count += 1;
+    }
+
+    // 2. `/Names /JavaScript` name tree.
+    let snap = edit.file().clone();
+    let root = snap.root();
+    if let Object::Dict(names) = snap.get(&root, "Names")
+        && let Object::Dict(js_tree) = snap.get(&names, "JavaScript")
+    {
+        let pairs = collect_name_tree_pairs(&snap, &js_tree);
+        let mut kept: Vec<Object> = Vec::new();
+        let mut removed_any = false;
+        for (name, action) in pairs {
+            let name_hit = contains_any_term(&name, terms);
+            let js_hit = extract_js_action_text(&snap, &action)
+                .is_some_and(|js| contains_any_term(&js, terms));
+            if name_hit || js_hit {
+                removed_any = true;
+                count += 1;
+                if let Some(act_ref) = action.as_reference() {
+                    if let Object::Dict(d) = snap.object(act_ref)
+                        && let Some(js_ref) = d.get("JS").and_then(Object::as_reference)
+                    {
+                        edit.delete(js_ref);
+                    }
+                    edit.delete(act_ref);
+                }
+            } else {
+                kept.push(Object::from(PdfString::from_text(&name)));
+                kept.push(action);
+            }
+        }
+        if removed_any {
+            if let Some(js_tree_ref) = names.get("JavaScript").and_then(Object::as_reference) {
+                edit.delete(js_tree_ref);
+            }
+            let mut updated_names = Dict::clone(&names);
+            if kept.is_empty() {
+                updated_names.remove("JavaScript");
+            } else {
+                let mut new_tree = Dict::new();
+                new_tree.set("Names", kept);
+                let tree_ref = edit.add(new_tree);
+                updated_names.set("JavaScript", tree_ref);
+            }
+            match root.get("Names").and_then(Object::as_reference) {
+                Some(names_ref) => edit.set(names_ref, updated_names),
+                None => edit.update_root(|r| {
+                    if updated_names.is_empty() {
+                        r.remove("Names");
+                    } else {
+                        r.set("Names", updated_names);
+                    }
+                }),
+            }
+        }
+    }
+    count
 }
 
 fn redact_annot_quads(file: &File, dict: &Dict, to_page: Matrix) -> Vec<Quad> {
@@ -4028,5 +5012,58 @@ mod tests {
             !text.contains('?'),
             "WinAnsi characters must not become '?': {text}"
         );
+    }
+
+    #[test]
+    fn redacting_image_in_shared_resources_purges_unreferenced_original_pixels() {
+        // Page 0 and Page 1 share an indirect /Resources dict (7 0 R) containing image 6 0 R.
+        // Only Page 0 draws /Im1; Page 1 has empty content. Redacting Page 0 must purge 6 0 R
+        // from the shared /Resources dict so Garbage::Compact removes the original pixels.
+        let secret_pixels = "SECRET_IMG_DATA!";
+        let img = stream(
+            "/Type/XObject/Subtype/Image/Width 4/Height 4/BitsPerComponent 8/ColorSpace/DeviceGray",
+            secret_pixels,
+        );
+        let c0 = stream("", "q 100 0 0 100 0 0 cm /Im1 Do Q");
+        let c1 = stream("", "");
+        let file = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Resources 7 0 R/Contents 5 0 R>>endobj \
+             4 0 obj<</Type/Page/Parent 2 0 R/Resources 7 0 R/Contents 8 0 R>>endobj \
+             5 0 obj{c0}endobj \
+             6 0 obj{img}endobj \
+             7 0 obj<</XObject<</Im1 6 0 R>>>>endobj \
+             8 0 obj{c1}endobj"
+        ));
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, report) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+        assert_eq!(report.blanked_images, 1);
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+
+        // No surviving Image XObject in `clean` may still carry the untouched original pixels.
+        for id in reachable_object_ids(&clean) {
+            if let Object::Stream(s) = clean.object(id)
+                && read::name(&clean, &s.dict, "Subtype").as_deref() == Some("Image")
+            {
+                let decoded = clean.stream_bytes(&s).data;
+                assert_ne!(
+                    decoded.as_slice(),
+                    secret_pixels.as_bytes(),
+                    "original unredacted image pixels must be purged from shared resources"
+                );
+            }
+        }
     }
 }

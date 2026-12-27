@@ -1,8 +1,10 @@
 //! Whole-document PDF protect and interchange commands: `audit`, `bake`, `recolor`, `trim`,
 //! `form` (`xfdf`), and `attach` (`portfolio`).
 
+use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rupdf_core::xml::Document as XmlDocument;
@@ -38,9 +40,10 @@ use crate::pages::parse_page_ranges;
 /// Returns [`CliError`] if the PDF cannot be opened or audited.
 pub(crate) fn run_audit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
-        short: "p:n:",
+        short: "p:n:o:",
         long: &[
             LongFlag::value("top"),
+            LongFlag::value("output"),
             LongFlag::value("font-dir"),
             LongFlag::value("cmap-dir"),
         ],
@@ -52,117 +55,146 @@ pub(crate) fn run_audit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if parsed.help || parsed.positionals().is_empty() {
         writeln!(
             io.stdout,
-            "Usage: {} audit [options] <file.pdf>\n\
+            "Usage: {} audit [options] <file.pdf> [file2.pdf ...]\n\
              \n\
              Report PDF object counts and byte budgets by resource category.\n\
              \n\
              Options:\n\
                -p <password>  Password for encrypted PDFs\n\
                -n <count>     Number of largest objects to list (default 10; alias: --top)\n\
+               -o <file>      Write audit report to file instead of stdout\n\
                --json         Emit JSON audit report",
             io.program
         )?;
         return Ok(());
     }
 
-    let input_path = &parsed.positionals()[0];
+    let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
     let top_n = parsed
         .parse_u32('n')?
         .map(|v| v as usize)
         .or_else(|| parsed.long_value("top").and_then(|s| s.parse().ok()))
         .unwrap_or(10);
 
-    let raw: Arc<[u8]> = fs::read(input_path)?.into();
-    let file = File::open(
-        raw,
-        &OpenOptions {
-            password: parsed.value('p').map(str::to_owned),
-            ..OpenOptions::default()
-        },
-    )?;
-    let report = audit(&file, top_n, &CancelToken::new())?;
+    let input_paths = parsed.positionals();
+    let mut json_reports: Vec<Value> = Vec::with_capacity(input_paths.len());
+    let mut text_out = String::new();
+
+    for (idx, input_path) in input_paths.iter().enumerate() {
+        let raw: Arc<[u8]> = fs::read(input_path)?.into();
+        let file = File::open(
+            raw,
+            &OpenOptions {
+                password: parsed.value('p').map(str::to_owned),
+                ..OpenOptions::default()
+            },
+        )?;
+        let report = audit(&file, top_n, &CancelToken::new())?;
+
+        if json_mode {
+            let categories: Vec<Value> = report
+                .categories
+                .iter()
+                .map(|c| {
+                    json!({
+                        "category": format!("{:?}", c.category),
+                        "objects": c.object_count,
+                        "dict_bytes": c.dict_bytes,
+                        "stream_stored_bytes": c.stream_stored_bytes,
+                        "stream_decoded_bytes": c.stream_decoded_bytes,
+                        "total_bytes": c.total_bytes,
+                        "share": c.share,
+                    })
+                })
+                .collect();
+            let largest: Vec<Value> = report
+                .largest_objects
+                .iter()
+                .map(|o| {
+                    json!({
+                        "object": o.id.number,
+                        "generation": o.id.generation,
+                        "category": format!("{:?}", o.category),
+                        "total_bytes": o.total_bytes,
+                        "stream_stored_bytes": o.stream_stored_bytes,
+                        "stream_decoded_bytes": o.stream_decoded_bytes,
+                        "reachable": o.reachable,
+                    })
+                })
+                .collect();
+            json_reports.push(json!({
+                "command": "audit",
+                "input": input_path,
+                "file_bytes": report.file_bytes,
+                "total_objects": report.total_objects,
+                "reachable_objects": report.reachable_objects,
+                "unused_objects": report.unused_objects,
+                "unused_bytes": report.unused_bytes,
+                "xref_and_overhead_bytes": report.xref_and_overhead_bytes,
+                "categories": categories,
+                "largest_objects": largest,
+            }));
+        } else {
+            if idx > 0 {
+                text_out.push('\n');
+            }
+            let _ = writeln!(text_out, "PDF Audit: {input_path}");
+            let _ = writeln!(
+                text_out,
+                "File bytes: {} | Objects: {} (reachable: {}, unused: {} [{} bytes]) | Overhead: {} bytes",
+                report.file_bytes,
+                report.total_objects,
+                report.reachable_objects,
+                report.unused_objects,
+                report.unused_bytes,
+                report.xref_and_overhead_bytes
+            );
+            let _ = writeln!(text_out, "\nCategory Breakdown:");
+            for cat in &report.categories {
+                let _ = writeln!(
+                    text_out,
+                    "  {:20} {:6} obj  {:10} B ({:5.1}%)  decoded {:10} B",
+                    format!("{:?}", cat.category),
+                    cat.object_count,
+                    cat.total_bytes,
+                    cat.share * 100.0,
+                    cat.stream_decoded_bytes
+                );
+            }
+            if !report.largest_objects.is_empty() {
+                let _ = writeln!(text_out, "\nLargest Objects:");
+                for obj in &report.largest_objects {
+                    let _ = writeln!(
+                        text_out,
+                        "  obj {:6} {:18} {:10} B (reachable={})",
+                        obj.id.number,
+                        format!("{:?}", obj.category),
+                        obj.total_bytes,
+                        obj.reachable
+                    );
+                }
+            }
+        }
+    }
 
     if json_mode {
-        let categories: Vec<Value> = report
-            .categories
-            .iter()
-            .map(|c| {
-                json!({
-                    "category": format!("{:?}", c.category),
-                    "objects": c.object_count,
-                    "dict_bytes": c.dict_bytes,
-                    "stream_stored_bytes": c.stream_stored_bytes,
-                    "stream_decoded_bytes": c.stream_decoded_bytes,
-                    "total_bytes": c.total_bytes,
-                    "share": c.share,
-                })
+        let payload = if json_reports.len() == 1 {
+            json_reports.pop().unwrap_or_else(|| json!({}))
+        } else {
+            json!({
+                "command": "audit",
+                "files": json_reports,
             })
-            .collect();
-        let largest: Vec<Value> = report
-            .largest_objects
-            .iter()
-            .map(|o| {
-                json!({
-                    "object": o.id.number,
-                    "generation": o.id.generation,
-                    "category": format!("{:?}", o.category),
-                    "total_bytes": o.total_bytes,
-                    "stream_stored_bytes": o.stream_stored_bytes,
-                    "stream_decoded_bytes": o.stream_decoded_bytes,
-                    "reachable": o.reachable,
-                })
-            })
-            .collect();
-        io.write_json(&json!({
-            "command": "audit",
-            "input": input_path,
-            "file_bytes": report.file_bytes,
-            "total_objects": report.total_objects,
-            "reachable_objects": report.reachable_objects,
-            "unused_objects": report.unused_objects,
-            "unused_bytes": report.unused_bytes,
-            "xref_and_overhead_bytes": report.xref_and_overhead_bytes,
-            "categories": categories,
-            "largest_objects": largest,
-        }))?;
-        return Ok(());
-    }
-
-    writeln!(io.stdout, "PDF Audit: {input_path}")?;
-    writeln!(
-        io.stdout,
-        "File bytes: {} | Objects: {} (reachable: {}, unused: {} [{} bytes]) | Overhead: {} bytes",
-        report.file_bytes,
-        report.total_objects,
-        report.reachable_objects,
-        report.unused_objects,
-        report.unused_bytes,
-        report.xref_and_overhead_bytes
-    )?;
-    writeln!(io.stdout, "\nCategory Breakdown:")?;
-    for cat in &report.categories {
-        writeln!(
-            io.stdout,
-            "  {:20} {:6} obj  {:10} B ({:5.1}%)  decoded {:10} B",
-            format!("{:?}", cat.category),
-            cat.object_count,
-            cat.total_bytes,
-            cat.share * 100.0,
-            cat.stream_decoded_bytes
-        )?;
-    }
-    if !report.largest_objects.is_empty() {
-        writeln!(io.stdout, "\nLargest Objects:")?;
-        for obj in &report.largest_objects {
-            writeln!(
-                io.stdout,
-                "  obj {:6} {:18} {:10} B (reachable={})",
-                obj.id.number,
-                format!("{:?}", obj.category),
-                obj.total_bytes,
-                obj.reachable
-            )?;
+        };
+        if let Some(dest) = output_path {
+            let mut rendered = serde_json::to_string_pretty(&payload)?;
+            rendered.push('\n');
+            write_output_bytes(io, Some(dest), rendered.as_bytes())?;
+        } else {
+            io.write_json(&payload)?;
         }
+    } else {
+        write_output_bytes(io, output_path, text_out.as_bytes())?;
     }
     Ok(())
 }
@@ -257,7 +289,7 @@ pub(crate) fn run_bake(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 /// Returns [`CliError`] on invalid target colorspace, unreadable PDF, or write error.
 pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let spec = FlagSpec {
-        short: "p:c:o:",
+        short: "p:c:o:r:",
         long: &[
             LongFlag::switch("strip-output-intents"),
             LongFlag::value("profile"),
@@ -280,12 +312,26 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
              Options:\n\
                -p <password>           Password for encrypted PDFs\n\
                -c <gray|rgb|cmyk>      Target device colorspace (default gray)\n\
+               -r <dpi>                Target rasterization hint DPI (validated positive float)\n\
                -o <out.pdf>            Output PDF path\n\
+               --profile <icc>         Convert using an ICC output profile\n\
                --strip-output-intents  Remove catalog /OutputIntents\n\
                --json                  Emit JSON summary",
             io.program
         )?;
         return Ok(());
+    }
+    if let Some(raw_r) = parsed.value('r') {
+        let dpi: f32 = raw_r.trim().parse().map_err(|_| {
+            CliError::usage(format!(
+                "invalid -r resolution {raw_r:?}; expected positive float"
+            ))
+        })?;
+        if !dpi.is_finite() || dpi <= 0.0 {
+            return Err(CliError::usage(format!(
+                "invalid -r resolution {raw_r:?}; expected positive float"
+            )));
+        }
     }
 
     let input_path = &parsed.positionals()[0];
@@ -1070,6 +1116,8 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut extracted_count = 0_usize;
     if let Some(dir) = extract_dir {
         fs::create_dir_all(dir)?;
+        let out_dir = Path::new(dir);
+        let mut used_paths: HashSet<PathBuf> = HashSet::new();
         for (key_name, spec) in &attachments {
             if let Some(decoded) = spec.data(&file) {
                 let raw_name = if spec.name.is_empty() {
@@ -1081,7 +1129,8 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "attachment.bin".to_owned());
-                fs::write(Path::new(dir).join(safe_name), &decoded.data)?;
+                let dest_path = unique_attachment_path(out_dir, &safe_name, &mut used_paths);
+                fs::write(&dest_path, &decoded.data)?;
                 extracted_count += 1;
             }
         }
@@ -1176,4 +1225,41 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// Returns a non-colliding output path inside `dir` for an extracted attachment named `safe_name`,
+/// appending `_2`, `_3`, ... before any extension when a file already exists or was already
+/// extracted in the same run.
+pub(crate) fn unique_attachment_path(
+    dir: &Path,
+    safe_name: &str,
+    used: &mut HashSet<PathBuf>,
+) -> PathBuf {
+    let first = dir.join(safe_name);
+    if !first.exists() && !used.contains(&first) {
+        used.insert(first.clone());
+        return first;
+    }
+
+    let path = Path::new(safe_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("attachment");
+    let ext = path.extension().and_then(|e| e.to_str());
+
+    let mut suffix = 2_usize;
+    loop {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{suffix}.{e}"),
+            _ => format!("{stem}_{suffix}"),
+        };
+        let candidate = dir.join(candidate_name);
+        if !candidate.exists() && !used.contains(&candidate) {
+            used.insert(candidate.clone());
+            return candidate;
+        }
+        suffix += 1;
+    }
 }

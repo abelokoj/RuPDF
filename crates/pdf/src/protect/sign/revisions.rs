@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use rupdf_core::{Matrix, Point, Rect};
+
+use crate::content::{Operation, OperationParser, TextItem};
 use crate::protect::ProtectError;
 use crate::protect::fields::{Field, read_fields};
 use crate::protect::read;
@@ -167,6 +170,7 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     let mut changes = Vec::new();
     let mut classified_objects: BTreeSet<u32> = BTreeSet::new();
     let mut flagged_pages: BTreeSet<usize> = BTreeSet::new();
+    let cmp = CompareCtx::new(older, newer);
 
     let old_fields_list = read_fields(older);
     let new_fields_list = read_fields(newer);
@@ -190,18 +194,20 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                 classified_objects.insert(id.number);
             }
             let unowned_widget_changed = unowned_widgets_differ(
-                older,
+                &cmp,
                 &old_page,
                 &old_acro_widgets,
-                newer,
                 &new_page,
                 &new_acro_widgets,
             );
-            if page_content_differs(older, &old_page, newer, &new_page) || unowned_widget_changed {
+            if page_content_differs(&cmp, &old_page, &new_page) || unowned_widget_changed {
                 flagged_pages.insert(index);
             }
-            if annotations_differ(older, &old_page, newer, &new_page) {
+            if annotations_differ(&cmp, &old_page, &new_page) {
                 changes.push(RevisionChange::AnnotationChanged { page: index });
+                if new_annotations_overlap_existing(&cmp, index, &old_page, &new_page) {
+                    flagged_pages.insert(index);
+                }
                 classify_non_widget_annotations(newer, &new_page, &mut classified_objects);
             } else {
                 classify_non_widget_annotations(newer, &new_page, &mut classified_objects);
@@ -209,12 +215,36 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         }
     }
 
-    // 2. Form fields, widget visual integrity, and signatures.
-    let old_fields = field_map(&old_fields_list);
-    let new_fields = field_map(&new_fields_list);
+    // 2. Form fields, widget visual integrity, and signatures (compared by ObjRef, never by name).
+    let old_fields = field_map_by_id(&old_fields_list);
+    let new_fields = field_map_by_id(&new_fields_list);
+    let mut old_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for field in &old_fields_list {
+        if !field.name.is_empty() {
+            *old_name_counts.entry(field.name.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut new_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for field in &new_fields_list {
+        if !field.name.is_empty() {
+            *new_name_counts.entry(field.name.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut duplicate_names: BTreeSet<String> = BTreeSet::new();
+    for (&name, &new_count) in &new_name_counts {
+        let old_count = old_name_counts.get(name).copied().unwrap_or(0);
+        if new_count > 1 && new_count > old_count {
+            duplicate_names.insert(name.to_owned());
+            changes.push(RevisionChange::CatalogEntryChanged {
+                key: format!("AcroForm.DuplicateField({name})"),
+            });
+        }
+    }
+
     let mut any_legit_ap_update = false;
 
-    for (name, new_field) in &new_fields {
+    for (key, new_field) in &new_fields {
+        let name = &new_field.name;
         if let Some(id) = new_field.id {
             classified_objects.insert(id.number);
         }
@@ -227,17 +257,30 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
             }
         }
 
-        let old_field = old_fields.get(name);
+        if duplicate_names.contains(name.as_str()) {
+            flag_field_pages(
+                None,
+                Some(new_field),
+                &old_widget_pages,
+                &new_widget_pages,
+                &mut flagged_pages,
+            );
+        }
+
+        let old_field = old_fields.get(key).copied();
         if new_field.is("Sig") {
             let old_has_sig = old_field.is_some_and(|field| has_signature_value(older, field));
             let new_has_sig = has_signature_value(newer, new_field);
             if new_has_sig && !old_has_sig {
-                // Signing an unsigned field or adding a new signature field. Verify that if the
-                // widget already existed before signing, its /Rect was not stretched/moved.
+                // Signing an unsigned field or adding a new signature field. Verify that an
+                // existing widget's /Rect was not moved/stretched and that a newly added signature
+                // widget does not overlap existing page content or signed widgets.
                 let rect_tampered = old_field.is_some_and(|of| {
                     existing_sig_widget_rect_changed(older, of, newer, new_field)
                 });
-                if rect_tampered {
+                let new_widget_overlaps = old_field.is_none()
+                    && field_widgets_overlap_existing(older, newer, new_field, &new_widget_pages);
+                if rect_tampered || new_widget_overlaps {
                     flag_field_pages(
                         old_field,
                         Some(new_field),
@@ -271,7 +314,7 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                     field: name.clone(),
                 });
                 if let Some(of) = old_field
-                    && widgets_geometry_or_flags_differ(older, of, newer, new_field)
+                    && widgets_geometry_or_flags_differ(&cmp, of, new_field)
                 {
                     flag_field_pages(
                         Some(of),
@@ -287,8 +330,8 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                 && new_has_sig
                 && let Some(of) = old_field
             {
-                let sig_val_changed = !deep_equal(older, &of.value, newer, &new_field.value);
-                let widget_changed = widgets_visually_differ(older, of, newer, new_field);
+                let sig_val_changed = !cmp.is_equal(&of.value, &new_field.value);
+                let widget_changed = widgets_visually_differ(&cmp, of, new_field);
                 if sig_val_changed || widget_changed {
                     changes.push(RevisionChange::FormFieldChanged {
                         field: name.clone(),
@@ -315,42 +358,41 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
 
         match old_field {
             None => {
+                // Any newly added non-signature (or unsigned) field object is disallowed.
                 changes.push(RevisionChange::FormFieldChanged {
                     field: name.clone(),
                 });
-                // Adding a brand-new non-signature widget with visual appearance or non-empty Rect
-                // onto an already-signed page alters the visual page rather than filling an
-                // existing field.
-                let adds_visible_overlay = new_field.widgets.iter().any(|(_, w)| {
-                    w.contains_key("AP")
-                        || read::rect(newer, w, "Rect").is_some_and(|r| !r.is_empty())
+                changes.push(RevisionChange::CatalogEntryChanged {
+                    key: format!("AcroForm.AddedField({name})"),
                 });
-                if adds_visible_overlay {
-                    flag_field_pages(
-                        None,
-                        Some(new_field),
-                        &old_widget_pages,
-                        &new_widget_pages,
-                        &mut flagged_pages,
-                    );
-                }
+                flag_field_pages(
+                    None,
+                    Some(new_field),
+                    &old_widget_pages,
+                    &new_widget_pages,
+                    &mut flagged_pages,
+                );
             }
             Some(of) => {
-                let val_changed = !deep_equal(older, &of.value, newer, &new_field.value);
-                let geom_or_flags_changed =
-                    widgets_geometry_or_flags_differ(older, of, newer, new_field);
-                let ap_or_as_changed =
-                    widgets_appearance_or_state_differ(older, of, newer, new_field);
-                let meta_changed = field_non_value_entries_differ(older, of, newer, new_field);
+                let name_changed = of.name != new_field.name;
+                let val_changed = !cmp.is_equal(&of.value, &new_field.value);
+                let geom_or_flags_changed = widgets_geometry_or_flags_differ(&cmp, of, new_field);
+                let ap_or_as_changed = widgets_appearance_or_state_differ(&cmp, of, new_field);
+                let meta_changed = field_non_value_entries_differ(&cmp, of, new_field);
 
-                if val_changed || geom_or_flags_changed || ap_or_as_changed || meta_changed {
+                if name_changed
+                    || val_changed
+                    || geom_or_flags_changed
+                    || ap_or_as_changed
+                    || meta_changed
+                {
                     changes.push(RevisionChange::FormFieldChanged {
                         field: name.clone(),
                     });
                 }
-                if geom_or_flags_changed || (!val_changed && ap_or_as_changed) {
+                if name_changed || geom_or_flags_changed || (!val_changed && ap_or_as_changed) {
                     // Unauthorized visual tampering: widget /Rect, /F, /MK, /BS, /A, /AA changed,
-                    // or /AP / /AS changed without a field value update.
+                    // field /T renamed, or /AP / /AS changed without a field value update.
                     flag_field_pages(
                         Some(of),
                         Some(new_field),
@@ -367,10 +409,10 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
             }
         }
     }
-    for (name, of) in &old_fields {
-        if !new_fields.contains_key(name) {
+    for (key, of) in &old_fields {
+        if !new_fields.contains_key(key) {
             changes.push(RevisionChange::FormFieldChanged {
-                field: name.clone(),
+                field: of.name.clone(),
             });
             flag_field_pages(
                 Some(of),
@@ -386,7 +428,7 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         changes.push(RevisionChange::PageContentChanged { page });
     }
 
-    // 3. Catalog entries: DSS, Metadata, AcroForm, Perms, etc.
+    // 3. Catalog entries: DSS, Metadata, AcroForm, Perms, Outlines, Names, Dests, StructTreeRoot, etc.
     let old_root = older.root();
     let new_root = newer.root();
     if let Some(id) = newer.trailer().get("Root").and_then(Object::as_reference) {
@@ -394,14 +436,12 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     }
     let old_dss = older.get(&old_root, "DSS");
     let new_dss = newer.get(&new_root, "DSS");
-    if !deep_equal(older, &old_dss, newer, &new_dss) {
+    if !cmp.is_equal(&old_dss, &new_dss) {
         changes.push(RevisionChange::DssAndVri);
         collect_referenced_objects(newer, new_root.get("DSS"), &mut classified_objects, 0);
     }
-    let info_differs = !deep_equal(
-        older,
+    let info_differs = !cmp.is_equal(
         older.trailer().get("Info").unwrap_or(&Object::Null),
-        newer,
         newer.trailer().get("Info").unwrap_or(&Object::Null),
     );
     let xmp_differs = !streams_equal(
@@ -420,11 +460,11 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         }
     }
 
-    // Classify AcroForm container and field group containers without blindly hiding /XFA tampering.
+    // Classify AcroForm container and field group containers without hiding /XFA, /NeedAppearances,
+    // /DA, or /DR tampering.
     classify_acroform(
-        older,
+        &cmp,
         &old_root,
-        newer,
         &new_root,
         any_legit_ap_update,
         &mut classified_objects,
@@ -442,13 +482,19 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         catalog_keys.remove(key);
     }
     for key in catalog_keys {
-        if !deep_equal(
-            older,
+        match cmp.compare(
             old_root.get(&key).unwrap_or(&Object::Null),
-            newer,
             new_root.get(&key).unwrap_or(&Object::Null),
         ) {
-            changes.push(RevisionChange::CatalogEntryChanged { key });
+            CompareOutcome::Equal => {}
+            CompareOutcome::Different => {
+                changes.push(RevisionChange::CatalogEntryChanged { key });
+            }
+            CompareOutcome::BudgetExceeded => {
+                changes.push(RevisionChange::CatalogEntryChanged {
+                    key: format!("{key} (comparison limit exceeded)"),
+                });
+            }
         }
     }
 
@@ -592,10 +638,23 @@ pub(super) fn read_byte_range(file: &File, dict: &Dict) -> Option<[usize; 4]> {
     Some(values)
 }
 
-fn field_map(fields: &[Field]) -> BTreeMap<String, Field> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldKey {
+    Ref(u32),
+    Inline(usize),
+}
+
+fn field_map_by_id(fields: &[Field]) -> BTreeMap<FieldKey, &Field> {
     fields
         .iter()
-        .map(|field| (field.name.clone(), field.clone()))
+        .enumerate()
+        .map(|(idx, field)| {
+            let key = match field.id {
+                Some(id) => FieldKey::Ref(id.number),
+                None => FieldKey::Inline(idx),
+            };
+            (key, field)
+        })
         .collect()
 }
 
@@ -615,7 +674,9 @@ fn is_doc_timestamp(file: &File, field: &Field) -> bool {
         || read::name(file, dict, "SubFilter").as_deref() == Some("ETSI.RFC3161")
 }
 
-fn page_content_differs(older: &File, old_page: &Page, newer: &File, new_page: &Page) -> bool {
+fn page_content_differs(cmp: &CompareCtx<'_>, old_page: &Page, new_page: &Page) -> bool {
+    let older = cmp.older;
+    let newer = cmp.newer;
     let old_content = read::page_content(older, old_page).ok();
     let new_content = read::page_content(newer, new_page).ok();
     if old_content != new_content {
@@ -639,7 +700,7 @@ fn page_content_differs(older: &File, old_page: &Page, newer: &File, new_page: &
     // shadings, color spaces, property lists) to defeat resource-swapping shadow attacks.
     let old_res = Object::Dict(read::page_resources(older, old_page));
     let new_res = Object::Dict(read::page_resources(newer, new_page));
-    if !deep_equal(older, &old_res, newer, &new_res) {
+    if !cmp.is_equal(&old_res, &new_res) {
         return true;
     }
 
@@ -651,7 +712,7 @@ fn page_content_differs(older: &File, old_page: &Page, newer: &File, new_page: &
     ] {
         let a = old_page.attribute(key).unwrap_or(&Object::Null);
         let b = new_page.attribute(key).unwrap_or(&Object::Null);
-        if !deep_equal(older, a, newer, b) {
+        if !cmp.is_equal(a, b) {
             return true;
         }
     }
@@ -690,14 +751,14 @@ fn page_content_differs(older: &File, old_page: &Page, newer: &File, new_page: &
     for key in extra_keys {
         let a = old_page.dict().get(&key).unwrap_or(&Object::Null);
         let b = new_page.dict().get(&key).unwrap_or(&Object::Null);
-        if !deep_equal(older, a, newer, b) {
+        if !cmp.is_equal(a, b) {
             return true;
         }
     }
     false
 }
 
-fn annotations_differ(older: &File, old_page: &Page, newer: &File, new_page: &Page) -> bool {
+fn annotations_differ(cmp: &CompareCtx<'_>, old_page: &Page, new_page: &Page) -> bool {
     let extract = |file: &File, page: &Page| -> Vec<Dict> {
         read::array(file, page.dict(), "Annots")
             .into_iter()
@@ -712,19 +773,291 @@ fn annotations_differ(older: &File, old_page: &Page, newer: &File, new_page: &Pa
             })
             .collect()
     };
-    let old_annots = extract(older, old_page);
-    let new_annots = extract(newer, new_page);
+    let old_annots = extract(cmp.older, old_page);
+    let new_annots = extract(cmp.newer, new_page);
     if old_annots.len() != new_annots.len() {
         return true;
     }
-    old_annots.into_iter().zip(new_annots).any(|(a, b)| {
-        !deep_equal(
-            older,
-            &Object::Dict(Arc::new(a)),
-            newer,
-            &Object::Dict(Arc::new(b)),
-        )
-    })
+    old_annots
+        .into_iter()
+        .zip(new_annots)
+        .any(|(a, b)| !cmp.is_equal(&Object::Dict(Arc::new(a)), &Object::Dict(Arc::new(b))))
+}
+
+fn new_annotations_overlap_existing(
+    cmp: &CompareCtx<'_>,
+    page_index: usize,
+    old_page: &Page,
+    new_page: &Page,
+) -> bool {
+    let old_annots: Vec<Dict> = read::array(cmp.older, old_page.dict(), "Annots")
+        .into_iter()
+        .filter_map(|item| {
+            let mut dict = cmp.older.resolve(&item).as_dict()?.clone();
+            if read::name(cmp.older, &dict, "Subtype").as_deref() == Some("Widget") {
+                return None;
+            }
+            dict.remove("P");
+            Some(dict)
+        })
+        .collect();
+
+    for item in read::array(cmp.newer, new_page.dict(), "Annots") {
+        let Some(dict) = cmp.newer.resolve(&item).as_dict().cloned() else {
+            continue;
+        };
+        if read::name(cmp.newer, &dict, "Subtype").as_deref() == Some("Widget") {
+            continue;
+        }
+        let mut stripped = dict.clone();
+        stripped.remove("P");
+        let unchanged = old_annots.iter().any(|old_d| {
+            cmp.is_equal(
+                &Object::Dict(Arc::new(old_d.clone())),
+                &Object::Dict(Arc::new(stripped.clone())),
+            )
+        });
+        if unchanged {
+            continue;
+        }
+        if let Some(rect) = read::rect(cmp.newer, &dict, "Rect")
+            && !rect.is_empty()
+            && rect_overlaps_existing_content_or_widgets(cmp.older, page_index, rect)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn field_widgets_overlap_existing(
+    older: &File,
+    newer: &File,
+    field: &Field,
+    new_widget_pages: &BTreeMap<u32, Vec<usize>>,
+) -> bool {
+    for (wid, wdict) in &field.widgets {
+        let Some(rect) = read::rect(newer, wdict, "Rect") else {
+            continue;
+        };
+        if rect.is_empty() {
+            continue;
+        }
+        let pages: Vec<usize> = wid
+            .and_then(|id| new_widget_pages.get(&id.number).cloned())
+            .or_else(|| {
+                field
+                    .id
+                    .and_then(|id| new_widget_pages.get(&id.number).cloned())
+            })
+            .unwrap_or_else(|| vec![0]);
+        for page_index in pages {
+            if rect_overlaps_existing_content_or_widgets(older, page_index, rect) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether a newly added widget or annotation rectangle (in PDF page user space) overlaps
+/// existing page content (text, painted paths, images, forms) or existing widgets on `page_index`.
+fn rect_overlaps_existing_content_or_widgets(
+    older: &File,
+    page_index: usize,
+    new_rect: Rect,
+) -> bool {
+    if new_rect.is_empty() {
+        return false;
+    }
+    let Ok(page) = older.page(page_index) else {
+        return false;
+    };
+    // 1. Check overlap with any existing annotation / signed widget on the page.
+    for item in read::array(older, page.dict(), "Annots") {
+        if let Some(dict) = older.resolve(&item).as_dict()
+            && let Some(existing_rect) = read::rect(older, dict, "Rect")
+            && !existing_rect.is_empty()
+            && !existing_rect.intersect(new_rect).is_empty()
+        {
+            return true;
+        }
+    }
+    // 2. Check overlap with painted content in the page's content stream (in PDF user space).
+    let Ok(bytes) = read::page_content(older, &page) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    let resources = read::page_resources(older, &page);
+    let xobjects = read::dict(older, &resources, "XObject");
+    let mut ctm = Matrix::IDENTITY;
+    let mut ctm_stack: Vec<Matrix> = Vec::new();
+    let mut text_mat = Matrix::IDENTITY;
+    let mut line_mat = Matrix::IDENTITY;
+    let mut font_size = 12.0_f32;
+    let mut leading = 0.0_f32;
+    let mut path_bounds: Option<Rect> = None;
+
+    let include_pt = |bounds: &mut Option<Rect>, pt: Point| {
+        let r = Rect::new(pt.x, pt.y, pt.x, pt.y);
+        *bounds = Some(match *bounds {
+            Some(prev) => prev.enclose(r),
+            None => r,
+        });
+    };
+
+    for op in OperationParser::new(&bytes, older.limits().max_depth).take(50_000) {
+        match op {
+            Operation::Save => ctm_stack.push(ctm),
+            Operation::Restore => {
+                if let Some(prev) = ctm_stack.pop() {
+                    ctm = prev;
+                }
+            }
+            Operation::Concat(m) => {
+                ctm = m.concat(ctm);
+            }
+            Operation::MoveTo(p) | Operation::LineTo(p) => include_pt(&mut path_bounds, p),
+            Operation::CurveTo(p1, p2, p3) => {
+                include_pt(&mut path_bounds, p1);
+                include_pt(&mut path_bounds, p2);
+                include_pt(&mut path_bounds, p3);
+            }
+            Operation::CurveFromCurrent(p2, p3) | Operation::CurveToFinal(p2, p3) => {
+                include_pt(&mut path_bounds, p2);
+                include_pt(&mut path_bounds, p3);
+            }
+            Operation::Rectangle {
+                origin,
+                width,
+                height,
+            } => {
+                let r = Rect::new(origin.x, origin.y, origin.x + width, origin.y + height);
+                path_bounds = Some(match path_bounds {
+                    Some(prev) => prev.enclose(r),
+                    None => r,
+                });
+            }
+            Operation::PaintPath(painting) => {
+                if let Some(pb) = path_bounds.take()
+                    && painting != crate::content::PathPainting::Discard
+                {
+                    let user_rect = ctm.transform_rect(pb);
+                    if !user_rect.is_empty() && !user_rect.intersect(new_rect).is_empty() {
+                        return true;
+                    }
+                }
+            }
+            Operation::BeginText => {
+                text_mat = Matrix::IDENTITY;
+                line_mat = Matrix::IDENTITY;
+            }
+            Operation::TextMatrix(m) => {
+                text_mat = m;
+                line_mat = m;
+            }
+            Operation::TextMove(tx, ty) => {
+                line_mat = Matrix::translate(tx, ty).concat(line_mat);
+                text_mat = line_mat;
+            }
+            Operation::TextMoveLeading(tx, ty) => {
+                leading = -ty;
+                line_mat = Matrix::translate(tx, ty).concat(line_mat);
+                text_mat = line_mat;
+            }
+            Operation::TextLeading(l) => leading = l,
+            Operation::NextLine => {
+                line_mat = Matrix::translate(0.0, -leading).concat(line_mat);
+                text_mat = line_mat;
+            }
+            Operation::Font { size, .. } => {
+                font_size = size.abs().max(1.0);
+            }
+            Operation::ShowText(s) => {
+                let n = s.as_bytes().len().max(1) as f32;
+                let w = n * 0.5 * font_size;
+                let rect = text_mat.concat(ctm).transform_rect(Rect::new(
+                    0.0,
+                    -0.25 * font_size,
+                    w,
+                    0.9 * font_size,
+                ));
+                if !rect.is_empty() && !rect.intersect(new_rect).is_empty() {
+                    return true;
+                }
+                text_mat = Matrix::translate(w, 0.0).concat(text_mat);
+            }
+            Operation::ShowAdjusted(items) => {
+                let mut byte_count = 0usize;
+                for item in items.iter() {
+                    if let TextItem::Text(s) = item {
+                        byte_count += s.as_bytes().len();
+                    }
+                }
+                if byte_count > 0 {
+                    let w = (byte_count as f32) * 0.5 * font_size;
+                    let rect = text_mat.concat(ctm).transform_rect(Rect::new(
+                        0.0,
+                        -0.25 * font_size,
+                        w,
+                        0.9 * font_size,
+                    ));
+                    if !rect.is_empty() && !rect.intersect(new_rect).is_empty() {
+                        return true;
+                    }
+                    text_mat = Matrix::translate(w, 0.0).concat(text_mat);
+                }
+            }
+            Operation::NextLineShow(s) | Operation::NextLineShowSpaced { text: s, .. } => {
+                line_mat = Matrix::translate(0.0, -leading).concat(line_mat);
+                text_mat = line_mat;
+                let n = s.as_bytes().len().max(1) as f32;
+                let w = n * 0.5 * font_size;
+                let rect = text_mat.concat(ctm).transform_rect(Rect::new(
+                    0.0,
+                    -0.25 * font_size,
+                    w,
+                    0.9 * font_size,
+                ));
+                if !rect.is_empty() && !rect.intersect(new_rect).is_empty() {
+                    return true;
+                }
+                text_mat = Matrix::translate(w, 0.0).concat(text_mat);
+            }
+            Operation::XObject(name) => {
+                let local_rect = xobjects
+                    .get_bytes(name.as_bytes())
+                    .and_then(|obj| {
+                        let Object::Stream(stream) = older.resolve(obj) else {
+                            return None;
+                        };
+                        if read::name(older, &stream.dict, "Subtype").as_deref() == Some("Form") {
+                            let bbox = read::rect(older, &stream.dict, "BBox")?;
+                            let mat = read::matrix(older, &stream.dict, "Matrix")
+                                .unwrap_or(Matrix::IDENTITY);
+                            Some(mat.transform_rect(bbox))
+                        } else {
+                            Some(Rect::new(0.0, 0.0, 1.0, 1.0))
+                        }
+                    })
+                    .unwrap_or_else(|| Rect::new(0.0, 0.0, 1.0, 1.0));
+                let user_rect = ctm.transform_rect(local_rect);
+                if !user_rect.is_empty() && !user_rect.intersect(new_rect).is_empty() {
+                    return true;
+                }
+            }
+            Operation::InlineImage(_) => {
+                let user_rect = ctm.transform_rect(Rect::new(0.0, 0.0, 1.0, 1.0));
+                if !user_rect.is_empty() && !user_rect.intersect(new_rect).is_empty() {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn classify_non_widget_annotations(file: &File, page: &Page, seen: &mut BTreeSet<u32>) {
@@ -779,10 +1112,9 @@ fn map_widgets_to_pages(file: &File) -> BTreeMap<u32, Vec<usize>> {
 }
 
 fn unowned_widgets_differ(
-    older: &File,
+    cmp: &CompareCtx<'_>,
     old_page: &Page,
     old_acro_widgets: &BTreeSet<u32>,
-    newer: &File,
     new_page: &Page,
     new_acro_widgets: &BTreeSet<u32>,
 ) -> bool {
@@ -804,19 +1136,14 @@ fn unowned_widgets_differ(
             })
             .collect()
     };
-    let a = collect_unowned(older, old_page, old_acro_widgets);
-    let b = collect_unowned(newer, new_page, new_acro_widgets);
+    let a = collect_unowned(cmp.older, old_page, old_acro_widgets);
+    let b = collect_unowned(cmp.newer, new_page, new_acro_widgets);
     if a.len() != b.len() {
         return true;
     }
-    a.into_iter().zip(b).any(|(da, db)| {
-        !deep_equal(
-            older,
-            &Object::Dict(Arc::new(da)),
-            newer,
-            &Object::Dict(Arc::new(db)),
-        )
-    })
+    a.into_iter()
+        .zip(b)
+        .any(|(da, db)| !cmp.is_equal(&Object::Dict(Arc::new(da)), &Object::Dict(Arc::new(db))))
 }
 
 fn existing_sig_widget_rect_changed(
@@ -840,9 +1167,8 @@ fn existing_sig_widget_rect_changed(
 }
 
 fn widgets_geometry_or_flags_differ(
-    older: &File,
+    cmp: &CompareCtx<'_>,
     old_field: &Field,
-    newer: &File,
     new_field: &Field,
 ) -> bool {
     if old_field.widgets.len() != new_field.widgets.len() {
@@ -852,16 +1178,18 @@ fn widgets_geometry_or_flags_differ(
         if old_id.map(|i| i.number) != new_id.map(|i| i.number) {
             return true;
         }
-        if read::rect(older, old_w, "Rect") != read::rect(newer, new_w, "Rect") {
+        if read::rect(cmp.older, old_w, "Rect") != read::rect(cmp.newer, new_w, "Rect") {
             return true;
         }
-        if read::int(older, old_w, "F").unwrap_or(0) != read::int(newer, new_w, "F").unwrap_or(0) {
+        if read::int(cmp.older, old_w, "F").unwrap_or(0)
+            != read::int(cmp.newer, new_w, "F").unwrap_or(0)
+        {
             return true;
         }
         for key in ["MK", "BS", "Border", "C", "A", "AA", "OC"] {
             let a = old_w.get(key).unwrap_or(&Object::Null);
             let b = new_w.get(key).unwrap_or(&Object::Null);
-            if !deep_equal(older, a, newer, b) {
+            if !cmp.is_equal(a, b) {
                 return true;
             }
         }
@@ -870,9 +1198,8 @@ fn widgets_geometry_or_flags_differ(
 }
 
 fn widgets_appearance_or_state_differ(
-    older: &File,
+    cmp: &CompareCtx<'_>,
     old_field: &Field,
-    newer: &File,
     new_field: &Field,
 ) -> bool {
     if old_field.widgets.len() != new_field.widgets.len() {
@@ -882,7 +1209,7 @@ fn widgets_appearance_or_state_differ(
         for key in ["AP", "AS"] {
             let a = old_w.get(key).unwrap_or(&Object::Null);
             let b = new_w.get(key).unwrap_or(&Object::Null);
-            if !deep_equal(older, a, newer, b) {
+            if !cmp.is_equal(a, b) {
                 return true;
             }
         }
@@ -890,26 +1217,20 @@ fn widgets_appearance_or_state_differ(
     false
 }
 
-fn widgets_visually_differ(
-    older: &File,
-    old_field: &Field,
-    newer: &File,
-    new_field: &Field,
-) -> bool {
-    widgets_geometry_or_flags_differ(older, old_field, newer, new_field)
-        || widgets_appearance_or_state_differ(older, old_field, newer, new_field)
+fn widgets_visually_differ(cmp: &CompareCtx<'_>, old_field: &Field, new_field: &Field) -> bool {
+    widgets_geometry_or_flags_differ(cmp, old_field, new_field)
+        || widgets_appearance_or_state_differ(cmp, old_field, new_field)
 }
 
 fn field_non_value_entries_differ(
-    older: &File,
+    cmp: &CompareCtx<'_>,
     old_field: &Field,
-    newer: &File,
     new_field: &Field,
 ) -> bool {
     for key in ["FT", "Ff", "DV", "Opt", "MaxLen", "DA", "Q", "DS", "RV"] {
         let a = old_field.dict.get(key).unwrap_or(&Object::Null);
         let b = new_field.dict.get(key).unwrap_or(&Object::Null);
-        if !deep_equal(older, a, newer, b) {
+        if !cmp.is_equal(a, b) {
             return true;
         }
     }
@@ -963,14 +1284,15 @@ fn flag_field_pages(
 }
 
 fn classify_acroform(
-    older: &File,
+    cmp: &CompareCtx<'_>,
     old_root: &Dict,
-    newer: &File,
     new_root: &Dict,
     allow_dr_growth: bool,
     classified: &mut BTreeSet<u32>,
     changes: &mut Vec<RevisionChange>,
 ) {
+    let older = cmp.older;
+    let newer = cmp.newer;
     if let Some(id) = new_root.get("AcroForm").and_then(Object::as_reference) {
         classified.insert(id.number);
     }
@@ -985,29 +1307,36 @@ fn classify_acroform(
         .cloned()
         .unwrap_or_default();
 
-    // Detect any tampering with `/AcroForm /XFA`.
-    if !deep_equal(
-        older,
-        old_acro.get("XFA").unwrap_or(&Object::Null),
-        newer,
-        new_acro.get("XFA").unwrap_or(&Object::Null),
-    ) {
-        changes.push(RevisionChange::CatalogEntryChanged {
-            key: "AcroForm.XFA".into(),
-        });
-    } else {
-        collect_referenced_objects(newer, new_acro.get("XFA"), classified, 0);
+    // Detect any tampering with `/AcroForm /XFA`, `/NeedAppearances`, `/DA`, or `/Q`.
+    for (key, label) in [
+        ("XFA", "AcroForm.XFA"),
+        ("NeedAppearances", "AcroForm.NeedAppearances"),
+        ("DA", "AcroForm.DA"),
+        ("Q", "AcroForm.Q"),
+    ] {
+        if !cmp.is_equal(
+            old_acro.get(key).unwrap_or(&Object::Null),
+            new_acro.get(key).unwrap_or(&Object::Null),
+        ) {
+            changes.push(RevisionChange::CatalogEntryChanged { key: label.into() });
+        } else if key == "XFA" {
+            collect_referenced_objects(newer, new_acro.get("XFA"), classified, 0);
+        }
     }
 
-    // Classify `/DR` when unchanged or legitimately extended for regenerated field appearances.
-    let dr_unchanged = deep_equal(
-        older,
-        old_acro.get("DR").unwrap_or(&Object::Null),
-        newer,
-        new_acro.get("DR").unwrap_or(&Object::Null),
-    );
-    if dr_unchanged || allow_dr_growth {
+    // Check `/DR` (both inline and indirect). Allow purely additive resource additions only when
+    // legitimate appearance updates happened; otherwise report `/AcroForm /DR` tampering.
+    let old_dr = old_acro.get("DR").unwrap_or(&Object::Null);
+    let new_dr = new_acro.get("DR").unwrap_or(&Object::Null);
+    let dr_unchanged = cmp.is_equal(old_dr, new_dr);
+    if dr_unchanged {
         collect_referenced_objects(newer, new_acro.get("DR"), classified, 0);
+    } else if allow_dr_growth && dr_grew_additively(cmp, old_dr, new_dr) {
+        collect_referenced_objects(newer, new_acro.get("DR"), classified, 0);
+    } else {
+        changes.push(RevisionChange::CatalogEntryChanged {
+            key: "AcroForm.DR".into(),
+        });
     }
 
     // Classify intermediate field group nodes along `/Fields` -> `/Kids`.
@@ -1036,94 +1365,181 @@ fn classify_acroform(
     }
 }
 
-fn deep_equal(older: &File, a: &Object, newer: &File, b: &Object) -> bool {
-    let mut seen = BTreeSet::new();
-    let mut budget = MAX_COMPARE_PAIRS;
-    deep_equal_inner(older, a, newer, b, &mut seen, &mut budget, 0)
-}
-
-fn deep_equal_inner(
-    older: &File,
-    a: &Object,
-    newer: &File,
-    b: &Object,
-    seen: &mut BTreeSet<(u32, u32)>,
-    budget: &mut usize,
-    depth: usize,
-) -> bool {
-    if *budget == 0 || depth > MAX_COMPARE_DEPTH {
+/// Returns `true` when every resource entry present in `old_dr` still exists with an equal value
+/// in `new_dr` (so `/DR` only gained new entries for regenerated appearances).
+fn dr_grew_additively(cmp: &CompareCtx<'_>, old_dr: &Object, new_dr: &Object) -> bool {
+    let old_res = cmp.older.resolve(old_dr);
+    if matches!(old_res, Object::Null) {
+        return true;
+    }
+    let Some(old_dict) = old_res.as_dict() else {
         return false;
+    };
+    let Some(new_dict) = cmp.newer.resolve(new_dr).as_dict().cloned() else {
+        return false;
+    };
+    for (cat_key, old_val) in old_dict.iter() {
+        let Some(new_val) = new_dict.get_bytes(cat_key.as_bytes()) else {
+            return false;
+        };
+        if let (Some(old_sub), Some(new_sub)) = (
+            cmp.older.resolve(old_val).as_dict(),
+            cmp.newer.resolve(new_val).as_dict(),
+        ) {
+            for (k, v) in old_sub.iter() {
+                let Some(nv) = new_sub.get_bytes(k.as_bytes()) else {
+                    return false;
+                };
+                if !cmp.is_equal(v, nv) {
+                    return false;
+                }
+            }
+        } else if !cmp.is_equal(old_val, new_val) {
+            return false;
+        }
     }
-    *budget -= 1;
+    true
+}
 
-    if let (Object::Reference(ia), Object::Reference(ib)) = (a, b) {
-        if !seen.insert((ia.number, ib.number)) {
-            return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompareOutcome {
+    Equal,
+    Different,
+    BudgetExceeded,
+}
+
+struct CompareCtx<'a> {
+    older: &'a File,
+    newer: &'a File,
+    old_pages: BTreeMap<u32, usize>,
+    new_pages: BTreeMap<u32, usize>,
+}
+
+impl<'a> CompareCtx<'a> {
+    fn new(older: &'a File, newer: &'a File) -> Self {
+        let index_pages = |file: &File| -> BTreeMap<u32, usize> {
+            let mut map = BTreeMap::new();
+            for i in 0..file.page_count() {
+                if let Ok(page) = file.page(i)
+                    && let Some(id) = page.id()
+                {
+                    map.insert(id.number, i);
+                }
+            }
+            map
+        };
+        Self {
+            older,
+            newer,
+            old_pages: index_pages(older),
+            new_pages: index_pages(newer),
         }
-        let oa = older.object(*ia);
-        let ob = newer.object(*ib);
-        return deep_equal_inner(older, &oa, newer, &ob, seen, budget, depth + 1);
     }
 
-    let ra = older.resolve(a);
-    let rb = newer.resolve(b);
-    match (&ra, &rb) {
-        (Object::Null, Object::Null) => true,
-        (Object::Bool(x), Object::Bool(y)) => x == y,
-        (Object::Int(x), Object::Int(y)) => x == y,
-        (Object::Real(x), Object::Real(y)) => x == y,
-        (Object::Int(x), Object::Real(y)) => (*x as f64) == y.value(),
-        (Object::Real(x), Object::Int(y)) => x.value() == (*y as f64),
-        (Object::Name(x), Object::Name(y)) => x == y,
-        (Object::String(x), Object::String(y)) => x == y,
-        (Object::Array(xa), Object::Array(xb)) => {
-            xa.len() == xb.len()
-                && xa
-                    .iter()
-                    .zip(xb.iter())
-                    .all(|(va, vb)| deep_equal_inner(older, va, newer, vb, seen, budget, depth + 1))
+    fn is_equal(&self, a: &Object, b: &Object) -> bool {
+        self.compare(a, b) == CompareOutcome::Equal
+    }
+
+    /// Compares two PDF objects iteratively. References to `/Type /Page` objects are compared by
+    /// page object number and page index without recursing into `/Page -> /Annots`, `/Next`
+    /// sibling chains do not increase recursion depth, and hitting the traversal cap fails closed
+    /// with [`CompareOutcome::BudgetExceeded`].
+    fn compare(&self, a: &Object, b: &Object) -> CompareOutcome {
+        let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut budget = MAX_COMPARE_PAIRS;
+        let mut stack: Vec<(Object, Object, usize)> = vec![(a.clone(), b.clone(), 0)];
+
+        while let Some((cur_a, cur_b, depth)) = stack.pop() {
+            if budget == 0 || depth > MAX_COMPARE_DEPTH {
+                return CompareOutcome::BudgetExceeded;
+            }
+            budget -= 1;
+
+            if let (Object::Reference(ia), Object::Reference(ib)) = (&cur_a, &cur_b) {
+                let pa = self.old_pages.get(&ia.number);
+                let pb = self.new_pages.get(&ib.number);
+                if pa.is_some() || pb.is_some() {
+                    if ia.number == ib.number && pa == pb {
+                        continue;
+                    }
+                    return CompareOutcome::Different;
+                }
+                if !seen.insert((ia.number, ib.number)) {
+                    continue;
+                }
+                let oa = self.older.object(*ia);
+                let ob = self.newer.object(*ib);
+                stack.push((oa, ob, depth));
+                continue;
+            }
+
+            // If only one side is a reference to a `/Type /Page`, they cannot match.
+            if let Object::Reference(ia) = &cur_a
+                && self.old_pages.contains_key(&ia.number)
+            {
+                return CompareOutcome::Different;
+            }
+            if let Object::Reference(ib) = &cur_b
+                && self.new_pages.contains_key(&ib.number)
+            {
+                return CompareOutcome::Different;
+            }
+
+            let ra = self.older.resolve(&cur_a);
+            let rb = self.newer.resolve(&cur_b);
+            match (&ra, &rb) {
+                (Object::Null, Object::Null) => {}
+                (Object::Bool(x), Object::Bool(y)) if x == y => {}
+                (Object::Int(x), Object::Int(y)) if x == y => {}
+                (Object::Real(x), Object::Real(y)) if x == y => {}
+                (Object::Int(x), Object::Real(y)) if (*x as f64) == y.value() => {}
+                (Object::Real(x), Object::Int(y)) if x.value() == (*y as f64) => {}
+                (Object::Name(x), Object::Name(y)) if x == y => {}
+                (Object::String(x), Object::String(y)) if x == y => {}
+                (Object::Array(xa), Object::Array(xb)) => {
+                    if xa.len() != xb.len() {
+                        return CompareOutcome::Different;
+                    }
+                    for (va, vb) in xa.iter().zip(xb.iter()).rev() {
+                        stack.push((va.clone(), vb.clone(), depth + 1));
+                    }
+                }
+                (Object::Dict(da), Object::Dict(db)) => {
+                    enqueue_dict_pairs(da, db, &[], depth, &mut stack);
+                }
+                (Object::Stream(sa), Object::Stream(sb)) => {
+                    let da = self.older.stream_bytes(sa);
+                    let db = self.newer.stream_bytes(sb);
+                    let bytes_match = if da.error.is_none() && db.error.is_none() {
+                        da.data == db.data
+                    } else {
+                        self.older.stream_raw(sa) == self.newer.stream_raw(sb)
+                    };
+                    if !bytes_match {
+                        return CompareOutcome::Different;
+                    }
+                    enqueue_dict_pairs(
+                        &sa.dict,
+                        &sb.dict,
+                        &["Length", "Filter", "DecodeParms"],
+                        depth,
+                        &mut stack,
+                    );
+                }
+                _ => return CompareOutcome::Different,
+            }
         }
-        (Object::Dict(da), Object::Dict(db)) => {
-            dicts_deep_equal(older, da, newer, db, &[], seen, budget, depth + 1)
-        }
-        (Object::Stream(sa), Object::Stream(sb)) => {
-            let da = older.stream_bytes(sa);
-            let db = newer.stream_bytes(sb);
-            let bytes_match = if da.error.is_none() && db.error.is_none() {
-                da.data == db.data
-            } else {
-                older.stream_raw(sa) == newer.stream_raw(sb)
-            };
-            bytes_match
-                && dicts_deep_equal(
-                    older,
-                    &sa.dict,
-                    newer,
-                    &sb.dict,
-                    &["Length", "Filter", "DecodeParms"],
-                    seen,
-                    budget,
-                    depth + 1,
-                )
-        }
-        _ => false,
+        CompareOutcome::Equal
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dicts_deep_equal(
-    older: &File,
+fn enqueue_dict_pairs(
     da: &Dict,
-    newer: &File,
     db: &Dict,
     skip_keys: &[&str],
-    seen: &mut BTreeSet<(u32, u32)>,
-    budget: &mut usize,
     depth: usize,
-) -> bool {
-    if depth > MAX_COMPARE_DEPTH {
-        return false;
-    }
+    stack: &mut Vec<(Object, Object, usize)>,
+) {
     let mut keys: BTreeSet<&[u8]> = BTreeSet::new();
     for (k, _) in da.iter() {
         if !skip_keys.iter().any(|s| s.as_bytes() == k.as_bytes()) {
@@ -1136,13 +1552,16 @@ fn dicts_deep_equal(
         }
     }
     for key in keys {
-        let va = da.get_bytes(key).unwrap_or(&Object::Null);
-        let vb = db.get_bytes(key).unwrap_or(&Object::Null);
-        if !deep_equal_inner(older, va, newer, vb, seen, budget, depth) {
-            return false;
-        }
+        let va = da.get_bytes(key).cloned().unwrap_or(Object::Null);
+        let vb = db.get_bytes(key).cloned().unwrap_or(Object::Null);
+        // Sibling `/Next`/`/Prev` links (such as outline items) traverse iteratively without consuming depth.
+        let next_depth = if key == b"Next" || key == b"Prev" {
+            depth
+        } else {
+            depth + 1
+        };
+        stack.push((va, vb, next_depth));
     }
-    true
 }
 
 fn streams_equal(older: &File, a: &Object, newer: &File, b: &Object) -> bool {
@@ -1408,6 +1827,150 @@ mod tests {
                 field: "amount".into()
             }],
             "legitimate form fill with regenerated AP must only report FormFieldChanged: {diff_legit:?}"
+        );
+    }
+
+    #[test]
+    fn detects_duplicate_field_name_spoof_and_allows_second_sig_with_long_outlines() {
+        use crate::protect::testing::{open_text, page_file_with};
+
+        let inc_save = |file: &File| -> File {
+            let bytes = write(
+                file,
+                &WriteOptions {
+                    mode: WriteMode::Incremental,
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("incremental write");
+            File::open(Arc::from(bytes), &OpenOptions::default()).expect("reopens")
+        };
+
+        // 1. N-04: adding a second field with the same `/T` name ("amount") placed FIRST in
+        // `/AcroForm /Fields` must be caught as a disallowed modification.
+        let field_doc = page_file_with(
+            "/AcroForm<</Fields[5 0 R]>>",
+            "/Annots[5 0 R]",
+            "BT ET",
+            "5 0 obj<</Type/Annot/Subtype/Widget/FT/Tx/T(amount)/V($90)/Rect[10 10 90 30]>>endobj",
+        );
+        let fv1_bytes = write(&field_doc, &WriteOptions::default()).expect("fv1");
+        let fv1 = File::open(Arc::from(fv1_bytes), &OpenOptions::default()).expect("opens fv1");
+
+        let mut spoof = Edit::new(&fv1);
+        let mut fake_widget = Dict::new();
+        fake_widget.set("Type", Object::name("Annot"));
+        fake_widget.set("Subtype", Object::name("Widget"));
+        fake_widget.set("FT", Object::name("Tx"));
+        fake_widget.set("T", PdfString::from_text("amount"));
+        fake_widget.set("V", PdfString::from_text("$99999"));
+        fake_widget.set(
+            "Rect",
+            vec![
+                Object::Int(10),
+                Object::Int(40),
+                Object::Int(90),
+                Object::Int(60),
+            ],
+        );
+        let fake_id = spoof.add(fake_widget);
+        let page_id = fv1.page(0).expect("p0").id().expect("p0 id");
+        spoof
+            .update_dict(page_id, |d| {
+                d.set(
+                    "Annots",
+                    vec![Object::from(fake_id), ObjRef::new(5, 0).into()],
+                );
+            })
+            .expect("updates annots");
+        spoof.update_root(|r| {
+            let mut acro = Dict::new();
+            acro.set(
+                "Fields",
+                vec![Object::from(fake_id), ObjRef::new(5, 0).into()],
+            );
+            r.set("AcroForm", acro);
+        });
+        let fv2 = inc_save(&spoof.commit());
+        let diff_spoof = diff_revisions(&fv1, &fv2);
+        assert!(
+            diff_spoof
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 }),
+            "duplicate-name field spoof must flag PageContentChanged: {diff_spoof:?}"
+        );
+        assert!(
+            diff_spoof.changes.iter().any(|c| matches!(
+                c,
+                RevisionChange::CatalogEntryChanged { key } if key.contains("DuplicateField(amount)")
+            )),
+            "expected DuplicateField(amount), got: {diff_spoof:?}"
+        );
+
+        // 2. N-14: long outline chain (>70 siblings referencing page 3 0 R) must NOT fail when a
+        // new signature widget is appended to page 0 `/Annots`.
+        let mut objects_str = String::from(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R/Outlines 10 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Contents 4 0 R>>endobj \
+             4 0 obj<</Length 5>>stream\nBT ET\nendstream endobj \
+             10 0 obj<</Type/Outlines/First 11 0 R/Last 85 0 R/Count 75>>endobj ",
+        );
+        for num in 11_u32..=85 {
+            let next_part = if num < 85 {
+                format!("/Next {} 0 R", num + 1)
+            } else {
+                String::new()
+            };
+            objects_str.push_str(&format!(
+                "{num} 0 obj<</Title(Bookmark {num})/Parent 10 0 R{next_part}/Dest[3 0 R/Fit]>>endobj "
+            ));
+        }
+        let base_outlined = open_text(&objects_str);
+        let ov1_bytes = write(&base_outlined, &WriteOptions::default()).expect("ov1");
+        let ov1 = File::open(Arc::from(ov1_bytes), &OpenOptions::default()).expect("opens ov1");
+
+        let mut add_sig = Edit::new(&ov1);
+        let mut sig_val = Dict::new();
+        sig_val.set("Type", Object::name("Sig"));
+        sig_val.set("ByteRange", vec![0.into(), 10.into(), 20.into(), 30.into()]);
+        sig_val.set("Contents", PdfString::new_hex([0xAB_u8; 8]));
+        let sig_val_ref = add_sig.add(sig_val);
+
+        let mut sig_widget = Dict::new();
+        sig_widget.set("Type", Object::name("Annot"));
+        sig_widget.set("Subtype", Object::name("Widget"));
+        sig_widget.set("FT", Object::name("Sig"));
+        sig_widget.set("T", PdfString::from_text("Sig2"));
+        sig_widget.set("V", sig_val_ref);
+        sig_widget.set("Rect", vec![0.into(), 0.into(), 0.into(), 0.into()]);
+        let sig_widget_ref = add_sig.add(sig_widget);
+
+        let op0 = ov1.page(0).expect("p0").id().expect("p0 id");
+        add_sig
+            .update_dict(op0, |d| d.set("Annots", vec![Object::from(sig_widget_ref)]))
+            .expect("adds sig widget to page");
+        add_sig.update_root(|r| {
+            let mut acro = Dict::new();
+            acro.set("Fields", vec![Object::from(sig_widget_ref)]);
+            r.set("AcroForm", acro);
+        });
+        let ov2 = inc_save(&add_sig.commit());
+        let diff_outlines = diff_revisions(&ov1, &ov2);
+        assert!(
+            !diff_outlines.changes.iter().any(|c| matches!(
+                c,
+                RevisionChange::CatalogEntryChanged { key } if key.starts_with("Outlines")
+            )),
+            "adding signature must not flag Outlines as changed: {diff_outlines:?}"
+        );
+        assert!(
+            diff_outlines
+                .changes
+                .contains(&RevisionChange::SignatureAdded {
+                    field: "Sig2".into()
+                }),
+            "expected SignatureAdded, got: {diff_outlines:?}"
         );
     }
 }

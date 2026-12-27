@@ -205,8 +205,7 @@ pub(crate) fn gf256_decode(field: &Gf2m, codewords: &mut [u8], ec_len: usize) ->
 /// Computes the `GF(929)` Reed-Solomon generator polynomial with first consecutive root `fcr`:
 /// `G(x) = prod_{i=0..ec_len} (x - 3^(fcr + i))` (highest-degree first, `G[0] = 1`).
 ///
-/// ISO/IEC 15438 (`PDF417`) uses `fcr = 1`; ISO/IEC 24728 (`MicroPDF417`) uses `fcr = 465`
-/// (`3^465 == -3 mod 929`, i.e., `prod_{i=1..=ec_len} (x + 3^i)`).
+/// ISO/IEC 15438 (`PDF417`) and ISO/IEC 24728 (`MicroPDF417`) both use `fcr = 1`.
 pub(crate) fn gf929_generator_fcr(field: &Gf929, ec_len: usize, fcr: usize) -> Vec<u16> {
     let mut poly = vec![1_u16];
     for i in 0..ec_len {

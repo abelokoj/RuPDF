@@ -29,7 +29,8 @@ use crate::convert::{
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
 use crate::handles::{
     ArcArchiveAdapter, CookieState, DocumentSession, HandleEntry, NativeDeviceKind, OutlineCursor,
-    WriterSession, global_handles,
+    WriterSession, effective_render_space, global_aa_level, global_anti_aliasing, global_handles,
+    global_icc_enabled, set_global_aa_level, set_global_icc_enabled,
 };
 
 /// Releases any native handle allocated by `rupdf-java`. Idempotent for closed or zero handles.
@@ -67,6 +68,58 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_activeHandleCount<'local>(
         .with_env(|_env| -> BindingResult<jlong> {
             Ok(i64::try_from(global_handles().len()).unwrap_or(i64::MAX))
         })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Sets the global anti-aliasing level (`0..=8`) applied during rasterization.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_contextSetAntiAliasLevel<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    bits: jint,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            set_global_aa_level(bits);
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Returns the global anti-aliasing level (`0..=8`) stored in the Rust runtime.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_contextGetAntiAliasLevel<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> { Ok(i32::from(global_aa_level())) })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Enables or disables global ICC color management during rendering.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_contextSetIccEnabled<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    enabled: jboolean,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            set_global_icc_enabled(enabled);
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
+/// Returns whether global ICC color management is enabled in the Rust runtime.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_contextIsIccEnabled<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jboolean> { Ok(global_icc_enabled()) })
         .resolve::<ThrowRuPdfException>()
 }
 
@@ -315,6 +368,28 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_docCountPages<'local>(
                 .clone();
             let count = snapshot.try_page_count(snapshot.cancel_token())?;
             Ok(usize_to_jint(count))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns the real chapter count of the document (`0` for empty documents, `1` for populated
+/// single-spine documents, and throws when locked).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_docCountChapters<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jint {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jint> {
+            let doc = global_handles().document(handle)?;
+            let snapshot = doc
+                .lock()
+                .expect("document session lock poisoned")
+                .document
+                .clone();
+            let pages = snapshot.try_page_count(snapshot.cancel_token())?;
+            Ok(if pages == 0 { 0 } else { 1 })
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -964,15 +1039,17 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pageToPixmap<'local>(
     unowned_env
         .with_env(|_env| -> BindingResult<jlong> {
             let (page, _) = global_handles().page(page_handle)?;
-            let space = if cs_handle > 0 {
+            let raw_space = if cs_handle > 0 {
                 (*global_handles().color_space(cs_handle)?).clone()
             } else {
                 rupdf_color::ColorSpace::device_rgb()
             };
+            let space = effective_render_space(raw_space);
             let cancel = global_handles().cancel_token_or_default(cookie_handle)?;
             let mut config = RenderConfig::new()
                 .with_transform(matrix_from_coords(a, b, c, d, e, f))
                 .with_color_space(space)
+                .with_anti_aliasing(global_anti_aliasing())
                 .with_alpha(if alpha {
                     AlphaChannel::Premultiplied
                 } else {
@@ -1228,15 +1305,19 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_displayListToPixmap<'local>(
     unowned_env
         .with_env(|_env| -> BindingResult<jlong> {
             let list = global_handles().display_list(list_handle)?;
-            let space = if cs_handle > 0 {
+            let raw_space = if cs_handle > 0 {
                 (*global_handles().color_space(cs_handle)?).clone()
             } else {
                 rupdf_color::ColorSpace::device_rgb()
             };
+            let space = effective_render_space(raw_space);
             let cancel = global_handles().cancel_token_or_default(cookie_handle)?;
+            let aa = global_anti_aliasing();
             let mut opts = rupdf::RenderOptions::default();
             opts.transform = matrix_from_coords(a, b, c, d, e, f);
             opts.space = space;
+            opts.anti_aliasing = aa;
+            opts.text_anti_aliasing = aa;
             opts.alpha = if alpha {
                 AlphaChannel::Premultiplied
             } else {

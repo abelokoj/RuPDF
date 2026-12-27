@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 
 /**
@@ -310,13 +311,160 @@ public final class JniSmokeTest {
         check(encodedQr.getPoints().length == 4, "BarcodeInfo points count mismatch");
         try (Pixmap qr = encodedQr.toPixmap();
              DisplayList qrDl = encodedQr.toDisplayList(new Rect(0, 0, 120, 120));
-             OcrEngine ocr = OcrEngine.builtinLatin()) {
+             OcrEngine ocr = OcrEngine.template()) {
             check(qrDl.getEventCount() > 0, "BarcodeInfo DisplayList should have events");
             List<BarcodeInfo> decoded = BarcodeInfo.decode(qr);
             check(!decoded.isEmpty(), "BarcodeInfo QR should decode");
             check("https://example.com/rupdf".equals(decoded.get(0).getText()), "Decoded BarcodeInfo text mismatch");
             check(decoded.get(0).getRawBytes().length > 0, "Decoded BarcodeInfo rawBytes empty");
             check(ocr.recognize(qr) != null, "OCR recognition returned null");
+        }
+
+        // N-56 / OCR-01: OcrsEngine.fromDir and default addOcrLayer fail cleanly without models
+        boolean ocrFromDirFailed = false;
+        try (OcrEngine ignored = OcrEngine.fromDir("nonexistent_rupdf_ocr_models_dir")) {
+            check(false, "OcrEngine.fromDir should fail when models are missing");
+        } catch (RuPdfException expected) {
+            ocrFromDirFailed = true;
+        }
+        check(ocrFromDirFailed, "OcrEngine.fromDir did not throw on missing models");
+
+        // N-80: Context AA/ICC wiring to Rust, real Image DPI & interpolate, real Document.countChapters
+        Context.setAntiAliasLevel(0);
+        check(Context.getAntiAliasLevel() == 0, "Context AA level 0 mismatch");
+        Context.disableICC();
+        check(!Context.isICCEnabled(), "Context ICC disable mismatch");
+        Context.setAntiAliasLevel(8);
+        check(Context.getAntiAliasLevel() == 8, "Context AA level 8 mismatch");
+        Context.enableICC();
+        check(Context.isICCEnabled(), "Context ICC enable mismatch");
+
+        try (Pixmap dpiPix = new Pixmap(ColorSpace.DeviceRGB, 16, 16, false)) {
+            dpiPix.clear(255);
+            dpiPix.setResolution(300, 300);
+            byte[] png300 = dpiPix.asPNG();
+            try (Image fromPng = new Image(png300);
+                 Image fromPix = new Image(dpiPix)) {
+                check(fromPng.getXResolution() == 300 && fromPng.getYResolution() == 300,
+                        "Image PNG DPI mismatch: " + fromPng.getXResolution() + "x" + fromPng.getYResolution());
+                check(fromPix.getXResolution() == 300 && fromPix.getYResolution() == 300,
+                        "Image Pixmap DPI mismatch: " + fromPix.getXResolution() + "x" + fromPix.getYResolution());
+                check(!fromPng.getInterpolate(), "Default Image.getInterpolate should be false");
+            }
+        }
+
+        // N-33, BND-01, N-68, PRO-02: rearrangePages, encrypted save, unknown option rejection, honest signatures
+        try (PDFDocument pdf = new PDFDocument()) {
+            check(pdf.countChapters() == 0, "Empty PDFDocument should report 0 chapters");
+            try (PDFObject ignored0 = pdf.insertPage(0, 100.0f, 100.0f, 0);
+                 PDFObject ignored1 = pdf.insertPage(1, 200.0f, 100.0f, 0);
+                 PDFObject ignored2 = pdf.insertPage(2, 300.0f, 100.0f, 0)) {
+                check(pdf.countChapters() == 1, "Populated PDFDocument should report 1 chapter");
+            }
+
+            pdf.rearrangePages(new int[] {2, 0, 2});
+            check(pdf.countPages() == 3, "rearrangePages count mismatch");
+            try (PDFPage p0 = pdf.loadPage(0);
+                 PDFPage p1 = pdf.loadPage(1);
+                 PDFPage p2 = pdf.loadPage(2)) {
+                check(Math.abs(p0.getBounds().width() - 300.0f) < 0.5f, "rearranged p0 width mismatch");
+                check(Math.abs(p1.getBounds().width() - 100.0f) < 0.5f, "rearranged p1 width mismatch");
+                check(Math.abs(p2.getBounds().width() - 300.0f) < 0.5f, "rearranged p2 width mismatch");
+            }
+
+            // Unknown save option and unknown encryption algorithm must throw RuPdfException
+            boolean unknownRejected = false;
+            try {
+                pdf.saveToBytes("bogus-option=yes");
+            } catch (RuPdfException expected) {
+                unknownRejected = true;
+            }
+            check(unknownRejected, "Unknown PDF save option must throw RuPdfException");
+
+            boolean badAlgoRejected = false;
+            try {
+                pdf.saveToBytes("encrypt=rot13,user-password=secret");
+            } catch (RuPdfException expected) {
+                badAlgoRejected = true;
+            }
+            check(badAlgoRejected, "Unknown encrypt algorithm must throw RuPdfException");
+
+            // AES-256 encrypted save must actually encrypt the output PDF
+            byte[] encBytes = pdf.saveToBytes("encrypt=aes-256,user-password=secret,owner-password=owner");
+            try (Document locked = Document.openDocument(encBytes, "enc.pdf")) {
+                check(locked.needsPassword(), "Encrypted PDF must report needsPassword()");
+                check(!locked.authenticatePassword("wrong"), "Wrong password must be rejected");
+                check(locked.authenticatePassword("secret"), "Correct user password must unlock PDF");
+                check(!locked.needsPassword(), "Unlocked PDF must not report needsPassword()");
+                check(locked.countPages() == 3, "Unlocked PDF page count mismatch");
+                PDFDocument unlockedPdf = locked.asPDF();
+                check(unlockedPdf != null, "Unlocked PDF should return PDFDocument");
+                byte[] openBytes = unlockedPdf.saveToBytes("decrypt");
+                try (Document reopenedOpen = Document.openDocument(openBytes, "open.pdf")) {
+                    check(!reopenedOpen.needsPassword(), "Decrypted PDF should not need password");
+                }
+            }
+        }
+
+        // N-68 / PRO-02: self-signed signature must report cryptoValid=true, chainTrusted=false, isValid=false;
+        // trusted root makes isValid=true; post-signing disallowed edit makes intact=false and isValid=false.
+        byte[] testP12 = Base64.getDecoder().decode(
+                "MIIEPgIBAzCCA+gGCSqGSIb3DQEHAaCCA9kEggPVMIID0TCCASgGCSqGSIb3DQEHAaCCARkEggEVMIIBETCCAQ0GCyqGSIb3"
+                + "DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQcUrVD8SjqmvjX7/lDX4SaSxskqgICJxACASAw"
+                + "DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPpwnV+pG6C7JySXjLMOBwYEUKBwqoxQj4JTazfh0SbPHqmjSpG8xJMppScM"
+                + "6lfP+LYaHasqWZZXS4rEqv1nZwgZ2dxOd55SmMzqbv1Cj+osWjlodvYqMa4BoSHKllyGCWGwMT4wGQYJKoZIhvcNAQkUMQwe"
+                + "CgByAHUAcABkAGYwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5ODMzNzI5ODU1MDCCAqEGCSqGSIb3DQEHBqCCApIwggKOAgEA"
+                + "MIIChwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSdkfUW7N5qW3SEMjUqP534PUVq6gICJxAC"
+                + "ASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEIpqANpda77MY5Pfcx7A5ZqAggIQ+wjDVBYHQqiqH32h9peUcGTo/v6N"
+                + "ATa7/NnnsFbfS6MDf/NMTBivnFkH7Id+0BrPQSmgcvTZVSfkftndO2KQawotJEjS35wSOH+odBJ4onnuySHEaPVwGSB0Fhcz"
+                + "D/Yn2snVkWKTw8BqEp9UctA8I2iTBmgQLXlLBc6+WGKhNngLYBoBBl0LnPU7R0noLUhRvMQxRBePvgw3ybd5Hr/xx16MKfmU"
+                + "ztxSW0zYJ7gglpdApWCc/zbd4bcgW9kWaUXPD6atMclvB3ywneUSGTF8CiE2Xhx7y9z7Xl5fj0oEU0rtTLmBsuokw8L8Cpw3S"
+                + "m+sbw8H+1TWZg212ek1fhV38YJmIcUDwe0HbwCojKEuMjfd5NGkvY2Qlj9knXKxc/WPRKfUUyIElfKgGALdLgkSrluGUW/Ob"
+                + "lfuH+YGnE6iEGCnIH+mRPhlAHOQBRwUDTq+7I8IyE1B8pNXAkXscJodsN1GESZzjUSVl9M1yJyiJUP6qpTLZbbizRB92rONv"
+                + "NXwkCnNJB+Khegs7MhE5Gqh7T0GYa2ATTcK0yyG5mbbMpQa4efJ0REDWrUcH8Vi3CtgIqWOcHXapA2ZxRNAYmoIta5ouIgCI"
+                + "bkhcPCoo7fwIRr9SDY1+H4nTNwH3DgSZ46dr+tAZ27slE6Y4d6L/GsPdlYR+M9N+KH66fcqK/szZpM4HGQAP3s94gpJXF12P"
+                + "U+lME0wMTANBglghkgBZQMEAgEFAAQgpFi+m0UUdJFag66AkRtU6o4EOMFu0xD8P3vq2AhjExYEFBk1Bx7nXiHgbPsOEHwi"
+                + "efhV8zd5AgInEA==");
+        byte[] testCertDer = Base64.getDecoder().decode(
+                "MIIBjTCCATKgAwIBAgIIGkGnxvKhCKswCgYIKoZIzj0EAwIwLDEOMAwGA1UEChMFUnVQREYxGjAYBgNVBAMTEVJ1UERGIFRl"
+                + "c3QgU2lnbmVyMCAXDTIwMDEwMTA1MDAwMFoYDzIxMTkxMjA4MDUwMDAwWjAsMQ4wDAYDVQQKEwVSdVBERjEaMBgGA1UEAxMR"
+                + "UnVQREYgVGVzdCBTaWduZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARyU4eVuPe/UnPe49/DsrR+p0coUFjFxnKzXPYO"
+                + "KTRG0gJlpfkhBRTu2VRK28mf7qRXb+7AeIc4cqWyK6gkezS0ozwwOjAdBgNVHQ4EFgQUZAafamrWYkEEBs906efTKSvvrDcw"
+                + "CwYDVR0PBAQDAgKEMAwGA1UdEwQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIw56uoXN2t2RRJ75pe4cxIQ+1uabbb0f3DJ"
+                + "iNpgyO/bAiEA2SQFARsUdBb0gztljDc9qlsbgThvNCRPD1U0otRqN8Y=");
+        try (PDFDocument signPdf = new PDFDocument();
+             PKCS7Signer signer = new PKCS7Signer(testP12, "testpw");
+             PKCS7Verifier trustedVerifier = new PKCS7Verifier()) {
+            try (PDFObject ignored = signPdf.insertPage(0, 200.0f, 100.0f, 0)) {
+                // inserted
+            }
+            signPdf.sign(signer, "Sig1", "Smoke", "Lab");
+            List<PKCS7Verifier.SignatureReport> untrusted = signPdf.verifySignatures();
+            check(untrusted.size() == 1, "Expected 1 signature report");
+            PKCS7Verifier.SignatureReport uRep = untrusted.get(0);
+            check(uRep.cryptoValid, "Self-signed signature should have cryptoValid=true");
+            check(uRep.intact, "Untampered signature should have intact=true");
+            check(!uRep.chainTrusted, "Self-signed signature without root must have chainTrusted=false");
+            check(!uRep.isValid(), "Self-signed signature without root must have isValid()=false");
+
+            trustedVerifier.addTrustedRoot(testCertDer);
+            List<PKCS7Verifier.SignatureReport> trusted = signPdf.verifySignatures(trustedVerifier);
+            check(trusted.size() == 1 && trusted.get(0).chainTrusted && trusted.get(0).isValid(),
+                    "Signature with supplied trusted root should be valid");
+
+            try (PDFObject ignoredTamper = signPdf.insertPage(1, 200.0f, 100.0f, 0)) {
+                // disallowed post-signing page addition
+            }
+            byte[] tamperedBytes = signPdf.saveToBytes("incremental");
+            try (Document tamperedDoc = Document.openDocument(tamperedBytes, "tampered.pdf")) {
+                PDFDocument tamperedPdf = tamperedDoc.asPDF();
+                check(tamperedPdf != null, "Tampered doc should be PDFDocument");
+                List<PKCS7Verifier.SignatureReport> tamperedReports =
+                        tamperedPdf.verifySignatures(trustedVerifier);
+                check(tamperedReports.size() == 1, "Expected 1 signature on tampered PDF");
+                check(!tamperedReports.get(0).intact, "Tampered PDF must report intact=false");
+                check(!tamperedReports.get(0).isValid(), "Tampered PDF must report isValid()=false");
+            }
         }
 
         long afterHandles = Context.activeHandleCount();

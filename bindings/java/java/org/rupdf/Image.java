@@ -61,15 +61,15 @@ public class Image extends NativeHandle {
     }
 
     public boolean getInterpolate() {
-        return false;
+        return metrics()[5] != 0;
     }
 
     public int getXResolution() {
-        return 72;
+        return metrics()[3];
     }
 
     public int getYResolution() {
-        return 72;
+        return metrics()[4];
     }
 
     public Pixmap toPixmap() {

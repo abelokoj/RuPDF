@@ -16,11 +16,10 @@ use rupdf_color::{ColorSpace, ColorSpaceKind, DefaultColorSpaces};
 use rupdf_core::{CancelToken, Matrix, Rect};
 use rupdf_display::{Layout, MetadataKey, OutlineItem, PageOptions, PageParts};
 use rupdf_js::{Class, Runtime, Scope, ScriptError, Value};
-use rupdf_ocr::{
-    LanguageSpec, OcrEngineKind, OcrOptions, OcrOutputFormat, OcrWriteOptions, TemplateOcrEngine,
-    ocr_document, write_ocr_output,
+use rupdf_ocr::{LanguageSpec, OcrEngineKind, OcrOptions, TemplateOcrEngine, ocr_document};
+use rupdf_pdf::content::{
+    LayerState, LayerVisibility, Layers, Sanitizer, TargetColors, page_usage, rewrite_pages,
 };
-use rupdf_pdf::content::{LayerState, LayerVisibility, Layers, TargetColors, page_usage};
 use rupdf_pdf::interactive::{
     AnnotationEdit, AnnotationKind, Appearances, FieldKind, Form, FormEdit, RefusingFormHost,
     ScriptConfig as FormScriptConfig, ScriptEngine, ScriptMode, annotations as list_annotations,
@@ -38,18 +37,19 @@ use rupdf_pdf::protect::{
     set_metadata, set_outline, sign_document, trim, verify,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
-use rupdf_pdf::syntax::write::{
-    Garbage, StreamMode, WriteMode, WriteOptions, write as write_pdf_file,
-};
+use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, write as write_pdf_file};
 use rupdf_pdf::syntax::{
     Dict, Edit, File as PdfFile, FileSpec, Graft, Name, ObjRef, Object as PdfObject,
     OpenOptions as PdfOpenOptions, PdfString, PdfVersion, Permissions, Stream,
 };
+use rupdf_pdf::writer::{OcrLayerOptions, add_ocr_layer_to_page};
 use rupdf_render::{AlphaChannel, Background, Samples};
 use rupdf_stext::{SearchHit, SearchOptions, Searcher, StextOptions, TextPage};
 
-use crate::commands::draw::{CliOcrEngineRequest, build_ocr_engine};
-use crate::pdf_fmt::{FormatStyle, format_object, object_to_json};
+use crate::commands::draw::{CliOcrEngineRequest, OCR_MODEL_DIR_REQUIRED_ERROR, build_ocr_engine};
+use crate::pdf_fmt::{
+    FormatStyle, ParsedPdfWriteOptions, format_object, object_to_json, parse_pdf_write_options,
+};
 use crate::script::archive_ext::JsOutlineIterator;
 use crate::script::draw::{
     JsDisplayList, JsFont, JsImage, JsPixmap, parse_stext_options, replay_list_to_js_device,
@@ -112,6 +112,7 @@ pub(crate) struct PdfDocState {
     pub(crate) journal: Option<DocJournal>,
     pub(crate) unsaved_changes: bool,
     pub(crate) signed_verbatim: bool,
+    pub(crate) has_signed_base: bool,
     pub(crate) layer_state: Option<LayerState>,
     pub(crate) editing_widgets: HashSet<ObjRef>,
     pub(crate) page_default_cs: HashMap<usize, DefaultColorSpaces>,
@@ -125,6 +126,7 @@ impl PdfDocState {
             journal: None,
             unsaved_changes: false,
             signed_verbatim: false,
+            has_signed_base: false,
             layer_state: None,
             editing_widgets: HashSet::new(),
             page_default_cs: HashMap::new(),
@@ -134,21 +136,27 @@ impl PdfDocState {
 
     pub(crate) fn snapshot_doc(&self) -> Document {
         let file = self.edit.file().clone();
-        let mut opts = OpenOptions::default();
-        opts.limits = self.file_state.borrow().limits;
+        let opts = self.file_state.borrow().open_options();
         Document::from_pdf_file(file, &opts)
+    }
+
+    pub(crate) fn mark_modified(&mut self) {
+        self.unsaved_changes = true;
+        self.signed_verbatim = false;
     }
 
     pub(crate) fn replace_file(&mut self, file: PdfFile) {
         self.edit = Edit::new(&file);
         self.unsaved_changes = true;
         self.signed_verbatim = false;
+        self.has_signed_base = false;
     }
 
     pub(crate) fn replace_signed_file(&mut self, file: PdfFile) {
         self.edit = Edit::new(&file);
         self.unsaved_changes = true;
         self.signed_verbatim = true;
+        self.has_signed_base = true;
     }
 
     pub(crate) fn ensure_layers(&mut self) -> &mut LayerState {
@@ -187,7 +195,7 @@ impl PdfDocState {
         self.edit.update_root(|catalog| {
             catalog.set("OCProperties", ocprops);
         });
-        self.unsaved_changes = true;
+        self.mark_modified();
     }
 }
 
@@ -363,8 +371,7 @@ fn open_document_from_args(
     } else {
         Some(val_to_string(scope, hint)?)
     };
-    let mut open_opts = OpenOptions::default();
-    open_opts.limits = state.borrow().limits;
+    let open_opts = state.borrow().open_options();
 
     if let Value::Object(obj) = first
         && let Some(buf) = scope.host_value::<JsBuffer>(obj)
@@ -1020,7 +1027,7 @@ fn register_pdf_document(
             guard.edit.update_root(|root| {
                 root.set("Version", PdfObject::name(&ver_str));
             });
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("countPages", 0, |this, _, _| {
@@ -1064,11 +1071,21 @@ fn register_pdf_document(
         })
         .method("getMetaData", 1, |this, scope, args| {
             let key_name = val_to_string(scope, arg(args, 0))?;
-            let Some(key) = metadata_key_from_name(&key_name) else {
-                return Ok(Value::Null);
-            };
-            let doc = this.0.borrow().snapshot_doc();
-            Ok(doc.metadata(key).map_or(Value::Null, Value::String))
+            if let Some(key) = metadata_key_from_name(&key_name) {
+                let doc = this.0.borrow().snapshot_doc();
+                return Ok(doc.metadata(key).map_or(Value::Null, Value::String));
+            }
+            let raw_key = key_name
+                .trim()
+                .strip_prefix("info:")
+                .or_else(|| key_name.trim().strip_prefix("INFO:"))
+                .unwrap_or(key_name.trim());
+            let file = this.0.borrow().edit.file().clone();
+            let meta = read_metadata(&file);
+            if let Some(val) = meta.custom.get(raw_key) {
+                return Ok(Value::String(val.clone()));
+            }
+            Ok(Value::Null)
         })
         .method("setMetaData", 2, |this, scope, args| {
             let key_name = val_to_string(scope, arg(args, 0))?;
@@ -1087,7 +1104,24 @@ fn register_pdf_document(
                 "info:keywords" | "keywords" => meta.keywords = value_opt,
                 "info:creator" | "creator" => meta.creator = value_opt,
                 "info:producer" | "producer" => meta.producer = value_opt,
-                _ => {}
+                "language" | "lang" => meta.language = value_opt,
+                _ => {
+                    let custom_key = key_name
+                        .trim()
+                        .strip_prefix("info:")
+                        .or_else(|| key_name.trim().strip_prefix("INFO:"))
+                        .unwrap_or(key_name.trim());
+                    if !custom_key.is_empty() {
+                        match value_opt {
+                            Some(val) => {
+                                meta.custom.insert(custom_key.to_owned(), val);
+                            }
+                            None => {
+                                meta.custom.remove(custom_key);
+                            }
+                        }
+                    }
+                }
             }
             let updated = set_metadata(&file, &meta);
             this.0.borrow_mut().replace_file(updated);
@@ -1221,7 +1255,7 @@ fn register_pdf_document(
         .method("createObject", 0, |this, scope, _| {
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.allocate();
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1231,7 +1265,7 @@ fn register_pdf_document(
             let pdf_val = js_value_to_pdf_object(scope, arg(args, 0), 0)?;
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.add(pdf_val);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1251,7 +1285,7 @@ fn register_pdf_document(
             };
             let mut guard = this.0.borrow_mut();
             guard.edit.delete(id);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("addStream", 2, |this, scope, args| {
@@ -1266,7 +1300,7 @@ fn register_pdf_document(
             let stream = Stream::new(dict, bytes);
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.add(stream);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1284,7 +1318,7 @@ fn register_pdf_document(
             let stream = Stream::new(dict, bytes);
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.add(stream);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1414,7 +1448,7 @@ fn register_pdf_document(
             }
             let mut guard = this.0.borrow_mut();
             let page_id = guard.edit.add(page_dict);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(scope.create(JsPdfObject::indirect(
                 Rc::clone(&this.0),
@@ -1462,7 +1496,7 @@ fn register_pdf_document(
                 .edit
                 .insert_page(at, page_dict)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("deletePage", 1, |this, scope, args| {
@@ -1472,7 +1506,7 @@ fn register_pdf_document(
                 .edit
                 .delete_page(idx)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("movePage", 2, |this, scope, args| {
@@ -1497,7 +1531,7 @@ fn register_pdf_document(
                 .edit
                 .rearrange_pages(&order)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("rearrangePages", 1, |this, scope, args| {
@@ -1515,7 +1549,7 @@ fn register_pdf_document(
                 .edit
                 .rearrange_pages(&order)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("addSimpleFont", 2, |this, scope, args| {
@@ -1541,7 +1575,7 @@ fn register_pdf_document(
             dict.set("Encoding", PdfObject::name("WinAnsiEncoding"));
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.add(dict);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1570,7 +1604,7 @@ fn register_pdf_document(
             dict.set("Encoding", PdfObject::name("WinAnsiEncoding"));
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.add(dict);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1630,7 +1664,7 @@ fn register_pdf_document(
             type0.set("Encoding", PdfObject::name(encoding));
             type0.set("DescendantFonts", vec![PdfObject::Reference(cid_id)]);
             let id = guard.edit.add(type0);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1668,7 +1702,7 @@ fn register_pdf_document(
             };
             let mut guard = this.0.borrow_mut();
             let id = guard.edit.add(Stream::new(dict, raw));
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(
                 scope.create(JsPdfObject::indirect(Rc::clone(&this.0), id))?,
@@ -1695,7 +1729,7 @@ fn register_pdf_document(
             let entry = pdf_obj.as_entry_value();
             let mut guard = this.0.borrow_mut();
             let copied = graft.object(&mut guard.edit, &entry);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             match copied {
                 PdfObject::Reference(id) => Ok(Value::Object(
@@ -1727,7 +1761,7 @@ fn register_pdf_document(
             graft
                 .pages(&mut guard.edit, &[from], at)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("mergePages", 3, |this, scope, args| {
@@ -1772,7 +1806,7 @@ fn register_pdf_document(
             graft
                 .pages(&mut guard.edit, &indices, at)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         // Journal / Undo / Redo
@@ -1873,7 +1907,7 @@ fn register_pdf_document(
             });
             if let Some(file) = prev {
                 guard.edit = Edit::new(&file);
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 Ok(Value::Bool(true))
             } else {
                 Ok(Value::Bool(false))
@@ -1891,7 +1925,7 @@ fn register_pdf_document(
             });
             if let Some(file) = next {
                 guard.edit = Edit::new(&file);
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 Ok(Value::Bool(true))
             } else {
                 Ok(Value::Bool(false))
@@ -2531,17 +2565,32 @@ fn register_pdf_document(
                 }
             }
 
-            let (doc, limits, font_lib) = {
+            if model_dirs.is_empty()
+                && !use_template
+                && let Ok(env_dir) = std::env::var("RUPDF_OCR_MODEL_DIR")
+                && !env_dir.trim().is_empty()
+            {
+                let resolved = this
+                    .0
+                    .borrow()
+                    .file_state
+                    .borrow()
+                    .check_path(env_dir.trim(), false)?;
+                model_dirs.push(resolved);
+            }
+
+            let (doc, orig_file, limits, font_lib) = {
                 let guard = this.0.borrow();
                 let st = guard.file_state.borrow();
                 (
                     guard.snapshot_doc(),
+                    guard.edit.file().clone(),
                     st.limits,
                     Arc::clone(&st.font_library),
                 )
             };
 
-            let engine: Box<dyn rupdf_ocr::OcrEngine> = if use_template || model_dirs.is_empty() {
+            let engine: Box<dyn rupdf_ocr::OcrEngine> = if use_template {
                 let helv = font_lib
                     .standard14("Helvetica")
                     .ok_or_else(|| ScriptError::error("standard Helvetica font unavailable"))?;
@@ -2549,6 +2598,8 @@ fn register_pdf_document(
                     TemplateOcrEngine::from_font(&helv, rupdf_ocr::DEFAULT_LATIN_CHARSET)
                         .map_err(|err| ScriptError::error(err.to_string()))?,
                 )
+            } else if model_dirs.is_empty() {
+                return Err(ScriptError::error(OCR_MODEL_DIR_REQUIRED_ERROR));
             } else {
                 build_ocr_engine(&CliOcrEngineRequest {
                     model_dirs: &model_dirs,
@@ -2564,21 +2615,22 @@ fn register_pdf_document(
 
             let ocr_res = ocr_document(&doc, None, engine.as_ref(), &ocr_opts, None)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            let orig_bytes = write_pdf_file(
-                &this.0.borrow().edit.file().clone(),
-                &WriteOptions::default(),
-            )
-            .map_err(|err| ScriptError::error(err.to_string()))?;
-            let pdf_bytes = write_ocr_output(
-                &ocr_res,
-                OcrOutputFormat::OcrPdf,
-                orig_bytes,
-                &OcrWriteOptions::default(),
-            )
-            .map_err(|err| ScriptError::error(err.to_string()))?;
-            let reopened = PdfFile::open(Arc::from(pdf_bytes), &PdfOpenOptions::default())
-                .map_err(|err| ScriptError::error(err.to_string()))?;
-            this.0.borrow_mut().replace_file(reopened);
+            let mut edit = Edit::new(&orig_file);
+            let layer_opts = OcrLayerOptions::new();
+            let mut layered_pages = 0_usize;
+            for page in &ocr_res.pages {
+                if let Some(ref res) = page.result {
+                    let pdf_ocr = res.to_pdf_ocr_page();
+                    if !pdf_ocr.lines.is_empty() {
+                        add_ocr_layer_to_page(&mut edit, page.page_index, &pdf_ocr, &layer_opts)
+                            .map_err(|err| ScriptError::error(err.to_string()))?;
+                        layered_pages += 1;
+                    }
+                }
+            }
+            if layered_pages > 0 {
+                this.0.borrow_mut().replace_file(edit.commit());
+            }
             Ok(Value::Number(ocr_res.pages.len() as f64))
         })
         // Optional Content Layers (OCGs)
@@ -2733,16 +2785,8 @@ fn register_pdf_document(
         .method("save", 2, |this, scope, args| {
             let path = val_to_string(scope, arg(args, 0))?;
             let raw_opts = val_to_string(scope, arg(args, 1))?;
-            let opts = parse_pdf_save_options(scope, arg(args, 1))?;
-            let (file, verbatim) = {
-                let guard = this.0.borrow();
-                (guard.edit.file().clone(), guard.signed_verbatim)
-            };
-            let out = if raw_opts.trim().is_empty() && verbatim && !file.source().is_empty() {
-                file.source().to_vec()
-            } else {
-                write_pdf_file(&file, &opts).map_err(|err| ScriptError::error(err.to_string()))?
-            };
+            let parsed = parse_pdf_save_options(scope, arg(args, 1))?;
+            let out = serialize_pdf_doc(&this.0, &raw_opts, parsed)?;
             let fs_state = Rc::clone(&this.0.borrow().file_state);
             fs_state.borrow().write_file(&path, &out)?;
             this.0.borrow_mut().unsaved_changes = false;
@@ -2750,16 +2794,8 @@ fn register_pdf_document(
         })
         .method("saveToBuffer", 1, |this, scope, args| {
             let raw_opts = val_to_string(scope, arg(args, 0))?;
-            let opts = parse_pdf_save_options(scope, arg(args, 0))?;
-            let (file, verbatim) = {
-                let guard = this.0.borrow();
-                (guard.edit.file().clone(), guard.signed_verbatim)
-            };
-            let out = if raw_opts.trim().is_empty() && verbatim && !file.source().is_empty() {
-                file.source().to_vec()
-            } else {
-                write_pdf_file(&file, &opts).map_err(|err| ScriptError::error(err.to_string()))?
-            };
+            let parsed = parse_pdf_save_options(scope, arg(args, 0))?;
+            let out = serialize_pdf_doc(&this.0, &raw_opts, parsed)?;
             scope.charge(out.len())?;
             Ok(Value::Object(scope.create(JsBuffer::new(out))?))
         })
@@ -2803,50 +2839,64 @@ fn parse_invoice_standard(text: &str) -> InvoiceStandard {
     }
 }
 
-fn parse_pdf_save_options(scope: &mut Scope<'_>, v: &Value) -> Result<WriteOptions, ScriptError> {
-    let mut opts = WriteOptions::default();
-    let text = val_to_string(scope, v)?;
-    for raw in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (key, val) = raw.split_once('=').unwrap_or((raw, ""));
-        match key.to_ascii_lowercase().as_str() {
-            "compress" => {
-                opts.streams = StreamMode::Compress;
-            }
-            "compress-images" => {
-                opts.streams = StreamMode::Compress;
-                opts.compress_images = Some(val.is_empty() || val != "no");
-            }
-            "compress-fonts" => {
-                opts.streams = StreamMode::Compress;
-                opts.compress_fonts = Some(val.is_empty() || val != "no");
-            }
-            "decompress" => opts.streams = StreamMode::Decompress,
-            "ascii" => opts.ascii = true,
-            "pretty" => opts.pretty = true,
-            "linear" | "linearize" => opts.linearize = true,
-            "incremental" => {
-                opts.mode = if val.eq_ignore_ascii_case("no") {
-                    WriteMode::Snapshot
-                } else {
-                    WriteMode::Incremental
-                };
-            }
-            "snapshot" => opts.mode = WriteMode::Snapshot,
-            "objstms" | "object-streams" => opts.object_streams = val.is_empty() || val != "no",
-            "garbage" => {
-                let level = val.parse::<u8>().unwrap_or(1);
-                opts.garbage = match level {
-                    0 => Garbage::None,
-                    1 => Garbage::Unused,
-                    2 => Garbage::Compact,
-                    3 => Garbage::MergeDuplicates,
-                    _ => Garbage::MergeStreams,
-                };
-            }
-            _ => {}
-        }
+fn parse_pdf_save_options(
+    scope: &mut Scope<'_>,
+    v: &Value,
+) -> Result<ParsedPdfWriteOptions, ScriptError> {
+    if v.is_nullish() {
+        return Ok(ParsedPdfWriteOptions::default());
     }
-    Ok(opts)
+    let text = val_to_string(scope, v)?;
+    if text.trim().is_empty() {
+        return Ok(ParsedPdfWriteOptions::default());
+    }
+    parse_pdf_write_options(&[text]).map_err(|err| ScriptError::error(err.to_string()))
+}
+
+fn serialize_pdf_doc(
+    doc_state: &SharedPdfDoc,
+    raw_opts: &str,
+    mut parsed: ParsedPdfWriteOptions,
+) -> Result<Vec<u8>, ScriptError> {
+    let (mut file, verbatim, has_signed_base, loader_opts) = {
+        let guard = doc_state.borrow();
+        (
+            guard.edit.file().clone(),
+            guard.signed_verbatim,
+            guard.has_signed_base,
+            guard.file_state.borrow().loader_options(),
+        )
+    };
+    let opts_empty = raw_opts.trim().is_empty();
+    if opts_empty && verbatim && !file.is_changed() && !file.source().is_empty() {
+        return Ok(file.source().to_vec());
+    }
+
+    let cancel = CancelToken::new();
+    if parsed.sanitize {
+        let loader = Loader::new(file.clone(), loader_opts.clone());
+        let all_pages: Vec<usize> = (0..file.page_count()).collect();
+        let mut edit = Edit::new(&file);
+        let mut sanitizer = Sanitizer::new();
+        rewrite_pages(&mut edit, &loader, &all_pages, &mut sanitizer, &cancel)
+            .map_err(|err| ScriptError::error(err.to_string()))?;
+        file = edit.commit();
+    }
+    if parsed.subset_fonts {
+        let loader = Loader::new(file.clone(), loader_opts);
+        let (resub, _) = resubset_fonts(&file, &loader, &ResubsetOptions::default(), &cancel)
+            .map_err(|err| ScriptError::error(err.to_string()))?;
+        file = resub;
+    }
+    if parsed.deduplicate {
+        let (deduped, _) = deduplicate(&file, &DeduplicateOptions::default(), &cancel)
+            .map_err(|err| ScriptError::error(err.to_string()))?;
+        file = deduped;
+    }
+    if opts_empty && has_signed_base && !file.source().is_empty() {
+        parsed.write.mode = WriteMode::Incremental;
+    }
+    write_pdf_file(&file, &parsed.write).map_err(|err| ScriptError::error(err.to_string()))
 }
 
 /// Global `validate(doc, level?)` implementation supporting both `PDFDocument` and `Document`.
@@ -3166,14 +3216,14 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     };
                     let mut guard = doc.borrow_mut();
                     guard.edit.set_trailer_entry(&key, opt);
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                 }
                 PdfObjectBacking::Indirect { doc, id } => {
                     let current = doc.borrow().edit.file().object(*id);
                     let updated = mutate_pdf_container(current, scope, key_arg, new_val)?;
                     let mut guard = doc.borrow_mut();
                     guard.edit.set(*id, updated);
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                 }
                 PdfObjectBacking::Direct(cell) => {
                     let current = cell.borrow().clone();
@@ -3190,14 +3240,14 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     let key = val_to_string(scope, key_arg)?;
                     let mut guard = doc.borrow_mut();
                     guard.edit.set_trailer_entry(&key, None);
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                 }
                 PdfObjectBacking::Indirect { doc, id } => {
                     let current = doc.borrow().edit.file().object(*id);
                     let updated = delete_from_pdf_container(current, scope, key_arg)?;
                     let mut guard = doc.borrow_mut();
                     guard.edit.set(*id, updated);
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                 }
                 PdfObjectBacking::Direct(cell) => {
                     let current = cell.borrow().clone();
@@ -3219,7 +3269,7 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     items.push(item);
                     let mut guard = doc.borrow_mut();
                     guard.edit.set(*id, PdfObject::from(items));
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                 }
                 PdfObjectBacking::Direct(cell) => {
                     let mut items = cell
@@ -3242,7 +3292,7 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 PdfObjectBacking::Indirect { doc, id } => {
                     let mut guard = doc.borrow_mut();
                     guard.edit.set(*id, new_val);
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                 }
                 PdfObjectBacking::Direct(cell) => {
                     *cell.borrow_mut() = new_val;
@@ -3294,7 +3344,7 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
             };
             let mut guard = doc.borrow_mut();
             guard.edit.set(*id, Stream::new(dict, bytes));
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("writeRawStream", 1, |this, scope, args| {
@@ -3311,7 +3361,7 @@ fn register_pdf_object(runtime: &mut Runtime) -> Result<(), ScriptError> {
             };
             let mut guard = doc.borrow_mut();
             guard.edit.set(*id, Stream::new(dict, bytes));
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("keys", 0, |this, _, _| {
@@ -3942,7 +3992,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 appearances
                     .finish(&mut guard.edit)
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 id
             };
             Ok(Value::Object(scope.create(JsPdfAnnotation {
@@ -3958,7 +4008,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 let mut guard = this.doc.borrow_mut();
                 delete_annotation(&mut guard.edit, this.index, annot.id)
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
             }
             Ok(Value::Undefined)
         })
@@ -4050,7 +4100,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 let id = make_editable(&mut this.doc.borrow_mut().edit, this.index, i)
                     .map_err(|err| ScriptError::error(err.to_string()))?;
                 if needs_indirect {
-                    this.doc.borrow_mut().unsaved_changes = true;
+                    this.doc.borrow_mut().mark_modified();
                 }
                 out.push(Value::Object(scope.create(JsPdfAnnotation {
                     doc: Rc::clone(&this.doc),
@@ -4077,7 +4127,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 appearances
                     .finish(&mut guard.edit)
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 id
             };
             Ok(Value::Object(scope.create(JsPdfAnnotation {
@@ -4102,7 +4152,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
             let mut guard = this.doc.borrow_mut();
             delete_annotation(&mut guard.edit, this.index, annot_id)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getWidgets", 0, |this, scope, _| {
@@ -4147,7 +4197,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 appearances
                     .finish(&mut guard.edit)
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 Form::new(guard.edit.file())
                     .find_by_id(fid)
                     .and_then(|f| f.widgets().first().and_then(|w| w.id()))
@@ -4187,7 +4237,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 appearances
                     .finish(&mut guard.edit)
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 id
             };
             Ok(Value::Object(scope.create(JsPdfWidget {
@@ -4230,7 +4280,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     );
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("setRotation", 1, |this, scope, args| {
@@ -4251,7 +4301,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     d.set("Rotate", i64::from(deg.rem_euclid(360)));
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getRotation", 0, |this, _, _| {
@@ -4292,7 +4342,7 @@ fn register_pdf_page(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     let _ = appearances.update(&mut guard.edit, id);
                 }
                 let _ = appearances.finish(&mut guard.edit);
-                guard.unsaved_changes = true;
+                guard.mark_modified();
             }
             Ok(Value::Bool(true))
         })
@@ -4326,7 +4376,7 @@ fn register_pdf_graft_map(runtime: &mut Runtime) -> Result<(), ScriptError> {
             let entry = pdf_obj.as_entry_value();
             let mut guard = this.dst.borrow_mut();
             let copied = graft.object(&mut guard.edit, &entry);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             match copied {
                 PdfObject::Reference(id) => Ok(Value::Object(
@@ -4359,7 +4409,7 @@ fn register_pdf_graft_map(runtime: &mut Runtime) -> Result<(), ScriptError> {
             graft
                 .pages(&mut guard.edit, &[from], at)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("toString", 0, |_, _, _| {

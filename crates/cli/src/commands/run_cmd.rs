@@ -10,7 +10,10 @@ use serde_json::json;
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_OK};
 use crate::output_fmt::RunIo;
-use crate::script::{FileAccess, ScriptConfig, run_interactive_repl, run_script_capturing_stdout};
+use crate::script::{
+    FileAccess, ScriptConfig, run_interactive_repl, run_script_capturing_stdout,
+    run_script_streaming,
+};
 
 const RUN_SHORT: &str = "ie:";
 const RUN_LONG: &[LongFlag] = &[
@@ -21,6 +24,8 @@ const RUN_LONG: &[LongFlag] = &[
     LongFlag::value("max-steps"),
     LongFlag::value("max-memory"),
     LongFlag::value("max-depth"),
+    LongFlag::value("font-dir"),
+    LongFlag::value("cmap-dir"),
 ];
 
 /// Runs `rupdf run`.
@@ -134,6 +139,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             })?;
     }
 
+    let font_dirs: Vec<PathBuf> = parsed
+        .long_values("font-dir")
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+    let cmap_dirs: Vec<PathBuf> = parsed
+        .long_values("cmap-dir")
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
     let config = ScriptConfig {
         file_access,
         limits,
@@ -142,6 +158,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             .and_then(|p| Path::new(p).parent())
             .filter(|p| !p.as_os_str().is_empty())
             .map(PathBuf::from),
+        font_dirs,
+        cmap_dirs,
     };
 
     if interactive {
@@ -153,24 +171,19 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     }
 
     let (source_name, source_code) = initial_source.unwrap_or_default();
-    let (partial_stdout, result) = run_script_capturing_stdout(&source_name, &source_code, config);
-    let outcome = match result {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            if !partial_stdout.is_empty() {
-                if json_mode {
+    if json_mode {
+        let (partial_stdout, result) =
+            run_script_capturing_stdout(&source_name, &source_code, config);
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if !partial_stdout.is_empty() {
                     write!(io.stderr, "{partial_stdout}")?;
                     io.stderr.flush()?;
-                } else {
-                    write!(io.stdout, "{partial_stdout}")?;
-                    io.stdout.flush()?;
                 }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
-
-    if json_mode {
+        };
         io.write_json(&json!({
             "command": "run",
             "script": source_name,
@@ -178,10 +191,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             "stdout": outcome.stdout,
             "result": outcome.last_value,
         }))?;
-    } else if !outcome.stdout.is_empty() {
-        write!(io.stdout, "{}", outcome.stdout)?;
-        io.stdout.flush()?;
+        return Ok(u8::try_from(outcome.exit_code).unwrap_or(1));
     }
+
+    let outcome = run_script_streaming(&source_name, &source_code, config, |chunk| {
+        if !chunk.is_empty() {
+            write!(io.stdout, "{chunk}")?;
+            io.stdout.flush()?;
+        }
+        Ok(())
+    })?;
 
     Ok(u8::try_from(outcome.exit_code).unwrap_or(1))
 }
@@ -203,6 +222,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --max-steps <N>    Maximum JS execution steps (default 50000000)\n\
            --max-memory <MB>  Maximum JS memory in MiB (default 256)\n\
            --max-depth <N>    Maximum call recursion depth (16..256)\n\
+           --font-dir <dir>   Additional font search directory (repeatable)\n\
+           --cmap-dir <dir>   Additional CMap search directory (repeatable)\n\
            --json             Emit JSON execution summary and captured stdout",
         io.program, io.program, io.program
     )?;

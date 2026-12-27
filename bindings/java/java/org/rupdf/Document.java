@@ -123,7 +123,7 @@ public class Document extends NativeHandle {
     }
 
     public int countChapters() {
-        return 1;
+        return NativeBridge.docCountChapters(requireHandle());
     }
 
     public int countPages(int chapter) {

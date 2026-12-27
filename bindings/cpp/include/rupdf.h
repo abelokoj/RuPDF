@@ -565,6 +565,8 @@ RUPDF_API rupdf_error_code rupdf_pdf_delete_page(
     rupdf_pdf *pdf, size_t at, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_move_page(
     rupdf_pdf *pdf, size_t from_index, size_t to_index, rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_rearrange_pages(
+    rupdf_pdf *pdf, const size_t *order, size_t order_len, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_merge_from(
     rupdf_pdf *dst, const rupdf_pdf *src, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_graft_pages(
@@ -580,6 +582,11 @@ RUPDF_API rupdf_error_code rupdf_pdf_save_to_bytes(
 RUPDF_API rupdf_error_code rupdf_pdf_save_to_path(
     const rupdf_pdf *pdf, const char *path, bool incremental, uint8_t garbage, bool compress,
     rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_save_to_bytes_with_options(
+    const rupdf_pdf *pdf, const char *options, uint8_t **out_data, size_t *out_len,
+    rupdf_error **out_err);
+RUPDF_API rupdf_error_code rupdf_pdf_save_with_options(
+    const rupdf_pdf *pdf, const char *path, const char *options, rupdf_error **out_err);
 RUPDF_API char *rupdf_pdf_export_xfdf(const rupdf_pdf *pdf, rupdf_error **out_err);
 RUPDF_API rupdf_error_code rupdf_pdf_import_xfdf(
     rupdf_pdf *pdf, const char *xfdf_xml, rupdf_error **out_err);
@@ -662,6 +669,12 @@ RUPDF_API rupdf_signature_report *rupdf_pdf_verify_signatures(
     const rupdf_pdf *pdf, rupdf_error **out_err);
 RUPDF_API size_t rupdf_signature_report_count(const rupdf_signature_report *report);
 RUPDF_API bool rupdf_signature_report_is_valid(
+    const rupdf_signature_report *report, size_t index);
+RUPDF_API bool rupdf_signature_report_crypto_valid(
+    const rupdf_signature_report *report, size_t index);
+RUPDF_API bool rupdf_signature_report_chain_trusted(
+    const rupdf_signature_report *report, size_t index);
+RUPDF_API bool rupdf_signature_report_intact(
     const rupdf_signature_report *report, size_t index);
 RUPDF_API char *rupdf_signature_report_field_name(
     const rupdf_signature_report *report, size_t index, rupdf_error **out_err);
@@ -751,6 +764,12 @@ RUPDF_API rupdf_quad rupdf_barcode_result_quad(
 RUPDF_API void rupdf_barcode_free(rupdf_barcode *barcode);
 RUPDF_API void rupdf_barcode_result_free(rupdf_barcode_result *result);
 
+RUPDF_API rupdf_ocr_engine *rupdf_ocr_engine_new_ocrs(
+    const char *model_dir, const char *language, rupdf_error **out_err);
+RUPDF_API rupdf_ocr_engine *rupdf_ocr_engine_new_ocrs_from_bytes(
+    const uint8_t *detection_data, size_t detection_len,
+    const uint8_t *recognition_data, size_t recognition_len, rupdf_error **out_err);
+RUPDF_API rupdf_ocr_engine *rupdf_ocr_engine_new_template(void);
 RUPDF_API rupdf_ocr_engine *rupdf_ocr_engine_new_builtin(void);
 RUPDF_API rupdf_ocr_engine *rupdf_ocr_engine_new_neural(
     const char *model_dir, rupdf_error **out_err);

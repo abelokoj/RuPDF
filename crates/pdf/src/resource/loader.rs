@@ -17,6 +17,7 @@ use super::color::{self, PaintSpace};
 use super::font::{self, PdfFont};
 use super::function::{self, Function};
 use super::image::{self, RasterCache};
+use super::jxl_filter::JxlFilterPolicy;
 use super::shading;
 use crate::syntax::{Dict, File, Name, Object, Stream};
 
@@ -78,6 +79,7 @@ pub struct Loader {
     /// When each object changed that is not as in the original file.
     revisions: Arc<HashMap<u32, u64>>,
     output_intent: Arc<OnceLock<Option<ColorSpace>>>,
+    jxl_filter: JxlFilterPolicy,
 }
 
 /// What the loaders of all snapshots of a file have in common.
@@ -169,7 +171,25 @@ impl Loader {
             }),
             revisions: Arc::default(),
             output_intent: Arc::default(),
+            jxl_filter: JxlFilterPolicy::Disabled,
         }
+    }
+
+    /// Returns a loader with the given opt-in `/JXLDecode` filter policy.
+    #[must_use]
+    pub fn with_jxl_filter(&self, policy: JxlFilterPolicy) -> Self {
+        if self.jxl_filter == policy {
+            return self.clone();
+        }
+        let mut next = Self::new(self.file.clone(), self.shared.options.clone());
+        next.jxl_filter = policy;
+        next
+    }
+
+    /// Returns the active `/JXLDecode` filter policy.
+    #[must_use]
+    pub const fn jxl_filter(&self) -> JxlFilterPolicy {
+        self.jxl_filter
     }
 
     /// Returns the file resources are read from.
@@ -186,7 +206,9 @@ impl Loader {
     pub fn with_file(&self, file: File) -> Self {
         static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
         if !Arc::ptr_eq(self.file.source(), file.source()) {
-            return Self::new(file, self.shared.options.clone());
+            let mut next = Self::new(file, self.shared.options.clone());
+            next.jxl_filter = self.jxl_filter;
+            return next;
         }
         let changed = self.file.changed_between(&file);
         let revisions = if changed.is_empty() {
@@ -202,6 +224,7 @@ impl Loader {
             shared: Arc::clone(&self.shared),
             revisions,
             output_intent: Arc::default(),
+            jxl_filter: self.jxl_filter,
         }
     }
 

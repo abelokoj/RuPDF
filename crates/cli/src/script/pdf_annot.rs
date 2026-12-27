@@ -216,7 +216,7 @@ fn edit_annot(
     appearances
         .finish(&mut guard.edit)
         .map_err(|err| ScriptError::error(err.to_string()))?;
-    guard.unsaved_changes = true;
+    guard.mark_modified();
     Ok(())
 }
 
@@ -1477,7 +1477,7 @@ fn register_pdf_annotation(
                 let _ = guard.edit.update_dict(this.id, |d| {
                     d.set("_PendingInkStroke", true);
                 });
-                guard.unsaved_changes = true;
+                guard.mark_modified();
                 return Ok(Value::Undefined);
             }
             edit_annot(this, |e| {
@@ -1617,7 +1617,7 @@ fn register_pdf_annotation(
             let mut guard = this.doc.borrow_mut();
             let popup_id = set_popup(&mut guard.edit, this.id, rect, state)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             drop(guard);
             Ok(Value::Object(scope.create(JsPdfAnnotation {
                 doc: Rc::clone(&this.doc),
@@ -1965,7 +1965,7 @@ fn register_pdf_annotation(
                     appearances
                         .finish(&mut guard.edit)
                         .map_err(|err| ScriptError::error(err.to_string()))?;
-                    guard.unsaved_changes = true;
+                    guard.mark_modified();
                     return Ok(Value::Undefined);
                 }
                 stamp_state.borrow().read_file(&s)?
@@ -1984,7 +1984,7 @@ fn register_pdf_annotation(
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("clearStampImage", 0, |this, _, _| {
@@ -2002,7 +2002,7 @@ fn register_pdf_annotation(
                     }
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("hasAppearance", 0, |this, _, _| {
@@ -2151,7 +2151,7 @@ fn register_pdf_annotation(
                         d.set("AP", new_ap);
                     })
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
             }
             Ok(Value::Undefined)
         })
@@ -2164,7 +2164,7 @@ fn register_pdf_annotation(
                     d.remove("AS");
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getAppearanceState", 0, |this, _, _| {
@@ -2203,7 +2203,7 @@ fn register_pdf_annotation(
                         );
                     })
                     .map_err(|err| ScriptError::error(err.to_string()))?;
-                guard.unsaved_changes = true;
+                guard.mark_modified();
             }
             Ok(Value::Undefined)
         })
@@ -2462,14 +2462,14 @@ fn register_pdf_annotation(
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Bool(true))
         })
         .method("delete", 0, |this, _, _| {
             let mut guard = this.doc.borrow_mut();
             delete_annotation(&mut guard.edit, this.page, this.id)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("toDisplayList", 0, |this, scope, _| {
@@ -2907,7 +2907,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 .map_err(|err| ScriptError::error(err.to_string()))?;
             let _ = appearances.update(&mut guard.edit, this.id);
             let _ = appearances.finish(&mut guard.edit);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getDefaultAppearance", 0, |this, scope, _| {
@@ -2937,7 +2937,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 .map_err(|err| ScriptError::error(err.to_string()))?;
             let _ = appearances.update(&mut guard.edit, this.id);
             let _ = appearances.finish(&mut guard.edit);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         // Core PDFWidget methods
@@ -2980,7 +2980,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     d.set("Ff", i64::from(bits));
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getName", 0, |this, _, _| {
@@ -3021,7 +3021,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     }
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getValue", 0, |this, _, _| {
@@ -3089,7 +3089,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Bool(true))
         })
         .method("setTextValue", 1, |this, scope, args| {
@@ -3108,7 +3108,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Bool(true))
         })
         .method("setChoiceValue", 1, |this, scope, args| {
@@ -3147,7 +3147,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Bool(true))
         })
         .method("toggle", 0, |this, _, _| {
@@ -3160,7 +3160,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Bool(!next.is_empty()))
         })
         .method("isChecked", 0, |this, _, _| {
@@ -3202,7 +3202,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     d.set("Ff", i64::from(next_flags.bits()));
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("isRequired", 0, |this, _, _| {
@@ -3284,7 +3284,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 .map_err(|err| ScriptError::error(err.to_string()))?;
             let _ = appearances.update(&mut guard.edit, this.id);
             let _ = appearances.finish(&mut guard.edit);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getOptions", 0, |this, _, _| {
@@ -3338,7 +3338,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 .map_err(|err| ScriptError::error(err.to_string()))?;
             let _ = appearances.update(&mut guard.edit, this.id);
             let _ = appearances.finish(&mut guard.edit);
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("getSelectedIndices", 0, |this, _, _| {
@@ -3543,7 +3543,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             appearances
                 .finish(&mut guard.edit)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Bool(true))
         })
         .method("delete", 0, |this, _, _| {
@@ -3553,7 +3553,7 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
             let mut guard = this.doc.borrow_mut();
             delete_annotation(&mut guard.edit, page, this.id)
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            guard.unsaved_changes = true;
+            guard.mark_modified();
             Ok(Value::Undefined)
         })
         .method("toDisplayList", 0, |this, scope, _| {

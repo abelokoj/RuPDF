@@ -382,7 +382,7 @@ pub enum BinarizerMode {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct DecodeOptions {
-    /// Formats to look for; empty means try all 14 supported ISO formats.
+    /// Formats to look for; empty means try all 21 supported symbologies.
     pub formats: Vec<BarcodeFormat>,
     /// Effort level controlling scan density and fallback passes.
     pub effort: ScanEffort,
@@ -425,7 +425,7 @@ impl Default for DecodeOptions {
 }
 
 impl DecodeOptions {
-    /// Creates default decoding options (all 14 supported formats, normal effort, auto rotation).
+    /// Creates default decoding options (all 21 supported symbologies, normal effort, auto rotation).
     #[must_use]
     pub fn new() -> Self {
         Self::default()

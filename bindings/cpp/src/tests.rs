@@ -935,3 +935,88 @@ fn pdf_read_write_annotations_fdf_xfdf_bake_redact_layers_attachments_and_photo(
         rupdf_document_free(pdoc);
     }
 }
+
+#[test]
+fn encrypted_save_unknown_options_rearrange_and_ocr_model_not_found() {
+    let mut err: *mut RupdfError = ptr::null_mut();
+    // SAFETY: valid handles and C strings.
+    unsafe {
+        let pdf = rupdf_pdf_new();
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 0, 100.0, 100.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 1, 200.0, 100.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 2, 300.0, 100.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        let order = [2_usize, 0, 2];
+        assert_eq!(
+            rupdf_pdf_rearrange_pages(pdf, order.as_ptr(), order.len(), &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_page_count(pdf), 3);
+
+        // Unknown option is rejected with InvalidArgument.
+        let mut out_ptr: *mut u8 = ptr::null_mut();
+        let mut out_len: usize = 0;
+        let bad = CString::new("unknown-flag=1").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_save_to_bytes_with_options(
+                pdf,
+                bad.as_ptr(),
+                &mut out_ptr,
+                &mut out_len,
+                &mut err,
+            ),
+            RupdfErrorCode::InvalidArgument
+        );
+        assert!(!err.is_null());
+        rupdf_error_free(err);
+        err = ptr::null_mut();
+
+        // AES-256 encryption actually encrypts the output.
+        let enc_opts = CString::new("encrypt=aes-256,user-password=secret,owner-password=owner")
+            .expect("cstr");
+        assert_eq!(
+            rupdf_pdf_save_to_bytes_with_options(
+                pdf,
+                enc_opts.as_ptr(),
+                &mut out_ptr,
+                &mut out_len,
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+        assert!(!out_ptr.is_null() && out_len > 64);
+        let enc_doc = rupdf_document_open_bytes(
+            ptr::null(),
+            out_ptr,
+            out_len,
+            ptr::null(),
+            ptr::null(),
+            &mut err,
+        );
+        assert!(!enc_doc.is_null());
+        assert!(rupdf_document_needs_password(enc_doc));
+        let pw = CString::new("secret").expect("cstr");
+        assert!(rupdf_document_authenticate(enc_doc, pw.as_ptr(), &mut err));
+        assert!(!rupdf_document_needs_password(enc_doc));
+        rupdf_document_free(enc_doc);
+        rupdf_bytes_free(out_ptr, out_len);
+        rupdf_pdf_free(pdf);
+
+        // OcrsEngine fails cleanly with Ocr error when models are missing.
+        let missing_dir = CString::new("nonexistent_rupdf_ocr_models_dir").expect("cstr");
+        let missing_ocr = rupdf_ocr_engine_new_ocrs(missing_dir.as_ptr(), ptr::null(), &mut err);
+        assert!(missing_ocr.is_null());
+        assert!(!err.is_null());
+        assert_eq!(rupdf_error_get_code(err), RupdfErrorCode::Ocr);
+        rupdf_error_free(err);
+    }
+}

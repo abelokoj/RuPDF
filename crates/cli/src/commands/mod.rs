@@ -13,6 +13,7 @@ pub(crate) mod merge;
 pub(crate) mod pages_cmd;
 pub(crate) mod phase12_cmds;
 pub(crate) mod phase19_20_cmds;
+pub(crate) mod phase21_22_cmds;
 pub(crate) mod poster;
 pub(crate) mod protect_cmds;
 pub(crate) mod run_cmd;
@@ -53,7 +54,7 @@ MuPDF-compatible commands:
 \ttrace     -- dump deterministic XML display-list drawing events
 \tgrep      -- search text/regex across pages and multiple documents in parallel
 \tcmapdump  -- compile Adobe CMap files into Rust or binary lookup tables
-\tbarcode   -- decode and encode 20 1D/2D barcode symbologies
+\tbarcode   -- decode and encode 21 1D/2D barcode symbologies
 \trun       -- run MuPDF-compatible JavaScript scripts with sandbox controls
 
 RuPDF superset commands:
@@ -74,6 +75,11 @@ RuPDF superset commands:
 \tjob       -- run a batch JSON CLI pipeline file
 \tcompletions -- generate shell completion scripts (bash, zsh, fish, powershell)
 \tdebug-layout -- render visual word/line/block/table overlay PNG for debugging
+\tedit      -- edit page objects, replace/insert text/HTML/images, autolink, OCG layers, embed fonts
+\ttemplate  -- render Mustache-style HTML or DOCX templates from JSON data
+\tpdfx      -- prepare and validate PDF/X-1a, PDF/X-3, or PDF/X-4 prepress output
+\tintel     -- run document intelligence (layout, chart-to-table, key-value, MathML)
+\txfa       -- list, export datasets XML from, or render XFA forms to HTML/PDF
 
 Global notes:
 \tPass --json on any command for machine-readable output.
@@ -123,12 +129,17 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
         "job" => automation::run_job_cmd(args, io),
         "completions" => automation::run_completions_cmd(args, io),
         "debug-layout" => automation::run_debug_layout_cmd(args, io),
+        "edit" => phase21_22_cmds::run_edit(args, io).map(|()| EXIT_OK),
+        "template" => phase21_22_cmds::run_template(args, io).map(|()| EXIT_OK),
+        "pdfx" => phase21_22_cmds::run_pdfx(args, io).map(|()| EXIT_OK),
+        "intel" => phase21_22_cmds::run_intel(args, io).map(|()| EXIT_OK),
+        "xfa" => phase21_22_cmds::run_xfa(args, io).map(|()| EXIT_OK),
         "version" | "-v" | "--version" => {
             if io.global_json || args.iter().any(|a| a == "--json") {
                 io.write_json(&json!({
                     "program": io.program,
                     "version": VERSION,
-                    "commands": 37,
+                    "commands": 42,
                 }))?;
             } else {
                 writeln!(

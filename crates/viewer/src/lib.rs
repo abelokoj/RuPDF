@@ -31,9 +31,9 @@ pub mod viewport;
 pub use a11y::{A11yTarget, AccessibilityTreeBuilder, ROOT_NODE_ID};
 pub use accessibility_media::{
     DEFAULT_OCR_DPI, MAX_SPEECH_RATE, MIN_SPEECH_RATE, MediaAttachmentItem, MediaConsent,
-    MediaKind, MediaPanel, MediaPayload, MockSpeechBackend, ReadAloudController, ReadAloudSentence,
-    ReadAloudState, SpeechBackend, ViewerOcrBackend, ViewerOcrController, ViewerOcrRegion,
-    ViewerOcrResult, ViewerOcrSpan,
+    MediaKind, MediaPanel, MediaPayload, MockSpeechBackend, OCR_MODEL_DIR_ENV, OcrsViewerBackend,
+    ReadAloudController, ReadAloudSentence, ReadAloudState, SpeechBackend, SystemSpeechBackend,
+    ViewerOcrBackend, ViewerOcrController, ViewerOcrRegion, ViewerOcrResult, ViewerOcrSpan,
 };
 pub use actions::{
     Action, CursorKind, FullscreenState, PanelKind, PlatformCommand, PointerButton, PointerEvent,
@@ -50,8 +50,8 @@ pub use color_mode::{
     DEFAULT_MARGIN_CROP_THRESHOLD, DEFAULT_NIGHT_LIGHT_KELVIN, DisplayColorSettings,
     MAX_NIGHT_LIGHT_KELVIN, MIN_NIGHT_LIGHT_KELVIN, MarginAutoCrop, NightLight,
     apply_color_settings_rgba8, apply_night_light_rgba8, apply_photo_preserving_dark_mode,
-    dark_mode_invert_luminance, detect_content_crop_box, detect_photo_regions,
-    postprocess_pixmap_to_rgba8,
+    compute_page_crop_rect, dark_mode_invert_luminance, detect_content_crop_box,
+    detect_photo_regions, postprocess_pixmap_to_rgba8,
 };
 pub use error::ViewerError;
 pub use gestures::{
@@ -61,6 +61,7 @@ pub use gestures::{
 pub use http::{
     DEFAULT_CHUNK_SIZE, DEFAULT_MAX_DOWNLOAD_BYTES, HttpConfig, HttpProgress, HttpRangeSource,
     HttpTransport, ProbeInfo, RangeResponse, UreqTransport, parse_content_range,
+    validate_content_range,
 };
 pub use keymap::{
     HelpEntry, KeyChord, KeyCode, KeyResolution, Keymap, KeymapConflict, Modifiers, PrefixState,
@@ -174,7 +175,9 @@ const _: () = {
     assert_send_sync::<ReadAloudState>();
     assert_send_sync::<ReadAloudSentence>();
     assert_send_sync::<MockSpeechBackend>();
+    assert_send_sync::<SystemSpeechBackend>();
     assert_send_sync::<ReadAloudController>();
+    assert_send_sync::<OcrsViewerBackend>();
     assert_send_sync::<ViewerOcrRegion>();
     assert_send_sync::<ViewerOcrSpan>();
     assert_send_sync::<ViewerOcrResult>();

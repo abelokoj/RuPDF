@@ -2,6 +2,7 @@
 //! processing, digital signatures (`PKCS7Signer`, `PKCS7Verifier`, `PKCS7DistinguishedName`),
 //! HTML `Story`, `Barcode`, and `OcrEngine`.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use jni::EnvUnowned;
@@ -16,7 +17,10 @@ use rupdf_color::ColorSpace;
 use rupdf_core::{CancelToken, IntRect, Limits, Matrix, Rect};
 use rupdf_display::{FillRule, LineCap, LineJoin, OutlineItem, ReplayOptions};
 use rupdf_font::{FontFormat, FontLibrary, WritingMode};
-use rupdf_ocr::{OcrEngine, OcrOptions, TemplateOcrEngine};
+use rupdf_ocr::{
+    DEFAULT_DETECTION_MODEL_FILE, DEFAULT_RECOGNITION_MODEL_FILE, LanguageSpec, OcrEngine,
+    OcrError, OcrOptions, OcrsEngine, TemplateOcrEngine,
+};
 use rupdf_pdf::content::{
     LayerState, LayerVisibility, Layers, Operation, OperationParser, PaintTarget, PathPainting,
     Properties, Recolorer, Sanitizer, TargetColors, TextItem, TextOutliner, rewrite_pages,
@@ -28,23 +32,25 @@ use rupdf_pdf::interactive::{
     ScriptEngine, ScriptMode, WritePolicy, annotations, delete_annotation, make_editable,
 };
 use rupdf_pdf::protect::{
-    BakeOptions, Certificate, Collection, CollectionView, DeduplicateOptions, EmbedInvoiceOptions,
-    ExportOptions, FormFontPolicy, HorizontalOrder, ImageClassSettings, ImageCompression,
-    ImageRewriteOptions, ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard,
-    KeepLarger, KeySigner, PageBox, PosterOptions, RecolorOptions, RedactImageMode, RedactOptions,
-    RedactOverlay, ResubsetOptions, SignOptions, StreamDeduplication, TrimOptions, TrimOutside,
-    VerifyOptions, VerticalOrder, apply_redact_annotations, audit, bake, clear_signature,
-    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
-    poster, recolor, remove_attachment, remove_collection, resubset_fonts, rewrite_images,
-    set_collection, set_outline, sign_document, verify, verify_signature,
+    BakeOptions, ByteRangeCoverage, Certificate, Collection, CollectionView, DeduplicateOptions,
+    EmbedInvoiceOptions, ExportOptions, FormFontPolicy, HorizontalOrder, ImageClassSettings,
+    ImageCompression, ImageRewriteOptions, ImageSubSettings, ImportOptions, InvoiceProfile,
+    InvoiceStandard, KeepLarger, KeySigner, PageBox, PosterOptions, RecolorOptions,
+    RedactImageMode, RedactOptions, RedactOverlay, ResubsetOptions, RevocationStatus, SignOptions,
+    SignatureCheck, StreamDeduplication, TrimOptions, TrimOutside, VerifyOptions, VerticalOrder,
+    apply_redact_annotations, audit, bake, clear_signature, deduplicate, embed_invoice, export_fdf,
+    export_xfdf, import_fdf, import_xfdf, list_attachments, poster, recolor, remove_attachment,
+    remove_collection, resubset_fonts, rewrite_images, set_collection, set_outline, sign_document,
+    verify, verify_signature,
 };
 use rupdf_pdf::resource::LoaderOptions;
 use rupdf_pdf::syntax::write::{
-    Compression, Garbage, StreamMode, WriteMode, WriteOptions, save as save_pdf_file,
-    write as write_pdf_file,
+    Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions,
+    save as save_pdf_file, write as write_pdf_file,
 };
 use rupdf_pdf::syntax::{
-    Dict, Edit, File as PdfFile, FileSpec, Name, ObjRef, Object as PdfObject, PdfString, Stream,
+    Dict, Edit, EncryptionMethod, EncryptionSettings, File as PdfFile, FileSpec, Name, ObjRef,
+    Object as PdfObject, PdfString, Permissions, Stream,
 };
 use rupdf_pdf::writer::{
     OcrLayerOptions, OcrLine, OcrPage, OcrWord, PdfBuilder, StandardFont, add_ocr_layer_to_page,
@@ -220,7 +226,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfRearrangePages<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Saves a `PDFDocument` to `path` using comma-separated MuPDF/RuPDF write options.
+/// Saves a `PDFDocument` to `path` using comma-separated `RuPDF` write options.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSave<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -233,7 +239,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSave<'local>(
         .with_env(|env| -> BindingResult<()> {
             let path_str = read_string(env, &path, "path")?;
             let opts_str = read_opt_string(env, &options)?;
-            let opts = parse_pdf_write_options(opts_str.as_deref());
+            let opts = parse_pdf_write_options(opts_str.as_deref())?;
             let file = pdf_file_of(doc_handle)?;
             save_pdf_file(&file, &path_str, &opts)?;
             let doc = global_handles().document(doc_handle)?;
@@ -256,7 +262,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSaveToBytes<'local>(
     unowned_env
         .with_env(|env| -> BindingResult<JByteArray<'local>> {
             let opts_str = read_opt_string(env, &options)?;
-            let opts = parse_pdf_write_options(opts_str.as_deref());
+            let opts = parse_pdf_write_options(opts_str.as_deref())?;
             let file = pdf_file_of(doc_handle)?;
             let bytes = write_pdf_file(&file, &opts)?;
             let doc = global_handles().document(doc_handle)?;
@@ -1611,6 +1617,12 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pkcs7VerifyJson<'local>(
         location: Option<String>,
         digest_matches: bool,
         signature_valid: bool,
+        crypto_valid: bool,
+        chain_trusted: bool,
+        intact: bool,
+        is_valid: bool,
+        has_later_changes: bool,
+        disallowed_changes: Vec<String>,
         warnings: Vec<String>,
     }
 
@@ -1633,15 +1645,40 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pkcs7VerifyJson<'local>(
             };
             let dtos: Vec<SigReportDto> = reports
                 .into_iter()
-                .map(|r| SigReportDto {
-                    field_name: r.field_name,
-                    subfilter: r.subfilter,
-                    signer_name: r.signer_name,
-                    reason: r.reason,
-                    location: r.location,
-                    digest_matches: r.digest_matches,
-                    signature_valid: r.signature_check == rupdf_pdf::protect::SignatureCheck::Valid,
-                    warnings: r.warnings,
+                .map(|r| {
+                    let signature_valid = r.signature_check == SignatureCheck::Valid;
+                    let crypto_valid = r.digest_matches && signature_valid;
+                    let coverage_ok = matches!(
+                        r.coverage,
+                        ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
+                    );
+                    let has_disallowed =
+                        r.later_changes.has_changes && !r.later_changes.allowed_by_locks;
+                    let intact = coverage_ok && !has_disallowed;
+                    let chain_trusted = r.chain.as_ref().is_some_and(|ch| {
+                        ch.leads_to_supplied_root()
+                            && !ch
+                                .revocation
+                                .iter()
+                                .any(|rev| matches!(rev, RevocationStatus::Revoked { .. }))
+                    });
+                    let is_valid = crypto_valid && chain_trusted && intact;
+                    SigReportDto {
+                        field_name: r.field_name,
+                        subfilter: r.subfilter,
+                        signer_name: r.signer_name,
+                        reason: r.reason,
+                        location: r.location,
+                        digest_matches: r.digest_matches,
+                        signature_valid,
+                        crypto_valid,
+                        chain_trusted,
+                        intact,
+                        is_valid,
+                        has_later_changes: r.later_changes.has_changes,
+                        disallowed_changes: r.later_changes.disallowed_reasons,
+                        warnings: r.warnings,
+                    }
                 })
                 .collect();
             to_json_jstring(env, &dtos)
@@ -1955,9 +1992,74 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_barcodeDecodeJson<'local>(
 // OcrEngine
 // ---------------------------------------------------------------------------
 
-/// Creates the built-in pure-Rust template OCR engine handle (zero downloads required).
+fn load_ocrs_engine_from_dir(
+    model_dir: Option<&str>,
+    language: Option<&str>,
+) -> BindingResult<Arc<dyn OcrEngine>> {
+    let dir = if let Some(d) = model_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        PathBuf::from(d)
+    } else if let Ok(env_dir) = std::env::var("RUPDF_OCR_MODEL_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        PathBuf::from(env_dir.trim())
+    } else {
+        return Err(OcrError::ModelNotFound {
+            directory: PathBuf::from("."),
+            expected_files: vec![
+                DEFAULT_DETECTION_MODEL_FILE.to_owned(),
+                DEFAULT_RECOGNITION_MODEL_FILE.to_owned(),
+            ],
+        }
+        .into());
+    };
+    let lang = match language.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => LanguageSpec::parse(spec)?,
+        None => LanguageSpec::english(),
+    };
+    let engine = OcrsEngine::from_dir(&dir, &lang)?;
+    Ok(Arc::new(engine))
+}
+
+/// Loads an `OcrsEngine` from `model_dir` (or `RUPDF_OCR_MODEL_DIR` when null/empty) for
+/// `language` (default `"eng"`), throwing `RuPdfException` (`ModelNotFound`) when missing.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_rupdf_NativeBridge_ocrEngineBuiltin<'local>(
+pub extern "system" fn Java_org_rupdf_NativeBridge_ocrEngineFromDir<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    model_dir: JString<'local>,
+    language: JString<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let dir_opt = read_opt_string(env, &model_dir)?;
+            let lang_opt = read_opt_string(env, &language)?;
+            let engine = load_ocrs_engine_from_dir(dir_opt.as_deref(), lang_opt.as_deref())?;
+            Ok(global_handles().insert(HandleEntry::OcrEngine(engine)))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Loads an `OcrsEngine` directly from in-memory `.rten` detection and recognition model bytes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_ocrEngineFromBytes<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    detection_bytes: JByteArray<'local>,
+    recognition_bytes: JByteArray<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> BindingResult<jlong> {
+            let det = read_bytes(env, &detection_bytes, "detectionBytes")?;
+            let rec = read_bytes(env, &recognition_bytes, "recognitionBytes")?;
+            let engine: Arc<dyn OcrEngine> = Arc::new(OcrsEngine::from_bytes(det, rec)?);
+            Ok(global_handles().insert(HandleEntry::OcrEngine(engine)))
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Creates the explicit 40-glyph Latin/ASCII template OCR engine handle.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_ocrEngineTemplate<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jlong {
@@ -1967,6 +2069,15 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_ocrEngineBuiltin<'local>(
             Ok(global_handles().insert(HandleEntry::OcrEngine(engine)))
         })
         .resolve::<ThrowRuPdfException>()
+}
+
+/// Explicit alias for `ocrEngineTemplate` (40-glyph Latin/ASCII template engine).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_ocrEngineBuiltin<'local>(
+    unowned_env: EnvUnowned<'local>,
+    class: JClass<'local>,
+) -> jlong {
+    Java_org_rupdf_NativeBridge_ocrEngineTemplate(unowned_env, class)
 }
 
 /// Runs OCR on a `Pixmap` and returns recognized text, blocks, and confidence as JSON.
@@ -3160,7 +3271,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddOcrLayer<'local>(
             let engine: Arc<dyn OcrEngine> = if engine_handle > 0 {
                 global_handles().ocr_engine(engine_handle)?
             } else {
-                Arc::new(TemplateOcrEngine::builtin_latin())
+                load_ocrs_engine_from_dir(None, lang_opt.as_deref())?
             };
             let ocr_opts = match lang_opt.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(l) => OcrOptions::for_language(l)?,
@@ -4377,42 +4488,230 @@ pub(crate) fn load_annotation(annot_handle: i64) -> BindingResult<(PdfFile, Anno
     Ok((file, annot))
 }
 
-/// Parses MuPDF/RuPDF comma-separated save option strings into [`WriteOptions`].
-#[must_use]
-pub fn parse_pdf_write_options(raw: Option<&str>) -> WriteOptions {
+fn parse_bool_save_opt(key: &str, value: &str) -> BindingResult<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(true),
+        "no" | "false" | "0" | "off" => Ok(false),
+        other => Err(JniBindingError::InvalidArgument(format!(
+            "invalid boolean value {other:?} for PDF save option {key:?}"
+        ))),
+    }
+}
+
+fn parse_permissions_save_opt(value: &str) -> BindingResult<Permissions> {
+    let trimmed = value.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+            .map(|n| n as i32)
+            .map_err(|_| ())
+    } else {
+        trimmed.parse::<i32>().map_err(|_| ())
+    };
+    parsed.map(Permissions::from_entry).map_err(|()| {
+        JniBindingError::InvalidArgument(format!("invalid permissions integer {trimmed:?}"))
+    })
+}
+
+/// Parses comma-separated `RuPDF` save option strings into [`WriteOptions`].
+///
+/// Supports `incremental`, `snapshot`, `compress`/`deflate`, `decompress`/`expand`,
+/// `compress-fonts`, `compress-images`, `pretty`, `ascii`, `linear`/`linearize`, `clean`/
+/// `deterministic`, `use-objstms`/`object-streams`, `garbage=0..4`, `decrypt`,
+/// `encrypt=none|keep|rc4-40|rc4-128|aes-128|aes-256|aes-256-gcm`, `user-password=...`,
+/// `owner-password=...`, `permissions=<int>`, and `plain-metadata`.
+///
+/// # Errors
+///
+/// Returns [`JniBindingError::InvalidArgument`] on any unrecognized option name, invalid value,
+/// or conflicting `decrypt` and encryption parameters.
+pub fn parse_pdf_write_options(raw: Option<&str>) -> BindingResult<WriteOptions> {
     let mut opts = WriteOptions::default();
     let Some(text) = raw else {
-        return opts;
+        return Ok(opts);
     };
+    let mut encrypt_mode: Option<Option<EncryptionMethod>> = None;
+    let mut keep_encryption = false;
+    let mut decrypt_requested = false;
+    let mut user_password: Option<String> = None;
+    let mut owner_password: Option<String> = None;
+    let mut permissions: Option<Permissions> = None;
+    let mut plain_metadata: Option<bool> = None;
+
     for token in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (k, v) = token.split_once('=').unwrap_or((token, "yes"));
-        let enabled = !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "0");
-        match k.to_ascii_lowercase().as_str() {
-            "incremental" if enabled => opts.mode = WriteMode::Incremental,
-            "snapshot" if enabled => opts.mode = WriteMode::Snapshot,
-            "compress" | "deflate" if enabled => {
-                opts.streams = StreamMode::Compress;
-                opts.compression = Compression::Flate(6);
+        let (key_raw, val_opt) = match token.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v)),
+            None => (token, None),
+        };
+        let key = key_raw.to_ascii_lowercase();
+        let val = val_opt.unwrap_or("yes");
+        match key.as_str() {
+            "incremental" => {
+                if parse_bool_save_opt(&key, val)? {
+                    opts.mode = WriteMode::Incremental;
+                }
             }
-            "decompress" | "expand" if enabled => opts.streams = StreamMode::Decompress,
-            "pretty" if enabled => opts.pretty = true,
-            "ascii" if enabled => opts.ascii = true,
-            "linear" | "linearize" if enabled => opts.linearize = true,
-            "clean" | "deterministic" if enabled => opts.deterministic = true,
-            "use-objstms" | "object-streams" => opts.object_streams = enabled,
+            "snapshot" => {
+                if parse_bool_save_opt(&key, val)? {
+                    opts.mode = WriteMode::Snapshot;
+                }
+            }
+            "compress" | "deflate" => {
+                if parse_bool_save_opt(&key, val)? {
+                    opts.streams = StreamMode::Compress;
+                    opts.compression = Compression::Flate(6);
+                } else {
+                    opts.streams = StreamMode::Keep;
+                }
+            }
+            "compress-fonts" | "deflate-fonts" => {
+                opts.compress_fonts = Some(parse_bool_save_opt(&key, val)?);
+            }
+            "compress-images" | "deflate-images" => {
+                opts.compress_images = Some(parse_bool_save_opt(&key, val)?);
+            }
+            "decompress" | "expand" => {
+                if parse_bool_save_opt(&key, val)? {
+                    opts.streams = StreamMode::Decompress;
+                } else {
+                    opts.streams = StreamMode::Keep;
+                }
+            }
+            "pretty" => opts.pretty = parse_bool_save_opt(&key, val)?,
+            "ascii" => opts.ascii = parse_bool_save_opt(&key, val)?,
+            "linear" | "linearize" => opts.linearize = parse_bool_save_opt(&key, val)?,
+            "clean" | "deterministic" => opts.deterministic = parse_bool_save_opt(&key, val)?,
+            "use-objstms" | "object-streams" => {
+                opts.object_streams = parse_bool_save_opt(&key, val)?;
+            }
             "garbage" => {
-                opts.garbage = match v {
-                    "1" | "yes" | "true" => Garbage::Unused,
+                opts.garbage = match val.trim().to_ascii_lowercase().as_str() {
+                    "0" | "no" | "false" | "none" => Garbage::None,
+                    "1" | "yes" | "true" | "unused" => Garbage::Unused,
                     "2" | "compact" => Garbage::Compact,
                     "3" | "deduplicate" => Garbage::MergeDuplicates,
                     "4" | "streams" => Garbage::MergeStreams,
-                    _ => Garbage::None,
+                    other => {
+                        return Err(JniBindingError::InvalidArgument(format!(
+                            "invalid garbage level {other:?}; expected 0..=4"
+                        )));
+                    }
                 };
             }
-            _ => {}
+            "decrypt" => {
+                if parse_bool_save_opt(&key, val)? {
+                    decrypt_requested = true;
+                }
+            }
+            "encrypt" => {
+                let algo = val_opt.ok_or_else(|| {
+                    JniBindingError::InvalidArgument(
+                        "encrypt option requires a value (none, keep, rc4-40, rc4-128, aes-128, aes-256, aes-256-gcm)"
+                            .to_owned(),
+                    )
+                })?;
+                match algo.trim().to_ascii_lowercase().as_str() {
+                    "none" | "no" | "false" | "off" => {
+                        encrypt_mode = Some(None);
+                        keep_encryption = false;
+                    }
+                    "keep" => {
+                        encrypt_mode = None;
+                        keep_encryption = true;
+                    }
+                    "rc4-40" => encrypt_mode = Some(Some(EncryptionMethod::Rc4Bits40)),
+                    "rc4-128" => encrypt_mode = Some(Some(EncryptionMethod::Rc4Bits128)),
+                    "aes-128" => encrypt_mode = Some(Some(EncryptionMethod::Aes128)),
+                    "aes-256" => encrypt_mode = Some(Some(EncryptionMethod::Aes256)),
+                    "aes-256-gcm" => encrypt_mode = Some(Some(EncryptionMethod::Aes256Gcm)),
+                    other => {
+                        return Err(JniBindingError::InvalidArgument(format!(
+                            "unknown PDF encryption algorithm {other:?}; expected none, rc4-40, rc4-128, aes-128, aes-256, or aes-256-gcm"
+                        )));
+                    }
+                }
+            }
+            "user-password" => {
+                let pw = val_opt.ok_or_else(|| {
+                    JniBindingError::InvalidArgument(
+                        "user-password option requires '=' (e.g. user-password=secret)".to_owned(),
+                    )
+                })?;
+                user_password = Some(pw.to_owned());
+            }
+            "owner-password" => {
+                let pw = val_opt.ok_or_else(|| {
+                    JniBindingError::InvalidArgument(
+                        "owner-password option requires '=' (e.g. owner-password=secret)"
+                            .to_owned(),
+                    )
+                })?;
+                owner_password = Some(pw.to_owned());
+            }
+            "permissions" => {
+                let raw_perm = val_opt.ok_or_else(|| {
+                    JniBindingError::InvalidArgument(
+                        "permissions option requires an integer value".to_owned(),
+                    )
+                })?;
+                permissions = Some(parse_permissions_save_opt(raw_perm)?);
+            }
+            "plain-metadata" => {
+                plain_metadata = Some(parse_bool_save_opt(&key, val)?);
+            }
+            unknown => {
+                return Err(JniBindingError::InvalidArgument(format!(
+                    "unrecognized PDF save option {unknown:?}"
+                )));
+            }
         }
     }
-    opts
+
+    let has_enc_params = user_password.is_some()
+        || owner_password.is_some()
+        || permissions.is_some()
+        || plain_metadata.is_some();
+
+    if decrypt_requested {
+        if matches!(encrypt_mode, Some(Some(_))) || has_enc_params {
+            return Err(JniBindingError::InvalidArgument(
+                "cannot combine decrypt with encrypt, password, or permissions options".to_owned(),
+            ));
+        }
+        opts.encryption = EncryptionChange::Remove;
+    } else if let Some(None) = encrypt_mode {
+        if has_enc_params {
+            return Err(JniBindingError::InvalidArgument(
+                "cannot combine encrypt=none with password or permissions options".to_owned(),
+            ));
+        }
+        opts.encryption = EncryptionChange::Remove;
+    } else if let Some(Some(method)) = encrypt_mode {
+        opts.encryption = EncryptionChange::Set(EncryptionSettings {
+            method,
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: plain_metadata.unwrap_or(false),
+        });
+    } else if has_enc_params {
+        if keep_encryption {
+            return Err(JniBindingError::InvalidArgument(
+                "cannot combine encrypt=keep with password or permissions options".to_owned(),
+            ));
+        }
+        opts.encryption = EncryptionChange::Set(EncryptionSettings {
+            method: EncryptionMethod::Aes256,
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: plain_metadata.unwrap_or(false),
+        });
+    }
+
+    Ok(opts)
 }
 
 #[cfg(test)]
@@ -4420,15 +4719,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pdf_write_options_parse_mupdf_flags() {
-        let opts = parse_pdf_write_options(Some("garbage=4,compress,linearize,pretty"));
+    fn pdf_write_options_parse_flags_encryption_and_reject_unknown() {
+        let opts =
+            parse_pdf_write_options(Some("garbage=4,compress,linearize,pretty")).expect("parse");
         assert_eq!(opts.garbage, Garbage::MergeStreams);
         assert_eq!(opts.streams, StreamMode::Compress);
         assert!(opts.linearize);
         assert!(opts.pretty);
 
-        let inc = parse_pdf_write_options(Some("incremental"));
+        let inc = parse_pdf_write_options(Some("incremental")).expect("incremental");
         assert_eq!(inc.mode, WriteMode::Incremental);
+
+        let enc = parse_pdf_write_options(Some(
+            "encrypt=aes-256,user-password=secret,owner-password=owner,permissions=4",
+        ))
+        .expect("encrypt");
+        match enc.encryption {
+            EncryptionChange::Set(settings) => {
+                assert_eq!(settings.method, EncryptionMethod::Aes256);
+                assert_eq!(settings.user_password, "secret");
+                assert_eq!(settings.owner_password, "owner");
+                assert_eq!(settings.permissions, Permissions::from_entry(4));
+            }
+            other => panic!("expected EncryptionChange::Set, got {other:?}"),
+        }
+
+        let dec = parse_pdf_write_options(Some("decrypt")).expect("decrypt");
+        assert!(matches!(dec.encryption, EncryptionChange::Remove));
+
+        assert!(parse_pdf_write_options(Some("unknown-flag=yes")).is_err());
+        assert!(parse_pdf_write_options(Some("encrypt=rot13")).is_err());
+        assert!(parse_pdf_write_options(Some("decrypt,encrypt=aes-256")).is_err());
     }
 
     #[test]

@@ -7,7 +7,9 @@ use rupdf_core::number::format_real;
 use rupdf_pdf::syntax::write::{
     Compression, EncryptionChange, Garbage, IdPolicy, StreamMode, WriteMode, WriteOptions,
 };
-use rupdf_pdf::syntax::{Dict, File, Name, ObjRef, Object, PdfString};
+use rupdf_pdf::syntax::{
+    Dict, EncryptionMethod, EncryptionSettings, File, Name, ObjRef, Object, PdfString, Permissions,
+};
 
 use crate::error::{CliError, CliResult};
 
@@ -261,6 +263,8 @@ pub(crate) struct ParsedPdfWriteOptions {
     pub(crate) deduplicate: bool,
     /// Whether `subset-fonts` font resubsetting was requested.
     pub(crate) subset_fonts: bool,
+    /// Whether optimal `Zopfli` flate recompression was requested.
+    pub(crate) zopfli: bool,
 }
 
 /// Parses one or more comma-separated `-O` PDF write option strings (`decompress`, `compress`,
@@ -274,6 +278,11 @@ pub(crate) fn parse_pdf_write_options<S: AsRef<str>>(
     option_strings: &[S],
 ) -> CliResult<ParsedPdfWriteOptions> {
     let mut out = ParsedPdfWriteOptions::default();
+    let mut enc_method: Option<EncryptionMethod> = None;
+    let mut user_password: Option<String> = None;
+    let mut owner_password: Option<String> = None;
+    let mut permissions: Option<Permissions> = None;
+    let mut remove_encryption = false;
     for raw_group in option_strings {
         for token in raw_group
             .as_ref()
@@ -331,16 +340,26 @@ pub(crate) fn parse_pdf_write_options<S: AsRef<str>>(
                 "compress-effort" | "effort" => {
                     let v = raw_val.ok_or_else(|| {
                         CliError::usage(format!(
-                            "option {raw_key:?} requires an effort value 0..10"
+                            "option {raw_key:?} requires an effort value 0..100"
                         ))
                     })?;
-                    let lvl: u8 = v.parse().ok().filter(|&n| n <= 10).ok_or_else(|| {
-                        CliError::usage(format!("invalid compression effort {v:?}; expected 0..10"))
+                    let raw_lvl: u8 = v.parse().ok().filter(|&n| n <= 100).ok_or_else(|| {
+                        CliError::usage(format!(
+                            "invalid compression effort {v:?}; expected 0..100"
+                        ))
                     })?;
-                    out.write.compression = match out.write.compression {
-                        Compression::Brotli(_) => Compression::Brotli(lvl),
-                        Compression::Flate(_) => Compression::Flate(lvl),
+                    let flate_lvl = if raw_lvl <= 10 {
+                        raw_lvl
+                    } else {
+                        ((u16::from(raw_lvl) + 5) / 10).min(10) as u8
                     };
+                    out.write.compression = match out.write.compression {
+                        Compression::Brotli(_) => Compression::Brotli(flate_lvl.min(11)),
+                        Compression::Flate(_) => Compression::Flate(flate_lvl),
+                    };
+                }
+                "zopfli" => {
+                    out.zopfli = bool_val(raw_val, true)?;
                 }
                 "brotli" => {
                     let q = match raw_val {
@@ -363,10 +382,10 @@ pub(crate) fn parse_pdf_write_options<S: AsRef<str>>(
                 "no-pretty" => {
                     out.write.pretty = false;
                 }
-                "linearize" => {
+                "linear" | "linearize" => {
                     out.write.linearize = bool_val(raw_val, true)?;
                 }
-                "no-linearize" => {
+                "no-linear" | "no-linearize" => {
                     out.write.linearize = false;
                 }
                 "object-streams" | "objstms" => {
@@ -431,8 +450,69 @@ pub(crate) fn parse_pdf_write_options<S: AsRef<str>>(
                 }
                 "decrypt" => {
                     if bool_val(raw_val, true)? {
-                        out.write.encryption = EncryptionChange::Remove;
+                        remove_encryption = true;
+                        enc_method = None;
                     }
+                }
+                "encrypt" => {
+                    let raw_enc = raw_val.ok_or_else(|| {
+                        CliError::usage(
+                            "option \"encrypt\" requires a method: none, keep, rc4-40, rc4-128, aes-128, aes-256, or aes-256-gcm",
+                        )
+                    })?;
+                    match raw_enc.trim().to_ascii_lowercase().as_str() {
+                        "none" | "no" | "off" => {
+                            remove_encryption = true;
+                            enc_method = None;
+                        }
+                        "keep" => {
+                            remove_encryption = false;
+                            enc_method = None;
+                        }
+                        "rc4-40" | "rc440" => {
+                            remove_encryption = false;
+                            enc_method = Some(EncryptionMethod::Rc4Bits40);
+                        }
+                        "rc4-128" | "rc4128" | "rc4" => {
+                            remove_encryption = false;
+                            enc_method = Some(EncryptionMethod::Rc4Bits128);
+                        }
+                        "aes-128" | "aes128" => {
+                            remove_encryption = false;
+                            enc_method = Some(EncryptionMethod::Aes128);
+                        }
+                        "aes-256" | "aes256" | "aes" => {
+                            remove_encryption = false;
+                            enc_method = Some(EncryptionMethod::Aes256);
+                        }
+                        "aes-256-gcm" | "aes256-gcm" | "aes-gcm" | "gcm" => {
+                            remove_encryption = false;
+                            enc_method = Some(EncryptionMethod::Aes256Gcm);
+                        }
+                        other => {
+                            return Err(CliError::usage(format!(
+                                "unknown encryption method {other:?}; expected none, keep, rc4-40, rc4-128, aes-128, aes-256, or aes-256-gcm"
+                            )));
+                        }
+                    }
+                }
+                "user-password" => {
+                    let v = raw_val.ok_or_else(|| {
+                        CliError::usage("option \"user-password\" requires a value")
+                    })?;
+                    user_password = Some(v.to_owned());
+                }
+                "owner-password" => {
+                    let v = raw_val.ok_or_else(|| {
+                        CliError::usage("option \"owner-password\" requires a value")
+                    })?;
+                    owner_password = Some(v.to_owned());
+                }
+                "permissions" => {
+                    let v = raw_val.ok_or_else(|| {
+                        CliError::usage("option \"permissions\" requires a bitmask or names")
+                    })?;
+                    permissions = Some(parse_write_permissions(v)?);
                 }
                 "deterministic" => {
                     out.write.deterministic = bool_val(raw_val, true)?;
@@ -455,10 +535,56 @@ pub(crate) fn parse_pdf_write_options<S: AsRef<str>>(
             }
         }
     }
+    if remove_encryption {
+        out.write.encryption = EncryptionChange::Remove;
+    } else if enc_method.is_some()
+        || user_password.is_some()
+        || owner_password.is_some()
+        || permissions.is_some()
+    {
+        out.write.encryption = EncryptionChange::Set(EncryptionSettings {
+            method: enc_method.unwrap_or(EncryptionMethod::Aes256),
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: false,
+        });
+    }
     if out.write.linearize {
         out.write.mode = WriteMode::Rewrite;
         out.write.ascii = false;
         out.write.pretty = false;
     }
     Ok(out)
+}
+
+fn parse_write_permissions(spec: &str) -> CliResult<Permissions> {
+    if let Ok(raw) = spec.trim().parse::<i32>() {
+        return Ok(Permissions::from_entry(raw));
+    }
+    let mut perms = Permissions::NONE;
+    for token in spec.split(['+', '|', ' ']).filter(|t| !t.is_empty()) {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "all" => perms = Permissions::ALL,
+            "none" => perms = Permissions::NONE,
+            "print" => perms = perms.with(Permissions::PRINT),
+            "print-hq" | "hqprint" => {
+                perms = perms
+                    .with(Permissions::PRINT)
+                    .with(Permissions::PRINT_HIGH_QUALITY);
+            }
+            "modify" => perms = perms.with(Permissions::MODIFY),
+            "copy" => perms = perms.with(Permissions::COPY),
+            "annotate" => perms = perms.with(Permissions::ANNOTATE),
+            "forms" | "fill-forms" => perms = perms.with(Permissions::FILL_FORMS),
+            "accessibility" => perms = perms.with(Permissions::ACCESSIBILITY),
+            "assemble" => perms = perms.with(Permissions::ASSEMBLE),
+            other => {
+                return Err(CliError::usage(format!(
+                    "invalid permission token {other:?}; expected integer bitmask or names separated by '+' or '|'"
+                )));
+            }
+        }
+    }
+    Ok(perms)
 }

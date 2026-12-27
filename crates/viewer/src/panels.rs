@@ -31,7 +31,10 @@ use rupdf_pdf::protect::{
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::{Edit, File as PdfFile, ObjRef, OpenOptions as PdfOpenOptions};
-use rupdf_stext::{SearchDirection, SearchHit, SearchOptions, StextOptions};
+use rupdf_stext::{
+    CaseMode, FuzzySearchOptions, SearchDirection, SearchHit, SearchOptions, StextOptions,
+    search_fuzzy,
+};
 
 use crate::color_mode::DisplayColorSettings;
 use crate::error::ViewerError;
@@ -692,6 +695,10 @@ pub struct SearchPanel {
     pub query: String,
     /// Structured text search options (case, diacritics, whole words, regex/exact/text, flatten).
     pub options: SearchOptions,
+    /// Whether OCR-aware fuzzy matching (`rupdf_stext::search_fuzzy`) is active.
+    pub fuzzy: bool,
+    /// Configuration used when [`Self::fuzzy`] is enabled.
+    pub fuzzy_options: FuzzySearchOptions,
     /// Search stepping direction (`Forward` for `/`, `Backward` for `?`).
     pub direction: SearchDirection,
     /// All hits across the document in page order.
@@ -712,6 +719,8 @@ impl Default for SearchPanel {
                 ignore_case: true,
                 ..SearchOptions::default()
             },
+            fuzzy: false,
+            fuzzy_options: FuzzySearchOptions::default(),
             direction: SearchDirection::Forward,
             hits: Vec::new(),
             active_hit: None,
@@ -722,9 +731,9 @@ impl Default for SearchPanel {
 }
 
 impl SearchPanel {
-    /// Executes a parallel search across every page of `document` via
-    /// [`Document::search_all_with`], focusing the first hit on or after `current_page` (or before
-    /// when searching backward).
+    /// Executes a full-document search across every page of `document` (using exact/regex
+    /// [`Document::search_all_with`] or fuzzy [`search_fuzzy`] when [`Self::fuzzy`] is enabled),
+    /// focusing the first hit on or after `current_page` (or before when searching backward).
     ///
     /// # Errors
     ///
@@ -741,6 +750,50 @@ impl SearchPanel {
 
         if self.query.trim().is_empty() {
             return Ok(0);
+        }
+
+        if self.fuzzy {
+            let mut fopts = self.fuzzy_options.clone();
+            fopts.case_mode = if self.options.ignore_case {
+                CaseMode::Insensitive
+            } else {
+                CaseMode::Sensitive
+            };
+            let stext_opts = StextOptions::default();
+            let mut found = Vec::new();
+            for page_idx in 0..document.page_count() {
+                cancel.check()?;
+                let text_page = document.page(page_idx)?.text_with(&stext_opts, cancel)?;
+                for hit in search_fuzzy(&text_page, page_idx, &self.query, &fopts) {
+                    found.push(SearchHit {
+                        page: hit.page,
+                        needle: 0,
+                        chars: 0..0,
+                        quads: hit.quads,
+                    });
+                }
+            }
+            let count = found.len();
+            self.hits = found;
+            if count > 0 {
+                let initial = match self.direction {
+                    SearchDirection::Forward => self
+                        .hits
+                        .iter()
+                        .position(|hit| hit.page >= current_page)
+                        .unwrap_or(0),
+                    SearchDirection::Backward => self
+                        .hits
+                        .iter()
+                        .rposition(|hit| hit.page <= current_page)
+                        .unwrap_or(count - 1),
+                };
+                self.active_hit = Some(initial);
+                self.status_message = Some(format!("{count} fuzzy matches"));
+            } else {
+                self.status_message = Some("No fuzzy matches".to_owned());
+            }
+            return Ok(count);
         }
 
         let hits = document.search_all_with(
@@ -939,6 +992,10 @@ pub struct AnnotationSummary {
     pub pdf_rect: Rect,
     /// Opacity (`0.0..=1.0`).
     pub opacity: f32,
+    /// Stroke / main color (`/C`) if set on the annotation.
+    pub color: Option<Color>,
+    /// Interior fill color (`/IC`) if set on the annotation.
+    pub interior_color: Option<Color>,
 }
 
 /// Interactive Annotation workbench panel (`a`).
@@ -952,6 +1009,10 @@ pub struct AnnotationsPanel {
     pub page_annotations: Vec<AnnotationSummary>,
     /// Currently selected annotation index inside [`Self::page_annotations`].
     pub selected: Option<usize>,
+    /// `/Annots` index currently being edited inline for its `/Contents` text, if any.
+    pub editing_contents: Option<usize>,
+    /// Draft text buffer while [`Self::editing_contents`] is active.
+    pub edit_contents_buf: String,
 }
 
 impl AnnotationsPanel {
@@ -974,6 +1035,8 @@ impl AnnotationsPanel {
                     contents: annot.contents(),
                     pdf_rect: annot.rect(),
                     opacity: annot.opacity(),
+                    color: annot.color(),
+                    interior_color: annot.interior_color(),
                 });
             }
         }
@@ -1023,6 +1086,79 @@ impl AnnotationsPanel {
         let mut annot = AnnotationEdit::new(&mut edit, id)?;
         annot.set_rect(spec.pdf_rect);
         apply_annotation_spec(&mut annot, spec, &mut appearances)?;
+        let _ = annot.finish(&mut appearances)?;
+        appearances.finish(&mut edit)?;
+        Ok(edit.commit())
+    }
+
+    /// Updates ONLY the opacity (`/CA`, `/ca`) of an existing annotation in place, preserving its
+    /// subtype, color, interior color, border, quads, ink strokes, vertices, stamp, and overlay
+    /// text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if the annotation cannot be located or updated.
+    pub fn set_annotation_opacity(
+        file: &PdfFile,
+        page: usize,
+        annot_index: usize,
+        opacity: f32,
+    ) -> Result<PdfFile, ViewerError> {
+        let mut edit = Edit::new(file);
+        let id = make_editable(&mut edit, page, annot_index)?;
+        let mut appearances = Appearances::new(LoaderOptions::default());
+        let mut annot = AnnotationEdit::new(&mut edit, id)?;
+        annot.set_opacity(opacity);
+        let _ = annot.finish(&mut appearances)?;
+        appearances.finish(&mut edit)?;
+        Ok(edit.commit())
+    }
+
+    /// Updates ONLY the text `/Contents` of an existing annotation in place, preserving all other
+    /// attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if the annotation cannot be located or updated.
+    pub fn set_annotation_contents(
+        file: &PdfFile,
+        page: usize,
+        annot_index: usize,
+        contents: &str,
+    ) -> Result<PdfFile, ViewerError> {
+        let mut edit = Edit::new(file);
+        let id = make_editable(&mut edit, page, annot_index)?;
+        let mut appearances = Appearances::new(LoaderOptions::default());
+        let mut annot = AnnotationEdit::new(&mut edit, id)?;
+        annot.set_contents(contents);
+        let _ = annot.finish(&mut appearances)?;
+        appearances.finish(&mut edit)?;
+        Ok(edit.commit())
+    }
+
+    /// Updates ONLY the stroke color (`/C`) and/or interior fill color (`/IC`) of an existing
+    /// annotation in place, preserving all other attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError`] if the annotation cannot be located or updated.
+    pub fn set_annotation_colors(
+        file: &PdfFile,
+        page: usize,
+        annot_index: usize,
+        color: Option<Color>,
+        interior_color: Option<Option<Color>>,
+    ) -> Result<PdfFile, ViewerError> {
+        let mut edit = Edit::new(file);
+        let id = make_editable(&mut edit, page, annot_index)?;
+        let mut appearances = Appearances::new(LoaderOptions::default());
+        let mut annot = AnnotationEdit::new(&mut edit, id)?;
+        if let Some(c) = color {
+            annot.set_color(Some(c));
+        }
+        if let Some(ic) = interior_color {
+            annot.set_interior_color(ic);
+        }
         let _ = annot.finish(&mut appearances)?;
         appearances.finish(&mut edit)?;
         Ok(edit.commit())
@@ -2822,5 +2958,56 @@ mod tests {
             panel.refresh_page_inks(pdf, 0, &CancelToken::new());
         }
         assert!(panel.page_inks.is_empty());
+    }
+
+    #[test]
+    fn n34_search_panel_fuzzy_mode_matches_misspelled_query() {
+        use rupdf_pdf::syntax::{Dict, Object, Stream};
+
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut font = Dict::new();
+        font.set("Type", Object::name("Font"));
+        font.set("Subtype", Object::name("Type1"));
+        font.set("BaseFont", Object::name("Helvetica"));
+        let font_ref = edit.add(font);
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        let stream = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 14 Tf 40 700 Td (Quarterly Revenue Report) Tj ET".as_slice(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(500),
+                Object::Int(800),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", stream);
+        edit.insert_page(0, page).expect("insert page");
+        let doc = Document::from_pdf_file(edit.commit(), &OpenOptions::default());
+
+        let mut panel = SearchPanel::default();
+        panel.fuzzy = false;
+        // Exact search for "Revneue" (transposition typo) finds nothing.
+        panel.query = "Revneue".to_owned();
+        let exact_hits = panel
+            .execute(&doc, 0, &CancelToken::new())
+            .expect("exact search");
+        assert_eq!(exact_hits, 0);
+
+        // Enabling fuzzy mode finds the misspelled match via rupdf_stext::search_fuzzy.
+        panel.fuzzy = true;
+        let fuzzy_hits = panel
+            .execute(&doc, 0, &CancelToken::new())
+            .expect("fuzzy search");
+        assert!(fuzzy_hits >= 1, "expected fuzzy match for Revneue");
+        assert!(!panel.hits[0].quads.is_empty());
     }
 }

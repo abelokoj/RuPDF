@@ -675,7 +675,9 @@ fn decode_c40_or_text(cw: &[u8], i: &mut usize, out: &mut Vec<u8>, is_text: bool
                 }
                 2 => {
                     shift = 0;
-                    if c == 30 {
+                    if c == 27 {
+                        Some(0x1D)
+                    } else if c == 30 {
                         upper = true;
                         None
                     } else {
@@ -1759,5 +1761,23 @@ mod tests {
         let skew_dec = decode_pixmap(&rotated, &auto_opts).expect("decode skewed DM");
         assert_eq!(skew_dec.len(), 1);
         assert_eq!(skew_dec[0].text, "SKEW-DM-23");
+    }
+
+    #[test]
+    fn c40_and_text_shift2_value_27_emits_gs_separator() {
+        // C40/Text triplet 0: ('A'/'a'=14, Shift2=1, FNC1=27) -> 14*1600 + 1*40 + 27 + 1 = 22468 = 0x57C4.
+        // Triplet 1: ('B'/'b'=15, '1'=5, '2'=6) -> 15*1600 + 5*40 + 6 + 1 = 24207 = 0x5E8F.
+        let cw = [0x57_u8, 0xC4, 0x5E, 0x8F, 254];
+        let mut idx = 0;
+        let mut c40_out = Vec::new();
+        decode_c40_or_text(&cw, &mut idx, &mut c40_out, false).expect("C40 decode");
+        assert_eq!(c40_out, b"A\x1DB12");
+        assert_eq!(idx, cw.len());
+
+        let mut idx = 0;
+        let mut text_out = Vec::new();
+        decode_c40_or_text(&cw, &mut idx, &mut text_out, true).expect("Text decode");
+        assert_eq!(text_out, b"a\x1Db12");
+        assert_eq!(idx, cw.len());
     }
 }

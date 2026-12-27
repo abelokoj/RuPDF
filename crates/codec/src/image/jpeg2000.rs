@@ -52,88 +52,79 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     let max_reduce = if mixes { reduce } else { 0 };
     let out_bits = file.output_bits(&colors);
 
-    match codestream::decode_codestream(file.stream, max_reduce, options.limit) {
-        Ok(decoded) => assemble_decoded(&file, &colors, &decoded, out_bits, reduce, options.limit),
+    let chroma_bits = [
+        colors.order.get(1).map_or(16, |&ch| file.channels[ch].bits),
+        colors.order.get(2).map_or(16, |&ch| file.channels[ch].bits),
+    ];
+    let mut pixel_16 = Vec::new();
+    let decoded = codestream::decode_codestream_into(
+        file.stream,
+        max_reduce,
+        options.limit,
+        |layout| {
+            if layout.num_components != file.size.precisions.len() {
+                return Err(DAMAGED);
+            }
+            ImageData::new(
+                layout.width,
+                layout.height,
+                out_bits,
+                colors.model.clone(),
+                colors.alpha,
+                options.limit,
+            )
+        },
+        |image, out_x0, out_y, row_samples| {
+            let num_comps = file.size.precisions.len();
+            let samples_per_pixel = image.samples_per_pixel();
+            let row_pixels = row_samples.len() / num_comps;
+            let stride = image.stride;
+            if out_bits == 16 {
+                pixel_16.resize(samples_per_pixel, 0);
+                let row_start =
+                    (out_y as usize) * stride + (out_x0 as usize) * samples_per_pixel * 2;
+                let row_end = row_start + row_pixels * samples_per_pixel * 2;
+                for (raw_pixel, dst_bytes) in row_samples
+                    .chunks_exact(num_comps)
+                    .zip(image.data[row_start..row_end].chunks_exact_mut(samples_per_pixel * 2))
+                {
+                    for (dst, &ch_idx) in pixel_16.iter_mut().zip(&colors.order) {
+                        *dst = file.channels[ch_idx].value_16(raw_pixel);
+                    }
+                    colors.conversion.apply_16(&mut pixel_16, chroma_bits);
+                    for (pair, &val) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(&pixel_16) {
+                        pair.copy_from_slice(&val.to_be_bytes());
+                    }
+                }
+            } else {
+                let row_start = (out_y as usize) * stride + (out_x0 as usize) * samples_per_pixel;
+                let row_end = row_start + row_pixels * samples_per_pixel;
+                for (raw_pixel, dst) in row_samples
+                    .chunks_exact(num_comps)
+                    .zip(image.data[row_start..row_end].chunks_exact_mut(samples_per_pixel))
+                {
+                    for (to, &ch_idx) in dst.iter_mut().zip(&colors.order) {
+                        *to = file.channels[ch_idx].value_8(raw_pixel);
+                    }
+                    colors.conversion.apply_8(dst);
+                }
+            }
+        },
+    );
+
+    match decoded {
+        Ok((layout, mut image)) => {
+            image.icc = colors.icc.map(<[u8]>::to_vec);
+            let done = layout.skipped_levels;
+            let scale = |n: f32| n / (1_u32 << done) as f32;
+            image.dpi = file.dpi.map(|(x, y)| (scale(x), scale(y)));
+            Ok(shrink(image, reduce.saturating_sub(done))?.into())
+        }
         Err(CodecError::Unsupported(_)) if out_bits == 8 && !file.size.needs_direct_decoder() => {
             decode_fallback_8bit(&file, &colors, mixes, reduce, options.limit)
         }
         Err(err) => Err(err),
     }
-}
-
-fn assemble_decoded(
-    file: &File<'_>,
-    colors: &Colors<'_>,
-    decoded: &codestream::DecodedCodestream,
-    out_bits: u8,
-    reduce: u8,
-    limit: usize,
-) -> Outcome {
-    let components = decoded.components.len();
-    if components != file.size.precisions.len() {
-        return Err(DAMAGED);
-    }
-    let pixel_count = (decoded.width as usize)
-        .checked_mul(decoded.height as usize)
-        .ok_or(CodecError::LimitExceeded)?;
-    if decoded
-        .components
-        .iter()
-        .any(|c| c.samples.len() != pixel_count)
-    {
-        return Err(DAMAGED);
-    }
-
-    let mut image = ImageData::new(
-        decoded.width,
-        decoded.height,
-        out_bits,
-        colors.model.clone(),
-        colors.alpha,
-        limit,
-    )?;
-    let samples_per_pixel = image.samples_per_pixel();
-    let mut raw_pixel = vec![0_u32; components];
-
-    if out_bits == 16 {
-        let chroma_bits = [
-            colors.order.get(1).map_or(16, |&ch| file.channels[ch].bits),
-            colors.order.get(2).map_or(16, |&ch| file.channels[ch].bits),
-        ];
-        let mut pixel_16 = vec![0_u16; samples_per_pixel];
-        for (idx, dst_bytes) in image
-            .data
-            .chunks_exact_mut(samples_per_pixel * 2)
-            .enumerate()
-        {
-            for (c, comp) in decoded.components.iter().enumerate() {
-                raw_pixel[c] = comp.samples[idx];
-            }
-            for (dst, &ch_idx) in pixel_16.iter_mut().zip(&colors.order) {
-                *dst = file.channels[ch_idx].value_16(&raw_pixel);
-            }
-            colors.conversion.apply_16(&mut pixel_16, chroma_bits);
-            for (pair, &val) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(&pixel_16) {
-                pair.copy_from_slice(&val.to_be_bytes());
-            }
-        }
-    } else {
-        for (idx, dst) in image.data.chunks_exact_mut(samples_per_pixel).enumerate() {
-            for (c, comp) in decoded.components.iter().enumerate() {
-                raw_pixel[c] = comp.samples[idx];
-            }
-            for (to, &ch_idx) in dst.iter_mut().zip(&colors.order) {
-                *to = file.channels[ch_idx].value_8(&raw_pixel);
-            }
-            colors.conversion.apply_8(dst);
-        }
-    }
-
-    image.icc = colors.icc.map(<[u8]>::to_vec);
-    let done = decoded.skipped_levels;
-    let scale = |n: f32| n / (1_u32 << done) as f32;
-    image.dpi = file.dpi.map(|(x, y)| (scale(x), scale(y)));
-    Ok(shrink(image, reduce.saturating_sub(done))?.into())
 }
 
 fn decode_fallback_8bit(
@@ -570,8 +561,8 @@ impl<'a> Color<'a> {
                     Conversion::Lab(lab_ranges(settings, precision)),
                     SampleModel::Lab,
                 ),
-                16 | 20 => (Conversion::None, SampleModel::Rgb),
-                18 | 24 => (Conversion::YCbCr, SampleModel::Rgb),
+                16 | 20 | 21 => (Conversion::None, SampleModel::Rgb),
+                1 | 3 | 4 | 18 | 22 | 23 | 24 => (Conversion::YCbCr, SampleModel::Rgb),
                 _ => return None,
             },
         };
@@ -790,29 +781,25 @@ impl Size {
         self.has_subsampling || self.has_signed
     }
 
-    /// Checks that code-blocks and precincts are not so small that keeping track of them would
-    /// take far more memory than the image.
-    // shortcut: looks at the main header only, look at tile headers when a file abuses them
+    /// Checks that code-blocks and precincts across the main header and every tile-part header are
+    /// not so small that keeping track of them would take far more memory than the image.
     fn check_blocks(&self, stream: &[u8], limit: usize) -> Result<(), CodecError> {
         const COD: u16 = 0xff52;
         const COC: u16 = 0xff53;
         const SOT: u16 = 0xff90;
+        const SOD: u16 = 0xff93;
+        const EOC: u16 = 0xffd9;
 
+        let num_comps = self.precisions.len();
         let samples = (self.width as usize)
             .saturating_mul(self.height as usize)
-            .saturating_mul(self.precisions.len());
-        let mut at = 2;
-        while let (Some(marker), Some(length)) = (BE.u16(stream, at), BE.u16(stream, at + 2)) {
-            if marker == SOT {
-                break;
-            }
-            let body = stream
-                .get(at + 4..at + 2 + usize::from(length))
-                .unwrap_or_default();
-            let levels = match marker {
-                COD => 5,
-                COC if self.precisions.len() < 257 => 2,
-                _ => usize::MAX,
+            .saturating_mul(num_comps);
+        let check_marker = |marker: u16, body: &[u8]| -> Result<(), CodecError> {
+            let (levels, layers) = match marker {
+                COD => (5, usize::from(BE.u16(body, 2).unwrap_or(1)).max(1)),
+                COC if num_comps < 257 => (2, 1),
+                COC => (3, 1),
+                _ => return Ok(()),
             };
             if let Some(&[_, x, y, _, _, ref precincts @ ..]) = body.get(levels..) {
                 let block = usize::from(x & 15) + usize::from(y & 15) + 4;
@@ -820,10 +807,75 @@ impl Size {
                     .iter()
                     .map(|size| usize::from(size >> 4) + usize::from(size & 15))
                     .fold(block.min(31), usize::min);
-                if samples >> smallest > limit / BLOCK_COST {
+                if (samples >> smallest).saturating_mul(layers) > limit / BLOCK_COST {
                     return Err(CodecError::LimitExceeded);
                 }
             }
+            Ok(())
+        };
+
+        let mut at = 2;
+        while let Some(marker) = BE.u16(stream, at) {
+            if marker == EOC {
+                break;
+            }
+            if (0xff30..=0xff3f).contains(&marker) {
+                at += 2;
+                continue;
+            }
+            if marker == SOT {
+                let Some(lsot) = BE.u16(stream, at + 2) else {
+                    break;
+                };
+                if lsot != 10 {
+                    break;
+                }
+                let Some(psot) = BE.u32(stream, at + 6) else {
+                    break;
+                };
+                let part_start = at;
+                let part_end = if psot == 0 {
+                    stream.len()
+                } else {
+                    part_start.saturating_add(psot as usize).min(stream.len())
+                };
+                at += 12;
+                while at + 2 <= part_end {
+                    let Some(m) = BE.u16(stream, at) else {
+                        break;
+                    };
+                    if m == SOD || m == EOC {
+                        break;
+                    }
+                    if (0xff30..=0xff3f).contains(&m) {
+                        at += 2;
+                        continue;
+                    }
+                    let Some(seg_len) = BE.u16(stream, at + 2) else {
+                        break;
+                    };
+                    if seg_len < 2 {
+                        break;
+                    }
+                    let body = stream
+                        .get(at + 4..at + 2 + usize::from(seg_len))
+                        .unwrap_or_default();
+                    check_marker(m, body)?;
+                    at += 2 + usize::from(seg_len);
+                }
+                if psot == 0 || part_end <= part_start {
+                    break;
+                }
+                at = part_end;
+                continue;
+            }
+            let Some(length) = BE.u16(stream, at + 2) else {
+                break;
+            };
+            let body = stream
+                .get(at + 4..at + 2 + usize::from(length))
+                .unwrap_or_default();
+            check_marker(marker, body)?;
             at += 2 + usize::from(length.max(2));
         }
         Ok(())
@@ -1158,5 +1210,110 @@ mod tests {
         assert_eq!(got[1], ((1024_u32 * 65_535 + 2047) / 4095) as u16);
         assert_eq!(got[2], ((2048_u32 * 65_535 + 2047) / 4095) as u16);
         assert_eq!(got[3], 65_535);
+    }
+
+    #[test]
+    fn hostile_tile_part_cod_precincts_and_many_tiles_are_rejected_before_allocation() {
+        // 1. Tile-part COD with 0 decomp levels, 1x1 precincts (`0x00`), and 64 layers (N-28).
+        let mut hostile_tile_cod = stream(1000, 1000, 1);
+        // Main header COD: benign default (precincts 2^15 x 2^15, 1 layer).
+        hostile_tile_cod.extend([0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+        // Main header QCD.
+        hostile_tile_cod.extend([0xff, 0x5c, 0, 4, 0x40, 0x40]);
+        // Tile-part 0 SOT with tile-part COD setting precinct size 0 (1x1) and 64 layers.
+        let tile_cod = [0xff, 0x52, 0, 13, 1, 0, 0, 64, 0, 0, 4, 4, 0, 1, 0x00];
+        let psot = (12 + tile_cod.len() + 2) as u32;
+        hostile_tile_cod.extend(b"\xff\x90\0\x0a\0\0");
+        hostile_tile_cod.extend(psot.to_be_bytes());
+        hostile_tile_cod.extend(b"\0\x01");
+        hostile_tile_cod.extend(tile_cod);
+        hostile_tile_cod.extend(b"\xff\x93\xff\xd9");
+
+        let size = Size::read(&hostile_tile_cod).expect("valid SIZ");
+        assert_eq!(
+            size.check_blocks(&hostile_tile_cod, 1 << 24),
+            Err(CodecError::LimitExceeded)
+        );
+        let opts = DecodeOptions {
+            limit: 1 << 24,
+            ..DecodeOptions::default()
+        };
+        assert_eq!(
+            decode(&hostile_tile_cod, &opts).unwrap_err(),
+            CodecError::LimitExceeded
+        );
+
+        // 2. Hostile 255-component, 65,025-tile (255x255 tiles of 1x1) codestream rejected before
+        // allocating tile vectors (N-28).
+        let mut many_tiles = b"\xff\x4f\xff\x51".to_vec();
+        let comps: u16 = 255;
+        many_tiles.extend((38 + 3 * comps).to_be_bytes());
+        many_tiles.extend([0, 0]);
+        for n in [255_u32, 255, 0, 0, 1, 1, 0, 0] {
+            many_tiles.extend(n.to_be_bytes());
+        }
+        many_tiles.extend(comps.to_be_bytes());
+        for _ in 0..comps {
+            many_tiles.extend([7, 1, 1]);
+        }
+        many_tiles.extend([0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 0, 4, 4, 0, 1]);
+        many_tiles.extend([0xff, 0x5c, 0, 4, 0x40, 0x40]);
+        many_tiles.extend(b"\xff\x90\0\x0a\0\0\0\x0e\0\x01\xff\x93\xff\xd9");
+
+        let tight = DecodeOptions {
+            limit: 1 << 20,
+            ..DecodeOptions::default()
+        };
+        assert_eq!(
+            decode(&many_tiles, &tight).unwrap_err(),
+            CodecError::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn subsampled_422_and_ycbcr_enumerated_spaces_decode_cleanly() {
+        // 4x2 Y plane (4:2:2: XRsiz=2, YRsiz=1 for Cb/Cr), enumerated YCbCr2 (space = 3).
+        let y_plane: [i32; 8] = [
+            120 - 128,
+            120 - 128,
+            200 - 128,
+            200 - 128,
+            80 - 128,
+            80 - 128,
+            160 - 128,
+            160 - 128,
+        ];
+        let cb_plane: [i32; 4] = [0, -25, 40, 0];
+        let cr_plane: [i32; 4] = [0, 50, -30, 0];
+        let j2k = build_custom_j2k(
+            (0, 0, 4, 2),
+            &[
+                ((7, 1, 1), &y_plane),
+                ((7, 2, 1), &cb_plane),
+                ((7, 2, 1), &cr_plane),
+            ],
+            false,
+        );
+        for enum_cs in [1_u8, 3, 4, 18] {
+            let colr = wrap(b"colr", &[1, 0, 0, 0, 0, 0, enum_cs]);
+            let jp2 = [
+                wrap(b"jP  ", b"\r\n\x87\n"),
+                wrap(b"ftyp", b"jp2 \0\0\0\0jp2 "),
+                wrap(b"jp2h", &colr),
+                wrap(b"jp2c", &j2k),
+            ]
+            .concat();
+            let img = decode(&jp2, &DecodeOptions::default())
+                .unwrap_or_else(|e| panic!("4:2:2 enum_cs={enum_cs} failed: {e}"))
+                .image;
+            assert_eq!((img.width, img.height), (4, 2));
+            assert_eq!(img.model, SampleModel::Rgb);
+            // Row 0, col 0..2: Y=120, Cb=0, Cr=0 -> neutral gray (120, 120, 120).
+            assert_eq!(&img.data[0..3], &[120, 120, 120]);
+            assert_eq!(&img.data[3..6], &[120, 120, 120]);
+            // Row 0, col 2..4: Y=200, Cb=-25, Cr=+50 -> R > G > B.
+            assert!(img.data[6] > img.data[7] && img.data[7] > img.data[8]);
+            assert_eq!(&img.data[6..9], &img.data[9..12]);
+        }
     }
 }

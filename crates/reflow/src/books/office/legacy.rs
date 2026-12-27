@@ -4,17 +4,19 @@
 //! Each reader decodes its source format purely in Rust into clean `HTML`/`XHTML` chapters and
 //! builds a paginated [`Book`] implementing [`PagedDocument`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use rupdf_core::DocumentFormat;
 use rupdf_core::archive::{Archive, ArchiveError, CfbArchive};
 use rupdf_core::text::{Encoding, decode};
+use rupdf_core::{Diagnostics, DocumentFormat};
 use rupdf_display::{MetadataKey, PagedDocument};
 
 use super::super::markup::{self, push_text};
-use super::{MAX_CELLS, MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHEETS, MAX_SLIDES};
+use super::{
+    MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHEETS, MAX_SLIDES,
+};
 use crate::html::{Book, Chapter, HtmlSource};
 use crate::{OpenOptions, ReflowError};
 
@@ -133,7 +135,9 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
     let mut out = String::with_capacity(bytes.len().min(1 << 20));
     let mut current_para = String::new();
     let mut in_table = false;
+    let mut in_table_para = false;
     let mut current_row: Vec<String> = Vec::new();
+    let mut emitted_table_cells = 0_usize;
     let mut title_buf = String::new();
     let mut author_buf = String::new();
 
@@ -166,6 +170,9 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
 
     let mut i = 0_usize;
     while i < bytes.len() {
+        if out.len().saturating_add(current_para.len()) >= MAX_CHAPTER_HTML_BYTES {
+            break;
+        }
         let state = *stack.last().unwrap_or(&RtfState::default());
         let b = bytes[i];
         match b {
@@ -280,7 +287,13 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                             &mut author_buf,
                         ),
                         b'\r' | b'\n' if state.dest == RtfDest::Body => {
-                            flush_para(&mut current_para, &mut out, &mut in_table);
+                            if in_table_para || !current_row.is_empty() {
+                                if !current_para.is_empty() {
+                                    current_para.push_str("<br/>");
+                                }
+                            } else {
+                                flush_para(&mut current_para, &mut out, &mut in_table);
+                            }
                         }
                         _ => {}
                     }
@@ -443,8 +456,110 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                             top.font_size_half_pt = sz.min(400) as u16;
                         }
                     }
+                    b"rquote" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2019}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"lquote" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2018}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"ldblquote" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{201C}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"rdblquote" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{201D}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"endash" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2013}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"emdash" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2014}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"bullet" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2022}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"enspace" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2002}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"emspace" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2003}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"qmspace" if state.dest != RtfDest::Skip => {
+                        emit_rtf_text(
+                            "\u{2005}",
+                            state,
+                            &mut current_para,
+                            &mut title_buf,
+                            &mut author_buf,
+                        );
+                    }
+                    b"pard" if state.dest == RtfDest::Body => {
+                        in_table_para = false;
+                    }
+                    b"intbl" if state.dest == RtfDest::Body => {
+                        in_table_para = param != Some(0);
+                    }
                     b"par" if state.dest == RtfDest::Body => {
-                        flush_para(&mut current_para, &mut out, &mut in_table);
+                        if in_table_para || !current_row.is_empty() {
+                            if !current_para.is_empty() {
+                                current_para.push_str("<br/>");
+                            }
+                        } else {
+                            flush_para(&mut current_para, &mut out, &mut in_table);
+                        }
                     }
                     b"line" if state.dest == RtfDest::Body => {
                         current_para.push_str("<br/>");
@@ -453,32 +568,47 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                         current_para.push_str("    ");
                     }
                     b"page" if state.dest == RtfDest::Body => {
+                        in_table_para = false;
                         flush_para(&mut current_para, &mut out, &mut in_table);
                         out.push_str("<div class=\"page-break\"></div>");
                     }
                     b"trowd" if state.dest == RtfDest::Body => {
-                        if !current_para.is_empty() && current_row.is_empty() {
+                        if !current_para.is_empty() && current_row.is_empty() && !in_table_para {
                             flush_para(&mut current_para, &mut out, &mut in_table);
                         }
+                        in_table_para = true;
                     }
                     b"cell" if state.dest == RtfDest::Body => {
-                        current_row.push(std::mem::take(&mut current_para));
+                        if current_row.len() < MAX_COLS {
+                            current_row.push(std::mem::take(&mut current_para));
+                        } else {
+                            current_para.clear();
+                        }
                     }
                     b"row" if state.dest == RtfDest::Body => {
-                        if !current_para.is_empty() {
+                        if !current_para.is_empty() && current_row.len() < MAX_COLS {
                             current_row.push(std::mem::take(&mut current_para));
+                        } else {
+                            current_para.clear();
                         }
-                        if !current_row.is_empty() {
+                        if !current_row.is_empty() && emitted_table_cells < MAX_CELLS {
                             if !in_table {
                                 out.push_str("<table>");
                                 in_table = true;
                             }
                             out.push_str("<tr>");
                             for cell in current_row.drain(..) {
+                                if emitted_table_cells >= MAX_CELLS {
+                                    break;
+                                }
+                                emitted_table_cells += 1;
                                 let _ = write!(out, "<td>{cell}</td>");
                             }
                             out.push_str("</tr>");
+                        } else {
+                            current_row.clear();
                         }
+                        in_table_para = false;
                     }
                     _ => {}
                 }
@@ -690,25 +820,15 @@ pub fn open_eml(
         }
     }
     body_out.push_str("</table><div class=\"eml-body\">");
-    if let Some(html_body) = extracted.html_body {
-        body_out.push_str(&strip_html_envelope(&html_body));
-    } else if let Some(plain_body) = extracted.plain_body {
-        for para in plain_body.split("\n\n") {
-            let trimmed = para.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            body_out.push_str("<p>");
-            for (idx, line) in trimmed.split('\n').enumerate() {
-                if idx > 0 {
-                    body_out.push_str("<br/>");
-                }
-                push_text(&mut body_out, line);
-            }
-            body_out.push_str("</p>");
-        }
-    } else {
+    if extracted.fragments.is_empty() {
         body_out.push_str("<p></p>");
+    } else {
+        for frag in &extracted.fragments {
+            if body_out.len().saturating_add(frag.len()) > MAX_CHAPTER_HTML_BYTES {
+                break;
+            }
+            body_out.push_str(frag);
+        }
     }
     body_out.push_str("</div>");
 
@@ -744,15 +864,47 @@ pub fn open_eml(
 
 #[derive(Default)]
 struct ExtractedEmail {
-    html_body: Option<String>,
-    plain_body: Option<String>,
+    fragments: Vec<String>,
     attachments: Vec<EmailAttachment>,
+    total_html_bytes: usize,
+}
+
+impl ExtractedEmail {
+    fn push_fragment(&mut self, html: String) {
+        if html.is_empty() {
+            return;
+        }
+        if self.total_html_bytes.saturating_add(html.len()) > MAX_CHAPTER_HTML_BYTES {
+            return;
+        }
+        self.total_html_bytes = self.total_html_bytes.saturating_add(html.len());
+        self.fragments.push(html);
+    }
 }
 
 struct EmailAttachment {
     filename: String,
     media_type: String,
     size: usize,
+}
+
+fn format_plain_text_as_html(plain: &str) -> String {
+    let mut out = String::new();
+    for para in plain.split("\n\n") {
+        let trimmed = para.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push_str("<p>");
+        for (idx, line) in trimmed.split('\n').enumerate() {
+            if idx > 0 {
+                out.push_str("<br/>");
+            }
+            push_text(&mut out, line);
+        }
+        out.push_str("</p>");
+    }
+    out
 }
 
 fn split_header_body(data: &[u8]) -> (&[u8], &[u8]) {
@@ -811,7 +963,7 @@ fn extract_mime_part(
     depth: usize,
     out: &mut ExtractedEmail,
 ) {
-    if depth >= MAX_DEPTH {
+    if depth >= MAX_DEPTH || out.total_html_bytes >= MAX_CHAPTER_HTML_BYTES {
         return;
     }
     let header_val = |name: &str| {
@@ -831,10 +983,43 @@ fn extract_mime_part(
     if media_type.starts_with("multipart/")
         && let Some(boundary) = ct_params.get("boundary")
     {
-        for part_bytes in split_multipart(body, boundary) {
-            let (sub_hdrs_raw, sub_body) = split_header_body(part_bytes);
-            let sub_hdrs = parse_rfc5322_headers(sub_hdrs_raw);
-            extract_mime_part(&sub_hdrs, sub_body, depth + 1, out);
+        let parts = split_multipart(body, boundary);
+        if media_type == "multipart/alternative" {
+            // Inside `multipart/alternative`, prefer the richest `text/html` (or nested HTML-bearing)
+            // alternative over `text/plain`, rather than emitting duplicates.
+            let mut best_html: Option<ExtractedEmail> = None;
+            let mut best_plain: Option<ExtractedEmail> = None;
+            for part_bytes in parts {
+                let (sub_hdrs_raw, sub_body) = split_header_body(part_bytes);
+                let sub_hdrs = parse_rfc5322_headers(sub_hdrs_raw);
+                let sub_ct = sub_hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| parse_header_params(v).0)
+                    .unwrap_or_else(|| "text/plain".to_owned());
+                let mut branch = ExtractedEmail::default();
+                extract_mime_part(&sub_hdrs, sub_body, depth + 1, &mut branch);
+                if sub_ct == "text/html"
+                    || (sub_ct.starts_with("multipart/") && !branch.fragments.is_empty())
+                {
+                    best_html = Some(branch);
+                } else if !branch.fragments.is_empty() || !branch.attachments.is_empty() {
+                    best_plain = Some(branch);
+                }
+            }
+            if let Some(chosen) = best_html.or(best_plain) {
+                for frag in chosen.fragments {
+                    out.push_fragment(frag);
+                }
+                out.attachments.extend(chosen.attachments);
+            }
+        } else {
+            // In `multipart/mixed`, `multipart/related`, etc., keep every part in order.
+            for part_bytes in parts {
+                let (sub_hdrs_raw, sub_body) = split_header_body(part_bytes);
+                let sub_hdrs = parse_rfc5322_headers(sub_hdrs_raw);
+                extract_mime_part(&sub_hdrs, sub_body, depth + 1, out);
+            }
         }
         return;
     }
@@ -854,6 +1039,43 @@ fn extract_mime_part(
         .or_else(|| ct_params.get("name"))
         .map(|s| decode_rfc2047(s));
 
+    if media_type == "message/rfc822" && !is_attachment {
+        // Render forwarded/nested RFC 5322 messages inline.
+        let (nested_hdrs_raw, nested_body) = split_header_body(&decoded_bytes);
+        let nested_hdrs = parse_rfc5322_headers(nested_hdrs_raw);
+        let get_nested = |name: &str| {
+            nested_hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| decode_rfc2047(v))
+                .unwrap_or_default()
+        };
+        let mut nested = ExtractedEmail::default();
+        extract_mime_part(&nested_hdrs, nested_body, depth + 1, &mut nested);
+        let mut block =
+            String::from("<blockquote class=\"eml-forwarded\"><table class=\"eml-headers\">");
+        for (label, val) in [
+            ("Subject", get_nested("subject")),
+            ("From", get_nested("from")),
+            ("To", get_nested("to")),
+            ("Date", get_nested("date")),
+        ] {
+            if !val.is_empty() {
+                let _ = write!(block, "<tr><th>{label}</th><td>");
+                push_text(&mut block, &val);
+                block.push_str("</td></tr>");
+            }
+        }
+        block.push_str("</table>");
+        for frag in nested.fragments {
+            block.push_str(&frag);
+        }
+        block.push_str("</blockquote>");
+        out.push_fragment(block);
+        out.attachments.extend(nested.attachments);
+        return;
+    }
+
     if is_attachment || (!media_type.starts_with("text/") && filename.is_some()) {
         out.attachments.push(EmailAttachment {
             filename: filename.unwrap_or_else(|| "attachment".to_owned()),
@@ -871,19 +1093,10 @@ fn extract_mime_part(
 
     match media_type.as_str() {
         "text/html" => {
-            if let Some(existing) = &mut out.html_body {
-                existing.push_str(&text);
-            } else {
-                out.html_body = Some(text);
-            }
+            out.push_fragment(strip_html_envelope(&text));
         }
         "text/plain" => {
-            if let Some(existing) = &mut out.plain_body {
-                existing.push_str("\n\n");
-                existing.push_str(&text);
-            } else {
-                out.plain_body = Some(text);
-            }
+            out.push_fragment(format_plain_text_as_html(&text));
         }
         _ => {
             out.attachments.push(EmailAttachment {
@@ -912,8 +1125,8 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
             pos += 1;
         }
     }
-    for window in positions.windows(2) {
-        let mut start = window[0] + marker_bytes.len();
+    for (idx, &start_marker) in positions.iter().enumerate() {
+        let mut start = start_marker + marker_bytes.len();
         if body.get(start..start + 2) == Some(b"--") {
             break;
         }
@@ -922,11 +1135,13 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         } else if body.get(start) == Some(&b'\n') {
             start += 1;
         }
-        let mut end = window[1];
-        if end >= 2 && &body[end - 2..end] == b"\r\n" {
-            end -= 2;
-        } else if end >= 1 && body[end - 1] == b'\n' {
-            end -= 1;
+        let mut end = positions.get(idx + 1).copied().unwrap_or(body.len());
+        if idx + 1 < positions.len() {
+            if end >= 2 && &body[end - 2..end] == b"\r\n" {
+                end -= 2;
+            } else if end >= 1 && body[end - 1] == b'\n' {
+                end -= 1;
+            }
         }
         if start <= end {
             parts.push(&body[start..end]);
@@ -1110,8 +1325,8 @@ pub fn open_legacy_doc(
         "0Table"
     };
 
-    let text = extract_word_text(&word_doc, &archive, table_name, limit)?;
-    let body_html = word_text_to_html(&text);
+    let extracted = extract_word_text(&word_doc, &archive, table_name, limit)?;
+    let body_html = word_text_to_html(&extracted.text, &extracted.para_flags);
     let html = markup::document("", None, "", &body_html);
     let mut source = HtmlSource::xhtml(html, "doc/0.xhtml");
     source.css.push(LEGACY_OFFICE_STYLE.to_owned());
@@ -1122,12 +1337,39 @@ pub fn open_legacy_doc(
     Ok(Arc::new(book))
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct WordParaFlags {
+    in_table: bool,
+    is_ttp: bool,
+}
+
+struct WordExtracted {
+    text: String,
+    /// Per-char paragraph flags aligned with `text.chars()` when PAPX FKP tables are present.
+    para_flags: Vec<WordParaFlags>,
+}
+
+/// `[fc_start, fc_end)` range for skipped (deleted/hidden) runs from CHPX FKPs.
+#[derive(Debug, Clone, Copy)]
+struct FcSkipRange {
+    start: u32,
+    end: u32,
+}
+
+/// `[fc_start, fc_end)` paragraph table flags from PAPX FKPs.
+#[derive(Debug, Clone, Copy)]
+struct FcParaRange {
+    start: u32,
+    end: u32,
+    flags: WordParaFlags,
+}
+
 fn extract_word_text(
     word_doc: &[u8],
     archive: &CfbArchive,
     table_name: &str,
     limit: usize,
-) -> Result<String, ReflowError> {
+) -> Result<WordExtracted, ReflowError> {
     // Parse variable-length FIB sections (`FibBase` = 32 bytes).
     let mut pos = 32_usize;
     let csw = usize::from(u16_le(word_doc, pos).unwrap_or(0));
@@ -1144,6 +1386,7 @@ fn extract_word_text(
     let rg_fclcb_start = pos.saturating_add(2);
 
     // `fcClx` / `lcbClx` is entry index 33 in `FibRgFcLcb97`.
+    // Entry 12 is `PlcBteChpx` (character properties); entry 13 is `PlcBtePapx` (paragraph properties).
     if cb_rg_fclcb > 33
         && let (Some(fc_clx), Some(lcb_clx)) = (
             u32_le(word_doc, rg_fclcb_start + 33 * 8),
@@ -1152,12 +1395,36 @@ fn extract_word_text(
         && lcb_clx > 0
         && let Ok(table) = archive.read(table_name, limit)
     {
+        let chpx_skips = if let (Some(fc), Some(lcb)) = (
+            u32_le(word_doc, rg_fclcb_start + 12 * 8),
+            u32_le(word_doc, rg_fclcb_start + 12 * 8 + 4),
+        ) && lcb >= 12
+            && let Some(plc) = table.get(fc as usize..(fc as usize).saturating_add(lcb as usize))
+        {
+            parse_word_chpx_skips(word_doc, plc)
+        } else {
+            Vec::new()
+        };
+
+        let papx_ranges = if let (Some(fc), Some(lcb)) = (
+            u32_le(word_doc, rg_fclcb_start + 13 * 8),
+            u32_le(word_doc, rg_fclcb_start + 13 * 8 + 4),
+        ) && lcb >= 12
+            && let Some(plc) = table.get(fc as usize..(fc as usize).saturating_add(lcb as usize))
+        {
+            parse_word_papx_ranges(word_doc, plc)
+        } else {
+            Vec::new()
+        };
+
         let start = fc_clx as usize;
         let end = start.saturating_add(lcb_clx as usize);
         if let Some(clx) = table.get(start..end) {
-            let mut extracted = parse_word_clx(word_doc, clx, limit)?;
-            if ccp_text > 0 && extracted.chars().count() > ccp_text {
-                extracted = extracted.chars().take(ccp_text).collect();
+            let mut extracted =
+                parse_word_clx(word_doc, clx, limit, ccp_text, &chpx_skips, &papx_ranges)?;
+            if ccp_text > 0 && extracted.text.chars().count() > ccp_text {
+                extracted.text = extracted.text.chars().take(ccp_text).collect();
+                extracted.para_flags.truncate(ccp_text);
             }
             return Ok(extracted);
         }
@@ -1167,14 +1434,211 @@ fn extract_word_text(
     let fc_min = u32_le(word_doc, 0x0018).unwrap_or(0) as usize;
     let fc_mac = u32_le(word_doc, 0x001C).unwrap_or(0) as usize;
     if fc_mac > fc_min && fc_mac <= word_doc.len() {
-        return Ok(decode(&word_doc[fc_min..fc_mac], Encoding::Windows1252));
+        return Ok(WordExtracted {
+            text: decode(&word_doc[fc_min..fc_mac], Encoding::Windows1252),
+            para_flags: Vec::new(),
+        });
     }
     Err(ReflowError::Corrupt(
         "WordDocument missing piece table and text range",
     ))
 }
 
-fn parse_word_clx(word_doc: &[u8], clx: &[u8], limit: usize) -> Result<String, ReflowError> {
+fn scan_grpprl_chpx_deleted_or_hidden(grpprl: &[u8]) -> bool {
+    let mut at = 0_usize;
+    while at + 2 <= grpprl.len() {
+        let sprm = u16_le(grpprl, at).unwrap_or(0);
+        let op_len = sprm_operand_len(sprm, &grpprl[at + 2..]);
+        let next = at.saturating_add(2).saturating_add(op_len);
+        if next > grpprl.len() {
+            break;
+        }
+        let operand = &grpprl[at + 2..next];
+        // `sprmCFRMarkDel` (0x0800) or `sprmCFVanish` (0x0802): non-zero byte skips text.
+        if matches!(sprm, 0x0800 | 0x0802) && operand.first().copied().unwrap_or(0) != 0 {
+            return true;
+        }
+        at = next;
+    }
+    false
+}
+
+fn scan_grpprl_papx_table_flags(grpprl: &[u8]) -> WordParaFlags {
+    let mut flags = WordParaFlags::default();
+    let mut at = 0_usize;
+    while at + 2 <= grpprl.len() {
+        let sprm = u16_le(grpprl, at).unwrap_or(0);
+        let op_len = sprm_operand_len(sprm, &grpprl[at + 2..]);
+        let next = at.saturating_add(2).saturating_add(op_len);
+        if next > grpprl.len() {
+            break;
+        }
+        let operand = &grpprl[at + 2..next];
+        match sprm {
+            // `sprmPFInTable` (0x2416) / `sprmPFInnerTableCell` (0x244B)
+            0x2416 | 0x244B => {
+                flags.in_table = operand.first().copied().unwrap_or(0) != 0;
+            }
+            // `sprmPFTtp` (0x2417) / `sprmPFInnerTtp` (0x244C)
+            0x2417 | 0x244C => {
+                flags.is_ttp = operand.first().copied().unwrap_or(0) != 0;
+            }
+            // `sprmPTableDepth` (0x6649)
+            0x6649 if operand.len() >= 4 => {
+                let depth = u32::from_le_bytes([operand[0], operand[1], operand[2], operand[3]]);
+                if depth >= 1 {
+                    flags.in_table = true;
+                }
+            }
+            _ => {}
+        }
+        at = next;
+    }
+    flags
+}
+
+fn sprm_operand_len(sprm: u16, rest: &[u8]) -> usize {
+    match (sprm >> 13) & 0x07 {
+        0 | 1 => 1,
+        2 | 4 | 5 => 2,
+        3 => 4,
+        7 => 3,
+        6 => {
+            if sprm == 0xD608 {
+                // `sprmTDefTable`: 2-byte length + 1.
+                u16_le(rest, 0).map_or(rest.len(), |n| usize::from(n).saturating_add(1))
+            } else {
+                rest.first()
+                    .map_or(rest.len(), |&len| usize::from(len).saturating_add(1))
+            }
+        }
+        _ => 1,
+    }
+}
+
+fn parse_word_chpx_skips(word_doc: &[u8], plc: &[u8]) -> Vec<FcSkipRange> {
+    let mut skips = Vec::new();
+    if plc.len() < 12 {
+        return skips;
+    }
+    let n = (plc.len() - 4) / 8;
+    let pn_base = (n + 1) * 4;
+    for i in 0..n.min(4096) {
+        let pn = u32_le(plc, pn_base + i * 4).unwrap_or(0) & 0x003F_FFFF;
+        let fkp_off = (pn as usize).saturating_mul(512);
+        let Some(fkp) = word_doc.get(fkp_off..fkp_off.saturating_add(512)) else {
+            continue;
+        };
+        let crun = usize::from(fkp[511]);
+        if crun == 0 || (crun + 1) * 4 + crun > 511 {
+            continue;
+        }
+        let rgb_base = (crun + 1) * 4;
+        for r in 0..crun {
+            let fc0 = u32_le(fkp, r * 4).unwrap_or(0);
+            let fc1 = u32_le(fkp, (r + 1) * 4).unwrap_or(fc0);
+            let b_off = usize::from(fkp[rgb_base + r]) * 2;
+            if b_off == 0 || b_off >= 511 {
+                continue;
+            }
+            let cb = usize::from(fkp[b_off]);
+            if let Some(grpprl) = fkp.get(b_off + 1..b_off + 1 + cb)
+                && scan_grpprl_chpx_deleted_or_hidden(grpprl)
+                && fc1 > fc0
+            {
+                skips.push(FcSkipRange {
+                    start: fc0,
+                    end: fc1,
+                });
+            }
+        }
+    }
+    skips.sort_by_key(|r| r.start);
+    skips
+}
+
+fn parse_word_papx_ranges(word_doc: &[u8], plc: &[u8]) -> Vec<FcParaRange> {
+    let mut ranges = Vec::new();
+    if plc.len() < 12 {
+        return ranges;
+    }
+    let n = (plc.len() - 4) / 8;
+    let pn_base = (n + 1) * 4;
+    for i in 0..n.min(4096) {
+        let pn = u32_le(plc, pn_base + i * 4).unwrap_or(0) & 0x003F_FFFF;
+        let fkp_off = (pn as usize).saturating_mul(512);
+        let Some(fkp) = word_doc.get(fkp_off..fkp_off.saturating_add(512)) else {
+            continue;
+        };
+        let crun = usize::from(fkp[511]);
+        if crun == 0 || (crun + 1) * 4 + crun * 13 > 511 {
+            continue;
+        }
+        let bx_base = (crun + 1) * 4;
+        for r in 0..crun {
+            let fc0 = u32_le(fkp, r * 4).unwrap_or(0);
+            let fc1 = u32_le(fkp, (r + 1) * 4).unwrap_or(fc0);
+            let b_off = usize::from(fkp[bx_base + r * 13]) * 2;
+            if b_off == 0 || b_off + 3 >= 511 {
+                continue;
+            }
+            let cb = usize::from(fkp[b_off]);
+            let grpprl = if cb == 0 {
+                let cb_words = usize::from(fkp[b_off + 1]);
+                let total = cb_words.saturating_mul(2);
+                total
+                    .checked_sub(2)
+                    .and_then(|g_len| fkp.get(b_off + 4..b_off + 4 + g_len))
+            } else {
+                let total = cb.saturating_mul(2);
+                total
+                    .checked_sub(3)
+                    .and_then(|g_len| fkp.get(b_off + 3..b_off + 3 + g_len))
+            };
+            if let Some(grpprl) = grpprl {
+                let flags = scan_grpprl_papx_table_flags(grpprl);
+                if (flags.in_table || flags.is_ttp) && fc1 > fc0 {
+                    ranges.push(FcParaRange {
+                        start: fc0,
+                        end: fc1,
+                        flags,
+                    });
+                }
+            }
+        }
+    }
+    ranges.sort_by_key(|r| r.start);
+    ranges
+}
+
+fn is_fc_skipped(skips: &[FcSkipRange], fc: u32) -> bool {
+    if skips.is_empty() {
+        return false;
+    }
+    let idx = skips.partition_point(|r| r.end <= fc);
+    skips.get(idx).is_some_and(|r| fc >= r.start && fc < r.end)
+}
+
+fn papx_flags_at(ranges: &[FcParaRange], fc: u32) -> WordParaFlags {
+    if ranges.is_empty() {
+        return WordParaFlags::default();
+    }
+    let idx = ranges.partition_point(|r| r.end <= fc);
+    ranges
+        .get(idx)
+        .filter(|r| fc >= r.start && fc < r.end)
+        .map_or(WordParaFlags::default(), |r| r.flags)
+}
+
+fn parse_word_clx(
+    word_doc: &[u8],
+    clx: &[u8],
+    limit: usize,
+    ccp_text: usize,
+    chpx_skips: &[FcSkipRange],
+    papx_ranges: &[FcParaRange],
+) -> Result<WordExtracted, ReflowError> {
+    let has_papx = !papx_ranges.is_empty();
     let mut at = 0_usize;
     while at < clx.len() {
         match clx[at] {
@@ -1193,12 +1657,20 @@ fn parse_word_clx(word_doc: &[u8], clx: &[u8], limit: usize) -> Result<String, R
                     .get(at + 5..at + 5 + lcb)
                     .ok_or(ReflowError::Corrupt("PlcPcd out of bounds"))?;
                 if plc.len() < 16 {
-                    return Ok(String::new());
+                    return Ok(WordExtracted {
+                        text: String::new(),
+                        para_flags: Vec::new(),
+                    });
                 }
                 let n = (plc.len() - 4) / 12;
                 let pcd_base = (n + 1) * 4;
                 let mut out = String::new();
+                let mut para_flags = Vec::new();
+                let mut chars_emitted = 0_usize;
                 for i in 0..n {
+                    if ccp_text > 0 && chars_emitted >= ccp_text {
+                        break;
+                    }
                     let cp0 = u32_le(plc, i * 4).unwrap_or(0);
                     let cp1 = u32_le(plc, (i + 1) * 4).unwrap_or(cp0);
                     let char_len = cp1.saturating_sub(cp0) as usize;
@@ -1212,7 +1684,21 @@ fn parse_word_clx(word_doc: &[u8], clx: &[u8], limit: usize) -> Result<String, R
                         if let Some(slice) =
                             word_doc.get(byte_off..byte_off.saturating_add(char_len))
                         {
-                            out.push_str(&decode(slice, Encoding::Windows1252));
+                            for (k, &byte) in slice.iter().enumerate() {
+                                let fc = (byte_off + k) as u32;
+                                if is_fc_skipped(chpx_skips, fc) {
+                                    continue;
+                                }
+                                let decoded = decode(&[byte], Encoding::Windows1252);
+                                let pf = papx_flags_at(papx_ranges, fc);
+                                for ch in decoded.chars() {
+                                    out.push(ch);
+                                    if has_papx {
+                                        para_flags.push(pf);
+                                    }
+                                    chars_emitted += 1;
+                                }
+                            }
                         }
                     } else {
                         let byte_off = fc_raw as usize;
@@ -1220,11 +1706,28 @@ fn parse_word_clx(word_doc: &[u8], clx: &[u8], limit: usize) -> Result<String, R
                         if let Some(slice) =
                             word_doc.get(byte_off..byte_off.saturating_add(byte_len))
                         {
-                            out.push_str(&decode(slice, Encoding::Utf16Le));
+                            for (k, pair) in slice.as_chunks::<2>().0.iter().enumerate() {
+                                let fc = (byte_off + k * 2) as u32;
+                                if is_fc_skipped(chpx_skips, fc) {
+                                    continue;
+                                }
+                                let decoded = decode(pair, Encoding::Utf16Le);
+                                let pf = papx_flags_at(papx_ranges, fc);
+                                for ch in decoded.chars() {
+                                    out.push(ch);
+                                    if has_papx {
+                                        para_flags.push(pf);
+                                    }
+                                    chars_emitted += 1;
+                                }
+                            }
                         }
                     }
                 }
-                return Ok(out);
+                return Ok(WordExtracted {
+                    text: out,
+                    para_flags,
+                });
             }
             _ => break,
         }
@@ -1232,12 +1735,15 @@ fn parse_word_clx(word_doc: &[u8], clx: &[u8], limit: usize) -> Result<String, R
     Err(ReflowError::Corrupt("Word Clx missing Pcdt piece table"))
 }
 
-fn word_text_to_html(text: &str) -> String {
+fn word_text_to_html(text: &str, para_flags: &[WordParaFlags]) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let has_papx = para_flags.len() == chars.len();
     let mut out = String::with_capacity(text.len() + 64);
     let mut para = String::new();
     let mut row_cells: Vec<String> = Vec::new();
     let mut in_table = false;
     let mut in_field_code = false;
+    let mut emitted_cells = 0_usize;
 
     let flush_para = |para: &mut String, out: &mut String, in_table: &mut bool| {
         if *in_table {
@@ -1252,33 +1758,82 @@ fn word_text_to_html(text: &str) -> String {
         }
     };
 
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut idx = 0_usize;
+    while idx < chars.len() {
+        if out.len().saturating_add(para.len()) >= MAX_CHAPTER_HTML_BYTES {
+            break;
+        }
+        let ch = chars[idx];
+        let pf = if has_papx {
+            para_flags[idx]
+        } else {
+            WordParaFlags::default()
+        };
+        idx += 1;
+
         match ch {
             '\u{0013}' => in_field_code = true,
             '\u{0014}' | '\u{0015}' => in_field_code = false,
             _ if in_field_code => {}
             '\u{0007}' => {
-                // Cell/row terminator: consecutive `\x07` ends the table row.
-                if para.is_empty() && !row_cells.is_empty() {
-                    if !in_table {
-                        out.push_str("<table>");
-                        in_table = true;
-                    }
-                    out.push_str("<tr>");
-                    for cell in row_cells.drain(..) {
-                        let _ = write!(out, "<td>{cell}</td>");
-                    }
-                    out.push_str("</tr>");
+                // End-of-row when PAPX marks `fTtp`, or (without PAPX) double `0x07` after cells.
+                let is_row_end = if has_papx {
+                    pf.is_ttp
                 } else {
+                    para.is_empty()
+                        && !row_cells.is_empty()
+                        && !matches!(chars.get(idx), Some('\u{0007}'))
+                };
+                if is_row_end {
+                    if !para.is_empty() && row_cells.len() < MAX_COLS {
+                        row_cells.push(std::mem::take(&mut para));
+                    } else {
+                        para.clear();
+                    }
+                    if !row_cells.is_empty() && emitted_cells < MAX_CELLS {
+                        if !in_table {
+                            out.push_str("<table>");
+                            in_table = true;
+                        }
+                        out.push_str("<tr>");
+                        for cell in row_cells.drain(..) {
+                            if emitted_cells >= MAX_CELLS {
+                                break;
+                            }
+                            emitted_cells += 1;
+                            let _ = write!(out, "<td>{cell}</td>");
+                        }
+                        out.push_str("</tr>");
+                    } else {
+                        row_cells.clear();
+                    }
+                } else if row_cells.len() < MAX_COLS {
                     row_cells.push(std::mem::take(&mut para));
+                } else {
+                    para.clear();
                 }
             }
             '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
+                if chars.get(idx) == Some(&'\n') {
+                    idx += 1;
                 }
-                flush_para(&mut para, &mut out, &mut in_table);
+                // Inside a table cell, paragraph breaks become `<br/>` instead of closing `<table>`.
+                let in_cell = if has_papx {
+                    pf.in_table
+                } else {
+                    let next_cell_end =
+                        chars[idx..].iter().take(512).position(|&c| c == '\u{0007}');
+                    let next_para_end = chars[idx..].iter().take(512).position(|&c| c == '\r');
+                    (in_table || !row_cells.is_empty())
+                        && next_cell_end.is_some_and(|ce| next_para_end.is_none_or(|pe| ce < pe))
+                };
+                if in_cell {
+                    if !para.is_empty() {
+                        para.push_str("<br/>");
+                    }
+                } else {
+                    flush_para(&mut para, &mut out, &mut in_table);
+                }
             }
             '\u{000B}' => para.push_str("<br/>"),
             '\u{000C}' => {
@@ -1292,13 +1847,17 @@ fn word_text_to_html(text: &str) -> String {
             }
         }
     }
-    if !row_cells.is_empty() {
+    if !row_cells.is_empty() && emitted_cells < MAX_CELLS {
         if !in_table {
             out.push_str("<table>");
             in_table = true;
         }
         out.push_str("<tr>");
         for cell in row_cells {
+            if emitted_cells >= MAX_CELLS {
+                break;
+            }
+            emitted_cells += 1;
             let _ = write!(out, "<td>{cell}</td>");
         }
         out.push_str("</tr>");
@@ -1330,12 +1889,17 @@ pub fn open_legacy_xls(
 ) -> Result<Arc<dyn PagedDocument>, ReflowError> {
     let archive = CfbArchive::new(data)?;
     let limit = options.limits.max_decoded_stream;
-    let stream = archive
-        .read("Workbook", limit)
-        .or_else(|_| archive.read("Book", limit))
-        .map_err(map_cfb_err)?;
+    let (stream, is_book_stream) = match archive.read("Workbook", limit) {
+        Ok(s) => (s, false),
+        Err(_) => (archive.read("Book", limit).map_err(map_cfb_err)?, true),
+    };
 
-    let sheets = parse_biff_workbook(&stream, options.office.include_hidden)?;
+    let sheets = parse_biff_workbook(
+        &stream,
+        is_book_stream,
+        options.office.include_hidden,
+        &options.diagnostics,
+    )?;
     if sheets.is_empty() {
         return Err(ReflowError::Corrupt("XLS workbook contains no worksheets"));
     }
@@ -1349,12 +1913,51 @@ pub fn open_legacy_xls(
         if sheet.cells.is_empty() {
             body.push_str("<p></p>");
         } else {
-            let max_r = sheet.cells.keys().map(|(r, _)| *r).max().unwrap_or(0);
-            let max_c = sheet.cells.keys().map(|(_, c)| *c).max().unwrap_or(0);
+            // Render populated rows (collapsing empty row gaps > 32 rows) and strictly cap total
+            // emitted cells and chapter HTML bytes so sparse sheets cannot allocate 51M cells.
+            let mut populated_rows: Vec<usize> = sheet.cells.keys().map(|(r, _)| *r).collect();
+            populated_rows.dedup();
+            let max_c = sheet
+                .cells
+                .keys()
+                .map(|(_, c)| *c)
+                .max()
+                .unwrap_or(0)
+                .min(MAX_COLS - 1);
+
+            let mut rendered_rows: Vec<usize> = Vec::new();
+            let mut prev_r: Option<usize> = None;
+            for r in populated_rows {
+                if let Some(pr) = prev_r {
+                    let gap = r.saturating_sub(pr + 1).min(32);
+                    for g in 1..=gap {
+                        rendered_rows.push(pr + g);
+                    }
+                } else {
+                    let lead = r.min(32);
+                    for g in 0..lead {
+                        rendered_rows.push(g);
+                    }
+                }
+                rendered_rows.push(r);
+                prev_r = Some(r);
+            }
+
+            let mut emitted_cells = 0_usize;
+            let mut truncated_emit = false;
             body.push_str("<table>");
-            for r in 0..=max_r {
+            for r in rendered_rows {
+                if emitted_cells >= MAX_CELLS || body.len() >= MAX_CHAPTER_HTML_BYTES {
+                    truncated_emit = true;
+                    break;
+                }
                 body.push_str("<tr>");
                 for c in 0..=max_c {
+                    if emitted_cells >= MAX_CELLS || body.len() >= MAX_CHAPTER_HTML_BYTES {
+                        truncated_emit = true;
+                        break;
+                    }
+                    emitted_cells += 1;
                     body.push_str("<td>");
                     if let Some(val) = sheet.cells.get(&(r, c)) {
                         push_text(&mut body, val);
@@ -1364,6 +1967,12 @@ pub fn open_legacy_xls(
                 body.push_str("</tr>");
             }
             body.push_str("</table>");
+            if truncated_emit {
+                options.diagnostics.warn(format!(
+                    "xls sheet '{}': truncated emitted cells or HTML bytes at safety limit",
+                    sheet.name
+                ));
+            }
         }
         let html = markup::document(&sheet.name, None, "", &body);
         let mut source = HtmlSource::xhtml(html, format!("xls/sheet_{idx}.xhtml"));
@@ -1387,6 +1996,62 @@ struct BoundSheetInfo {
     offset: usize,
     hidden: bool,
     sheet_type: u8,
+}
+
+#[derive(Default)]
+struct BiffFormatTable {
+    is_biff8: bool,
+    date_1904: bool,
+    formats: HashMap<u16, String>,
+    xf_num_fmts: Vec<u16>,
+}
+
+impl BiffFormatTable {
+    fn format_number(&self, num: f64, xf_idx: usize) -> String {
+        let num_fmt_id = self.xf_num_fmts.get(xf_idx).copied().unwrap_or(0);
+        if num_fmt_id == 0 {
+            return format_xls_number(num);
+        }
+        if let Some(custom) = self.formats.get(&num_fmt_id) {
+            return super::xlsx::format_excel_number(num, custom, self.date_1904);
+        }
+        if let Some(builtin) = builtin_xls_format(num_fmt_id) {
+            return super::xlsx::format_excel_number(num, builtin, self.date_1904);
+        }
+        format_xls_number(num)
+    }
+}
+
+const fn builtin_xls_format(id: u16) -> Option<&'static str> {
+    match id {
+        1 => Some("0"),
+        2 => Some("0.00"),
+        3 => Some("#,##0"),
+        4 => Some("#,##0.00"),
+        9 => Some("0%"),
+        10 => Some("0.00%"),
+        11 => Some("0.00E+00"),
+        12 => Some("# ?/?"),
+        13 => Some("# ??/??"),
+        14 => Some("yyyy-mm-dd"),
+        15 => Some("d-mmm-yy"),
+        16 => Some("d-mmm"),
+        17 => Some("mmm-yy"),
+        18 => Some("h:mm AM/PM"),
+        19 => Some("h:mm:ss AM/PM"),
+        20 => Some("h:mm"),
+        21 => Some("h:mm:ss"),
+        22 => Some("yyyy-mm-dd h:mm"),
+        37 => Some("#,##0;(#,##0)"),
+        38 => Some("#,##0;[Red](#,##0)"),
+        39 => Some("#,##0.00;(#,##0.00)"),
+        40 => Some("#,##0.00;[Red](#,##0.00)"),
+        45 => Some("mm:ss"),
+        46 => Some("[h]:mm:ss"),
+        47 => Some("mm:ss.0"),
+        48 => Some("##0.0E+0"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1414,17 +2079,29 @@ fn iter_biff_records(stream: &[u8], start: usize) -> Vec<BiffRecord<'_>> {
     records
 }
 
-fn parse_biff_workbook(stream: &[u8], include_hidden: bool) -> Result<Vec<XlsSheet>, ReflowError> {
+fn parse_biff_workbook(
+    stream: &[u8],
+    is_book_stream: bool,
+    include_hidden: bool,
+    diagnostics: &Diagnostics,
+) -> Result<Vec<XlsSheet>, ReflowError> {
     const REC_BOF: u16 = 0x0809;
     const REC_EOF: u16 = 0x000A;
+    const REC_DATEMODE: u16 = 0x0022;
     const REC_FILEPASS: u16 = 0x002F;
     const REC_BOUNDSHEET: u16 = 0x0085;
+    const REC_XF: u16 = 0x00E0;
     const REC_SST: u16 = 0x00FC;
     const REC_CONTINUE: u16 = 0x003C;
+    const REC_FORMAT: u16 = 0x041E;
 
     let records = iter_biff_records(stream, 0);
     let mut bound_sheets: Vec<BoundSheetInfo> = Vec::new();
     let mut sst: Vec<String> = Vec::new();
+    let mut fmt_table = BiffFormatTable {
+        is_biff8: !is_book_stream,
+        ..BiffFormatTable::default()
+    };
 
     let mut i = 0;
     let mut bof_depth = 0_usize;
@@ -1432,20 +2109,53 @@ fn parse_biff_workbook(stream: &[u8], include_hidden: bool) -> Result<Vec<XlsShe
         let rec = records[i];
         match rec.id {
             REC_FILEPASS => return Err(ReflowError::Encrypted),
-            REC_BOF => bof_depth += 1,
+            REC_BOF => {
+                if bof_depth == 0
+                    && let Some(vers) = u16_le(rec.payload, 0)
+                    && vers != 0
+                {
+                    fmt_table.is_biff8 = vers >= 0x0600;
+                }
+                bof_depth += 1;
+            }
             REC_EOF => {
                 bof_depth = bof_depth.saturating_sub(1);
                 if bof_depth == 0 {
                     break;
                 }
             }
-            REC_BOUNDSHEET if rec.payload.len() >= 8 && bound_sheets.len() < MAX_SHEETS => {
+            REC_DATEMODE if rec.payload.len() >= 2 => {
+                fmt_table.date_1904 = u16_le(rec.payload, 0) == Some(1);
+            }
+            REC_FORMAT if rec.payload.len() >= 4 => {
+                let ifmt = u16_le(rec.payload, 0).unwrap_or(0);
+                let fmt_str = if fmt_table.is_biff8 && rec.payload.len() >= 5 {
+                    let cch = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
+                    let flags = rec.payload[4];
+                    decode_biff8_chars(&rec.payload[5..], cch, (flags & 1) != 0)
+                } else {
+                    let cch = usize::from(rec.payload[2]);
+                    decode_biff8_chars(&rec.payload[3..], cch, false)
+                };
+                if !fmt_str.is_empty() {
+                    fmt_table.formats.insert(ifmt, fmt_str);
+                }
+            }
+            REC_XF if rec.payload.len() >= 4 => {
+                let ifmt = u16_le(rec.payload, 2).unwrap_or(0);
+                fmt_table.xf_num_fmts.push(ifmt);
+            }
+            REC_BOUNDSHEET if rec.payload.len() >= 7 && bound_sheets.len() < MAX_SHEETS => {
                 let offset = u32_le(rec.payload, 0).unwrap_or(0) as usize;
                 let visibility = rec.payload[4] & 0x03;
                 let sheet_type = rec.payload[5];
                 let cch = usize::from(rec.payload[6]);
-                let flags = rec.payload[7];
-                let name = decode_biff8_chars(&rec.payload[8..], cch, (flags & 1) != 0);
+                let name = if fmt_table.is_biff8 && rec.payload.len() >= 8 {
+                    let flags = rec.payload[7];
+                    decode_biff8_chars(&rec.payload[8..], cch, (flags & 1) != 0)
+                } else {
+                    decode_biff8_chars(&rec.payload[7..], cch, false)
+                };
                 bound_sheets.push(BoundSheetInfo {
                     name,
                     offset,
@@ -1468,7 +2178,7 @@ fn parse_biff_workbook(stream: &[u8], include_hidden: bool) -> Result<Vec<XlsShe
 
     let mut out = Vec::new();
     if bound_sheets.is_empty() {
-        let cells = parse_biff_worksheet(stream, 0, &sst);
+        let cells = parse_biff_worksheet(stream, 0, &sst, &fmt_table, "Sheet1", diagnostics);
         out.push(XlsSheet {
             name: "Sheet1".to_owned(),
             cells,
@@ -1483,13 +2193,21 @@ fn parse_biff_workbook(stream: &[u8], include_hidden: bool) -> Result<Vec<XlsShe
         if info.offset >= stream.len() {
             continue;
         }
-        let cells = parse_biff_worksheet(stream, info.offset, &sst);
+        let sheet_name = if info.name.is_empty() {
+            format!("Sheet{}", out.len() + 1)
+        } else {
+            info.name
+        };
+        let cells = parse_biff_worksheet(
+            stream,
+            info.offset,
+            &sst,
+            &fmt_table,
+            &sheet_name,
+            diagnostics,
+        );
         out.push(XlsSheet {
-            name: if info.name.is_empty() {
-                format!("Sheet{}", out.len() + 1)
-            } else {
-                info.name
-            },
+            name: sheet_name,
             cells,
         });
     }
@@ -1500,6 +2218,9 @@ fn parse_biff_worksheet(
     stream: &[u8],
     start: usize,
     sst: &[String],
+    fmt_table: &BiffFormatTable,
+    sheet_name: &str,
+    diagnostics: &Diagnostics,
 ) -> BTreeMap<(usize, usize), String> {
     const REC_BOF: u16 = 0x0809;
     const REC_EOF: u16 = 0x000A;
@@ -1516,9 +2237,13 @@ fn parse_biff_worksheet(
     let mut cells: BTreeMap<(usize, usize), String> = BTreeMap::new();
     let mut depth = 0_usize;
     let mut pending_formula_cell: Option<(usize, usize)> = None;
+    let mut truncated_rows = 0_usize;
+    let mut truncated_cols = false;
+    let mut truncated_cells = false;
 
     for rec in records {
         if cells.len() >= MAX_CELLS {
+            truncated_cells = true;
             break;
         }
         match rec.id {
@@ -1533,54 +2258,81 @@ fn parse_biff_worksheet(
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
                 let idx = u32_le(rec.payload, 6).unwrap_or(0) as usize;
-                if row < MAX_ROWS
-                    && col < MAX_COLS
-                    && let Some(val) = sst.get(idx)
-                {
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else if col >= MAX_COLS {
+                    truncated_cols = true;
+                } else if let Some(val) = sst.get(idx) {
                     cells.insert((row, col), val.clone());
                 }
             }
-            REC_LABEL if rec.payload.len() >= 9 => {
+            REC_LABEL if rec.payload.len() >= 8 => {
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
                 let cch = usize::from(u16_le(rec.payload, 6).unwrap_or(0));
-                let flags = rec.payload[8];
-                if row < MAX_ROWS && col < MAX_COLS {
-                    let val = decode_biff8_chars(&rec.payload[9..], cch, (flags & 1) != 0);
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else if col >= MAX_COLS {
+                    truncated_cols = true;
+                } else {
+                    let val = if fmt_table.is_biff8 && rec.payload.len() >= 9 {
+                        let flags = rec.payload[8];
+                        decode_biff8_chars(&rec.payload[9..], cch, (flags & 1) != 0)
+                    } else {
+                        decode_biff8_chars(&rec.payload[8..], cch, false)
+                    };
                     cells.insert((row, col), val);
                 }
             }
             REC_NUMBER if rec.payload.len() >= 14 => {
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
-                if row < MAX_ROWS
-                    && col < MAX_COLS
-                    && let Some(bytes) = rec.payload.get(6..14)
-                {
+                let xf = usize::from(u16_le(rec.payload, 4).unwrap_or(0));
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else if col >= MAX_COLS {
+                    truncated_cols = true;
+                } else if let Some(bytes) = rec.payload.get(6..14) {
                     let num = f64::from_le_bytes([
                         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
                         bytes[7],
                     ]);
-                    cells.insert((row, col), format_xls_number(num));
+                    cells.insert((row, col), fmt_table.format_number(num, xf));
                 }
             }
             REC_RK if rec.payload.len() >= 10 => {
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
+                let xf = usize::from(u16_le(rec.payload, 4).unwrap_or(0));
                 let rk = u32_le(rec.payload, 6).unwrap_or(0);
-                if row < MAX_ROWS && col < MAX_COLS {
-                    cells.insert((row, col), format_xls_number(decode_rk(rk)));
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else if col >= MAX_COLS {
+                    truncated_cols = true;
+                } else {
+                    cells.insert((row, col), fmt_table.format_number(decode_rk(rk), xf));
                 }
             }
             REC_MULRK if rec.payload.len() >= 12 => {
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col_first = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
                 let count = (rec.payload.len() - 6) / 6;
-                for k in 0..count {
-                    let col = col_first + k;
-                    if row < MAX_ROWS && col < MAX_COLS && cells.len() < MAX_CELLS {
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else {
+                    for k in 0..count {
+                        let col = col_first + k;
+                        if col >= MAX_COLS {
+                            truncated_cols = true;
+                            continue;
+                        }
+                        if cells.len() >= MAX_CELLS {
+                            truncated_cells = true;
+                            break;
+                        }
+                        let xf = usize::from(u16_le(rec.payload, 4 + k * 6).unwrap_or(0));
                         let rk = u32_le(rec.payload, 4 + k * 6 + 2).unwrap_or(0);
-                        cells.insert((row, col), format_xls_number(decode_rk(rk)));
+                        cells.insert((row, col), fmt_table.format_number(decode_rk(rk), xf));
                     }
                 }
             }
@@ -1589,7 +2341,11 @@ fn parse_biff_worksheet(
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
                 let val = rec.payload[6];
                 let is_err = rec.payload[7] != 0;
-                if row < MAX_ROWS && col < MAX_COLS {
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else if col >= MAX_COLS {
+                    truncated_cols = true;
+                } else {
                     let text = if is_err {
                         xls_error_name(val).to_owned()
                     } else if val != 0 {
@@ -1603,8 +2359,13 @@ fn parse_biff_worksheet(
             REC_FORMULA if rec.payload.len() >= 14 => {
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
+                let xf = usize::from(u16_le(rec.payload, 4).unwrap_or(0));
                 pending_formula_cell = None;
-                if row < MAX_ROWS && col < MAX_COLS {
+                if row >= MAX_ROWS {
+                    truncated_rows += 1;
+                } else if col >= MAX_COLS {
+                    truncated_cols = true;
+                } else {
                     let res = &rec.payload[6..14];
                     if res[6] == 0xFF && res[7] == 0xFF {
                         match res[0] {
@@ -1624,20 +2385,39 @@ fn parse_biff_worksheet(
                         let num = f64::from_le_bytes([
                             res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7],
                         ]);
-                        cells.insert((row, col), format_xls_number(num));
+                        cells.insert((row, col), fmt_table.format_number(num, xf));
                     }
                 }
             }
-            REC_STRING if rec.payload.len() >= 3 => {
+            REC_STRING if rec.payload.len() >= 2 => {
                 if let Some(pos) = pending_formula_cell.take() {
                     let cch = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
-                    let flags = rec.payload[2];
-                    let val = decode_biff8_chars(&rec.payload[3..], cch, (flags & 1) != 0);
+                    let val = if fmt_table.is_biff8 && rec.payload.len() >= 3 {
+                        let flags = rec.payload[2];
+                        decode_biff8_chars(&rec.payload[3..], cch, (flags & 1) != 0)
+                    } else {
+                        decode_biff8_chars(&rec.payload[2..], cch, false)
+                    };
                     cells.insert(pos, val);
                 }
             }
             _ => {}
         }
+    }
+    if truncated_rows > 0 {
+        diagnostics.warn(format!(
+            "xls sheet '{sheet_name}': truncated {truncated_rows} cell record(s) past row limit {MAX_ROWS}"
+        ));
+    }
+    if truncated_cols {
+        diagnostics.warn(format!(
+            "xls sheet '{sheet_name}': truncated column(s) exceeding limit {MAX_COLS}"
+        ));
+    }
+    if truncated_cells {
+        diagnostics.warn(format!(
+            "xls sheet '{sheet_name}': truncated cells exceeding limit {MAX_CELLS}"
+        ));
     }
     cells
 }
@@ -1849,13 +2629,9 @@ pub fn open_legacy_ppt(
     if stream.len() < 8 {
         return Err(ReflowError::Corrupt("PowerPoint Document stream too short"));
     }
+    let current_user = archive.read("Current User", limit).ok();
 
-    let mut slides: Vec<Vec<String>> = Vec::new();
-    let mut loose_texts: Vec<String> = Vec::new();
-    walk_ppt_records(&stream, 0, None, &mut slides, &mut loose_texts);
-    if slides.is_empty() && !loose_texts.is_empty() {
-        slides.push(loose_texts);
-    }
+    let slides = extract_ppt_slides(&stream, current_user.as_deref());
     if slides.is_empty() {
         return Err(ReflowError::Corrupt(
             "PowerPoint Document contains no readable slides",
@@ -1867,6 +2643,9 @@ pub fn open_legacy_ppt(
         let heading = format!("Slide {}", idx + 1);
         let mut body = format!("<section class=\"slide\"><h2>{heading}</h2>");
         for para in paragraphs {
+            if body.len() >= MAX_CHAPTER_HTML_BYTES {
+                break;
+            }
             for line in para.split(['\r', '\n', '\u{000B}']) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -1888,6 +2667,288 @@ pub fn open_legacy_ppt(
         .chapters(chapters)
         .build(options);
     Ok(Arc::new(book))
+}
+
+/// Extracts slides in active presentation order by following `Current User` -> `UserEditAtom`
+/// (`0x0FF5`) -> `PersistPtrIncrementalBlock` (`0x1772`) -> `Document` (`0x03E8`) ->
+/// `SlideListWithText` (`0x0FF0`, instance 0) + `SlidePersistAtom` (`0x03F3`) so title/body
+/// placeholder text attaches to its real slide and deleted/replaced slides from older saves are
+/// skipped. Falls back to direct `Slide` container scanning for minimal streams lacking edit chains.
+fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<String>> {
+    const RT_DOCUMENT: u16 = 0x03E8;
+    const RT_SLIDE: u16 = 0x03EE;
+    const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3;
+    const RT_SLIDE_LIST_WITH_TEXT: u16 = 0x0FF0;
+    const RT_USER_EDIT_ATOM: u16 = 0x0FF5;
+    const RT_CURRENT_USER_ATOM: u16 = 0x0FF6;
+    const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0;
+    const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
+    const RT_PERSIST_PTR_FULL: u16 = 0x1771;
+    const RT_PERSIST_PTR_INC: u16 = 0x1772;
+
+    // 1. Locate the newest `UserEditAtom` offset via `Current User` or scanning top-level records.
+    let mut latest_edit_off: Option<usize> = current_user.and_then(|cu| {
+        let mut at = 0_usize;
+        while at + 8 <= cu.len() {
+            let rec_type = u16_le(cu, at + 2)?;
+            let rec_len = u32_le(cu, at + 4)? as usize;
+            let end = at.saturating_add(8).saturating_add(rec_len);
+            if end > cu.len() {
+                break;
+            }
+            if rec_type == RT_CURRENT_USER_ATOM && rec_len >= 12 {
+                return u32_le(cu, at + 8 + 8).map(|v| v as usize);
+            }
+            at = end;
+        }
+        None
+    });
+    if latest_edit_off.is_none() {
+        let mut at = 0_usize;
+        while at + 8 <= stream.len() {
+            let ver_inst = u16_le(stream, at).unwrap_or(0);
+            let rec_type = u16_le(stream, at + 2).unwrap_or(0);
+            let rec_len = u32_le(stream, at + 4).unwrap_or(0) as usize;
+            if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+                break;
+            }
+            let end = at.saturating_add(8).saturating_add(rec_len);
+            if end > stream.len() {
+                break;
+            }
+            if rec_type == RT_USER_EDIT_ATOM {
+                latest_edit_off = Some(at);
+            }
+            at = end;
+        }
+    }
+
+    // 2. Walk `UserEditAtom` chain from newest to oldest to build the live persist directory.
+    let mut persist_dir: HashMap<u32, usize> = HashMap::new();
+    let mut doc_persist_id: Option<u32> = None;
+    let mut cur_edit = latest_edit_off;
+    let mut visited_edits = 0_usize;
+    while let Some(edit_off) = cur_edit {
+        if visited_edits >= 256 || edit_off + 8 > stream.len() {
+            break;
+        }
+        visited_edits += 1;
+        let rec_type = u16_le(stream, edit_off + 2).unwrap_or(0);
+        let rec_len = u32_le(stream, edit_off + 4).unwrap_or(0) as usize;
+        let Some(body) =
+            stream.get(edit_off + 8..edit_off.saturating_add(8).saturating_add(rec_len))
+        else {
+            break;
+        };
+        if rec_type != RT_USER_EDIT_ATOM || body.len() < 24 {
+            break;
+        }
+        let offset_last_edit = u32_le(body, 12).unwrap_or(0) as usize;
+        let offset_persist_dir = u32_le(body, 16).unwrap_or(0) as usize;
+        let doc_id = u32_le(body, 20).unwrap_or(0);
+        if doc_persist_id.is_none() && doc_id != 0 {
+            doc_persist_id = Some(doc_id);
+        }
+
+        // Parse `PersistPtrIncrementalBlock` / `PersistPtrFullBlock` at `offset_persist_dir`.
+        if offset_persist_dir + 8 <= stream.len() {
+            let p_type = u16_le(stream, offset_persist_dir + 2).unwrap_or(0);
+            let p_len = u32_le(stream, offset_persist_dir + 4).unwrap_or(0) as usize;
+            if matches!(p_type, RT_PERSIST_PTR_FULL | RT_PERSIST_PTR_INC)
+                && let Some(p_body) = stream.get(
+                    offset_persist_dir + 8
+                        ..offset_persist_dir.saturating_add(8).saturating_add(p_len),
+                )
+            {
+                let mut pos = 0_usize;
+                while pos + 4 <= p_body.len() {
+                    let info = u32_le(p_body, pos).unwrap_or(0);
+                    pos += 4;
+                    let start_id = info & 0x000F_FFFF;
+                    let count = ((info >> 20) & 0x0FFF) as usize;
+                    for k in 0..count {
+                        let Some(off) = u32_le(p_body, pos) else {
+                            break;
+                        };
+                        pos += 4;
+                        let id = start_id.saturating_add(k as u32);
+                        persist_dir.entry(id).or_insert(off as usize);
+                    }
+                }
+            }
+        }
+
+        cur_edit =
+            (offset_last_edit != 0 && offset_last_edit != edit_off).then_some(offset_last_edit);
+    }
+
+    // 3. Find the active `Document` (`0x03E8`) container and parse its `SlideListWithText` (`0x0FF0`).
+    let doc_body: Option<&[u8]> = doc_persist_id
+        .and_then(|id| persist_dir.get(&id).copied())
+        .and_then(|off| {
+            let rec_type = u16_le(stream, off + 2)?;
+            let rec_len = u32_le(stream, off + 4)? as usize;
+            if rec_type == RT_DOCUMENT {
+                stream.get(off + 8..off.saturating_add(8).saturating_add(rec_len))
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            // Fallback: locate a top-level `Document` container directly when no UserEditAtom exists.
+            let mut at = 0_usize;
+            while at + 8 <= stream.len() {
+                let ver_inst = u16_le(stream, at).unwrap_or(0);
+                let rec_type = u16_le(stream, at + 2).unwrap_or(0);
+                let rec_len = u32_le(stream, at + 4).unwrap_or(0) as usize;
+                if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+                    break;
+                }
+                let end = at.saturating_add(8).saturating_add(rec_len);
+                if end > stream.len() {
+                    break;
+                }
+                if rec_type == RT_DOCUMENT && (ver_inst & 0x000F) == 0x0F {
+                    return Some(&stream[at + 8..end]);
+                }
+                at = end;
+            }
+            None
+        });
+
+    if let Some(doc_slice) = doc_body {
+        let mut slwt_slides: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut at = 0_usize;
+        while at + 8 <= doc_slice.len() {
+            let ver_inst = u16_le(doc_slice, at).unwrap_or(0);
+            let rec_ver = ver_inst & 0x000F;
+            let rec_inst = ver_inst >> 4;
+            let rec_type = u16_le(doc_slice, at + 2).unwrap_or(0);
+            let rec_len = u32_le(doc_slice, at + 4).unwrap_or(0) as usize;
+            let end = at.saturating_add(8).saturating_add(rec_len);
+            if end > doc_slice.len() {
+                break;
+            }
+            // `recInstance == 0` identifies the slide list (1 = master, 2 = notes).
+            if rec_ver == 0x0F && rec_type == RT_SLIDE_LIST_WITH_TEXT && rec_inst == 0 {
+                let slwt = &doc_slice[at + 8..end];
+                let mut pos = 0_usize;
+                while pos + 8 <= slwt.len() {
+                    let s_type = u16_le(slwt, pos + 2).unwrap_or(0);
+                    let s_len = u32_le(slwt, pos + 4).unwrap_or(0) as usize;
+                    let s_end = pos.saturating_add(8).saturating_add(s_len);
+                    if s_end > slwt.len() {
+                        break;
+                    }
+                    let s_body = &slwt[pos + 8..s_end];
+                    match s_type {
+                        RT_SLIDE_PERSIST_ATOM if s_body.len() >= 4 => {
+                            if slwt_slides.len() < MAX_SLIDES {
+                                let persist_id = u32_le(s_body, 0).unwrap_or(0);
+                                slwt_slides.push((persist_id, Vec::new()));
+                            }
+                        }
+                        RT_TEXT_CHARS_ATOM => {
+                            let text = decode(s_body, Encoding::Utf16Le);
+                            if !text.trim().is_empty()
+                                && let Some((_, texts)) = slwt_slides.last_mut()
+                            {
+                                texts.push(text);
+                            }
+                        }
+                        RT_TEXT_BYTES_ATOM => {
+                            let text = decode(s_body, Encoding::Windows1252);
+                            if !text.trim().is_empty()
+                                && let Some((_, texts)) = slwt_slides.last_mut()
+                            {
+                                texts.push(text);
+                            }
+                        }
+                        _ => {}
+                    }
+                    pos = s_end;
+                }
+            }
+            at = end;
+        }
+
+        if !slwt_slides.is_empty() {
+            let mut result: Vec<Vec<String>> = Vec::with_capacity(slwt_slides.len());
+            for (persist_id, mut texts) in slwt_slides {
+                // Also pull any free-floating text boxes inside the corresponding live `Slide` container.
+                if let Some(&slide_off) = persist_dir.get(&persist_id)
+                    && slide_off + 8 <= stream.len()
+                {
+                    let s_ver = u16_le(stream, slide_off).unwrap_or(0) & 0x000F;
+                    let s_type = u16_le(stream, slide_off + 2).unwrap_or(0);
+                    let s_len = u32_le(stream, slide_off + 4).unwrap_or(0) as usize;
+                    if s_ver == 0x0F
+                        && s_type == RT_SLIDE
+                        && let Some(s_body) = stream
+                            .get(slide_off + 8..slide_off.saturating_add(8).saturating_add(s_len))
+                    {
+                        let mut extra = Vec::new();
+                        collect_ppt_text_atoms(s_body, 0, &mut extra);
+                        for t in extra {
+                            if !texts.contains(&t) {
+                                texts.push(t);
+                            }
+                        }
+                    }
+                }
+                result.push(texts);
+            }
+            return result;
+        }
+    }
+
+    // 4. Fallback for minimal `.ppt` streams without `Document`/`SlideListWithText`.
+    let mut slides: Vec<Vec<String>> = Vec::new();
+    let mut loose_texts: Vec<String> = Vec::new();
+    walk_ppt_records(stream, 0, None, &mut slides, &mut loose_texts);
+    if slides.is_empty() && !loose_texts.is_empty() {
+        slides.push(loose_texts);
+    }
+    slides
+}
+
+fn collect_ppt_text_atoms(slice: &[u8], depth: usize, out: &mut Vec<String>) {
+    const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0;
+    const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
+
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let mut at = 0_usize;
+    while at + 8 <= slice.len() {
+        let ver_inst = u16_le(slice, at).unwrap_or(0);
+        let rec_ver = ver_inst & 0x000F;
+        let rec_type = u16_le(slice, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
+        if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+            break;
+        }
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slice.len() {
+            break;
+        }
+        let body = &slice[at + 8..end];
+        if rec_ver == 0x0F {
+            collect_ppt_text_atoms(body, depth + 1, out);
+        } else {
+            let text = match rec_type {
+                RT_TEXT_CHARS_ATOM => Some(decode(body, Encoding::Utf16Le)),
+                RT_TEXT_BYTES_ATOM => Some(decode(body, Encoding::Windows1252)),
+                _ => None,
+            };
+            if let Some(t) = text
+                && !t.trim().is_empty()
+            {
+                out.push(t);
+            }
+        }
+        at = end;
+    }
 }
 
 fn walk_ppt_records(
@@ -2285,7 +3346,8 @@ mod tests {
         wb.extend(rec(0x0203, &num_payload));
         wb.extend(&eof_rec);
 
-        let sheets = parse_biff_workbook(&wb, false).expect("BIFF8 parses");
+        let sheets =
+            parse_biff_workbook(&wb, false, false, &Diagnostics::new()).expect("BIFF8 parses");
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].name, "Sales");
         assert_eq!(
@@ -2333,5 +3395,302 @@ mod tests {
             open_legacy_ppt(Arc::from(cfb), &OpenOptions::default()).expect("legacy PPT opens");
         assert_eq!(doc.format(), DocumentFormat::Ppt);
         assert!(doc.page_count(&CancelToken::new()).expect("pages") >= 2);
+    }
+
+    #[test]
+    fn rtf_preserves_typographic_escapes_and_multiparagraph_table_cells() {
+        let rtf = br#"{\rtf1\ansi don\rquote t \lquote hi\rquote \ldblquote quote\rdblquote  10\endash 12\emdash \bullet \enspace\emspace A\~B C\_D E\-F\par
+\trowd\intbl Line 1\par Line 2\cell Second cell\cell\row
+\pard After table\par
+}"#;
+        let parsed = parse_rtf(rtf).expect("RTF parses");
+        assert!(
+            parsed.body_html.contains("don\u{2019}t"),
+            "rquote: {}",
+            parsed.body_html
+        );
+        assert!(
+            parsed.body_html.contains("\u{2018}hi\u{2019}"),
+            "lquote: {}",
+            parsed.body_html
+        );
+        assert!(
+            parsed.body_html.contains("\u{201C}quote\u{201D}"),
+            "dblquote: {}",
+            parsed.body_html
+        );
+        assert!(
+            parsed.body_html.contains("10\u{2013}12\u{2014}\u{2022}"),
+            "dashes/bullet: {}",
+            parsed.body_html
+        );
+        assert!(
+            parsed.body_html.contains("\u{2002}\u{2003}"),
+            "enspace/emspace: {}",
+            parsed.body_html
+        );
+        assert!(
+            parsed
+                .body_html
+                .contains("A\u{00A0}B C\u{2011}D E\u{00AD}F"),
+            "nbsp/nbhy/shy: {}",
+            parsed.body_html
+        );
+        assert!(
+            parsed.body_html.contains(
+                "<table><tr><td>Line 1<br/>Line 2</td><td>Second cell</td></tr></table><p>After table</p>"
+            ),
+            "multi-paragraph table cell broke table: {}",
+            parsed.body_html
+        );
+    }
+
+    #[test]
+    fn eml_keeps_mixed_parts_prefers_html_in_alternative_renders_rfc822_and_handles_missing_end() {
+        let eml = concat!(
+            "From: sender@example.org\r\n",
+            "Subject: Mixed Test\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n",
+            "\r\n",
+            "--MIX\r\n",
+            "Content-Type: multipart/alternative; boundary=\"ALT\"\r\n",
+            "\r\n",
+            "--ALT\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "PlainAlternativeShouldBeSkipped\r\n",
+            "--ALT\r\n",
+            "Content-Type: text/html\r\n",
+            "\r\n",
+            "<p>RichHtmlAlternative</p>\r\n",
+            "--ALT--\r\n",
+            "--MIX\r\n",
+            "Content-Type: message/rfc822\r\n",
+            "\r\n",
+            "From: inner@example.org\r\n",
+            "Subject: Forwarded Note\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "ForwardedBodyContent\r\n",
+            "--MIX\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "TrailingFooterWithoutClosingBoundary"
+        );
+        let (raw_headers, raw_body) = split_header_body(eml.as_bytes());
+        let headers = parse_rfc5322_headers(raw_headers);
+        let mut extracted = ExtractedEmail::default();
+        extract_mime_part(&headers, raw_body, 0, &mut extracted);
+        let joined = extracted.fragments.join("\n");
+        assert!(joined.contains("RichHtmlAlternative"), "got: {joined}");
+        assert!(
+            !joined.contains("PlainAlternativeShouldBeSkipped"),
+            "alternative plain should not duplicate html: {joined}"
+        );
+        assert!(
+            joined.contains("Forwarded Note"),
+            "forwarded header missing: {joined}"
+        );
+        assert!(
+            joined.contains("ForwardedBodyContent"),
+            "forwarded body missing: {joined}"
+        );
+        assert!(
+            joined.contains("TrailingFooterWithoutClosingBoundary"),
+            "mixed plain part or unclosed final part dropped: {joined}"
+        );
+        assert!(
+            extracted.attachments.is_empty(),
+            "message/rfc822 should render inline, not as part.bin: {:?}",
+            extracted.attachments.len()
+        );
+    }
+
+    #[test]
+    fn doc_preserves_empty_cells_multiparagraph_cells_and_skips_deleted_runs() {
+        // Row with empty middle cell `["A", "", "C"]` + multi-paragraph first cell using PAPX flags.
+        let text = "L1\rL2\u{0007}\u{0007}C\u{0007}\u{0007}After\r";
+        let chars: Vec<char> = text.chars().collect();
+        let mut flags = vec![WordParaFlags::default(); chars.len()];
+        // Indices: 0='L',1='1',2='\r',3='L',4='2',5='\x07', 6='\x07'(empty cell), 7='C',8='\x07', 9='\x07'(TTP)
+        for slot in &mut flags[0..10] {
+            slot.in_table = true;
+        }
+        flags[9].is_ttp = true;
+        let html = word_text_to_html(text, &flags);
+        assert_eq!(
+            html,
+            "<table><tr><td>L1<br/>L2</td><td></td><td>C</td></tr></table><p>After</p>"
+        );
+
+        // Verify SPRM scanner detects `sprmCFRMarkDel` (0x0800) and `sprmCFVanish` (0x0802).
+        assert!(scan_grpprl_chpx_deleted_or_hidden(&[0x00, 0x08, 0x01]));
+        assert!(scan_grpprl_chpx_deleted_or_hidden(&[0x02, 0x08, 0x01]));
+        assert!(!scan_grpprl_chpx_deleted_or_hidden(&[0x00, 0x08, 0x00]));
+    }
+
+    #[test]
+    fn xls_applies_date_percentage_formats_biff5_short_strings_and_caps_sparse_cells() {
+        fn rec(id: u16, payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + payload.len());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        }
+
+        // BIFF5 Book stream (`vers = 0x0500`) with XF 0 = built-in date (14), XF 1 = built-in pct (9),
+        // and a BIFF5 LABEL record (no flags byte).
+        let mut bof5 = vec![0_u8; 8];
+        bof5[0..2].copy_from_slice(&0x0500_u16.to_le_bytes());
+
+        let mut xf_date = vec![0_u8; 16];
+        xf_date[2..4].copy_from_slice(&14_u16.to_le_bytes());
+        let mut xf_pct = vec![0_u8; 16];
+        xf_pct[2..4].copy_from_slice(&9_u16.to_le_bytes());
+
+        let bof_global = rec(0x0809, &bof5);
+        let xf0_rec = rec(0x00E0, &xf_date);
+        let xf1_rec = rec(0x00E0, &xf_pct);
+        let eof_rec = rec(0x000A, &[]);
+
+        // BIFF5 BOUNDSHEET: 4-byte off + vis + type + 1-byte cch + raw ASCII name (no flags byte!).
+        let sheet_off =
+            (bof_global.len() + 4 + 12 + xf0_rec.len() + xf1_rec.len() + eof_rec.len()) as u32;
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&sheet_off.to_le_bytes());
+        bs.push(0);
+        bs.push(0);
+        bs.push(5);
+        bs.extend_from_slice(b"Biff5");
+        let bs_rec = rec(0x0085, &bs);
+
+        let mut lbl = Vec::new();
+        lbl.extend_from_slice(&0_u16.to_le_bytes());
+        lbl.extend_from_slice(&0_u16.to_le_bytes());
+        lbl.extend_from_slice(&0_u16.to_le_bytes());
+        lbl.extend_from_slice(&5_u16.to_le_bytes());
+        lbl.extend_from_slice(b"Hello");
+
+        let mut date_num = Vec::new();
+        date_num.extend_from_slice(&0_u16.to_le_bytes());
+        date_num.extend_from_slice(&1_u16.to_le_bytes());
+        date_num.extend_from_slice(&0_u16.to_le_bytes()); // xf 0 -> fmt 14 (yyyy-mm-dd)
+        date_num.extend_from_slice(&45_292.0_f64.to_le_bytes()); // 2024-01-01
+
+        let mut pct_num = Vec::new();
+        pct_num.extend_from_slice(&0_u16.to_le_bytes());
+        pct_num.extend_from_slice(&2_u16.to_le_bytes());
+        pct_num.extend_from_slice(&1_u16.to_le_bytes()); // xf 1 -> fmt 9 (0%)
+        pct_num.extend_from_slice(&0.25_f64.to_le_bytes());
+
+        // Row past MAX_ROWS (50_005) triggers truncation diagnostic.
+        let mut far_num = Vec::new();
+        far_num.extend_from_slice(&50_005_u16.to_le_bytes());
+        far_num.extend_from_slice(&0_u16.to_le_bytes());
+        far_num.extend_from_slice(&0_u16.to_le_bytes());
+        far_num.extend_from_slice(&1.0_f64.to_le_bytes());
+
+        let mut wb = Vec::new();
+        wb.extend(bof_global);
+        wb.extend(bs_rec);
+        wb.extend(xf0_rec);
+        wb.extend(xf1_rec);
+        wb.extend(&eof_rec);
+        wb.extend(rec(0x0809, &bof5));
+        wb.extend(rec(0x0204, &lbl));
+        wb.extend(rec(0x0203, &date_num));
+        wb.extend(rec(0x0203, &pct_num));
+        wb.extend(rec(0x0203, &far_num));
+        wb.extend(&eof_rec);
+
+        let diag = Diagnostics::new();
+        let sheets = parse_biff_workbook(&wb, true, false, &diag).expect("BIFF5 parses");
+        assert_eq!(sheets[0].name, "Biff5");
+        assert_eq!(
+            sheets[0].cells.get(&(0, 0)).map(String::as_str),
+            Some("Hello")
+        );
+        assert_eq!(
+            sheets[0].cells.get(&(0, 1)).map(String::as_str),
+            Some("2024-01-01")
+        );
+        assert_eq!(
+            sheets[0].cells.get(&(0, 2)).map(String::as_str),
+            Some("25%")
+        );
+        let warnings = diag.take();
+        assert!(
+            warnings.iter().any(|w| w.contains("row limit")),
+            "expected row truncation warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn ppt_uses_slidelistwithtext_and_user_edit_persist_dir_skipping_deleted_slides() {
+        fn ppt_rec(ver_inst: u16, rec_type: u16, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&ver_inst.to_le_bytes());
+            out.extend_from_slice(&rec_type.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        // Deleted slide from an older save (offset 0, never referenced by active persist dir).
+        let deleted_slide = ppt_rec(0x000F, 0x03EE, &ppt_rec(0, 0x0FA8, b"DeletedOldSlide"));
+
+        // Live slide 1 container (free text box only; title/bullets live in SlideListWithText).
+        let live_slide_off = deleted_slide.len() as u32;
+        let live_slide = ppt_rec(0x000F, 0x03EE, &ppt_rec(0, 0x0FA8, b"FreeBoxText"));
+
+        // Document container (persist id 1) containing SlideListWithText (0x0FF0, instance 0).
+        let doc_off = live_slide_off + live_slide.len() as u32;
+        let mut spa_body = vec![0_u8; 20];
+        spa_body[0..4].copy_from_slice(&2_u32.to_le_bytes()); // persistIdRef = 2 -> live_slide
+        let mut slwt_body = ppt_rec(0, 0x03F3, &spa_body);
+        slwt_body.extend(ppt_rec(0, 0x0FA8, b"RealSlideTitle"));
+        slwt_body.extend(ppt_rec(0, 0x0FA8, b"RealBulletPoint"));
+        let slwt = ppt_rec(0x000F, 0x0FF0, &slwt_body);
+        let doc_rec = ppt_rec(0x000F, 0x03E8, &slwt);
+
+        // PersistPtrIncrementalBlock mapping id 1 -> doc_off, id 2 -> live_slide_off.
+        let persist_off = doc_off + doc_rec.len() as u32;
+        let mut persist_body = Vec::new();
+        let header: u32 = 1 | (2 << 20); // start_id = 1, count = 2
+        persist_body.extend_from_slice(&header.to_le_bytes());
+        persist_body.extend_from_slice(&doc_off.to_le_bytes());
+        persist_body.extend_from_slice(&live_slide_off.to_le_bytes());
+        let persist_rec = ppt_rec(0, 0x1772, &persist_body);
+
+        // UserEditAtom pointing to persist_off and docPersistIdRef = 1.
+        let mut ue_body = vec![0_u8; 28];
+        ue_body[12..16].copy_from_slice(&0_u32.to_le_bytes()); // offsetLastEdit = 0
+        ue_body[16..20].copy_from_slice(&persist_off.to_le_bytes());
+        ue_body[20..24].copy_from_slice(&1_u32.to_le_bytes()); // docPersistIdRef = 1
+        let ue_rec = ppt_rec(0, 0x0FF5, &ue_body);
+
+        let mut stream = Vec::new();
+        stream.extend(deleted_slide);
+        stream.extend(live_slide);
+        stream.extend(doc_rec);
+        stream.extend(persist_rec);
+        stream.extend(ue_rec);
+
+        let slides = extract_ppt_slides(&stream, None);
+        assert_eq!(slides.len(), 1, "deleted slide must be skipped: {slides:?}");
+        assert!(
+            slides[0].iter().any(|s| s == "RealSlideTitle"),
+            "{slides:?}"
+        );
+        assert!(
+            slides[0].iter().any(|s| s == "RealBulletPoint"),
+            "{slides:?}"
+        );
+        assert!(slides[0].iter().any(|s| s == "FreeBoxText"), "{slides:?}");
+        assert!(
+            !slides[0].iter().any(|s| s == "DeletedOldSlide"),
+            "{slides:?}"
+        );
     }
 }

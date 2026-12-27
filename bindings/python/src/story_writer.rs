@@ -18,7 +18,10 @@ use rupdf_barcode::{
 use rupdf_core::{Matrix, Rect};
 use rupdf_display::DisplayList;
 use rupdf_font::FontLibrary;
-use rupdf_ocr::{ModelStore, NeuralOcrEngine, OcrEngine, OcrOptions, OcrResult, TemplateOcrEngine};
+use rupdf_ocr::{
+    DEFAULT_DETECTION_MODEL_FILE, DEFAULT_RECOGNITION_MODEL_FILE, LanguageSpec, ModelStore,
+    NeuralOcrEngine, OcrEngine, OcrError, OcrOptions, OcrResult, OcrsEngine, TemplateOcrEngine,
+};
 use rupdf_pdf::writer::PdfWriteOptions;
 use rupdf_reflow::OpenOptions as ReflowOpenOptions;
 use rupdf_reflow::html::{Fit, HtmlSource, Placement, Story};
@@ -549,7 +552,29 @@ impl PyOcrResult {
     }
 }
 
-/// Pure-Rust OCR engine (`TemplateOcrEngine` built-in or local `NeuralOcrEngine`).
+fn resolve_ocr_model_dir(model_dir: Option<PathBuf>) -> Result<PathBuf, OcrError> {
+    if let Some(dir) = model_dir
+        && !dir.as_os_str().is_empty()
+    {
+        return Ok(dir);
+    }
+    if let Ok(env_dir) = std::env::var("RUPDF_OCR_MODEL_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    Err(OcrError::ModelNotFound {
+        directory: PathBuf::from("."),
+        expected_files: vec![
+            DEFAULT_DETECTION_MODEL_FILE.to_owned(),
+            DEFAULT_RECOGNITION_MODEL_FILE.to_owned(),
+        ],
+    })
+}
+
+/// Pure-Rust OCR engine (`OcrsEngine`, local `Safetensors` `NeuralOcrEngine`, or explicit
+/// `TemplateOcrEngine`).
 #[pyclass(name = "OcrEngine")]
 #[derive(Clone)]
 pub struct PyOcrEngine {
@@ -558,21 +583,90 @@ pub struct PyOcrEngine {
 
 #[pymethods]
 impl PyOcrEngine {
-    /// Creates the built-in zero-download Latin/ASCII template OCR engine.
+    /// Creates an `OcrsEngine` from `model_dir` (or the `RUPDF_OCR_MODEL_DIR` environment variable
+    /// when `model_dir` is `None`).
+    ///
+    /// Raises `RuPdfError` (`ModelNotFound`) when `.rten` models are not installed; never silently
+    /// falls back to the 40-glyph template engine.
+    #[new]
+    #[pyo3(signature = (model_dir = None, language = "eng"))]
+    fn new(model_dir: Option<PathBuf>, language: &str) -> PyResult<Self> {
+        Self::from_dir(model_dir, language)
+    }
+
+    /// Loads an `OcrsEngine` from `.rten` detection and recognition models in `model_dir`
+    /// (falling back to `RUPDF_OCR_MODEL_DIR` when `model_dir` is `None`).
     #[staticmethod]
-    fn builtin() -> Self {
+    #[pyo3(signature = (model_dir = None, language = "eng"))]
+    fn from_dir(model_dir: Option<PathBuf>, language: &str) -> PyResult<Self> {
+        let dir = resolve_ocr_model_dir(model_dir).map_err(map_ocr_err)?;
+        let lang = if language.trim().is_empty() {
+            LanguageSpec::english()
+        } else {
+            LanguageSpec::parse(language).map_err(map_ocr_err)?
+        };
+        let engine = OcrsEngine::from_dir(&dir, &lang).map_err(map_ocr_err)?;
+        Ok(Self {
+            inner: Arc::new(engine),
+        })
+    }
+
+    /// Loads an `OcrsEngine` directly from in-memory `.rten` detection and recognition model bytes.
+    #[staticmethod]
+    fn from_bytes(detection_bytes: &[u8], recognition_bytes: &[u8]) -> PyResult<Self> {
+        let engine = OcrsEngine::from_bytes(detection_bytes.to_vec(), recognition_bytes.to_vec())
+            .map_err(map_ocr_err)?;
+        Ok(Self {
+            inner: Arc::new(engine),
+        })
+    }
+
+    /// Creates the explicit 40-glyph Latin/ASCII template OCR engine (for synthetic tests or
+    /// constrained ASCII recognition only).
+    #[staticmethod]
+    fn template() -> Self {
         Self {
             inner: Arc::new(TemplateOcrEngine::builtin_latin()),
         }
     }
 
-    /// Creates a neural OCR engine loading ONNX models from local directory `model_dir`.
+    /// Explicit alias for `OcrEngine.template()` (40-glyph Latin/ASCII template mode).
     #[staticmethod]
-    fn neural(model_dir: PathBuf) -> Self {
+    fn builtin() -> Self {
+        Self::template()
+    }
+
+    /// Creates a neural OCR engine loading `.rten` (`OcrsEngine`) or local `Safetensors` manifest
+    /// models from `model_dir` (or `RUPDF_OCR_MODEL_DIR` when `None`).
+    #[staticmethod]
+    #[pyo3(signature = (model_dir = None, language = "eng"))]
+    fn neural(model_dir: Option<PathBuf>, language: &str) -> PyResult<Self> {
+        let dir = resolve_ocr_model_dir(model_dir).map_err(map_ocr_err)?;
+        let lang = if language.trim().is_empty() {
+            LanguageSpec::english()
+        } else {
+            LanguageSpec::parse(language).map_err(map_ocr_err)?
+        };
+        if OcrsEngine::has_model_files(&dir, &lang) {
+            let engine = OcrsEngine::from_dir(&dir, &lang).map_err(map_ocr_err)?;
+            return Ok(Self {
+                inner: Arc::new(engine),
+            });
+        }
         let mut store = ModelStore::new();
-        store.add_directory(model_dir);
-        Self {
-            inner: Arc::new(NeuralOcrEngine::new(store)),
+        store.add_directory(dir.clone());
+        match store.load_bundle(&lang, &rupdf_core::Limits::default()) {
+            Ok(_) => Ok(Self {
+                inner: Arc::new(NeuralOcrEngine::new(store)),
+            }),
+            Err(OcrError::ModelNotInstalled { .. }) => Err(map_ocr_err(OcrError::ModelNotFound {
+                directory: dir,
+                expected_files: vec![
+                    DEFAULT_DETECTION_MODEL_FILE.to_owned(),
+                    DEFAULT_RECOGNITION_MODEL_FILE.to_owned(),
+                ],
+            })),
+            Err(err) => Err(map_ocr_err(err)),
         }
     }
 

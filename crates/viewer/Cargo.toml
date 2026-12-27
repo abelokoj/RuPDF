@@ -34,6 +34,7 @@ rupdf-core.workspace = true
 rupdf-display.workspace = true
 rupdf-font.workspace = true
 rupdf-js.workspace = true
+rupdf-ocr.workspace = true
 rupdf-pdf.workspace = true
 rupdf-render.workspace = true
 rupdf-stext.workspace = true

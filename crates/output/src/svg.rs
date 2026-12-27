@@ -1043,6 +1043,214 @@ struct SvgWriter {
     page_count: usize,
 }
 
+/// Renders all non-text vector paths, shadings, and raster images from `list` into an inline
+/// `<svg class="rupdf-bg">` background layer positioned beneath exact-HTML text spans.
+///
+/// Returns `Ok(None)` when `list` contains no non-text graphics.
+pub(crate) fn render_background_layer(
+    list: &DisplayList,
+    bounds: Rect,
+    scale: f32,
+) -> Result<Option<String>, OutputError> {
+    if bounds.is_empty() || bounds.is_infinite() {
+        return Ok(None);
+    }
+    let context = Context {
+        limits: rupdf_core::Limits::default(),
+        cancel: rupdf_core::CancelToken::new(),
+        diagnostics: rupdf_core::Diagnostics::new(),
+        svg_glyphs: None,
+        page_map: None,
+    };
+    let options = SvgOptions {
+        text_mode: TextMode::Path,
+        embed_fonts: false,
+        reuse_images: true,
+        reuse_glyphs: true,
+        resolution: 150.0,
+        page_gap: 0.0,
+    };
+    let mut filter = NonTextSvgFilter {
+        inner: SvgBuilder::new(options, context),
+        mask_or_tile_depth: 0,
+        has_graphics: false,
+    };
+    filter.inner.start_page(bounds, false);
+    list.replay(&mut filter, &ReplayOptions::default())?;
+    filter.inner.close_all_scopes();
+
+    if !filter.has_graphics || filter.inner.body.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let page_w = bounds.width() * scale;
+    let page_h = bounds.height() * scale;
+    let defs = filter.inner.format_defs();
+    let body = filter.inner.body;
+    Ok(Some(format!(
+        "<svg class=\"rupdf-bg\" xmlns=\"http://www.w3.org/2000/svg\" \
+         width=\"{}pt\" height=\"{}pt\" viewBox=\"{} {} {} {}\">\n{defs}{body}</svg>",
+        num(page_w),
+        num(page_h),
+        num(bounds.x0),
+        num(bounds.y0),
+        num(bounds.width()),
+        num(bounds.height()),
+    )))
+}
+
+/// Renders `Image` and `Vector` blocks already captured on a [`rupdf_stext::TextPage`] into an
+/// inline `<svg class="rupdf-bg">` layer when no full [`DisplayList`] was supplied.
+pub(crate) fn render_text_page_background(
+    page: &rupdf_stext::TextPage,
+    bounds: Rect,
+    scale: f32,
+) -> Option<String> {
+    if bounds.is_empty() || bounds.is_infinite() {
+        return None;
+    }
+    let context = Context {
+        limits: rupdf_core::Limits::default(),
+        cancel: rupdf_core::CancelToken::new(),
+        diagnostics: rupdf_core::Diagnostics::new(),
+        svg_glyphs: None,
+        page_map: None,
+    };
+    let options = SvgOptions {
+        text_mode: TextMode::Path,
+        embed_fonts: false,
+        reuse_images: true,
+        reuse_glyphs: true,
+        resolution: 150.0,
+        page_gap: 0.0,
+    };
+    let mut builder = SvgBuilder::new(options, context);
+    builder.start_page(bounds, false);
+    let mut has_graphics = false;
+    collect_text_page_block_graphics(page.blocks(), &mut builder, &mut has_graphics);
+    if !has_graphics || builder.body.trim().is_empty() {
+        return None;
+    }
+    let page_w = bounds.width() * scale;
+    let page_h = bounds.height() * scale;
+    let defs = builder.format_defs();
+    let body = builder.body;
+    Some(format!(
+        "<svg class=\"rupdf-bg\" xmlns=\"http://www.w3.org/2000/svg\" \
+         width=\"{}pt\" height=\"{}pt\" viewBox=\"{} {} {} {}\">\n{defs}{body}</svg>",
+        num(page_w),
+        num(page_h),
+        num(bounds.x0),
+        num(bounds.y0),
+        num(bounds.width()),
+        num(bounds.height()),
+    ))
+}
+
+fn collect_text_page_block_graphics(
+    blocks: &[rupdf_stext::Block],
+    builder: &mut SvgBuilder,
+    has_graphics: &mut bool,
+) {
+    for block in blocks {
+        match &block.content {
+            rupdf_stext::BlockContent::Image(img) => {
+                if let Ok(pic) = picture::from_image(&img.image, None, &builder.context) {
+                    builder.write_image_matrix(
+                        &pic,
+                        img.transform,
+                        1.0,
+                        img.image.interpolation() == Interpolation::Nearest,
+                    );
+                    *has_graphics = true;
+                }
+            }
+            rupdf_stext::BlockContent::Vector(vec_blk) => {
+                let r = block.bbox;
+                if r.is_valid() && !r.is_empty() {
+                    let hex = hex_rgb([vec_blk.color.r, vec_blk.color.g, vec_blk.color.b]);
+                    let alpha = f32::from(vec_blk.color.a) / 255.0;
+                    let elem = if vec_blk.is_stroked {
+                        let op = if alpha < 1.0 {
+                            format!(" stroke-opacity=\"{}\"", num(alpha))
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" \
+                             fill=\"none\" stroke=\"{hex}\"{op}/>\n",
+                            num(r.x0),
+                            num(r.y0),
+                            num(r.width()),
+                            num(r.height()),
+                        )
+                    } else {
+                        let op = if alpha < 1.0 {
+                            format!(" fill-opacity=\"{}\"", num(alpha))
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" \
+                             fill=\"{hex}\"{op}/>\n",
+                            num(r.x0),
+                            num(r.y0),
+                            num(r.width()),
+                            num(r.height()),
+                        )
+                    };
+                    builder.push_body(&elem);
+                    *has_graphics = true;
+                }
+            }
+            rupdf_stext::BlockContent::Structure(sb) => {
+                collect_text_page_block_graphics(&sb.children, builder, has_graphics);
+            }
+            rupdf_stext::BlockContent::Grid(table) => {
+                for cell in &table.cells {
+                    collect_text_page_block_graphics(&cell.blocks, builder, has_graphics);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct NonTextSvgFilter {
+    inner: SvgBuilder,
+    mask_or_tile_depth: usize,
+    has_graphics: bool,
+}
+
+impl Device for NonTextSvgFilter {
+    fn event(&mut self, event: &Event) -> Result<(), DeviceError> {
+        match event {
+            Event::BeginMask(_) | Event::BeginTile(_) => {
+                self.mask_or_tile_depth += 1;
+                self.inner.event(event)
+            }
+            Event::EndMask | Event::EndTile => {
+                self.mask_or_tile_depth = self.mask_or_tile_depth.saturating_sub(1);
+                self.inner.event(event)
+            }
+            Event::FillText { .. } | Event::StrokeText { .. } | Event::IgnoreText { .. }
+                if self.mask_or_tile_depth == 0 =>
+            {
+                Ok(())
+            }
+            Event::FillPath { .. }
+            | Event::StrokePath { .. }
+            | Event::FillShading { .. }
+            | Event::FillImage { .. }
+            | Event::FillStencil { .. } => {
+                self.has_graphics = true;
+                self.inner.event(event)
+            }
+            _ => self.inner.event(event),
+        }
+    }
+}
+
 /// Starts an SVG writer.
 pub(crate) fn writer(
     _format: OutputFormat,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path as FsPath
 import pytest
@@ -238,11 +239,14 @@ def test_story_writer_barcode_ocr_and_parallel_gil_release(tmp_path: FsPath) -> 
     decoded = rupdf.Barcode.decode_pixmap(bc_pm)
     assert any(item.text == "https://rupdf.dev" for item in decoded)
 
-    # Built-in OCR engine
-    ocr = rupdf.OcrEngine.builtin()
+    # Explicit template OCR engine works; default OcrsEngine fails cleanly without models
+    ocr = rupdf.OcrEngine.template()
     assert len(ocr.name) > 0
     ocr_res = ocr.recognize(bc_pm)
     assert isinstance(ocr_res, rupdf.OcrResult)
+
+    with pytest.raises(rupdf.RuPdfError):
+        rupdf.OcrEngine.from_dir(tmp_path / "missing_ocr_models")
 
 
 def test_cancel_token_and_archive(tmp_path: FsPath) -> None:
@@ -453,4 +457,102 @@ def test_layers_redaction_and_pixmap_photo_tools() -> None:
 
     blank = rupdf.Pixmap(rupdf.ColorSpace.rgb(), rupdf.IRect(0, 0, 64, 64))
     assert blank.autowarp() is None
+
+
+SELF_SIGNED_P12_B64 = (
+    "MIIEPgIBAzCCA+gGCSqGSIb3DQEHAaCCA9kEggPVMIID0TCCASgGCSqGSIb3DQEHAaCCARkEggEVMIIBETCCAQ0GCyqGSIb3"
+    "DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQcUrVD8SjqmvjX7/lDX4SaSxskqgICJxACASAw"
+    "DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPpwnV+pG6C7JySXjLMOBwYEUKBwqoxQj4JTazfh0SbPHqmjSpG8xJMppScM"
+    "6lfP+LYaHasqWZZXS4rEqv1nZwgZ2dxOd55SmMzqbv1Cj+osWjlodvYqMa4BoSHKllyGCWGwMT4wGQYJKoZIhvcNAQkUMQwe"
+    "CgByAHUAcABkAGYwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5ODMzNzI5ODU1MDCCAqEGCSqGSIb3DQEHBqCCApIwggKOAgEA"
+    "MIIChwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSdkfUW7N5qW3SEMjUqP534PUVq6gICJxAC"
+    "ASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEIpqANpda77MY5Pfcx7A5ZqAggIQ+wjDVBYHQqiqH32h9peUcGTo/v6N"
+    "ATa7/NnnsFbfS6MDf/NMTBivnFkH7Id+0BrPQSmgcvTZVSfkftndO2KQawotJEjS35wSOH+odBJ4onnuySHEaPVwGSB0Fhcz"
+    "D/Yn2snVkWKTw8BqEp9UctA8I2iTBmgQLXlLBc6+WGKhNngLYBoBBl0LnPU7R0noLUhRvMQxRBePvgw3ybd5Hr/xx16MKfmU"
+    "ztxSW0zYJ7gglpdApWCc/zbd4bcgW9kWaUXPD6atMclvB3ywneUSGTF8CiE2Xhx7y9z7Xl5fj0oEU0rtTLmBsuokw8L8Cpw3S"
+    "m+sbw8H+1TWZg212ek1fhV38YJmIcUDwe0HbwCojKEuMjfd5NGkvY2Qlj9knXKxc/WPRKfUUyIElfKgGALdLgkSrluGUW/Ob"
+    "lfuH+YGnE6iEGCnIH+mRPhlAHOQBRwUDTq+7I8IyE1B8pNXAkXscJodsN1GESZzjUSVl9M1yJyiJUP6qpTLZbbizRB92rONv"
+    "NXwkCnNJB+Khegs7MhE5Gqh7T0GYa2ATTcK0yyG5mbbMpQa4efJ0REDWrUcH8Vi3CtgIqWOcHXapA2ZxRNAYmoIta5ouIgCI"
+    "bkhcPCoo7fwIRr9SDY1+H4nTNwH3DgSZ46dr+tAZ27slE6Y4d6L/GsPdlYR+M9N+KH66fcqK/szZpM4HGQAP3s94gpJXF12P"
+    "U+lME0wMTANBglghkgBZQMEAgEFAAQgpFi+m0UUdJFag66AkRtU6o4EOMFu0xD8P3vq2AhjExYEFBk1Bx7nXiHgbPsOEHwi"
+    "efhV8zd5AgInEA=="
+)
+SELF_SIGNED_CERT_B64 = (
+    "MIIBjTCCATKgAwIBAgIIGkGnxvKhCKswCgYIKoZIzj0EAwIwLDEOMAwGA1UEChMFUnVQREYxGjAYBgNVBAMTEVJ1UERGIFRl"
+    "c3QgU2lnbmVyMCAXDTIwMDEwMTA1MDAwMFoYDzIxMTkxMjA4MDUwMDAwWjAsMQ4wDAYDVQQKEwVSdVBERjEaMBgGA1UEAxMR"
+    "UnVQREYgVGVzdCBTaWduZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARyU4eVuPe/UnPe49/DsrR+p0coUFjFxnKzXPYO"
+    "KTRG0gJlpfkhBRTu2VRK28mf7qRXb+7AeIc4cqWyK6gkezS0ozwwOjAdBgNVHQ4EFgQUZAafamrWYkEEBs906efTKSvvrDcw"
+    "CwYDVR0PBAQDAgKEMAwGA1UdEwQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIw56uoXN2t2RRJ75pe4cxIQ+1uabbb0f3DJ"
+    "iNpgyO/bAiEA2SQFARsUdBb0gztljDc9qlsbgThvNCRPD1U0otRqN8Y="
+)
+
+
+def test_encrypted_save_rearrange_pages_and_honest_signature_verification() -> None:
+    pdf = rupdf.PdfDocument()
+    pdf.insert_blank_page(0, 100.0, 100.0)
+    pdf.insert_blank_page(1, 200.0, 100.0)
+    pdf.insert_blank_page(2, 300.0, 100.0)
+
+    # Rearrange pages (reorder + duplicate)
+    pdf.rearrange_pages([2, 0, 2])
+    assert pdf.page_count == 3
+    assert pdf[0].rect.width == pytest.approx(300.0)
+    assert pdf[1].rect.width == pytest.approx(100.0)
+    assert pdf[2].rect.width == pytest.approx(300.0)
+
+    # Unknown encryption algorithm and conflicting decrypt flags raise ValueError
+    with pytest.raises(ValueError):
+        pdf.tobytes(encrypt="rot13", user_password="secret")
+    with pytest.raises(ValueError):
+        pdf.tobytes(decrypt=True, encrypt="aes-256", user_password="secret")
+
+    # AES-256 encrypted save actually protects the file and decrypt removes protection
+    enc_bytes = pdf.tobytes(encrypt="aes-256", user_password="secret", owner_password="owner")
+    with rupdf.open_bytes(enc_bytes, hint="enc.pdf") as locked:
+        assert locked.needs_password
+        assert not locked.authenticate("wrong")
+        assert locked.authenticate("secret")
+        assert not locked.needs_password
+        assert locked.page_count == 3
+        open_bytes = locked.tobytes(decrypt=True)
+    with rupdf.open_bytes(open_bytes, hint="open.pdf") as reopened:
+        assert not reopened.needs_password
+
+    # Self-signed signature: crypto_valid=True, intact=True, chain_trusted=False, is_valid=False
+    p12 = base64.b64decode(SELF_SIGNED_P12_B64)
+    cert_der = base64.b64decode(SELF_SIGNED_CERT_B64)
+
+    sign_pdf = rupdf.PdfDocument()
+    sign_pdf.insert_blank_page(0, 200.0, 100.0)
+    sign_pdf.sign_pkcs12(p12, "testpw", field_name="Sig1", reason="Audit", location="Lab")
+
+    untrusted_reports = sign_pdf.verify_signatures()
+    assert len(untrusted_reports) == 1
+    rep = untrusted_reports[0]
+    assert rep.field_name == "Sig1"
+    assert rep.digest_matches is True
+    assert rep.signature_valid is True
+    assert rep.crypto_valid is True
+    assert rep.intact is True
+    assert rep.chain_trusted is False
+    assert rep.is_valid is False
+    assert bool(rep) is False
+
+    # Passing the root explicitly establishes trust
+    trusted_reports = sign_pdf.verify_signatures(trusted_roots=[cert_der])
+    assert len(trusted_reports) == 1
+    assert trusted_reports[0].chain_trusted is True
+    assert trusted_reports[0].is_valid is True
+    assert bool(trusted_reports[0]) is True
+
+    # Post-signing disallowed modification invalidates signature even with trusted root
+    sign_pdf.insert_blank_page(1, 200.0, 100.0)
+    tampered_bytes = sign_pdf.tobytes(incremental=True)
+    with rupdf.open_bytes(tampered_bytes, hint="tampered.pdf") as tdoc:
+        t_reports = tdoc.as_pdf().verify_signatures(trusted_roots=[cert_der])
+        assert len(t_reports) == 1
+        assert t_reports[0].has_later_changes is True
+        assert t_reports[0].intact is False
+        assert t_reports[0].is_valid is False
+        assert bool(t_reports[0]) is False
 

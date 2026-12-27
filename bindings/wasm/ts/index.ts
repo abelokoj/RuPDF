@@ -2323,19 +2323,32 @@ export class PDFWidget extends DisposableHandle<RawPDFWidget> {
       is_valid: boolean;
       digest_matches: boolean;
       signature_valid: boolean;
+      crypto_valid?: boolean;
+      chain_trusted?: boolean;
       certificate_trusted: boolean;
+      intact?: boolean;
       has_later_changes: boolean;
+      disallowed_changes?: string[];
+      warnings?: string[];
       signer_name: string | null;
       reason: string | null;
       location: string | null;
     };
+    const cryptoValid = r.crypto_valid ?? (r.digest_matches && r.signature_valid);
+    const chainTrusted = r.chain_trusted ?? r.certificate_trusted;
+    const intact = r.intact ?? !r.has_later_changes;
     return {
       isSigned: r.is_signed,
       isValid: r.is_valid,
       digestMatches: r.digest_matches,
       signatureValid: r.signature_valid,
-      certificateTrusted: r.certificate_trusted,
+      cryptoValid,
+      chainTrusted,
+      certificateTrusted: chainTrusted,
+      intact,
       hasLaterChanges: r.has_later_changes,
+      disallowedChanges: r.disallowed_changes ?? [],
+      warnings: r.warnings ?? [],
       signerName: r.signer_name,
       reason: r.reason,
       location: r.location,
@@ -2865,8 +2878,13 @@ export class PDFDocument extends DisposableHandle<RawPDFDocument> {
       location: string | null;
       digest_matches: boolean;
       signature_valid: boolean;
+      crypto_valid?: boolean;
+      chain_trusted?: boolean;
+      intact?: boolean;
       is_valid: boolean;
       has_later_changes: boolean;
+      disallowed_changes?: string[];
+      warnings?: string[];
     }>;
     return raw.map((r) => ({
       fieldName: r.field_name,
@@ -2876,8 +2894,13 @@ export class PDFDocument extends DisposableHandle<RawPDFDocument> {
       location: r.location,
       digestMatches: r.digest_matches,
       signatureValid: r.signature_valid,
+      cryptoValid: r.crypto_valid ?? (r.digest_matches && r.signature_valid),
+      chainTrusted: r.chain_trusted ?? false,
+      intact: r.intact ?? !r.has_later_changes,
       isValid: r.is_valid,
       hasLaterChanges: r.has_later_changes,
+      disallowedChanges: r.disallowed_changes ?? [],
+      warnings: r.warnings ?? [],
     }));
   }
 
@@ -2987,6 +3010,30 @@ export class Barcode {
 export class OcrEngine extends DisposableHandle<RawOcrEngine> {
   public constructor() {
     super(new (getWasmModule().OcrEngine)());
+  }
+
+  /** @internal */
+  public static _fromRaw(raw: RawOcrEngine): OcrEngine {
+    const instance = Object.create(OcrEngine.prototype) as OcrEngine;
+    (instance as unknown as { raw: RawOcrEngine | null }).raw = raw;
+    return instance;
+  }
+
+  public static fromBytes(
+    detectionBytes: Uint8Array,
+    recognitionBytes: Uint8Array,
+  ): OcrEngine {
+    return OcrEngine._fromRaw(
+      getWasmModule().OcrEngine.fromBytes(detectionBytes, recognitionBytes),
+    );
+  }
+
+  public static fromDir(modelDir?: string, language?: string): OcrEngine {
+    return OcrEngine._fromRaw(getWasmModule().OcrEngine.fromDir(modelDir, language));
+  }
+
+  public static template(): OcrEngine {
+    return OcrEngine._fromRaw(getWasmModule().OcrEngine.template());
   }
 
   public recognize(pixmap: Pixmap, language = "eng"): OcrResult {

@@ -1,11 +1,17 @@
 //! WebAssembly bindings for `RuPDF` superset modules: pure-Rust `Barcode` (all 20 1D & 2D
 //! symbologies) and built-in `OcrEngine`.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use rupdf_barcode::{
     BarcodeFormat, DecodeOptions as BarcodeDecodeOptions, EncodeOptions as BarcodeEncodeOptions,
     decode_page, decode_pixmap, encode,
 };
-use rupdf_ocr::{OcrEngine as CoreOcrEngine, OcrOptions, TemplateOcrEngine};
+use rupdf_ocr::{
+    DEFAULT_DETECTION_MODEL_FILE, DEFAULT_RECOGNITION_MODEL_FILE, LanguageSpec,
+    OcrEngine as CoreOcrEngine, OcrError, OcrOptions, OcrsEngine, TemplateOcrEngine,
+};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -138,20 +144,44 @@ impl Barcode {
 // OcrEngine
 // ---------------------------------------------------------------------------
 
-/// Built-in pure-Rust OCR engine running directly in WebAssembly with zero model downloads.
+/// Pure-Rust OCR engine backed by `OcrsEngine` (`.rten` model bytes or directory) or explicit
+/// 40-glyph `TemplateOcrEngine`.
 #[wasm_bindgen]
 pub struct OcrEngine {
-    inner: TemplateOcrEngine,
+    inner: Arc<dyn CoreOcrEngine>,
 }
 
 #[wasm_bindgen]
 impl OcrEngine {
-    /// Creates the built-in Latin OCR engine.
+    /// Creates an `OcrsEngine` from `RUPDF_OCR_MODEL_DIR` (native only) or fails with
+    /// `ModelNotFound`.
+    ///
+    /// Never silently falls back to the 40-glyph template engine. In browsers, pass `.rten` model
+    /// bytes to [`Self::from_bytes`] or explicitly request [`Self::template`].
     #[wasm_bindgen(constructor)]
+    pub fn new() -> Result<Self, JsError> {
+        Self::from_dir_inner(None, None).map_err(to_js_error)
+    }
+
+    /// Loads an `OcrsEngine` directly from in-memory `.rten` detection and recognition model bytes.
+    #[wasm_bindgen(js_name = fromBytes)]
+    pub fn from_bytes(detection_bytes: &[u8], recognition_bytes: &[u8]) -> Result<Self, JsError> {
+        Self::from_bytes_inner(detection_bytes, recognition_bytes).map_err(to_js_error)
+    }
+
+    /// Loads an `OcrsEngine` from local directory `model_dir` (or `RUPDF_OCR_MODEL_DIR` when
+    /// omitted). On `wasm32` targets without filesystem access, returns `ModelNotFound`.
+    #[wasm_bindgen(js_name = fromDir)]
+    pub fn from_dir(model_dir: Option<String>, language: Option<String>) -> Result<Self, JsError> {
+        Self::from_dir_inner(model_dir.as_deref(), language.as_deref()).map_err(to_js_error)
+    }
+
+    /// Creates the explicit 40-glyph Latin/ASCII template OCR engine.
+    #[wasm_bindgen(js_name = template)]
     #[must_use]
-    pub fn new() -> Self {
+    pub fn template() -> Self {
         Self {
-            inner: TemplateOcrEngine::builtin_latin(),
+            inner: Arc::new(TemplateOcrEngine::builtin_latin()),
         }
     }
 
@@ -167,13 +197,51 @@ impl OcrEngine {
     }
 }
 
-impl Default for OcrEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OcrEngine {
+    /// Pure-Rust `OcrsEngine::from_bytes` helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError::Ocr`] if either `.rten` model buffer is invalid.
+    pub fn from_bytes_inner(detection_bytes: &[u8], recognition_bytes: &[u8]) -> WasmResult<Self> {
+        let engine = OcrsEngine::from_bytes(detection_bytes.to_vec(), recognition_bytes.to_vec())?;
+        Ok(Self {
+            inner: Arc::new(engine),
+        })
+    }
+
+    /// Pure-Rust `OcrsEngine::from_dir` / `RUPDF_OCR_MODEL_DIR` helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError::Ocr`] (`ModelNotFound`) when `.rten` models are missing or unavailable.
+    pub fn from_dir_inner(model_dir: Option<&str>, language: Option<&str>) -> WasmResult<Self> {
+        let dir = if let Some(d) = model_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            PathBuf::from(d)
+        } else if let Ok(env_dir) = std::env::var("RUPDF_OCR_MODEL_DIR")
+            && !env_dir.trim().is_empty()
+        {
+            PathBuf::from(env_dir.trim())
+        } else {
+            return Err(OcrError::ModelNotFound {
+                directory: PathBuf::from("."),
+                expected_files: vec![
+                    DEFAULT_DETECTION_MODEL_FILE.to_owned(),
+                    DEFAULT_RECOGNITION_MODEL_FILE.to_owned(),
+                ],
+            }
+            .into());
+        };
+        let lang = match language.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(spec) => LanguageSpec::parse(spec)?,
+            None => LanguageSpec::english(),
+        };
+        let engine = OcrsEngine::from_dir(&dir, &lang)?;
+        Ok(Self {
+            inner: Arc::new(engine),
+        })
+    }
+
     /// Pure-Rust OCR recognition helper.
     ///
     /// # Errors
@@ -233,7 +301,15 @@ mod tests {
         let svg = Barcode::encode_to_svg_inner("code128", "123456", 2.0).expect("svg");
         assert!(svg.starts_with("<svg"));
 
-        let engine = OcrEngine::new();
+        // Missing models return ModelNotFound instead of silently falling back to template mode.
+        let missing = OcrEngine::from_dir_inner(Some("nonexistent_rupdf_ocr_models_dir"), None);
+        assert!(matches!(
+            missing,
+            Err(WasmError::Ocr(OcrError::ModelNotFound { .. }))
+        ));
+
+        // Explicit template mode still works for constrained synthetic tests.
+        let engine = OcrEngine::template();
         let res = engine.recognize_inner(&pix, Some("eng")).expect("ocr");
         assert!(res.contains("mean_confidence"));
     }

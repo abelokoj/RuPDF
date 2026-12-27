@@ -6,11 +6,11 @@
 //! and guarantees type safety when a caller passes an unexpected handle ID.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use rupdf::{Document, DocumentWriter, Page, SharedBuffer};
-use rupdf_color::{ColorSpace, DefaultColorSpaces, Separations};
+use rupdf_color::{ColorSpace, ColorSpaceKind, DefaultColorSpaces, Separations};
 use rupdf_core::archive::{Archive, ArchiveError, MemoryArchive, MultiArchive};
 use rupdf_core::{CancelToken, Path};
 use rupdf_display::{
@@ -22,10 +22,64 @@ use rupdf_ocr::OcrEngine;
 use rupdf_pdf::protect::{KeySigner, VerifyOptions};
 use rupdf_pdf::syntax::{File as PdfFile, Graft, ObjRef, Object as PdfObject};
 use rupdf_reflow::html::{Dom, DomError, NodeId as DomNodeId, Story};
-use rupdf_render::{Bitmap, Pixmap, RasterDevice};
+use rupdf_render::{AntiAliasing, Bitmap, Pixmap, RasterDevice};
 use rupdf_stext::TextPage;
 
 use crate::error::{BindingResult, JniBindingError};
+
+/// Process-wide anti-aliasing level (`0..=8`) controlled by `Context.setAntiAliasLevel`.
+static GLOBAL_AA_LEVEL: AtomicU8 = AtomicU8::new(8);
+
+/// Process-wide ICC color-management toggle controlled by `Context.enableICC` / `disableICC`.
+static GLOBAL_ICC_ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// Updates the global anti-aliasing level (`0..=8`) read by `Page.toPixmap` and `DrawDevice`.
+pub fn set_global_aa_level(bits: i32) {
+    let clamped = bits.clamp(0, 8) as u8;
+    GLOBAL_AA_LEVEL.store(clamped, Ordering::Relaxed);
+}
+
+/// Returns the global anti-aliasing level (`0..=8`).
+#[must_use]
+pub fn global_aa_level() -> u8 {
+    GLOBAL_AA_LEVEL.load(Ordering::Relaxed)
+}
+
+/// Converts the global anti-aliasing level into a renderer [`AntiAliasing`] mode.
+#[must_use]
+pub fn global_anti_aliasing() -> AntiAliasing {
+    match global_aa_level() {
+        0 => AntiAliasing::Off,
+        8 => AntiAliasing::Full,
+        bits => AntiAliasing::Bits(bits),
+    }
+}
+
+/// Updates the global ICC color-management toggle read during rendering.
+pub fn set_global_icc_enabled(enabled: bool) {
+    GLOBAL_ICC_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether ICC color management is currently enabled.
+#[must_use]
+pub fn global_icc_enabled() -> bool {
+    GLOBAL_ICC_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Applies the global ICC toggle to `space`, falling back to the matching device color space when
+/// ICC color management has been disabled via `Context.disableICC`.
+#[must_use]
+pub fn effective_render_space(space: ColorSpace) -> ColorSpace {
+    if !global_icc_enabled() && space.kind() == ColorSpaceKind::Icc {
+        match space.components() {
+            1 => ColorSpace::device_gray(),
+            4 => ColorSpace::device_cmyk(),
+            _ => ColorSpace::device_rgb(),
+        }
+    } else {
+        space
+    }
+}
 
 /// Cooperative cancellation token and progress counters backing `Cookie` and `CancelToken`.
 #[derive(Debug, Default)]
@@ -614,8 +668,15 @@ pub enum HandleEntry {
     Separations(Arc<Mutex<Separations>>),
     /// Loaded font face.
     Font(Arc<Font>),
-    /// Encoded/decoded image object.
-    Image(Arc<Image>),
+    /// Encoded/decoded image object along with its physical resolution in DPI.
+    Image {
+        /// Display-list image handle.
+        image: Arc<Image>,
+        /// Horizontal resolution in DPI (`72` when unspecified).
+        x_res: i32,
+        /// Vertical resolution in DPI (`72` when unspecified).
+        y_res: i32,
+    },
     /// Smooth shading descriptor.
     Shade(Arc<Shading>),
     /// Vector path.
@@ -908,12 +969,26 @@ impl HandleTable {
     ///
     /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
     pub fn image(&self, handle: i64) -> BindingResult<Arc<Image>> {
+        let (img, _, _) = self.image_with_res(handle)?;
+        Ok(img)
+    }
+
+    /// Looks up an [`Image`] handle together with its horizontal and vertical DPI resolution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`JniBindingError::InvalidHandle`] if missing or of another type.
+    pub fn image_with_res(&self, handle: i64) -> BindingResult<(Arc<Image>, i32, i32)> {
         let map = self
             .entries
             .read()
             .expect("handle table read lock poisoned");
         match map.get(&handle) {
-            Some(HandleEntry::Image(img)) => Ok(Arc::clone(img)),
+            Some(HandleEntry::Image {
+                image,
+                x_res,
+                y_res,
+            }) => Ok((Arc::clone(image), *x_res, *y_res)),
             _ => Err(JniBindingError::InvalidHandle {
                 expected: "Image",
                 handle,

@@ -202,8 +202,6 @@ pub fn open_with(
     let mut heading_id = 0_usize;
     let mut chapters: Vec<Chapter> = Vec::with_capacity(chapter_plans.len() + 1);
 
-    let total_estimated_pages = chapter_plans.len().max(1);
-
     let mut ctx = RenderCtx {
         package: &package,
         rels: &rels,
@@ -215,7 +213,6 @@ pub fn open_with(
         include_comments,
         in_deleted_block: false,
         cell_override: None,
-        page_fields: None,
         counters: &mut counters,
         used_footnotes: &mut used_footnotes,
         section_footnotes: &mut section_footnotes,
@@ -228,11 +225,6 @@ pub fn open_with(
 
     for (chap_idx, plan) in chapter_plans.into_iter().enumerate() {
         let path = format!("text/sec{chap_idx}.xhtml");
-        let page_fields = PageFieldInfo {
-            page_num: plan.page_start,
-            total_pages: total_estimated_pages.max(plan.page_start),
-            num_fmt: plan.pg_num_fmt.clone(),
-        };
 
         let active_first_header = if plan.title_pg {
             plan.hf.header_first.as_deref()
@@ -247,8 +239,10 @@ pub fn open_with(
 
         let mut html_body = String::new();
         let mut rendered_rich_header = false;
-        if let Some(hdr_path) = active_first_header {
-            let hdr_html = render_header_footer_rich(&mut ctx, hdr_path, &path, &page_fields);
+        if let Some(hdr_path) = active_first_header
+            && !header_footer_has_page_field(&package, hdr_path)
+        {
+            let hdr_html = render_header_footer_rich(&mut ctx, hdr_path, &path);
             if !hdr_html.is_empty() {
                 let _ = write!(
                     html_body,
@@ -258,8 +252,13 @@ pub fn open_with(
             }
         }
 
-        ctx.page_fields = Some(page_fields.clone());
         for seg in &plan.segments {
+            if html_body.len() >= super::MAX_CHAPTER_HTML_BYTES {
+                package
+                    .diagnostics
+                    .warn("docx: chapter HTML byte limit reached; remaining blocks omitted");
+                break;
+            }
             if let Some((col_num, col_gap, col_sep)) = seg.columns {
                 let mut col_css = Css::default();
                 col_css.set("column-count", col_num);
@@ -273,20 +272,27 @@ pub fn open_with(
                     col_css.attribute()
                 );
                 for &node in &seg.nodes {
+                    if html_body.len() >= super::MAX_CHAPTER_HTML_BYTES {
+                        break;
+                    }
                     ctx.render_block(node, &path, &mut html_body, 0);
                 }
                 html_body.push_str("</div>");
             } else {
                 for &node in &seg.nodes {
+                    if html_body.len() >= super::MAX_CHAPTER_HTML_BYTES {
+                        break;
+                    }
                     ctx.render_block(node, &path, &mut html_body, 0);
                 }
             }
         }
-        ctx.page_fields = None;
 
         let mut rendered_rich_footer = false;
-        if let Some(ftr_path) = active_first_footer {
-            let ftr_html = render_header_footer_rich(&mut ctx, ftr_path, &path, &page_fields);
+        if let Some(ftr_path) = active_first_footer
+            && !header_footer_has_page_field(&package, ftr_path)
+        {
+            let ftr_html = render_header_footer_rich(&mut ctx, ftr_path, &path);
             if !ftr_html.is_empty() {
                 let _ = write!(
                     html_body,
@@ -1751,7 +1757,6 @@ struct ChapterPlan<'doc> {
     title_pg: bool,
     is_rtl: bool,
     break_kind: Option<String>,
-    page_start: usize,
     pg_num_fmt: String,
 }
 
@@ -1782,7 +1787,6 @@ fn plan_chapters<'doc>(
     rels: &Relationships,
 ) -> Vec<ChapterPlan<'doc>> {
     let mut running_hf = InheritedHf::default();
-    let mut next_page_num = 1_usize;
     let mut running_fmt = String::from("decimal");
     let mut chapters: Vec<ChapterPlan<'doc>> = Vec::new();
     let mut prev_type: Option<&str> = None;
@@ -1790,15 +1794,10 @@ fn plan_chapters<'doc>(
     for (idx, (nodes, sect_opt)) in raw_sections.iter().enumerate() {
         if let Some(sect) = *sect_opt {
             running_hf.update_from(sect, rels);
-            if let Some(pg_num) = sect.child("pgNumType") {
-                if let Some(fmt) = attr_local(pg_num, "fmt") {
-                    running_fmt = fmt.to_owned();
-                }
-                if let Some(start) =
-                    attr_local(pg_num, "start").and_then(|v| v.parse::<usize>().ok())
-                {
-                    next_page_num = start;
-                }
+            if let Some(pg_num) = sect.child("pgNumType")
+                && let Some(fmt) = attr_local(pg_num, "fmt")
+            {
+                running_fmt = fmt.to_owned();
             }
         }
         let this_type = sect_break_type(*sect_opt);
@@ -1823,8 +1822,6 @@ fn plan_chapters<'doc>(
                 columns,
             });
         } else {
-            let page_start = next_page_num;
-            next_page_num = next_page_num.saturating_add(1);
             chapters.push(ChapterPlan {
                 segments: vec![SectionSegment {
                     nodes: nodes.clone(),
@@ -1835,7 +1832,6 @@ fn plan_chapters<'doc>(
                 title_pg,
                 is_rtl,
                 break_kind: this_type.map(str::to_owned),
-                page_start,
                 pg_num_fmt: running_fmt.clone(),
             });
         }
@@ -1844,18 +1840,51 @@ fn plan_chapters<'doc>(
     chapters
 }
 
-#[derive(Debug, Clone)]
-struct PageFieldInfo {
-    page_num: usize,
-    total_pages: usize,
-    num_fmt: String,
+/// Returns `true` when a header or footer part contains a `PAGE`, `NUMPAGES`, or `SECTIONPAGES`
+/// field so `@page` CSS `counter(page)` / `counter(pages)` handles pagination instead of baking
+/// a static section index into the first page.
+fn header_footer_has_page_field(package: &Package, part_path: &str) -> bool {
+    let Some(doc) = package.xml(part_path) else {
+        return false;
+    };
+    let Some(root) = doc.root() else {
+        return false;
+    };
+    for node in root.descendants() {
+        if !node.is_element() {
+            continue;
+        }
+        match node.local_name() {
+            "fldSimple" => {
+                if let Some(instr) = attr_local(node, "instr")
+                    && is_page_counter_instr(instr)
+                {
+                    return true;
+                }
+            }
+            "instrText" => {
+                if is_page_counter_instr(&node.text()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_page_counter_instr(instr: &str) -> bool {
+    instr.split_whitespace().next().is_some_and(|word| {
+        word.eq_ignore_ascii_case("PAGE")
+            || word.eq_ignore_ascii_case("NUMPAGES")
+            || word.eq_ignore_ascii_case("SECTIONPAGES")
+    })
 }
 
 fn render_header_footer_rich(
     ctx: &mut RenderCtx<'_>,
     part_path: &str,
     chapter_path: &str,
-    page_fields: &PageFieldInfo,
 ) -> String {
     let Some(doc) = ctx.package.xml(part_path) else {
         return String::new();
@@ -1865,7 +1894,6 @@ fn render_header_footer_rich(
     };
     let part_rels = ctx.package.relationships(part_path);
     let mut sub_ctx = ctx.with_rels(&part_rels);
-    sub_ctx.page_fields = Some(page_fields.clone());
     let mut out = String::new();
     for child in root.elements() {
         // Skip empty trailing paragraphs in headers/footers unless they hold content.
@@ -1929,13 +1957,35 @@ fn build_chapter_page_css(
     css.push_str(" }");
 
     // Suppress duplicate running margin boxes on page 1 where rich HTML header/footer is rendered,
-    // or when `w:titlePg` specifies a blank first-page header/footer.
+    // or apply first-page header/footer counters when `w:titlePg` is set.
     let mut first_rule = String::new();
-    if rendered_rich_header || plan.title_pg {
+    if rendered_rich_header {
         first_rule.push_str(" @top-center { content: none; }");
+    } else if plan.title_pg {
+        if let Some(hdr) = &plan.hf.header_first
+            && let Some(expr) = read_header_footer_content(package, hdr, counter_fmt)
+        {
+            let _ = write!(
+                first_rule,
+                " @top-center {{ content: {expr}; font-size: 9pt; color: #555; }}"
+            );
+        } else {
+            first_rule.push_str(" @top-center { content: none; }");
+        }
     }
-    if rendered_rich_footer || plan.title_pg {
+    if rendered_rich_footer {
         first_rule.push_str(" @bottom-center { content: none; }");
+    } else if plan.title_pg {
+        if let Some(ftr) = &plan.hf.footer_first
+            && let Some(expr) = read_header_footer_content(package, ftr, counter_fmt)
+        {
+            let _ = write!(
+                first_rule,
+                " @bottom-center {{ content: {expr}; font-size: 9pt; color: #555; }}"
+            );
+        } else {
+            first_rule.push_str(" @bottom-center { content: none; }");
+        }
     }
     if !first_rule.is_empty() {
         let _ = write!(css, " @page :first {{{first_rule} }}");
@@ -2299,7 +2349,6 @@ struct RenderCtx<'a> {
     include_comments: bool,
     in_deleted_block: bool,
     cell_override: Option<(ParaStyle, RunStyle)>,
-    page_fields: Option<PageFieldInfo>,
     counters: &'a mut ListCounters,
     used_footnotes: &'a mut Vec<String>,
     section_footnotes: &'a mut Vec<(String, usize)>,
@@ -2323,7 +2372,6 @@ impl RenderCtx<'_> {
             include_comments: self.include_comments,
             in_deleted_block: self.in_deleted_block,
             cell_override: None,
-            page_fields: self.page_fields.clone(),
             counters: self.counters,
             used_footnotes: self.used_footnotes,
             section_footnotes: self.section_footnotes,
@@ -2335,24 +2383,9 @@ impl RenderCtx<'_> {
         }
     }
 
-    fn eval_page_field(&self, instr: &str) -> Option<String> {
-        let word = instr.split_whitespace().next()?;
-        let info = self.page_fields.as_ref();
-        if word.eq_ignore_ascii_case("PAGE") {
-            let n = info.map_or(1, |i| i.page_num);
-            let fmt = info.map_or("decimal", |i| i.num_fmt.as_str());
-            return Some(format_number(n, fmt));
-        }
-        if word.eq_ignore_ascii_case("NUMPAGES") || word.eq_ignore_ascii_case("SECTIONPAGES") {
-            let n = info.map_or(1, |i| i.total_pages);
-            let fmt = info.map_or("decimal", |i| i.num_fmt.as_str());
-            return Some(format_number(n, fmt));
-        }
-        None
-    }
-
     fn render_block(&mut self, node: Node<'_>, path: &str, out: &mut String, depth: usize) {
-        if depth > MAX_DEPTH || self.blocks_left == 0 {
+        if depth > MAX_DEPTH || self.blocks_left == 0 || out.len() >= super::MAX_CHAPTER_HTML_BYTES
+        {
             return;
         }
         let local = node.local_name();
@@ -2572,25 +2605,14 @@ impl RenderCtx<'_> {
                 "hyperlink" => self.render_hyperlink(child, path, para_run, field, out, depth + 1),
                 "fldSimple" => {
                     let instr = attr_local(child, "instr").unwrap_or_default();
-                    if let Some(page_str) = self.eval_page_field(instr) {
-                        let mut css = Css::default();
-                        para_run.apply_css(&mut css);
-                        if css.is_empty() {
-                            push_text(out, &page_str);
-                        } else {
-                            let _ = write!(out, "<span{}>", css.attribute());
-                            push_text(out, &page_str);
-                            out.push_str("</span>");
-                        }
-                    } else {
-                        let link = parse_field_hyperlink(instr, self.bookmarks);
-                        if let Some(href) = &link {
-                            let _ = write!(out, "<a href=\"{}\">", escape_attribute(href));
-                        }
-                        self.render_para_children(child, path, para_run, field, out, depth + 1);
-                        if link.is_some() {
-                            out.push_str("</a>");
-                        }
+                    let link = parse_field_hyperlink(instr, self.bookmarks);
+                    if let Some(href) = &link {
+                        let _ = write!(out, "<a href=\"{}\">", escape_attribute(href));
+                    }
+                    // Preserve Word's cached field text (including PAGE/NUMPAGES in body text).
+                    self.render_para_children(child, path, para_run, field, out, depth + 1);
+                    if link.is_some() {
+                        out.push_str("</a>");
                     }
                 }
                 "bookmarkStart" => {
@@ -2818,18 +2840,12 @@ impl RenderCtx<'_> {
                         field.depth += 1;
                         if field.depth == 1 {
                             field.in_result = false;
-                            field.suppress_result = false;
                             field.instr.clear();
                         }
                     }
                     Some("separate") if field.depth == 1 => {
                         field.in_result = true;
-                        if let Some(page_str) = self.eval_page_field(&field.instr) {
-                            push_text(&mut inner, &page_str);
-                            field.suppress_result = true;
-                        } else if let Some(href) =
-                            parse_field_hyperlink(&field.instr, self.bookmarks)
-                        {
+                        if let Some(href) = parse_field_hyperlink(&field.instr, self.bookmarks) {
                             if field.link_open {
                                 out.push_str("</a>");
                             }
@@ -2844,7 +2860,6 @@ impl RenderCtx<'_> {
                                 field.link_open = false;
                             }
                             field.in_result = false;
-                            field.suppress_result = false;
                             field.instr.clear();
                         }
                         field.depth = field.depth.saturating_sub(1);
@@ -2857,12 +2872,12 @@ impl RenderCtx<'_> {
                     }
                 }
                 "t" => {
-                    if !field.suppress_result && (field.depth == 0 || field.in_result) {
+                    if field.depth == 0 || field.in_result {
                         push_text(&mut inner, &child.text());
                     }
                 }
                 "delText" if is_deleted => {
-                    if !field.suppress_result && (field.depth == 0 || field.in_result) {
+                    if field.depth == 0 || field.in_result {
                         push_text(&mut inner, &child.text());
                     }
                 }
@@ -3384,6 +3399,11 @@ impl RenderCtx<'_> {
         let mut rows: Vec<Node<'_>> = Vec::new();
         collect_table_rows(tbl, self.tracked, &mut rows, 0);
         if rows.len() > super::MAX_ROWS {
+            let dropped = rows.len() - super::MAX_ROWS;
+            self.package.diagnostics.warn(format!(
+                "docx: truncated {dropped} table row(s) exceeding limit {}",
+                super::MAX_ROWS
+            ));
             rows.truncate(super::MAX_ROWS);
         }
 
@@ -3391,20 +3411,39 @@ impl RenderCtx<'_> {
         let mut cell_matrix: Vec<Vec<TableCellPlan<'_>>> = Vec::with_capacity(rows.len());
         let mut active_vmerge: HashMap<usize, (usize, usize)> = HashMap::new();
         let mut total_cols = grid_cols.len();
+        let mut cols_truncated = false;
+        let mut planned_cells = 0_usize;
 
         for (r_idx, &row) in rows.iter().enumerate() {
+            if planned_cells >= super::MAX_CELLS {
+                self.package.diagnostics.warn(format!(
+                    "docx: truncated table at {} cell(s) exceeding limit {}",
+                    planned_cells,
+                    super::MAX_CELLS
+                ));
+                break;
+            }
             let mut raw_tcs: Vec<Node<'_>> = Vec::new();
             collect_row_cells(row, self.tracked, &mut raw_tcs, 0);
             let mut row_cells = Vec::new();
             let mut col = 0_usize;
             for tc in raw_tcs {
+                if col >= super::MAX_COLS {
+                    cols_truncated = true;
+                    break;
+                }
                 let tc_pr = tc.child("tcPr");
-                let colspan = tc_pr
+                let raw_span = tc_pr
                     .and_then(|p| p.child("gridSpan"))
                     .and_then(|g| attr_local(g, "val"))
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(1)
-                    .clamp(1, super::MAX_COLS);
+                    .max(1);
+                let remaining_cols = super::MAX_COLS - col;
+                if raw_span > remaining_cols {
+                    cols_truncated = true;
+                }
+                let colspan = raw_span.min(remaining_cols);
                 let vmerge = tc_pr.and_then(|p| p.child("vMerge")).map(|m| {
                     attr_local(m, "val").is_some_and(|v| v.eq_ignore_ascii_case("restart"))
                 });
@@ -3429,6 +3468,7 @@ impl RenderCtx<'_> {
                             colspan,
                             rowspan: 1,
                         });
+                        planned_cells += 1;
                     }
                     None => {
                         for c in col..col + colspan {
@@ -3440,12 +3480,22 @@ impl RenderCtx<'_> {
                             colspan,
                             rowspan: 1,
                         });
+                        planned_cells += 1;
                     }
                 }
                 col += colspan;
+                if planned_cells >= super::MAX_CELLS {
+                    break;
+                }
             }
             total_cols = total_cols.max(col);
             cell_matrix.push(row_cells);
+        }
+        if cols_truncated {
+            self.package.diagnostics.warn(format!(
+                "docx: truncated table columns exceeding limit {}",
+                super::MAX_COLS
+            ));
         }
 
         let _ = write!(out, "<table{}>", tbl_css.attribute());
@@ -3468,6 +3518,9 @@ impl RenderCtx<'_> {
         let num_rows = rows.len();
 
         for (r_idx, (row, cells)) in rows.iter().zip(cell_matrix).enumerate() {
+            if out.len() >= super::MAX_CHAPTER_HTML_BYTES {
+                break;
+            }
             if r_idx == 0 && header_count > 0 {
                 out.push_str("<thead>");
             }
@@ -4000,7 +4053,6 @@ struct TableCellPlan<'doc> {
 struct FieldState {
     depth: usize,
     in_result: bool,
-    suppress_result: bool,
     instr: String,
     link_open: bool,
     in_deleted: bool,
@@ -4483,7 +4535,6 @@ mod tests {
             include_comments: false,
             in_deleted_block: false,
             cell_override: None,
-            page_fields: None,
             counters: &mut counters,
             used_footnotes: &mut fns,
             section_footnotes: &mut sec_fns,
@@ -4611,6 +4662,84 @@ mod tests {
         assert!(
             p2.contains("TrailingDocxEndnote") && !p2.contains("SamePageDocxFootnote"),
             "endnote stays in trailing notes chapter without duplicating footnote: {p2}"
+        );
+    }
+
+    #[test]
+    fn docx_preserves_cached_body_numpages_and_caps_table_grid_span() {
+        let doc_xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+            <w:body>
+              <w:p>
+                <w:r><w:t>Total </w:t></w:r>
+                <w:fldSimple w:instr="NUMPAGES"><w:r><w:t>50</w:t></w:r></w:fldSimple>
+                <w:r><w:t> pages, complex </w:t></w:r>
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <w:r><w:instrText> PAGE </w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="separate"/></w:r>
+                <w:r><w:t>42</w:t></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+              </w:p>
+              <w:tbl>
+                <w:tr>
+                  <w:tc><w:tcPr><w:gridSpan w:val="900"/></w:tcPr><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc>
+                  <w:tc><w:tcPr><w:gridSpan w:val="900"/></w:tcPr><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc>
+                  <w:tc><w:tcPr><w:gridSpan w:val="900"/></w:tcPr><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc>
+                </w:tr>
+              </w:tbl>
+            </w:body>
+        </w:document>"#;
+        let file = zip(&[("word/document.xml", doc_xml)]);
+        let pkg = Package::open(file, &OpenOptions::default()).expect("pkg");
+        let rels = HashMap::new();
+        let theme = Theme::default();
+        let styles = Styles::default();
+        let numbering = Numbering::default();
+        let bookmarks = HashMap::new();
+        let mut counters = ListCounters::default();
+        let (mut fns, mut sec_fns, mut ens, mut cms, mut toc) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut hid = 0_usize;
+        let mut ctx = RenderCtx {
+            package: &pkg,
+            rels: &rels,
+            theme: &theme,
+            styles: &styles,
+            numbering: &numbering,
+            bookmarks: &bookmarks,
+            tracked: TrackedChanges::Accept,
+            include_comments: false,
+            in_deleted_block: false,
+            cell_override: None,
+            counters: &mut counters,
+            used_footnotes: &mut fns,
+            section_footnotes: &mut sec_fns,
+            used_endnotes: &mut ens,
+            used_comments: &mut cms,
+            toc: &mut toc,
+            heading_id: &mut hid,
+            blocks_left: MAX_BLOCKS,
+        };
+        let parsed = pkg.xml("word/document.xml").expect("doc xml");
+        let body = parsed.root().and_then(|r| r.child("body")).expect("body");
+        let mut out = String::new();
+        for node in body.elements() {
+            ctx.render_block(node, "text/sec0.xhtml", &mut out, 0);
+        }
+        assert!(
+            out.contains("Total 50 pages"),
+            "cached NUMPAGES lost: {out}"
+        );
+        assert!(out.contains("complex 42"), "cached PAGE lost: {out}");
+        assert!(
+            !out.contains(">C<"),
+            "columns past MAX_COLS must be truncated"
+        );
+        let warnings = pkg.diagnostics.take();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("truncated table columns")),
+            "expected column truncation warning, got {warnings:?}"
         );
     }
 }

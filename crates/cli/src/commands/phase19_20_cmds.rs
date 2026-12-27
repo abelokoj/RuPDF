@@ -26,9 +26,9 @@ use rupdf_pdf::interactive::{
     AutoTagOptions, TagEditor, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
 };
 use rupdf_pdf::protect::{
-    ActionPolicy, ExtendedPdfAProfile, IccRecolorOptions, InkCoverage, PdfAConvertOptions,
-    PiiPattern, RedactOptions, RedactOverlay, RedactionArea, RedactionPreviewMatch, RedactionQuery,
-    convert_to_pdfa, page_ink_coverage, preview_redaction_matches, recolor_to_icc_profile, redact,
+    ActionPolicy, ExtendedPdfAProfile, IccRecolorOptions, PdfAConvertOptions, PiiPattern,
+    RedactOptions, RedactOverlay, RedactionArea, RedactionPreviewMatch, RedactionQuery,
+    convert_to_pdfa, preview_redaction_matches, recolor_to_icc_profile, redact,
 };
 use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{WriteOptions, save};
@@ -772,8 +772,8 @@ pub(crate) fn export_separations(
                 orientation: 1,
             };
             let png_bytes = png(&image)?;
-            let safe_name = sanitize_plate_filename(plate_name);
-            let file_path = out_dir.join(format!("page-{}-{safe_name}.png", page_index + 1));
+            let file_path =
+                out_dir.join(separation_plate_filename(page_index, plate_idx, plate_name));
             fs::write(&file_path, png_bytes)?;
 
             exported.push(SeparationExport {
@@ -788,6 +788,21 @@ pub(crate) fn export_separations(
     }
 
     Ok(exported)
+}
+
+/// Formats a unique separation plate filename with a 2-digit 1-based plate index prefix so
+/// distinct spot inks whose names sanitize identically never overwrite each other.
+pub(crate) fn separation_plate_filename(
+    page_index: usize,
+    plate_index: usize,
+    plate_name: &str,
+) -> String {
+    let safe_name = sanitize_plate_filename(plate_name);
+    format!(
+        "page-{}-{:02}_{safe_name}.png",
+        page_index + 1,
+        plate_index + 1
+    )
 }
 
 fn sanitize_plate_filename(name: &str) -> String {
@@ -811,22 +826,124 @@ fn sanitize_plate_filename(name: &str) -> String {
 // info --ink helper (E-66)
 // =========================================================================
 
-/// Computes per-page `CMYK` ink coverage statistics for `info --ink` (`E-66`).
+/// Pixel-measured per-page `CMYK` ink coverage summary for `info --ink`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PageInkCoverage {
+    /// Zero-based page index measured.
+    pub(crate) page: usize,
+    /// Mean cyan channel coverage across the page (`0.0..=100.0`).
+    pub(crate) cyan_pct: f32,
+    /// Mean magenta channel coverage across the page (`0.0..=100.0`).
+    pub(crate) magenta_pct: f32,
+    /// Mean yellow channel coverage across the page (`0.0..=100.0`).
+    pub(crate) yellow_pct: f32,
+    /// Mean black (key) channel coverage across the page (`0.0..=100.0`).
+    pub(crate) black_pct: f32,
+    /// Mean total ink coverage (`C + M + Y + K`, `0.0..=400.0`).
+    pub(crate) total_ink_pct: f32,
+    /// Peak single-pixel Total Area Coverage (`max(C + M + Y + K)`, `0.0..=400.0`).
+    pub(crate) max_pixel_tac_pct: f32,
+}
+
+/// Computes pixel-accurate per-page `CMYK` ink coverage statistics for `info --ink` (`E-66`) by
+/// rasterizing each selected page into `DeviceCMYK` at `dpi`.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] if any page index is out of range, `dpi` is invalid, or rasterization
 /// fails.
 pub(crate) fn compute_ink_report(
-    file: &File,
-    loader: &Loader,
+    pdf: &PdfDocument,
     pages: &[usize],
     dpi: f32,
     cancel: &CancelToken,
-) -> CliResult<Vec<InkCoverage>> {
+) -> CliResult<Vec<PageInkCoverage>> {
+    if !dpi.is_finite() || dpi <= 0.0 {
+        return Err(CliError::usage(
+            "ink coverage DPI must be finite and positive",
+        ));
+    }
+
     let mut report = Vec::with_capacity(pages.len());
     for &page_index in pages {
-        report.push(page_ink_coverage(file, loader, page_index, dpi, cancel)?);
+        cancel.check()?;
+        let mut page_opts = PageOptions::default();
+        page_opts.cancel = cancel.clone();
+        let display_list = pdf.display_list(page_index, &page_opts).map_err(|err| {
+            CliError::runtime(format!(
+                "page {} display list failed: {err}",
+                page_index + 1
+            ))
+        })?;
+
+        let mut render_opts = RenderOptions::for_resolution(dpi);
+        render_opts.space = ColorSpace::device_cmyk();
+        render_opts.alpha = AlphaChannel::None;
+        render_opts.background = Background::Paper;
+        render_opts.depth = Depth::Eight;
+        render_opts.cancel = cancel.clone();
+
+        let pixmap = Renderer::new(render_opts).render(&display_list)?;
+        let width = pixmap.width() as usize;
+        let height = pixmap.height() as usize;
+        let pixel_count = width.saturating_mul(height);
+        let area = pixmap.area();
+
+        let Samples::Eight(_) = pixmap.samples() else {
+            return Err(CliError::runtime(
+                "unexpected 16-bit pixmap in CMYK ink coverage calculation",
+            ));
+        };
+        if pixmap.channels() != 4 {
+            return Err(CliError::runtime(format!(
+                "expected 4 CMYK channels for ink coverage, got {}",
+                pixmap.channels()
+            )));
+        }
+
+        let mut c_sum = 0_u64;
+        let mut m_sum = 0_u64;
+        let mut y_sum = 0_u64;
+        let mut k_sum = 0_u64;
+        let mut max_tac = 0_u32;
+
+        for y in area.y0..area.y1 {
+            if let Some(row) = pixmap.row_8(y) {
+                for &[c, m, y_ink, k] in row.as_chunks::<4>().0 {
+                    c_sum += u64::from(c);
+                    m_sum += u64::from(m);
+                    y_sum += u64::from(y_ink);
+                    k_sum += u64::from(k);
+                    let tac = u32::from(c) + u32::from(m) + u32::from(y_ink) + u32::from(k);
+                    if tac > max_tac {
+                        max_tac = tac;
+                    }
+                }
+            }
+        }
+
+        let (cyan_pct, magenta_pct, yellow_pct, black_pct, total_ink_pct) = if pixel_count > 0 {
+            let denom = pixel_count as f64 * 255.0;
+            let c = (c_sum as f64 / denom * 100.0) as f32;
+            let m = (m_sum as f64 / denom * 100.0) as f32;
+            let y_val = (y_sum as f64 / denom * 100.0) as f32;
+            let k = (k_sum as f64 / denom * 100.0) as f32;
+            let total = ((c_sum + m_sum + y_sum + k_sum) as f64 / denom * 100.0) as f32;
+            (c, m, y_val, k, total)
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+        let max_pixel_tac_pct = (f64::from(max_tac) / 255.0 * 100.0) as f32;
+
+        report.push(PageInkCoverage {
+            page: page_index,
+            cyan_pct,
+            magenta_pct,
+            yellow_pct,
+            black_pct,
+            total_ink_pct,
+            max_pixel_tac_pct,
+        });
     }
     Ok(report)
 }
@@ -838,7 +955,7 @@ pub(crate) fn compute_ink_report(
 /// Returns [`CliError::Io`] or [`CliError::Json`] if writing to `io.stdout` fails.
 pub(crate) fn write_ink_report(
     io: &mut RunIo<'_>,
-    coverages: &[InkCoverage],
+    coverages: &[PageInkCoverage],
     json_mode: bool,
 ) -> CliResult<()> {
     if json_mode {

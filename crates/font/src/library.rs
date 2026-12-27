@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::shape::script_of;
 use crate::system::SystemFonts;
@@ -75,7 +75,7 @@ pub struct FontLibrary {
     assets: Option<Box<dyn AssetSource>>,
     loaded: Mutex<HashMap<String, Option<Font>>>,
     choices: Mutex<HashMap<Choice, Option<Font>>>,
-    system: Option<Mutex<SystemFonts>>,
+    system: Option<OnceLock<Mutex<SystemFonts>>>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -114,10 +114,11 @@ impl FontLibrary {
 
     /// Also searches the fonts installed on this computer.
     ///
-    /// Pages may then look different on another computer.
+    /// System font directories are scanned lazily only if a lookup misses added, asset, and
+    /// bundled standard fonts. Pages may then look different on another computer.
     #[must_use]
     pub fn with_system_fonts(mut self) -> Self {
-        self.system = Some(Mutex::new(SystemFonts::new()));
+        self.system = Some(OnceLock::new());
         self
     }
 
@@ -169,8 +170,8 @@ impl FontLibrary {
             })
             .min_by_key(|font| query.distance(font))
             .or_else(|| self.asset(name))
-            .or_else(|| self.system_font(|system| system.by_family(&[name, family], &query)))
             .or_else(|| self.standard14(name))
+            .or_else(|| self.system_font(|system| system.by_family(&[name, family], &query)))
     }
 
     /// Returns a font that has a glyph for `character` and suits the text around it.
@@ -215,7 +216,8 @@ impl FontLibrary {
     }
 
     fn system_font(&self, search: impl FnOnce(&mut SystemFonts) -> Option<Font>) -> Option<Font> {
-        let system = self.system.as_ref()?;
+        let cell = self.system.as_ref()?;
+        let system = cell.get_or_init(|| Mutex::new(SystemFonts::new()));
         search(&mut system.lock().expect("lock poisoned"))
     }
 
@@ -742,5 +744,47 @@ mod tests {
                 "ZapfDingbats {ch:?} outline must not be empty"
             );
         }
+    }
+
+    #[test]
+    fn find_standard14_prefers_bundled_without_initializing_system_fonts() {
+        let library = FontLibrary::bundled().with_system_fonts();
+        assert!(
+            library
+                .system
+                .as_ref()
+                .expect("system fonts configured")
+                .get()
+                .is_none(),
+            "with_system_fonts must defer scanning OS font directories"
+        );
+        for name in [
+            "Helvetica",
+            "Times-Roman",
+            "Courier",
+            "Symbol",
+            "ZapfDingbats",
+        ] {
+            let found = library
+                .find(name, &FallbackQuery::default())
+                .unwrap_or_else(|| panic!("expected bundled {name}"));
+            let bundled = library
+                .standard14(name)
+                .unwrap_or_else(|| panic!("expected standard14 {name}"));
+            assert_eq!(
+                found.id(),
+                bundled.id(),
+                "{name} should resolve to bundled face"
+            );
+        }
+        assert!(
+            library
+                .system
+                .as_ref()
+                .expect("system fonts configured")
+                .get()
+                .is_none(),
+            "Standard-14 lookup must not initialize system fonts"
+        );
     }
 }

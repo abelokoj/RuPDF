@@ -67,6 +67,22 @@ fn shared(text: &str) -> Arc<str> {
     Arc::from(text)
 }
 
+/// Strips any `;RowSpan=...` or `;ColSpan=...` substrings from raw PDF structure tag names so
+/// untrusted tag names cannot inject span hints into downstream table extraction.
+fn sanitize_structure_name(raw: &str) -> String {
+    if !raw.contains(';') {
+        return raw.to_owned();
+    }
+    raw.split(';')
+        .filter(|part| {
+            let trimmed = part.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            !lower.starts_with("rowspan=") && !lower.starts_with("colspan=")
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 impl Tags {
     pub(super) fn new(file: &File) -> Self {
         let catalog = file.root();
@@ -189,14 +205,98 @@ impl Tags {
     }
 
     fn read_element(&self, file: &File, dict: &Dict, index: u32) -> Element {
-        let name = read::name(file, dict, "S").unwrap_or_else(|| Name::new(""));
+        let raw_name = read::name(file, dict, "S").unwrap_or_else(|| Name::new(""));
+        let role = self.role(file, dict, &raw_name);
+        let mut clean_name = sanitize_structure_name(&raw_name.to_text());
+        let is_table_cell = matches!(
+            role,
+            Some(StructureRole::TableHeader | StructureRole::TableData)
+        ) || matches!(clean_name.as_str(), "TH" | "TD");
+        if is_table_cell {
+            let (row_span, col_span) = self.table_cell_spans(file, dict);
+            if row_span > 1 || col_span > 1 {
+                clean_name.push_str(&format!(";RowSpan={row_span};ColSpan={col_span}"));
+            }
+        }
         Element {
-            role: self.role(file, dict, &name),
-            name: shared(&name.to_text()),
+            role,
+            name: shared(&clean_name),
             index,
             texts: descriptions(file, dict),
             language: read::text(file, dict, "Lang").map(Arc::from),
         }
+    }
+
+    /// Reads `/O /Table` `/RowSpan` and `/ColSpan` attributes from `/ClassMap` (`/C`) and direct
+    /// `/A` attributes on a `TH`/`TD` structure element, clamped to `1..=256`.
+    fn table_cell_spans(&self, file: &File, element: &Dict) -> (usize, usize) {
+        const MAX_TABLE_SPAN: usize = 256;
+        let mut row_span = 1_usize;
+        let mut col_span = 1_usize;
+
+        let apply_attr_dict = |attr: &Dict, row_span: &mut usize, col_span: &mut usize| {
+            if read::name(file, attr, "O").as_deref() != Some("Table") {
+                return;
+            }
+            if let Some(r) = file.get(attr, "RowSpan").as_int()
+                && r >= 1
+            {
+                *row_span = usize::try_from(r)
+                    .unwrap_or(MAX_TABLE_SPAN)
+                    .clamp(1, MAX_TABLE_SPAN);
+            }
+            if let Some(c) = file.get(attr, "ColSpan").as_int()
+                && c >= 1
+            {
+                *col_span = usize::try_from(c)
+                    .unwrap_or(MAX_TABLE_SPAN)
+                    .clamp(1, MAX_TABLE_SPAN);
+            }
+        };
+
+        let apply_attr_obj =
+            |obj: &Object, row_span: &mut usize, col_span: &mut usize| match file.resolve(obj) {
+                Object::Dict(d) => apply_attr_dict(&d, row_span, col_span),
+                Object::Array(items) => {
+                    for item in items.iter() {
+                        if let Object::Dict(d) = file.resolve(item) {
+                            apply_attr_dict(&d, row_span, col_span);
+                        }
+                    }
+                }
+                _ => {}
+            };
+
+        // 1. `/C` class references resolved via `/StructTreeRoot /ClassMap`.
+        if let Some(root) = self.root.as_dict()
+            && let Object::Dict(class_map) = file.get(root, "ClassMap")
+            && let Some(c_obj) = element.get("C")
+        {
+            match file.resolve(c_obj) {
+                Object::Name(class_name) => {
+                    if let Some(mapped) = class_map.get_bytes(class_name.as_bytes()) {
+                        apply_attr_obj(mapped, &mut row_span, &mut col_span);
+                    }
+                }
+                Object::Array(items) => {
+                    for item in items.iter() {
+                        if let Object::Name(class_name) = file.resolve(item)
+                            && let Some(mapped) = class_map.get_bytes(class_name.as_bytes())
+                        {
+                            apply_attr_obj(mapped, &mut row_span, &mut col_span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Direct `/A` attributes override `/C` class attributes.
+        if let Some(a_obj) = element.get("A") {
+            apply_attr_obj(a_obj, &mut row_span, &mut col_span);
+        }
+
+        (row_span, col_span)
     }
 
     /// Finds the standard role of a structure type through the role maps.

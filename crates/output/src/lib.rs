@@ -46,6 +46,7 @@ pub use error::OutputError;
 pub use exact_html::{
     ChunkBBox, ChunkBoundary, ChunkOptions, DocumentChunk, ExactHtmlOptions, PageShadowMode,
     TableLayoutMode, extract_rag_chunks, write_chunks_json, write_exact_html,
+    write_exact_html_with_display_lists,
 };
 pub use format::OutputFormat;
 pub use hocr_alto::{write_alto_v4, write_bbox_layout_xhtml, write_hocr, write_tsv_words};

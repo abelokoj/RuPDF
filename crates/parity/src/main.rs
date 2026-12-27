@@ -43,7 +43,8 @@ const USAGE: &str = "usage:
   rupdf-parity corpus make                      create the generated corpus files
   rupdf-parity ci-report [--dpi N] [--out-dir DIR]
                                                 run live differential parity and qpdf validation
-  rupdf-parity ci-bench [--out-dir DIR]         benchmark RuPDF against reference programs in CI
+  rupdf-parity ci-bench [--out-dir DIR] [--runs N] [--max-median-ratio FLOAT]
+                                                benchmark RuPDF against reference programs in CI
   rupdf-parity fuzz-smoke [--iterations N]      run deterministic bounded multi-parser fuzz smoke
   rupdf-parity score-known-text [--out-dir DIR] evaluate Gate 6 accuracy across 200 known-text docs
   rupdf-parity soak [--count N] [--out-dir DIR] run stratified multi-format stability soak suite

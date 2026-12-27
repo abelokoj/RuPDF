@@ -22,8 +22,10 @@ rupdf-codec.workspace = true
 rupdf-color.workspace = true
 rupdf-core.workspace = true
 rupdf-display.workspace = true
+rupdf-ocr.workspace = true
 rupdf-output.workspace = true
 rupdf-pdf.workspace = true
+rupdf-reflow.workspace = true
 rupdf-render.workspace = true
 rupdf-stext.workspace = true
 serde = { version = "1", features = ["derive"] }

@@ -231,8 +231,12 @@ public sealed class RuPdfTests
         using var grayPix = pix.Convert(gray);
         Assert.Equal(1, grayPix.Channels);
 
-        using var ocr = OcrEngine.BuiltinLatin();
+        using var ocr = OcrEngine.TemplateLatin();
         Assert.Contains("rupdf", ocr.Name);
+
+        var ocrMissing = Assert.Throws<RuPdfException>(() =>
+            OcrEngine.FromDirectory(Path.Combine(Path.GetTempPath(), "rupdf_missing_ocr_models_dir")));
+        Assert.Equal(ErrorCode.Ocr, ocrMissing.Code);
 
         using var token = new CancelToken();
         token.Cancel();
@@ -240,5 +244,86 @@ public sealed class RuPdfTests
         var ex = Assert.Throws<RuPdfException>(() =>
             Document.OpenBytes(SamplePdf, "cancelled.pdf", new OpenOptions { Cancel = token }));
         Assert.Equal(ErrorCode.Cancelled, ex.Code);
+    }
+
+    private const string SelfSignedTestP12Base64 =
+        "MIIEPgIBAzCCA+gGCSqGSIb3DQEHAaCCA9kEggPVMIID0TCCASgGCSqGSIb3DQEHAaCCARkEggEVMIIBETCCAQ0GCyqGSIb3DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQcUrVD8SjqmvjX7/lDX4SaSxskqgICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPpwnV+pG6C7JySXjLMOBwYEUKBwqoxQj4JTazfh0SbPHqmjSpG8xJMppScM6lfP+LYaHasqWZZXS4rEqv1nZwgZ2dxOd55SmMzqbv1Cj+osWjlodvYqMa4BoSHKllyGCWGwMT4wGQYJKoZIhvcNAQkUMQweCgByAHUAcABkAGYwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5ODMzNzI5ODU1MDCCAqEGCSqGSIb3DQEHBqCCApIwggKOAgEAMIIChwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSdkfUW7N5qW3SEMjUqP534PUVq6gICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEIpqANpda77MY5Pfcx7A5ZqAggIQ+wjDVBYHQqiqH32h9peUcGTo/v6NATa7/NnnsFbfS6MDf/NMTBivnFkH7Id+0BrPQSmgcvTZVSfkftndO2KQawotJEjS35wSOH+odBJ4onnuySHEaPVwGSB0FhczD/Yn2snVkWKTw8BqEp9UctA8I2iTBmgQLXlLBc6+WGKhNngLYBoBBl0LnPU7R0noLUhRvMQxRBePvgw3ybd5Hr/xx16MKfmUztxSW0zYJ7gglpdApWCc/zbd4bcgW9kWaUXPD6atMclvB3ywneUSGTF8CiE2Xhx7y9z7Xl5fj0oEU0rtTLmBsuokw8L8Cpw3Sm+sbw8H+1TWZg212ek1fhV38YJmIcUDwe0HbwCojKEuMjfd5NGkvY2Qlj9knXKxc/WPRKfUUyIElfKgGALdLgkSrluGUW/OblfuH+YGnE6iEGCnIH+mRPhlAHOQBRwUDTq+7I8IyE1B8pNXAkXscJodsN1GESZzjUSVl9M1yJyiJUP6qpTLZbbizRB92rONvNXwkCnNJB+Khegs7MhE5Gqh7T0GYa2ATTcK0yyG5mbbMpQa4efJ0REDWrUcH8Vi3CtgIqWOcHXapA2ZxRNAYmoIta5ouIgCIbkhcPCoo7fwIRr9SDY1+H4nTNwH3DgSZ46dr+tAZ27slE6Y4d6L/GsPdlYR+M9N+KH66fcqK/szZpM4HGQAP3s94gpJXF12PU+lME0wMTANBglghkgBZQMEAgEFAAQgpFi+m0UUdJFag66AkRtU6o4EOMFu0xD8P3vq2AhjExYEFBk1Bx7nXiHgbPsOEHwiefhV8zd5AgInEA==";
+
+    [Fact]
+    public void EncryptedSaveUnknownOptionRejectionRearrangePagesAndHonestSignatures()
+    {
+        using var pdf = new PdfDocument();
+        pdf.InsertBlankPage(0, 100f, 100f);
+        pdf.InsertBlankPage(1, 200f, 100f);
+        pdf.InsertBlankPage(2, 300f, 100f);
+
+        // RearrangePages reverses and duplicates pages.
+        pdf.RearrangePages(new[] { 2, 0, 2 });
+        Assert.Equal(3, pdf.PageCount);
+        using (var rearrangedDoc = pdf.ToDocument())
+        {
+            using var p0 = rearrangedDoc.LoadPage(0);
+            using var p1 = rearrangedDoc.LoadPage(1);
+            using var p2 = rearrangedDoc.LoadPage(2);
+            Assert.Equal(300f, p0.Bounds.Width, 1);
+            Assert.Equal(100f, p1.Bounds.Width, 1);
+            Assert.Equal(300f, p2.Bounds.Width, 1);
+        }
+
+        // Unknown save options and unknown encryption algorithms must be rejected.
+        var badOpt = Assert.Throws<RuPdfException>(() => pdf.SaveToBytesWithOptions("bogus-option=yes"));
+        Assert.Equal(ErrorCode.InvalidArgument, badOpt.Code);
+        var badAlgo = Assert.Throws<RuPdfException>(() => pdf.SaveToBytesWithOptions("encrypt=rot13,user-password=pw"));
+        Assert.Equal(ErrorCode.InvalidArgument, badAlgo.Code);
+
+        // AES-256 encrypted save requires password on reopen and decrypt removes protection.
+        byte[] encrypted = pdf.SaveToBytesWithOptions("encrypt=aes-256,user-password=secret,owner-password=owner");
+        using (var locked = Document.OpenBytes(encrypted, "encrypted.pdf"))
+        {
+            Assert.True(locked.NeedsPassword);
+            Assert.False(locked.Authenticate("wrong"));
+            Assert.True(locked.Authenticate("secret"));
+            Assert.False(locked.NeedsPassword);
+            Assert.Equal(3, locked.PageCount);
+
+            using var unlockedPdf = PdfDocument.FromDocument(locked);
+            byte[] decrypted = unlockedPdf.SaveToBytesWithOptions("decrypt");
+            using var reopenedOpen = Document.OpenBytes(decrypted, "open.pdf");
+            Assert.False(reopenedOpen.NeedsPassword);
+        }
+
+        // Self-signed signature must report CryptoValid=true, ChainTrusted=false, IsValid=false.
+        byte[] p12 = Convert.FromBase64String(SelfSignedTestP12Base64);
+        using var signPdf = new PdfDocument();
+        signPdf.InsertBlankPage(0, 200f, 100f);
+        signPdf.SignPkcs12(p12, "testpw", "Sig1", "Testing", "Lab");
+
+        using (var sigReport = signPdf.VerifySignatures())
+        {
+            Assert.Equal(1, sigReport.Count);
+            var entry = sigReport.Entries()[0];
+            Assert.Equal("Sig1", entry.FieldName);
+            Assert.True(entry.CryptoValid);
+            Assert.True(entry.Intact);
+            Assert.False(entry.ChainTrusted);
+            Assert.False(entry.IsValid);
+        }
+
+        string sigJson = signPdf.VerifySignaturesJson();
+        Assert.Contains("\"crypto_valid\":true", sigJson);
+        Assert.Contains("\"chain_trusted\":false", sigJson);
+        Assert.Contains("\"intact\":true", sigJson);
+        Assert.Contains("\"is_valid\":false", sigJson);
+
+        // Tampering with signed content by appending a disallowed page must keep IsValid=false and mark Intact=false.
+        signPdf.InsertBlankPage(1, 200f, 100f);
+        byte[] tamperedBytes = signPdf.SaveToBytesWithOptions("incremental");
+        using var tamperedDoc = Document.OpenBytes(tamperedBytes, "tampered.pdf");
+        using var tamperedPdf = PdfDocument.FromDocument(tamperedDoc);
+        using var tamperedReport = tamperedPdf.VerifySignatures();
+        Assert.Equal(1, tamperedReport.Count);
+        var tamperedEntry = tamperedReport.Entries()[0];
+        Assert.False(tamperedEntry.IsValid);
+        Assert.False(tamperedEntry.Intact);
     }
 }

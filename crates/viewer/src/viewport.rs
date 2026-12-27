@@ -137,12 +137,13 @@ impl Rotation {
     pub fn page_to_pixel_matrix(self, page_bounds: Rect, scale: f32) -> Matrix {
         let base = Matrix::scale(scale, scale);
         let deg = self.degrees();
-        if deg == 0.0 {
-            return base;
-        }
-        let rotated = base.concat(Matrix::rotate(deg));
+        let rotated = if deg == 0.0 {
+            base
+        } else {
+            base.concat(Matrix::rotate(deg))
+        };
         let rect = rotated.transform_rect(page_bounds);
-        if rect.is_valid() && !rect.is_infinite() {
+        if rect.is_valid() && !rect.is_infinite() && (rect.x0 != 0.0 || rect.y0 != 0.0) {
             rotated.concat(Matrix::translate(-rect.x0, -rect.y0))
         } else {
             rotated
@@ -290,6 +291,8 @@ impl PagePlacement {
 pub struct Viewport {
     /// Per-page sizes in points `(width, height)`.
     page_sizes: Vec<(f32, f32)>,
+    /// Optional per-page cropped content bounds in page-space points (when `MarginAutoCrop` is on).
+    page_crops: Vec<Option<Rect>>,
     /// Visible canvas area width in pixels.
     viewport_width: f32,
     /// Visible canvas area height in pixels.
@@ -330,8 +333,10 @@ impl Viewport {
         initial_dpi: f32,
     ) -> Self {
         let dpi = initial_dpi.clamp(MIN_DPI, MAX_DPI);
+        let page_crops = vec![None; page_sizes.len()];
         Self {
             page_sizes,
+            page_crops,
             viewport_width: viewport_width.max(1.0),
             viewport_height: viewport_height.max(1.0),
             current_page: 0,
@@ -351,6 +356,7 @@ impl Viewport {
 
     /// Replaces the page size table (e.g. after reflow or page edit), clamping `current_page`.
     pub fn set_page_sizes(&mut self, page_sizes: Vec<(f32, f32)>) {
+        self.page_crops = vec![None; page_sizes.len()];
         self.page_sizes = page_sizes;
         if self.page_sizes.is_empty() {
             self.current_page = 0;
@@ -359,6 +365,41 @@ impl Viewport {
         }
         self.recompute_fit_immediate();
         self.clamp_scroll();
+    }
+
+    /// Sets or clears the automatic margin-crop bounds (in page-space points) for `page`.
+    pub fn set_page_crop(&mut self, page: usize, crop: Option<Rect>) {
+        if self.page_crops.len() < self.page_sizes.len() {
+            self.page_crops.resize(self.page_sizes.len(), None);
+        }
+        if let Some(slot) = self.page_crops.get_mut(page) {
+            *slot = crop.filter(|r| r.is_valid() && !r.is_empty());
+            self.recompute_fit_immediate();
+            self.clamp_scroll();
+        }
+    }
+
+    /// Returns the active cropped page bounds for `page`, if margin auto-crop has been applied.
+    #[must_use]
+    pub fn page_crop(&self, page: usize) -> Option<Rect> {
+        self.page_crops.get(page).copied().flatten()
+    }
+
+    /// Clears all per-page margin-crop overrides and restores full page bounds.
+    pub fn clear_page_crops(&mut self) {
+        for slot in &mut self.page_crops {
+            *slot = None;
+        }
+        self.recompute_fit_immediate();
+        self.clamp_scroll();
+    }
+
+    fn effective_page_bounds(&self, page: usize) -> Rect {
+        if let Some(crop) = self.page_crops.get(page).copied().flatten() {
+            return crop;
+        }
+        let (pw, ph) = self.page_sizes.get(page).copied().unwrap_or((612.0, 792.0));
+        Rect::new(0.0, 0.0, pw, ph)
     }
 
     /// Updates the viewport canvas pixel dimensions and re-applies any active [`FitMode`].
@@ -763,12 +804,8 @@ impl Viewport {
     /// Computes the ideal desktop window size to tightly wrap the current rendered page (`w` key).
     #[must_use]
     pub fn shrinkwrap_size(&self, chrome_width: u32, chrome_height: u32) -> (u32, u32) {
-        let (pw, ph) = self
-            .page_sizes
-            .get(self.current_page)
-            .copied()
-            .unwrap_or((612.0, 792.0));
-        let (rw, rh) = self.rotation.rotated_size(pw, ph);
+        let bounds = self.effective_page_bounds(self.current_page);
+        let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
         let scale = self.target_dpi / DEFAULT_DPI;
         let width = (rw * scale).ceil().clamp(240.0, 3840.0) as u32 + chrome_width;
         let height = (rh * scale).ceil().clamp(240.0, 2160.0) as u32 + chrome_height;
@@ -821,8 +858,11 @@ impl Viewport {
     }
 
     fn compute_fit_dpi(&self, mode: FitMode) -> Option<f32> {
-        let (pw, ph) = self.page_sizes.get(self.current_page).copied()?;
-        let (rw, rh) = self.rotation.rotated_size(pw, ph);
+        if self.current_page >= self.page_sizes.len() {
+            return None;
+        }
+        let bounds = self.effective_page_bounds(self.current_page);
+        let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
         let spread_multiplier = match self.view_mode {
             ViewMode::Facing => 2.0,
             ViewMode::Book if self.current_page > 0 => 2.0,
@@ -858,14 +898,15 @@ impl Viewport {
             ViewMode::Continuous => {
                 let mut out = Vec::with_capacity(total);
                 let mut y = PAGE_GAP_PX;
-                for (index, &(pw, ph)) in self.page_sizes.iter().enumerate() {
-                    let (rw, rh) = self.rotation.rotated_size(pw, ph);
+                for index in 0..total {
+                    let bounds = self.effective_page_bounds(index);
+                    let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
                     let w = rw * scale;
                     let h = rh * scale;
                     let x0 = ((self.viewport_width - w) * 0.5).max(PAGE_GAP_PX);
                     out.push(PagePlacement {
                         page: index,
-                        page_bounds: Rect::new(0.0, 0.0, pw, ph),
+                        page_bounds: bounds,
                         canvas_rect: Rect::new(x0, y, x0 + w, y + h),
                         scale,
                         rotation: self.rotation,
@@ -876,15 +917,15 @@ impl Viewport {
             }
             ViewMode::Single => {
                 let page = self.current_page.min(total - 1);
-                let (pw, ph) = self.page_sizes[page];
-                let (rw, rh) = self.rotation.rotated_size(pw, ph);
+                let bounds = self.effective_page_bounds(page);
+                let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
                 let w = rw * scale;
                 let h = rh * scale;
                 let x0 = ((self.viewport_width - w) * 0.5).max(PAGE_GAP_PX);
                 let y0 = ((self.viewport_height - h) * 0.5).max(PAGE_GAP_PX);
                 vec![PagePlacement {
                     page,
-                    page_bounds: Rect::new(0.0, 0.0, pw, ph),
+                    page_bounds: bounds,
                     canvas_rect: Rect::new(x0, y0, x0 + w, y0 + h),
                     scale,
                     rotation: self.rotation,
@@ -895,21 +936,21 @@ impl Viewport {
                 let mut widths = Vec::with_capacity(spread.len());
                 let mut max_h = 0.0_f32;
                 for &idx in &spread {
-                    let (pw, ph) = self.page_sizes[idx];
-                    let (rw, rh) = self.rotation.rotated_size(pw, ph);
-                    widths.push((idx, pw, ph, rw * scale, rh * scale));
+                    let bounds = self.effective_page_bounds(idx);
+                    let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
+                    widths.push((idx, bounds, rw * scale, rh * scale));
                     max_h = max_h.max(rh * scale);
                 }
-                let total_w: f32 = widths.iter().map(|t| t.3).sum::<f32>()
+                let total_w: f32 = widths.iter().map(|t| t.2).sum::<f32>()
                     + PAGE_GAP_PX * (widths.len().saturating_sub(1) as f32);
                 let mut x = ((self.viewport_width - total_w) * 0.5).max(PAGE_GAP_PX);
                 let y_base = ((self.viewport_height - max_h) * 0.5).max(PAGE_GAP_PX);
                 let mut out = Vec::with_capacity(widths.len());
-                for (idx, pw, ph, w, h) in widths {
+                for (idx, bounds, w, h) in widths {
                     let y0 = y_base + (max_h - h) * 0.5;
                     out.push(PagePlacement {
                         page: idx,
-                        page_bounds: Rect::new(0.0, 0.0, pw, ph),
+                        page_bounds: bounds,
                         canvas_rect: Rect::new(x, y0, x + w, y0 + h),
                         scale,
                         rotation: self.rotation,

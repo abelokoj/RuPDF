@@ -10,7 +10,7 @@
 //! - **Library-level progressive byte-range loader (`E-90`):** [`ProgressiveOutcome`] and
 //!   [`ProgressivePdfLoader`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -20,8 +20,7 @@ use pbkdf2::pbkdf2_hmac;
 use rsa::traits::PublicKeyParts;
 use rsa::{BoxedUint, Generate, PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
 use rupdf_codec::crypto::{
-    Padding, aes_cbc_decrypt, aes_cbc_encrypt, aes256_gcm_decrypt, aes256_gcm_encrypt,
-    constant_time_eq, random_bytes, sha256,
+    Padding, aes_cbc_decrypt, aes_cbc_encrypt, constant_time_eq, random_bytes, sha256,
 };
 use rupdf_codec::encode_flate;
 use rupdf_core::{Diagnostics, Limits};
@@ -33,7 +32,7 @@ use super::error::SyntaxError;
 use super::file::{File, OpenOptions};
 use super::filespec::FileSpec;
 use super::object::{Dict, Name, ObjRef, Object, Stream};
-use super::parser::parse_indirect;
+use super::parser::{Parser, parse_indirect};
 use super::serialize::{Style, write_dict, write_object};
 use super::string::PdfString;
 use super::trees::{read_name_tree, write_name_tree};
@@ -120,12 +119,13 @@ pub fn compute_pdf_mac(
     Ok(out)
 }
 
-/// Embeds an `ISO/TS 32004` `/MAC` entry into `pdf_bytes` at `location` and returns the updated
-/// `PDF` bytes together with [`PdfMacInfo`].
+/// Embeds an `ISO/TS 32004` `/MAC` entry encoded as DER CMS `AuthenticatedData` (RFC 5652
+/// Section 9, `id-ct-authData` with `id-hmacWithSHA256`) into `pdf_bytes` at `location` and
+/// returns the updated `PDF` bytes together with [`PdfMacInfo`].
 ///
 /// Works on both unencrypted and encrypted `PDF` byte buffers by appending a valid incremental
-/// update when no `/MAC` placeholder is already present, then patching the 64-character hex value
-/// in place without disturbing cross-reference offsets.
+/// update when no `/MAC` placeholder is already present, then patching the fixed-size DER hex
+/// token in place without disturbing cross-reference offsets.
 ///
 /// # Errors
 ///
@@ -137,10 +137,15 @@ pub fn embed_pdf_mac(
     location: MacLocation,
 ) -> Result<(Vec<u8>, PdfMacInfo), SyntaxError> {
     let mut out = pdf_bytes.to_vec();
+    let placeholder_der = encode_cms_authenticated_data(&[0u8; 32]);
+    let expected_hex_len = placeholder_der.len() * 2;
+    let expected_token_len = expected_hex_len + 2;
 
-    // Reuse an existing 32-byte hex placeholder if present at the requested location.
+    // Reuse an existing DER CMS AuthenticatedData hex placeholder if present at `location`.
     let existing = find_last_mac_token(&out).filter(|span| {
-        span.location == location && span.hex_len == 64 && span.token_end - span.token_start == 66
+        span.location == location
+            && span.hex_len == expected_hex_len
+            && span.token_end - span.token_start == expected_token_len
     });
 
     if existing.is_none() {
@@ -191,19 +196,20 @@ pub fn embed_pdf_mac(
             .as_dict()
             .cloned()
             .ok_or(SyntaxError::WrongObject("MAC target is not a dictionary"))?;
-        dict.set("MAC", PdfString::new_hex([0u8; 32]));
+        dict.set("MAC", PdfString::new_hex(&placeholder_der));
 
         append_incremental_dict_update(&mut out, target_ref, &dict, &loaded)?;
     }
 
     let mac = compute_pdf_mac(&out, key, location)?;
+    let cms_der = encode_cms_authenticated_data(&mac);
     let span = find_last_mac_token(&out).ok_or(SyntaxError::Damaged(
         "embedded /MAC token not found after write",
     ))?;
-    if span.token_end - span.token_start != 66 {
+    if span.token_end - span.token_start != cms_der.len() * 2 + 2 {
         return Err(SyntaxError::Damaged("unexpected /MAC hex token length"));
     }
-    let hex_upper = encode_hex_upper(&mac);
+    let hex_upper = encode_hex_upper(&cms_der);
     out[span.token_start + 1..span.token_end - 1].copy_from_slice(hex_upper.as_bytes());
 
     let info = PdfMacInfo {
@@ -215,16 +221,17 @@ pub fn embed_pdf_mac(
     Ok((out, info))
 }
 
-/// Verifies an embedded `ISO/TS 32004` `/MAC` integrity token in `pdf_bytes` against `key`.
+/// Verifies an embedded `ISO/TS 32004` `/MAC` integrity token (DER CMS `AuthenticatedData`, or
+/// legacy 32-byte raw HMAC hex) in `pdf_bytes` against `key`.
 ///
 /// # Errors
 ///
-/// Returns [`SyntaxError::Damaged`] if `pdf_bytes` has no valid 32-byte `/MAC` hex entry.
+/// Returns [`SyntaxError::Damaged`] if `pdf_bytes` has no valid `/MAC` hex entry.
 pub fn verify_pdf_mac(pdf_bytes: &[u8], key: &[u8; 32]) -> Result<PdfMacInfo, SyntaxError> {
     let span =
         find_last_mac_token(pdf_bytes).ok_or(SyntaxError::Damaged("PDF contains no /MAC entry"))?;
     let embedded_mac = span.decoded_32.ok_or(SyntaxError::Damaged(
-        "/MAC value is not a 32-byte hex string",
+        "/MAC value is not a valid CMS AuthenticatedData or 32-byte MAC token",
     ))?;
     let computed_mac = compute_pdf_mac(pdf_bytes, key, span.location)?;
     let valid = constant_time_eq(&embedded_mac, &computed_mac);
@@ -234,6 +241,73 @@ pub fn verify_pdf_mac(pdf_bytes: &[u8], key: &[u8; 32]) -> Result<PdfMacInfo, Sy
         computed_mac,
         valid,
     })
+}
+
+/// Encodes a 32-byte HMAC-SHA-256 tag as a fixed-size DER RFC 5652 CMS `ContentInfo` wrapping
+/// `AuthenticatedData` (`id-ct-authData`, `id-hmacWithSHA256`, detached `id-data`).
+fn encode_cms_authenticated_data(mac: &[u8; 32]) -> Vec<u8> {
+    let mac_alg = der_sequence(&[&der_oid(OID_HMAC_WITH_SHA256), &der_tlv(0x05, &[])]);
+    let encap_content = der_sequence(&[&der_oid(OID_DATA)]);
+    let recipient_infos = der_tlv(0x31, &[]);
+    let auth_data = der_sequence(&[
+        &der_integer(&[0]),
+        &recipient_infos,
+        &mac_alg,
+        &encap_content,
+        &der_tlv(0x04, mac),
+    ]);
+    der_sequence(&[&der_oid(OID_AUTH_DATA), &der_tlv(0xA0, &auth_data)])
+}
+
+/// Extracts the 32-byte HMAC-SHA-256 value from a DER CMS `AuthenticatedData` `ContentInfo`.
+fn decode_cms_authenticated_data(der: &[u8]) -> Option<[u8; 32]> {
+    let (content_info, rem) = der_parse(der)?;
+    if content_info.tag != 0x30 || !rem.is_empty() {
+        return None;
+    }
+    let (oid_elem, rest) = der_parse(content_info.content)?;
+    if oid_elem.tag != 0x06 || oid_elem.content != OID_AUTH_DATA {
+        return None;
+    }
+    let (ctx0, _) = der_parse(rest)?;
+    if ctx0.tag != 0xA0 {
+        return None;
+    }
+    let (auth_data, _) = der_parse(ctx0.content)?;
+    if auth_data.tag != 0x30 {
+        return None;
+    }
+    let mut cur = auth_data.content;
+    let (_version, next) = der_parse(cur)?;
+    cur = next;
+    let (_recipient_infos, next) = der_parse(cur)?;
+    cur = next;
+    let (mac_alg, next) = der_parse(cur)?;
+    cur = next;
+    let (mac_alg_oid, _) = der_parse(mac_alg.content)?;
+    if mac_alg_oid.tag != 0x06 || mac_alg_oid.content != OID_HMAC_WITH_SHA256 {
+        return None;
+    }
+    // Optional digestAlgorithm [1], then encapContentInfo (SEQUENCE), optional authAttrs [2],
+    // then mac (OCTET STRING).
+    let (elem, next) = der_parse(cur)?;
+    cur = if elem.tag == 0xA1 {
+        let (_encap, after_encap) = der_parse(next)?;
+        after_encap
+    } else {
+        next
+    };
+    let (elem, next) = der_parse(cur)?;
+    let mac_elem = if elem.tag == 0xA2 {
+        let (m, _) = der_parse(next)?;
+        m
+    } else {
+        elem
+    };
+    if mac_elem.tag != 0x04 {
+        return None;
+    }
+    <[u8; 32]>::try_from(mac_elem.content).ok()
 }
 
 struct MacTokenSpan {
@@ -284,9 +358,9 @@ fn find_last_mac_token(data: &[u8]) -> Option<MacTokenSpan> {
             continue;
         }
         let decoded = decode_hex_bytes(inner);
-        let decoded_32 = decoded
-            .as_deref()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+        let decoded_32 = decoded.as_deref().and_then(|bytes| {
+            decode_cms_authenticated_data(bytes).or_else(|| <[u8; 32]>::try_from(bytes).ok())
+        });
         let location = infer_mac_location(data, rel);
         return Some(MacTokenSpan {
             token_start: cursor,
@@ -742,14 +816,53 @@ pub fn decrypt_with_recipient_key(
 
     let fek = derive_pubsec_fek_raw(&seed, &recipient_cms_list, encrypt_metadata);
 
-    let mut decrypted_objects: BTreeMap<u32, (u16, Object, Option<Vec<u8>>)> = BTreeMap::new();
+    // Pre-decrypt any `/ObjStm` object streams so compressed indirect objects are recovered cleanly.
+    let mut objstm_objects: BTreeMap<u32, Object> = BTreeMap::new();
+    let mut objstm_numbers: BTreeSet<u32> = BTreeSet::new();
     for (&number, entry) in &loaded.entries {
         if number == encrypt_ref.number || entry.location == Location::Free {
+            continue;
+        }
+        let Location::Offset(_) = entry.location else {
+            continue;
+        };
+        let Some((obj, Some(stream_bytes))) = parse_object_from_xref(bytes, &loaded, number) else {
+            continue;
+        };
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        if !dict.is_type("ObjStm") {
+            continue;
+        }
+        objstm_numbers.insert(number);
+        let plain_stream = aes256_cbc_decrypt_with_iv(&fek, &stream_bytes)?;
+        let decoded = decode_objstm_bytes(dict, &plain_stream)?;
+        for (inner_num, inner_obj) in parse_objstm_entries(dict, &decoded) {
+            objstm_objects.insert(inner_num, inner_obj);
+        }
+    }
+
+    let mut decrypted_objects: BTreeMap<u32, (u16, Object, Option<Vec<u8>>)> = BTreeMap::new();
+    for (&number, entry) in &loaded.entries {
+        if number == encrypt_ref.number
+            || entry.location == Location::Free
+            || objstm_numbers.contains(&number)
+        {
+            continue;
+        }
+        if let Location::Compressed { .. } = entry.location {
+            if let Some(plain_obj) = objstm_objects.get(&number) {
+                decrypted_objects.insert(number, (0, plain_obj.clone(), None));
+            }
             continue;
         }
         let Some((obj, raw_stream)) = parse_object_from_xref(bytes, &loaded, number) else {
             continue;
         };
+        if obj.as_dict().is_some_and(|dict| dict.is_type("XRef")) {
+            continue;
+        }
 
         let is_plain_metadata =
             !encrypt_metadata && obj.as_dict().is_some_and(|dict| dict.is_type("Metadata"));
@@ -1172,7 +1285,6 @@ fn serialize_complete_pdf(
 // /EFF Deferred Attachment Authentication (ISO 32000-2 Clause 7.6.6) (E-61)
 // =========================================================================
 
-const EFF_MAGIC: &[u8; 4] = b"EFF1";
 const EFF_PBKDF2_ROUNDS: u32 = 100_000;
 
 /// Callback supplying credentials on demand when opening a crypt-filter protected attachment
@@ -1187,7 +1299,7 @@ pub trait AttachmentAuthHandler: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProtectedAttachmentOptions {
-    /// Crypt filter name referenced in `/DecodeParms` and `/EFF`.
+    /// Crypt filter name referenced in `/DecodeParms` and `/EFF` (defaults to `"StdCF"`).
     pub filter_name: String,
     /// Optional `MIME` media type (`/Subtype` on the embedded file stream).
     pub mime_type: Option<String>,
@@ -1198,7 +1310,7 @@ pub struct ProtectedAttachmentOptions {
 impl Default for ProtectedAttachmentOptions {
     fn default() -> Self {
         Self {
-            filter_name: "EFOpenCrypt".to_owned(),
+            filter_name: "StdCF".to_owned(),
             mime_type: None,
             description: None,
         }
@@ -1206,8 +1318,9 @@ impl Default for ProtectedAttachmentOptions {
 }
 
 /// Embeds `data` as an `/AuthEvent /EFOpen` crypt-filter protected attachment named `filename`
-/// using `PBKDF2-HMAC-SHA-256` + `AES-256-GCM`, leaving the rest of the document readable without
-/// prompting until [`read_protected_attachment`] opens this attachment.
+/// using standard `AES-256-CBC` (`/CFM /AESV3`, 16-byte IV prefix + PKCS#7 padding) stream
+/// encryption, leaving the rest of the document readable without prompting until
+/// [`read_protected_attachment`] opens this attachment.
 ///
 /// # Errors
 ///
@@ -1228,9 +1341,7 @@ pub fn attach_protected_file(
 
     let compressed = encode_flate(data, 6);
     let mut salt = [0u8; 16];
-    let mut nonce = [0u8; 12];
     random_bytes(&mut salt).map_err(|err| SyntaxError::Encryption(err.to_string()))?;
-    random_bytes(&mut nonce).map_err(|err| SyntaxError::Encryption(err.to_string()))?;
 
     let mut derived_key = [0u8; 32];
     pbkdf2_hmac::<Sha256>(
@@ -1240,15 +1351,9 @@ pub fn attach_protected_file(
         &mut derived_key,
     );
 
-    let aad = format!("{}:{}", options.filter_name, filename);
-    let ciphertext = aes256_gcm_encrypt(&derived_key, &nonce, aad.as_bytes(), &compressed)
-        .map_err(|err| SyntaxError::Encryption(err.to_string()))?;
-
-    let mut payload = Vec::with_capacity(4 + 16 + 12 + ciphertext.len());
-    payload.extend_from_slice(EFF_MAGIC);
-    payload.extend_from_slice(&salt);
-    payload.extend_from_slice(&nonce);
-    payload.extend_from_slice(&ciphertext);
+    // Standard PDF AESV3 stream payload: 16-byte random IV followed by AES-256-CBC-PKCS7 ciphertext.
+    let payload = aes256_cbc_encrypt_with_iv(&derived_key, &compressed)?;
+    let key_tag = compute_eff_key_tag(&derived_key, &options.filter_name, filename, &payload)?;
 
     let mut crypt_parms = Dict::new();
     crypt_parms.set("Type", Object::name("CryptFilterDecodeParms"));
@@ -1266,6 +1371,7 @@ pub fn attach_protected_file(
     ef_stream_dict.set("DecodeParms", vec![Object::from(crypt_parms), Object::Null]);
     let mut params = Dict::new();
     params.set("Size", data.len() as i64);
+    params.set("CheckSum", PdfString::new_hex(&key_tag));
     ef_stream_dict.set("Params", params);
 
     let mut edit = Edit::new(file);
@@ -1305,12 +1411,13 @@ pub fn attach_protected_file(
     let new_tree_ref = write_name_tree(&mut edit, entries);
     names_dict.set("EmbeddedFiles", new_tree_ref);
 
-    // Record /EFF crypt filter descriptor on catalog so deferred readers recognize AuthEvent /EFOpen.
+    // Record /EFF crypt filter descriptor (ISO 32000-2 /AESV3 with /AuthEvent /EFOpen).
     let mut cf_entry = Dict::new();
     cf_entry.set("Type", Object::name("CryptFilter"));
     cf_entry.set("CFM", Object::name("AESV3"));
     cf_entry.set("AuthEvent", Object::name("EFOpen"));
     cf_entry.set("Length", 32i64);
+    cf_entry.set("Salt", PdfString::new_hex(&salt));
 
     let mut eff_cf = file
         .get(&root, "EFF")
@@ -1393,31 +1500,53 @@ pub fn read_protected_attachment(
             .ok_or(SyntaxError::PasswordRequired)?;
 
         let raw = file.stream_raw(&stream);
-        if raw.len() < 4 + 16 + 12 + 16 || &raw[..4] != EFF_MAGIC {
+        if raw.len() < 32 {
             return Err(SyntaxError::Damaged(
-                "protected attachment stream has invalid EFF payload",
+                "protected attachment stream is shorter than AES-256-CBC IV + block",
             ));
         }
-        let salt = &raw[4..20];
-        let nonce: [u8; 12] = raw[20..32]
-            .try_into()
-            .map_err(|_| SyntaxError::Damaged("invalid EFF nonce"))?;
-        let ciphertext = &raw[32..];
+
+        let eff_dict = file
+            .get(&root, "EFF")
+            .as_dict()
+            .and_then(|eff| eff.get(&filter_name))
+            .and_then(|entry| file.resolve(entry).as_dict().cloned());
+        let salt = eff_dict
+            .as_ref()
+            .and_then(|d| {
+                file.get(d, "Salt")
+                    .as_string()
+                    .map(|s| s.as_bytes().to_vec())
+            })
+            .ok_or(SyntaxError::Damaged(
+                "protected attachment /EFF crypt filter lacks /Salt",
+            ))?;
 
         let mut derived_key = [0u8; 32];
         pbkdf2_hmac::<Sha256>(
             password.as_bytes(),
-            salt,
+            &salt,
             EFF_PBKDF2_ROUNDS,
             &mut derived_key,
         );
-        let aad = format!("{filter_name}:{filename}");
-        let decrypted = aes256_gcm_decrypt(&derived_key, &nonce, aad.as_bytes(), ciphertext)
-            .map_err(|_| SyntaxError::WrongPassword)?;
 
+        if let Some(params) = file.get(&stream.dict, "Params").as_dict()
+            && let Some(stored_tag) = file
+                .get(params, "CheckSum")
+                .as_string()
+                .map(|s| s.as_bytes().to_vec())
+            && stored_tag.len() == 32
+        {
+            let expected_tag = compute_eff_key_tag(&derived_key, &filter_name, filename, &raw)?;
+            if !constant_time_eq(&stored_tag, &expected_tag) {
+                return Err(SyntaxError::WrongPassword);
+            }
+        }
+
+        let decrypted = aes256_cbc_decrypt_with_iv(&derived_key, &raw)?;
         if has_flate {
             miniz_oxide::inflate::decompress_to_vec_zlib(&decrypted)
-                .map_err(|_| SyntaxError::Damaged("failed to decompress protected attachment"))
+                .map_err(|_| SyntaxError::WrongPassword)
         } else {
             Ok(decrypted)
         }
@@ -1425,6 +1554,89 @@ pub fn read_protected_attachment(
         let decoded = file.stream_bytes(&stream);
         Ok(decoded.data)
     }
+}
+
+fn compute_eff_key_tag(
+    key: &[u8; 32],
+    filter_name: &str,
+    filename: &str,
+    ciphertext: &[u8],
+) -> Result<[u8; 32], SyntaxError> {
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key)
+        .map_err(|_| SyntaxError::Encryption("failed to initialize EFF HMAC".into()))?;
+    mac.update(filter_name.as_bytes());
+    mac.update(b":");
+    mac.update(filename.as_bytes());
+    mac.update(b":");
+    mac.update(ciphertext);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&mac.finalize().into_bytes());
+    Ok(out)
+}
+
+fn decode_objstm_bytes(dict: &Dict, plain_stream: &[u8]) -> Result<Vec<u8>, SyntaxError> {
+    let filter_name = match dict.get("Filter") {
+        Some(Object::Name(n)) => Some(n.as_bytes()),
+        Some(Object::Array(items)) if items.len() == 1 => items[0].as_name().map(Name::as_bytes),
+        _ => None,
+    };
+    match filter_name {
+        None => Ok(plain_stream.to_vec()),
+        Some(b"FlateDecode" | b"Fl") => {
+            let decoded = rupdf_codec::decode(
+                plain_stream,
+                &rupdf_codec::Filter::Flate(rupdf_codec::Predictor::default()),
+                64 * 1024 * 1024,
+            );
+            if decoded.error.is_some() && decoded.data.is_empty() {
+                return Err(SyntaxError::Damaged("failed to decompress /ObjStm"));
+            }
+            Ok(decoded.data)
+        }
+        _ => Err(SyntaxError::UnsupportedEncryption(
+            "unsupported filter on encrypted /ObjStm".into(),
+        )),
+    }
+}
+
+fn parse_objstm_entries(dict: &Dict, decoded: &[u8]) -> Vec<(u32, Object)> {
+    let Some(n_i) = dict.get("N").and_then(Object::as_int) else {
+        return Vec::new();
+    };
+    let Some(first_i) = dict.get("First").and_then(Object::as_int) else {
+        return Vec::new();
+    };
+    let (Ok(count), Ok(first)) = (usize::try_from(n_i), usize::try_from(first_i)) else {
+        return Vec::new();
+    };
+    if first > decoded.len() {
+        return Vec::new();
+    }
+    let mut header_parser = Parser::new(&decoded[..first], 0, 32);
+    let mut pairs = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let Some(Object::Int(obj_num)) = header_parser.parse_object() else {
+            break;
+        };
+        let Some(Object::Int(rel_off)) = header_parser.parse_object() else {
+            break;
+        };
+        if let (Ok(num), Ok(off)) = (u32::try_from(obj_num), usize::try_from(rel_off)) {
+            pairs.push((num, off));
+        }
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for (num, rel_off) in pairs {
+        if let Some(pos) = first.checked_add(rel_off)
+            && pos < decoded.len()
+        {
+            let mut obj_parser = Parser::new(decoded, pos, 128);
+            if let Some(obj) = obj_parser.parse_object() {
+                out.push((num, obj));
+            }
+        }
+    }
+    out
 }
 
 fn detect_crypt_filter(file: &File, stream_dict: &Dict) -> Option<(String, bool)> {
@@ -1637,6 +1849,10 @@ const OID_MGF1: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08];
 const OID_SHA256_WITH_RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B];
 const OID_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01];
 const OID_ENVELOPED_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x03];
+const OID_AUTH_DATA: &[u8] = &[
+    0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x10, 0x01, 0x02,
+];
+const OID_HMAC_WITH_SHA256: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x02, 0x09];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_AES256_CBC: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2A];
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];

@@ -22,9 +22,9 @@ use rupdf_core::{
 };
 use rupdf_display::{
     Backdrop, BlendMode, BoundsDevice, ColorFunction, Device, DisplayList, Event, FillRule, Group,
-    Image, ImageKind, ImageRequest, ImageSource, ImageSourceError, LineCap, LineJoin, Mask,
-    MaskKind, Paint, Raster, RasterSamples, Shading, ShadingKind, StrokeStyle, StructureRole, Text,
-    TextFont, TextSpan, Tile,
+    Image, ImageKind, ImageRequest, ImageSource, ImageSourceError, Interpolation, LineCap,
+    LineJoin, Mask, MaskKind, Paint, Raster, RasterSamples, Shading, ShadingKind, StrokeStyle,
+    StructureRole, Text, TextFont, TextSpan, Tile,
 };
 use rupdf_font::{Font, FontLibrary, GlyphId, ShapeOptions, WritingMode, shape};
 use rupdf_render::{
@@ -40,7 +40,7 @@ use crate::convert::{
     usize_to_jint,
 };
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
-use crate::handles::{HandleEntry, NativeDeviceKind, global_handles};
+use crate::handles::{HandleEntry, NativeDeviceKind, global_anti_aliasing, global_handles};
 
 /// Static [`ImageSource`] backed by an already decoded [`Raster`].
 struct StaticRasterSource {
@@ -1217,6 +1217,20 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_fontShapeGlyphs<'local>(
 // Image & Shade
 // ---------------------------------------------------------------------------
 
+fn dpi_to_res(dpi: Option<(f32, f32)>) -> (i32, i32) {
+    let sanitize = |v: f32| -> i32 {
+        if v.is_finite() && v > 0.0 {
+            v.round() as i32
+        } else {
+            72
+        }
+    };
+    match dpi {
+        Some((x, y)) => (sanitize(x), sanitize(y)),
+        None => (72, 72),
+    }
+}
+
 /// Decodes an `Image` from encoded bytes (PNG, JPEG, WebP, TIFF, BMP, GIF, JP2, JXL, etc.).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_imageFromBytes<'local>(
@@ -1228,8 +1242,13 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_imageFromBytes<'local>(
         .with_env(|env| -> BindingResult<jlong> {
             let raw = read_bytes(env, &bytes, "bytes")?;
             let decoded = decode_image(&raw, &DecodeOptions::default())?;
+            let (x_res, y_res) = dpi_to_res(decoded.dpi);
             let img = image_from_image_data(&decoded)?;
-            Ok(global_handles().insert(HandleEntry::Image(Arc::new(img))))
+            Ok(global_handles().insert(HandleEntry::Image {
+                image: Arc::new(img),
+                x_res,
+                y_res,
+            }))
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -1246,8 +1265,13 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_imageOpenPath<'local>(
             let p = read_string(env, &path, "path")?;
             let raw = fs::read(p)?;
             let decoded = decode_image(&raw, &DecodeOptions::default())?;
+            let (x_res, y_res) = dpi_to_res(decoded.dpi);
             let img = image_from_image_data(&decoded)?;
-            Ok(global_handles().insert(HandleEntry::Image(Arc::new(img))))
+            Ok(global_handles().insert(HandleEntry::Image {
+                image: Arc::new(img),
+                x_res,
+                y_res,
+            }))
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -1283,14 +1307,19 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_imageFromPixmap<'local>(
         .with_env(|_env| -> BindingResult<jlong> {
             let pix = global_handles().pixmap(pixmap_handle)?;
             let guard = pix.lock().expect("pixmap lock poisoned");
+            let (x_res, y_res) = dpi_to_res(Some(guard.resolution()));
             let data = pixmap_to_image_data(&guard)?;
             let img = image_from_image_data(&data)?;
-            Ok(global_handles().insert(HandleEntry::Image(Arc::new(img))))
+            Ok(global_handles().insert(HandleEntry::Image {
+                image: Arc::new(img),
+                x_res,
+                y_res,
+            }))
         })
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Returns `[width, height, bitsPerComponent]` of an `Image`.
+/// Returns `[width, height, bitsPerComponent, xRes, yRes, interpolate]` of an `Image`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_imageMetrics<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1299,11 +1328,15 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_imageMetrics<'local>(
 ) -> JIntArray<'local> {
     unowned_env
         .with_env(|env| -> BindingResult<JIntArray<'local>> {
-            let img = global_handles().image(handle)?;
+            let (img, x_res, y_res) = global_handles().image_with_res(handle)?;
+            let interpolate = i32::from(img.interpolation() == Interpolation::Smooth);
             let metrics = [
                 i32::try_from(img.width()).unwrap_or(i32::MAX),
                 i32::try_from(img.height()).unwrap_or(i32::MAX),
                 i32::from(img.bits_per_component()),
+                x_res,
+                y_res,
+                interpolate,
             ];
             new_int_array(env, &metrics)
         })
@@ -1905,7 +1938,11 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_drawDeviceNew<'local>(
         .with_env(|_env| -> BindingResult<jlong> {
             let pix_arc = global_handles().pixmap(pixmap_handle)?;
             let snapshot = pix_arc.lock().expect("pixmap lock poisoned").clone();
-            let raster = RasterDevice::new(snapshot, RenderOptions::default())?;
+            let aa = global_anti_aliasing();
+            let mut opts = RenderOptions::default();
+            opts.anti_aliasing = aa;
+            opts.text_anti_aliasing = aa;
+            let raster = RasterDevice::new(snapshot, opts)?;
             let dev = NativeDeviceKind::Draw {
                 device: Some(raster),
                 target_pixmap: Some(pixmap_handle),

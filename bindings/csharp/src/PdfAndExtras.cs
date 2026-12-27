@@ -124,7 +124,17 @@ public sealed class FormField : Widget
 }
 
 /// <summary>One verified PDF digital signature entry.</summary>
-public sealed record SignatureEntry(string FieldName, string? SignerName, bool IsValid);
+/// <remarks>
+/// <see cref="IsValid"/> is <see langword="true"/> only when <see cref="CryptoValid"/>,
+/// <see cref="ChainTrusted"/>, and <see cref="Intact"/> are all <see langword="true"/>.
+/// </remarks>
+public sealed record SignatureEntry(
+    string FieldName,
+    string? SignerName,
+    bool IsValid,
+    bool CryptoValid = false,
+    bool ChainTrusted = false,
+    bool Intact = false);
 
 /// <summary>Verification report for all digital signatures in a PDF.</summary>
 public sealed class SignatureReport : IDisposable
@@ -146,7 +156,10 @@ public sealed class SignatureReport : IDisposable
             string field = NativeMarshaling.TakeString(NativeMethods.rupdf_signature_report_field_name(_handle.Raw, (nuint)i, out nint fErr), fErr);
             string? signer = NativeMarshaling.TakeOptionalString(NativeMethods.rupdf_signature_report_signer_name(_handle.Raw, (nuint)i, out nint sErr), sErr);
             bool valid = NativeMethods.rupdf_signature_report_is_valid(_handle.Raw, (nuint)i);
-            list.Add(new SignatureEntry(field, signer, valid));
+            bool cryptoValid = NativeMethods.rupdf_signature_report_crypto_valid(_handle.Raw, (nuint)i);
+            bool chainTrusted = NativeMethods.rupdf_signature_report_chain_trusted(_handle.Raw, (nuint)i);
+            bool intact = NativeMethods.rupdf_signature_report_intact(_handle.Raw, (nuint)i);
+            list.Add(new SignatureEntry(field, signer, valid, cryptoValid, chainTrusted, intact));
         }
         return list;
     }
@@ -218,6 +231,25 @@ public sealed class PdfDocument : IDisposable
     {
         int code = NativeMethods.rupdf_pdf_move_page(_handle.Raw, (nuint)fromIndex, (nuint)toIndex, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
+    }
+
+    /// <summary>Rearranges pages according to the 0-based page index sequence <paramref name="order"/>.</summary>
+    public unsafe void RearrangePages(ReadOnlySpan<int> order)
+    {
+        nuint[] indices = new nuint[order.Length];
+        for (int i = 0; i < order.Length; i++)
+        {
+            if (order[i] < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(order), "Page indices must be non-negative.");
+            }
+            indices[i] = (nuint)order[i];
+        }
+        fixed (nuint* ptr = indices)
+        {
+            int code = NativeMethods.rupdf_pdf_rearrange_pages(_handle.Raw, ptr, (nuint)indices.Length, out nint err);
+            NativeMarshaling.ThrowIfError(code, err);
+        }
     }
 
     /// <summary>Appends all pages of <paramref name="source"/> onto the end of this PDF.</summary>
@@ -647,6 +679,29 @@ public sealed class PdfDocument : IDisposable
         NativeMarshaling.ThrowIfError(code, err);
     }
 
+    /// <summary>
+    /// Serializes this PDF to a byte array using comma-separated <paramref name="options"/>
+    /// (including <c>encrypt=...</c>, <c>user-password=...</c>, <c>owner-password=...</c>,
+    /// <c>permissions=...</c>, and <c>decrypt</c>). Throws on any unrecognized option.
+    /// </summary>
+    public byte[] SaveToBytesWithOptions(string options)
+    {
+        int code = NativeMethods.rupdf_pdf_save_to_bytes_with_options(_handle.Raw, options, out nint data, out nuint len, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+        return NativeMarshaling.TakeBytes(data, len);
+    }
+
+    /// <summary>
+    /// Atomically saves this PDF to <paramref name="path"/> using comma-separated
+    /// <paramref name="options"/> (including encryption and password options). Throws on any
+    /// unrecognized option.
+    /// </summary>
+    public void SaveWithOptions(string path, string options)
+    {
+        int code = NativeMethods.rupdf_pdf_save_with_options(_handle.Raw, path, options, out nint err);
+        NativeMarshaling.ThrowIfError(code, err);
+    }
+
     /// <inheritdoc />
     public void Dispose() => _handle.Dispose();
 }
@@ -749,18 +804,44 @@ public sealed class OcrResult : IDisposable
     public void Dispose() => _handle.Dispose();
 }
 
-/// <summary>Pure-Rust OCR engine (built-in Latin template engine or local neural model store).</summary>
+/// <summary>Pure-Rust OCR engine (<c>OcrsEngine</c> from local <c>.rten</c> models or explicit template engine).</summary>
 public sealed class OcrEngine : IDisposable
 {
     private readonly SafeOcrEngineHandle _handle;
 
     private OcrEngine(nint raw) => _handle = new SafeOcrEngineHandle(raw);
 
-    /// <summary>Creates the zero-download built-in Latin/ASCII template OCR engine.</summary>
-    public static OcrEngine BuiltinLatin() => new(NativeMethods.rupdf_ocr_engine_new_builtin());
+    /// <summary>
+    /// Loads <c>OcrsEngine</c> from <paramref name="modelDirectory"/> (or the
+    /// <c>RUPDF_OCR_MODEL_DIR</c> environment variable when <see langword="null"/> or empty).
+    /// Throws <see cref="RuPdfException"/> (<see cref="ErrorCode.Ocr"/>) when models are missing.
+    /// </summary>
+    public static OcrEngine FromDirectory(string? modelDirectory = null, string language = "eng")
+    {
+        nint raw = NativeMethods.rupdf_ocr_engine_new_ocrs(modelDirectory, language, out nint err);
+        return new OcrEngine(NativeMarshaling.CheckPtr(raw, err));
+    }
 
-    /// <summary>Creates a neural OCR engine loading models from <paramref name="modelDirectory"/>.</summary>
-    public static OcrEngine Neural(string modelDirectory)
+    /// <summary>Loads <c>OcrsEngine</c> directly from in-memory <c>.rten</c> model buffers.</summary>
+    public static unsafe OcrEngine FromBytes(ReadOnlySpan<byte> detectionBytes, ReadOnlySpan<byte> recognitionBytes)
+    {
+        fixed (byte* detPtr = detectionBytes)
+        fixed (byte* recPtr = recognitionBytes)
+        {
+            nint raw = NativeMethods.rupdf_ocr_engine_new_ocrs_from_bytes(
+                detPtr, (nuint)detectionBytes.Length, recPtr, (nuint)recognitionBytes.Length, out nint err);
+            return new OcrEngine(NativeMarshaling.CheckPtr(raw, err));
+        }
+    }
+
+    /// <summary>Creates the explicit 40-glyph Latin/ASCII template OCR engine.</summary>
+    public static OcrEngine TemplateLatin() => new(NativeMethods.rupdf_ocr_engine_new_template());
+
+    /// <summary>Explicit alias for <see cref="TemplateLatin"/>.</summary>
+    public static OcrEngine BuiltinLatin() => TemplateLatin();
+
+    /// <summary>Creates a neural OCR engine loading <c>.rten</c> or local <c>Safetensors</c> models from <paramref name="modelDirectory"/>.</summary>
+    public static OcrEngine Neural(string? modelDirectory = null)
     {
         nint raw = NativeMethods.rupdf_ocr_engine_new_neural(modelDirectory, out nint err);
         return new OcrEngine(NativeMarshaling.CheckPtr(raw, err));

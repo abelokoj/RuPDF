@@ -4,10 +4,14 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use rupdf::Document;
 use rupdf_color::{ColorSpace, SeparationBehavior, Separations};
-use rupdf_core::{ColorRgba8, IntRect, Matrix, Rect};
+use rupdf_core::{CancelToken, ColorRgba8, IntRect, Matrix, Rect};
 use rupdf_display::{DisplayList, Event, ImageKind};
-use rupdf_render::{AntiAliasing, OverprintMode, Pixmap, Samples};
+use rupdf_render::{
+    AlphaChannel, AntiAliasing, Background, Depth, OverprintMode, Pixmap, RenderOptions, Renderer,
+    Samples, Splitting,
+};
 
 use crate::cli::{ColorFilterMode, DEFAULT_BLACK_TINT, DEFAULT_WHITE_TINT};
 
@@ -222,6 +226,59 @@ pub fn detect_content_crop_box(pixmap: &Pixmap, threshold: u8) -> IntRect {
         IntRect::new(min_x, min_y, max_x, max_y)
     } else {
         area
+    }
+}
+
+/// Computes the cropped page-space content bounds for `list` when `crop.enabled` is true.
+///
+/// Renders a fast low-resolution grayscale raster of `list`, runs [`MarginAutoCrop::crop_box`],
+/// and maps the resulting pixel rectangle back into page-space points clamped inside
+/// `page_bounds`. Returns `page_bounds` unchanged when disabled, blank, or on render error.
+#[must_use]
+pub fn compute_page_crop_rect(
+    document: &Document,
+    list: &DisplayList,
+    page_bounds: Rect,
+    crop: MarginAutoCrop,
+    cancel: &CancelToken,
+) -> Rect {
+    if !crop.enabled || !page_bounds.is_valid() || page_bounds.is_empty() {
+        return page_bounds;
+    }
+    let scale = 0.5_f32; // 36 DPI fast margin probe.
+    let w = (page_bounds.width() * scale).ceil().max(1.0) as i32;
+    let h = (page_bounds.height() * scale).ceil().max(1.0) as i32;
+    let transform = Matrix::scale(scale, scale).concat(Matrix::translate(
+        -page_bounds.x0 * scale,
+        -page_bounds.y0 * scale,
+    ));
+    let mut opts = RenderOptions::default();
+    opts.transform = transform;
+    opts.area = Some(IntRect::new(0, 0, w, h));
+    opts.space = ColorSpace::device_gray();
+    opts.depth = Depth::Eight;
+    opts.alpha = AlphaChannel::None;
+    opts.background = Background::Paper;
+    opts.anti_aliasing = AntiAliasing::Off;
+    opts.text_anti_aliasing = AntiAliasing::Off;
+    opts.splitting = Splitting::Whole;
+    opts.resolution = (36.0, 36.0);
+    opts.limits = document.limits();
+    opts.cancel = cancel.clone();
+    opts.diagnostics = document.diagnostics().clone();
+
+    let Ok(pixmap) = Renderer::new(opts).render(list) else {
+        return page_bounds;
+    };
+    let box_px = crop.crop_box(&pixmap);
+    let x0 = (page_bounds.x0 + box_px.x0 as f32 / scale).clamp(page_bounds.x0, page_bounds.x1);
+    let y0 = (page_bounds.y0 + box_px.y0 as f32 / scale).clamp(page_bounds.y0, page_bounds.y1);
+    let x1 = (page_bounds.x0 + box_px.x1 as f32 / scale).clamp(page_bounds.x0, page_bounds.x1);
+    let y1 = (page_bounds.y0 + box_px.y1 as f32 / scale).clamp(page_bounds.y0, page_bounds.y1);
+    if x1 - x0 >= 4.0 && y1 - y0 >= 4.0 {
+        Rect::new(x0, y0, x1, y1)
+    } else {
+        page_bounds
     }
 }
 

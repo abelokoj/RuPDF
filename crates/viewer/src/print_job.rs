@@ -4,8 +4,10 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rupdf::{Document, RenderConfig};
 use rupdf_color::ColorSpace;
@@ -499,40 +501,77 @@ struct SpoolJobBuffer {
 
 type CompletedSpoolJob = (String, Vec<u8>, Option<PathBuf>);
 
-/// Non-blocking OS print spooler preparing PWG Raster (`RaS2`) spool files and `CUPS`/`lp`
-/// command arguments without stalling the UI thread.
+/// Non-blocking OS print spooler preparing PWG Raster (`RaS2`) spool files and dispatching them
+/// to the system print queue (`lp`/`lpr` on Unix, `Start-Process -Verb Print` on Windows).
 #[derive(Debug)]
 pub struct SystemCommandSpooler {
     next_id: AtomicU64,
     spool_dir: Option<PathBuf>,
+    dispatch_to_os: bool,
+    command_override: Option<String>,
     in_flight: Mutex<HashMap<String, SpoolJobBuffer>>,
     last_completed: Mutex<Option<CompletedSpoolJob>>,
 }
 
 impl Default for SystemCommandSpooler {
     fn default() -> Self {
-        Self::in_memory_staging()
+        Self::system_default()
     }
 }
 
 impl SystemCommandSpooler {
-    /// Creates a spooler that prepares PWG Raster spool bytes in memory (no filesystem writes).
+    /// Creates a spooler that prepares PWG Raster spool bytes in memory (no filesystem writes or
+    /// OS print submission). Intended for headless staging and unit tests.
     #[must_use]
     pub fn in_memory_staging() -> Self {
         Self {
             next_id: AtomicU64::new(0),
             spool_dir: None,
+            dispatch_to_os: false,
+            command_override: None,
             in_flight: Mutex::new(HashMap::new()),
             last_completed: Mutex::new(None),
         }
     }
 
-    /// Creates a spooler that writes finished PWG Raster spool files into `spool_dir`.
+    /// Creates a spooler that writes finished PWG Raster spool files into `spool_dir` without
+    /// invoking an OS print command.
     #[must_use]
     pub fn with_spool_dir(spool_dir: impl Into<PathBuf>) -> Self {
         Self {
             next_id: AtomicU64::new(0),
             spool_dir: Some(spool_dir.into()),
+            dispatch_to_os: false,
+            command_override: None,
+            in_flight: Mutex::new(HashMap::new()),
+            last_completed: Mutex::new(None),
+        }
+    }
+
+    /// Creates a real OS print spooler that writes a unique spool file under
+    /// [`std::env::temp_dir`] and submits it to the platform print queue (`lp`/`lpr` on Unix,
+    /// `powershell` `Start-Process -Verb Print` on Windows).
+    #[must_use]
+    pub fn system_default() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            spool_dir: Some(std::env::temp_dir().join("rupdf-print-spool")),
+            dispatch_to_os: true,
+            command_override: None,
+            in_flight: Mutex::new(HashMap::new()),
+            last_completed: Mutex::new(None),
+        }
+    }
+
+    /// Creates an OS-dispatching spooler writing into `spool_dir` and invoking `command` with
+    /// [`Self::build_cups_args`] (useful for custom print commands and deterministic error tests).
+    #[must_use]
+    pub fn with_os_command(spool_dir: impl Into<PathBuf>, command: impl Into<String>) -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            spool_dir: Some(spool_dir.into()),
+            dispatch_to_os: true,
+            command_override: Some(command.into()),
             in_flight: Mutex::new(HashMap::new()),
             last_completed: Mutex::new(None),
         }
@@ -639,10 +678,26 @@ impl PrintSpooler for SystemCommandSpooler {
         let total = job.pwg_bytes.len();
         let written_path = if let Some(dir) = &self.spool_dir {
             fs::create_dir_all(dir)?;
-            let path = dir.join(format!("{job_id}.pwg"));
+            let filename = if self.dispatch_to_os {
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                format!("rupdf-{}-{nanos}-{job_id}.pwg", std::process::id())
+            } else {
+                format!("{job_id}.pwg")
+            };
+            let path = dir.join(filename);
             fs::write(&path, &job.pwg_bytes)?;
+            if self.dispatch_to_os {
+                dispatch_spool_file(&job.config, &path, self.command_override.as_deref())?;
+            }
             Some(path)
         } else {
+            if self.dispatch_to_os {
+                return Err(ViewerError::Platform(
+                    "print spool directory is not configured".to_owned(),
+                ));
+            }
             None
         };
         if let Ok(mut done) = self.last_completed.lock() {
@@ -655,6 +710,125 @@ impl PrintSpooler for SystemCommandSpooler {
         if let Ok(mut guard) = self.in_flight.lock() {
             guard.remove(job_id);
         }
+    }
+}
+
+fn dispatch_spool_file(
+    config: &PrintJobConfig,
+    spool_path: &Path,
+    command_override: Option<&str>,
+) -> Result<(), ViewerError> {
+    if let Some(program) = command_override {
+        let args = SystemCommandSpooler::build_cups_args(config, spool_path);
+        let output = Command::new(program).args(&args).output().map_err(|err| {
+            ViewerError::Platform(format!("print command `{program}` unavailable: {err}"))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            };
+            return Err(ViewerError::Platform(format!(
+                "print command `{program}` failed: {detail}"
+            )));
+        }
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        let args = SystemCommandSpooler::build_cups_args(config, spool_path);
+        match Command::new("lp").args(&args).output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                let detail = if stderr.is_empty() {
+                    format!("exit status {}", output.status)
+                } else {
+                    stderr
+                };
+                Err(ViewerError::Platform(format!(
+                    "lp could not submit print job: {detail}"
+                )))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut lpr_args = Vec::new();
+                if let Some(printer) = &config.printer_name
+                    && !printer.trim().is_empty()
+                {
+                    lpr_args.push("-P".to_owned());
+                    lpr_args.push(printer.trim().to_owned());
+                }
+                lpr_args.push("-#".to_owned());
+                lpr_args.push(config.copies.max(1).to_string());
+                lpr_args.push("--".to_owned());
+                lpr_args.push(spool_path.display().to_string());
+                let output = Command::new("lpr").args(&lpr_args).output().map_err(|e| {
+                    ViewerError::Platform(format!(
+                        "no OS print spooler available (`lp` and `lpr` not found): {e}"
+                    ))
+                })?;
+                if output.status.success() {
+                    Ok(())
+                } else {
+                    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                    let detail = if stderr.is_empty() {
+                        format!("exit status {}", output.status)
+                    } else {
+                        stderr
+                    };
+                    Err(ViewerError::Platform(format!(
+                        "lpr could not submit print job: {detail}"
+                    )))
+                }
+            }
+            Err(err) => Err(ViewerError::Platform(format!(
+                "failed to start `lp` print spooler: {err}"
+            ))),
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command"]);
+        if let Some(printer) = &config.printer_name
+            && !printer.trim().is_empty()
+        {
+            cmd.arg(
+                "Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb PrintTo -ArgumentList $env:RUPDF_PRINT_PRINTER -Wait",
+            );
+            cmd.env("RUPDF_PRINT_PRINTER", printer.trim());
+        } else {
+            cmd.arg("Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb Print -Wait");
+        }
+        cmd.env("RUPDF_PRINT_FILE", spool_path);
+        let output = cmd.output().map_err(|err| {
+            ViewerError::Platform(format!("Windows print spooler unavailable: {err}"))
+        })?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", output.status)
+            } else {
+                stderr
+            };
+            Err(ViewerError::Platform(format!(
+                "Windows print submission failed: {detail}"
+            )))
+        }
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (config, spool_path);
+        Err(ViewerError::Platform(
+            "no OS print spooler available on this platform".to_owned(),
+        ))
     }
 }
 
@@ -945,5 +1119,27 @@ mod tests {
         let args = SystemCommandSpooler::build_cups_args(&cfg, Path::new("job.pwg"));
         assert!(args.contains(&"OfficeLaser".to_owned()));
         assert!(args.contains(&"sides=two-sided-short-edge".to_owned()));
+    }
+
+    #[test]
+    fn system_command_spooler_reports_error_when_print_command_unavailable() {
+        let doc = sample_doc(1);
+        let spool_dir =
+            std::env::temp_dir().join(format!("rupdf-print-test-err-{}", std::process::id()));
+        let spooler = SystemCommandSpooler::with_os_command(
+            &spool_dir,
+            "rupdf_nonexistent_print_spooler_binary_xyz",
+        );
+        let mut cfg = PrintJobConfig::new("Unavailable Printer Test");
+        cfg.dpi = 72.0;
+
+        let err = execute_print_job(&doc, &cfg, &spooler, &CancelToken::new())
+            .expect_err("unavailable print command must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unavailable") || msg.contains("failed"),
+            "unexpected print error: {msg}"
+        );
+        let _ = fs::remove_dir_all(&spool_dir);
     }
 }

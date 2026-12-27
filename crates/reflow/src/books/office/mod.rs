@@ -25,8 +25,12 @@ pub(super) const MAX_DEPTH: usize = 64;
 pub(super) const MAX_ROWS: usize = 50_000;
 /// Maximum columns rendered per spreadsheet sheet.
 pub(super) const MAX_COLS: usize = 1_024;
-/// Maximum total cells rendered per spreadsheet sheet.
-pub(super) const MAX_CELLS: usize = 500_000;
+/// Maximum total cells rendered per spreadsheet sheet or table.
+pub(super) const MAX_CELLS: usize = 250_000;
+/// Maximum HTML bytes emitted per chapter across office readers (16 MiB).
+pub(super) const MAX_CHAPTER_HTML_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum merged-cell entries tracked per spreadsheet sheet.
+pub(super) const MAX_MERGED_CELLS: usize = 250_000;
 /// Maximum expanded repetition count for a single `ODS`/`ODT` repeat attribute.
 pub(super) const MAX_REPEATS: usize = 4_096;
 /// Maximum sheets read from one workbook.

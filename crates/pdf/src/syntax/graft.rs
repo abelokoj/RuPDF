@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::edit::Edit;
 use super::error::SyntaxError;
 use super::file::File;
-use super::object::{Dict, ObjRef, Object, Stream};
+use super::object::{Dict, Name, ObjRef, Object, Stream};
 use super::serialize::MAX_WRITE_DEPTH;
 use super::string::PdfString;
 use super::trees::{LabelRange, LabelStyle, read_name_tree, write_name_tree};
@@ -791,11 +791,13 @@ impl Graft {
             }
         }
 
+        let mut added_field_refs: Vec<ObjRef> = Vec::new();
         for incoming in incoming_roots {
             if let Some(fid) = incoming.as_reference() {
                 if !existing_root_nums.insert(fid.number) {
                     continue;
                 }
+                added_field_refs.push(fid);
                 let current_obj = edit.file().object(fid);
                 if let Some(d) = current_obj.as_dict()
                     && let Some(t_str) = edit.file().get(d, "T").as_string()
@@ -825,7 +827,9 @@ impl Graft {
         }
         target_form.set("Fields", target_fields);
 
-        // Merge /DR default resources dictionary without overwriting existing target entries.
+        // Merge /DR default resources dictionary, disambiguating colliding /Font names and
+        // rewriting affected /DA strings on incoming fields so neither document's font is lost.
+        let mut font_renames: Vec<(String, String)> = Vec::new();
         if let Some(src_dr) = self.source.get(src_form, "DR").as_dict() {
             let mut dr_waiting = Vec::new();
             let grafted_dr =
@@ -844,9 +848,27 @@ impl Graft {
                         .get_bytes(sub_key.as_bytes())
                         .and_then(|v| edit.file().resolve(v).as_dict().cloned())
                         .unwrap_or_default();
+                    let is_font_sub = *sub_key == "Font";
                     for (rk, rv) in src_sub.iter() {
                         if dst_sub.get_bytes(rk.as_bytes()).is_none() {
                             dst_sub.insert(rk.clone(), rv.clone());
+                        } else if is_font_sub {
+                            let existing_val = dst_sub.get_bytes(rk.as_bytes());
+                            if existing_val != Some(rv) {
+                                let orig = rk.to_text().into_owned();
+                                let mut suffix = 2_usize;
+                                let unique = loop {
+                                    let candidate = format!("{orig}_{suffix}");
+                                    if dst_sub.get(&candidate).is_none()
+                                        && src_sub.get(&candidate).is_none()
+                                    {
+                                        break candidate;
+                                    }
+                                    suffix += 1;
+                                };
+                                dst_sub.insert(Name::new(&unique), rv.clone());
+                                font_renames.push((orig, unique));
+                            }
                         }
                     }
                     target_dr.insert(sub_key.clone(), dst_sub.into());
@@ -859,13 +881,33 @@ impl Graft {
             }
         }
 
+        let src_form_da = self
+            .source
+            .get(src_form, "DA")
+            .as_string()
+            .map(PdfString::to_text);
+        if !font_renames.is_empty() {
+            rewrite_incoming_fields_da(
+                edit,
+                &added_field_refs,
+                &font_renames,
+                src_form_da.as_deref(),
+            );
+        }
+
         // Merge /DA and /Q when absent on target.
         if !target_form.contains_key("DA")
             && let Some(da) = src_form.get("DA")
         {
             let mut w = Vec::new();
-            let v = self.translate_merge(edit, plan, None, da, &mut w, 0);
+            let mut v = self.translate_merge(edit, plan, None, da, &mut w, 0);
             self.finish_merge(edit, plan, w);
+            if !font_renames.is_empty()
+                && let Some(da_str) = v.as_string().map(PdfString::to_text)
+                && let Some(rewritten) = rewrite_da_font_names(&da_str, &font_renames)
+            {
+                v = PdfString::from_text(&rewritten).into();
+            }
             target_form.set("DA", v);
         }
         if !target_form.contains_key("Q")
@@ -951,48 +993,70 @@ impl Graft {
             return;
         };
 
-        let merged_ocgs = merge_unique_ref_arrays(
-            snap.get(&target_ocp, "OCGs").as_array().unwrap_or_default(),
-            edit.file()
-                .get(&grafted_ocp, "OCGs")
-                .as_array()
-                .unwrap_or_default(),
-        );
+        let target_ocgs = snap
+            .get(&target_ocp, "OCGs")
+            .as_array()
+            .unwrap_or_default()
+            .to_vec();
+        let grafted_ocgs = edit
+            .file()
+            .get(&grafted_ocp, "OCGs")
+            .as_array()
+            .unwrap_or_default()
+            .to_vec();
+        let merged_ocgs = merge_unique_ref_arrays(&target_ocgs, &grafted_ocgs);
         target_ocp.set("OCGs", merged_ocgs);
 
-        if let Some(grafted_d) = edit.file().get(&grafted_ocp, "D").as_dict() {
-            let mut target_d = snap
-                .get(&target_ocp, "D")
-                .as_dict()
-                .cloned()
-                .unwrap_or_default();
-            if !target_d.contains_key("BaseState")
-                && let Some(bs) = grafted_d.get("BaseState")
-            {
-                target_d.set("BaseState", bs.clone());
+        let target_d_orig = snap
+            .get(&target_ocp, "D")
+            .as_dict()
+            .cloned()
+            .unwrap_or_default();
+        let grafted_d_opt = edit.file().get(&grafted_ocp, "D").as_dict().cloned();
+        if let Some(grafted_d) = grafted_d_opt {
+            // Never copy /BaseState from one document onto the other's layers; materialize every
+            // layer's effective visibility into explicit /ON and /OFF arrays instead.
+            let (target_on, target_off) =
+                effective_ocg_visibility(&snap, &target_ocgs, &target_d_orig);
+            let (grafted_on, grafted_off) =
+                effective_ocg_visibility(edit.file(), &grafted_ocgs, &grafted_d);
+
+            let merged_on = merge_unique_ref_arrays(&target_on, &grafted_on);
+            let merged_off = merge_unique_ref_arrays(&target_off, &grafted_off);
+
+            let mut target_d = target_d_orig.clone();
+            target_d.set("BaseState", Object::name("ON"));
+            if merged_on.is_empty() {
+                target_d.remove("ON");
+            } else {
+                target_d.set("ON", merged_on);
             }
-            for key in ["ON", "OFF", "Order"] {
-                let a = snap.get(&target_d, key);
-                let b = edit.file().get(grafted_d, key);
-                if a.as_array().is_some() || b.as_array().is_some() {
-                    let merged = merge_unique_ref_arrays(
-                        a.as_array().unwrap_or_default(),
-                        b.as_array().unwrap_or_default(),
-                    );
-                    if !merged.is_empty() {
-                        target_d.set(key, merged);
-                    }
+            if merged_off.is_empty() {
+                target_d.remove("OFF");
+            } else {
+                target_d.set("OFF", merged_off);
+            }
+
+            let order_a = snap.get(&target_d_orig, "Order");
+            let order_b = edit.file().get(&grafted_d, "Order");
+            if order_a.as_array().is_some() || order_b.as_array().is_some() {
+                let merged_order = merge_unique_ref_arrays(
+                    order_a.as_array().unwrap_or_default(),
+                    order_b.as_array().unwrap_or_default(),
+                );
+                if !merged_order.is_empty() {
+                    target_d.set("Order", merged_order);
                 }
             }
             for key in ["RBGroups", "AS"] {
                 let mut combined: Vec<Object> = snap
-                    .get(&target_d, key)
+                    .get(&target_d_orig, key)
                     .as_array()
                     .unwrap_or_default()
                     .to_vec();
                 combined.extend_from_slice(
                     edit.file()
-                        .get(grafted_d, key)
+                        .get(&grafted_d, key)
                         .as_array()
                         .unwrap_or_default(),
                 );
@@ -1286,6 +1350,149 @@ enum OutlineTarget {
     Action(Object),
     UnselectedPage,
     None,
+}
+
+/// Computes the explicit `(ON, OFF)` OCG lists representing each layer's effective initial
+/// visibility under `d_dict` (`/BaseState`, `/ON`, `/OFF`) so merging never copies `/BaseState`
+/// across documents.
+fn effective_ocg_visibility(
+    file: &File,
+    ocgs: &[Object],
+    d_dict: &Dict,
+) -> (Vec<Object>, Vec<Object>) {
+    let base_is_off = file
+        .get(d_dict, "BaseState")
+        .as_name()
+        .is_some_and(|n| *n == "OFF");
+    let explicit_on: HashSet<u32> = file
+        .get(d_dict, "ON")
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|o| o.as_reference().map(|r| r.number))
+        .collect();
+    let explicit_off: HashSet<u32> = file
+        .get(d_dict, "OFF")
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|o| o.as_reference().map(|r| r.number))
+        .collect();
+
+    let mut on = Vec::new();
+    let mut off = Vec::new();
+    let mut seen = HashSet::new();
+    for ocg in ocgs {
+        let Some(r) = ocg.as_reference() else {
+            continue;
+        };
+        if !seen.insert(r.number) {
+            continue;
+        }
+        let visible = if base_is_off {
+            explicit_on.contains(&r.number) && !explicit_off.contains(&r.number)
+        } else {
+            !explicit_off.contains(&r.number)
+        };
+        if visible {
+            on.push(Object::Reference(r));
+        } else {
+            off.push(Object::Reference(r));
+        }
+    }
+    // Preserve any OCGs mentioned only in /ON or /OFF that were omitted from /OCGs.
+    for item in file.get(d_dict, "ON").as_array().unwrap_or_default() {
+        if let Some(r) = item.as_reference()
+            && seen.insert(r.number)
+            && !explicit_off.contains(&r.number)
+        {
+            on.push(Object::Reference(r));
+        }
+    }
+    for item in file.get(d_dict, "OFF").as_array().unwrap_or_default() {
+        if let Some(r) = item.as_reference()
+            && seen.insert(r.number)
+        {
+            off.push(Object::Reference(r));
+        }
+    }
+    (on, off)
+}
+
+/// Rewrites font resource names inside a PDF default appearance (`/DA`) string.
+fn rewrite_da_font_names(da: &str, renames: &[(String, String)]) -> Option<String> {
+    let bytes = da.as_bytes();
+    let mut out = String::with_capacity(da.len() + 16);
+    let mut changed = false;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len()
+                && !matches!(
+                    bytes[end],
+                    b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'[' | b']' | b'(' | b')' | b'<' | b'>'
+                )
+            {
+                end += 1;
+            }
+            let name = &da[start..end];
+            if let Some((_, new_name)) = renames.iter().find(|(old, _)| old == name) {
+                out.push('/');
+                out.push_str(new_name);
+                changed = true;
+            } else {
+                out.push_str(&da[i..end]);
+            }
+            i = end;
+        } else {
+            let ch = da[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Updates `/DA` on newly grafted incoming fields and their `/Kids` widgets when `/DR /Font`
+/// names collided during merging.
+fn rewrite_incoming_fields_da(
+    edit: &mut Edit,
+    roots: &[ObjRef],
+    renames: &[(String, String)],
+    inherited_src_da: Option<&str>,
+) {
+    let rewritten_inherited = inherited_src_da.and_then(|da| rewrite_da_font_names(da, renames));
+    let mut stack: Vec<(ObjRef, bool)> = roots.iter().map(|&r| (r, true)).collect();
+    let mut visited: HashSet<u32> = HashSet::new();
+    while let Some((id, is_root)) = stack.pop() {
+        if !visited.insert(id.number) {
+            continue;
+        }
+        let snap = edit.file().clone();
+        let Object::Dict(dict) = snap.object(id) else {
+            continue;
+        };
+        if let Some(da_str) = snap.get(&dict, "DA").as_string().map(PdfString::to_text) {
+            if let Some(new_da) = rewrite_da_font_names(&da_str, renames) {
+                let _ = edit.update_dict(id, |d| {
+                    d.set("DA", PdfString::from_text(&new_da));
+                });
+            }
+        } else if is_root && let Some(ref fallback_da) = rewritten_inherited {
+            let _ = edit.update_dict(id, |d| {
+                d.set("DA", PdfString::from_text(fallback_da));
+            });
+        }
+        if let Some(kids) = snap.get(&dict, "Kids").as_array() {
+            for kid in kids {
+                if let Some(kid_ref) = kid.as_reference() {
+                    stack.push((kid_ref, false));
+                }
+            }
+        }
+    }
 }
 
 struct GraftedOutline {
@@ -1823,5 +2030,84 @@ mod tests {
         let dest_entries = read_name_tree(&merged, names.get("Dests").expect("Dests"));
         let dest_keys: Vec<String> = dest_entries.iter().map(|(k, _)| k.to_text()).collect();
         assert_eq!(dest_keys, vec!["sec".to_owned(), "sec_2".to_owned()]);
+    }
+
+    #[test]
+    fn merge_oc_properties_materializes_base_state_without_hiding_target_layers() {
+        // File A: layer L1 visible by default (no /BaseState, not in /OFF).
+        let file_a = {
+            let mut e = Edit::new(&File::empty());
+            let _ = e.insert_page(0, Dict::new()).expect("p0");
+            let mut ocg_a = Dict::new();
+            ocg_a.set("Type", Object::name("OCG"));
+            ocg_a.set("Name", PdfString::from_text("LayerA"));
+            let ocg_a_id = e.add(ocg_a);
+            let mut d = Dict::new();
+            d.set("Order", vec![Object::from(ocg_a_id)]);
+            let mut ocp = Dict::new();
+            ocp.set("OCGs", vec![Object::from(ocg_a_id)]);
+            ocp.set("D", d);
+            e.update_root(|r| r.set("OCProperties", ocp));
+            e.commit()
+        };
+
+        // File B: /BaseState /OFF with L2 hidden and L3 explicitly in /ON.
+        let file_b = {
+            let mut e = Edit::new(&File::empty());
+            let _ = e.insert_page(0, Dict::new()).expect("p0");
+            let mut ocg_b_hidden = Dict::new();
+            ocg_b_hidden.set("Type", Object::name("OCG"));
+            ocg_b_hidden.set("Name", PdfString::from_text("HiddenB"));
+            let b_hidden_id = e.add(ocg_b_hidden);
+
+            let mut ocg_b_vis = Dict::new();
+            ocg_b_vis.set("Type", Object::name("OCG"));
+            ocg_b_vis.set("Name", PdfString::from_text("VisibleB"));
+            let b_vis_id = e.add(ocg_b_vis);
+
+            let mut d = Dict::new();
+            d.set("BaseState", Object::name("OFF"));
+            d.set("ON", vec![Object::from(b_vis_id)]);
+            let mut ocp = Dict::new();
+            ocp.set(
+                "OCGs",
+                vec![Object::from(b_hidden_id), Object::from(b_vis_id)],
+            );
+            ocp.set("D", d);
+            e.update_root(|r| r.set("OCProperties", ocp));
+            e.commit()
+        };
+
+        let merged = merge_files(&[(&file_a, &[0]), (&file_b, &[0])]).expect("merges");
+        let root = merged.root();
+        let ocp = merged
+            .get(&root, "OCProperties")
+            .as_dict()
+            .cloned()
+            .expect("OCProperties");
+        let d = merged.get(&ocp, "D").as_dict().cloned().expect("D");
+        let names_in = |key: &str| -> Vec<String> {
+            merged
+                .get(&d, key)
+                .as_array()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|o| {
+                    let dict = merged.resolve(o).as_dict()?.clone();
+                    merged
+                        .get(&dict, "Name")
+                        .as_string()
+                        .map(PdfString::to_text)
+                })
+                .collect()
+        };
+        let on_names = names_in("ON");
+        let off_names = names_in("OFF");
+        assert!(on_names.contains(&"LayerA".to_owned()), "ON: {on_names:?}");
+        assert!(
+            on_names.contains(&"VisibleB".to_owned()),
+            "ON: {on_names:?}"
+        );
+        assert_eq!(off_names, vec!["HiddenB".to_owned()]);
     }
 }

@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use rupdf::{Document, MetadataKey};
 use rupdf_core::{Matrix, Quad, Rect};
 use rupdf_display::{Destination, DestinationView, Link, LinkTarget, OutlineItem};
-use rupdf_pdf::syntax::File as PdfFile;
-use rupdf_pdf::syntax::write::{Compression, Garbage, StreamMode, WriteMode, WriteOptions};
+use rupdf_pdf::syntax::write::{
+    Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions,
+};
+use rupdf_pdf::syntax::{EncryptionMethod, EncryptionSettings, File as PdfFile, Permissions};
 use serde::Serialize;
 
 use crate::error::{WasmError, WasmResult};
@@ -227,39 +229,225 @@ pub fn parse_metadata_key(key: &str) -> Option<MetadataKey> {
     }
 }
 
-/// Parses comma-separated `mupdf.js` / `RuPDF` PDF save option strings into [`WriteOptions`].
-#[must_use]
-pub fn parse_pdf_write_options(raw: &str) -> WriteOptions {
+fn parse_bool_opt(key: &str, value: &str) -> WasmResult<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(true),
+        "no" | "false" | "0" | "off" => Ok(false),
+        other => Err(WasmError::InvalidArgument(format!(
+            "invalid boolean value {other:?} for PDF save option {key:?}"
+        ))),
+    }
+}
+
+fn parse_permissions_int(value: &str) -> WasmResult<Permissions> {
+    let trimmed = value.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+            .map(|n| n as i32)
+            .map_err(|_| ())
+    } else {
+        trimmed.parse::<i32>().map_err(|_| ())
+    };
+    parsed.map(Permissions::from_entry).map_err(|()| {
+        WasmError::InvalidArgument(format!("invalid permissions integer {trimmed:?}"))
+    })
+}
+
+/// Parses comma-separated `RuPDF` PDF save option strings into [`WriteOptions`].
+///
+/// Supports `incremental`, `snapshot`, `compress`/`deflate`, `decompress`/`expand`,
+/// `compress-fonts`, `compress-images`, `pretty`, `ascii`, `linear`/`linearize`, `clean`/
+/// `deterministic`, `use-objstms`/`object-streams`, `garbage=0..4`, `decrypt`,
+/// `encrypt=none|keep|rc4-40|rc4-128|aes-128|aes-256|aes-256-gcm`, `user-password=...`,
+/// `owner-password=...`, `permissions=<int>`, and `plain-metadata`.
+///
+/// # Errors
+///
+/// Returns [`WasmError::InvalidArgument`] on any unrecognized option name, invalid option value,
+/// or conflicting `decrypt` and encryption flags.
+pub fn parse_pdf_write_options(raw: &str) -> WasmResult<WriteOptions> {
     let mut opts = WriteOptions::default();
+    let mut encrypt_mode: Option<Option<EncryptionMethod>> = None;
+    let mut keep_encryption = false;
+    let mut decrypt_requested = false;
+    let mut user_password: Option<String> = None;
+    let mut owner_password: Option<String> = None;
+    let mut permissions: Option<Permissions> = None;
+    let mut plain_metadata: Option<bool> = None;
+
     for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let (k, v) = token.split_once('=').unwrap_or((token, "yes"));
-        let enabled = !matches!(v.to_ascii_lowercase().as_str(), "no" | "false" | "0");
-        match k.to_ascii_lowercase().as_str() {
-            "incremental" if enabled => opts.mode = WriteMode::Incremental,
-            "snapshot" if enabled => opts.mode = WriteMode::Snapshot,
-            "compress" | "deflate" if enabled => {
-                opts.streams = StreamMode::Compress;
-                opts.compression = Compression::Flate(6);
+        let (key_raw, val_opt) = match token.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v)),
+            None => (token, None),
+        };
+        let key = key_raw.to_ascii_lowercase();
+        let val = val_opt.unwrap_or("yes");
+        match key.as_str() {
+            "incremental" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.mode = WriteMode::Incremental;
+                }
             }
-            "decompress" | "expand" if enabled => opts.streams = StreamMode::Decompress,
-            "pretty" if enabled => opts.pretty = true,
-            "ascii" if enabled => opts.ascii = true,
-            "linear" | "linearize" if enabled => opts.linearize = true,
-            "clean" | "deterministic" if enabled => opts.deterministic = true,
-            "use-objstms" | "object-streams" => opts.object_streams = enabled,
+            "snapshot" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.mode = WriteMode::Snapshot;
+                }
+            }
+            "compress" | "deflate" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.streams = StreamMode::Compress;
+                    opts.compression = Compression::Flate(6);
+                } else {
+                    opts.streams = StreamMode::Keep;
+                }
+            }
+            "compress-fonts" | "deflate-fonts" => {
+                opts.compress_fonts = Some(parse_bool_opt(&key, val)?);
+            }
+            "compress-images" | "deflate-images" => {
+                opts.compress_images = Some(parse_bool_opt(&key, val)?);
+            }
+            "decompress" | "expand" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.streams = StreamMode::Decompress;
+                } else {
+                    opts.streams = StreamMode::Keep;
+                }
+            }
+            "pretty" => opts.pretty = parse_bool_opt(&key, val)?,
+            "ascii" => opts.ascii = parse_bool_opt(&key, val)?,
+            "linear" | "linearize" => opts.linearize = parse_bool_opt(&key, val)?,
+            "clean" | "deterministic" => opts.deterministic = parse_bool_opt(&key, val)?,
+            "use-objstms" | "object-streams" => opts.object_streams = parse_bool_opt(&key, val)?,
             "garbage" => {
-                opts.garbage = match v {
-                    "1" | "yes" | "true" => Garbage::Unused,
+                opts.garbage = match val.trim().to_ascii_lowercase().as_str() {
+                    "0" | "no" | "false" | "none" => Garbage::None,
+                    "1" | "yes" | "true" | "unused" => Garbage::Unused,
                     "2" | "compact" => Garbage::Compact,
                     "3" | "deduplicate" => Garbage::MergeDuplicates,
                     "4" | "streams" => Garbage::MergeStreams,
-                    _ => Garbage::None,
+                    other => {
+                        return Err(WasmError::InvalidArgument(format!(
+                            "invalid garbage level {other:?}; expected 0..=4"
+                        )));
+                    }
                 };
             }
-            _ => {}
+            "decrypt" => {
+                if parse_bool_opt(&key, val)? {
+                    decrypt_requested = true;
+                }
+            }
+            "encrypt" => {
+                let algo = val_opt.ok_or_else(|| {
+                    WasmError::InvalidArgument(
+                        "encrypt option requires a value (none, keep, rc4-40, rc4-128, aes-128, aes-256, aes-256-gcm)"
+                            .to_owned(),
+                    )
+                })?;
+                match algo.trim().to_ascii_lowercase().as_str() {
+                    "none" | "no" | "false" | "off" => {
+                        encrypt_mode = Some(None);
+                        keep_encryption = false;
+                    }
+                    "keep" => {
+                        encrypt_mode = None;
+                        keep_encryption = true;
+                    }
+                    "rc4-40" => encrypt_mode = Some(Some(EncryptionMethod::Rc4Bits40)),
+                    "rc4-128" => encrypt_mode = Some(Some(EncryptionMethod::Rc4Bits128)),
+                    "aes-128" => encrypt_mode = Some(Some(EncryptionMethod::Aes128)),
+                    "aes-256" => encrypt_mode = Some(Some(EncryptionMethod::Aes256)),
+                    "aes-256-gcm" => encrypt_mode = Some(Some(EncryptionMethod::Aes256Gcm)),
+                    other => {
+                        return Err(WasmError::InvalidArgument(format!(
+                            "unknown PDF encryption algorithm {other:?}; expected none, rc4-40, rc4-128, aes-128, aes-256, or aes-256-gcm"
+                        )));
+                    }
+                }
+            }
+            "user-password" => {
+                let pw = val_opt.ok_or_else(|| {
+                    WasmError::InvalidArgument(
+                        "user-password option requires '=' (e.g. user-password=secret)".to_owned(),
+                    )
+                })?;
+                user_password = Some(pw.to_owned());
+            }
+            "owner-password" => {
+                let pw = val_opt.ok_or_else(|| {
+                    WasmError::InvalidArgument(
+                        "owner-password option requires '=' (e.g. owner-password=secret)"
+                            .to_owned(),
+                    )
+                })?;
+                owner_password = Some(pw.to_owned());
+            }
+            "permissions" => {
+                let raw_perm = val_opt.ok_or_else(|| {
+                    WasmError::InvalidArgument(
+                        "permissions option requires an integer value".to_owned(),
+                    )
+                })?;
+                permissions = Some(parse_permissions_int(raw_perm)?);
+            }
+            "plain-metadata" => {
+                plain_metadata = Some(parse_bool_opt(&key, val)?);
+            }
+            unknown => {
+                return Err(WasmError::InvalidArgument(format!(
+                    "unrecognized PDF save option {unknown:?}"
+                )));
+            }
         }
     }
-    opts
+
+    let has_enc_params = user_password.is_some()
+        || owner_password.is_some()
+        || permissions.is_some()
+        || plain_metadata.is_some();
+
+    if decrypt_requested {
+        if matches!(encrypt_mode, Some(Some(_))) || has_enc_params {
+            return Err(WasmError::InvalidArgument(
+                "cannot combine decrypt with encrypt, password, or permissions options".to_owned(),
+            ));
+        }
+        opts.encryption = EncryptionChange::Remove;
+    } else if let Some(None) = encrypt_mode {
+        if has_enc_params {
+            return Err(WasmError::InvalidArgument(
+                "cannot combine encrypt=none with password or permissions options".to_owned(),
+            ));
+        }
+        opts.encryption = EncryptionChange::Remove;
+    } else if let Some(Some(method)) = encrypt_mode {
+        opts.encryption = EncryptionChange::Set(EncryptionSettings {
+            method,
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: plain_metadata.unwrap_or(false),
+        });
+    } else if has_enc_params {
+        if keep_encryption {
+            return Err(WasmError::InvalidArgument(
+                "cannot combine encrypt=keep with password or permissions options".to_owned(),
+            ));
+        }
+        opts.encryption = EncryptionChange::Set(EncryptionSettings {
+            method: EncryptionMethod::Aes256,
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: plain_metadata.unwrap_or(false),
+        });
+    }
+
+    Ok(opts)
 }
 
 /// Serializable DTO for a link target or internal destination.

@@ -1,17 +1,13 @@
-//! Pure-Rust `AVIF` (`ISOBMFF` + `AV1` `OBU`) container parser and still-image decoder.
+//! Pure-Rust `AVIF` (`ISOBMFF` + `AV1` `OBU`) container and header parser.
 //!
 //! Parses ISO Base Media File Format (`ISOBMFF`) boxes (`ftyp`, `meta`, `hdlr`, `pitm`, `iinf`,
 //! `infe`, `iloc`, `idat`, `iprp`, `ipco`, `ipma`, `ispe`, `pixi`, `colr`, `av1C`, `irot`,
-//! `imir`, `mdat`) to extract primary image dimensions, bit depth, color profiles, rotation, and
-//! raw `AV1` Open Bitstream Units (`OBU`).
-//!
-//! Supports full `OBU_SEQUENCE_HEADER` and `OBU_FRAME_HEADER` parsing, uncompressed lossless
-//! still-frame extraction, and returns [`CodecError::Unsupported`] cleanly without panicking on
-//! complex inter-predicted or `CDF`-entropy-coded `AV1` tiles.
+//! `imir`, `mdat`) and `AV1` Open Bitstream Unit (`OBU`) headers (`OBU_SEQUENCE_HEADER` and
+//! `OBU_FRAME_HEADER`) to extract dimensions, bit depth, color profiles, rotation, and raw `AV1`
+//! payloads. Still-picture entropy decoding is not enabled in the safe-Rust build, so [`decode`]
+//! returns [`CodecError::Unsupported`].
 
-use super::{
-    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, SampleModel,
-};
+use super::{DecodeOptions, DecodedImage, ImageFormat, ImageInfo, SampleModel};
 use crate::CodecError;
 
 /// Maximum `ISOBMFF` box nesting depth tolerated.
@@ -22,9 +18,6 @@ const MAX_BOXES: usize = 4_096;
 const MAX_ITEMS: usize = 16_384;
 /// Maximum `OBU` units parsed from a single `AV1` payload.
 const MAX_OBUS: usize = 256;
-/// Magic marker identifying an uncompressed still-frame raw sample block inside a lossless `AV1`
-/// tile payload (`R`, `A`, `W`, `1`).
-const RAW_STILL_MAGIC: &[u8; 4] = b"RAW1";
 
 /// `AV1` codec configuration record parsed from the `av1C` property box.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,15 +230,14 @@ pub fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
 
 /// Decodes a still `AVIF` image.
 ///
-/// Uncompressed lossless still intra `AV1` frames are reconstructed into [`ImageData`] with full
-/// color conversion, `ICC` attachment, and `irot` orientation mapping. Complex `CDF`-coded or
-/// inter-predicted `AV1` frames return [`CodecError::Unsupported`] cleanly without panicking.
+/// Validates container structure and dimensions, then returns [`CodecError::Unsupported`] because
+/// `AV1` entropy still-picture decoding is not enabled in the safe-Rust build.
 ///
 /// # Errors
 ///
-/// Returns [`CodecError::Corrupt`] for malformed containers/bitstreams,
-/// [`CodecError::LimitExceeded`] if dimensions or extents exceed `options.limit`, or
-/// [`CodecError::Unsupported`] for entropy-coded / inter-predicted `AV1` frames.
+/// Returns [`CodecError::Corrupt`] for malformed containers, [`CodecError::LimitExceeded`] if
+/// box counts or extents exceed `options.limit`, or [`CodecError::Unsupported`] for valid `AVIF`
+/// still images.
 pub fn decode(data: &[u8], options: &DecodeOptions) -> Result<DecodedImage, CodecError> {
     if options.frame != 0 {
         return Err(CodecError::Corrupt("no such frame"));
@@ -254,209 +246,9 @@ pub fn decode(data: &[u8], options: &DecodeOptions) -> Result<DecodedImage, Code
     if meta.width == 0 || meta.height == 0 {
         return Err(CodecError::Corrupt("AVIF image has zero dimensions"));
     }
-    let obus = parse_obus(&meta.primary_item_data)?;
-    let seq = meta
-        .sequence_header
-        .as_ref()
-        .ok_or(CodecError::Corrupt("AVIF missing AV1 sequence header OBU"))?;
-    let frame_hdr = meta
-        .frame_header
-        .as_ref()
-        .ok_or(CodecError::Corrupt("AVIF missing AV1 frame header OBU"))?;
-
-    if !matches!(
-        frame_hdr.frame_type,
-        Av1FrameType::KeyFrame | Av1FrameType::IntraOnlyFrame
-    ) {
-        return Err(CodecError::Unsupported(
-            "AV1 inter-predicted frames in AVIF",
-        ));
-    }
-
-    let tile_payload = extract_tile_payload(&obus, frame_hdr);
-    let Some(raw) = tile_payload.and_then(|p| p.strip_prefix(RAW_STILL_MAGIC)) else {
-        return Err(CodecError::Unsupported(
-            "AV1 CDF entropy-coded tile decoding in AVIF",
-        ));
-    };
-    if frame_hdr.base_q_idx != 0 {
-        return Err(CodecError::Unsupported(
-            "AV1 lossy quantized tile decoding in AVIF",
-        ));
-    }
-
-    let width = frame_hdr.width.max(meta.width);
-    let height = frame_hdr.height.max(meta.height);
-    let bits = if seq.bit_depth <= 8 { 8 } else { 16 };
-    let model = if seq.monochrome {
-        SampleModel::Gray
-    } else {
-        SampleModel::Rgb
-    };
-    let mut image = ImageData::new(width, height, bits, model, AlphaMode::None, options.limit)?;
-    unpack_raw_still_samples(raw, &meta, seq, &mut image)?;
-
-    if let Some(AvifColorInfo::Icc(icc)) = &meta.color {
-        image.icc = Some(icc.clone());
-    }
-    image.orientation = exif_orientation(meta.rotation, meta.mirror_axis);
-    Ok(DecodedImage::from(image))
-}
-
-/// Maps `ISOBMFF` `irot` (CCW 90-degree steps) and `imir` to an EXIF orientation `1..=8`.
-const fn exif_orientation(rotation: u8, mirror_axis: Option<u8>) -> u8 {
-    match (rotation % 4, mirror_axis) {
-        (0, None) => 1,
-        (0, Some(1)) => 2,
-        (2, None) => 3,
-        (0, Some(0)) => 4,
-        (1, Some(1)) | (3, Some(0)) => 5,
-        (3, None) => 6,
-        (1, Some(0)) | (3, Some(1)) => 7,
-        (1, None) => 8,
-        (2, Some(1)) => 4,
-        (2, Some(0)) => 2,
-        _ => 1,
-    }
-}
-
-/// Unpacks uncompressed planar samples from a lossless still intra frame into `image`.
-fn unpack_raw_still_samples(
-    raw: &[u8],
-    meta: &AvifMetadata,
-    seq: &Av1SequenceHeader,
-    image: &mut ImageData,
-) -> Result<(), CodecError> {
-    let w = image.width as usize;
-    let h = image.height as usize;
-    let pixels = w.checked_mul(h).ok_or(CodecError::LimitExceeded)?;
-    let bytes_per_sample = usize::from(image.bits_per_component / 8);
-
-    if seq.monochrome {
-        let needed = pixels
-            .checked_mul(bytes_per_sample)
-            .ok_or(CodecError::LimitExceeded)?;
-        if raw.len() < needed {
-            return Err(CodecError::Corrupt("truncated AV1 monochrome still frame"));
-        }
-        if bytes_per_sample == 1 {
-            image.data[..pixels].copy_from_slice(&raw[..pixels]);
-        } else {
-            scale_high_depth_to_16(&raw[..needed], seq.bit_depth, &mut image.data[..needed]);
-        }
-        return Ok(());
-    }
-
-    let cw = if seq.subsampling_x { w.div_ceil(2) } else { w };
-    let ch = if seq.subsampling_y { h.div_ceil(2) } else { h };
-    let y_bytes = pixels
-        .checked_mul(bytes_per_sample)
-        .ok_or(CodecError::LimitExceeded)?;
-    let uv_pixels = cw.checked_mul(ch).ok_or(CodecError::LimitExceeded)?;
-    let uv_bytes = uv_pixels
-        .checked_mul(bytes_per_sample)
-        .ok_or(CodecError::LimitExceeded)?;
-    let total = y_bytes
-        .checked_add(uv_bytes.checked_mul(2).ok_or(CodecError::LimitExceeded)?)
-        .ok_or(CodecError::LimitExceeded)?;
-    if raw.len() < total {
-        return Err(CodecError::Corrupt("truncated AV1 planar still frame"));
-    }
-
-    let y_plane = &raw[..y_bytes];
-    let cb_plane = &raw[y_bytes..y_bytes + uv_bytes];
-    let cr_plane = &raw[y_bytes + uv_bytes..total];
-
-    let matrix = match &meta.color {
-        Some(AvifColorInfo::Nclx {
-            matrix_coefficients,
-            ..
-        }) => *matrix_coefficients,
-        _ => u16::from(seq.matrix_coefficients.unwrap_or(1)),
-    };
-    let full_range = match &meta.color {
-        Some(AvifColorInfo::Nclx { full_range, .. }) => *full_range,
-        _ => seq.full_range,
-    };
-    let max_val = ((1_u32 << seq.bit_depth) - 1) as f32;
-
-    for row in 0..h {
-        let cy = if seq.subsampling_y { row / 2 } else { row };
-        for col in 0..w {
-            let cx = if seq.subsampling_x { col / 2 } else { col };
-            let y_raw = read_sample(y_plane, row * w + col, bytes_per_sample);
-            let cb_raw = read_sample(cb_plane, cy * cw + cx, bytes_per_sample);
-            let cr_raw = read_sample(cr_plane, cy * cw + cx, bytes_per_sample);
-            let [r, g, b] = ycbcr_to_rgb(y_raw, cb_raw, cr_raw, max_val, matrix, full_range);
-            let dst = row * image.stride + col * 3 * bytes_per_sample;
-            if bytes_per_sample == 1 {
-                image.data[dst] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-                image.data[dst + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-                image.data[dst + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-            } else {
-                for (i, comp) in [r, g, b].into_iter().enumerate() {
-                    let v = (comp.clamp(0.0, 1.0) * 65535.0).round() as u16;
-                    image.data[dst + i * 2..dst + i * 2 + 2].copy_from_slice(&v.to_be_bytes());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_sample(plane: &[u8], index: usize, bytes_per_sample: usize) -> f32 {
-    if bytes_per_sample == 1 {
-        f32::from(plane.get(index).copied().unwrap_or(0))
-    } else {
-        let at = index * 2;
-        let lo = plane.get(at).copied().unwrap_or(0);
-        let hi = plane.get(at + 1).copied().unwrap_or(0);
-        f32::from(u16::from_le_bytes([lo, hi]))
-    }
-}
-
-fn scale_high_depth_to_16(src: &[u8], bit_depth: u8, dst: &mut [u8]) {
-    let shift = 16_u8.saturating_sub(bit_depth);
-    for (in_chunk, out_chunk) in src
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .zip(dst.as_chunks_mut::<2>().0.iter_mut())
-    {
-        let sample = u16::from_le_bytes(*in_chunk);
-        let scaled = sample.wrapping_shl(u32::from(shift));
-        *out_chunk = scaled.to_be_bytes();
-    }
-}
-
-fn ycbcr_to_rgb(y: f32, cb: f32, cr: f32, max_val: f32, matrix: u16, full_range: bool) -> [f32; 3] {
-    if matrix == 0 {
-        // Identity (GBR order in ISO/IEC 23091-2).
-        return [cr / max_val, y / max_val, cb / max_val];
-    }
-    let (yn, cbn, crn) = if full_range {
-        (
-            y / max_val,
-            (cb - (max_val + 1.0) * 0.5) / max_val,
-            (cr - (max_val + 1.0) * 0.5) / max_val,
-        )
-    } else {
-        let scale = (max_val + 1.0) / 256.0;
-        let y_norm = (y - 16.0 * scale) / (219.0 * scale);
-        let cb_norm = (cb - 128.0 * scale) / (224.0 * scale);
-        let cr_norm = (cr - 128.0 * scale) / (224.0 * scale);
-        (y_norm, cb_norm, cr_norm)
-    };
-    let (kr, kb) = match matrix {
-        1 => (0.2126_f32, 0.0722_f32), // BT.709
-        9 => (0.2627_f32, 0.0593_f32), // BT.2020
-        _ => (0.2990_f32, 0.1140_f32), // BT.601 default
-    };
-    let kg = 1.0 - kr - kb;
-    let r = yn + 2.0 * (1.0 - kr) * crn;
-    let b = yn + 2.0 * (1.0 - kb) * cbn;
-    let g = yn - (2.0 * kb * (1.0 - kb) / kg) * cbn - (2.0 * kr * (1.0 - kr) / kg) * crn;
-    [r, g, b]
+    Err(CodecError::Unsupported(
+        "AV1 entropy still-picture decoding is not enabled in safe-Rust build",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1160,7 +952,6 @@ fn extract_item_bytes(
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_FRAME_HEADER: u8 = 3;
-const OBU_TILE_GROUP: u8 = 4;
 const OBU_FRAME: u8 = 6;
 
 #[derive(Debug, Clone, Copy)]
@@ -1286,7 +1077,11 @@ fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader, CodecError
     let still_picture = bits.read_bit().ok_or_else(err)?;
     let reduced_still_picture_header = bits.read_bit().ok_or_else(err)?;
 
-    if !reduced_still_picture_header {
+    if reduced_still_picture_header {
+        // AV1 spec 5.5.1: reduced_still_picture_header carries seq_level_idx[0] (5 bits)
+        // immediately before frame_width_bits_minus_1.
+        bits.read_bits(5).ok_or_else(err)?;
+    } else {
         let timing_info_present = bits.read_bit().ok_or_else(err)?;
         if timing_info_present {
             bits.read_bits(32).ok_or_else(err)?;
@@ -1524,15 +1319,6 @@ fn parse_frame_header(
     })
 }
 
-fn extract_tile_payload<'a>(obus: &'a [Obu<'a>], frame_hdr: &Av1FrameHeader) -> Option<&'a [u8]> {
-    if let Some(tg) = obus.iter().find(|o| o.obu_type == OBU_TILE_GROUP) {
-        return Some(tg.payload);
-    }
-    obus.iter()
-        .find(|o| o.obu_type == OBU_FRAME)
-        .and_then(|f| f.payload.get(frame_hdr.tile_data_offset..))
-}
-
 const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}
     assert_shared::<Av1Config>();
@@ -1625,11 +1411,18 @@ mod tests {
         out
     }
 
-    fn build_seq_obu(width: u32, height: u32, mono: bool) -> Vec<u8> {
+    fn build_seq_obu(
+        width: u32,
+        height: u32,
+        mono: bool,
+        high_bitdepth: bool,
+        seq_level_idx_0: u32,
+    ) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.push_bits(0, 3); // seq_profile = 0
         w.push_bit(true); // still_picture
         w.push_bit(true); // reduced_still_picture_header
+        w.push_bits(seq_level_idx_0 & 0x1F, 5); // seq_level_idx[0] per AV1 spec 5.5.1
         w.push_bits(7, 4); // frame_width_bits_minus_1 = 7 (8 bits)
         w.push_bits(7, 4); // frame_height_bits_minus_1 = 7 (8 bits)
         w.push_bits(width - 1, 8);
@@ -1637,7 +1430,7 @@ mod tests {
         w.push_bits(0, 3); // superblock, filter_intra, intra_edge_filter
         w.push_bits(0, 3); // superres, cdef, restoration
         // color_config
-        w.push_bit(false); // high_bitdepth = false (8-bit)
+        w.push_bit(high_bitdepth); // high_bitdepth (false = 8-bit, true = 10-bit)
         w.push_bit(mono); // mono_chrome
         w.push_bit(true); // color_description_present_flag
         w.push_bits(1, 8); // BT.709 primaries
@@ -1674,12 +1467,14 @@ mod tests {
         width: u32,
         height: u32,
         mono: bool,
+        high_bitdepth: bool,
+        seq_level_idx_0: u32,
         base_q_idx: u8,
         tile_payload: &[u8],
         icc: Option<&[u8]>,
         rot: u8,
     ) -> Vec<u8> {
-        let mut obu_stream = build_seq_obu(width, height, mono);
+        let mut obu_stream = build_seq_obu(width, height, mono, high_bitdepth, seq_level_idx_0);
         obu_stream.extend(build_frame_obu(base_q_idx, mono, tile_payload));
 
         let mut ftyp_body = Vec::new();
@@ -1788,51 +1583,69 @@ mod tests {
     }
 
     #[test]
-    fn parses_metadata_and_decodes_uncompressed_lossless_still_avif() {
-        // 2x2 Identity-RGB (GBR planar) lossless still frame.
-        let mut tile = RAW_STILL_MAGIC.to_vec();
-        tile.extend_from_slice(&[20, 40, 60, 80]); // G plane
-        tile.extend_from_slice(&[30, 50, 70, 90]); // B plane
-        tile.extend_from_slice(&[10, 15, 25, 35]); // R plane
-        let avif = build_synthetic_avif(2, 2, false, 0, &tile, Some(b"icc-test"), 3);
+    fn parses_reduced_still_picture_sequence_header_with_seq_level_idx() {
+        // Non-zero seq_level_idx[0] = 21 (0b10101) ensures the 5-bit level field is consumed
+        // before frame_width_bits_minus_1, preventing shifted dimensions, bit depth, or mono.
+        let avif_rgb = build_synthetic_avif(
+            64,
+            48,
+            false,
+            false,
+            21,
+            0,
+            &[0xDE, 0xAD, 0xBE, 0xEF],
+            Some(b"icc-test"),
+            3,
+        );
 
-        let header = info(&avif).expect("AVIF info should parse");
+        let header = info(&avif_rgb).expect("AVIF info should parse");
         assert_eq!(header.format, ImageFormat::Avif);
-        assert_eq!((header.width, header.height), (2, 2));
+        assert_eq!((header.width, header.height), (64, 48));
         assert_eq!(header.bits_per_component, 8);
         assert_eq!(header.model, SampleModel::Rgb);
 
-        let meta = parse_avif_metadata(&avif).expect("metadata should parse");
+        let meta = parse_avif_metadata(&avif_rgb).expect("metadata should parse");
         assert_eq!(meta.primary_item_id, 1);
         assert_eq!(meta.rotation, 3);
         assert!(meta.av1_config.is_some());
-        assert!(meta.sequence_header.is_some());
+        let seq = meta.sequence_header.as_ref().expect("sequence header");
+        assert!(seq.reduced_still_picture_header);
+        assert_eq!((seq.max_frame_width, seq.max_frame_height), (64, 48));
+        assert_eq!(seq.bit_depth, 8);
+        assert!(!seq.monochrome);
 
-        let decoded = decode(&avif, &DecodeOptions::default()).expect("lossless frame decodes");
-        assert_eq!(decoded.error, None);
-        assert_eq!(decoded.image.data[0..3], [10, 20, 30]);
-        assert_eq!(decoded.image.data[3..6], [15, 40, 50]);
-        assert_eq!(decoded.image.icc.as_deref(), Some(&b"icc-test"[..]));
-        assert_eq!(decoded.image.orientation, 6);
+        // 10-bit monochrome still picture with non-zero seq_level_idx[0] = 13.
+        let avif_10bit_mono =
+            build_synthetic_avif(32, 24, true, true, 13, 16, &[0x12, 0x34], None, 0);
+        let mono_info = info(&avif_10bit_mono).expect("10-bit mono AVIF info should parse");
+        assert_eq!((mono_info.width, mono_info.height), (32, 24));
+        assert_eq!(mono_info.bits_per_component, 16);
+        assert_eq!(mono_info.model, SampleModel::Gray);
+        let mono_meta = parse_avif_metadata(&avif_10bit_mono).expect("10-bit mono metadata");
+        let mono_seq = mono_meta.sequence_header.as_ref().expect("seq header");
+        assert_eq!(
+            (mono_seq.max_frame_width, mono_seq.max_frame_height),
+            (32, 24)
+        );
+        assert_eq!(mono_seq.bit_depth, 10);
+        assert!(mono_seq.monochrome);
     }
 
     #[test]
-    fn returns_unsupported_cleanly_on_cdf_coded_av1_tiles() {
-        let avif = build_synthetic_avif(4, 4, true, 32, &[0xDE, 0xAD, 0xBE, 0xEF], None, 0);
-        let header = info(&avif).expect("info succeeds even for CDF-coded AVIF");
+    fn decode_returns_unsupported_for_valid_avif() {
+        let avif = build_synthetic_avif(4, 4, true, false, 4, 0, b"RAW1\x01\x02\x03\x04", None, 0);
+        let header = info(&avif).expect("info succeeds for valid AVIF");
         assert_eq!((header.width, header.height), (4, 4));
         assert_eq!(header.model, SampleModel::Gray);
 
         let err = decode(&avif, &DecodeOptions::default())
-            .expect_err("CDF tile should return Unsupported");
+            .expect_err("AVIF pixel decoding must return Unsupported");
         assert!(matches!(err, CodecError::Unsupported(_)));
     }
 
     #[test]
     fn truncated_and_corrupted_avif_never_panics() {
-        let mut tile = RAW_STILL_MAGIC.to_vec();
-        tile.extend_from_slice(&[128, 64, 32, 16]);
-        let avif = build_synthetic_avif(2, 2, true, 0, &tile, None, 0);
+        let avif = build_synthetic_avif(2, 2, true, false, 4, 0, &[128, 64, 32, 16], None, 0);
         for len in 0..avif.len() {
             let _ = is_avif(&avif[..len]);
             let _ = info(&avif[..len]);

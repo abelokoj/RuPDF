@@ -76,9 +76,9 @@ pub fn encode(
 
 /// Encodes arbitrary payload bytes into a [`BarcodeSymbol`] for `format`.
 ///
-/// Linear symbologies require valid UTF-8/ASCII payloads; active 2D matrix and stacked
-/// symbologies (`QrCode`, `MicroQrCode`, `DataMatrix`, `Aztec`, `Pdf417`) accept arbitrary
-/// binary byte slices.
+/// Linear symbologies require valid UTF-8/ASCII payloads; 2D matrix and stacked
+/// symbologies (`QrCode`, `MicroQrCode`, `RmQrCode`, `DataMatrix`, `Aztec`, `MaxiCode`, `Pdf417`,
+/// `MicroPdf417`) accept arbitrary binary byte slices across all 21 supported symbologies.
 ///
 /// # Errors
 ///

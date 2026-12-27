@@ -16,6 +16,7 @@ use rupdf_display::{
 
 use super::ResourceError;
 use super::color::{self, PaintSpace};
+use super::jxl_filter::{JxlFilterPolicy, decode_jxl_pdf_stream_with_options};
 use super::loader::{Cached, Kind, Scope, WRONG_KIND};
 use crate::syntax::{Dict, File, Object, Stream, StreamFilter};
 
@@ -412,7 +413,8 @@ fn read_bits(scope: &Scope<'_>, dict: &Dict) -> u8 {
     }
 }
 
-/// Opens JPEG or JPEG 2000 data. Its own size counts, because the dictionary may be wrong.
+/// Opens JPEG, JPEG 2000, or opt-in JPEG XL data. Its own size counts, because the dictionary
+/// may be wrong.
 fn open_picture(
     scope: &Scope<'_>,
     stream: &Stream,
@@ -421,6 +423,20 @@ fn open_picture(
     role: Role,
 ) -> Result<Opened, ResourceError> {
     let data = picture_bytes(scope.file(), stream);
+    let is_jxl_filter = filter.name == "JXLDecode";
+    if is_jxl_filter {
+        let policy = scope.loader().jxl_filter();
+        if policy != JxlFilterPolicy::Enabled {
+            return Err(ResourceError::Unsupported(
+                "/JXLDecode filter is disabled by default; enable JxlFilterPolicy::Enabled to decode",
+            ));
+        }
+        if image::detect(&data) != Some(ImageFormat::JpegXl) {
+            return Err(ResourceError::Invalid(
+                "/JXLDecode stream data does not have a valid JPEG XL signature",
+            ));
+        }
+    }
     let ImageInfo {
         format,
         width,
@@ -428,7 +444,9 @@ fn open_picture(
         model,
         ..
     } = image::info(&data)?;
-    if !matches!(format, ImageFormat::Jpeg | ImageFormat::Jpeg2000) {
+    let format_ok = matches!(format, ImageFormat::Jpeg | ImageFormat::Jpeg2000)
+        || (is_jxl_filter && format == ImageFormat::JpegXl);
+    if !format_ok {
         return Err(ResourceError::Unsupported("image format"));
     }
     let is_jpeg = format == ImageFormat::Jpeg;
@@ -440,7 +458,7 @@ fn open_picture(
         color_transform,
     };
     let fits = |space: &ColorSpace, samples: usize| {
-        // More samples than colors are usual in JPEG 2000 only, where one may be alpha.
+        // More samples than colors are usual in JPEG 2000 / JPEG XL only, where one may be alpha.
         space.components() == samples || (!is_jpeg && space.components() < samples)
     };
     let (space, is_own_space) = match space {
@@ -453,7 +471,11 @@ fn open_picture(
                 color_transform,
                 ..DecodeOptions::default()
             };
-            let probe = decode_picture(&data, format, &options)?.image;
+            let probe = if format == ImageFormat::JpegXl {
+                decode_jxl_pdf_stream_with_options(&data, scope.loader().jxl_filter(), &options)?
+            } else {
+                decode_picture(&data, format, &options)?.image
+            };
             match space {
                 Some(space) if fits(&space, probe.samples_per_pixel()) => (space, false),
                 space => {
@@ -720,11 +742,19 @@ impl PdfImage {
                 ..DecodeOptions::default()
             };
             let data = picture_bytes(&self.file, &self.stream);
-            let decoded = decode_picture(&data, *format, &options)?;
-            if let Some(error) = decoded.error {
-                self.warn(&error);
-            }
-            let image = decoded.image;
+            let image = if *format == ImageFormat::JpegXl {
+                decode_jxl_pdf_stream_with_options(&data, JxlFilterPolicy::Enabled, &options)
+                    .map_err(|err| match err {
+                        ResourceError::Codec(codec_err) => codec_err,
+                        _ => CodecError::Corrupt("failed to decode /JXLDecode image stream"),
+                    })?
+            } else {
+                let decoded = decode_picture(&data, *format, &options)?;
+                if let Some(error) = decoded.error {
+                    self.warn(&error);
+                }
+                decoded.image
+            };
             let per_pixel = image.samples_per_pixel();
             return Ok(Samples {
                 width: image.width,
@@ -1319,5 +1349,40 @@ mod tests {
         let raster = decode(&image, FULL);
         assert!(!raster.has_alpha);
         assert_eq!(eight(&raster)[..3], [10, 20, 30]);
+    }
+
+    #[test]
+    fn jxl_decode_filter_respects_policy_and_routes_to_jxl_decoder() {
+        let jxl_bare = b"\xff\x0a\x00\x90\x00";
+        let jxl_stream = stream(
+            "<< /Width 4 /Height 4 /ColorSpace /DeviceRGB /Filter /JXLDecode >>",
+            jxl_bare,
+        );
+
+        // Disabled by default: refused with ResourceError::Unsupported.
+        let default_loader = loader();
+        let disabled_err = default_loader
+            .image(&jxl_stream, &Dict::new())
+            .expect_err("default loader must refuse /JXLDecode");
+        assert!(matches!(disabled_err, ResourceError::Unsupported(_)));
+
+        // Enabled policy: non-JXL data rejected as Invalid, JXL signature dispatched to codec.
+        let enabled_loader = default_loader.with_jxl_filter(JxlFilterPolicy::Enabled);
+        let bad_stream = stream(
+            "<< /Width 4 /Height 4 /ColorSpace /DeviceRGB /Filter /JXLDecode >>",
+            b"not-a-jxl-stream",
+        );
+        let bad_err = enabled_loader
+            .image(&bad_stream, &Dict::new())
+            .expect_err("non-JXL bytes under /JXLDecode must be rejected");
+        assert!(matches!(bad_err, ResourceError::Invalid(_)));
+
+        let codec_err = enabled_loader
+            .image(&jxl_stream, &Dict::new())
+            .expect_err("truncated JXL stream reaches JXL codec");
+        assert!(
+            matches!(codec_err, ResourceError::Codec(_)),
+            "expected codec error after policy gate, got: {codec_err:?}"
+        );
     }
 }

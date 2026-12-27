@@ -15,8 +15,8 @@ use super::super::markup::{
 };
 use super::super::package::Package;
 use super::{
-    MAX_COLS, MAX_DEPTH, MAX_REPEATS, MAX_ROWS, alpha_label, attr_local, check_manifest_encryption,
-    odf_metadata, roman,
+    MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_REPEATS, MAX_ROWS, alpha_label,
+    attr_local, check_manifest_encryption, odf_metadata, roman,
 };
 use crate::fixed::geometry::numbers;
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
@@ -28,6 +28,8 @@ const MAX_SPACES: usize = 256;
 const MAX_STYLE_CHAIN: usize = 32;
 /// Maximum heading outline levels tracked.
 const MAX_OUTLINE_LEVEL: usize = 10;
+/// Maximum recursion depth for ODF custom-shape formula parsing (`parse_atom` / `parse_unary`).
+const MAX_FORMULA_DEPTH: usize = 64;
 
 /// Base style sheet for `ODT` chapters.
 const BASE_CSS: &str = "body { font-family: serif; font-size: 11pt; line-height: 1.25; margin: 0; }
@@ -105,6 +107,8 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
         list_counters: HashMap::new(),
         outline_counts: [0; MAX_OUTLINE_LEVEL],
         outline_started: [false; MAX_OUTLINE_LEVEL],
+        cells_emitted: 0,
+        html_limit_warned: false,
     };
 
     let mut body_html = String::new();
@@ -329,6 +333,7 @@ enum DataPart {
         decimals: usize,
         min_int: usize,
         grouping: bool,
+        display_factor: f64,
     },
     CurrencySymbol(Option<String>),
     Year {
@@ -618,6 +623,15 @@ impl OdfStyles {
                 if matches!(ds.kind, DataKind::Percentage) || val_type == "percentage" {
                     val *= 100.0;
                 }
+                if let Some(factor) = ds.parts.iter().find_map(|p| match p {
+                    DataPart::Number { display_factor, .. } => Some(*display_factor),
+                    _ => None,
+                }) && factor.is_finite()
+                    && factor != 0.0
+                    && (factor - 1.0).abs() > f64::EPSILON
+                {
+                    val /= factor;
+                }
                 let is_neg = val < 0.0;
                 let has_explicit_minus = ds
                     .parts
@@ -636,6 +650,7 @@ impl OdfStyles {
                             decimals,
                             min_int,
                             grouping,
+                            ..
                         } => {
                             out.push_str(&format_decimal(abs_val, *decimals, *min_int, *grouping));
                         }
@@ -716,10 +731,15 @@ fn parse_data_style(node: Node<'_>, kind: DataKind) -> OdfDataStyle {
                     .unwrap_or(1)
                     .min(20);
                 let grouping = attr_local(child, "grouping") == Some("true");
+                let display_factor = attr_local(child, "display-factor")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|&f| f.is_finite() && f != 0.0)
+                    .unwrap_or(1.0);
                 parts.push(DataPart::Number {
                     decimals,
                     min_int,
                     grouping,
+                    display_factor,
                 });
             }
             "currency-symbol" => {
@@ -1679,6 +1699,122 @@ pub(super) fn render_odf_vector_svg(shape: Node<'_>, styles: &OdfStyles) -> Opti
     }
 }
 
+/// Parses an ODF `draw:transform` attribute (`translate`, `rotate`, `scale`, `skewX`, `skewY`,
+/// `matrix`) and applies the equivalent CSS `transform` (and `transform-origin: 0 0`) to `css`.
+///
+/// When `positioned` is `true` (e.g. absolute-positioned ODP slide shapes) and `svg:x`/`svg:y` are
+/// absent while `draw:transform` is present, defaults `left: 0pt; top: 0pt;` so `translate(...)`
+/// acts from the slide origin.
+pub(super) fn apply_odf_draw_transform(node: Node<'_>, css: &mut Css, positioned: bool) {
+    let Some(raw) = attr_local(node, "transform") else {
+        return;
+    };
+    let Some(css_transform) = parse_odf_draw_transform(raw) else {
+        return;
+    };
+    if positioned {
+        if attr_local(node, "x").is_none() && attr_local(node, "x1").is_none() {
+            css.set("left", Pt(0.0));
+        }
+        if attr_local(node, "y").is_none() && attr_local(node, "y1").is_none() {
+            css.set("top", Pt(0.0));
+        }
+    }
+    css.set("transform-origin", "0 0");
+    css.set("transform", css_transform);
+}
+
+pub(super) fn parse_odf_draw_transform(raw: &str) -> Option<String> {
+    let mut ops: Vec<String> = Vec::new();
+    let mut rest = raw.trim();
+    while !rest.is_empty() {
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(')')?;
+        let args_str = after_open[..close].trim();
+        rest = after_open[close + 1..]
+            .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+
+        let args: Vec<&str> = args_str
+            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if args.is_empty() {
+            continue;
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "translate" => {
+                let tx = parse_odf_transform_len(args[0]).unwrap_or(0.0);
+                let ty = args
+                    .get(1)
+                    .and_then(|a| parse_odf_transform_len(a))
+                    .unwrap_or(0.0);
+                ops.push(format!("translate({}, {})", Pt(tx), Pt(ty)));
+            }
+            "rotate" => {
+                if let Some(deg) = parse_odf_transform_angle_deg(args[0], true) {
+                    ops.push(format!("rotate({deg:.3}deg)"));
+                }
+            }
+            "scale" => {
+                let sx = args[0].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let sy = args
+                    .get(1)
+                    .and_then(|a| a.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(sx);
+                ops.push(format!("scale({sx:.4}, {sy:.4})"));
+            }
+            "skewx" => {
+                if let Some(deg) = parse_odf_transform_angle_deg(args[0], true) {
+                    ops.push(format!("skewX({deg:.3}deg)"));
+                }
+            }
+            "skewy" => {
+                if let Some(deg) = parse_odf_transform_angle_deg(args[0], true) {
+                    ops.push(format!("skewY({deg:.3}deg)"));
+                }
+            }
+            "matrix" if args.len() >= 6 => {
+                let a = args[0].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let b = args[1].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let c = args[2].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let d = args[3].parse::<f32>().ok().filter(|v| v.is_finite())?;
+                let e = parse_odf_transform_len(args[4]).unwrap_or(0.0);
+                let f = parse_odf_transform_len(args[5]).unwrap_or(0.0);
+                ops.push(format!(
+                    "matrix({a:.4}, {b:.4}, {c:.4}, {d:.4}, {e:.2}, {f:.2})"
+                ));
+            }
+            _ => {}
+        }
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    // ODF `draw:transform` lists transforms left-to-right (e.g. `rotate(a) translate(x y)` rotates
+    // around origin first, then translates), whereas CSS `transform` applies right-to-left.
+    ops.reverse();
+    Some(ops.join(" "))
+}
+
+fn parse_odf_transform_len(tok: &str) -> Option<f32> {
+    length(tok).or_else(|| tok.parse::<f32>().ok().filter(|v| v.is_finite()))
+}
+
+fn parse_odf_transform_angle_deg(tok: &str, ccw_to_cw: bool) -> Option<f32> {
+    let trimmed = tok.trim();
+    if let Some(deg_s) = trimmed.strip_suffix("deg") {
+        let deg = deg_s.trim().parse::<f32>().ok().filter(|v| v.is_finite())?;
+        return Some(if ccw_to_cw { -deg } else { deg });
+    }
+    let rad_s = trimmed.strip_suffix("rad").unwrap_or(trimmed).trim();
+    let rad = rad_s.parse::<f32>().ok().filter(|v| v.is_finite())?;
+    let deg = rad.to_degrees();
+    Some(if ccw_to_cw { -deg } else { deg })
+}
+
 fn parse_viewbox(attr: Option<&str>, fallback_w: f32, fallback_h: f32) -> String {
     if let Some(raw) = attr {
         let nums = numbers(raw);
@@ -1909,6 +2045,7 @@ fn eval_odf_expr(
         env: &'e FormulaEnv<'e>,
         cache: &'e mut HashMap<String, f64>,
         depth: usize,
+        expr_depth: usize,
     }
 
     impl ExprParser<'_, '_> {
@@ -1958,26 +2095,41 @@ fn eval_odf_expr(
         }
 
         fn parse_unary(&mut self) -> Option<f64> {
+            if self.expr_depth >= MAX_FORMULA_DEPTH {
+                return None;
+            }
             self.skip_ws();
             match self.src.get(self.pos) {
                 Some(b'-') => {
                     self.pos += 1;
-                    self.parse_unary().map(|v| -v)
+                    self.expr_depth += 1;
+                    let res = self.parse_unary().map(|v| -v);
+                    self.expr_depth -= 1;
+                    res
                 }
                 Some(b'+') => {
                     self.pos += 1;
-                    self.parse_unary()
+                    self.expr_depth += 1;
+                    let res = self.parse_unary();
+                    self.expr_depth -= 1;
+                    res
                 }
                 _ => self.parse_atom(),
             }
         }
 
         fn parse_atom(&mut self) -> Option<f64> {
+            if self.expr_depth >= MAX_FORMULA_DEPTH {
+                return None;
+            }
             self.skip_ws();
             let b = *self.src.get(self.pos)?;
             if b == b'(' {
                 self.pos += 1;
-                let v = self.parse_sum()?;
+                self.expr_depth += 1;
+                let v = self.parse_sum();
+                self.expr_depth -= 1;
+                let v = v?;
                 self.skip_ws();
                 if self.src.get(self.pos) == Some(&b')') {
                     self.pos += 1;
@@ -2030,6 +2182,7 @@ fn eval_odf_expr(
                 self.skip_ws();
                 if self.src.get(self.pos) == Some(&b'(') {
                     self.pos += 1;
+                    self.expr_depth += 1;
                     let mut args = Vec::new();
                     loop {
                         self.skip_ws();
@@ -2037,12 +2190,17 @@ fn eval_odf_expr(
                             self.pos = (self.pos + 1).min(self.src.len());
                             break;
                         }
-                        args.push(self.parse_sum()?);
+                        let Some(arg) = self.parse_sum() else {
+                            self.expr_depth -= 1;
+                            return None;
+                        };
+                        args.push(arg);
                         self.skip_ws();
                         if self.src.get(self.pos) == Some(&b',') {
                             self.pos += 1;
                         }
                     }
+                    self.expr_depth -= 1;
                     let a0 = args.first().copied().unwrap_or(0.0);
                     let a1 = args.get(1).copied().unwrap_or(0.0);
                     let a2 = args.get(2).copied().unwrap_or(0.0);
@@ -2090,6 +2248,7 @@ fn eval_odf_expr(
         env,
         cache,
         depth,
+        expr_depth: 0,
     };
     p.parse_sum().filter(|v| v.is_finite())
 }
@@ -2346,6 +2505,13 @@ fn translate_enhanced_path(path_str: &str, env: &FormulaEnv<'_>) -> Vec<SubPath>
 // Body Rendering
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct TableRenderState {
+    rows_done: usize,
+    rows_truncated: usize,
+    cols_truncated: bool,
+}
+
 struct OdtNote {
     id: String,
     label: String,
@@ -2373,6 +2539,8 @@ struct OdtRenderer<'a, 'doc> {
     list_counters: HashMap<(String, usize), usize>,
     outline_counts: [usize; MAX_OUTLINE_LEVEL],
     outline_started: [bool; MAX_OUTLINE_LEVEL],
+    cells_emitted: usize,
+    html_limit_warned: bool,
 }
 
 impl OdtRenderer<'_, '_> {
@@ -2499,9 +2667,19 @@ impl OdtRenderer<'_, '_> {
         if self.is_in_rejected_insertion() {
             return;
         }
+        if out.len() >= MAX_CHAPTER_HTML_BYTES {
+            if !self.html_limit_warned {
+                self.html_limit_warned = true;
+                self.package
+                    .diagnostics
+                    .warn("odt: chapter HTML byte limit reached; remaining content omitted");
+            }
+            return;
+        }
         match node.local_name() {
             "h" => self.render_heading(node, out, depth),
             "p" => self.render_paragraph(node, out, depth),
+            "numbered-paragraph" => self.render_numbered_paragraph(node, out, depth),
             "list" => self.render_list(node, out, depth, 1, None),
             "table" => self.render_table(node, out, depth),
             "section" => {
@@ -2654,6 +2832,98 @@ impl OdtRenderer<'_, '_> {
         out.push_str("</p>");
     }
 
+    fn render_numbered_paragraph(&mut self, node: Node<'_>, out: &mut String, depth: usize) {
+        if depth > MAX_DEPTH || out.len() >= MAX_CHAPTER_HTML_BYTES {
+            return;
+        }
+        let level = attr_local(node, "level")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_OUTLINE_LEVEL);
+        let style_name = attr_local(node, "style-name");
+        let list_id = attr_local(node, "list-id")
+            .or(style_name)
+            .unwrap_or("_numbered_para")
+            .to_owned();
+        let lvl_spec = self.styles.list_level(style_name, level).cloned();
+        let default_start = lvl_spec.as_ref().map_or(1, |s| s.start_value);
+
+        let current = if let Some(override_val) =
+            attr_local(node, "start-value").and_then(|v| v.parse::<usize>().ok())
+        {
+            override_val.max(1)
+        } else {
+            self.list_counters
+                .get(&(list_id.clone(), level))
+                .copied()
+                .unwrap_or(default_start)
+        };
+        self.list_counters
+            .insert((list_id.clone(), level), current.saturating_add(1));
+        self.list_counters
+            .retain(|(k, lvl), _| k != &list_id || *lvl <= level);
+
+        let prefix = if let Some(num_node) = node.child("number") {
+            let txt = squeeze(&num_node.text());
+            if txt.is_empty() {
+                format!("{current}. ")
+            } else {
+                format!("{txt} ")
+            }
+        } else if let Some(spec) = &lvl_spec {
+            let mut counts = vec![1; level];
+            for (idx, slot) in counts.iter_mut().enumerate().take(level.saturating_sub(1)) {
+                *slot = self
+                    .list_counters
+                    .get(&(list_id.clone(), idx + 1))
+                    .copied()
+                    .unwrap_or(2)
+                    .saturating_sub(1)
+                    .max(1);
+            }
+            counts[level - 1] = current;
+            spec.format_label(&counts, level)
+        } else {
+            format!("{current}. ")
+        };
+
+        if let Some(inner) = node.child("p").or_else(|| node.child("h")) {
+            let style = attr_local(inner, "style-name");
+            let mut css = self
+                .styles
+                .resolve_css("paragraph", style, StylePart::Paragraph);
+            let indent = (level.saturating_sub(1) as f32) * 18.0;
+            if indent > 0.0 && !css.as_str().contains("margin-left:") {
+                css.set("margin-left", Pt(indent));
+            }
+            let tag = if inner.matches("h") {
+                let h_lvl = attr_local(inner, "outline-level")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 6);
+                match h_lvl {
+                    1 => "h1",
+                    2 => "h2",
+                    3 => "h3",
+                    4 => "h4",
+                    5 => "h5",
+                    _ => "h6",
+                }
+            } else {
+                "p"
+            };
+            let _ = write!(out, "<{tag}{}>", css.attribute());
+            push_text(out, &prefix);
+            self.render_inlines(inner, out, depth + 1);
+            let _ = write!(out, "</{tag}>");
+        } else {
+            out.push_str("<p>");
+            push_text(out, &prefix);
+            self.render_inlines(node, out, depth + 1);
+            out.push_str("</p>");
+        }
+    }
+
     fn render_list(
         &mut self,
         node: Node<'_>,
@@ -2802,8 +3072,19 @@ impl OdtRenderer<'_, '_> {
             out.push_str("</colgroup>");
         }
 
-        let mut rows_done = 0_usize;
-        self.render_table_children(table, false, out, depth + 1, &mut rows_done);
+        let mut state = TableRenderState::default();
+        self.render_table_children(table, false, out, depth + 1, &mut state);
+        if state.rows_truncated > 0 {
+            self.package.diagnostics.warn(format!(
+                "odt: truncated {} table row(s) exceeding limit {MAX_ROWS}",
+                state.rows_truncated
+            ));
+        }
+        if state.cols_truncated {
+            self.package.diagnostics.warn(format!(
+                "odt: truncated table columns exceeding limit {MAX_COLS}"
+            ));
+        }
         out.push_str("</table>");
     }
 
@@ -2813,14 +3094,26 @@ impl OdtRenderer<'_, '_> {
         in_tbody: bool,
         out: &mut String,
         depth: usize,
-        rows_done: &mut usize,
+        state: &mut TableRenderState,
     ) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH
+            || self.cells_emitted >= MAX_CELLS
+            || out.len() >= MAX_CHAPTER_HTML_BYTES
+        {
             return;
         }
         for child in container.elements() {
-            if *rows_done >= MAX_ROWS {
+            if self.cells_emitted >= MAX_CELLS || out.len() >= MAX_CHAPTER_HTML_BYTES {
                 break;
+            }
+            if state.rows_done >= MAX_ROWS {
+                if child.matches("table-row") {
+                    let rep = attr_local(child, "number-rows-repeated")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(1);
+                    state.rows_truncated = state.rows_truncated.saturating_add(rep);
+                }
+                continue;
             }
             match child.local_name() {
                 "table-header-rows" => {
@@ -2829,9 +3122,9 @@ impl OdtRenderer<'_, '_> {
                     }
                     for sub in child.elements() {
                         if sub.matches("table-row") {
-                            self.render_table_row(sub, true, out, depth + 1, rows_done);
+                            self.render_table_row(sub, true, out, depth + 1, state);
                         } else if sub.matches("table-row-group") {
-                            self.render_table_children(sub, true, out, depth + 1, rows_done);
+                            self.render_table_children(sub, true, out, depth + 1, state);
                         }
                     }
                     if !in_tbody {
@@ -2839,13 +3132,13 @@ impl OdtRenderer<'_, '_> {
                     }
                 }
                 "table-row" => {
-                    self.render_table_row(child, false, out, depth + 1, rows_done);
+                    self.render_table_row(child, false, out, depth + 1, state);
                 }
                 "table-rows" | "table-row-group" => {
                     if !in_tbody {
                         out.push_str("<tbody>");
                     }
-                    self.render_table_children(child, true, out, depth + 1, rows_done);
+                    self.render_table_children(child, true, out, depth + 1, state);
                     if !in_tbody {
                         out.push_str("</tbody>");
                     }
@@ -2861,21 +3154,37 @@ impl OdtRenderer<'_, '_> {
         is_header: bool,
         out: &mut String,
         depth: usize,
-        rows_done: &mut usize,
+        state: &mut TableRenderState,
     ) {
-        if *rows_done >= MAX_ROWS {
+        if self.cells_emitted >= MAX_CELLS || out.len() >= MAX_CHAPTER_HTML_BYTES {
             return;
         }
-        let repeat = attr_local(row, "number-rows-repeated")
+        let raw_repeat = attr_local(row, "number-rows-repeated")
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(1)
-            .min(MAX_REPEATS)
-            .min(MAX_ROWS - *rows_done);
+            .unwrap_or(1);
+        if state.rows_done >= MAX_ROWS {
+            state.rows_truncated = state.rows_truncated.saturating_add(raw_repeat);
+            return;
+        }
+        let avail_rows = MAX_ROWS - state.rows_done;
+        if raw_repeat > avail_rows {
+            state.rows_truncated = state.rows_truncated.saturating_add(raw_repeat - avail_rows);
+        }
+        let repeat = raw_repeat.min(MAX_REPEATS).min(avail_rows);
         let cell_tag = if is_header { "th" } else { "td" };
         let row_h = attr_local(row, "style-name").and_then(|n| self.styles.row_height(n));
 
         for _ in 0..repeat {
-            *rows_done += 1;
+            if self.cells_emitted >= MAX_CELLS || out.len() >= MAX_CHAPTER_HTML_BYTES {
+                if !self.html_limit_warned {
+                    self.html_limit_warned = true;
+                    self.package
+                        .diagnostics
+                        .warn("odt: table cell or chapter HTML byte limit reached");
+                }
+                break;
+            }
+            state.rows_done += 1;
             if let Some(h) = row_h {
                 let _ = write!(out, "<tr style=\"height:{};\">", Pt(h));
             } else {
@@ -2883,7 +3192,11 @@ impl OdtRenderer<'_, '_> {
             }
             let mut cols_done = 0_usize;
             for cell in row.elements() {
+                if self.cells_emitted >= MAX_CELLS || out.len() >= MAX_CHAPTER_HTML_BYTES {
+                    break;
+                }
                 if cols_done >= MAX_COLS {
+                    state.cols_truncated = true;
                     break;
                 }
                 if cell.matches("covered-table-cell") {
@@ -2893,14 +3206,18 @@ impl OdtRenderer<'_, '_> {
                 if !cell.matches("table-cell") {
                     continue;
                 }
-                let cell_rep = attr_local(cell, "number-columns-repeated")
+                let raw_cell_rep = attr_local(cell, "number-columns-repeated")
                     .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .min(MAX_COLS - cols_done);
+                    .unwrap_or(1);
+                let avail_cols = MAX_COLS - cols_done;
+                if raw_cell_rep > avail_cols {
+                    state.cols_truncated = true;
+                }
+                let cell_rep = raw_cell_rep.min(MAX_REPEATS).min(avail_cols);
                 let colspan = attr_local(cell, "number-columns-spanned")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(1)
-                    .clamp(1, MAX_COLS);
+                    .clamp(1, avail_cols.max(1));
                 let rowspan = attr_local(cell, "number-rows-spanned")
                     .and_then(|v| v.parse::<usize>().ok())
                     .unwrap_or(1)
@@ -2912,9 +3229,21 @@ impl OdtRenderer<'_, '_> {
                 );
                 let mut cell_inner = String::new();
                 for sub in cell.elements() {
+                    if out.len().saturating_add(cell_inner.len()) >= MAX_CHAPTER_HTML_BYTES
+                        || self.cells_emitted >= MAX_CELLS
+                    {
+                        break;
+                    }
                     self.render_block(sub, &mut cell_inner, depth + 1);
                 }
                 for _ in 0..cell_rep {
+                    if self.cells_emitted >= MAX_CELLS
+                        || cols_done >= MAX_COLS
+                        || out.len().saturating_add(cell_inner.len()) >= MAX_CHAPTER_HTML_BYTES
+                    {
+                        break;
+                    }
+                    self.cells_emitted += 1;
                     cols_done += colspan;
                     let _ = write!(out, "<{cell_tag}");
                     if colspan > 1 {
@@ -3134,6 +3463,7 @@ impl OdtRenderer<'_, '_> {
         if let Some(h) = attr_local(frame, "height").and_then(length) {
             css.set("height", Pt(h));
         }
+        apply_odf_draw_transform(frame, &mut css, false);
 
         if let Some(img) = frame.child("image")
             && let Some(href) = attr_local(img, "href")
@@ -3224,6 +3554,7 @@ impl OdtRenderer<'_, '_> {
         if let Some(h) = attr_local(shape, "height").and_then(length) {
             css.set("height", Pt(h));
         }
+        apply_odf_draw_transform(shape, &mut css, false);
         if shape.matches("ellipse") || shape.matches("circle") {
             css.set("border-radius", "50%");
         } else if shape.matches("rect")
@@ -3495,5 +3826,70 @@ mod tests {
             "expected internal link to page 1, got {:?}",
             links[0].target
         );
+    }
+
+    #[test]
+    fn odt_handles_numbered_paragraph_draw_transform_and_deep_formula_limit() {
+        // Deeply nested parentheses in custom-shape formula must return None safely instead of stack overflow.
+        let deep_expr = format!("{}1{}", "(".repeat(2000), ")".repeat(2000));
+        let empty_eqs = HashMap::new();
+        let env = FormulaEnv {
+            modifiers: &[],
+            equations: &empty_eqs,
+            left: 0.0,
+            top: 0.0,
+            right: 100.0,
+            bottom: 100.0,
+            width: 100.0,
+            height: 100.0,
+            logwidth: 100.0,
+            logheight: 100.0,
+        };
+        let mut cache = HashMap::new();
+        assert_eq!(eval_odf_expr(&deep_expr, &env, &mut cache, 0), None);
+        assert_eq!(
+            eval_odf_expr("((2 + 3) * 4)", &env, &mut cache, 0),
+            Some(20.0)
+        );
+
+        // draw:transform parser handles translate, rotate, scale, and matrix.
+        let xform = parse_odf_draw_transform("rotate(0.78539816) translate(72pt 36pt)")
+            .expect("transform parses");
+        assert!(xform.contains("translate(72pt, 36pt)"), "got: {xform}");
+        assert!(xform.contains("rotate(-45.000deg)"), "got: {xform}");
+        let mat = parse_odf_draw_transform("scale(2 3) matrix(1 0 0 1 10pt 20pt)")
+            .expect("matrix parses");
+        assert!(
+            mat.contains("matrix(1.0000, 0.0000, 0.0000, 1.0000, 10.00, 20.00)"),
+            "got: {mat}"
+        );
+        assert!(mat.contains("scale(2.0000, 3.0000)"), "got: {mat}");
+
+        // text:numbered-paragraph renders its text and sequential numbering.
+        let content = br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+            xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0">
+            <office:body><office:text>
+              <text:numbered-paragraph text:list-id="L1" text:level="1">
+                <text:p>FirstNumberedItem</text:p>
+              </text:numbered-paragraph>
+              <text:numbered-paragraph text:list-id="L1" text:level="1">
+                <text:p>SecondNumberedItem</text:p>
+              </text:numbered-paragraph>
+              <draw:rect svg:width="60pt" svg:height="30pt" draw:transform="translate(10pt 20pt)">
+                <text:p>TransformedRect</text:p>
+              </draw:rect>
+            </office:text></office:body>
+        </office:document-content>"#;
+        let file = zip(&[
+            ("mimetype", b"application/vnd.oasis.opendocument.text"),
+            ("content.xml", content),
+        ]);
+        let doc = open(file, &test_options()).expect("opens ODT");
+        let p0 = page_strings(&doc, 0);
+        assert!(p0.contains("1. FirstNumberedItem"), "got: {p0}");
+        assert!(p0.contains("2. SecondNumberedItem"), "got: {p0}");
+        assert!(p0.contains("TransformedRect"), "got: {p0}");
     }
 }

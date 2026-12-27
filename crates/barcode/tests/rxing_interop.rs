@@ -2,9 +2,10 @@
 //! against `rxing` (external third-party ISO/IEC barcode encoder and decoder).
 //!
 //! Exercises:
-//! 1. `RuPDF` Encode -> `rxing` Decode across all 14 active ISO formats (`Pdf417` text/digits/binary,
-//!    `QrCode`, `MicroQrCode`, `DataMatrix`, `Aztec`, `Code128`, `Code93`, `Code39`, `Codabar`,
-//!    `Itf`, `Ean13`, `Ean8`, `UpcA`, `UpcE`).
+//! 1. `RuPDF` Encode -> `rxing` Decode across all active ISO/SMPTE formats supported by `rxing`
+//!    (`Pdf417` text/digits/binary, `QrCode`, `MicroQrCode`, `RmQrCode`, `DataMatrix`, `Aztec`,
+//!    `MaxiCode`, `Code128`, `Code93`, `Code39`, `Codabar`, `Itf`, `Ean13`, `Ean8`, `UpcA`, `UpcE`,
+//!    `DataBar`, `DataBarExpanded`, `DxFilmEdge`).
 //! 2. `rxing` Encode -> `RuPDF` Decode across all 13 `rxing::MultiFormatWriter` formats (`Pdf417`
 //!    text/digits/mixed/Latin-1, `QrCode`, `DataMatrix`, `Aztec`, `Code128`, `Code93`, `Code39`,
 //!    `Codabar`, `Itf`, `Ean13`, `Ean8`, `UpcA`, `UpcE`).
@@ -715,11 +716,15 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
         );
     }
 
-    // GS1 DataBar Expanded single-row and stacked (RuPDF -> rxing RSS_EXPANDED).
+    // GS1 DataBar Expanded single-row and stacked (RuPDF -> rxing RSS_EXPANDED), including text
+    // fields followed by an FNC1 separator and another AI (BAR-12 / N-25 / N-51).
     for expanded in [
         "(01)09501101530003(10)ABC123",
         "(01)00012345678905(17)261231(10)LOT99",
         "(10)BATCH-2026",
+        "(10)ABC(21)123",
+        "(10)abc(21)456",
+        "(01)09501101530003(10)LOT99(21)12345",
     ] {
         assert_rupdf_to_rxing(
             BarcodeFormat::DataBarExpanded,
@@ -731,24 +736,58 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
     }
     let mut stacked_exp = EncodeOptions::default();
     stacked_exp.stacked = StackedMode::Stacked;
-    assert_rupdf_to_rxing(
-        BarcodeFormat::DataBarExpanded,
-        RxFormat::RSS_EXPANDED,
+    for stacked_payload in [
         "(01)09501101530003(17)261231(10)STACKED7",
-        "(01)09501101530003(17)261231(10)STACKED7",
-        &stacked_exp,
-    );
+        "(01)09501101530003(10)ABC(21)12345",
+    ] {
+        assert_rupdf_to_rxing(
+            BarcodeFormat::DataBarExpanded,
+            RxFormat::RSS_EXPANDED,
+            stacked_payload,
+            stacked_payload,
+            &stacked_exp,
+        );
+        let sym = encode(
+            BarcodeFormat::DataBarExpanded,
+            stacked_payload,
+            &stacked_exp,
+        )
+        .expect("encode stacked expanded");
+        let pm = sym.to_pixmap(5).expect("stacked expanded pixmap");
+        let dec = decode_pixmap(
+            &pm,
+            &DecodeOptions {
+                formats: vec![BarcodeFormat::DataBarExpanded],
+                ..DecodeOptions::default()
+            },
+        )
+        .expect("decode stacked expanded");
+        assert_eq!(dec[0].text, stacked_payload);
+    }
 
-    // GS1 DataBar Limited (ISO/IEC 24724 Clause 5.3 + Mod-89 check character round-trip).
+    // GS1 DataBar Limited (ISO/IEC 24724 Clause 6.1 + Mod-89 check character; rxing 0.9 lacks an
+    // RSS_LIMITED reader, so verify `(01)`-prefixed & raw GTIN-14 payloads and auto-detection).
     let mut lim_opts = DecodeOptions::default();
     lim_opts.formats = vec![BarcodeFormat::DataBarLimited];
-    for lim_gtin in ["00012345678905", "15012345678907"] {
+    for (input, expected) in [
+        ("00012345678905", "00012345678905"),
+        ("(01)00012345678905", "00012345678905"),
+        ("15012345678907", "15012345678907"),
+        ("(01)19999999999991", "19999999999991"),
+    ] {
         let lim_sym =
-            encode(BarcodeFormat::DataBarLimited, lim_gtin, &default).expect("encode limited");
+            encode(BarcodeFormat::DataBarLimited, input, &default).expect("encode limited");
         assert_eq!(lim_sym.width(), 79);
         let lim_pm = lim_sym.to_pixmap(5).expect("limited pixmap");
         let lim_dec = decode_pixmap(&lim_pm, &lim_opts).expect("decode limited");
-        assert_eq!(lim_dec[0].text, lim_gtin);
+        assert_eq!(lim_dec[0].text, expected);
+        let auto_dec = decode_pixmap(&lim_pm, &DecodeOptions::default()).expect("auto limited");
+        assert!(
+            auto_dec
+                .iter()
+                .any(|d| d.format == BarcodeFormat::DataBarLimited && d.text == expected),
+            "auto-detect missed DataBarLimited for {input}"
+        );
     }
 
     // 2. BAR-05: Rectangular Micro QR (ISO/IEC 23941) Levels M and H -> rxing RECTANGULAR_MICRO_QR_CODE.

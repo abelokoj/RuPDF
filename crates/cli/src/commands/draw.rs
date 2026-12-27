@@ -48,7 +48,7 @@ use crate::pages::parse_page_ranges;
 pub(crate) const OCR_ENV_MODEL_DIR: &str = "RUPDF_OCR_MODEL_DIR";
 
 /// Fail-fast error emitted when OCR runs without `--model-dir` / `RUPDF_OCR_MODEL_DIR` or explicit template mode.
-pub(crate) const OCR_MODEL_DIR_REQUIRED_ERROR: &str = "OCR model directory required: pass --model-dir <dir> (or set RUPDF_OCR_MODEL_DIR) containing text-detection.rten and text-recognition.rten";
+pub(crate) const OCR_MODEL_DIR_REQUIRED_ERROR: &str = "OCR model directory required: pass --model-dir <dir> (or set RUPDF_OCR_MODEL_DIR) containing text-detection.rten and text-recognition.rten (download from https://github.com/robertknight/ocrs)";
 
 const DRAW_SHORT: &str = "qp:o:F:R:r:w:h:fB:c:e:G:Is:A:DiW:H:S:T:t:d:U:XLvPl:y:Yz:Z:M:NO:am:Kb:k:";
 

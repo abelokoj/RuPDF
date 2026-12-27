@@ -35,10 +35,11 @@ const MAX_CORPUS_PDFS: usize = 3;
 const MAX_CORPUS_PDF_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Parsed CLI options for `rupdf-parity ci-bench`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct BenchOptions {
     out_dir: PathBuf,
     runs: usize,
+    max_median_ratio: Option<f64>,
 }
 
 /// One benchmark PDF fixture on disk.
@@ -89,6 +90,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 fn parse_args(root: &Path, args: &[&str]) -> Result<BenchOptions, String> {
     let mut out_dir = root.join("target/parity");
     let mut runs = DEFAULT_RUNS;
+    let mut max_median_ratio: Option<f64> = None;
     let mut idx = 0_usize;
     while let Some(&word) = args.get(idx) {
         match word {
@@ -116,10 +118,38 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<BenchOptions, String> {
                 }
                 idx += 2;
             }
-            other => return Err(format!("unknown ci-bench option '{other}'")),
+            "--max-median-ratio" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "expected a ratio after --max-median-ratio".to_owned())?;
+                max_median_ratio = Some(parse_positive_ratio(raw)?);
+                idx += 2;
+            }
+            other => {
+                if let Some(raw) = other.strip_prefix("--max-median-ratio=") {
+                    max_median_ratio = Some(parse_positive_ratio(raw)?);
+                    idx += 1;
+                } else {
+                    return Err(format!("unknown ci-bench option '{other}'"));
+                }
+            }
         }
     }
-    Ok(BenchOptions { out_dir, runs })
+    Ok(BenchOptions {
+        out_dir,
+        runs,
+        max_median_ratio,
+    })
+}
+
+fn parse_positive_ratio(raw: &str) -> Result<f64, String> {
+    let ratio = raw
+        .parse::<f64>()
+        .map_err(|_| format!("invalid --max-median-ratio value '{raw}'"))?;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return Err("--max-median-ratio must be a positive finite number".to_owned());
+    }
+    Ok(ratio)
 }
 
 fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
@@ -178,10 +208,27 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
 
     let tsv_path = options.out_dir.join("ci-bench.tsv");
     write_bench_tsv(&tsv_path, &rows)?;
-    print_summary_table(&rows);
+    let overall_ratio = print_summary_table(&rows);
     println!("ci-bench report written to {}", tsv_path.display());
 
     let _ = fs::remove_dir_all(&work_dir);
+    enforce_median_ratio(overall_ratio, options.max_median_ratio, &tsv_path)
+}
+
+fn enforce_median_ratio(
+    overall_ratio: Option<f64>,
+    max_median_ratio: Option<f64>,
+    tsv_path: &Path,
+) -> Result<(), String> {
+    if let (Some(limit), Some(actual)) = (max_median_ratio, overall_ratio)
+        && actual > limit
+    {
+        return Err(format!(
+            "ci-bench gate C-30 failed: overall median rupdf/mutool ratio {actual:.2}x \
+             exceeds --max-median-ratio {limit:.2}x (see {})",
+            tsv_path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -508,7 +555,7 @@ fn write_bench_tsv(path: &Path, rows: &[BenchRow]) -> Result<(), String> {
     tsv::write(path, columns, formatted)
 }
 
-fn print_summary_table(rows: &[BenchRow]) {
+fn print_summary_table(rows: &[BenchRow]) -> Option<f64> {
     println!(
         "{:<24} {:<12} {:>12} {:>12} {:>10}",
         "fixture", "operation", "rupdf(ms)", "mutool(ms)", "ratio"
@@ -529,9 +576,12 @@ fn print_summary_table(rows: &[BenchRow]) {
             row.fixture, row.operation, row.rupdf_median_ms, mutool_text, ratio_text
         );
     }
-    if !ratios.is_empty() {
+    if ratios.is_empty() {
+        None
+    } else {
         let overall = median_ms(&mut ratios);
         println!("overall median rupdf/mutool ratio: {overall:.2}x");
+        Some(overall)
     }
 }
 
@@ -740,12 +790,42 @@ mod tests {
         let defaults = parse_args(root, &[]).expect("default ci-bench args");
         assert_eq!(defaults.out_dir, root.join("target/parity"));
         assert_eq!(defaults.runs, DEFAULT_RUNS);
+        assert_eq!(defaults.max_median_ratio, None);
 
-        let custom = parse_args(root, &["--out-dir", "target/out", "--runs", "3"])
-            .expect("custom ci-bench args");
+        let custom = parse_args(
+            root,
+            &[
+                "--out-dir",
+                "target/out",
+                "--runs",
+                "3",
+                "--max-median-ratio",
+                "2.0",
+            ],
+        )
+        .expect("custom ci-bench args");
         assert_eq!(custom.out_dir, root.join("target/out"));
         assert_eq!(custom.runs, 3);
+        assert_eq!(custom.max_median_ratio, Some(2.0));
+
+        let eq_flag = parse_args(root, &["--max-median-ratio=1.75"]).expect("equals syntax");
+        assert_eq!(eq_flag.max_median_ratio, Some(1.75));
+
         assert!(parse_args(root, &["--runs", "0"]).is_err());
+        assert!(parse_args(root, &["--max-median-ratio", "0"]).is_err());
+        assert!(parse_args(root, &["--max-median-ratio", "-1.5"]).is_err());
+        assert!(parse_args(root, &["--max-median-ratio", "nan"]).is_err());
+        assert!(parse_args(root, &["--max-median-ratio"]).is_err());
+    }
+
+    #[test]
+    fn enforces_max_median_ratio_gate() {
+        let report = Path::new("target/parity/ci-bench.tsv");
+        assert!(enforce_median_ratio(Some(1.85), Some(2.0), report).is_ok());
+        assert!(enforce_median_ratio(Some(2.0), Some(2.0), report).is_ok());
+        assert!(enforce_median_ratio(None, Some(2.0), report).is_ok());
+        assert!(enforce_median_ratio(Some(2.88), None, report).is_ok());
+        assert!(enforce_median_ratio(Some(2.01), Some(2.0), report).is_err());
     }
 
     #[test]

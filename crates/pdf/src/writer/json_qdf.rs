@@ -783,8 +783,12 @@ pub fn fix_qdf(edited_bytes: &[u8]) -> Result<Vec<u8>, WritePdfError> {
                     {
                         let kw_start = post_lexer.position() - kw.len();
                         let data_start = qdf_stream_data_start(edited_bytes, kw_start + 6);
+                        let declared_len = dict
+                            .get("Length")
+                            .and_then(Object::as_int)
+                            .and_then(|v| usize::try_from(v).ok());
                         let (data_end, after_endstream) =
-                            find_endstream_marker(edited_bytes, data_start).ok_or(
+                            find_endstream_marker(edited_bytes, data_start, declared_len).ok_or(
                                 WritePdfError::InvalidInput("unterminated stream in QDF input"),
                             )?;
                         let stream_slice = &edited_bytes[data_start..data_end];
@@ -959,25 +963,56 @@ fn qdf_stream_data_start(data: &[u8], after_keyword: usize) -> usize {
         }
 }
 
-fn find_endstream_marker(data: &[u8], start: usize) -> Option<(usize, usize)> {
+fn find_endstream_marker(
+    data: &[u8],
+    start: usize,
+    declared_len: Option<usize>,
+) -> Option<(usize, usize)> {
     const MARKER: &[u8] = b"endstream";
+    let is_endstream_at = |idx: usize| -> Option<usize> {
+        let end = idx.checked_add(MARKER.len())?;
+        if data.get(idx..end) == Some(MARKER)
+            && data
+                .get(end)
+                .is_none_or(|&b| is_whitespace(b) || !is_regular(b))
+        {
+            Some(end)
+        } else {
+            None
+        }
+    };
+
+    // Trust `/Length` when it points right before an optional EOL + `endstream` so binary streams
+    // ending in `\r` or containing literal `endstream` never lose bytes.
+    if let Some(len) = declared_len
+        && let Some(content_end) = start.checked_add(len)
+        && content_end <= data.len()
+    {
+        let rest = &data[content_end..];
+        let eol_skip = if rest.starts_with(b"\r\n") {
+            Some(2)
+        } else if rest.starts_with(b"\n") || rest.starts_with(b"\r") {
+            Some(1)
+        } else {
+            Some(0)
+        };
+        if let Some(skip) = eol_skip
+            && let Some(after) = is_endstream_at(content_end + skip)
+        {
+            return Some((content_end, after));
+        }
+    }
+
     let mut pos = start;
     while pos + MARKER.len() <= data.len() {
-        if &data[pos..pos + MARKER.len()] == MARKER {
-            let after = pos + MARKER.len();
-            let boundary_after = data
-                .get(after)
-                .is_none_or(|&b| is_whitespace(b) || !is_regular(b));
-            if boundary_after {
-                // Trim at most one EOL (`\r\n`, `\n`, or `\r`) immediately preceding `endstream`.
-                let mut content_end = pos;
-                if content_end >= start + 2 && &data[content_end - 2..content_end] == b"\r\n" {
-                    content_end -= 2;
-                } else if content_end > start && matches!(data[content_end - 1], b'\n' | b'\r') {
-                    content_end -= 1;
-                }
-                return Some((content_end, after));
+        if let Some(after) = is_endstream_at(pos) {
+            // Strip only the single `\n` written by `write_qdf` before `endstream` (never strip
+            // `\r\n` as two bytes, because binary streams ending in `\r` are written as `\r\n`).
+            let mut content_end = pos;
+            if content_end > start && data[content_end - 1] == b'\n' {
+                content_end -= 1;
             }
+            return Some((content_end, after));
         }
         pos += 1;
     }
@@ -2688,5 +2723,48 @@ mod tests {
 
         let stripped = remove_page_thumbnails(&with_thumb);
         assert_eq!(read_page_thumbnail(&stripped, 0).expect("reads none"), None);
+    }
+
+    #[test]
+    fn fix_qdf_preserves_trailing_carriage_return_in_binary_streams() {
+        let binary_payload = b"BIN\x01\x02\r".to_vec();
+        let mut edit = Edit::new(&File::empty());
+        let stream_ref = edit.add(Stream::new(Dict::new(), binary_payload.clone()));
+        let mut page = Dict::new();
+        page.set("MediaBox", vec![0.into(), 0.into(), 100.into(), 100.into()]);
+        page.set("Contents", stream_ref);
+        edit.insert_page(0, page).expect("inserts page");
+        let file = edit.commit();
+
+        let qdf_bytes = write_qdf(&file).expect("writes QDF");
+        let fixed_bytes = fix_qdf(&qdf_bytes).expect("fixes QDF");
+        let reopened = File::open(Arc::from(fixed_bytes), &OpenOptions::default()).expect("opens");
+        let p0 = reopened.page(0).expect("p0");
+        let Object::Stream(s) = reopened.get(p0.dict(), "Contents") else {
+            panic!("expected Contents stream");
+        };
+        assert_eq!(
+            reopened.stream_bytes(&s).data,
+            binary_payload,
+            "trailing \\r in stream must survive write_qdf + fix_qdf"
+        );
+
+        // Even if /Length is stale (e.g. after manual edit), stripping only the single writer `\n`
+        // still preserves a trailing `\r`.
+        let stale_qdf = String::from_utf8_lossy(&qdf_bytes)
+            .replace("/Length 6", "/Length 99")
+            .into_bytes();
+        let fixed_stale = fix_qdf(&stale_qdf).expect("fixes stale QDF");
+        let reopened_stale =
+            File::open(Arc::from(fixed_stale), &OpenOptions::default()).expect("opens stale");
+        let p0_stale = reopened_stale.page(0).expect("p0");
+        let Object::Stream(s_stale) = reopened_stale.get(p0_stale.dict(), "Contents") else {
+            panic!("expected Contents stream");
+        };
+        assert_eq!(
+            reopened_stale.stream_bytes(&s_stale).data,
+            binary_payload,
+            "trailing \\r must be preserved when falling back to marker scan"
+        );
     }
 }

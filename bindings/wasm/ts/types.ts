@@ -461,8 +461,13 @@ export interface SignatureReport {
   location: string | null;
   digestMatches: boolean;
   signatureValid: boolean;
+  cryptoValid: boolean;
+  chainTrusted: boolean;
+  intact: boolean;
   isValid: boolean;
   hasLaterChanges: boolean;
+  disallowedChanges: string[];
+  warnings: string[];
 }
 
 export interface WidgetSignatureCheck {
@@ -470,8 +475,13 @@ export interface WidgetSignatureCheck {
   isValid: boolean;
   digestMatches: boolean;
   signatureValid: boolean;
+  cryptoValid: boolean;
+  chainTrusted: boolean;
   certificateTrusted: boolean;
+  intact: boolean;
   hasLaterChanges: boolean;
+  disallowedChanges: string[];
+  warnings: string[];
   signerName: string | null;
   reason: string | null;
   location: string | null;
@@ -707,7 +717,12 @@ export interface WasmBindingsModule {
     decodePixmapJson(pixmap: RawPixmap): string;
     decodePageJson(page: RawPage): string;
   };
-  OcrEngine: new () => RawOcrEngine;
+  OcrEngine: {
+    new (): RawOcrEngine;
+    fromBytes(detectionBytes: Uint8Array, recognitionBytes: Uint8Array): RawOcrEngine;
+    fromDir(modelDir?: string, language?: string): RawOcrEngine;
+    template(): RawOcrEngine;
+  };
 }
 
 export interface RawCookie extends RawWasmHandle {

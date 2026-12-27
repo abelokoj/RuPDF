@@ -34,6 +34,8 @@ public final class Context {
                     throw e;
                 }
             }
+            NativeBridge.contextSetAntiAliasLevel(aaLevel);
+            NativeBridge.contextSetIccEnabled(iccEnabled);
         }
     }
 
@@ -54,28 +56,44 @@ public final class Context {
         return NativeBridge.activeHandleCount();
     }
 
-    /** Sets the default anti-aliasing bits ({@code 0}..{@code 8}). */
+    /** Sets the default anti-aliasing bits ({@code 0}..{@code 8}) in the Rust renderer. */
     public static void setAntiAliasLevel(int bits) {
-        aaLevel = Math.max(0, Math.min(8, bits));
+        int clamped = Math.max(0, Math.min(8, bits));
+        aaLevel = clamped;
+        if (INITIALIZED.get()) {
+            NativeBridge.contextSetAntiAliasLevel(clamped);
+        }
     }
 
-    /** Returns the default anti-aliasing bits. */
+    /** Returns the active anti-aliasing bits from the Rust renderer. */
     public static int getAntiAliasLevel() {
+        if (INITIALIZED.get()) {
+            return NativeBridge.contextGetAntiAliasLevel();
+        }
         return aaLevel;
     }
 
-    /** Enables ICC color management. */
+    /** Enables ICC color management in the Rust renderer. */
     public static void enableICC() {
         iccEnabled = true;
+        if (INITIALIZED.get()) {
+            NativeBridge.contextSetIccEnabled(true);
+        }
     }
 
-    /** Disables ICC color management. */
+    /** Disables ICC color management in the Rust renderer. */
     public static void disableICC() {
         iccEnabled = false;
+        if (INITIALIZED.get()) {
+            NativeBridge.contextSetIccEnabled(false);
+        }
     }
 
-    /** Returns whether ICC color management is enabled. */
+    /** Returns whether ICC color management is enabled in the Rust renderer. */
     public static boolean isICCEnabled() {
+        if (INITIALIZED.get()) {
+            return NativeBridge.contextIsIccEnabled();
+        }
         return iccEnabled;
     }
 

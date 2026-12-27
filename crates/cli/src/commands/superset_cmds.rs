@@ -8,6 +8,9 @@ use rupdf::{
     PdfUaLevel, TextChangeKind, compare_documents, validate_pdf_detailed,
 };
 use rupdf_codec::image::encode::png;
+use rupdf_pdf::protect::{ExtendedPdfAProfile, PolicyRule, check_policy, fix_metadata_sync};
+use rupdf_pdf::syntax::write::{WriteOptions, save};
+use rupdf_pdf::writer::{ExtendedProfile, check_extended_conformance};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -31,10 +34,14 @@ const COMPARE_LONG: &[LongFlag] = &[
     LongFlag::value("cmap-dir"),
 ];
 
-const VALIDATE_SHORT: &str = "p:";
+const VALIDATE_SHORT: &str = "p:o:";
 const VALIDATE_LONG: &[LongFlag] = &[
     LongFlag::value("pdfa"),
     LongFlag::value("pdfua"),
+    LongFlag::value("level"),
+    LongFlag::value("policy"),
+    LongFlag::switch("fix-metadata"),
+    LongFlag::value("output"),
     LongFlag::value("password"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
@@ -345,14 +352,18 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
             io.stdout,
             "Usage: {} validate [options] <file.pdf>\n\
              \n\
-             Validate PDF structural syntax and optional PDF/A or PDF/UA conformance.\n\
+             Validate PDF structural syntax and optional PDF/A, PDF/UA, WTPDF, PDF/X, or policy conformance.\n\
              Exit codes: 0 = valid, 3 = violations found.\n\
              \n\
              Options:\n\
-               --pdfa <level>  PDF/A profile: 1b, 2b, 2u, 3b, 4, 4f\n\
-               --pdfua <level> PDF/UA profile: 1, 2\n\
-               -p <password>   Password for encrypted PDF\n\
-               --json          Emit JSON validation report",
+               --pdfa <level>   PDF/A profile: 1b, 2b, 2u, 3b, 4, 4f\n\
+               --pdfua <level>  PDF/UA profile: 1, 2\n\
+               --level <prof>   Extended profile: 1a, 2a, 3a, 3u, 4e, 4f, wtpdf, wtpdf-reuse, pdfx-1a, pdfx-3, pdfx-4\n\
+               --policy <json>  JSON file listing declarative policy rules to evaluate\n\
+               --fix-metadata   Synchronize /Info and XMP metadata (writes to -o <out.pdf>)\n\
+               -o <out.pdf>     Output path when --fix-metadata is used\n\
+               -p <password>    Password for encrypted PDF\n\
+               --json           Emit JSON validation report",
             io.program
         )?;
         return Ok(EXIT_OK);
@@ -387,24 +398,70 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
         });
     }
 
+    let extended_profile = parsed
+        .long_value("level")
+        .map(parse_extended_profile)
+        .transpose()?;
+    let policy_rules = parsed
+        .long_value("policy")
+        .map(load_policy_rules)
+        .transpose()?;
+    let do_fix_metadata = parsed.has_long("fix-metadata");
+
     let mut open_opts = OpenOptions::default();
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
     open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
-    let doc = Document::open_with(input, &open_opts)?;
+    let mut doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
         return Err(CliError::runtime(format!(
             "document {input:?} requires a password (pass -p)"
         )));
     }
 
+    let mut metadata_fixes: Vec<String> = Vec::new();
+    let mut fixed_output: Option<String> = None;
+    if do_fix_metadata {
+        let Some(pdf) = doc.as_pdf() else {
+            return Err(CliError::usage("--fix-metadata requires a PDF document"));
+        };
+        let (synced, fixes) = fix_metadata_sync(pdf.file());
+        metadata_fixes = fixes;
+        if let Some(out_path) = parsed.value('o').or_else(|| parsed.long_value("output")) {
+            save(&synced, out_path, &WriteOptions::default())?;
+            fixed_output = Some(out_path.to_owned());
+        }
+        doc = Document::from_pdf_file(synced, &open_opts);
+    }
+
     let report = validate_pdf_detailed(&doc, target)?;
-    let valid = report.is_valid();
+    let extended_report = match (extended_profile, doc.as_pdf()) {
+        (Some(profile), Some(pdf)) => {
+            Some((profile, check_extended_conformance(pdf.file(), profile)))
+        }
+        (Some(_), None) => {
+            return Err(CliError::usage("--level requires a PDF document"));
+        }
+        (None, _) => None,
+    };
+    let policy_report = match (policy_rules.as_deref(), doc.as_pdf()) {
+        (Some(rules), Some(pdf)) => Some(check_policy(pdf.file(), rules)),
+        (Some(_), None) => {
+            return Err(CliError::usage("--policy requires a PDF document"));
+        }
+        (None, _) => None,
+    };
+
+    let extended_valid = extended_report
+        .as_ref()
+        .is_none_or(|(_, rep)| rep.is_conformant());
+    let policy_valid = policy_report.as_ref().is_none_or(|rep| rep.passed);
+    let valid = report.is_valid() && extended_valid && policy_valid;
     let exit_code = if valid { EXIT_OK } else { EXIT_CHECK_FAILED };
 
     if json_mode {
-        let violations: Vec<Value> = report
+        let mut violations: Vec<Value> = report
             .conformance
             .violations
             .iter()
@@ -417,6 +474,16 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
                 })
             })
             .collect();
+        if let Some((_, ref ext_rep)) = extended_report {
+            for v in &ext_rep.violations {
+                violations.push(json!({
+                    "standard": v.standard,
+                    "clause": v.clause,
+                    "message": v.message,
+                    "object": v.object.map(|id| format!("{} {} R", id.number, id.generation)),
+                }));
+            }
+        }
         let syntax_problems: Vec<Value> = report
             .syntax
             .problems
@@ -429,34 +496,72 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
                 })
             })
             .collect();
+        let policy_json: Option<Value> = policy_report.as_ref().map(|rep| {
+            let items: Vec<Value> = rep
+                .findings
+                .iter()
+                .map(|f| {
+                    json!({
+                        "rule": format!("{:?}", f.rule),
+                        "passed": f.passed,
+                        "message": f.message,
+                    })
+                })
+                .collect();
+            json!({
+                "passed": rep.passed,
+                "findings": items,
+            })
+        });
         io.write_json(&json!({
             "command": "validate",
             "input": input,
             "valid": valid,
             "pdf_a": target.pdf_a.map(PdfALevel::label),
             "pdf_ua": target.pdf_ua.map(PdfUaLevel::label),
+            "level": extended_profile.map(ExtendedProfile::label),
             "violation_count": violations.len(),
             "syntax_problem_count": syntax_problems.len(),
             "violations": violations,
             "syntax_problems": syntax_problems,
+            "policy": policy_json,
+            "metadata_fixes": metadata_fixes,
+            "output": fixed_output,
         }))?;
     } else if valid {
         writeln!(
             io.stdout,
             "valid: {input} ({})",
-            report.conformance.conformance
+            extended_profile
+                .map(|p| p.label().to_owned())
+                .unwrap_or_else(|| report.conformance.conformance.to_string())
         )?;
+        if !metadata_fixes.is_empty() {
+            writeln!(
+                io.stdout,
+                "Metadata fixes applied ({}):",
+                metadata_fixes.len()
+            )?;
+            for fix in &metadata_fixes {
+                writeln!(io.stdout, "  - {fix}")?;
+            }
+        }
     } else {
-        let profile_violations: Vec<_> = report
+        let mut profile_violations: Vec<_> = report
             .conformance
             .violations
             .iter()
             .filter(|v| v.standard != "PDF" || report.syntax.problems.is_empty())
             .collect();
+        if let Some((_, ref ext_rep)) = extended_report {
+            profile_violations.extend(ext_rep.violations.iter());
+        }
         writeln!(
             io.stdout,
             "invalid: {input} ({}) -- {} syntax issue(s), {} conformance violation(s)",
-            report.conformance.conformance,
+            extended_profile
+                .map(|p| p.label().to_owned())
+                .unwrap_or_else(|| report.conformance.conformance.to_string()),
             report.syntax.problems.len(),
             profile_violations.len()
         )?;
@@ -507,7 +612,151 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
                 }
             }
         }
+        if let Some(ref pol) = policy_report {
+            let failed: Vec<_> = pol.findings.iter().filter(|f| !f.passed).collect();
+            if !failed.is_empty() {
+                writeln!(io.stdout, "Policy failures ({}):", failed.len())?;
+                for finding in failed {
+                    writeln!(io.stdout, "  - {}", finding.message)?;
+                }
+            }
+        }
     }
 
     Ok(exit_code)
+}
+
+fn parse_extended_profile(raw: &str) -> CliResult<ExtendedProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1a" | "pdfa-1a" | "pdf/a-1a" | "a-1a" => Ok(ExtendedProfile::PdfA1a),
+        "2a" | "pdfa-2a" | "pdf/a-2a" | "a-2a" => Ok(ExtendedProfile::PdfA2a),
+        "3a" | "pdfa-3a" | "pdf/a-3a" | "a-3a" => Ok(ExtendedProfile::PdfA3a),
+        "3u" | "pdfa-3u" | "pdf/a-3u" | "a-3u" => Ok(ExtendedProfile::PdfA3u),
+        "4e" | "pdfa-4e" | "pdf/a-4e" | "a-4e" => Ok(ExtendedProfile::PdfA4e),
+        "4f" | "pdfa-4f" | "pdf/a-4f" | "a-4f" => Ok(ExtendedProfile::PdfA4f),
+        "wtpdf" | "wtpdf-accessibility" | "wtpdf-1.0" => Ok(ExtendedProfile::WtpdfAccessibility),
+        "wtpdf-reuse" => Ok(ExtendedProfile::WtpdfReuse),
+        "pdfx-1a" | "pdf/x-1a" | "x1a" | "x-1a" => Ok(ExtendedProfile::PdfX1a),
+        "pdfx-3" | "pdf/x-3" | "x3" | "x-3" => Ok(ExtendedProfile::PdfX3),
+        "pdfx-4" | "pdf/x-4" | "x4" | "x-4" => Ok(ExtendedProfile::PdfX4),
+        other => Err(CliError::usage(format!(
+            "unknown --level profile {other:?}; expected 1a, 2a, 3a, 3u, 4e, 4f, wtpdf, wtpdf-reuse, pdfx-1a, pdfx-3, or pdfx-4"
+        ))),
+    }
+}
+
+fn load_policy_rules(path: &str) -> CliResult<Vec<PolicyRule>> {
+    let raw = fs::read_to_string(path)
+        .map_err(|err| CliError::runtime(format!("cannot read policy file {path:?}: {err}")))?;
+    let val: Value = serde_json::from_str(&raw)?;
+    let arr = if let Some(a) = val.as_array() {
+        a
+    } else if let Some(a) = val.get("rules").and_then(Value::as_array) {
+        a
+    } else {
+        return Err(CliError::usage(
+            "policy JSON must be an array of rule objects or {\"rules\": [...]}",
+        ));
+    };
+
+    let mut rules = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            rules.push(parse_simple_policy_rule(s)?);
+            continue;
+        }
+        let obj = item
+            .as_object()
+            .ok_or_else(|| CliError::usage("each policy rule must be a string or JSON object"))?;
+        let rule_type = obj
+            .get("rule")
+            .or_else(|| obj.get("type"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| CliError::usage("policy rule object requires string \"rule\" field"))?;
+        let parsed_rule = match rule_type.trim().to_ascii_lowercase().as_str() {
+            "require_pdfa" | "pdfa" => PolicyRule::RequirePdfA,
+            "require_pdfa_profile" | "pdfa_profile" => {
+                let level = obj
+                    .get("profile")
+                    .or_else(|| obj.get("level"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CliError::usage("require_pdfa_profile requires string \"profile\"")
+                    })?;
+                PolicyRule::RequirePdfAProfile(parse_policy_pdfa_profile(level)?)
+            }
+            "forbid_encryption" | "no_encryption" => PolicyRule::ForbidEncryption,
+            "forbid_javascript" | "forbid_js" | "no_js" => PolicyRule::ForbidJavaScript,
+            "max_page_count" | "max_pages" => {
+                let max = obj
+                    .get("max")
+                    .or_else(|| obj.get("limit"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| CliError::usage("max_page_count requires integer \"max\""))?;
+                PolicyRule::MaxPageCount(max as usize)
+            }
+            "require_metadata_field" | "require_metadata" => {
+                let field = obj.get("field").and_then(Value::as_str).ok_or_else(|| {
+                    CliError::usage("require_metadata_field requires string \"field\"")
+                })?;
+                PolicyRule::RequireMetadataField(field.to_owned())
+            }
+            "require_tagged" | "tagged" => PolicyRule::RequireTagged,
+            "forbid_unembedded_fonts" | "embed_fonts" => PolicyRule::ForbidUnembeddedFonts,
+            "custom_info_match" => {
+                let key = obj
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CliError::usage("custom_info_match requires string \"key\""))?;
+                let expected = obj
+                    .get("expected")
+                    .or_else(|| obj.get("value"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        CliError::usage("custom_info_match requires string \"expected\"")
+                    })?;
+                PolicyRule::CustomInfoMatch {
+                    key: key.to_owned(),
+                    expected: expected.to_owned(),
+                }
+            }
+            other => {
+                return Err(CliError::usage(format!("unknown policy rule {other:?}")));
+            }
+        };
+        rules.push(parsed_rule);
+    }
+    Ok(rules)
+}
+
+fn parse_simple_policy_rule(name: &str) -> CliResult<PolicyRule> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "require_pdfa" | "pdfa" => Ok(PolicyRule::RequirePdfA),
+        "forbid_encryption" | "no_encryption" => Ok(PolicyRule::ForbidEncryption),
+        "forbid_javascript" | "forbid_js" | "no_js" => Ok(PolicyRule::ForbidJavaScript),
+        "require_tagged" | "tagged" => Ok(PolicyRule::RequireTagged),
+        "forbid_unembedded_fonts" | "embed_fonts" => Ok(PolicyRule::ForbidUnembeddedFonts),
+        other => Err(CliError::usage(format!(
+            "unknown simple policy rule {other:?}"
+        ))),
+    }
+}
+
+fn parse_policy_pdfa_profile(raw: &str) -> CliResult<ExtendedPdfAProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1b" | "pdf/a-1b" => Ok(ExtendedPdfAProfile::A1b),
+        "1a" | "pdf/a-1a" => Ok(ExtendedPdfAProfile::A1a),
+        "2b" | "pdf/a-2b" => Ok(ExtendedPdfAProfile::A2b),
+        "2u" | "pdf/a-2u" => Ok(ExtendedPdfAProfile::A2u),
+        "2a" | "pdf/a-2a" => Ok(ExtendedPdfAProfile::A2a),
+        "3b" | "pdf/a-3b" => Ok(ExtendedPdfAProfile::A3b),
+        "3u" | "pdf/a-3u" => Ok(ExtendedPdfAProfile::A3u),
+        "3a" | "pdf/a-3a" => Ok(ExtendedPdfAProfile::A3a),
+        "4" | "pdf/a-4" => Ok(ExtendedPdfAProfile::A4),
+        "4e" | "pdf/a-4e" => Ok(ExtendedPdfAProfile::A4e),
+        "4f" | "pdf/a-4f" => Ok(ExtendedPdfAProfile::A4f),
+        other => Err(CliError::usage(format!(
+            "unknown PDF/A policy profile {other:?}"
+        ))),
+    }
 }

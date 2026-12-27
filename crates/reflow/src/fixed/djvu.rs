@@ -377,6 +377,19 @@ impl DjVuDocument {
             }
         }
 
+        if has_sjbz {
+            return Err(ReflowError::Unsupported(
+                "DjVu JB2 (Sjbz) bitonal mask compression is not supported",
+            )
+            .into());
+        }
+        if fg_jpeg.is_some() || !fg_iw44.is_empty() {
+            return Err(ReflowError::Unsupported(
+                "DjVu foreground layer (FG44/FGjp) requires JB2 (Sjbz) mask support",
+            )
+            .into());
+        }
+
         let mut has_raster = false;
         if let Some(jpeg_bytes) = bg_jpeg {
             if let Ok(raster) = decode_jpeg_to_raster(jpeg_bytes, self.limit) {
@@ -396,25 +409,6 @@ impl DjVuDocument {
                         .warn(format!("djvu: failed to decode IW44 background: {err}"));
                 }
             }
-        }
-
-        if let Some(jpeg_bytes) = fg_jpeg
-            && let Ok(raster) = decode_jpeg_to_raster(jpeg_bytes, self.limit)
-        {
-            emit_raster(&mut builder, raster, page_rect);
-            has_raster = true;
-        } else if !fg_iw44.is_empty()
-            && let Ok(raster) = decode_iw44_chunks(&fg_iw44, self.limit)
-        {
-            emit_raster(&mut builder, raster, page_rect);
-            has_raster = true;
-        }
-
-        if has_sjbz && !has_raster {
-            // JB2 bitonal mask fallback: keep white backdrop and render selectable text visibly
-            // if a text layer is present so scanned JB2+OCR DjVu pages remain fully readable.
-            self.diagnostics
-                .warn("djvu: Sjbz JB2 mask rendered via text/fallback layer");
         }
 
         // Emit selectable text layer (`IgnoreText` when raster is drawn, `FillText` otherwise).
@@ -1893,17 +1887,128 @@ impl Iw44ChannelState {
     }
 }
 
+/// `DjVu` v3 exact 32x32 hierarchical zigzag mapping across the 10 `IW44` bands (64 buckets x 16).
+///
+/// Maps each linear coefficient index `0..1024` (grouped by band `0..10` and 4x4 spatial bucket)
+/// to its `(x, y)` coordinate inside the 32x32 wavelet block:
+/// - Band 0 (bucket 0): coarsest levels 5 & 4 (`x % 8 == 0`, `y % 8 == 0`), starting with DC `(0, 0)`.
+/// - Bands 1..3 (buckets 1..3): level 3 HL/LH/HH (`step = 8`, 1 bucket of 4x4 coefficients each).
+/// - Bands 4..6 (buckets 4..15): level 2 HL/LH/HH (`step = 4`, 2x2 grid of 4x4 buckets each).
+/// - Bands 7..9 (buckets 16..63): level 1 HL/LH/HH (`step = 2`, 4x4 grid of 4x4 buckets each).
+const IW44_ZIGZAG_XY: [(u8, u8); 1024] = build_iw44_zigzag_xy();
+
+const fn build_iw44_zigzag_xy() -> [(u8, u8); 1024] {
+    let mut table = [(0_u8, 0_u8); 1024];
+    // Band 0 (bucket 0, 16 coefficients): LL5, HL5, LH5, HH5, then HL4, LH4, HH4.
+    let band0: [(u8, u8); 16] = [
+        (0, 0),
+        (16, 0),
+        (0, 16),
+        (16, 16),
+        (8, 0),
+        (24, 0),
+        (8, 16),
+        (24, 16),
+        (0, 8),
+        (16, 8),
+        (0, 24),
+        (16, 24),
+        (8, 8),
+        (24, 8),
+        (8, 24),
+        (24, 24),
+    ];
+    let mut idx = 0_usize;
+    while idx < 16 {
+        table[idx] = band0[idx];
+        idx += 1;
+    }
+
+    // Bands 1..3 (level 3, 1 bucket each, step 8): HL3 (4,0), LH3 (0,4), HH3 (4,4).
+    let offsets_l3: [(u8, u8); 3] = [(4, 0), (0, 4), (4, 4)];
+    let mut sub = 0_usize;
+    while sub < 3 {
+        let (ox, oy) = offsets_l3[sub];
+        let mut dy = 0_u8;
+        while dy < 4 {
+            let mut dx = 0_u8;
+            while dx < 4 {
+                table[idx] = (ox + dx * 8, oy + dy * 8);
+                idx += 1;
+                dx += 1;
+            }
+            dy += 1;
+        }
+        sub += 1;
+    }
+
+    // Bands 4..6 (level 2, 4 spatial buckets in 2x2 quadrants each, step 4): HL2, LH2, HH2.
+    let offsets_l2: [(u8, u8); 3] = [(2, 0), (0, 2), (2, 2)];
+    sub = 0;
+    while sub < 3 {
+        let (ox, oy) = offsets_l2[sub];
+        let mut by = 0_u8;
+        while by < 2 {
+            let mut bx = 0_u8;
+            while bx < 2 {
+                let qx = bx * 16;
+                let qy = by * 16;
+                let mut dy = 0_u8;
+                while dy < 4 {
+                    let mut dx = 0_u8;
+                    while dx < 4 {
+                        table[idx] = (qx + ox + dx * 4, qy + oy + dy * 4);
+                        idx += 1;
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                bx += 1;
+            }
+            by += 1;
+        }
+        sub += 1;
+    }
+
+    // Bands 7..9 (level 1, 16 spatial buckets in 4x4 sub-blocks each, step 2): HL1, LH1, HH1.
+    let offsets_l1: [(u8, u8); 3] = [(1, 0), (0, 1), (1, 1)];
+    sub = 0;
+    while sub < 3 {
+        let (ox, oy) = offsets_l1[sub];
+        let mut by = 0_u8;
+        while by < 4 {
+            let mut bx = 0_u8;
+            while bx < 4 {
+                let qx = bx * 8;
+                let qy = by * 8;
+                let mut dy = 0_u8;
+                while dy < 4 {
+                    let mut dx = 0_u8;
+                    while dx < 4 {
+                        table[idx] = (qx + ox + dx * 2, qy + oy + dy * 2);
+                        idx += 1;
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+                bx += 1;
+            }
+            by += 1;
+        }
+        sub += 1;
+    }
+
+    table
+}
+
 fn unpack_iw44_blocks(blocks: &[Vec<i32>], bw: usize, bh: usize) -> Vec<i32> {
     let mut plane = vec![0_i32; bw * bh];
     let blocks_x = bw / 32;
     for (blk_idx, coeffs) in blocks.iter().enumerate() {
         let bx = (blk_idx % blocks_x) * 32;
         let by = (blk_idx / blocks_x) * 32;
-        for (i, &val) in coeffs.iter().enumerate() {
-            // Map 32x32 block index into plane row/col.
-            let lx = i % 32;
-            let ly = i / 32;
-            plane[(by + ly) * bw + (bx + lx)] = val;
+        for (&val, &(lx, ly)) in coeffs.iter().zip(&IW44_ZIGZAG_XY) {
+            plane[(by + usize::from(ly)) * bw + (bx + usize::from(lx))] = val;
         }
     }
     plane
@@ -2557,5 +2662,63 @@ mod tests {
             .display_list(1, &PageOptions::default())
             .expect("page 1 renders with TXTa");
         assert!(list1.events().any(|e| matches!(e, Event::FillText { .. })));
+    }
+
+    #[test]
+    fn djvu_sjbz_returns_explicit_unsupported_error_instead_of_painting_unmasked_fg() {
+        let mut fg44_body = vec![0, 1, 0x81, 2, 0, 16, 0, 16, 0x8A];
+        fg44_body.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        let form = iff_form(
+            b"DJVU",
+            &[
+                info_chunk(300, 400, 300),
+                iff_chunk(b"Sjbz", &[0x00, 0x01, 0x02, 0x03]),
+                iff_chunk(b"FG44", &fg44_body),
+            ],
+        );
+        let mut file = b"AT&T".to_vec();
+        file.extend(form);
+
+        let doc =
+            DjVuDocument::open(Arc::from(file), &OpenOptions::default()).expect("container parses");
+        let err = doc
+            .display_list(0, &PageOptions::default())
+            .expect_err("Sjbz JB2 page must fail explicitly");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("DjVu JB2 (Sjbz) bitonal mask compression is not supported"),
+            "unexpected error message: {msg}"
+        );
+    }
+
+    #[test]
+    fn iw44_zigzag_is_bijective_and_places_dc_at_origin() {
+        let mut seen = [[false; 32]; 32];
+        for &(x, y) in &IW44_ZIGZAG_XY {
+            assert!(x < 32 && y < 32);
+            assert!(
+                !seen[usize::from(y)][usize::from(x)],
+                "duplicate coordinate ({x}, {y})"
+            );
+            seen[usize::from(y)][usize::from(x)] = true;
+        }
+        assert_eq!(IW44_ZIGZAG_XY[0], (0, 0));
+        // Band 1 (indices 16..32) must all have x % 8 == 4, y % 8 == 0.
+        for &(x, y) in &IW44_ZIGZAG_XY[16..32] {
+            assert_eq!(x % 8, 4);
+            assert_eq!(y % 8, 0);
+        }
+        // Band 9 (indices 768..1024) must all have odd x and odd y.
+        for &(x, y) in &IW44_ZIGZAG_XY[768..1024] {
+            assert_eq!(x % 2, 1);
+            assert_eq!(y % 2, 1);
+        }
+
+        // Unpacking a single DC coefficient places it at (0, 0) of the 32x32 block.
+        let mut block = vec![0_i32; 1024];
+        block[0] = 640;
+        let plane = unpack_iw44_blocks(&[block], 32, 32);
+        assert_eq!(plane[0], 640);
+        assert!(plane[1..].iter().all(|&v| v == 0));
     }
 }

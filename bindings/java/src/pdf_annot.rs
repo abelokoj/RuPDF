@@ -16,8 +16,8 @@ use rupdf_pdf::interactive::{
     TextAlign, WritePolicy, delete_annotation, make_editable, set_popup,
 };
 use rupdf_pdf::protect::{
-    ChainEnd, RedactOptions, RedactOverlay, RedactionArea, SignOptions, SignatureCheck,
-    VerifyOptions, clear_signature, redact, sign_document, verify_signature,
+    ByteRangeCoverage, RedactOptions, RedactOverlay, RedactionArea, RevocationStatus, SignOptions,
+    SignatureCheck, VerifyOptions, clear_signature, redact, sign_document, verify_signature,
 };
 use rupdf_pdf::resource::LoaderOptions;
 use rupdf_pdf::syntax::{
@@ -1247,9 +1247,14 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfWidgetVerifyJson<'local>(
         signed: bool,
         digest_matches: bool,
         signature_valid: bool,
+        crypto_valid: bool,
+        chain_trusted: bool,
         certificate_trusted: bool,
+        intact: bool,
+        is_valid: bool,
         has_later_changes: bool,
         allowed_by_locks: bool,
+        disallowed_changes: Vec<String>,
         signer_name: Option<String>,
         reason: Option<String>,
         location: Option<String>,
@@ -1271,17 +1276,34 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfWidgetVerifyJson<'local>(
             let dto = match verify_signature(&file, &field_name, &opts) {
                 Ok(rep) => {
                     let sig_valid = rep.signature_check == SignatureCheck::Valid;
-                    let cert_trusted = sig_valid
-                        && rep.chain.as_ref().is_some_and(|ch| {
-                            ch.problems.is_empty() && ch.end == ChainEnd::SuppliedRoot
-                        });
+                    let crypto_valid = rep.digest_matches && sig_valid;
+                    let coverage_ok = matches!(
+                        rep.coverage,
+                        ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
+                    );
+                    let has_disallowed =
+                        rep.later_changes.has_changes && !rep.later_changes.allowed_by_locks;
+                    let intact = coverage_ok && !has_disallowed;
+                    let chain_trusted = rep.chain.as_ref().is_some_and(|ch| {
+                        ch.leads_to_supplied_root()
+                            && !ch
+                                .revocation
+                                .iter()
+                                .any(|rev| matches!(rev, RevocationStatus::Revoked { .. }))
+                    });
+                    let is_valid = crypto_valid && chain_trusted && intact;
                     WidgetVerifyDto {
                         signed: true,
                         digest_matches: rep.digest_matches,
                         signature_valid: sig_valid,
-                        certificate_trusted: cert_trusted,
+                        crypto_valid,
+                        chain_trusted,
+                        certificate_trusted: chain_trusted,
+                        intact,
+                        is_valid,
                         has_later_changes: rep.later_changes.has_changes,
                         allowed_by_locks: rep.later_changes.allowed_by_locks,
+                        disallowed_changes: rep.later_changes.disallowed_reasons,
                         signer_name: rep.signer_name,
                         reason: rep.reason,
                         location: rep.location,
@@ -1292,9 +1314,14 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfWidgetVerifyJson<'local>(
                     signed: false,
                     digest_matches: false,
                     signature_valid: false,
+                    crypto_valid: false,
+                    chain_trusted: false,
                     certificate_trusted: false,
+                    intact: false,
+                    is_valid: false,
                     has_later_changes: false,
                     allowed_by_locks: true,
+                    disallowed_changes: Vec::new(),
                     signer_name: None,
                     reason: None,
                     location: None,

@@ -730,6 +730,10 @@ internal static partial class NativeMethods
         nint pdf, nuint fromIndex, nuint toIndex, out nint outErr);
 
     [LibraryImport(LibName)]
+    internal static unsafe partial int rupdf_pdf_rearrange_pages(
+        nint pdf, nuint* order, nuint orderLen, out nint outErr);
+
+    [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_merge_from(nint dst, nint src, out nint outErr);
 
     [LibraryImport(LibName)]
@@ -761,6 +765,14 @@ internal static partial class NativeMethods
     internal static partial int rupdf_pdf_save_to_path(
         nint pdf, string path, [MarshalAs(UnmanagedType.U1)] bool incremental, byte garbage,
         [MarshalAs(UnmanagedType.U1)] bool compress, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_save_to_bytes_with_options(
+        nint pdf, string? options, out nint outData, out nuint outLen, out nint outErr);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial int rupdf_pdf_save_with_options(
+        nint pdf, string path, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_pdf_export_xfdf(nint pdf, out nint outErr);
@@ -933,6 +945,18 @@ internal static partial class NativeMethods
     internal static partial bool rupdf_signature_report_is_valid(nint report, nuint index);
 
     [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_signature_report_crypto_valid(nint report, nuint index);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_signature_report_chain_trusted(nint report, nuint index);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_signature_report_intact(nint report, nuint index);
+
+    [LibraryImport(LibName)]
     internal static partial nint rupdf_signature_report_field_name(nint report, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
@@ -1079,11 +1103,23 @@ internal static partial class NativeMethods
     [LibraryImport(LibName)]
     internal static partial void rupdf_barcode_result_free(nint result);
 
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint rupdf_ocr_engine_new_ocrs(
+        string? modelDir, string? language, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static unsafe partial nint rupdf_ocr_engine_new_ocrs_from_bytes(
+        byte* detectionData, nuint detectionLen, byte* recognitionData, nuint recognitionLen,
+        out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_ocr_engine_new_template();
+
     [LibraryImport(LibName)]
     internal static partial nint rupdf_ocr_engine_new_builtin();
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_ocr_engine_new_neural(string modelDir, out nint outErr);
+    internal static partial nint rupdf_ocr_engine_new_neural(string? modelDir, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_ocr_engine_name(nint engine, out nint outErr);

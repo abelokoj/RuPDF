@@ -17,7 +17,8 @@ use rupdf::{
 use rupdf_core::archive::{self, Archive, FolderArchive};
 use rupdf_core::{CancelToken, DocumentFormat};
 use rupdf_display::{Layout, Link, LinkTarget, MetadataKey, OutlineItem};
-use rupdf_pdf::syntax::write::{Garbage, StreamMode, WriteMode, WriteOptions};
+use rupdf_pdf::syntax::write::{EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions};
+use rupdf_pdf::syntax::{EncryptionMethod, EncryptionSettings, Permissions};
 use rupdf_render::{AlphaChannel, AntiAliasing, Background, Depth};
 use rupdf_stext::{SearchOptions, StextOptions};
 
@@ -955,7 +956,19 @@ impl PyDocument {
     }
 
     /// Saves a PDF document to `path` (releases the GIL).
-    #[pyo3(signature = (path, incremental = false, garbage = 0, compress = true))]
+    #[pyo3(signature = (
+        path,
+        incremental = false,
+        garbage = 0,
+        compress = true,
+        *,
+        encrypt = None,
+        user_password = None,
+        owner_password = None,
+        permissions = None,
+        decrypt = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn save(
         &self,
         py: Python<'_>,
@@ -963,24 +976,63 @@ impl PyDocument {
         incremental: bool,
         garbage: u8,
         compress: bool,
+        encrypt: Option<&str>,
+        user_password: Option<&str>,
+        owner_password: Option<&str>,
+        permissions: Option<i32>,
+        decrypt: bool,
     ) -> PyResult<()> {
         let doc = self.require_open()?.clone();
-        let opts = make_write_options(incremental, garbage, compress);
+        let opts = make_write_options(
+            incremental,
+            garbage,
+            compress,
+            encrypt,
+            user_password,
+            owner_password,
+            permissions,
+            decrypt,
+        )?;
         py.allow_threads(move || doc.save_pdf_to_path(path, &opts))
             .map_err(map_rupdf_err)
     }
 
     /// Serializes a PDF document into `bytes` (releases the GIL).
-    #[pyo3(signature = (incremental = false, garbage = 0, compress = true))]
+    #[pyo3(signature = (
+        incremental = false,
+        garbage = 0,
+        compress = true,
+        *,
+        encrypt = None,
+        user_password = None,
+        owner_password = None,
+        permissions = None,
+        decrypt = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn tobytes<'py>(
         &self,
         py: Python<'py>,
         incremental: bool,
         garbage: u8,
         compress: bool,
+        encrypt: Option<&str>,
+        user_password: Option<&str>,
+        owner_password: Option<&str>,
+        permissions: Option<i32>,
+        decrypt: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let doc = self.require_open()?.clone();
-        let opts = make_write_options(incremental, garbage, compress);
+        let opts = make_write_options(
+            incremental,
+            garbage,
+            compress,
+            encrypt,
+            user_password,
+            owner_password,
+            permissions,
+            decrypt,
+        )?;
         let bytes = py
             .allow_threads(move || doc.save_pdf(&opts))
             .map_err(map_rupdf_err)?;
@@ -1124,8 +1176,112 @@ fn resolve_index(index: isize, len: usize) -> PyResult<usize> {
     Ok(resolved as usize)
 }
 
-pub(crate) fn make_write_options(incremental: bool, garbage: u8, compress: bool) -> WriteOptions {
-    WriteOptions {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_write_options(
+    incremental: bool,
+    garbage: u8,
+    compress: bool,
+    encrypt: Option<&str>,
+    user_password: Option<&str>,
+    owner_password: Option<&str>,
+    permissions: Option<i32>,
+    decrypt: bool,
+) -> PyResult<WriteOptions> {
+    let garbage_level = match garbage {
+        0 => Garbage::None,
+        1 => Garbage::Unused,
+        2 => Garbage::Compact,
+        3 => Garbage::MergeDuplicates,
+        4 => Garbage::MergeStreams,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "invalid garbage level {other}; expected 0..=4"
+            )));
+        }
+    };
+
+    let has_enc_params =
+        user_password.is_some() || owner_password.is_some() || permissions.is_some();
+
+    let encryption = if decrypt {
+        if encrypt.is_some() || has_enc_params {
+            return Err(PyValueError::new_err(
+                "cannot combine decrypt=True with encrypt, passwords, or permissions",
+            ));
+        }
+        EncryptionChange::Remove
+    } else if let Some(raw_algo) = encrypt {
+        match raw_algo.trim().to_ascii_lowercase().as_str() {
+            "none" | "no" | "false" | "off" => {
+                if has_enc_params {
+                    return Err(PyValueError::new_err(
+                        "cannot combine encrypt='none' with passwords or permissions",
+                    ));
+                }
+                EncryptionChange::Remove
+            }
+            "keep" => {
+                if has_enc_params {
+                    return Err(PyValueError::new_err(
+                        "cannot combine encrypt='keep' with passwords or permissions",
+                    ));
+                }
+                EncryptionChange::Keep
+            }
+            "rc4-40" | "rc4_40" => EncryptionChange::Set(EncryptionSettings {
+                method: EncryptionMethod::Rc4Bits40,
+                user_password: user_password.unwrap_or_default().to_owned(),
+                owner_password: owner_password.unwrap_or_default().to_owned(),
+                permissions: permissions.map_or(Permissions::ALL, Permissions::from_entry),
+                plain_metadata: false,
+            }),
+            "rc4-128" | "rc4_128" => EncryptionChange::Set(EncryptionSettings {
+                method: EncryptionMethod::Rc4Bits128,
+                user_password: user_password.unwrap_or_default().to_owned(),
+                owner_password: owner_password.unwrap_or_default().to_owned(),
+                permissions: permissions.map_or(Permissions::ALL, Permissions::from_entry),
+                plain_metadata: false,
+            }),
+            "aes-128" | "aes_128" => EncryptionChange::Set(EncryptionSettings {
+                method: EncryptionMethod::Aes128,
+                user_password: user_password.unwrap_or_default().to_owned(),
+                owner_password: owner_password.unwrap_or_default().to_owned(),
+                permissions: permissions.map_or(Permissions::ALL, Permissions::from_entry),
+                plain_metadata: false,
+            }),
+            "aes-256" | "aes_256" => EncryptionChange::Set(EncryptionSettings {
+                method: EncryptionMethod::Aes256,
+                user_password: user_password.unwrap_or_default().to_owned(),
+                owner_password: owner_password.unwrap_or_default().to_owned(),
+                permissions: permissions.map_or(Permissions::ALL, Permissions::from_entry),
+                plain_metadata: false,
+            }),
+            "aes-256-gcm" | "aes_256_gcm" => EncryptionChange::Set(EncryptionSettings {
+                method: EncryptionMethod::Aes256Gcm,
+                user_password: user_password.unwrap_or_default().to_owned(),
+                owner_password: owner_password.unwrap_or_default().to_owned(),
+                permissions: permissions.map_or(Permissions::ALL, Permissions::from_entry),
+                plain_metadata: false,
+            }),
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown PDF encryption algorithm {other:?}; expected none, rc4-40, rc4-128, aes-128, aes-256, or aes-256-gcm"
+                )));
+            }
+        }
+    } else if has_enc_params {
+        EncryptionChange::Set(EncryptionSettings {
+            method: EncryptionMethod::Aes256,
+            user_password: user_password.unwrap_or_default().to_owned(),
+            owner_password: owner_password.unwrap_or_default().to_owned(),
+            permissions: permissions.map_or(Permissions::ALL, Permissions::from_entry),
+            plain_metadata: false,
+        })
+    } else {
+        EncryptionChange::Keep
+    };
+
+    Ok(WriteOptions {
         mode: if incremental {
             WriteMode::Incremental
         } else {
@@ -1136,15 +1292,10 @@ pub(crate) fn make_write_options(incremental: bool, garbage: u8, compress: bool)
         } else {
             StreamMode::Keep
         },
-        garbage: match garbage {
-            1 => Garbage::Unused,
-            2 => Garbage::Compact,
-            3 => Garbage::MergeDuplicates,
-            4 => Garbage::MergeStreams,
-            _ => Garbage::None,
-        },
+        garbage: garbage_level,
+        encryption,
         ..WriteOptions::default()
-    }
+    })
 }
 
 pub(crate) fn parse_compare_mode(mode: &str) -> PyResult<CompareMode> {

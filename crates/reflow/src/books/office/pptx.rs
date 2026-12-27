@@ -1,6 +1,6 @@
 //! Microsoft `PowerPoint` (`PPTX`, `ECMA-376` `PresentationML`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -2771,24 +2771,24 @@ fn preset_geom_svg(
             h,
         ),
         "bracketPair" => {
-            let bw = (short * 0.22).clamp(2.0, w * 0.35);
+            let bw = clamp_safe(short * 0.22, 2.0, w * 0.35);
             let xr = w - bw;
             format!(
                 "<path d=\"M{bw:.2} 0 L0 0 L0 {h:.2} L{bw:.2} {h:.2} M{xr:.2} 0 L{w:.2} 0 L{w:.2} {h:.2} L{xr:.2} {h:.2}\" fill=\"none\"{paint}/>"
             )
         }
         "leftBracket" => {
-            let bw = (short * 0.35).clamp(2.0, w);
+            let bw = clamp_safe(short * 0.35, 2.0, w);
             format!("<path d=\"M{bw:.2} 0 L0 0 L0 {h:.2} L{bw:.2} {h:.2}\" fill=\"none\"{paint}/>")
         }
         "rightBracket" => {
-            let xr = (w - (short * 0.35).clamp(2.0, w)).max(0.0);
+            let xr = (w - clamp_safe(short * 0.35, 2.0, w)).max(0.0);
             format!(
                 "<path d=\"M{xr:.2} 0 L{w:.2} 0 L{w:.2} {h:.2} L{xr:.2} {h:.2}\" fill=\"none\"{paint}/>"
             )
         }
         "bracePair" => {
-            let bw = (short * 0.22).clamp(3.0, w * 0.35);
+            let bw = clamp_safe(short * 0.22, 3.0, w * 0.35);
             let mid = h * 0.5;
             let hm = bw * 0.5;
             let xr = w - bw;
@@ -2829,7 +2829,7 @@ fn preset_geom_svg(
             )
         }
         "foldedCorner" => {
-            let fold = (short * 0.2).clamp(4.0, short * 0.45);
+            let fold = clamp_safe(short * 0.2, 4.0, short * 0.45);
             polygon_svg(
                 &[(0.0, 0.0), (w, 0.0), (w, h - fold), (w - fold, h), (0.0, h)],
                 paint,
@@ -2838,6 +2838,12 @@ fn preset_geom_svg(
         _ => format!("<rect x=\"0\" y=\"0\" width=\"{w:.2}\" height=\"{h:.2}\"{paint}/>"),
     };
     Some(out)
+}
+
+/// Clamps `val` safely without panicking when `upper < lo` on narrow shapes.
+fn clamp_safe(val: f32, lo: f32, upper: f32) -> f32 {
+    let hi = upper.max(0.0);
+    val.clamp(lo.min(hi), hi)
 }
 
 fn render_connector(cxn: Node<'_>, ctx: &ShapeCtx<'_>, xform: Transform, out: &mut String) {
@@ -3052,8 +3058,8 @@ fn render_ppt_table(tbl: Node<'_>, rect: RectPt, ctx: &ShapeCtx<'_>, out: &mut S
 
 struct ChartSeries {
     name: String,
-    categories: Vec<String>,
-    values: Vec<String>,
+    categories: BTreeMap<usize, String>,
+    values: BTreeMap<usize, String>,
 }
 
 fn render_chart_fallback(chart_path: &str, rect: RectPt, ctx: &ShapeCtx<'_>, out: &mut String) {
@@ -3120,22 +3126,32 @@ fn render_chart_fallback(chart_path: &str, rect: RectPt, ctx: &ShapeCtx<'_>, out
     out.push_str("</h4>");
 
     if !all_series.is_empty() {
-        let cats: &[String] = all_series
+        let empty_cats = BTreeMap::new();
+        let cats = all_series
             .iter()
             .find(|s| !s.categories.is_empty())
-            .map_or(&[], |s| s.categories.as_slice());
-        let max_pts = all_series
+            .map_or(&empty_cats, |s| &s.categories);
+        let total_pts = all_series
             .iter()
-            .map(|s| s.values.len().max(s.categories.len()))
+            .filter_map(|s| {
+                s.values
+                    .keys()
+                    .next_back()
+                    .copied()
+                    .into_iter()
+                    .chain(s.categories.keys().next_back().copied())
+                    .max()
+                    .map(|k| k.saturating_add(1))
+            })
             .max()
-            .unwrap_or(0)
-            .min(32);
+            .unwrap_or(0);
+        let max_pts = total_pts.min(32);
 
         if max_pts > 0 {
             out.push_str("<table class=\"ppt-table\"><thead><tr><th>Series</th>");
             for i in 0..max_pts {
                 out.push_str("<th>");
-                if let Some(cat) = cats.get(i) {
+                if let Some(cat) = cats.get(&i) {
                     push_text(out, cat);
                 } else {
                     let _ = write!(out, "#{}", i + 1);
@@ -3149,7 +3165,7 @@ fn render_chart_fallback(chart_path: &str, rect: RectPt, ctx: &ShapeCtx<'_>, out
                 out.push_str("</td>");
                 for i in 0..max_pts {
                     out.push_str("<td>");
-                    if let Some(val) = ser.values.get(i) {
+                    if let Some(val) = ser.values.get(&i) {
                         push_text(out, &format_cached_chart_num(val));
                     }
                     out.push_str("</td>");
@@ -3157,6 +3173,13 @@ fn render_chart_fallback(chart_path: &str, rect: RectPt, ctx: &ShapeCtx<'_>, out
                 out.push_str("</tr>");
             }
             out.push_str("</tbody></table>");
+            if total_pts > max_pts {
+                let omitted = total_pts - max_pts;
+                let _ = write!(
+                    out,
+                    "<p class=\"chart-note\">({omitted} more point(s) omitted)</p>"
+                );
+            }
         }
     }
     out.push_str("</div></div>");
@@ -3177,18 +3200,19 @@ fn extract_chart_tx(ser: Node<'_>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn extract_chart_pts(container: Node<'_>) -> Vec<String> {
-    let mut indexed: Vec<(usize, String)> = Vec::new();
+fn extract_chart_pts(container: Node<'_>) -> BTreeMap<usize, String> {
+    let mut pts = BTreeMap::new();
     for (pos, pt) in container.find_all("pt").enumerate() {
         let idx = attr_local(pt, "idx")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(pos);
-        if let Some(v) = pt.child("v") {
-            indexed.push((idx, v.text().trim().to_owned()));
+        if idx < super::MAX_COLS
+            && let Some(v) = pt.child("v")
+        {
+            pts.insert(idx, v.text().trim().to_owned());
         }
     }
-    indexed.sort_by_key(|(idx, _)| *idx);
-    indexed.into_iter().map(|(_, v)| v).collect()
+    pts
 }
 
 fn format_cached_chart_num(raw: &str) -> String {
@@ -3198,11 +3222,34 @@ fn format_cached_chart_num(raw: &str) -> String {
     if !n.is_finite() {
         return String::new();
     }
-    if n.fract() == 0.0 && n.abs() < 1e14 {
-        format!("{n:.0}")
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    let abs = n.abs();
+    if n.fract() == 0.0 && abs < 1e14 {
+        return format!("{n:.0}");
+    }
+    if (1e-4..1e6).contains(&abs) {
+        let exp = abs.log10().floor() as i32;
+        let decimals = (5 - exp).clamp(0, 10) as usize;
+        let s = format!("{n:.decimals$}");
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
     } else {
-        let s = format!("{n:.2}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        let s = format!("{n:.5e}");
+        if let Some((mant, exp)) = s.split_once('e') {
+            let trimmed = if mant.contains('.') {
+                mant.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                mant
+            };
+            format!("{trimmed}e{exp}")
+        } else {
+            s
+        }
     }
 }
 
@@ -4090,6 +4137,93 @@ mod tests {
         assert!(
             out.contains("left:-50.00%;") && out.contains("width:200.00%;"),
             "srcRect crop math missing: {out}"
+        );
+    }
+
+    #[test]
+    fn narrow_bracket_brace_and_folded_corner_shapes_never_panic() {
+        let empty = Document::parse(b"<a:prstGeom/>").expect("xml");
+        let node = empty.root().expect("root");
+        for prst in [
+            "bracketPair",
+            "leftBracket",
+            "rightBracket",
+            "bracePair",
+            "leftBrace",
+            "rightBrace",
+            "foldedCorner",
+        ] {
+            for &(w, h) in &[(0.5_f32, 0.5_f32), (1.0, 20.0), (4.0, 4.0), (5.0, 10.0)] {
+                let svg = preset_geom_svg(prst, Some(node), w, h, " stroke=\"#000\"");
+                assert!(
+                    svg.is_some(),
+                    "narrow {prst} ({w}x{h}) should render without panicking"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pptx_chart_preserves_sparse_point_indices_and_six_sig_digits() {
+        assert_eq!(format_cached_chart_num("0.0012"), "0.0012");
+        assert_eq!(format_cached_chart_num("0.001234567"), "0.00123457");
+        assert_eq!(format_cached_chart_num("123.45678"), "123.457");
+        assert_eq!(format_cached_chart_num("0"), "0");
+
+        let chart_xml =
+            br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+          <c:chart><c:plotArea><c:barChart>
+            <c:ser>
+              <c:tx><c:v>Delta</c:v></c:tx>
+              <c:cat><c:strRef><c:strCache>
+                <c:pt idx="0"><c:v>Q1</c:v></c:pt>
+                <c:pt idx="1"><c:v>Q2</c:v></c:pt>
+                <c:pt idx="2"><c:v>Q3</c:v></c:pt>
+              </c:strCache></c:strRef></c:cat>
+              <c:val><c:numRef><c:numCache>
+                <c:pt idx="0"><c:v>0.0012</c:v></c:pt>
+                <c:pt idx="2"><c:v>3.5</c:v></c:pt>
+              </c:numCache></c:numRef></c:val>
+            </c:ser>
+          </c:barChart></c:plotArea></c:chart>
+        </c:chartSpace>"#;
+        let file = zip(&[("ppt/charts/chart1.xml", chart_xml)]);
+        let pkg = Package::open(file, &OpenOptions::default()).expect("pkg");
+        let rels = HashMap::new();
+        let theme = PptTheme::default();
+        let cmap = ColorMap::default();
+        let mut out = String::new();
+        render_chart_fallback(
+            "ppt/charts/chart1.xml",
+            RectPt {
+                x: 0.0,
+                y: 0.0,
+                w: 200.0,
+                h: 100.0,
+                rot_deg: 0.0,
+                flip_h: false,
+                flip_v: false,
+            },
+            &ShapeCtx {
+                package: &pkg,
+                rels: &rels,
+                theme: &theme,
+                cmap: &cmap,
+                placeholders: &HashMap::new(),
+                text_styles: &MasterTextStyles::default(),
+                links: &SlideLinkMap {
+                    part_to_num: &HashMap::new(),
+                    visible_nums: &[1],
+                },
+                slide_num: 1,
+                vis_idx: 0,
+                skip_placeholders: false,
+            },
+            &mut out,
+        );
+        assert!(
+            out.contains("<td>Delta</td><td>0.0012</td><td></td><td>3.5</td>"),
+            "sparse chart index or precision wrong: {out}"
         );
     }
 }

@@ -15,8 +15,11 @@ use crate::engine::{
     DeskewMode, OcrBlock, OcrChar, OcrEngine, OcrLine, OcrOptions, OcrResult, OcrWord,
     OrientationMode, map_deskewed_rect_to_original, pixel_rect_to_points,
 };
-use crate::lang::{LanguageCode, LanguageSpec, WritingDirection, detect_script};
+use crate::lang::{
+    LanguageCode, LanguageSpec, Script, WritingDirection, char_script, detect_script,
+};
 use crate::layout::{Orientation, detect_orientation};
+use crate::nn::CtcDecodeMode;
 use crate::preprocess::{GrayBuffer, binarize, estimate_skew};
 
 /// Default `ocrs` text detection model filename.
@@ -30,6 +33,7 @@ pub const DEFAULT_RECOGNITION_MODEL_FILE: &str = "text-recognition.rten";
 /// recognition entirely in safe Rust with zero C/C++ FFI and zero runtime downloads.
 pub struct OcrsEngine {
     engine: ocrs::OcrEngine,
+    primary_lang: LanguageCode,
     extra_engines: Vec<(LanguageCode, ocrs::OcrEngine)>,
     label: String,
 }
@@ -78,7 +82,12 @@ impl OcrsEngine {
 
         let det = load_rten_model_file(det_path, "detection")?;
         let rec = load_rten_model_file(rec_path, "recognition")?;
-        Self::from_rten_models(det, rec, "rupdf-ocrs".to_owned())
+        Self::from_rten_models(
+            det,
+            rec,
+            LanguageSpec::default().primary().clone(),
+            "rupdf-ocrs".to_owned(),
+        )
     }
 
     /// Loads an [`OcrsEngine`] directly from in-memory `.rten` detection and recognition bytes.
@@ -97,103 +106,111 @@ impl OcrsEngine {
         let rec = rten::Model::load(recognition_bytes).map_err(|err| {
             OcrError::InvalidModelFormat(format!("failed to load recognition .rten bytes: {err}"))
         })?;
-        Self::from_rten_models(det, rec, "rupdf-ocrs(memory)".to_owned())
+        Self::from_rten_models(
+            det,
+            rec,
+            LanguageSpec::default().primary().clone(),
+            "rupdf-ocrs(memory)".to_owned(),
+        )
     }
 
     /// Loads an [`OcrsEngine`] from a local directory `dir` for `language`.
     ///
     /// Searches `dir` for `<lang>-detection.rten` or `text-detection.rten` and
-    /// `<lang>-recognition.rten` or `text-recognition.rten` (also checking `<dir>/<lang>/`
-    /// subdirectories).
+    /// `<lang>-recognition.rten` (also checking `<dir>/<lang>/` subdirectories), falling back to
+    /// the generic Latin `text-recognition.rten` only for languages supported by that model.
     ///
     /// # Errors
     ///
-    /// Returns [`OcrError::ModelNotFound`] listing the expected `.rten` filenames when either model
-    /// is missing, or [`OcrError::InvalidModelFormat`] if loading fails.
+    /// Returns [`OcrError::UnsupportedLanguage`] when only the generic Latin
+    /// `text-recognition.rten` model is present for a non-Latin or unsupported language,
+    /// [`OcrError::ModelNotFound`] listing the expected `.rten` filenames when either model is
+    /// missing, or [`OcrError::InvalidModelFormat`] if loading fails.
     pub fn from_dir(dir: impl AsRef<Path>, language: &LanguageSpec) -> Result<Self, OcrError> {
         let dir = dir.as_ref();
         let det_path = find_model_in_dir(dir, language, ModelRole::Detection);
+        let shared_rec = dir.join(DEFAULT_RECOGNITION_MODEL_FILE);
+        let has_shared_rec = shared_rec.is_file();
+
         let langs = language.languages();
-        if langs.len() > 1 {
-            let shared_rec = dir.join(DEFAULT_RECOGNITION_MODEL_FILE);
-            if !shared_rec.is_file() {
-                let mut rec_paths = Vec::with_capacity(langs.len());
-                let mut missing = Vec::new();
-                if det_path.is_none() {
-                    let primary = language.primary().canonical();
-                    missing.push(format!("{primary}-detection.rten"));
-                    missing.push(DEFAULT_DETECTION_MODEL_FILE.to_owned());
-                }
-                for lang in langs {
-                    if let Some(p) =
-                        find_single_lang_model_in_dir(dir, lang, ModelRole::Recognition)
+        let mut resolved_recs: Vec<(LanguageCode, PathBuf)> = Vec::with_capacity(langs.len());
+        let mut missing_recs: Vec<String> = Vec::new();
+
+        for lang in langs {
+            if let Some(specific) = find_single_lang_model_in_dir(dir, lang, ModelRole::Recognition)
+            {
+                resolved_recs.push((lang.clone(), specific));
+            } else if is_generic_latin_rec_supported(lang) {
+                if has_shared_rec {
+                    resolved_recs.push((lang.clone(), shared_rec.clone()));
+                } else {
+                    missing_recs.push(format!("{}-recognition.rten", lang.canonical()));
+                    if !missing_recs
+                        .iter()
+                        .any(|name| name == DEFAULT_RECOGNITION_MODEL_FILE)
                     {
-                        rec_paths.push((lang.clone(), p));
-                    } else {
-                        missing.push(format!("{}-recognition.rten", lang.canonical()));
+                        missing_recs.push(DEFAULT_RECOGNITION_MODEL_FILE.to_owned());
                     }
                 }
-                if !missing.is_empty() {
-                    return Err(OcrError::ModelNotFound {
-                        directory: dir.to_path_buf(),
-                        expected_files: missing,
-                    });
-                }
-                let det_file = det_path.as_deref().expect("checked det_path.is_some()");
-                let det = load_rten_model_file(det_file, "detection")?;
-                let (_, first_rec_path) = &rec_paths[0];
-                let first_rec = load_rten_model_file(first_rec_path, "recognition")?;
-                let mut primary_engine = Self::from_rten_models(
-                    det,
-                    first_rec,
-                    format!("rupdf-ocrs({})", language.canonical_string()),
-                )?;
-                for (extra_lang, extra_rec_path) in rec_paths.into_iter().skip(1) {
-                    let det_dup = load_rten_model_file(det_file, "detection")?;
-                    let rec_dup = load_rten_model_file(&extra_rec_path, "recognition")?;
-                    let extra = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
-                        detection_model: Some(det_dup),
-                        recognition_model: Some(rec_dup),
-                        ..ocrs::OcrEngineParams::default()
-                    })
-                    .map_err(map_ocrs_error)?;
-                    primary_engine.extra_engines.push((extra_lang, extra));
-                }
-                return Ok(primary_engine);
+            } else if has_shared_rec {
+                return Err(OcrError::UnsupportedLanguage(format!(
+                    "language {:?} ({}) cannot be recognized by the generic Latin model '{}'; \
+                     provide a dedicated '{}-recognition.rten' (or '{}-recognition.rten') model in {}",
+                    lang.canonical(),
+                    lang.script().iso15924(),
+                    DEFAULT_RECOGNITION_MODEL_FILE,
+                    lang.canonical(),
+                    lang.script().model_family(),
+                    dir.display()
+                )));
+            } else {
+                missing_recs.push(format!("{}-recognition.rten", lang.canonical()));
             }
         }
-        let rec_path = find_model_in_dir(dir, language, ModelRole::Recognition);
 
-        if det_path.is_none() || rec_path.is_none() {
+        if det_path.is_none() || !missing_recs.is_empty() {
             let primary = language.primary().canonical();
             let mut expected_files = Vec::new();
             if det_path.is_none() {
                 expected_files.push(format!("{primary}-detection.rten"));
                 expected_files.push(DEFAULT_DETECTION_MODEL_FILE.to_owned());
             }
-            if rec_path.is_none() {
-                expected_files.push(format!("{primary}-recognition.rten"));
-                expected_files.push(DEFAULT_RECOGNITION_MODEL_FILE.to_owned());
-            }
+            expected_files.extend(missing_recs);
             return Err(OcrError::ModelNotFound {
                 directory: dir.to_path_buf(),
                 expected_files,
             });
         }
 
-        let det = load_rten_model_file(
-            det_path.as_deref().expect("checked det_path.is_some()"),
-            "detection",
-        )?;
-        let rec = load_rten_model_file(
-            rec_path.as_deref().expect("checked rec_path.is_some()"),
-            "recognition",
-        )?;
-        Self::from_rten_models(
+        let det_file = det_path.as_deref().expect("checked det_path.is_some()");
+        let det = load_rten_model_file(det_file, "detection")?;
+        let (primary_lang, first_rec_path) = resolved_recs[0].clone();
+        let first_rec = load_rten_model_file(&first_rec_path, "recognition")?;
+        let mut engine = Self::from_rten_models(
             det,
-            rec,
+            first_rec,
+            primary_lang,
             format!("rupdf-ocrs({})", language.canonical_string()),
-        )
+        )?;
+
+        let mut loaded_rec_paths: Vec<PathBuf> = vec![first_rec_path];
+        for (extra_lang, extra_rec_path) in resolved_recs.into_iter().skip(1) {
+            if loaded_rec_paths.contains(&extra_rec_path) {
+                continue;
+            }
+            loaded_rec_paths.push(extra_rec_path.clone());
+            let det_dup = load_rten_model_file(det_file, "detection")?;
+            let rec_dup = load_rten_model_file(&extra_rec_path, "recognition")?;
+            let extra = ocrs::OcrEngine::new(ocrs::OcrEngineParams {
+                detection_model: Some(det_dup),
+                recognition_model: Some(rec_dup),
+                ..ocrs::OcrEngineParams::default()
+            })
+            .map_err(map_ocrs_error)?;
+            engine.extra_engines.push((extra_lang, extra));
+        }
+
+        Ok(engine)
     }
 
     /// Returns `true` when `dir` contains any `.rten` model file or candidate for `language`.
@@ -219,6 +236,7 @@ impl OcrsEngine {
     fn from_rten_models(
         detection_model: rten::Model,
         recognition_model: rten::Model,
+        primary_lang: LanguageCode,
         label: String,
     ) -> Result<Self, OcrError> {
         let params = ocrs::OcrEngineParams {
@@ -229,6 +247,7 @@ impl OcrsEngine {
         let engine = ocrs::OcrEngine::new(params).map_err(map_ocrs_error)?;
         Ok(Self {
             engine,
+            primary_lang,
             extra_engines: Vec::new(),
             label,
         })
@@ -246,6 +265,13 @@ impl OcrEngine for OcrsEngine {
         options: &OcrOptions,
     ) -> Result<OcrResult, OcrError> {
         options.cancel.check()?;
+        if let CtcDecodeMode::BeamSearch { beam_width } = options.ctc_decode
+            && beam_width > 1
+        {
+            return Err(OcrError::InvalidOptions(format!(
+                "--ctc-beam {beam_width} is not supported by OcrsEngine (its built-in decoder uses greedy CTC decoding); omit --ctc-beam or use --ocr-engine neural"
+            )));
+        }
         let raw_gray = GrayBuffer::from_pixmap(pixmap, &options.limits)?;
         let (orig_w, orig_h) = (raw_gray.width() as f32, raw_gray.height() as f32);
         let dpi = raw_gray.dpi();
@@ -324,16 +350,27 @@ impl OcrEngine for OcrsEngine {
             .engine
             .recognize_text(&ocr_input, &line_rects)
             .map_err(map_ocrs_error)?;
-        for (_lang, extra_engine) in &self.extra_engines {
+        let mut line_langs: Vec<LanguageCode> =
+            vec![self.primary_lang.clone(); recognized_lines.len()];
+        for (extra_lang, extra_engine) in &self.extra_engines {
             options.cancel.check()?;
             let alt_lines = extra_engine
                 .recognize_text(&ocr_input, &line_rects)
                 .map_err(map_ocrs_error)?;
-            for (slot, alt) in recognized_lines.iter_mut().zip(alt_lines) {
-                let cur_len = slot.as_ref().map_or(0, |l| l.to_string().chars().count());
-                let alt_len = alt.as_ref().map_or(0, |l| l.to_string().chars().count());
-                if alt_len > cur_len {
+            for ((slot, slot_lang), alt) in recognized_lines
+                .iter_mut()
+                .zip(line_langs.iter_mut())
+                .zip(alt_lines)
+            {
+                let cur_score = slot.as_ref().map_or(f32::NEG_INFINITY, |line| {
+                    score_recognized_line(&line.to_string(), slot_lang)
+                });
+                let alt_score = alt.as_ref().map_or(f32::NEG_INFINITY, |line| {
+                    score_recognized_line(&line.to_string(), extra_lang)
+                });
+                if alt_score > cur_score {
                     *slot = alt;
+                    *slot_lang = extra_lang.clone();
                 }
             }
         }
@@ -342,7 +379,11 @@ impl OcrEngine for OcrsEngine {
         let up_w_f = up_w as f32;
         let up_h_f = up_h as f32;
         let mut raw_lines = Vec::with_capacity(recognized_lines.len());
-        for text_line in recognized_lines.into_iter().flatten() {
+        for (opt_line, line_lang) in recognized_lines.into_iter().zip(line_langs) {
+            let Some(text_line) = opt_line else {
+                continue;
+            };
+            let target_script = line_lang.script();
             let mut words = Vec::new();
             for text_word in text_line.words() {
                 let text = text_word.to_string();
@@ -352,15 +393,24 @@ impl OcrEngine for OcrsEngine {
                 let chars: Vec<RawRecognizedChar> = text_word
                     .chars()
                     .iter()
-                    .map(|tc| RawRecognizedChar {
-                        ch: tc.char,
-                        upright_rect: Rect::new(
+                    .map(|tc| {
+                        let upright_rect = Rect::new(
                             (tc.rect.left() as f32).clamp(0.0, up_w_f),
                             (tc.rect.top() as f32).clamp(0.0, up_h_f),
                             (tc.rect.right() as f32).clamp(0.0, up_w_f),
                             (tc.rect.bottom() as f32).clamp(0.0, up_h_f),
-                        ),
-                        confidence: 1.0,
+                        );
+                        let confidence = estimate_char_confidence(
+                            &upright_gray,
+                            upright_rect,
+                            tc.char,
+                            target_script,
+                        );
+                        RawRecognizedChar {
+                            ch: tc.char,
+                            upright_rect,
+                            confidence,
+                        }
                     })
                     .collect();
                 if !chars.is_empty() {
@@ -372,7 +422,7 @@ impl OcrEngine for OcrsEngine {
             }
         }
 
-        Ok(assemble_ocr_result(
+        let mut result = assemble_ocr_result(
             raw_lines,
             PageGeometry {
                 orig_width: orig_w,
@@ -383,7 +433,13 @@ impl OcrEngine for OcrsEngine {
                 skew_degrees,
             },
             options,
-        ))
+        );
+        if options.min_confidence > 0.0 {
+            result.warnings.push(
+                "OcrsEngine does not expose raw neural softmax probabilities; --min-confidence filtering uses uncalibrated image-contrast and geometry heuristics".to_owned(),
+            );
+        }
+        Ok(result)
     }
 }
 
@@ -407,6 +463,169 @@ impl ModelRole {
             Self::Recognition => DEFAULT_RECOGNITION_MODEL_FILE,
         }
     }
+}
+
+fn is_generic_latin_rec_supported(lang: &LanguageCode) -> bool {
+    let script_ok = matches!(lang.script(), Script::Latin | Script::Unknown);
+    let canonical = lang.canonical();
+    let base = canonical.strip_suffix("_vert").unwrap_or(canonical);
+    script_ok && base != "vie"
+}
+
+/// Scores a recognized text line for multi-language selection using script consistency, printable
+/// character quality, and repetition penalties rather than raw string length.
+fn score_recognized_line(text: &str, target_lang: &LanguageCode) -> f32 {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return f32::NEG_INFINITY;
+    }
+
+    let target_script = target_lang.script();
+    let mut non_space_count = 0_u32;
+    let mut script_match = 0_u32;
+    let mut script_mismatch = 0_u32;
+    let mut alphanumeric = 0_u32;
+    let mut garbage = 0_u32;
+    let mut max_repeat_run = 1_u32;
+    let mut current_run = 1_u32;
+    let mut prev_ch: Option<char> = None;
+
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            prev_ch = None;
+            current_run = 1;
+            continue;
+        }
+        non_space_count += 1;
+        if prev_ch == Some(ch) {
+            current_run += 1;
+            if current_run > max_repeat_run {
+                max_repeat_run = current_run;
+            }
+        } else {
+            current_run = 1;
+            prev_ch = Some(ch);
+        }
+
+        if ch == '\u{FFFD}' || ch.is_control() {
+            garbage += 1;
+            continue;
+        }
+        if ch.is_alphanumeric() {
+            alphanumeric += 1;
+        }
+        let s = char_script(ch);
+        if s != Script::Unknown && target_script != Script::Unknown {
+            if s == target_script || (target_script == Script::Japanese && s == Script::Han) {
+                script_match += 1;
+            } else {
+                script_mismatch += 1;
+            }
+        }
+    }
+
+    if non_space_count == 0 {
+        return f32::NEG_INFINITY;
+    }
+
+    let total = non_space_count as f32;
+    let script_total = script_match + script_mismatch;
+    let script_score = if script_total > 0 {
+        let ratio = (script_match as f32 - script_mismatch as f32) / (script_total as f32);
+        ratio * 3.0
+    } else {
+        0.0
+    };
+    let alnum_ratio = alphanumeric as f32 / total;
+    let garbage_penalty = (garbage as f32 / total) * 4.0;
+    let repeat_penalty = if max_repeat_run >= 4 && non_space_count > 0 {
+        ((max_repeat_run - 3) as f32 / total) * 2.5
+    } else {
+        0.0
+    };
+    let len_tiebreak = (1.0 + total).ln() * 0.15;
+
+    script_score + alnum_ratio * 1.5 - garbage_penalty - repeat_penalty + len_tiebreak
+}
+
+/// Estimates an honest, image-grounded character confidence in `[0.05, 0.95]` from local pixel
+/// contrast, ink fill ratio, box geometry, and script consistency.
+fn estimate_char_confidence(gray: &GrayBuffer, rect: Rect, ch: char, target_script: Script) -> f32 {
+    if ch.is_whitespace() {
+        return 0.85;
+    }
+    if ch == '\u{FFFD}' || ch.is_control() {
+        return 0.10;
+    }
+    let w = gray.width();
+    let h = gray.height();
+    if w == 0 || h == 0 || !rect.is_valid() {
+        return 0.25;
+    }
+
+    let x0 = (rect.x0.floor().max(0.0) as u32).min(w.saturating_sub(1));
+    let y0 = (rect.y0.floor().max(0.0) as u32).min(h.saturating_sub(1));
+    let x1 = (rect.x1.ceil().max(1.0) as u32).clamp(x0 + 1, w);
+    let y1 = (rect.y1.ceil().max(1.0) as u32).clamp(y0 + 1, h);
+
+    let mut min_v = 255_u8;
+    let mut max_v = 0_u8;
+    let mut sum: u64 = 0;
+    let mut count: u64 = 0;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if let Some(v) = gray.get(x, y) {
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+                sum += u64::from(v);
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return 0.25;
+    }
+
+    let contrast = f32::from(max_v.saturating_sub(min_v)) / 255.0;
+    let threshold = u16::from(min_v) + u16::from(max_v.saturating_sub(min_v)) / 2;
+    let mut dark_count: u64 = 0;
+    if max_v > min_v {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if let Some(v) = gray.get(x, y)
+                    && u16::from(v) <= threshold
+                {
+                    dark_count += 1;
+                }
+            }
+        }
+    }
+    let ink_ratio = dark_count as f32 / count as f32;
+    let mean_luma = (sum as f32 / count as f32) / 255.0;
+
+    let mut score = 0.25 + contrast * 0.58;
+    if (0.03..=0.92).contains(&ink_ratio) {
+        score += 0.08;
+    } else if contrast < 0.08 || mean_luma > 0.98 {
+        score -= 0.20;
+    }
+    if rect.width() < 1.0 || rect.height() < 2.0 {
+        score *= 0.6;
+    }
+    let ch_script = char_script(ch);
+    if target_script != Script::Unknown
+        && ch_script != Script::Unknown
+        && ch_script != target_script
+        && !(target_script == Script::Japanese && ch_script == Script::Han)
+    {
+        score -= 0.20;
+    }
+
+    score.clamp(0.05, 0.95)
 }
 
 fn find_single_lang_model_in_dir(
@@ -868,5 +1087,89 @@ mod tests {
         // At 144 DPI (0.5 pt/px), that equals [80..90, 5..24] pt.
         let high_word = &res.blocks[0].lines[0].words[0];
         assert_eq!(high_word.bounds, Rect::new(80.0, 5.0, 90.0, 24.0));
+    }
+
+    #[test]
+    fn from_dir_rejects_non_latin_language_with_only_generic_latin_model() {
+        let tmp = TempDir::new("non_latin_generic");
+        fs::write(tmp.path.join("text-detection.rten"), b"dummy-det").expect("write det");
+        fs::write(tmp.path.join("text-recognition.rten"), b"dummy-rec").expect("write rec");
+
+        for code in [
+            "ara", "chi_sim", "chi_tra", "jpn", "kor", "rus", "heb", "hin", "tha", "ell", "ukr",
+            "fas", "ben", "tam", "vie", "eng+ara",
+        ] {
+            let spec = LanguageSpec::parse(code).expect("parse language code");
+            let err = OcrsEngine::from_dir(&tmp.path, &spec)
+                .expect_err("non-Latin language must not silently use generic Latin model");
+            assert!(
+                matches!(err, OcrError::UnsupportedLanguage(_)),
+                "expected UnsupportedLanguage for {code}, got {err:?}"
+            );
+        }
+
+        // Latin language resolves the generic model and reaches format validation.
+        let eng = LanguageSpec::parse("eng").expect("parse eng");
+        let eng_err = OcrsEngine::from_dir(&tmp.path, &eng).expect_err("dummy rten bytes");
+        assert!(
+            matches!(eng_err, OcrError::InvalidModelFormat(_)),
+            "expected InvalidModelFormat for eng with generic model, got {eng_err:?}"
+        );
+    }
+
+    #[test]
+    fn model_not_found_display_includes_download_instructions() {
+        let err = OcrError::ModelNotFound {
+            directory: PathBuf::from("/models"),
+            expected_files: vec![
+                "text-detection.rten".to_owned(),
+                "text-recognition.rten".to_owned(),
+            ],
+        };
+        let msg = err.to_string();
+        assert!(msg.contains("https://github.com/robertknight/ocrs"));
+        assert!(msg.contains("text-detection.rten"));
+        assert!(msg.contains("text-recognition.rten"));
+    }
+
+    #[test]
+    fn score_recognized_line_prefers_script_fit_over_raw_length() {
+        let rus = LanguageCode::parse("rus").expect("parse rus");
+        let eng = LanguageCode::parse("eng").expect("parse eng");
+        let good_rus = score_recognized_line("Привет", &rus);
+        let long_latin_noise = score_recognized_line("||||||||||||||", &eng);
+        let wrong_script_long = score_recognized_line("abcdefghijklmno", &rus);
+        assert!(
+            good_rus > wrong_script_long,
+            "script-matching Cyrillic ({good_rus}) must beat longer Latin ({wrong_script_long})"
+        );
+        assert!(
+            score_recognized_line("Hi", &eng) > long_latin_noise,
+            "valid short word must beat longer repeated-bar garbage"
+        );
+    }
+
+    #[test]
+    fn estimate_char_confidence_reflects_contrast_and_stays_below_one() {
+        let mut pixels = vec![255_u8; 40 * 20];
+        for y in 4..16 {
+            for x in 4..12 {
+                pixels[y * 40 + x] = 10;
+            }
+        }
+        let gray = GrayBuffer::from_pixels(
+            40,
+            20,
+            pixels,
+            (150.0, 150.0),
+            &rupdf_core::Limits::default(),
+        )
+        .expect("build gray buffer");
+        let crisp =
+            estimate_char_confidence(&gray, Rect::new(2.0, 2.0, 14.0, 18.0), 'A', Script::Latin);
+        let blank =
+            estimate_char_confidence(&gray, Rect::new(20.0, 2.0, 34.0, 18.0), 'A', Script::Latin);
+        assert!(crisp > blank, "crisp ({crisp}) must exceed blank ({blank})");
+        assert!(crisp < 1.0, "heuristic confidence must not claim 1.0");
     }
 }

@@ -58,7 +58,7 @@ impl StreamFilter {
     /// Returns whether the filter holds a picture, which only an image decoder can open.
     #[must_use]
     pub fn is_image(&self) -> bool {
-        self.name == "DCTDecode" || self.name == "JPXDecode"
+        self.name == "DCTDecode" || self.name == "JPXDecode" || self.name == "JXLDecode"
     }
 }
 

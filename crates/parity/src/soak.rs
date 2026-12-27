@@ -135,12 +135,17 @@ fn run_with_options(root: &Path, options: &SoakOptions) -> Result<(), String> {
     let text_ok = outcomes.iter().filter(|row| row.text_extracted).count();
     let panics: Vec<&SoakOutcome> = outcomes.iter().filter(|row| row.panicked).collect();
     let timeouts: Vec<&SoakOutcome> = outcomes.iter().filter(|row| row.timed_out).collect();
+    let broken_valid: Vec<&SoakOutcome> = outcomes
+        .iter()
+        .filter(|row| requires_open_and_render(row) && (!row.opened || !row.rendered))
+        .collect();
     let max_ms = outcomes.iter().map(|row| row.elapsed_ms).max().unwrap_or(0);
 
     println!(
         "soak complete: {total} docs in {:.2}s (opened={opened}, rendered={rendered}, \
-         text={text_ok}, panics={}, timeouts={}, max={}ms)",
+         text={text_ok}, broken_valid={}, panics={}, timeouts={}, max={}ms)",
         started.elapsed().as_secs_f64(),
+        broken_valid.len(),
         panics.len(),
         timeouts.len(),
         max_ms
@@ -153,7 +158,7 @@ fn run_with_options(root: &Path, options: &SoakOptions) -> Result<(), String> {
         );
     }
 
-    if !panics.is_empty() || !timeouts.is_empty() {
+    if !panics.is_empty() || !timeouts.is_empty() || !broken_valid.is_empty() {
         let mut detail = String::new();
         for item in panics.iter().take(10) {
             let _ = writeln!(detail, "  PANIC {}: {}", item.id, item.note);
@@ -161,15 +166,46 @@ fn run_with_options(root: &Path, options: &SoakOptions) -> Result<(), String> {
         for item in timeouts.iter().take(10) {
             let _ = writeln!(detail, "  TIMEOUT {}: {}ms", item.id, item.elapsed_ms);
         }
+        for item in broken_valid.iter().take(10) {
+            let _ = writeln!(
+                detail,
+                "  BROKEN {} ({}, opened={}, rendered={}): {}",
+                item.id, item.stratum, item.opened, item.rendered, item.note
+            );
+        }
         return Err(format!(
-            "soak gate C-29 failed: {} panic(s), {} timeout(s) > {}s\n{detail}",
+            "soak gate C-29 failed: {} panic(s), {} timeout(s) > {}s, {} valid doc(s) failed open/render\n{detail}",
             panics.len(),
             timeouts.len(),
-            DOC_TIMEOUT.as_secs()
+            DOC_TIMEOUT.as_secs(),
+            broken_valid.len()
         ));
     }
 
     Ok(())
+}
+
+/// Returns `true` when `outcome` represents a valid document expected to open and render cleanly.
+///
+/// Deliberately corrupt (`pdf-corrupt`, `*/damaged/*`), password-locked (`pdf-encrypted`,
+/// `*/encrypted/*`), and unsupported AVIF (`avif`, `*.avif`) inputs are still checked for zero
+/// panics and zero timeouts, but are not required to open or render.
+fn requires_open_and_render(outcome: &SoakOutcome) -> bool {
+    if matches!(
+        outcome.stratum.as_str(),
+        "pdf-corrupt" | "pdf-encrypted" | "avif"
+    ) {
+        return false;
+    }
+    if outcome.source.contains("/damaged/")
+        || outcome.source.starts_with("damaged/")
+        || outcome.source.contains("/encrypted/")
+        || outcome.source.starts_with("encrypted/")
+        || outcome.source.ends_with(".avif")
+    {
+        return false;
+    }
+    true
 }
 
 fn build_soak_open_options() -> OpenOptions {
@@ -1367,6 +1403,7 @@ fn synth_webp(seed: usize) -> Vec<u8> {
     out
 }
 
+/// Synthesizes a minimal ISOBMFF AVIF container (returns `Unsupported` without panicking).
 fn synth_avif(seed: usize) -> Vec<u8> {
     let ftyp = isobmff_box(b"ftyp", b"avif\0\0\0\0avifmif1miaf");
     let hdlr = isobmff_full_box(b"hdlr", 0, 0, b"\0\0\0\0pict\0\0\0\0\0\0\0\0\0\0\0\0\0");
@@ -1516,8 +1553,9 @@ mod tests {
         fs::create_dir_all(&temp_root).expect("create temp root");
 
         let out_str = out_dir.to_string_lossy().into_owned();
-        run(&temp_root, &["--count", "32", "--out-dir", &out_str])
-            .expect("32-doc stratified soak must pass without panics or timeouts");
+        let count_str = STRATA_COUNT.to_string();
+        run(&temp_root, &["--count", &count_str, "--out-dir", &out_str])
+            .expect("all 36 stratified strata must pass strict open/render soak gate");
 
         let report = fs::read_to_string(out_dir.join("soak-report.tsv")).expect("soak report");
         let data_rows = report
@@ -1525,9 +1563,45 @@ mod tests {
             .skip(1)
             .filter(|line| !line.is_empty())
             .count();
-        assert_eq!(data_rows, 32);
+        assert_eq!(data_rows, STRATA_COUNT);
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn strict_soak_gate_exempts_only_corrupt_encrypted_and_avif() {
+        let make_outcome = |stratum: &str, source: &str| SoakOutcome {
+            id: "test".to_owned(),
+            source: source.to_owned(),
+            stratum: stratum.to_owned(),
+            detected_format: "-".to_owned(),
+            opened: false,
+            pages: 0,
+            outline_items: 0,
+            rendered: false,
+            text_extracted: false,
+            panicked: false,
+            timed_out: false,
+            elapsed_ms: 1,
+            note: String::new(),
+        };
+        let cases = [
+            ("pdf-multipage", "synthetic:pdf-multipage:0", true),
+            ("djvu", "synthetic:djvu:21", true),
+            ("corpus-pdf", "parity/files/pdfjs/basicapi.pdf", true),
+            ("pdf-corrupt", "synthetic:pdf-corrupt:7", false),
+            ("pdf-encrypted", "synthetic:pdf-encrypted:6", false),
+            ("avif", "synthetic:avif:35", false),
+            ("corpus-pdf", "parity/files/damaged/001.pdf", false),
+            ("corpus-pdf", "parity/files/encrypted/aes-256.pdf", false),
+        ];
+        for (stratum, source, expected) in cases {
+            assert_eq!(
+                requires_open_and_render(&make_outcome(stratum, source)),
+                expected,
+                "{stratum} ({source})"
+            );
+        }
     }
 
     #[test]

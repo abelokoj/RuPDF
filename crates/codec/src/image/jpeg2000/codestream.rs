@@ -36,20 +36,13 @@ const MAX_DECOMP_LEVELS: u8 = 32;
 const MAX_LAYERS: u16 = 64;
 const MAX_BITPLANES: u8 = 31;
 
-/// Decoded plane for a single codestream component, upsampled to `(width, height)`.
-#[derive(Debug)]
-pub(super) struct DecodedComponent {
-    /// Unsigned samples in `0..=(1 << precision) - 1`, row-major over `width * height`.
-    pub(super) samples: Vec<u32>,
-}
-
-/// Decoded JPEG 2000 codestream.
-#[derive(Debug)]
-pub(super) struct DecodedCodestream {
+/// Geometry of a decoded codestream canvas before tile rows are streamed into the output image.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CodestreamLayout {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) skipped_levels: u8,
-    pub(super) components: Vec<DecodedComponent>,
+    pub(super) num_components: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,14 +96,6 @@ struct SizHeader {
 }
 
 impl SizHeader {
-    fn canvas_width(&self) -> u32 {
-        self.xsiz - self.xosiz
-    }
-
-    fn canvas_height(&self) -> u32 {
-        self.ysiz - self.yosiz
-    }
-
     fn num_x_tiles(&self) -> u32 {
         (self.xsiz - self.xtosiz).div_ceil(self.xtsiz)
     }
@@ -402,17 +387,70 @@ struct ResolutionGeom {
     subbands: Range<usize>,
 }
 
-enum CompPlane {
-    Int(Vec<i64>),
-    Float(Vec<f32>),
+enum TileSamples {
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    F32(Vec<f32>),
 }
 
-/// Decodes a bare JPEG 2000 codestream (`0xFF4F 0xFF51 ...`).
-pub(super) fn decode_codestream(
+impl TileSamples {
+    #[inline]
+    fn as_i64(&self, idx: usize) -> i64 {
+        match self {
+            Self::I32(v) => i64::from(v[idx]),
+            Self::I64(v) => v[idx],
+            Self::F32(v) => v[idx].round() as i64,
+        }
+    }
+
+    #[inline]
+    fn as_f32(&self, idx: usize) -> f32 {
+        match self {
+            Self::I32(v) => v[idx] as f32,
+            Self::I64(v) => v[idx] as f32,
+            Self::F32(v) => v[idx],
+        }
+    }
+}
+
+trait RevSample: Copy + Default {
+    fn from_i64(v: i64) -> Self;
+    fn to_i64(self) -> i64;
+}
+
+impl RevSample for i32 {
+    #[inline]
+    fn from_i64(v: i64) -> Self {
+        v as Self
+    }
+
+    #[inline]
+    fn to_i64(self) -> i64 {
+        i64::from(self)
+    }
+}
+
+impl RevSample for i64 {
+    #[inline]
+    fn from_i64(v: i64) -> Self {
+        v
+    }
+
+    #[inline]
+    fn to_i64(self) -> i64 {
+        self
+    }
+}
+
+/// Decodes a bare JPEG 2000 codestream (`0xFF4F 0xFF51 ...`), streaming each decoded tile directly
+/// into the output created by `make_output` via `write_row`.
+pub(super) fn decode_codestream_into<O>(
     stream: &[u8],
     max_reduce: u8,
     limit: usize,
-) -> Result<DecodedCodestream, CodecError> {
+    make_output: impl FnOnce(CodestreamLayout) -> Result<O, CodecError>,
+    mut write_row: impl FnMut(&mut O, u32, u32, &[u32]),
+) -> Result<(CodestreamLayout, O), CodecError> {
     if BE.u16(stream, 0) != Some(SOC) || BE.u16(stream, 2) != Some(SIZ) {
         return Err(CORRUPT);
     }
@@ -478,6 +516,42 @@ pub(super) fn decode_codestream(
     let cod = main_cod.ok_or(CORRUPT)?;
     let qcd = main_qcd.ok_or(CORRUPT)?;
 
+    // Validate minimum output sample count and tile * component metadata budget BEFORE allocating
+    // per-tile state so a tiny hostile codestream cannot allocate gigabytes.
+    let max_possible_skip = if siz.has_subsampling() {
+        0
+    } else {
+        max_reduce.min(31)
+    };
+    let min_scale = 1_u32 << max_possible_skip;
+    let min_out_w = siz
+        .xsiz
+        .div_ceil(min_scale)
+        .saturating_sub(siz.xosiz.div_ceil(min_scale))
+        .max(1);
+    let min_out_h = siz
+        .ysiz
+        .div_ceil(min_scale)
+        .saturating_sub(siz.yosiz.div_ceil(min_scale))
+        .max(1);
+    let min_out_samples = (min_out_w as usize)
+        .checked_mul(min_out_h as usize)
+        .and_then(|p| p.checked_mul(num_comps))
+        .ok_or(CodecError::LimitExceeded)?;
+    if min_out_samples > limit {
+        return Err(CodecError::LimitExceeded);
+    }
+
+    const TILE_COMP_COST: usize = 256;
+    let num_tiles = siz.num_tiles() as usize;
+    let tile_comp_budget = num_tiles
+        .checked_mul(num_comps)
+        .and_then(|n| n.checked_mul(TILE_COMP_COST))
+        .ok_or(CodecError::LimitExceeded)?;
+    if tile_comp_budget > limit {
+        return Err(CodecError::LimitExceeded);
+    }
+
     ppm_chunks.sort_by_key(|&(z, _)| z);
     let ppm_packets = split_ppm_packets(&ppm_chunks);
 
@@ -496,7 +570,6 @@ pub(super) fn decode_codestream(
         })
         .collect();
 
-    let num_tiles = siz.num_tiles() as usize;
     let mut tiles: Vec<TileState<'_>> = (0..num_tiles)
         .map(|idx| TileState {
             rect: siz.tile_rect(idx as u32),
@@ -575,12 +648,14 @@ pub(super) fn decode_codestream(
                     for comp in &mut tile.components {
                         comp.coding = tcod.params.clone();
                     }
+                    validate_tile_budget(tile, limit)?;
                 }
                 COC => {
                     let (c, mut params) = parse_coc(body, num_comps)?;
                     params.use_sop |= tile.components[c].coding.use_sop;
                     params.use_eph |= tile.components[c].coding.use_eph;
                     tile.components[c].coding = params;
+                    validate_tile_budget(tile, limit)?;
                 }
                 QCD => {
                     let tqcd = parse_qcd(body)?;
@@ -643,11 +718,30 @@ pub(super) fn decode_codestream(
     let skipped_levels = if siz.has_subsampling() {
         0
     } else {
-        max_reduce.min(min_decomp)
+        max_reduce.min(min_decomp).min(31)
     };
 
-    let out_w = siz.canvas_width().div_ceil(1_u32 << skipped_levels);
-    let out_h = siz.canvas_height().div_ceil(1_u32 << skipped_levels);
+    let global_rect = if skipped_levels == 0 {
+        Rect32 {
+            x0: siz.xosiz,
+            y0: siz.yosiz,
+            x1: siz.xsiz,
+            y1: siz.ysiz,
+        }
+    } else {
+        let scale = 1_u32 << skipped_levels;
+        Rect32 {
+            x0: siz.xosiz.div_ceil(scale),
+            y0: siz.yosiz.div_ceil(scale),
+            x1: siz.xsiz.div_ceil(scale),
+            y1: siz.ysiz.div_ceil(scale),
+        }
+    };
+    let out_w = global_rect.width();
+    let out_h = global_rect.height();
+    if out_w == 0 || out_h == 0 {
+        return Err(CORRUPT);
+    }
     let out_pixels = (out_w as usize)
         .checked_mul(out_h as usize)
         .ok_or(CodecError::LimitExceeded)?;
@@ -655,188 +749,169 @@ pub(super) fn decode_codestream(
         return Err(CodecError::LimitExceeded);
     }
 
-    // Determine whether each component can stay in exact integer arithmetic across all tiles.
-    let any_mct = tiles.iter().any(|t| t.mct);
-    let mct_all_reversible = any_mct
-        && num_comps >= 3
-        && tiles.iter().all(|t| {
-            !t.mct
-                || t.components[..3].iter().all(|c| {
-                    c.coding.wavelet == Wavelet::Reversible53 && c.quant.style == QuantStyle::None
-                })
-        });
-
-    let mut comp_planes: Vec<(Rect32, CompPlane)> = Vec::with_capacity(num_comps);
-    for c in 0..num_comps {
-        let cs = siz.components[c];
-        let comp_rect = if skipped_levels == 0 {
-            Rect32 {
-                x0: siz.xosiz.div_ceil(cs.dx),
-                y0: siz.yosiz.div_ceil(cs.dy),
-                x1: siz.xsiz.div_ceil(cs.dx),
-                y1: siz.ysiz.div_ceil(cs.dy),
-            }
-        } else {
-            Rect32 {
-                x0: siz.xosiz.div_ceil(1_u32 << skipped_levels),
-                y0: siz.yosiz.div_ceil(1_u32 << skipped_levels),
-                x1: siz.xsiz.div_ceil(1_u32 << skipped_levels),
-                y1: siz.ysiz.div_ceil(1_u32 << skipped_levels),
-            }
-        };
-        let len = (comp_rect.width() as usize)
-            .checked_mul(comp_rect.height() as usize)
-            .ok_or(CodecError::LimitExceeded)?;
-        let exact_int = tiles.iter().all(|t| {
-            t.components[c].coding.wavelet == Wavelet::Reversible53
-                && t.components[c].quant.style == QuantStyle::None
-        }) && (!any_mct || c >= 3 || mct_all_reversible);
-        let plane = if exact_int {
-            CompPlane::Int(vec![0_i64; len])
-        } else {
-            CompPlane::Float(vec![0.0_f32; len])
-        };
-        comp_planes.push((comp_rect, plane));
-    }
-
-    for tile in &mut tiles {
-        if !tile.rect.is_empty() && !tile.parts.is_empty() {
-            decode_tile(tile, skipped_levels, &mut comp_planes)?;
-        }
-    }
-
-    // Upsample any subsampled component plane (`dx > 1 || dy > 1`) onto the full `(out_w, out_h)`
-    // canvas BEFORE applying inverse MCT (`RCT` / `ICT`) and level shift.
-    for (c, (comp_rect, plane)) in comp_planes.iter_mut().enumerate() {
-        let cs = siz.components[c];
-        let cw = comp_rect.width() as usize;
-        let ch = comp_rect.height() as usize;
-        if cw == out_w as usize && ch == out_h as usize {
-            continue;
-        }
-        if cw == 0 || ch == 0 {
-            return Err(CORRUPT);
-        }
-        let dx = cs.dx as usize;
-        let dy = cs.dy as usize;
-        match plane {
-            CompPlane::Int(src) => {
-                let mut full = vec![0_i64; out_pixels];
-                for py in 0..out_h as usize {
-                    let sy = (py / dy).min(ch - 1);
-                    let src_row = &src[sy * cw..(sy + 1) * cw];
-                    let dst_row = &mut full[py * out_w as usize..(py + 1) * out_w as usize];
-                    for (px, dst) in dst_row.iter_mut().enumerate() {
-                        *dst = src_row[(px / dx).min(cw - 1)];
-                    }
-                }
-                *src = full;
-            }
-            CompPlane::Float(src) => {
-                let mut full = vec![0.0_f32; out_pixels];
-                for py in 0..out_h as usize {
-                    let sy = (py / dy).min(ch - 1);
-                    let src_row = &src[sy * cw..(sy + 1) * cw];
-                    let dst_row = &mut full[py * out_w as usize..(py + 1) * out_w as usize];
-                    for (px, dst) in dst_row.iter_mut().enumerate() {
-                        *dst = src_row[(px / dx).min(cw - 1)];
-                    }
-                }
-                *src = full;
-            }
-        }
-        *comp_rect = Rect32 {
-            x0: 0,
-            y0: 0,
-            x1: out_w,
-            y1: out_h,
-        };
-    }
-
-    // Apply inverse Multi-Component Transform (`RCT` or `ICT`) on full-canvas planes 0..3.
-    if tiles.first().is_some_and(|t| t.mct) && num_comps >= 3 {
-        let wavelet = tiles[0].components[0].coding.wavelet;
-        let [(_, p0), (_, p1), (_, p2), ..] = comp_planes.as_mut_slice() else {
-            return Err(CORRUPT);
-        };
-        match (wavelet, p0, p1, p2) {
-            (Wavelet::Reversible53, CompPlane::Int(y0), CompPlane::Int(y1), CompPlane::Int(y2)) => {
-                for ((a, b), c) in y0.iter_mut().zip(y1.iter_mut()).zip(y2.iter_mut()) {
-                    let g = *a - ((*b + *c) >> 2);
-                    let r = *c + g;
-                    let bl = *b + g;
-                    *a = r;
-                    *b = g;
-                    *c = bl;
-                }
-            }
-            (_, p0, p1, p2) => {
-                let to_float = |p: &mut CompPlane| {
-                    if let CompPlane::Int(ints) = p {
-                        *p = CompPlane::Float(ints.iter().map(|&v| v as f32).collect());
-                    }
-                };
-                to_float(p0);
-                to_float(p1);
-                to_float(p2);
-                if let (CompPlane::Float(y0), CompPlane::Float(y1), CompPlane::Float(y2)) =
-                    (p0, p1, p2)
-                {
-                    if wavelet == Wavelet::Reversible53 {
-                        for ((a, b), c) in y0.iter_mut().zip(y1.iter_mut()).zip(y2.iter_mut()) {
-                            let g = *a - ((*b + *c) * 0.25).floor();
-                            let r = *c + g;
-                            let bl = *b + g;
-                            *a = r;
-                            *b = g;
-                            *c = bl;
-                        }
-                    } else {
-                        for ((a, b), c) in y0.iter_mut().zip(y1.iter_mut()).zip(y2.iter_mut()) {
-                            let y = *a;
-                            let cb = *b;
-                            let cr = *c;
-                            *a = y + 1.402 * cr;
-                            *b = y - 0.344_13 * cb - 0.714_14 * cr;
-                            *c = y + 1.772 * cb;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Apply DC level shift (`2^(precision - 1)`) and clamp into `0..=(2^precision - 1)`.
-    // For unsigned components (`!is_signed`), T.800 G.1.2 adds `+ 2^(P - 1)` to undo the forward
-    // level shift. For signed components (`is_signed`), samples are in `[-2^(P - 1), 2^(P - 1) - 1]`
-    // with no forward shift; adding `+ 2^(P - 1)` maps that signed domain cleanly onto unsigned
-    // `[0, 2^P - 1]` sample storage.
-    let mut components = Vec::with_capacity(num_comps);
-    for (c, (_, plane)) in comp_planes.into_iter().enumerate() {
-        let cs = siz.components[c];
-        let shift = 1_i64 << (cs.precision - 1);
-        let max_val = (1_i64 << cs.precision) - 1;
-        let samples: Vec<u32> = match plane {
-            CompPlane::Int(vals) => vals
-                .into_iter()
-                .map(|v| (v + shift).clamp(0, max_val) as u32)
-                .collect(),
-            CompPlane::Float(vals) => {
-                let shift_f = shift as f32;
-                vals.into_iter()
-                    .map(|v| ((v + shift_f).round() as i64).clamp(0, max_val) as u32)
-                    .collect()
-            }
-        };
-        components.push(DecodedComponent { samples });
-    }
-
-    Ok(DecodedCodestream {
+    let layout = CodestreamLayout {
         width: out_w,
         height: out_h,
         skipped_levels,
-        components,
-    })
+        num_components: num_comps,
+    };
+    let mut output = make_output(layout)?;
+    let mut row_buf: Vec<u32> = Vec::new();
+
+    for tile in &mut tiles {
+        if tile.rect.is_empty() {
+            continue;
+        }
+        let tile_out_rect = if skipped_levels == 0 {
+            tile.rect
+        } else {
+            let scale = 1_u32 << skipped_levels;
+            Rect32 {
+                x0: tile.rect.x0.div_ceil(scale),
+                y0: tile.rect.y0.div_ceil(scale),
+                x1: tile.rect.x1.div_ceil(scale),
+                y1: tile.rect.y1.div_ceil(scale),
+            }
+        }
+        .intersect(global_rect);
+        if tile_out_rect.is_empty() {
+            continue;
+        }
+        if tile.parts.is_empty() {
+            let row_w = tile_out_rect.width() as usize;
+            row_buf.resize(row_w * num_comps, 0);
+            for pixel in row_buf.chunks_exact_mut(num_comps) {
+                for (dst, cs) in pixel.iter_mut().zip(&siz.components) {
+                    *dst = 1_u32 << (cs.precision - 1);
+                }
+            }
+            let out_x0 = tile_out_rect.x0 - global_rect.x0;
+            for y in tile_out_rect.y0..tile_out_rect.y1 {
+                write_row(&mut output, out_x0, y - global_rect.y0, &row_buf);
+            }
+            continue;
+        }
+        decode_tile_into(
+            tile,
+            skipped_levels,
+            (tile_out_rect, global_rect),
+            limit,
+            &mut row_buf,
+            |x0, y, row| write_row(&mut output, x0, y, row),
+        )?;
+    }
+
+    Ok((layout, output))
+}
+
+/// Validates estimated precinct, code-block, and progression packet memory for `tile` against
+/// `limit` before allocating any tile-level structures.
+fn validate_tile_budget(tile: &TileState<'_>, limit: usize) -> Result<(), CodecError> {
+    if tile.rect.is_empty() {
+        return Ok(());
+    }
+    const PRECINCT_COST: usize = 128;
+    const CODEBLOCK_COST: usize = 160;
+    const PACKET_COST: usize = 32;
+
+    let layers = usize::from(tile.num_layers);
+    let mut total_res_precincts = 0_usize;
+    let mut total_sb_precincts = 0_usize;
+    let mut total_code_blocks = 0_usize;
+
+    for comp in &tile.components {
+        let tc_rect = Rect32 {
+            x0: tile.rect.x0.div_ceil(comp.siz.dx),
+            y0: tile.rect.y0.div_ceil(comp.siz.dy),
+            x1: tile.rect.x1.div_ceil(comp.siz.dx),
+            y1: tile.rect.y1.div_ceil(comp.siz.dy),
+        };
+        let nl = comp.coding.decomp_levels;
+        for r in 0..=usize::from(nl) {
+            let r_u8 = r as u8;
+            let scale = 1_u64 << u32::from(nl - r_u8);
+            let r_rect = Rect32 {
+                x0: (u64::from(tc_rect.x0).div_ceil(scale)) as u32,
+                y0: (u64::from(tc_rect.y0).div_ceil(scale)) as u32,
+                x1: (u64::from(tc_rect.x1).div_ceil(scale)) as u32,
+                y1: (u64::from(tc_rect.y1).div_ceil(scale)) as u32,
+            };
+            let (ppx, ppy) = comp.coding.precincts.get(r).copied().unwrap_or((15, 15));
+            if r > 0 && (ppx == 0 || ppy == 0) {
+                return Err(CORRUPT);
+            }
+            if r_rect.is_empty() {
+                continue;
+            }
+            let num_px = u64::from(r_rect.x1.div_ceil(1_u32 << ppx) - (r_rect.x0 >> ppx));
+            let num_py = u64::from(r_rect.y1.div_ceil(1_u32 << ppy) - (r_rect.y0 >> ppy));
+            let num_prec_u64 = num_px
+                .checked_mul(num_py)
+                .ok_or(CodecError::LimitExceeded)?;
+            let num_prec = usize::try_from(num_prec_u64).map_err(|_| CodecError::LimitExceeded)?;
+
+            let sb_count: usize = if r == 0 { 1 } else { 3 };
+            total_res_precincts = total_res_precincts
+                .checked_add(num_prec)
+                .ok_or(CodecError::LimitExceeded)?;
+            total_sb_precincts = total_sb_precincts
+                .checked_add(
+                    num_prec
+                        .checked_mul(sb_count)
+                        .ok_or(CodecError::LimitExceeded)?,
+                )
+                .ok_or(CodecError::LimitExceeded)?;
+
+            let sub_ppx = if r == 0 { ppx } else { ppx - 1 };
+            let sub_ppy = if r == 0 { ppy } else { ppy - 1 };
+            let cb_w = 1_u32 << comp.coding.cb_width_exp.min(sub_ppx);
+            let cb_h = 1_u32 << comp.coding.cb_height_exp.min(sub_ppy);
+            let decomp_level = if r == 0 { nl } else { nl - (r_u8 - 1) };
+            let kinds: &[SubBandKind] = if r == 0 {
+                &[SubBandKind::LowLow]
+            } else {
+                &[
+                    SubBandKind::HighLow,
+                    SubBandKind::LowHigh,
+                    SubBandKind::HighHigh,
+                ]
+            };
+            for &kind in kinds {
+                let sb_rect = subband_rect(tc_rect, decomp_level, kind);
+                if sb_rect.is_empty() {
+                    continue;
+                }
+                let nx = u64::from(sb_rect.x1.div_ceil(cb_w) - sb_rect.x0 / cb_w);
+                let ny = u64::from(sb_rect.y1.div_ceil(cb_h) - sb_rect.y0 / cb_h);
+                let blocks = nx
+                    .checked_mul(ny)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or(CodecError::LimitExceeded)?;
+                total_code_blocks = total_code_blocks
+                    .checked_add(blocks)
+                    .ok_or(CodecError::LimitExceeded)?;
+            }
+
+            let prec_bytes = total_sb_precincts
+                .checked_mul(PRECINCT_COST)
+                .ok_or(CodecError::LimitExceeded)?;
+            let cb_bytes = total_code_blocks
+                .checked_mul(CODEBLOCK_COST)
+                .ok_or(CodecError::LimitExceeded)?;
+            let pkt_bytes = total_res_precincts
+                .checked_mul(layers)
+                .and_then(|n| n.checked_mul(PACKET_COST))
+                .ok_or(CodecError::LimitExceeded)?;
+            let est = prec_bytes
+                .checked_add(cb_bytes)
+                .and_then(|v| v.checked_add(pkt_bytes))
+                .ok_or(CodecError::LimitExceeded)?;
+            if est > limit {
+                return Err(CodecError::LimitExceeded);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn split_ppm_packets(chunks: &[(u8, &[u8])]) -> Vec<Vec<u8>> {
@@ -864,11 +939,26 @@ fn split_ppm_packets(chunks: &[(u8, &[u8])]) -> Vec<Vec<u8>> {
     packets
 }
 
-fn decode_tile<'a>(
+struct CompEmitMeta {
+    cw: usize,
+    ch: usize,
+    dx: usize,
+    dy: usize,
+    x_off: usize,
+    y_off: usize,
+    shift: i64,
+    max_val: i64,
+}
+
+fn decode_tile_into<'a>(
     tile: &mut TileState<'a>,
     skipped_levels: u8,
-    comp_planes: &mut [(Rect32, CompPlane)],
+    (tile_out_rect, global_rect): (Rect32, Rect32),
+    limit: usize,
+    row_buf: &mut Vec<u32>,
+    mut write_row: impl FnMut(u32, u32, &[u32]),
 ) -> Result<(), CodecError> {
+    validate_tile_budget(tile, limit)?;
     let num_comps = tile.components.len();
     let mut comp_res: Vec<Vec<ResolutionGeom>> = Vec::with_capacity(num_comps);
     let mut subbands: Vec<SubBandState<'a>> = Vec::new();
@@ -1008,61 +1098,176 @@ fn decode_tile<'a>(
         }
     }
 
-    // Reconstruct each component in this tile via Tier-1 + 2D IDWT and store into `comp_planes`.
+    // Reconstruct each component in this tile via Tier-1 + 2D IDWT (using 32-bit integer buffers
+    // for <= 16-bit reversible components) and stream finished rows directly to the output image.
+    let tile_mct_all_reversible = tile.mct
+        && num_comps >= 3
+        && tile.components[..3].iter().all(|c| {
+            c.coding.wavelet == Wavelet::Reversible53 && c.quant.style == QuantStyle::None
+        });
+    let tile_mct_fits_i32 =
+        tile_mct_all_reversible && tile.components[..3].iter().all(|c| c.siz.precision <= 16);
+
     let mut cb_vals = Vec::new();
     let mut cb_lowest = Vec::new();
+    let mut tile_planes: Vec<(Rect32, TileSamples)> = Vec::with_capacity(num_comps);
     for (comp_idx, comp) in tile.components.iter().enumerate() {
         let max_res = comp.coding.decomp_levels.saturating_sub(skipped_levels);
-        let (global_rect, target_plane) = &mut comp_planes[comp_idx];
-        match target_plane {
-            CompPlane::Int(dst_plane) => {
-                let tile_out = reconstruct_component_int(
-                    comp,
-                    &comp_res[comp_idx],
-                    &subbands,
-                    max_res,
-                    &mut cb_vals,
-                    &mut cb_lowest,
-                )?;
-                copy_tile_plane(&tile_out.0, tile_out.1, dst_plane, *global_rect);
-            }
-            CompPlane::Float(dst_plane) => {
-                let tile_out = reconstruct_component_float(
-                    comp,
-                    &comp_res[comp_idx],
-                    &subbands,
-                    max_res,
-                    &mut cb_vals,
-                    &mut cb_lowest,
-                )?;
-                copy_tile_plane(&tile_out.0, tile_out.1, dst_plane, *global_rect);
+        let exact_int = comp.coding.wavelet == Wavelet::Reversible53
+            && comp.quant.style == QuantStyle::None
+            && (!tile.mct || comp_idx >= 3 || tile_mct_all_reversible);
+        let use_i32 = exact_int
+            && comp.siz.precision <= 16
+            && (!tile.mct || comp_idx >= 3 || tile_mct_fits_i32);
+        let (samples, rect) = if use_i32 {
+            let (buf, rect) = reconstruct_component_int::<i32>(
+                comp,
+                &comp_res[comp_idx],
+                &subbands,
+                max_res,
+                &mut cb_vals,
+                &mut cb_lowest,
+            )?;
+            (TileSamples::I32(buf), rect)
+        } else if exact_int {
+            let (buf, rect) = reconstruct_component_int::<i64>(
+                comp,
+                &comp_res[comp_idx],
+                &subbands,
+                max_res,
+                &mut cb_vals,
+                &mut cb_lowest,
+            )?;
+            (TileSamples::I64(buf), rect)
+        } else {
+            let (buf, rect) = reconstruct_component_float(
+                comp,
+                &comp_res[comp_idx],
+                &subbands,
+                max_res,
+                &mut cb_vals,
+                &mut cb_lowest,
+            )?;
+            (TileSamples::F32(buf), rect)
+        };
+        tile_planes.push((rect, samples));
+    }
+
+    // Stream tile rows directly into output with on-the-fly chroma upsampling, inverse MCT, and
+    // DC level shifting.
+    let area_w = tile_out_rect.width() as usize;
+    let area_h = tile_out_rect.height() as usize;
+    let out_x0 = tile_out_rect.x0 - global_rect.x0;
+    let out_y0 = tile_out_rect.y0 - global_rect.y0;
+    row_buf.resize(area_w * num_comps, 0);
+
+    let comp_meta: Vec<CompEmitMeta> = tile
+        .components
+        .iter()
+        .zip(&tile_planes)
+        .map(|(comp, (rect, _))| CompEmitMeta {
+            cw: rect.width() as usize,
+            ch: rect.height() as usize,
+            dx: if skipped_levels == 0 {
+                comp.siz.dx as usize
+            } else {
+                1
+            },
+            dy: if skipped_levels == 0 {
+                comp.siz.dy as usize
+            } else {
+                1
+            },
+            x_off: tile_out_rect.x0.saturating_sub(rect.x0) as usize,
+            y_off: tile_out_rect.y0.saturating_sub(rect.y0) as usize,
+            shift: 1_i64 << (comp.siz.precision - 1),
+            max_val: (1_i64 << comp.siz.precision) - 1,
+        })
+        .collect();
+
+    let sample_idx = |c: usize, lx: usize, ly: usize| -> Option<usize> {
+        let meta = &comp_meta[c];
+        if meta.cw == 0 || meta.ch == 0 {
+            return None;
+        }
+        let sx = if meta.dx == 1 {
+            (meta.x_off + lx).min(meta.cw - 1)
+        } else {
+            (lx / meta.dx).min(meta.cw - 1)
+        };
+        let sy = if meta.dy == 1 {
+            (meta.y_off + ly).min(meta.ch - 1)
+        } else {
+            (ly / meta.dy).min(meta.ch - 1)
+        };
+        Some(sy * meta.cw + sx)
+    };
+
+    let mct_active = tile.mct && num_comps >= 3;
+    let mct_wavelet = tile.components[0].coding.wavelet;
+
+    for ly in 0..area_h {
+        for lx in 0..area_w {
+            let base = lx * num_comps;
+            let start_c = if mct_active {
+                if tile_mct_all_reversible {
+                    let y0 = sample_idx(0, lx, ly).map_or(0, |i| tile_planes[0].1.as_i64(i));
+                    let y1 = sample_idx(1, lx, ly).map_or(0, |i| tile_planes[1].1.as_i64(i));
+                    let y2 = sample_idx(2, lx, ly).map_or(0, |i| tile_planes[2].1.as_i64(i));
+                    let g = y0 - ((y1 + y2) >> 2);
+                    let r = y2 + g;
+                    let b = y1 + g;
+                    for (c, val) in [r, g, b].into_iter().enumerate() {
+                        let meta = &comp_meta[c];
+                        row_buf[base + c] = (val + meta.shift).clamp(0, meta.max_val) as u32;
+                    }
+                } else {
+                    let y0 = sample_idx(0, lx, ly).map_or(0.0, |i| tile_planes[0].1.as_f32(i));
+                    let y1 = sample_idx(1, lx, ly).map_or(0.0, |i| tile_planes[1].1.as_f32(i));
+                    let y2 = sample_idx(2, lx, ly).map_or(0.0, |i| tile_planes[2].1.as_f32(i));
+                    let rgb = if mct_wavelet == Wavelet::Reversible53 {
+                        let g = y0 - ((y1 + y2) * 0.25).floor();
+                        [y2 + g, g, y1 + g]
+                    } else {
+                        [
+                            y0 + 1.402 * y2,
+                            y0 - 0.344_13 * y1 - 0.714_14 * y2,
+                            y0 + 1.772 * y1,
+                        ]
+                    };
+                    for (c, val) in rgb.into_iter().enumerate() {
+                        let meta = &comp_meta[c];
+                        row_buf[base + c] = ((val + meta.shift as f32).round() as i64)
+                            .clamp(0, meta.max_val)
+                            as u32;
+                    }
+                }
+                3
+            } else {
+                0
+            };
+
+            for c in start_c..num_comps {
+                let meta = &comp_meta[c];
+                let out_val = match (&tile_planes[c].1, sample_idx(c, lx, ly)) {
+                    (_, None) => meta.shift.clamp(0, meta.max_val) as u32,
+                    (TileSamples::I32(vals), Some(idx)) => {
+                        (i64::from(vals[idx]) + meta.shift).clamp(0, meta.max_val) as u32
+                    }
+                    (TileSamples::I64(vals), Some(idx)) => {
+                        (vals[idx] + meta.shift).clamp(0, meta.max_val) as u32
+                    }
+                    (TileSamples::F32(vals), Some(idx)) => {
+                        ((vals[idx] + meta.shift as f32).round() as i64).clamp(0, meta.max_val)
+                            as u32
+                    }
+                };
+                row_buf[base + c] = out_val;
             }
         }
+        write_row(out_x0, out_y0 + ly as u32, row_buf);
     }
     Ok(())
-}
-
-fn copy_tile_plane<T: Copy>(
-    tile_buf: &[T],
-    tile_rect: Rect32,
-    global_buf: &mut [T],
-    global_rect: Rect32,
-) {
-    let area = tile_rect.intersect(global_rect);
-    if area.is_empty() {
-        return;
-    }
-    let tw = tile_rect.width() as usize;
-    let gw = global_rect.width() as usize;
-    let w = area.width() as usize;
-    for y in area.y0..area.y1 {
-        let sy = (y - tile_rect.y0) as usize;
-        let dy = (y - global_rect.y0) as usize;
-        let sx = (area.x0 - tile_rect.x0) as usize;
-        let dx = (area.x0 - global_rect.x0) as usize;
-        global_buf[dy * gw + dx..dy * gw + dx + w]
-            .copy_from_slice(&tile_buf[sy * tw + sx..sy * tw + sx + w]);
-    }
 }
 
 fn subband_rect(tc_rect: Rect32, decomp_level: u8, kind: SubBandKind) -> Rect32 {
@@ -1392,14 +1597,23 @@ fn build_progression_packets(
     out
 }
 
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
 fn min_grid_steps(
     tile: &TileState<'_>,
     comp_res: &[Vec<ResolutionGeom>],
     comps: Range<usize>,
     res_range: Range<u8>,
 ) -> (u32, u32) {
-    let mut min_x = u32::MAX;
-    let mut min_y = u32::MAX;
+    let mut step_x_gcd = 0_u32;
+    let mut step_y_gcd = 0_u32;
     for c in comps {
         let comp = &tile.components[c];
         let nl = comp.coding.decomp_levels;
@@ -1416,17 +1630,25 @@ fn min_grid_steps(
                 .checked_shl(shift_x)
                 .and_then(|s| s.checked_mul(comp.siz.dx))
             {
-                min_x = min_x.min(step_x);
+                step_x_gcd = if step_x_gcd == 0 {
+                    step_x
+                } else {
+                    gcd_u32(step_x_gcd, step_x)
+                };
             }
             if let Some(step_y) = 1_u32
                 .checked_shl(shift_y)
                 .and_then(|s| s.checked_mul(comp.siz.dy))
             {
-                min_y = min_y.min(step_y);
+                step_y_gcd = if step_y_gcd == 0 {
+                    step_y
+                } else {
+                    gcd_u32(step_y_gcd, step_y)
+                };
             }
         }
     }
-    (min_x.max(1), min_y.max(1))
+    (step_x_gcd.max(1), step_y_gcd.max(1))
 }
 
 fn for_grid_positions(rect: Rect32, (step_x, step_y): (u32, u32), mut f: impl FnMut(u32, u32)) {
@@ -1485,38 +1707,38 @@ fn precinct_at(
     }
 }
 
-fn reconstruct_component_int(
+fn reconstruct_component_int<T: RevSample>(
     comp: &TileComponentCfg,
     resolutions: &[ResolutionGeom],
     subbands: &[SubBandState<'_>],
     max_res: u8,
     cb_vals: &mut Vec<i32>,
     cb_lowest: &mut Vec<u8>,
-) -> Result<(Vec<i64>, Rect32), CodecError> {
+) -> Result<(Vec<T>, Rect32), CodecError> {
     let ll_sb = &subbands[resolutions[0].subbands.start];
-    let mut cur = decode_subband_int(comp, ll_sb, cb_vals, cb_lowest)?;
+    let mut cur = decode_subband_int::<T>(comp, ll_sb, cb_vals, cb_lowest)?;
     let mut cur_rect = resolutions[0].rect;
 
     for rg in &resolutions[1..=usize::from(max_res)] {
         let sbs = &subbands[rg.subbands.clone()];
-        let hl = decode_subband_int(comp, &sbs[0], cb_vals, cb_lowest)?;
-        let lh = decode_subband_int(comp, &sbs[1], cb_vals, cb_lowest)?;
-        let hh = decode_subband_int(comp, &sbs[2], cb_vals, cb_lowest)?;
+        let hl = decode_subband_int::<T>(comp, &sbs[0], cb_vals, cb_lowest)?;
+        let lh = decode_subband_int::<T>(comp, &sbs[1], cb_vals, cb_lowest)?;
+        let hh = decode_subband_int::<T>(comp, &sbs[2], cb_vals, cb_lowest)?;
         cur = idwt_2d_53_int(&cur, &hl, &lh, &hh, rg.rect);
         cur_rect = rg.rect;
     }
     Ok((cur, cur_rect))
 }
 
-fn decode_subband_int(
+fn decode_subband_int<T: RevSample>(
     comp: &TileComponentCfg,
     sb: &SubBandState<'_>,
     cb_vals: &mut Vec<i32>,
     cb_lowest: &mut Vec<u8>,
-) -> Result<Vec<i64>, CodecError> {
+) -> Result<Vec<T>, CodecError> {
     let w = sb.rect.width() as usize;
     let h = sb.rect.height() as usize;
-    let mut out = vec![0_i64; w * h];
+    let mut out = vec![T::default(); w * h];
     if w == 0 || h == 0 {
         return Ok(out);
     }
@@ -1571,7 +1793,7 @@ fn decode_subband_int(
                     if roi > 0 && mag >= (1_i64 << total_bp) {
                         mag >>= roi;
                     }
-                    *dst = if val < 0 { -mag } else { mag };
+                    *dst = T::from_i64(if val < 0 { -mag } else { mag });
                 }
             }
         }
@@ -1761,32 +1983,32 @@ fn mirror_right(idx: usize, len: usize) -> usize {
     if idx + 1 < len { idx + 1 } else { len - 2 }
 }
 
-fn idwt_1d_53_int(line: &mut [i64], start_coord: u32) {
+fn idwt_1d_53_int<T: RevSample>(line: &mut [T], start_coord: u32) {
     let len = line.len();
     if len == 0 {
         return;
     }
     if len == 1 {
         if !start_coord.is_multiple_of(2) {
-            line[0] >>= 1;
+            line[0] = T::from_i64(line[0].to_i64() >> 1);
         }
         return;
     }
     let first_even = (start_coord & 1) as usize;
     let first_odd = 1 - first_even;
     for i in (first_even..len).step_by(2) {
-        let left = line[mirror_left(i)];
-        let right = line[mirror_right(i, len)];
-        line[i] -= (left + right + 2) >> 2;
+        let left = line[mirror_left(i)].to_i64();
+        let right = line[mirror_right(i, len)].to_i64();
+        line[i] = T::from_i64(line[i].to_i64() - ((left + right + 2) >> 2));
     }
     for i in (first_odd..len).step_by(2) {
-        let left = line[mirror_left(i)];
-        let right = line[mirror_right(i, len)];
-        line[i] += (left + right) >> 1;
+        let left = line[mirror_left(i)].to_i64();
+        let right = line[mirror_right(i, len)].to_i64();
+        line[i] = T::from_i64(line[i].to_i64() + ((left + right) >> 1));
     }
 }
 
-fn idwt_2d_53_int(ll: &[i64], hl: &[i64], lh: &[i64], hh: &[i64], rect: Rect32) -> Vec<i64> {
+fn idwt_2d_53_int<T: RevSample>(ll: &[T], hl: &[T], lh: &[T], hh: &[T], rect: Rect32) -> Vec<T> {
     let w = rect.width() as usize;
     let h = rect.height() as usize;
     let mut buf = interleave_2d(ll, hl, lh, hh, rect);
@@ -1796,7 +2018,7 @@ fn idwt_2d_53_int(ll: &[i64], hl: &[i64], lh: &[i64], hh: &[i64], rect: Rect32) 
     for row in buf.chunks_exact_mut(w) {
         idwt_1d_53_int(row, rect.x0);
     }
-    let mut col = vec![0_i64; h];
+    let mut col = vec![T::default(); h];
     for x in 0..w {
         for (y, slot) in col.iter_mut().enumerate() {
             *slot = buf[y * w + x];

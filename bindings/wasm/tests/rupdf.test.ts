@@ -518,3 +518,125 @@ test("RenderPool distributes parallel page renders and cleans up workers", async
 
   assert.equal(terminated, 2);
 });
+
+test("PDFDocument encrypted save, unknown-option rejection, rearrangePages, honest signatures, and OcrEngine", async () => {
+  let pageOrder = [0, 1, 2];
+  let lastSaveOpts = "";
+  let ocrFromBytesCalled = false;
+  let ocrTemplateCalled = false;
+
+  const mockPdf = {
+    free() {},
+    countPages: () => pageOrder.length,
+    rearrangePages(order: Uint32Array) {
+      pageOrder = Array.from(order);
+    },
+    saveToBuffer(options?: string) {
+      lastSaveOpts = options ?? "";
+      if (lastSaveOpts.includes("bogus-option") || lastSaveOpts.includes("encrypt=rot13")) {
+        throw new Error(`unrecognized PDF save option: ${lastSaveOpts}`);
+      }
+      return new TextEncoder().encode(`%PDF-1.7\n%opts:${lastSaveOpts}\n%%EOF\n`);
+    },
+    verifySignaturesJson: () =>
+      JSON.stringify([
+        {
+          field_name: "Sig1",
+          subfilter: "ETSI.CAdES.detached",
+          signer_name: "RuPDF Test Signer",
+          reason: "Audit",
+          location: "Lab",
+          digest_matches: true,
+          signature_valid: true,
+          crypto_valid: true,
+          chain_trusted: false,
+          intact: true,
+          is_valid: false,
+          has_later_changes: false,
+          disallowed_changes: [],
+          warnings: ["signer certificate chain is not anchored to a trusted root"],
+        },
+        {
+          field_name: "SigTampered",
+          subfilter: "ETSI.CAdES.detached",
+          signer_name: "RuPDF Test Signer",
+          reason: null,
+          location: null,
+          digest_matches: true,
+          signature_valid: true,
+          crypto_valid: true,
+          chain_trusted: true,
+          intact: false,
+          is_valid: false,
+          has_later_changes: true,
+          disallowed_changes: ["page added after signing"],
+          warnings: [],
+        },
+      ]),
+  } as unknown as rupdf.RawPDFDocument;
+
+  const mockOcrRaw: rupdf.RawOcrEngine = {
+    free() {},
+    recognizePixmapJson: () =>
+      JSON.stringify({ text: "HELLO", mean_confidence: 0.95, skew_degrees: 0, words: [] }),
+  };
+
+  const mockModule = {
+    OcrEngine: class {
+      constructor() {
+        throw new Error("ModelNotFound: text-detection.rten, text-recognition.rten");
+      }
+      static fromBytes(_det: Uint8Array, _rec: Uint8Array) {
+        ocrFromBytesCalled = true;
+        return mockOcrRaw;
+      }
+      static fromDir(_dir?: string, _lang?: string) {
+        throw new Error("ModelNotFound: text-detection.rten, text-recognition.rten");
+      }
+      static template() {
+        ocrTemplateCalled = true;
+        return mockOcrRaw;
+      }
+    },
+  } as unknown as WasmBindingsModule;
+
+  await rupdf.initRuPdf(mockModule);
+
+  const pdf = rupdf.PDFDocument._fromRaw(mockPdf);
+  pdf.rearrangePages([2, 0, 2]);
+  assert.deepEqual(pageOrder, [2, 0, 2]);
+
+  const encBytes = pdf.saveToBuffer("encrypt=aes-256,user-password=secret,owner-password=owner");
+  assert.ok(encBytes.length > 0);
+  assert.equal(lastSaveOpts, "encrypt=aes-256,user-password=secret,owner-password=owner");
+
+  assert.throws(() => pdf.saveToBuffer("bogus-option=yes"), /unrecognized PDF save option/);
+  assert.throws(() => pdf.saveToBuffer("encrypt=rot13,user-password=pw"), /unrecognized/);
+
+  const sigs = pdf.verifySignatures();
+  assert.equal(sigs.length, 2);
+  assert.equal(sigs[0]!.cryptoValid, true);
+  assert.equal(sigs[0]!.chainTrusted, false);
+  assert.equal(sigs[0]!.intact, true);
+  assert.equal(sigs[0]!.isValid, false);
+  assert.equal(sigs[0]!.warnings.length, 1);
+
+  assert.equal(sigs[1]!.cryptoValid, true);
+  assert.equal(sigs[1]!.intact, false);
+  assert.equal(sigs[1]!.isValid, false);
+  assert.deepEqual(sigs[1]!.disallowedChanges, ["page added after signing"]);
+  pdf.destroy();
+
+  // Default OcrEngine constructor and fromDir fail cleanly with ModelNotFound.
+  assert.throws(() => new rupdf.OcrEngine(), /ModelNotFound/);
+  assert.throws(() => rupdf.OcrEngine.fromDir("/missing"), /ModelNotFound/);
+
+  // Explicit fromBytes and template factories succeed.
+  const ocrs = rupdf.OcrEngine.fromBytes(new Uint8Array([1, 2]), new Uint8Array([3, 4]));
+  assert.equal(ocrFromBytesCalled, true);
+  ocrs.destroy();
+
+  const tpl = rupdf.OcrEngine.template();
+  assert.equal(ocrTemplateCalled, true);
+  tpl.destroy();
+});

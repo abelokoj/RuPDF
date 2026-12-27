@@ -2,18 +2,25 @@
 //! `RichMedia`/`Sound`/`Movie`/`Screen` media inspector (`E-77`).
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
 use rupdf::{Document, RenderConfig};
 use rupdf_color::ColorSpace;
 use rupdf_core::{CancelToken, IntRect, Matrix, Quad, Rect};
 use rupdf_display::{PageParts, Usage};
+use rupdf_ocr::{LanguageSpec, OcrEngine as _, OcrOptions, OcrsEngine};
 use rupdf_pdf::interactive::{AnnotationKind, annotations};
 use rupdf_pdf::syntax::{File as PdfFile, FileSpec, ObjRef};
 use rupdf_render::{AlphaChannel, Background, Depth, Pixmap};
 use rupdf_stext::{BlockContent, TextPage};
 
 use crate::error::ViewerError;
+
+/// Environment variable pointing to a local directory containing `.rten` OCR model files
+/// (`text-detection.rten` and `text-recognition.rten`).
+pub const OCR_MODEL_DIR_ENV: &str = "RUPDF_OCR_MODEL_DIR";
 
 /// Minimum allowed Read Aloud speech rate multiplier.
 pub const MIN_SPEECH_RATE: f32 = 0.5;
@@ -182,6 +189,179 @@ impl SpeechBackend for MockSpeechBackend {
             .map_err(|_| ViewerError::InvalidState("mock speech lock poisoned".to_owned()))?;
         guard.stop_count += 1;
         guard.state = ReadAloudState::Stopped;
+        Ok(())
+    }
+}
+
+/// Cross-platform OS text-to-speech backend (`say` on macOS, `spd-say`/`espeak-ng`/`espeak` on
+/// Linux/Unix, PowerShell `System.Speech` on Windows).
+///
+/// Reports `"No system speech synthesizer available"` when no OS speech command can be spawned.
+#[derive(Debug, Default)]
+pub struct SystemSpeechBackend {
+    active_child: Mutex<Option<Child>>,
+    last_utterance: Mutex<Option<(String, f32)>>,
+    command_override: Option<String>,
+}
+
+impl SystemSpeechBackend {
+    /// Creates a real OS speech synthesizer backend.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a speech backend targeting an explicit executable name (for testing unavailability
+    /// or custom synthesizers).
+    #[must_use]
+    pub fn with_command_override(program: impl Into<String>) -> Self {
+        Self {
+            active_child: Mutex::new(None),
+            last_utterance: Mutex::new(None),
+            command_override: Some(program.into()),
+        }
+    }
+
+    fn kill_active_child(&self) {
+        if let Ok(mut guard) = self.active_child.lock()
+            && let Some(mut child) = guard.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn spawn_os_speech(&self, text: &str, rate: f32) -> Result<Child, ViewerError> {
+        let clamped_rate = if rate.is_finite() {
+            rate.clamp(MIN_SPEECH_RATE, MAX_SPEECH_RATE)
+        } else {
+            1.0
+        };
+
+        if let Some(program) = &self.command_override {
+            return Command::new(program)
+                .arg(text)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| {
+                    ViewerError::Platform("No system speech synthesizer available".to_owned())
+                });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let wpm = (180.0 * clamped_rate).round().clamp(80.0, 500.0) as u32;
+            Command::new("say")
+                .args(["-r", &wpm.to_string(), "--", text])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| {
+                    ViewerError::Platform("No system speech synthesizer available".to_owned())
+                })
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let pct = ((clamped_rate - 1.0) * 100.0).round().clamp(-100.0, 100.0) as i32;
+            let spd = Command::new("spd-say")
+                .args(["-r", &pct.to_string(), "--", text])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Ok(child) = spd {
+                return Ok(child);
+            }
+            let wpm = (175.0 * clamped_rate).round().clamp(80.0, 450.0) as u32;
+            for fallback in ["espeak-ng", "espeak"] {
+                if let Ok(child) = Command::new(fallback)
+                    .args(["-s", &wpm.to_string(), "--", text])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    return Ok(child);
+                }
+            }
+            Err(ViewerError::Platform(
+                "No system speech synthesizer available".to_owned(),
+            ))
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps_rate = ((clamped_rate - 1.0) * 5.0).round().clamp(-10.0, 10.0) as i32;
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Rate = [int]$env:RUPDF_SPEECH_RATE; $s.Speak($env:RUPDF_SPEECH_TEXT)",
+                ])
+                .env("RUPDF_SPEECH_TEXT", text)
+                .env("RUPDF_SPEECH_RATE", ps_rate.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| {
+                    ViewerError::Platform("No system speech synthesizer available".to_owned())
+                })
+        }
+
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            let _ = (text, clamped_rate);
+            Err(ViewerError::Platform(
+                "No system speech synthesizer available".to_owned(),
+            ))
+        }
+    }
+}
+
+impl Drop for SystemSpeechBackend {
+    fn drop(&mut self) {
+        self.kill_active_child();
+    }
+}
+
+impl SpeechBackend for SystemSpeechBackend {
+    fn speak(&self, text: &str, rate: f32) -> Result<(), ViewerError> {
+        self.kill_active_child();
+        let child = self.spawn_os_speech(text, rate)?;
+        if let Ok(mut guard) = self.active_child.lock() {
+            *guard = Some(child);
+        }
+        if let Ok(mut last) = self.last_utterance.lock() {
+            *last = Some((text.to_owned(), rate));
+        }
+        Ok(())
+    }
+
+    fn pause(&self) -> Result<(), ViewerError> {
+        self.kill_active_child();
+        Ok(())
+    }
+
+    fn resume(&self) -> Result<(), ViewerError> {
+        let saved = self
+            .last_utterance
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some((text, rate)) = saved {
+            self.speak(&text, rate)?;
+        }
+        Ok(())
+    }
+
+    fn stop(&self) -> Result<(), ViewerError> {
+        self.kill_active_child();
         Ok(())
     }
 }
@@ -499,6 +679,98 @@ pub trait ViewerOcrBackend: Send + Sync {
         dpi: f32,
         cancel: &CancelToken,
     ) -> Result<ViewerOcrResult, ViewerError>;
+}
+
+/// Real in-viewer `OCR` backend backed by [`rupdf_ocr::OcrsEngine`] reading `.rten` models from
+/// a local model directory (`RUPDF_OCR_MODEL_DIR`).
+#[derive(Debug)]
+pub struct OcrsViewerBackend {
+    engine: OcrsEngine,
+    language: LanguageSpec,
+}
+
+impl OcrsViewerBackend {
+    /// Loads an [`OcrsViewerBackend`] from the directory specified by [`OCR_MODEL_DIR_ENV`]
+    /// (`RUPDF_OCR_MODEL_DIR`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable [`ViewerError::InvalidState`] if `RUPDF_OCR_MODEL_DIR` is unset or
+    /// empty, or if `.rten` detection/recognition models cannot be loaded from that directory.
+    pub fn from_env(language: &str) -> Result<Self, ViewerError> {
+        let dir = std::env::var_os(OCR_MODEL_DIR_ENV)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                ViewerError::InvalidState(format!(
+                    "OCR model directory not configured: set {OCR_MODEL_DIR_ENV} to a folder containing text-detection.rten and text-recognition.rten"
+                ))
+            })?;
+        Self::from_dir(Path::new(&dir), language)
+    }
+
+    /// Loads an [`OcrsViewerBackend`] from explicit local model directory `dir` for `language`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError::InvalidState`] if `language` is invalid or `.rten` models are missing
+    /// or malformed.
+    pub fn from_dir(dir: &Path, language: &str) -> Result<Self, ViewerError> {
+        let lang = LanguageSpec::parse(language)
+            .map_err(|err| ViewerError::InvalidState(format!("invalid OCR language: {err}")))?;
+        let engine = OcrsEngine::from_dir(dir, &lang).map_err(|err| {
+            ViewerError::InvalidState(format!(
+                "OCR models unavailable in {}: {err}",
+                dir.display()
+            ))
+        })?;
+        Ok(Self {
+            engine,
+            language: lang,
+        })
+    }
+}
+
+impl ViewerOcrBackend for OcrsViewerBackend {
+    fn recognize(
+        &self,
+        pixmap: &Pixmap,
+        page: usize,
+        region: Option<Rect>,
+        dpi: f32,
+        cancel: &CancelToken,
+    ) -> Result<ViewerOcrResult, ViewerError> {
+        let mut opts = OcrOptions::default();
+        opts.language = self.language.clone();
+        opts.dpi = dpi;
+        opts.cancel = cancel.clone();
+
+        let ocr = self
+            .engine
+            .recognize_pixmap(pixmap, &opts)
+            .map_err(|err| ViewerError::InvalidState(format!("OCR recognition failed: {err}")))?;
+
+        let (ox, oy) = region.map_or((0.0, 0.0), |r| (r.x0, r.y0));
+        let mut spans = Vec::new();
+        for block in &ocr.blocks {
+            for line in &block.lines {
+                for word in &line.words {
+                    let b = word.bounds;
+                    spans.push(ViewerOcrSpan {
+                        text: word.text.clone(),
+                        bbox: Rect::new(b.x0 + ox, b.y0 + oy, b.x1 + ox, b.y1 + oy),
+                        confidence: word.confidence,
+                    });
+                }
+            }
+        }
+        Ok(ViewerOcrResult {
+            page,
+            region,
+            dpi,
+            text: ocr.plain_text(),
+            spans,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1300,5 +1572,34 @@ mod tests {
         assert_eq!(payload.bytes, b"MP4-TEST-BYTES");
         assert_eq!(panel.items[1].consent, MediaConsent::Pending);
         assert!(panel.extract_playable_payload(&file, 1).is_err());
+    }
+
+    #[test]
+    fn system_speech_backend_reports_unavailable_when_command_missing() {
+        let backend =
+            SystemSpeechBackend::with_command_override("rupdf_nonexistent_speech_binary_xyz");
+        let err = backend
+            .speak("Hello world", 1.0)
+            .expect_err("missing speech binary must error");
+        assert!(
+            err.to_string()
+                .contains("No system speech synthesizer available"),
+            "unexpected speech error: {err}"
+        );
+    }
+
+    #[test]
+    fn ocrs_viewer_backend_reports_clear_error_for_missing_models() {
+        let empty_dir =
+            std::env::temp_dir().join(format!("rupdf_empty_ocr_models_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&empty_dir);
+        let err = OcrsViewerBackend::from_dir(&empty_dir, "eng")
+            .expect_err("empty model directory must return actionable error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("OCR models unavailable") || msg.contains(".rten"),
+            "unexpected OCR error: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&empty_dir);
     }
 }

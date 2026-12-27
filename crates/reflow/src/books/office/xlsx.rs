@@ -11,9 +11,9 @@ use rupdf_display::{MetadataKey, PagedDocument};
 use super::super::markup::{self, Css, Pt, address, font_family, push_text, squeeze};
 use super::super::package::{Package, Relationships, related};
 use super::{
-    MAX_CELLS, MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHEETS, Theme, alpha_label, apply_shade,
-    apply_tint, attr_local, attr_rel_id, emu_to_pt, excel_serial_to_datetime, format_rgb,
-    ooxml_metadata, parse_hex_rgb,
+    MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_MERGED_CELLS, MAX_ROWS, MAX_SHEETS,
+    Theme, alpha_label, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt,
+    excel_serial_to_datetime, format_rgb, ooxml_metadata, parse_hex_rgb,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -1211,8 +1211,12 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
     }
 
     // Parse raw merged cell rectangles `(r0, c0, r1, c1)` before visible-only filtering.
+    // Track only merge anchors `(r0, c0)` plus bounded cell coverage so a single giant merge like
+    // `A1:XFD50000` cannot allocate 51M entries.
     let mut raw_merges: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut in_any_merge: HashSet<(usize, usize)> = HashSet::new();
+    let mut merge_anchors: HashSet<(usize, usize)> = HashSet::new();
+    let mut merge_budget_used = 0_usize;
+    let mut merges_truncated = false;
     if let Some(merges) = root.child("mergeCells") {
         for mc in merges.elements().filter(|n| n.matches("mergeCell")) {
             let Some(range) = attr_local(mc, "ref") else {
@@ -1230,13 +1234,23 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
             }
             let r1 = r1.min(MAX_ROWS - 1);
             let c1 = c1.min(MAX_COLS - 1);
-            raw_merges.push((r0, c0, r1, c1));
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    in_any_merge.insert((r, c));
-                }
+            let span_cells = (r1 - r0 + 1).saturating_mul(c1 - c0 + 1);
+            if span_cells > MAX_MERGED_CELLS
+                || merge_budget_used.saturating_add(span_cells) > MAX_MERGED_CELLS
+            {
+                merges_truncated = true;
+                continue;
             }
+            merge_budget_used = merge_budget_used.saturating_add(span_cells);
+            raw_merges.push((r0, c0, r1, c1));
+            merge_anchors.insert((r0, c0));
         }
+    }
+    if merges_truncated {
+        ctx.package.diagnostics.warn(format!(
+            "xlsx sheet '{}': skipped oversized merged-cell range(s) exceeding {} cells",
+            ctx.sheet_name, MAX_MERGED_CELLS
+        ));
     }
 
     // Collect explicit rows, row heights, hidden rows, and cells from `<sheetData>`.
@@ -1247,6 +1261,9 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
     let mut max_populated_row: Option<usize> = None;
     let mut max_col = 0_usize;
     let mut total_cells = 0_usize;
+    let mut truncated_rows = 0_usize;
+    let mut truncated_cols = false;
+    let mut truncated_cells = false;
 
     if let Some(data) = root.child("sheetData") {
         let mut next_row_idx = 0_usize;
@@ -1256,8 +1273,14 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 .and_then(|v| v.checked_sub(1))
                 .unwrap_or(next_row_idx);
             next_row_idx = r_idx.saturating_add(1);
-            if r_idx >= MAX_ROWS || total_cells >= MAX_CELLS {
-                break;
+            if r_idx >= MAX_ROWS {
+                truncated_rows = truncated_rows.saturating_add(1);
+                continue;
+            }
+            if total_cells >= MAX_CELLS {
+                truncated_cells = true;
+                truncated_rows = truncated_rows.saturating_add(1);
+                continue;
             }
             let is_hidden = !ctx.include_hidden
                 && attr_local(row_node, "hidden").map_or(default_zero_height, |v| {
@@ -1275,7 +1298,7 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 explicit_row_heights.insert(r_idx, ht);
             }
 
-            // Still parse cells on hidden rows if they are merge origins, so a visible sub-range
+            // Still parse cells on hidden rows if they are merge anchors, so a visible sub-range
             // of a partially hidden merge does not lose its value/style!
             let mut row_cells: HashMap<usize, CellData> = HashMap::new();
             let mut next_col = 0_usize;
@@ -1285,12 +1308,14 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                     .map_or(next_col, |(_, col)| col);
                 next_col = c_idx.saturating_add(1);
                 if c_idx >= MAX_COLS {
+                    truncated_cols = true;
                     continue;
                 }
-                if is_hidden && !in_any_merge.contains(&(r_idx, c_idx)) {
+                let is_merge_anchor = merge_anchors.contains(&(r_idx, c_idx));
+                if is_hidden && !is_merge_anchor {
                     continue;
                 }
-                if hidden_cols.contains(&c_idx) && !in_any_merge.contains(&(r_idx, c_idx)) {
+                if hidden_cols.contains(&c_idx) && !is_merge_anchor {
                     continue;
                 }
                 let style_idx = attr_local(c_node, "s").and_then(|v| v.parse::<usize>().ok());
@@ -1299,7 +1324,7 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 if content.is_empty()
                     && style_idx.is_none()
                     && hyperlink.is_none()
-                    && !in_any_merge.contains(&(r_idx, c_idx))
+                    && !is_merge_anchor
                 {
                     continue;
                 }
@@ -1309,6 +1334,7 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 }
                 total_cells += 1;
                 if total_cells > MAX_CELLS {
+                    truncated_cells = true;
                     break;
                 }
                 row_cells.insert(
@@ -1501,6 +1527,9 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         for &vr in vis_rows {
             for &vc in vis_cols {
                 if (vr, vc) != origin {
+                    if covered.len() >= MAX_MERGED_CELLS {
+                        break;
+                    }
                     covered.insert((vr, vc));
                     if let Some(extra_drawings) = cell_grid
                         .get_mut(&vr)
@@ -1552,7 +1581,32 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         }
         html.push_str("</colgroup><tbody>");
 
+        if truncated_rows > 0 {
+            ctx.package.diagnostics.warn(format!(
+                "xlsx sheet '{}': truncated {} row(s) exceeding limit {}",
+                ctx.sheet_name, truncated_rows, MAX_ROWS
+            ));
+        }
+        if truncated_cols {
+            ctx.package.diagnostics.warn(format!(
+                "xlsx sheet '{}': truncated column(s) exceeding limit {}",
+                ctx.sheet_name, MAX_COLS
+            ));
+        }
+        if truncated_cells {
+            ctx.package.diagnostics.warn(format!(
+                "xlsx sheet '{}': truncated cells exceeding limit {}",
+                ctx.sheet_name, MAX_CELLS
+            ));
+        }
+
+        let mut emitted_cells = 0_usize;
+        let mut emit_truncated = false;
         for &r_idx in &rendered_rows {
+            if emitted_cells >= MAX_CELLS || html.len() >= MAX_CHAPTER_HTML_BYTES {
+                emit_truncated = true;
+                break;
+            }
             let row_cells = cell_grid.get(&r_idx);
             let is_spacer = row_cells.is_none_or(HashMap::is_empty);
             let height = explicit_row_heights
@@ -1568,6 +1622,11 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 if covered.contains(&(r_idx, c)) {
                     continue;
                 }
+                if emitted_cells >= MAX_CELLS || html.len() >= MAX_CHAPTER_HTML_BYTES {
+                    emit_truncated = true;
+                    break;
+                }
+                emitted_cells += 1;
                 let cell = row_cells.and_then(|rc| rc.get(&c));
                 let has_drawing = cell.is_some_and(|cd| !cd.drawings.is_empty());
                 let css = match cell {
@@ -1610,6 +1669,12 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 html.push_str("</td>");
             }
             html.push_str("</tr>");
+        }
+        if emit_truncated {
+            ctx.package.diagnostics.warn(format!(
+                "xlsx sheet '{}': truncated rendered HTML/cells at safety limit",
+                ctx.sheet_name
+            ));
         }
         html.push_str("</tbody></table>");
     }
@@ -2120,9 +2185,19 @@ fn format_excel_text(text: &str, format: &str) -> String {
     out
 }
 
-fn format_excel_number(value: f64, format: &str, date_1904: bool) -> String {
+fn section_has_explicit_neg(tokens: &[FmtToken]) -> bool {
+    tokens.iter().any(|t| match t {
+        FmtToken::Literal(s) => s.contains('-') || s.contains('('),
+        _ => false,
+    })
+}
+
+pub(super) fn format_excel_number(value: f64, format: &str, date_1904: bool) -> String {
     if !value.is_finite() {
         return String::new();
+    }
+    if format.trim().is_empty() {
+        return format_general(value);
     }
     let raw_sections = split_format_sections(format);
     let parsed: Vec<(Option<SectionCond>, Vec<FmtToken>)> = raw_sections
@@ -2134,14 +2209,16 @@ fn format_excel_number(value: f64, format: &str, date_1904: bool) -> String {
     let has_explicit_cond = parsed.iter().take(3).any(|(c, _)| c.is_some());
     let (tokens, effective_val, auto_neg_sign) = if has_explicit_cond {
         let mut chosen: Option<(&[FmtToken], bool)> = None;
-        for (idx, (cond, toks)) in parsed.iter().take(3).enumerate() {
+        for (cond, toks) in parsed.iter().take(3) {
             match cond {
                 Some(c) if c.matches(value) => {
-                    chosen = Some((toks.as_slice(), idx == 0 && value < 0.0));
+                    let neg = value < 0.0 && !section_has_explicit_neg(toks);
+                    chosen = Some((toks.as_slice(), neg));
                     break;
                 }
                 None => {
-                    chosen = Some((toks.as_slice(), idx == 0 && value < 0.0));
+                    let neg = value < 0.0 && !section_has_explicit_neg(toks);
+                    chosen = Some((toks.as_slice(), neg));
                     break;
                 }
                 _ => {}
@@ -2159,12 +2236,41 @@ fn format_excel_number(value: f64, format: &str, date_1904: bool) -> String {
         (parsed[0].1.as_slice(), value.abs(), value < 0.0)
     };
 
-    if tokens.len() <= 1
-        && (tokens.is_empty()
-            || tokens
-                .iter()
-                .any(|t| matches!(t, FmtToken::General | FmtToken::TextAt)))
-    {
+    // An explicit empty section (e.g. `0;-0;;@` for zero or `;;;` for all values) hides output.
+    if tokens.is_empty() {
+        return String::new();
+    }
+
+    // Handle `General` both standalone and combined with literal prefixes/suffixes (`General" kg"`).
+    if tokens.iter().any(|t| matches!(t, FmtToken::General)) {
+        let mut out = String::new();
+        let mut emitted_num = false;
+        let signed = if auto_neg_sign {
+            -effective_val
+        } else {
+            effective_val
+        };
+        for tok in tokens {
+            match tok {
+                FmtToken::General => {
+                    if !emitted_num {
+                        out.push_str(&format_general(signed));
+                        emitted_num = true;
+                    } else {
+                        out.push_str(&format_general(effective_val));
+                    }
+                }
+                FmtToken::Literal(s) => out.push_str(s),
+                FmtToken::Percent => out.push('%'),
+                FmtToken::Comma => out.push(','),
+                FmtToken::Slash => out.push('/'),
+                _ => {}
+            }
+        }
+        return out;
+    }
+
+    if tokens.len() == 1 && matches!(tokens[0], FmtToken::TextAt) {
         return format_general(if auto_neg_sign {
             -effective_val
         } else {
@@ -2509,7 +2615,11 @@ fn format_numeric_tokens(abs_val: f64, neg_sign: bool, tokens: &[FmtToken]) -> S
         if spec.trailing_commas > 0 {
             scaled /= 1000.0_f64.powi(spec.trailing_commas as i32);
         }
-        format_decimal_value(scaled, &spec)
+        if core.iter().any(|t| matches!(t, FmtToken::Literal(_))) {
+            format_masked_decimal_value(scaled, core, &spec)
+        } else {
+            format_decimal_value(scaled, &spec)
+        }
     };
 
     let mut out = String::new();
@@ -2648,6 +2758,92 @@ fn format_decimal_value(val: f64, spec: &DecimalSpec) -> String {
     } else {
         int_str
     }
+}
+
+/// Formats a decimal value when literal characters appear inside the digit mask
+/// (for example `000-00-0000` -> `123-45-6789` or `(000) 000-0000` -> `(555) 123-4567`).
+fn format_masked_decimal_value(val: f64, core: &[FmtToken], spec: &DecimalSpec) -> String {
+    let factor = 10_f64.powi(spec.max_frac_digits as i32);
+    let rounded = ((val * factor) + 0.5 + 1e-12).floor() / factor;
+    let raw = format!("{rounded:.prec$}", prec = spec.max_frac_digits);
+    let (raw_int, raw_frac) = match raw.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (raw.as_str(), ""),
+    };
+
+    let int_str = if raw_int == "0" && spec.min_int_zeros == 0 {
+        String::new()
+    } else if raw_int.len() < spec.min_int_zeros {
+        format!("{raw_int:0>width$}", width = spec.min_int_zeros)
+    } else {
+        raw_int.to_owned()
+    };
+
+    let mut frac_str = raw_frac.to_owned();
+    while frac_str.len() > spec.min_frac_zeros && frac_str.ends_with('0') {
+        frac_str.pop();
+    }
+
+    let dot_pos = core.iter().position(|t| matches!(t, FmtToken::Dot));
+    let (int_tokens, frac_tokens) = match dot_pos {
+        Some(p) => (&core[..p], &core[p + 1..]),
+        None => (core, &[][..]),
+    };
+
+    let int_chars: Vec<char> = int_str.chars().collect();
+    let int_slots = int_tokens
+        .iter()
+        .filter(|t| matches!(t, FmtToken::Digit(_)))
+        .count();
+    let overflow = int_chars.len().saturating_sub(int_slots);
+    let pad = int_slots.saturating_sub(int_chars.len());
+
+    let mut out = String::new();
+    let mut slot_idx = 0_usize;
+    for tok in int_tokens {
+        match tok {
+            FmtToken::Digit(kind) => {
+                if slot_idx == 0 && overflow > 0 {
+                    for &c in &int_chars[..overflow] {
+                        out.push(c);
+                    }
+                }
+                if slot_idx >= pad {
+                    let ch_idx = overflow + (slot_idx - pad);
+                    if let Some(&c) = int_chars.get(ch_idx) {
+                        out.push(c);
+                    }
+                } else if *kind == '?' {
+                    out.push(' ');
+                }
+                slot_idx += 1;
+            }
+            FmtToken::Literal(s) => out.push_str(s),
+            _ => {}
+        }
+    }
+
+    if !frac_str.is_empty() || (spec.has_dot && spec.max_frac_digits == 0) {
+        out.push('.');
+        let frac_chars: Vec<char> = frac_str.chars().collect();
+        let mut f_idx = 0_usize;
+        for tok in frac_tokens {
+            match tok {
+                FmtToken::Digit(kind) => {
+                    if let Some(&c) = frac_chars.get(f_idx) {
+                        out.push(c);
+                    } else if *kind == '?' {
+                        out.push(' ');
+                    }
+                    f_idx += 1;
+                }
+                FmtToken::Literal(s) => out.push_str(s),
+                _ => {}
+            }
+        }
+    }
+
+    out
 }
 
 fn format_scientific_core(
@@ -3184,5 +3380,105 @@ mod tests {
         assert_eq!(all_doc.outline().len(), 3);
         let all_p0 = collect_page_text(all_doc.as_ref(), 0);
         assert!(all_p0.contains("HiddenRowText"), "got: {all_p0}");
+    }
+
+    #[test]
+    fn excel_number_formats_preserve_minus_general_literals_masks_and_empty_sections() {
+        // Conditional default section preserves minus sign on negative values.
+        assert_eq!(
+            format_excel_number(-5.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"K\";0", false),
+            "-5"
+        );
+        assert_eq!(format_excel_number(-5.0, "[<0]-0;0", false), "-5");
+        assert_eq!(format_excel_number(-5.0, "[<0](0);0", false), "(5)");
+        assert_eq!(
+            format_excel_number(2_500.0, "[>=1000000]0.0,,\"M\";[>=1000]0.0,\"K\";0", false),
+            "2.5K"
+        );
+
+        // General with quoted literal prefix/suffix.
+        assert_eq!(
+            format_excel_number(42.5, "General\" kg\"", false),
+            "42.5 kg"
+        );
+        assert_eq!(
+            format_excel_number(-12.0, "\"Delta: \"General\" u\"", false),
+            "Delta: -12 u"
+        );
+
+        // Literals inside digit masks (SSN, phone numbers).
+        assert_eq!(
+            format_excel_number(123_456_789.0, "000-00-0000", false),
+            "123-45-6789"
+        );
+        assert_eq!(
+            format_excel_number(5_551_234_567.0, "(000) 000-0000", false),
+            "(555) 123-4567"
+        );
+
+        // Empty sections suppress display (`0;-0;;@` hides zero, `;;;` hides everything).
+        assert_eq!(format_excel_number(0.0, "0;-0;;@", false), "");
+        assert_eq!(format_excel_number(7.0, "0;-0;;@", false), "7");
+        assert_eq!(format_excel_number(-7.0, "0;-0;;@", false), "-7");
+        assert_eq!(format_excel_number(99.0, ";;;", false), "");
+        assert_eq!(format_excel_number(-99.0, ";;;", false), "");
+        assert_eq!(format_excel_number(0.0, ";;;", false), "");
+    }
+
+    #[test]
+    fn xlsx_caps_oversized_merged_cell_ranges_and_warns_on_row_col_truncation() {
+        let sheet_xml =
+            br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+            <sheetData>
+              <row r="1">
+                <c r="A1" t="inlineStr"><is><t>Origin</t></is></c>
+                <c r="AMK1" t="inlineStr"><is><t>PastMaxCols</t></is></c>
+              </row>
+              <row r="50005">
+                <c r="A50005" t="inlineStr"><is><t>PastMaxRows</t></is></c>
+              </row>
+            </sheetData>
+            <mergeCells count="1"><mergeCell ref="A1:XFD50000"/></mergeCells>
+        </worksheet>"#;
+        let file = zip(&[("xl/worksheets/sheet1.xml", sheet_xml)]);
+        let pkg = Package::open(file, &OpenOptions::default()).expect("pkg");
+        let theme = Theme::default();
+        let wb_styles = WorkbookStyles::read(&pkg, "xl/styles.xml", &theme);
+        let s_doc = pkg.xml("xl/worksheets/sheet1.xml").expect("sheet1");
+        let rels = HashMap::new();
+        let dir = HashMap::new();
+        let targets = HashSet::new();
+        let (html, _) = render_sheet(
+            s_doc.root().expect("root"),
+            &SheetRenderCtx {
+                package: &pkg,
+                sheet_idx: 0,
+                sheet_name: "Huge",
+                rels: &rels,
+                theme: &theme,
+                shared_strings: &[],
+                styles: &wb_styles,
+                name_to_idx: &dir,
+                target_cells: &targets,
+                date_1904: false,
+                include_hidden: false,
+            },
+        );
+        assert!(html.contains("Origin"), "origin cell preserved: {html}");
+        assert!(!html.contains("PastMaxRows"));
+        assert!(!html.contains("PastMaxCols"));
+        let warnings = pkg.diagnostics.take();
+        assert!(
+            warnings.iter().any(|w| w.contains("merged-cell")),
+            "expected merge cap warning, got {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("truncated 1 row")),
+            "expected row truncation warning, got {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("truncated column")),
+            "expected column truncation warning, got {warnings:?}"
+        );
     }
 }

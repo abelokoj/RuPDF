@@ -267,20 +267,32 @@ impl HttpTransport for UreqTransport {
                 "GET {url} ({range_header}) returned HTTP {status}"
             )));
         }
-        let content_range = response
+        let content_range_raw = response
             .headers()
             .get("content-range")
             .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range);
+            .map(str::to_owned);
         let header_len = response
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<usize>().ok());
 
-        let (start, total_len) = match (status, content_range) {
-            (206, Some((cr_start, _cr_end, cr_total))) => (cr_start, cr_total),
-            (206, None) => (range.start, None),
+        let (start, total_len) = match (status, content_range_raw.as_deref()) {
+            (206, Some(raw)) => {
+                let (cr_start, _cr_end, cr_total) =
+                    validate_content_range(raw, range.start, max_bytes)?;
+                (cr_start, cr_total)
+            }
+            (206, None) => {
+                if range.start >= max_bytes || range.end > max_bytes {
+                    return Err(ViewerError::Http(format!(
+                        "requested range {}..{} exceeds limit of {max_bytes} bytes",
+                        range.start, range.end
+                    )));
+                }
+                (range.start, None)
+            }
             _ => (0, header_len),
         };
         if let Some(total) = total_len
@@ -297,6 +309,15 @@ impl HttpTransport for UreqTransport {
             .limit(max_bytes as u64)
             .reader();
         let bytes = read_cancellable(&mut reader, max_bytes, cancel, &mut |_, _| {})?;
+        if start
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > max_bytes)
+        {
+            return Err(ViewerError::Http(format!(
+                "range response [{start}..+{}) exceeds limit of {max_bytes} bytes",
+                bytes.len()
+            )));
+        }
         Ok(RangeResponse {
             status,
             start,
@@ -397,6 +418,48 @@ pub fn parse_content_range(header: &str) -> Option<(usize, usize, Option<usize>)
         Some(total_str.trim().parse::<usize>().ok()?)
     };
     Some((start, end_exclusive, total))
+}
+
+/// Parses and validates an HTTP `206` `Content-Range` header against `requested_start` and
+/// `max_bytes`, rejecting mismatched start offsets or out-of-bounds end offsets (even when the
+/// declared total is `*`) before any buffer allocation occurs.
+///
+/// # Errors
+///
+/// Returns [`ViewerError::Http`] if the header is malformed, its start offset differs from
+/// `requested_start`, or its end offset / total length exceeds `max_bytes`.
+pub fn validate_content_range(
+    header: &str,
+    requested_start: usize,
+    max_bytes: usize,
+) -> Result<(usize, usize, Option<usize>), ViewerError> {
+    let (start, end_exclusive, total) = parse_content_range(header)
+        .ok_or_else(|| ViewerError::Http(format!("malformed Content-Range header: `{header}`")))?;
+    if start != requested_start {
+        return Err(ViewerError::Http(format!(
+            "mismatched Content-Range start {start} (requested {requested_start})"
+        )));
+    }
+    if end_exclusive > max_bytes {
+        return Err(ViewerError::Http(format!(
+            "Content-Range end {} exceeds maximum allowed size of {max_bytes} bytes",
+            end_exclusive.saturating_sub(1)
+        )));
+    }
+    if let Some(total_len) = total {
+        if total_len > max_bytes {
+            return Err(ViewerError::Http(format!(
+                "remote document size {total_len} bytes exceeds limit of {max_bytes} bytes"
+            )));
+        }
+        if end_exclusive > total_len {
+            return Err(ViewerError::Http(format!(
+                "Content-Range end {} exceeds declared total length {total_len}",
+                end_exclusive.saturating_sub(1)
+            )));
+        }
+    }
+    Ok((start, end_exclusive, total))
 }
 
 #[derive(Debug)]
@@ -677,6 +740,13 @@ impl HttpRangeSource {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if resp.status == 200 {
                 // Server ignored Range and sent the full payload.
+                if resp.bytes.len() > self.config.max_bytes {
+                    return Err(ViewerError::Http(format!(
+                        "remote payload size {} bytes exceeds limit of {} bytes",
+                        resp.bytes.len(),
+                        self.config.max_bytes
+                    )));
+                }
                 let len = resp.bytes.len();
                 st.buffer = resp.bytes;
                 st.ranges = if len > 0 {
@@ -689,9 +759,30 @@ impl HttpRangeSource {
                 st.complete = true;
                 break;
             }
-            if let Some(total) = resp.total_len
-                && total <= self.config.max_bytes
-            {
+            if resp.start != aligned_start {
+                return Err(ViewerError::Http(format!(
+                    "mismatched range response start {} (expected {aligned_start})",
+                    resp.start
+                )));
+            }
+            let Some(resp_end) = resp.start.checked_add(resp.bytes.len()) else {
+                return Err(ViewerError::Http(
+                    "range response end offset overflowed usize".to_owned(),
+                ));
+            };
+            if resp_end > self.config.max_bytes {
+                return Err(ViewerError::Http(format!(
+                    "range response end {resp_end} exceeds limit of {} bytes",
+                    self.config.max_bytes
+                )));
+            }
+            if let Some(total) = resp.total_len {
+                if total > self.config.max_bytes {
+                    return Err(ViewerError::Http(format!(
+                        "remote document size {total} bytes exceeds limit of {} bytes",
+                        self.config.max_bytes
+                    )));
+                }
                 st.total_len = Some(total);
                 if st.buffer.len() < total {
                     st.buffer.resize(total, 0);
@@ -975,5 +1066,79 @@ mod tests {
         {
             assert!(validate_url_scheme("https://example.com/document.pdf").is_err());
         }
+    }
+
+    #[test]
+    fn rejects_hostile_and_mismatched_content_range_headers_without_oom() {
+        // Hostile huge offset with wildcard total length (`*`) must fail validation.
+        assert!(
+            validate_content_range("bytes 9000000000000-9000000000001/*", 0, 1_048_576).is_err()
+        );
+        // Mismatched start byte must fail even when within max_bytes.
+        assert!(validate_content_range("bytes 4096-8191/*", 0, 1_048_576).is_err());
+        // End exceeding max_bytes with `*` total must fail even when start matches.
+        assert!(validate_content_range("bytes 0-2000000/*", 0, 1_048_576).is_err());
+        // Valid header matching requested start and within max_bytes succeeds.
+        assert_eq!(
+            validate_content_range("bytes 0-1023/*", 0, 1_048_576).expect("valid"),
+            (0, 1024, None)
+        );
+
+        struct HostileRangeTransport {
+            spoofed_start: usize,
+        }
+
+        impl HttpTransport for HostileRangeTransport {
+            fn head(&self, _url: &str, cancel: &CancelToken) -> Result<ProbeInfo, ViewerError> {
+                cancel.check()?;
+                Ok(ProbeInfo {
+                    supports_ranges: true,
+                    content_length: Some(8192),
+                    content_type: Some("application/pdf".to_owned()),
+                })
+            }
+
+            fn fetch_range(
+                &self,
+                _url: &str,
+                _range: Range<usize>,
+                _max_bytes: usize,
+                cancel: &CancelToken,
+            ) -> Result<RangeResponse, ViewerError> {
+                cancel.check()?;
+                Ok(RangeResponse {
+                    status: 206,
+                    start: self.spoofed_start,
+                    total_len: None,
+                    bytes: vec![0x25, 0x50],
+                })
+            }
+
+            fn download_stream(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+                _cancel: &CancelToken,
+                _on_progress: &mut dyn FnMut(usize, Option<usize>),
+            ) -> Result<Vec<u8>, ViewerError> {
+                Err(ViewerError::Http("unexpected stream".to_owned()))
+            }
+        }
+
+        let hostile = Arc::new(HostileRangeTransport {
+            spoofed_start: 9_000_000_000_000,
+        });
+        let cfg = HttpConfig {
+            chunk_size: 4096,
+            max_bytes: 1_048_576,
+            ..HttpConfig::default()
+        };
+        let src = HttpRangeSource::with_transport("http://example.com/evil.pdf", cfg, hostile);
+        let err = src
+            .initialize(&CancelToken::new())
+            .expect_err("hostile range response must be rejected");
+        assert!(matches!(err, ViewerError::Http(_)));
+        // Buffer must remain bounded (never resized to terabytes).
+        assert!(src.snapshot().0.len() <= 8192);
     }
 }

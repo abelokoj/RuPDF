@@ -14,7 +14,9 @@ use rupdf_display::{DisplayList, PageOptions, PageParts, PagedDocument, Usage};
 use rupdf_pdf::content::{LayerState, PageChange};
 use rupdf_render::{AlphaChannel, Background, Depth, RenderOptions, Renderer, Splitting};
 
-use crate::color_mode::{DisplayColorSettings, detect_photo_regions, postprocess_pixmap_to_rgba8};
+use crate::color_mode::{
+    DisplayColorSettings, compute_page_crop_rect, detect_photo_regions, postprocess_pixmap_to_rgba8,
+};
 use crate::error::ViewerError;
 use crate::transitions::RgbaFrame;
 use crate::viewport::{PagePlacement, Rotation, Viewport};
@@ -670,7 +672,12 @@ pub fn render_visible_tiles_sync(
         if missing.is_empty() {
             continue;
         }
-        let (list, bounds) = build_page_display_list(document, placement.page, layers, cancel)?;
+        let (list, raw_bounds) = build_page_display_list(document, placement.page, layers, cancel)?;
+        let bounds = if color.margin_auto_crop.enabled {
+            compute_page_crop_rect(document, &list, raw_bounds, color.margin_auto_crop, cancel)
+        } else {
+            raw_bounds
+        };
         let photos = if color.filter_mode == crate::cli::ColorFilterMode::DarkPhotoPreserving {
             detect_photo_regions(&list)
         } else {
@@ -714,7 +721,12 @@ pub fn render_page_transition_frame(
 ) -> Result<RgbaFrame, ViewerError> {
     let width = canvas_width.max(1);
     let height = canvas_height.max(1);
-    let (list, bounds) = build_page_display_list(document, page_index, layers, cancel)?;
+    let (list, raw_bounds) = build_page_display_list(document, page_index, layers, cancel)?;
+    let bounds = if color.margin_auto_crop.enabled {
+        compute_page_crop_rect(document, &list, raw_bounds, color.margin_auto_crop, cancel)
+    } else {
+        raw_bounds
+    };
     let (rw, rh) = rotation.rotated_size(bounds.width().max(1.0), bounds.height().max(1.0));
     let scale = (width as f32 / rw)
         .min(height as f32 / rh)
@@ -810,7 +822,12 @@ pub fn render_preview(
     layers: Option<&LayerState>,
     cancel: &CancelToken,
 ) -> Result<TileBitmap, ViewerError> {
-    let (list, bounds) = build_page_display_list(document, page_index, layers, cancel)?;
+    let (list, raw_bounds) = build_page_display_list(document, page_index, layers, cancel)?;
+    let bounds = if color.margin_auto_crop.enabled {
+        compute_page_crop_rect(document, &list, raw_bounds, color.margin_auto_crop, cancel)
+    } else {
+        raw_bounds
+    };
     let scale = LOW_RES_PREVIEW_DPI / 72.0;
     let (rw, rh) = rotation.rotated_size(bounds.width().max(1.0), bounds.height().max(1.0));
     let w = (rw * scale).ceil().max(1.0) as i32;
@@ -1067,7 +1084,7 @@ fn execute_worker_batch(
             return;
         }
         let page_tab_id = page_tiles.first().map_or(tab_id, |(k, _)| k.tab_id);
-        let (list, bounds) = match build_page_display_list(document, page, layers, cancel) {
+        let (list, raw_bounds) = match build_page_display_list(document, page, layers, cancel) {
             Ok(pair) => pair,
             Err(ViewerError::MissingData(range)) => {
                 let _ = out_tx.send(RenderOutput::MissingData {
@@ -1078,6 +1095,11 @@ fn execute_worker_batch(
                 continue;
             }
             Err(_) => continue,
+        };
+        let bounds = if color.margin_auto_crop.enabled {
+            compute_page_crop_rect(document, &list, raw_bounds, color.margin_auto_crop, cancel)
+        } else {
+            raw_bounds
         };
         let photos = if color.filter_mode == crate::cli::ColorFilterMode::DarkPhotoPreserving {
             detect_photo_regions(&list)

@@ -24,7 +24,7 @@ use rupdf_font::WritingMode;
 use super::document::{page_content, page_resources};
 use super::error::ContentError;
 use super::operation::{
-    Operation, OperationParser, PaintTarget, PathPainting, TextMode, read_operation,
+    Operation, OperationParser, PaintTarget, PathPainting, TextItem, read_operation,
     write_operations,
 };
 use super::read::{self, lookup};
@@ -357,13 +357,10 @@ struct TextMeta {
     word_spacing: f32,
     horizontal_scale: f32,
     leading: f32,
-    rise: f32,
-    mode: TextMode,
     start_matrix: Matrix,
     orig_line_count: usize,
     orig_max_line_width: f32,
     has_own_font_op: bool,
-    inner_color_ops: Vec<Operation>,
     inner_state_tail: Vec<Operation>,
 }
 
@@ -655,13 +652,10 @@ impl PageEditor {
                 word_spacing: 0.0,
                 horizontal_scale: 1.0,
                 leading,
-                rise: 0.0,
-                mode: TextMode::default(),
                 start_matrix: tm,
                 orig_line_count: lines.len().max(1),
                 orig_max_line_width: max_width.max(spec.font_size),
                 has_own_font_op: true,
-                inner_color_ops: vec![spec.color.fill_op()],
                 inner_state_tail: Vec::new(),
             }),
         });
@@ -859,13 +853,14 @@ impl PageEditor {
         Ok(())
     }
 
-    /// Finds occurrences of `find` in text objects on this page, rewrites only matching text
-    /// objects with glyph-width measurement and line reflow within the original line/column width,
-    /// and leaves non-matching objects untouched byte-for-byte.
+    /// Finds occurrences of `find` in text objects on this page, updating only the matched
+    /// text-show operators inside each `BT..ET` block so surrounding fonts, sizes, colors, and
+    /// positioning stay intact.
     ///
     /// # Errors
     ///
-    /// Returns [`ContentError`] if rewriting fails.
+    /// Returns [`ContentError::Unsupported`] if the active font at a matched text operator cannot
+    /// encode the replacement characters, rather than silently downgrading the block to Helvetica.
     pub fn find_and_replace_text(
         &mut self,
         find: &str,
@@ -878,6 +873,8 @@ impl PageEditor {
         }
         let mut remaining = options.max_replacements.unwrap_or(usize::MAX);
         let page_width = self.geometry.bounds().width();
+        let max_depth = self.file.limits().max_depth;
+        let mut lazy_loader: Option<Loader> = None;
 
         for idx in 0..self.objects.len() {
             if remaining == 0 {
@@ -889,16 +886,35 @@ impl PageEditor {
             let Some(current_text) = self.objects[idx].text.clone() else {
                 continue;
             };
-            let (updated, count) =
+            let (_, preview_count) =
                 replace_substring(&current_text, find, replace, options.case, remaining);
-            if count == 0 {
+            if preview_count == 0 {
                 continue;
             }
-            remaining = remaining.saturating_sub(count);
-
             let Some(tm) = self.meta[idx].text_meta.clone() else {
                 continue;
             };
+
+            let raw_bytes: Vec<u8> = match &self.meta[idx].replaced_bytes {
+                Some(b) => b.clone(),
+                None => match &self.meta[idx].source {
+                    ObjectSource::Original(span) => {
+                        self.original_content[span.start..span.end].to_vec()
+                    }
+                    ObjectSource::Appended(raw) => raw.clone(),
+                },
+            };
+
+            let ops: Vec<Operation> = OperationParser::new(&raw_bytes, max_depth).collect();
+            let mut new_ops: Vec<Operation> = Vec::with_capacity(ops.len() + 4);
+            let mut cur_font_name = tm.font_name.clone();
+            let mut cur_font = tm.font.clone();
+            let mut cur_font_size = tm.font_size;
+            let mut cur_leading = tm.leading;
+            let mut has_leading_op = false;
+            let mut block_replaced = 0_usize;
+            let mut block_reflowed = false;
+            let mut rebuilt_text = String::new();
 
             let column_width = if tm.orig_line_count > 1 {
                 tm.orig_max_line_width.max(tm.font_size * 2.0)
@@ -911,66 +927,141 @@ impl PageEditor {
                 avail_to_margin.max(tm.font_size * 4.0)
             };
 
-            let lines = match options.reflow {
-                TextReflowMode::SingleLine => updated.split('\n').map(str::to_owned).collect(),
-                TextReflowMode::WrapToColumn => wrap_text_with_meta(&updated, &tm, column_width),
-            };
+            for op in ops {
+                match &op {
+                    Operation::Font { name, size } => {
+                        cur_font_name = Some(name.clone());
+                        cur_font_size = size.abs().max(1.0);
+                        if !self.added_fonts.contains_key(name) {
+                            let loader = lazy_loader.get_or_insert_with(|| {
+                                Loader::new(self.file.clone(), LoaderOptions::default())
+                            });
+                            cur_font = lookup(&self.file, &self.resources, "Font", name)
+                                .and_then(|fobj| loader.font(&fobj).ok());
+                        } else {
+                            cur_font = None;
+                        }
+                        new_ops.push(op);
+                    }
+                    Operation::Leading(l) => {
+                        cur_leading = *l;
+                        has_leading_op = true;
+                        new_ops.push(op);
+                    }
+                    Operation::TextMoveLeading(_, ty) => {
+                        cur_leading = -ty;
+                        has_leading_op = true;
+                        new_ops.push(op);
+                    }
+                    op_ref if op_ref.shows_text() => {
+                        let decoded = decode_show_op_text(op_ref, cur_font.as_deref());
+                        let (updated, count) = if remaining > 0 {
+                            replace_substring(&decoded, find, replace, options.case, remaining)
+                        } else {
+                            (decoded.clone(), 0)
+                        };
+                        if !rebuilt_text.is_empty()
+                            && matches!(
+                                op_ref,
+                                Operation::NextLineShow(_) | Operation::NextLineShowSpaced { .. }
+                            )
+                        {
+                            rebuilt_text.push('\n');
+                        }
+                        if count == 0 {
+                            rebuilt_text.push_str(&decoded);
+                            new_ops.push(op);
+                            continue;
+                        }
 
-            // Encode using original font if all glyphs are supported, else fall back to Helvetica.
-            let (chosen_font_name, encoded_lines) = self.encode_lines_for_text(&tm, &lines);
+                        remaining = remaining.saturating_sub(count);
+                        block_replaced += count;
 
-            let leading = if tm.leading.is_finite() && tm.leading.abs() > 1e-3 {
-                tm.leading.abs()
+                        let mut op_tm = tm.clone();
+                        op_tm.font = cur_font.clone();
+                        op_tm.font_size = cur_font_size;
+                        let lines: Vec<String> = match options.reflow {
+                            TextReflowMode::SingleLine => {
+                                updated.split('\n').map(str::to_owned).collect()
+                            }
+                            TextReflowMode::WrapToColumn => {
+                                wrap_text_with_meta(&updated, &op_tm, column_width)
+                            }
+                        };
+
+                        // Encode strictly using the active font; refuse rather than downgrading
+                        // the block to Helvetica with '?' substitutes.
+                        let encoded_lines = self.try_encode_lines_strict(
+                            cur_font_name.as_ref(),
+                            cur_font.as_deref(),
+                            &lines,
+                        )?;
+
+                        if lines.len() > 1 {
+                            block_reflowed = true;
+                        }
+                        rebuilt_text.push_str(&lines.join("\n"));
+
+                        // Emit any prefix implied by `'` or `"` operators before replacing text.
+                        match &op {
+                            Operation::NextLineShow(_) => {
+                                new_ops.push(Operation::NextLine);
+                            }
+                            Operation::NextLineShowSpaced {
+                                word_spacing,
+                                char_spacing,
+                                ..
+                            } => {
+                                new_ops.push(Operation::WordSpacing(*word_spacing));
+                                new_ops.push(Operation::CharSpacing(*char_spacing));
+                                new_ops.push(Operation::NextLine);
+                            }
+                            _ => {}
+                        }
+
+                        if encoded_lines.len() > 1 && !has_leading_op {
+                            let effective_leading =
+                                if cur_leading.is_finite() && cur_leading.abs() > 1e-3 {
+                                    cur_leading.abs()
+                                } else {
+                                    cur_font_size * 1.2
+                                };
+                            new_ops.push(Operation::Leading(effective_leading));
+                            has_leading_op = true;
+                        }
+                        for (line_idx, encoded) in encoded_lines.into_iter().enumerate() {
+                            if line_idx > 0 {
+                                new_ops.push(Operation::NextLine);
+                            }
+                            new_ops.push(Operation::ShowText(encoded));
+                        }
+                    }
+                    _ => {
+                        new_ops.push(op);
+                    }
+                }
+            }
+
+            if block_replaced == 0 {
+                continue;
+            }
+
+            let rewritten = write_operations(&new_ops);
+            self.meta[idx].replaced_bytes = Some(rewritten);
+            self.objects[idx].text = Some(rebuilt_text.clone());
+
+            let all_lines: Vec<&str> = rebuilt_text.split('\n').collect();
+            let leading = if cur_leading.is_finite() && cur_leading.abs() > 1e-3 {
+                cur_leading.abs()
             } else {
                 tm.font_size * 1.2
             };
-
-            let mut ops = Vec::with_capacity(encoded_lines.len() * 2 + 12);
-            ops.push(Operation::BeginText);
-            for color_op in &tm.inner_color_ops {
-                ops.push(color_op.clone());
-            }
-            ops.push(Operation::Font {
-                name: chosen_font_name.clone(),
-                size: tm.font_size,
-            });
-            if tm.char_spacing != 0.0 {
-                ops.push(Operation::CharSpacing(tm.char_spacing));
-            }
-            if tm.word_spacing != 0.0 {
-                ops.push(Operation::WordSpacing(tm.word_spacing));
-            }
-            if (tm.horizontal_scale - 1.0).abs() > 1e-4 {
-                ops.push(Operation::HorizontalScale(tm.horizontal_scale * 100.0));
-            }
-            if tm.rise != 0.0 {
-                ops.push(Operation::Rise(tm.rise));
-            }
-            if tm.mode != TextMode::default() {
-                ops.push(Operation::TextMode(tm.mode));
-            }
-            ops.push(Operation::Leading(leading));
-            ops.push(Operation::TextMatrix(tm.start_matrix));
-            for (line_idx, encoded) in encoded_lines.into_iter().enumerate() {
-                if line_idx > 0 {
-                    ops.push(Operation::NextLine);
-                }
-                ops.push(Operation::ShowText(encoded));
-            }
-            ops.push(Operation::EndText);
-
-            let rewritten = write_operations(&ops);
-            self.meta[idx].replaced_bytes = Some(rewritten);
-            self.objects[idx].text = Some(lines.join("\n"));
-            self.objects[idx].resource_name = Some(chosen_font_name.to_text().into_owned());
-
-            // Update bounds from measured line widths.
-            let new_max_w = lines
+            let new_max_w = all_lines
                 .iter()
                 .map(|line| measure_line_width_meta(line, &tm))
                 .fold(0.0_f32, f32::max);
             let local_min_y =
-                -(leading * (lines.len().saturating_sub(1) as f32)) - tm.font_size * 0.25;
+                -(leading * (all_lines.len().saturating_sub(1) as f32)) - tm.font_size * 0.25;
             let local_max_y = tm.font_size * 0.85;
             let local_rect = tm.start_matrix.transform_rect(Rect::new(
                 0.0,
@@ -982,10 +1073,10 @@ impl PageEditor {
             self.meta[idx].orig_bounds = self.meta[idx].orig_ctm.transform_rect(local_rect);
             self.objects[idx].bounds = self.objects[idx].ctm.transform_rect(local_rect);
 
-            if lines.len() != tm.orig_line_count || lines.len() > 1 {
+            if block_reflowed || all_lines.len() != tm.orig_line_count {
                 report.lines_reflowed += 1;
             }
-            report.occurrences_replaced += count;
+            report.occurrences_replaced += block_replaced;
             report.objects_modified += 1;
         }
 
@@ -1217,27 +1308,32 @@ impl PageEditor {
         name
     }
 
-    fn encode_lines_for_text(&mut self, tm: &TextMeta, lines: &[String]) -> (Name, Vec<PdfString>) {
-        if let (Some(font_name), Some(pdf_font)) = (&tm.font_name, &tm.font)
-            && let Some(encoded) = try_encode_with_simple_pdf_font(pdf_font, lines)
+    fn try_encode_lines_strict(
+        &self,
+        font_name: Option<&Name>,
+        pdf_font: Option<&PdfFont>,
+        lines: &[String],
+    ) -> Result<Vec<PdfString>, ContentError> {
+        if let Some(pf) = pdf_font
+            && let Some(encoded) = try_encode_with_simple_pdf_font(pf, lines)
         {
-            return (font_name.clone(), encoded);
+            return Ok(encoded);
         }
-        if let Some(font_name) = &tm.font_name
-            && self.added_fonts.contains_key(font_name)
+        if let Some(name) = font_name
+            && self.added_fonts.contains_key(name)
         {
-            let encoded = lines
-                .iter()
-                .map(|line| PdfString::new(encode_win_ansi(line)))
-                .collect();
-            return (font_name.clone(), encoded);
+            let mut out = Vec::with_capacity(lines.len());
+            for line in lines {
+                let bytes = try_encode_win_ansi_strict(line).ok_or(ContentError::Unsupported(
+                    "active font cannot encode replacement characters",
+                ))?;
+                out.push(PdfString::new(bytes));
+            }
+            return Ok(out);
         }
-        let fallback_name = self.ensure_standard_font(StandardFont::Helvetica);
-        let encoded = lines
-            .iter()
-            .map(|line| PdfString::new(encode_win_ansi(line)))
-            .collect();
-        (fallback_name, encoded)
+        Err(ContentError::Unsupported(
+            "active font cannot encode replacement characters",
+        ))
     }
 }
 
@@ -1354,8 +1450,6 @@ struct ActiveText {
     word_spacing: f32,
     horizontal_scale: f32,
     leading: f32,
-    rise: f32,
-    mode: TextMode,
     start_matrix: Option<Matrix>,
     local_bounds: Rect,
     current_line_start_x: Option<f32>,
@@ -1364,7 +1458,6 @@ struct ActiveText {
     line_count: usize,
     has_shown: bool,
     has_own_font_op: bool,
-    inner_color_ops: Vec<Operation>,
     inner_state_ops: Vec<Operation>,
 }
 
@@ -1428,8 +1521,6 @@ fn parse_top_level_objects(
                     word_spacing: states.current.text.word_spacing,
                     horizontal_scale: states.current.text.horizontal_scale,
                     leading: states.current.text.leading,
-                    rise: states.current.text.rise,
-                    mode: states.current.text.mode,
                     start_matrix: None,
                     local_bounds: Rect::INVALID,
                     current_line_start_x: None,
@@ -1438,7 +1529,6 @@ fn parse_top_level_objects(
                     line_count: 0,
                     has_shown: false,
                     has_own_font_op: false,
-                    inner_color_ops: Vec::new(),
                     inner_state_ops: Vec::new(),
                 });
             }
@@ -1483,13 +1573,10 @@ fn parse_top_level_objects(
                             word_spacing: at.word_spacing,
                             horizontal_scale: at.horizontal_scale,
                             leading: at.leading,
-                            rise: at.rise,
-                            mode: at.mode,
                             start_matrix: at.start_matrix.unwrap_or(Matrix::IDENTITY),
                             orig_line_count: at.line_count.max(1),
                             orig_max_line_width: at.max_line_width.max(at.font_size),
                             has_own_font_op: at.has_own_font_op,
-                            inner_color_ops: at.inner_color_ops,
                             inner_state_tail: at.inner_state_ops,
                         }),
                     });
@@ -1680,9 +1767,6 @@ fn parse_top_level_objects(
                         }
                     }
                 } else if let Some(at) = &mut active_text {
-                    if op.color_target().is_some() && !at.has_shown {
-                        at.inner_color_ops.push(op.clone());
-                    }
                     if matches!(
                         op,
                         Operation::CharSpacing(_)
@@ -1707,8 +1791,6 @@ fn parse_top_level_objects(
                             at.word_spacing = states.current.text.word_spacing;
                             at.horizontal_scale = states.current.text.horizontal_scale;
                             at.leading = states.current.text.leading;
-                            at.rise = states.current.text.rise;
-                            at.mode = states.current.text.mode;
                         }
                         if matches!(
                             op,
@@ -2065,22 +2147,61 @@ fn resolve_standard_font(name: &str) -> StandardFont {
     }
 }
 
+fn encode_win_ansi_char(c: char) -> Option<u8> {
+    match c {
+        '\u{20AC}' => Some(0x80),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2026}' => Some(0x85),
+        '\u{0020}'..='\u{00FF}' => Some(c as u8),
+        _ => None,
+    }
+}
+
 fn encode_win_ansi(text: &str) -> Vec<u8> {
     text.chars()
-        .map(|c| match c {
-            '\u{20AC}' => 0x80,
-            '\u{2013}' => 0x96,
-            '\u{2014}' => 0x97,
-            '\u{2018}' => 0x91,
-            '\u{2019}' => 0x92,
-            '\u{201C}' => 0x93,
-            '\u{201D}' => 0x94,
-            '\u{2022}' => 0x95,
-            '\u{2026}' => 0x85,
-            '\u{0020}'..='\u{00FF}' => c as u8,
-            _ => b'?',
-        })
+        .map(|c| encode_win_ansi_char(c).unwrap_or(b'?'))
         .collect()
+}
+
+fn try_encode_win_ansi_strict(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        out.push(encode_win_ansi_char(c)?);
+    }
+    Some(out)
+}
+
+fn decode_show_op_text(op: &Operation, font: Option<&PdfFont>) -> String {
+    let mut out = String::new();
+    let mut decode_bytes = |bytes: &[u8]| {
+        if let Some(pf) = font {
+            for code in pf.decode(bytes) {
+                out.push_str(code.text.as_str());
+            }
+        } else {
+            out.push_str(&crate::syntax::decode_pdf_doc(bytes));
+        }
+    };
+    match op {
+        Operation::ShowText(s)
+        | Operation::NextLineShow(s)
+        | Operation::NextLineShowSpaced { text: s, .. } => decode_bytes(s.as_bytes()),
+        Operation::ShowAdjusted(items) => {
+            for item in items.iter() {
+                if let TextItem::Text(s) = item {
+                    decode_bytes(s.as_bytes());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 fn try_encode_with_simple_pdf_font(pdf_font: &PdfFont, lines: &[String]) -> Option<Vec<PdfString>> {

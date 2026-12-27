@@ -53,8 +53,8 @@ pub use operation::{
 };
 pub use outline_text::TextOutliner;
 pub use recolor::{Recolorer, TargetColors};
-pub(crate) use rewrite::inspect_page;
 pub use rewrite::{ContentFilter, FilterContext, ResourceKind, Step, StreamKind, rewrite_pages};
+pub(crate) use rewrite::{inspect_page, rewrite_pages_tracking};
 pub use sanitize::Sanitizer;
 pub use state::{
     CurrentColor, DeviceSettings, GraphicsState, PatternSource, SoftMask, SoftMaskKind, TextState,

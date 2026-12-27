@@ -523,7 +523,11 @@ impl DesktopRunner {
                     }
                 }
                 PlatformCommand::OpenExternalUri(uri) => {
-                    open_external_uri_safely(&uri);
+                    if let Err(msg) = open_external_uri_safely(&uri) {
+                        self.app.announce(msg);
+                        need_a11y = true;
+                        need_redraw = true;
+                    }
                 }
                 PlatformCommand::OpenLocalFile(path) => {
                     if let Err(err) = self.app.open_local(path, None) {
@@ -533,12 +537,12 @@ impl DesktopRunner {
                     need_redraw = true;
                 }
                 PlatformCommand::PrintDocument => {
-                    let spooler = crate::print_job::SystemCommandSpooler::in_memory_staging();
+                    let spooler = crate::print_job::SystemCommandSpooler::system_default();
                     let cfg = crate::print_job::PrintJobConfig::new(self.app.window_title());
                     match self.app.print_active_tab(&cfg, &spooler) {
                         Ok(summary) => {
                             self.app.announce(format!(
-                                "Prepared print job {} ({} page(s), {} bytes)",
+                                "Submitted print job {} ({} page(s), {} bytes)",
                                 summary.job_id, summary.pages_printed, summary.bytes_spooled
                             ));
                         }
@@ -725,6 +729,11 @@ impl ApplicationHandler<ViewerEvent> for DesktopRunner {
                                 dispatch_chrome_click(&mut self.app, &self.last_layout, pos)
                         {
                             chrome_cmds
+                        } else if btn == PointerButton::Left
+                            && (self.modifiers.control_key() || self.modifiers.super_key())
+                            && let Some(synctex_cmds) = self.app.handle_ctrl_click(pos)
+                        {
+                            synctex_cmds
                         } else {
                             let click_count = self.compute_click_count(pos);
                             self.app.handle_canvas_pointer(PointerEvent::Down {
@@ -763,6 +772,21 @@ impl ApplicationHandler<ViewerEvent> for DesktopRunner {
                 });
                 self.execute_commands(event_loop, cmds);
             }
+            WindowEvent::Touch(touch) => {
+                let phase = match touch.phase {
+                    winit::event::TouchPhase::Started => crate::gestures::TouchPhase::Started,
+                    winit::event::TouchPhase::Moved => crate::gestures::TouchPhase::Moved,
+                    winit::event::TouchPhase::Ended => crate::gestures::TouchPhase::Ended,
+                    winit::event::TouchPhase::Cancelled => crate::gestures::TouchPhase::Cancelled,
+                };
+                let point = crate::gestures::TouchPoint::new(
+                    touch.id,
+                    touch.location.x as f32,
+                    touch.location.y as f32,
+                );
+                let cmds = self.app.handle_touch(phase, point);
+                self.execute_commands(event_loop, cmds);
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
                     return;
@@ -775,7 +799,9 @@ impl ApplicationHandler<ViewerEvent> for DesktopRunner {
                 let mut cmds = Vec::new();
                 let is_text_capture = self.app.modal.is_some()
                     || self.app.active_tab().is_some_and(|t| {
-                        t.search.input_focused || t.forms.interaction.text_session().is_some()
+                        t.search.input_focused
+                            || t.forms.interaction.text_session().is_some()
+                            || t.annotations.editing_contents.is_some()
                     })
                     || self.app.active_panel == Some(crate::actions::PanelKind::JsConsole);
 
@@ -874,28 +900,30 @@ fn winit_key_to_chord(key: &Key, modifiers: Modifiers) -> Option<KeyChord> {
 }
 
 /// Safely launches a user-confirmed external URI without invoking a command shell.
-fn open_external_uri_safely(uri: &str) {
+fn open_external_uri_safely(uri: &str) -> Result<(), &'static str> {
     let lower = uri.to_ascii_lowercase();
     let allowed = lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("mailto:");
     if !allowed {
-        return;
+        return Err("External application launch is disabled for security");
     }
     #[cfg(target_os = "windows")]
-    {
-        let _ = Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", uri])
-            .spawn();
-    }
+    let spawned = Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", uri])
+        .spawn();
     #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("open").arg(uri).spawn();
-    }
+    let spawned = Command::new("open").arg(uri).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = Command::new("xdg-open").arg(uri).spawn();
-    }
+    let spawned = Command::new("xdg-open").arg(uri).spawn();
+    #[cfg(not(any(target_os = "windows", unix)))]
+    let spawned: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform",
+    ));
+    spawned
+        .map(|_| ())
+        .map_err(|_| "Could not open external URI")
 }
 
 /// Launches the cross-platform `winit` + `wgpu` + `AccessKit` desktop viewer event loop for

@@ -14,6 +14,7 @@ use crate::plant;
 use crate::pnm::{Image, Pages};
 use crate::program::{self, Ending, Finished, Program, Qpdf, Tool};
 use crate::run;
+use crate::tsv;
 
 /// Per-command timeout for `rupdf` in CI; exceeding this is a hard gate failure.
 const OUR_LIMIT: Duration = Duration::from_secs(30);
@@ -121,11 +122,31 @@ struct DivergenceRow {
     detail: String,
 }
 
+/// Regression ratchet floor loaded from `parity/baseline.tsv`.
+#[derive(Debug, Clone, PartialEq)]
+struct BaselineFloor {
+    case_id: String,
+    mode: String,
+    min_psnr_db: Option<f64>,
+    min_text_char_pct: Option<f64>,
+    min_text_word_pct: Option<f64>,
+}
+
+/// Measured numeric result for a single `(case_id, mode)` comparison.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MeasuredMetric {
+    /// Raster PSNR in dB (`None` represents `inf`, i.e. bit-exact match).
+    Raster(Option<f64>),
+    /// Character and word similarity percentages (`0.0..=100.0`).
+    Text { char_pct: f64, word_pct: f64 },
+}
+
 #[derive(Debug, Default)]
 struct DocEvaluation {
     rows: Vec<ReportRow>,
     hard_failures: Vec<String>,
     divergences: Vec<DivergenceRow>,
+    measured: Vec<(String, String, MeasuredMetric)>,
     office_row: Option<OfficeSupersetRow>,
     valid_pdf_pages: Option<(String, usize)>,
     page_agreement: Option<bool>,
@@ -202,10 +223,12 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
     let external = verify_external_corpus(root)?;
     let local_docs = prepare_available_local_corpus(root)?;
     ensure_generated_corpus(root)?;
+    let baseline_floors = read_baseline(root)?;
     println!(
-        "[Step B] verified {} external corpus files, {} local fixtures, and generated corpus samples",
+        "[Step B] verified {} external corpus files, {} local fixtures, generated corpus samples, and {} baseline ratchet floors",
         external.len(),
-        local_docs.len()
+        local_docs.len(),
+        baseline_floors.len()
     );
 
     let ours = program::our_tool(root)?;
@@ -231,6 +254,7 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
     let mut all_rows = Vec::new();
     let mut hard_failures = Vec::new();
     let mut divergences = Vec::new();
+    let mut measured_metrics: BTreeMap<(String, String), MeasuredMetric> = BTreeMap::new();
     let mut office_rows = Vec::new();
     let mut valid_pdf_page_counts = BTreeMap::new();
 
@@ -249,6 +273,9 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
         all_rows.extend(eval.rows);
         hard_failures.extend(eval.hard_failures);
         divergences.extend(eval.divergences);
+        for (case_id, mode, metric) in eval.measured {
+            measured_metrics.insert((case_id, mode), metric);
+        }
         if let Some(office) = eval.office_row {
             office_rows.push(office);
         }
@@ -282,6 +309,9 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
             word_sim_sum += word_sim;
         }
     }
+
+    let (baseline_passed, baseline_failures) = check_baseline(&baseline_floors, &measured_metrics);
+    hard_failures.extend(baseline_failures);
 
     // Step D -- Independent `qpdf --check` Validation on PDF-producing commands.
     let transform_jobs = build_pdf_transform_jobs(&ctx, &targets, &valid_pdf_page_counts);
@@ -336,6 +366,8 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
         qpdf_passed,
         qpdf_total,
         qpdf_by_mode,
+        baseline_passed,
+        baseline_total: baseline_floors.len(),
         office_rows,
         divergences,
         hard_failures: hard_failures.clone(),
@@ -352,8 +384,9 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
     if hard_failures.is_empty() {
         println!(
             "CI differential parity gate PASSED in {:.2}s (pages {page_agreements}/{page_checks}, \
-             raster tolerance {raster_tolerance_passes}/{raster_checks}, qpdf {qpdf_passed}/{qpdf_total})",
-            started.elapsed().as_secs_f64()
+             baseline ratchet {baseline_passed}/{}, raster tolerance {raster_tolerance_passes}/{raster_checks}, qpdf {qpdf_passed}/{qpdf_total})",
+            started.elapsed().as_secs_f64(),
+            baseline_floors.len()
         );
         Ok(())
     } else {
@@ -1092,6 +1125,14 @@ fn evaluate_pdf_target(
     });
 
     if our_pages_done.ending != Ending::Succeeded || our_count == 0 {
+        if ref_pages_done.ending != Ending::Succeeded {
+            eval.hard_failures.push(format!(
+                "{}: rupdf failed to open valid PDF ({}): {}",
+                target.id,
+                target.rel_file,
+                first_line(&our_pages_done.stderr)
+            ));
+        }
         return eval;
     }
 
@@ -1154,6 +1195,14 @@ fn evaluate_shared_non_pdf(
         return eval;
     }
     let our_pages = parse_json_pages(&info_done.stdout).unwrap_or(0);
+    if info_done.ending != Ending::Succeeded || our_pages == 0 {
+        eval.hard_failures.push(format!(
+            "{}: rupdf info failed to open shared document ({}): {}",
+            target.id,
+            target.rel_file,
+            first_line(&info_done.stderr)
+        ));
+    }
     eval.rows.push(ReportRow {
         case_id: target.id.clone(),
         format: target.format.clone(),
@@ -1315,6 +1364,14 @@ fn run_raster_comparison(
     }
 
     if our_done.ending != Ending::Succeeded || ref_done.ending != Ending::Succeeded {
+        if our_done.ending != Ending::Succeeded && ref_done.ending != Ending::Succeeded {
+            eval.hard_failures.push(format!(
+                "{}: rupdf failed to render valid document ({}): {}",
+                target.id,
+                target.rel_file,
+                first_line(&our_done.stderr)
+            ));
+        }
         eval.rows.push(ReportRow {
             case_id: target.id.clone(),
             format: target.format.clone(),
@@ -1336,6 +1393,11 @@ fn run_raster_comparison(
         Ok(stats) => {
             eval.raster_tolerance_ok = Some(stats.tolerance_ok);
             eval.raster_psnr = Some(stats.psnr_db);
+            eval.measured.push((
+                target.id.clone(),
+                "raster".to_owned(),
+                MeasuredMetric::Raster(stats.psnr_db),
+            ));
             let psnr_str = format_psnr(stats.psnr_db);
             let exact_pct = if stats.total_pixels == 0 {
                 100.0
@@ -1371,6 +1433,10 @@ fn run_raster_comparison(
             });
         }
         Err(err) => {
+            eval.hard_failures.push(format!(
+                "{}: raster output could not be decoded: {err}",
+                target.id
+            ));
             eval.rows.push(ReportRow {
                 case_id: target.id.clone(),
                 format: target.format.clone(),
@@ -1489,6 +1555,14 @@ fn run_text_comparison(
         stats.exact_normalized,
         stats.char_similarity_pct,
         stats.word_similarity_pct,
+    ));
+    eval.measured.push((
+        target.id.clone(),
+        "text".to_owned(),
+        MeasuredMetric::Text {
+            char_pct: stats.char_similarity_pct,
+            word_pct: stats.word_similarity_pct,
+        },
     ));
     if !stats.exact_normalized && stats.word_similarity_pct < 90.0 {
         eval.divergences.push(DivergenceRow {
@@ -2233,6 +2307,129 @@ fn sanitize_tsv(text: &str) -> String {
         .to_owned()
 }
 
+fn parse_optional_floor(raw: &str, field: &str, case_id: &str) -> Result<Option<f64>, String> {
+    let trimmed = raw.trim();
+    if trimmed == "-" || trimmed.is_empty() {
+        return Ok(None);
+    }
+    let val = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("parity/baseline.tsv ({case_id}): invalid {field} '{raw}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!(
+            "parity/baseline.tsv ({case_id}): {field} must be finite and >= 0.0, got '{raw}'"
+        ));
+    }
+    Ok(Some(val))
+}
+
+/// Reads and validates per-document PSNR and text regression ratchet floors from `parity/baseline.tsv`.
+fn read_baseline(root: &Path) -> Result<Vec<BaselineFloor>, String> {
+    let path = root.join("parity/baseline.tsv");
+    let rows = tsv::read(
+        &path,
+        [
+            "case_id",
+            "mode",
+            "min_psnr_db",
+            "min_text_char_pct",
+            "min_text_word_pct",
+        ],
+    )?;
+    let mut seen = BTreeSet::new();
+    let mut floors = Vec::with_capacity(rows.len());
+    for [case_id, mode, min_psnr, min_char, min_word] in rows {
+        if !matches!(mode.as_str(), "raster" | "text") {
+            return Err(format!(
+                "parity/baseline.tsv ({case_id}): unsupported mode '{mode}' (expected raster or text)"
+            ));
+        }
+        if !seen.insert((case_id.clone(), mode.clone())) {
+            return Err(format!(
+                "parity/baseline.tsv: duplicate entry for ({case_id}, {mode})"
+            ));
+        }
+        let min_psnr_db = parse_optional_floor(&min_psnr, "min_psnr_db", &case_id)?;
+        let min_text_char_pct = parse_optional_floor(&min_char, "min_text_char_pct", &case_id)?;
+        let min_text_word_pct = parse_optional_floor(&min_word, "min_text_word_pct", &case_id)?;
+        floors.push(BaselineFloor {
+            case_id,
+            mode,
+            min_psnr_db,
+            min_text_char_pct,
+            min_text_word_pct,
+        });
+    }
+    Ok(floors)
+}
+
+/// Checks every baseline floor against measured CI metrics, returning `(passed, failures)`.
+fn check_baseline(
+    floors: &[BaselineFloor],
+    measured: &BTreeMap<(String, String), MeasuredMetric>,
+) -> (usize, Vec<String>) {
+    let mut passed = 0_usize;
+    let mut failures = Vec::new();
+    for floor in floors {
+        let key = (floor.case_id.clone(), floor.mode.clone());
+        match (floor.mode.as_str(), measured.get(&key)) {
+            ("raster", Some(MeasuredMetric::Raster(actual_opt))) => {
+                if let (Some(min_psnr), Some(actual)) = (floor.min_psnr_db, *actual_opt)
+                    && actual < min_psnr
+                {
+                    failures.push(format!(
+                        "{} (raster): PSNR regressed to {actual:.2} dB (baseline floor {min_psnr:.2} dB)",
+                        floor.case_id
+                    ));
+                } else {
+                    passed += 1;
+                }
+            }
+            ("raster", _) => {
+                let floor_note = floor
+                    .min_psnr_db
+                    .map_or_else(|| "none".to_owned(), |v| format!("{v:.2} dB"));
+                failures.push(format!(
+                    "{} (raster): missing measured PSNR (failed to open/render; baseline floor {floor_note})",
+                    floor.case_id
+                ));
+            }
+            ("text", Some(MeasuredMetric::Text { char_pct, word_pct })) => {
+                let mut regressed = false;
+                if let Some(min_char) = floor.min_text_char_pct
+                    && *char_pct < min_char
+                {
+                    failures.push(format!(
+                        "{} (text): char similarity regressed to {char_pct:.2}% (baseline floor {min_char:.2}%)",
+                        floor.case_id
+                    ));
+                    regressed = true;
+                }
+                if let Some(min_word) = floor.min_text_word_pct
+                    && *word_pct < min_word
+                {
+                    failures.push(format!(
+                        "{} (text): word similarity regressed to {word_pct:.2}% (baseline floor {min_word:.2}%)",
+                        floor.case_id
+                    ));
+                    regressed = true;
+                }
+                if !regressed {
+                    passed += 1;
+                }
+            }
+            ("text", _) => {
+                failures.push(format!(
+                    "{} (text): missing measured text similarity (failed to open/extract)",
+                    floor.case_id
+                ));
+            }
+            _ => {}
+        }
+    }
+    (passed, failures)
+}
+
 fn write_report_tsv(path: &Path, rows: &[ReportRow]) -> Result<(), String> {
     let mut out = String::from(
         "case_id\tformat\tmode\trupdf_status\tmutool_status\tpsnr_db\ttext_match_pct\tqpdf_status\tduration_ms\tnotes\n",
@@ -2278,6 +2475,8 @@ struct SummaryMetrics {
     qpdf_passed: usize,
     qpdf_total: usize,
     qpdf_by_mode: BTreeMap<String, (usize, usize)>,
+    baseline_passed: usize,
+    baseline_total: usize,
     office_rows: Vec<OfficeSupersetRow>,
     divergences: Vec<DivergenceRow>,
     hard_failures: Vec<String>,
@@ -2373,6 +2572,13 @@ fn write_summary_markdown(path: &Path, m: &SummaryMetrics) -> Result<(), String>
         pct_str(m.text_exact_matches, m.text_checks),
         m.text_exact_matches,
         m.text_checks
+    );
+    let _ = writeln!(
+        md,
+        "| Per-document PSNR & text baseline ratchet (`parity/baseline.tsv`) | {}/{} | {} |",
+        m.baseline_passed,
+        m.baseline_total,
+        pct_str(m.baseline_passed, m.baseline_total)
     );
     let _ = writeln!(
         md,
@@ -2551,5 +2757,81 @@ mod tests {
         assert!(!classify_qpdf_exit(Some(3), false).is_pass());
         assert_eq!(classify_qpdf_exit(Some(2), true), QpdfVerdict::Error);
         assert!(!classify_qpdf_exit(Some(2), false).is_pass());
+    }
+
+    #[test]
+    fn baseline_tsv_in_repository_is_well_formed() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let floors = read_baseline(&root).expect("valid parity/baseline.tsv");
+        assert!(
+            floors.len() >= 80,
+            "expected >= 80 baseline entries, got {}",
+            floors.len()
+        );
+    }
+
+    #[test]
+    fn enforces_baseline_ratchet_floors() {
+        let floors = vec![
+            BaselineFloor {
+                case_id: "doc-a".to_owned(),
+                mode: "raster".to_owned(),
+                min_psnr_db: Some(42.0),
+                min_text_char_pct: None,
+                min_text_word_pct: None,
+            },
+            BaselineFloor {
+                case_id: "doc-b".to_owned(),
+                mode: "raster".to_owned(),
+                min_psnr_db: Some(50.0),
+                min_text_char_pct: None,
+                min_text_word_pct: None,
+            },
+            BaselineFloor {
+                case_id: "doc-a".to_owned(),
+                mode: "text".to_owned(),
+                min_psnr_db: None,
+                min_text_char_pct: Some(90.0),
+                min_text_word_pct: Some(99.0),
+            },
+        ];
+
+        // Passing run: above floors and `inf` PSNR.
+        let mut passing = BTreeMap::new();
+        passing.insert(
+            ("doc-a".to_owned(), "raster".to_owned()),
+            MeasuredMetric::Raster(Some(42.88)),
+        );
+        passing.insert(
+            ("doc-b".to_owned(), "raster".to_owned()),
+            MeasuredMetric::Raster(None),
+        );
+        passing.insert(
+            ("doc-a".to_owned(), "text".to_owned()),
+            MeasuredMetric::Text {
+                char_pct: 91.13,
+                word_pct: 100.0,
+            },
+        );
+        let (ok_count, errs) = check_baseline(&floors, &passing);
+        assert_eq!(ok_count, 3);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+
+        // Failing run: PSNR drop, missing doc-b raster, text word drop.
+        let mut regressed = BTreeMap::new();
+        regressed.insert(
+            ("doc-a".to_owned(), "raster".to_owned()),
+            MeasuredMetric::Raster(Some(41.20)),
+        );
+        regressed.insert(
+            ("doc-a".to_owned(), "text".to_owned()),
+            MeasuredMetric::Text {
+                char_pct: 91.00,
+                word_pct: 95.00,
+            },
+        );
+        let (ok_count, errs) = check_baseline(&floors, &regressed);
+        assert_eq!(ok_count, 0);
+        assert_eq!(errs.len(), 3, "expected 3 ratchet failures: {errs:?}");
     }
 }

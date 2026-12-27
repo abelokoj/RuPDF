@@ -1331,6 +1331,15 @@ public:
     [[nodiscard]] bool is_valid(std::size_t i) const noexcept {
         return rupdf_signature_report_is_valid(raw_, i);
     }
+    [[nodiscard]] bool crypto_valid(std::size_t i) const noexcept {
+        return rupdf_signature_report_crypto_valid(raw_, i);
+    }
+    [[nodiscard]] bool chain_trusted(std::size_t i) const noexcept {
+        return rupdf_signature_report_chain_trusted(raw_, i);
+    }
+    [[nodiscard]] bool intact(std::size_t i) const noexcept {
+        return rupdf_signature_report_intact(raw_, i);
+    }
     [[nodiscard]] std::string field_name(std::size_t i) const {
         rupdf_error *err = nullptr;
         return detail::take_string(rupdf_signature_report_field_name(raw_, i, &err), err);
@@ -1388,6 +1397,10 @@ public:
     void move_page(std::size_t from_index, std::size_t to_index) {
         rupdf_error *err = nullptr;
         detail::check(rupdf_pdf_move_page(raw_, from_index, to_index, &err), err);
+    }
+    void rearrange_pages(std::span<const std::size_t> order) {
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_rearrange_pages(raw_, order.data(), order.size(), &err), err);
     }
     void merge_from(const PdfDocument &src) {
         rupdf_error *err = nullptr;
@@ -1719,6 +1732,22 @@ public:
         detail::check(
             rupdf_pdf_save_to_path(raw_, z.c_str(), incremental, garbage, compress, &err), err);
     }
+    [[nodiscard]] std::vector<std::uint8_t> save_bytes_with_options(
+        std::string_view options) const {
+        auto zo = detail::to_zstring(options);
+        uint8_t *data = nullptr;
+        size_t len = 0;
+        rupdf_error *err = nullptr;
+        detail::check(
+            rupdf_pdf_save_to_bytes_with_options(raw_, zo.c_str(), &data, &len, &err), err);
+        return detail::take_bytes(data, len);
+    }
+    void save_with_options(std::string_view path, std::string_view options) const {
+        auto z = detail::to_zstring(path);
+        auto zo = detail::to_zstring(options);
+        rupdf_error *err = nullptr;
+        detail::check(rupdf_pdf_save_with_options(raw_, z.c_str(), zo.c_str(), &err), err);
+    }
 
 private:
     rupdf_pdf *raw_ = nullptr;
@@ -1853,13 +1882,36 @@ public:
     OcrEngine(const OcrEngine &) = delete;
     OcrEngine &operator=(const OcrEngine &) = delete;
 
+    [[nodiscard]] static OcrEngine from_dir(std::string_view model_dir = {},
+                                            std::string_view language = "eng") {
+        auto zd = detail::to_zstring(model_dir);
+        auto zl = detail::to_zstring(language);
+        rupdf_error *err = nullptr;
+        return OcrEngine(detail::check_ptr(
+            rupdf_ocr_engine_new_ocrs(zd.empty() ? nullptr : zd.c_str(),
+                                      zl.empty() ? nullptr : zl.c_str(), &err),
+            err));
+    }
+    [[nodiscard]] static OcrEngine from_bytes(std::span<const std::uint8_t> detection_bytes,
+                                              std::span<const std::uint8_t> recognition_bytes) {
+        rupdf_error *err = nullptr;
+        return OcrEngine(detail::check_ptr(
+            rupdf_ocr_engine_new_ocrs_from_bytes(detection_bytes.data(), detection_bytes.size(),
+                                                 recognition_bytes.data(), recognition_bytes.size(),
+                                                 &err),
+            err));
+    }
+    [[nodiscard]] static OcrEngine template_latin() {
+        return OcrEngine(rupdf_ocr_engine_new_template());
+    }
     [[nodiscard]] static OcrEngine builtin_latin() {
         return OcrEngine(rupdf_ocr_engine_new_builtin());
     }
-    [[nodiscard]] static OcrEngine neural(std::string_view model_dir) {
+    [[nodiscard]] static OcrEngine neural(std::string_view model_dir = {}) {
         auto z = detail::to_zstring(model_dir);
         rupdf_error *err = nullptr;
-        return OcrEngine(detail::check_ptr(rupdf_ocr_engine_new_neural(z.c_str(), &err), err));
+        return OcrEngine(detail::check_ptr(
+            rupdf_ocr_engine_new_neural(z.empty() ? nullptr : z.c_str(), &err), err));
     }
 
     [[nodiscard]] std::string name() const {

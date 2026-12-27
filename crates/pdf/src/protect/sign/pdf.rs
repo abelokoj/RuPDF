@@ -253,11 +253,11 @@ pub fn sign_document(
     }
     if matches!(
         options.level,
-        SignatureLevel::PadesBT | SignatureLevel::PadesLta
+        SignatureLevel::PadesBT | SignatureLevel::PadesLt | SignatureLevel::PadesLta
     ) && options.timestamps.is_none()
     {
         return Err(ProtectError::InvalidInput(
-            "a TimestampSource is required for B-T and LTA signatures",
+            "a TimestampSource is required for B-T, B-LT, and B-LTA signatures",
         ));
     }
     if matches!(
@@ -504,17 +504,11 @@ pub fn sign_document(
         let val_source = options.validation.ok_or(ProtectError::InvalidInput(
             "a ValidationSource is required for B-LT and B-LTA signatures",
         ))?;
-        let existing_dss = read_dss(&signed);
-        let existing_has_ltv = !existing_dss.certificates.is_empty()
-            || !existing_dss.crls.is_empty()
-            || !existing_dss.ocsps.is_empty();
         let vri = collect_validation(&chain_certs, &options.extra_certificates, val_source);
         let has_revocation = !vri.ocsps.is_empty() || !vri.crls.is_empty();
-        let has_extra_certs =
-            vri.certificates.len() > chain_certs.len() || !options.extra_certificates.is_empty();
-        if !has_revocation && !has_extra_certs && !existing_has_ltv {
+        if !has_revocation {
             return Err(ProtectError::InvalidInput(
-                "ValidationSource returned no LTV validation material (OCSP, CRL, or issuer certificates) for B-LT/B-LTA",
+                "ValidationSource returned no revocation material (OCSP response or CRL) for B-LT/B-LTA",
             ));
         }
         vri_entries.push((vri_key(&cms_der), vri));

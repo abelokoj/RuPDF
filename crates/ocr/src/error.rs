@@ -42,6 +42,8 @@ pub enum OcrError {
     InvalidModelFormat(String),
     /// A language specification string could not be parsed.
     InvalidLanguage(String),
+    /// The requested OCR language is not supported by the loaded recognition model.
+    UnsupportedLanguage(String),
     /// An OCR option string or parameter value is invalid.
     InvalidOptions(String),
     /// An input pixmap, image, or bounding rectangle is invalid or empty.
@@ -97,7 +99,7 @@ impl fmt::Display for OcrError {
                 expected_files,
             } => write!(
                 f,
-                "OCR model files not found in {}: expected {}",
+                "OCR model files not found in {}: expected {}. Download text-detection.rten and text-recognition.rten from https://github.com/robertknight/ocrs and place them in that directory (or pass --model-dir / set RUPDF_OCR_MODEL_DIR)",
                 directory.display(),
                 expected_files.join(", ")
             ),
@@ -111,6 +113,9 @@ impl fmt::Display for OcrError {
             ),
             Self::InvalidModelFormat(detail) => write!(f, "invalid OCR model format: {detail}"),
             Self::InvalidLanguage(spec) => write!(f, "invalid OCR language specification: {spec}"),
+            Self::UnsupportedLanguage(detail) => {
+                write!(f, "unsupported OCR language: {detail}")
+            }
             Self::InvalidOptions(detail) => write!(f, "invalid OCR options: {detail}"),
             Self::InvalidInput(detail) => write!(f, "invalid OCR input: {detail}"),
             Self::TensorShape(detail) => write!(f, "incompatible neural tensor shape: {detail}"),
@@ -142,6 +147,7 @@ impl Error for OcrError {
             | Self::ChecksumMismatch { .. }
             | Self::InvalidModelFormat(_)
             | Self::InvalidLanguage(_)
+            | Self::UnsupportedLanguage(_)
             | Self::InvalidOptions(_)
             | Self::InvalidInput(_)
             | Self::TensorShape(_)

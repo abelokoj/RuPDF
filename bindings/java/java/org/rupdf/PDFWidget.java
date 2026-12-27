@@ -70,9 +70,13 @@ public class PDFWidget extends PDFAnnotation {
         public final boolean signed;
         public final boolean digestMatches;
         public final boolean signatureValid;
+        public final boolean cryptoValid;
+        public final boolean chainTrusted;
         public final boolean certificateTrusted;
+        public final boolean intact;
         public final boolean hasLaterChanges;
         public final boolean allowedByLocks;
+        public final List<String> disallowedChanges;
         public final String signerName;
         public final String reason;
         public final String location;
@@ -82,9 +86,12 @@ public class PDFWidget extends PDFAnnotation {
                 boolean signed,
                 boolean digestMatches,
                 boolean signatureValid,
-                boolean certificateTrusted,
+                boolean cryptoValid,
+                boolean chainTrusted,
+                boolean intact,
                 boolean hasLaterChanges,
                 boolean allowedByLocks,
+                List<String> disallowedChanges,
                 String signerName,
                 String reason,
                 String location,
@@ -92,17 +99,25 @@ public class PDFWidget extends PDFAnnotation {
             this.signed = signed;
             this.digestMatches = digestMatches;
             this.signatureValid = signatureValid;
-            this.certificateTrusted = certificateTrusted;
+            this.cryptoValid = cryptoValid;
+            this.chainTrusted = chainTrusted;
+            this.certificateTrusted = chainTrusted;
+            this.intact = intact;
             this.hasLaterChanges = hasLaterChanges;
             this.allowedByLocks = allowedByLocks;
+            this.disallowedChanges = disallowedChanges;
             this.signerName = signerName;
             this.reason = reason;
             this.location = location;
             this.warnings = warnings;
         }
 
+        /**
+         * Returns {@code true} ONLY when the signature is present and {@link #cryptoValid},
+         * {@link #chainTrusted}, and {@link #intact} are all {@code true}.
+         */
         public boolean isValid() {
-            return signed && digestMatches && signatureValid && (!hasLaterChanges || allowedByLocks);
+            return signed && cryptoValid && chainTrusted && intact;
         }
     }
 
@@ -258,13 +273,30 @@ public class PDFWidget extends PDFAnnotation {
         for (Object w : warnRaw) {
             warnings.add(JsonMini.asStringOrEmpty(w));
         }
+        List<Object> disallowedRaw = JsonMini.asArray(m.get("disallowed_changes"));
+        List<String> disallowedChanges = new ArrayList<>(disallowedRaw.size());
+        for (Object d : disallowedRaw) {
+            disallowedChanges.add(JsonMini.asStringOrEmpty(d));
+        }
+        boolean signed = JsonMini.asBoolean(m.get("signed"), false);
+        boolean digestOk = JsonMini.asBoolean(m.get("digest_matches"), false);
+        boolean sigOk = JsonMini.asBoolean(m.get("signature_valid"), false);
+        boolean cryptoOk = JsonMini.asBoolean(m.get("crypto_valid"), digestOk && sigOk);
+        boolean trusted = JsonMini.asBoolean(m.get("chain_trusted"),
+                JsonMini.asBoolean(m.get("certificate_trusted"), false));
+        boolean hasLater = JsonMini.asBoolean(m.get("has_later_changes"), false);
+        boolean allowed = JsonMini.asBoolean(m.get("allowed_by_locks"), true);
+        boolean intact = JsonMini.asBoolean(m.get("intact"), !hasLater || allowed);
         return new SignatureVerifyResult(
-                JsonMini.asBoolean(m.get("signed"), false),
-                JsonMini.asBoolean(m.get("digest_matches"), false),
-                JsonMini.asBoolean(m.get("signature_valid"), false),
-                JsonMini.asBoolean(m.get("certificate_trusted"), false),
-                JsonMini.asBoolean(m.get("has_later_changes"), false),
-                JsonMini.asBoolean(m.get("allowed_by_locks"), true),
+                signed,
+                digestOk,
+                sigOk,
+                cryptoOk,
+                trusted,
+                intact,
+                hasLater,
+                allowed,
+                disallowedChanges,
                 JsonMini.asString(m.get("signer_name")),
                 JsonMini.asString(m.get("reason")),
                 JsonMini.asString(m.get("location")),

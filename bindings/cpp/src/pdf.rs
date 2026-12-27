@@ -18,21 +18,25 @@ use rupdf_pdf::interactive::{
     annotations as list_annotations, delete_annotation,
 };
 use rupdf_pdf::protect::{
-    AuditReport, BakeOptions, Collection, CollectionView, DeduplicateOptions, EmbedInvoiceOptions,
-    ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions, ImageSubSettings,
-    ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory, PageBox,
-    PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea, ResubsetOptions,
-    SignOptions, SignatureCheck, SignatureReport, TrimOptions, VerifyOptions,
-    apply_redact_annotations, attach_file, audit, bake, clear_signature, deduplicate,
-    embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments, poster,
-    read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
+    AuditReport, BakeOptions, ByteRangeCoverage, Collection, CollectionView, DeduplicateOptions,
+    EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions,
+    ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory,
+    PageBox, PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea,
+    ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck, SignatureReport, TrimOptions,
+    VerifyOptions, apply_redact_annotations, attach_file, audit, bake, clear_signature,
+    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
+    poster, read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
     rewrite_images, set_collection, set_outline, sign_document, trim, verify,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::write::{
-    Garbage, StreamMode, WriteMode, WriteOptions, save as save_pdf, write as write_pdf,
+    Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions, save as save_pdf,
+    write as write_pdf,
 };
-use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, FileSpec, Graft, ObjRef, Object};
+use rupdf_pdf::syntax::{
+    Dict, Edit, EncryptionMethod, EncryptionSettings, File as PdfFile, FileSpec, Graft, ObjRef,
+    Object, Permissions,
+};
 use rupdf_pdf::writer::{OcrLayerOptions, OcrLine, OcrPage, OcrWord, add_ocr_layer_to_page};
 
 use crate::document::RupdfDocument;
@@ -363,6 +367,42 @@ pub unsafe extern "C" fn rupdf_pdf_move_page(
     }
 }
 
+/// Rearranges the pages of `pdf` according to the 0-based page index sequence `order[0..order_len]`.
+///
+/// Pages omitted from `order` are deleted; pages repeated in `order` are duplicated.
+///
+/// # Safety
+///
+/// `pdf` must be valid; `order` must point to `order_len` valid `usize` indices when `order_len > 0`;
+/// `out_err` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_pdf_rearrange_pages(
+    pdf: *mut RupdfPdf,
+    order: *const usize,
+    order_len: usize,
+    out_err: *mut *mut RupdfError,
+) -> RupdfErrorCode {
+    // SAFETY: contracts validated below.
+    unsafe {
+        ffi_try_code(out_err, || {
+            let p = require_mut(pdf, "pdf")?;
+            let indices = if order_len == 0 {
+                &[][..]
+            } else {
+                if order.is_null() {
+                    return Err(FfiError::null_ptr("order"));
+                }
+                // SAFETY: caller guarantees `order` points to `order_len` valid `usize` values.
+                std::slice::from_raw_parts(order, order_len)
+            };
+            let mut edit = p.history.begin();
+            edit.rearrange_pages(indices)?;
+            p.history.push("rearrange pages", edit.commit());
+            Ok(())
+        })
+    }
+}
+
 /// Appends every page of `src` onto the end of `dst`, deduplicating shared objects.
 ///
 /// # Safety
@@ -538,6 +578,280 @@ pub unsafe extern "C" fn rupdf_pdf_save_to_path(
             Ok(())
         })
     }
+}
+
+/// Serializes `pdf` to a freshly allocated byte buffer using comma-separated `options`.
+///
+/// Supported options include `incremental`, `snapshot`, `compress`/`deflate`, `decompress`,
+/// `compress-fonts`, `compress-images`, `pretty`, `ascii`, `linear`/`linearize`, `clean`/
+/// `deterministic`, `use-objstms`/`object-streams`, `garbage=0..4`, `decrypt`,
+/// `encrypt=none|keep|rc4-40|rc4-128|aes-128|aes-256|aes-256-gcm`, `user-password=...`,
+/// `owner-password=...`, `permissions=<int>`, and `plain-metadata`. Unrecognized options return
+/// [`RupdfErrorCode::InvalidArgument`]. Caller frees `out_data` with [`crate::rupdf_bytes_free`].
+///
+/// # Safety
+///
+/// `pdf`, `out_data`, and `out_len` must be valid; `options` and `out_err` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_pdf_save_to_bytes_with_options(
+    pdf: *const RupdfPdf,
+    options: *const c_char,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+    out_err: *mut *mut RupdfError,
+) -> RupdfErrorCode {
+    // SAFETY: contracts validated below.
+    unsafe {
+        ffi_try_code(out_err, || {
+            let p = require_ref(pdf, "pdf")?;
+            if out_data.is_null() {
+                return Err(FfiError::null_ptr("out_data"));
+            }
+            if out_len.is_null() {
+                return Err(FfiError::null_ptr("out_len"));
+            }
+            let raw_opts = opt_cstr_to_str(options, "options")?.unwrap_or("");
+            let opts = parse_save_options(raw_opts)?;
+            let bytes = write_pdf(p.history.current(), &opts)?;
+            let (raw, len) = bytes_into_raw(bytes);
+            // SAFETY: checked non-null.
+            *out_data = raw;
+            *out_len = len;
+            Ok(())
+        })
+    }
+}
+
+/// Atomically saves `pdf` to `path` using comma-separated `options` (including encryption,
+/// passwords, permissions, and `decrypt`), returning [`RupdfErrorCode::InvalidArgument`] on any
+/// unrecognized option.
+///
+/// # Safety
+///
+/// `pdf` and `path` must be valid; `options` and `out_err` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_pdf_save_with_options(
+    pdf: *const RupdfPdf,
+    path: *const c_char,
+    options: *const c_char,
+    out_err: *mut *mut RupdfError,
+) -> RupdfErrorCode {
+    // SAFETY: contracts validated below.
+    unsafe {
+        ffi_try_code(out_err, || {
+            let p = require_ref(pdf, "pdf")?;
+            let path = cstr_to_str(path, "path")?;
+            let raw_opts = opt_cstr_to_str(options, "options")?.unwrap_or("");
+            let opts = parse_save_options(raw_opts)?;
+            save_pdf(p.history.current(), path, &opts)?;
+            Ok(())
+        })
+    }
+}
+
+fn parse_bool_opt(key: &str, value: &str) -> Result<bool, FfiError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(true),
+        "no" | "false" | "0" | "off" => Ok(false),
+        other => Err(FfiError::invalid_arg(format!(
+            "invalid boolean value {other:?} for PDF save option {key:?}"
+        ))),
+    }
+}
+
+fn parse_permissions_int(value: &str) -> Result<Permissions, FfiError> {
+    let trimmed = value.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+            .map(|n| n as i32)
+            .map_err(|_| ())
+    } else {
+        trimmed.parse::<i32>().map_err(|_| ())
+    };
+    parsed
+        .map(Permissions::from_entry)
+        .map_err(|()| FfiError::invalid_arg(format!("invalid permissions integer {trimmed:?}")))
+}
+
+fn parse_save_options(raw: &str) -> Result<WriteOptions, FfiError> {
+    let mut opts = WriteOptions::default();
+    let mut encrypt_mode: Option<Option<EncryptionMethod>> = None;
+    let mut keep_encryption = false;
+    let mut decrypt_requested = false;
+    let mut user_password: Option<String> = None;
+    let mut owner_password: Option<String> = None;
+    let mut permissions: Option<Permissions> = None;
+    let mut plain_metadata: Option<bool> = None;
+
+    for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (key_raw, val_opt) = match token.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v)),
+            None => (token, None),
+        };
+        let key = key_raw.to_ascii_lowercase();
+        let val = val_opt.unwrap_or("yes");
+        match key.as_str() {
+            "incremental" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.mode = WriteMode::Incremental;
+                }
+            }
+            "snapshot" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.mode = WriteMode::Snapshot;
+                }
+            }
+            "compress" | "deflate" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.streams = StreamMode::Compress;
+                    opts.compression = Compression::Flate(6);
+                } else {
+                    opts.streams = StreamMode::Keep;
+                }
+            }
+            "compress-fonts" | "deflate-fonts" => {
+                opts.compress_fonts = Some(parse_bool_opt(&key, val)?);
+            }
+            "compress-images" | "deflate-images" => {
+                opts.compress_images = Some(parse_bool_opt(&key, val)?);
+            }
+            "decompress" | "expand" => {
+                if parse_bool_opt(&key, val)? {
+                    opts.streams = StreamMode::Decompress;
+                } else {
+                    opts.streams = StreamMode::Keep;
+                }
+            }
+            "pretty" => opts.pretty = parse_bool_opt(&key, val)?,
+            "ascii" => opts.ascii = parse_bool_opt(&key, val)?,
+            "linear" | "linearize" => opts.linearize = parse_bool_opt(&key, val)?,
+            "clean" | "deterministic" => opts.deterministic = parse_bool_opt(&key, val)?,
+            "use-objstms" | "object-streams" => opts.object_streams = parse_bool_opt(&key, val)?,
+            "garbage" => {
+                opts.garbage = match val.trim().to_ascii_lowercase().as_str() {
+                    "0" | "no" | "false" | "none" => Garbage::None,
+                    "1" | "yes" | "true" | "unused" => Garbage::Unused,
+                    "2" | "compact" => Garbage::Compact,
+                    "3" | "deduplicate" => Garbage::MergeDuplicates,
+                    "4" | "streams" => Garbage::MergeStreams,
+                    other => {
+                        return Err(FfiError::invalid_arg(format!(
+                            "invalid garbage level {other:?}; expected 0..=4"
+                        )));
+                    }
+                };
+            }
+            "decrypt" => {
+                if parse_bool_opt(&key, val)? {
+                    decrypt_requested = true;
+                }
+            }
+            "encrypt" => {
+                let algo = val_opt.ok_or_else(|| {
+                    FfiError::invalid_arg(
+                        "encrypt option requires a value (none, keep, rc4-40, rc4-128, aes-128, aes-256, aes-256-gcm)",
+                    )
+                })?;
+                match algo.trim().to_ascii_lowercase().as_str() {
+                    "none" | "no" | "false" | "off" => {
+                        encrypt_mode = Some(None);
+                        keep_encryption = false;
+                    }
+                    "keep" => {
+                        encrypt_mode = None;
+                        keep_encryption = true;
+                    }
+                    "rc4-40" => encrypt_mode = Some(Some(EncryptionMethod::Rc4Bits40)),
+                    "rc4-128" => encrypt_mode = Some(Some(EncryptionMethod::Rc4Bits128)),
+                    "aes-128" => encrypt_mode = Some(Some(EncryptionMethod::Aes128)),
+                    "aes-256" => encrypt_mode = Some(Some(EncryptionMethod::Aes256)),
+                    "aes-256-gcm" => encrypt_mode = Some(Some(EncryptionMethod::Aes256Gcm)),
+                    other => {
+                        return Err(FfiError::invalid_arg(format!(
+                            "unknown PDF encryption algorithm {other:?}; expected none, rc4-40, rc4-128, aes-128, aes-256, or aes-256-gcm"
+                        )));
+                    }
+                }
+            }
+            "user-password" => {
+                let pw = val_opt.ok_or_else(|| {
+                    FfiError::invalid_arg(
+                        "user-password option requires '=' (e.g. user-password=secret)",
+                    )
+                })?;
+                user_password = Some(pw.to_owned());
+            }
+            "owner-password" => {
+                let pw = val_opt.ok_or_else(|| {
+                    FfiError::invalid_arg(
+                        "owner-password option requires '=' (e.g. owner-password=secret)",
+                    )
+                })?;
+                owner_password = Some(pw.to_owned());
+            }
+            "permissions" => {
+                let raw_perm = val_opt.ok_or_else(|| {
+                    FfiError::invalid_arg("permissions option requires an integer value")
+                })?;
+                permissions = Some(parse_permissions_int(raw_perm)?);
+            }
+            "plain-metadata" => {
+                plain_metadata = Some(parse_bool_opt(&key, val)?);
+            }
+            unknown => {
+                return Err(FfiError::invalid_arg(format!(
+                    "unrecognized PDF save option {unknown:?}"
+                )));
+            }
+        }
+    }
+
+    let has_enc_params = user_password.is_some()
+        || owner_password.is_some()
+        || permissions.is_some()
+        || plain_metadata.is_some();
+
+    if decrypt_requested {
+        if matches!(encrypt_mode, Some(Some(_))) || has_enc_params {
+            return Err(FfiError::invalid_arg(
+                "cannot combine decrypt with encrypt, password, or permissions options",
+            ));
+        }
+        opts.encryption = EncryptionChange::Remove;
+    } else if let Some(None) = encrypt_mode {
+        if has_enc_params {
+            return Err(FfiError::invalid_arg(
+                "cannot combine encrypt=none with password or permissions options",
+            ));
+        }
+        opts.encryption = EncryptionChange::Remove;
+    } else if let Some(Some(method)) = encrypt_mode {
+        opts.encryption = EncryptionChange::Set(EncryptionSettings {
+            method,
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: plain_metadata.unwrap_or(false),
+        });
+    } else if has_enc_params {
+        if keep_encryption {
+            return Err(FfiError::invalid_arg(
+                "cannot combine encrypt=keep with password or permissions options",
+            ));
+        }
+        opts.encryption = EncryptionChange::Set(EncryptionSettings {
+            method: EncryptionMethod::Aes256,
+            user_password: user_password.unwrap_or_default(),
+            owner_password: owner_password.unwrap_or_default(),
+            permissions: permissions.unwrap_or(Permissions::ALL),
+            plain_metadata: plain_metadata.unwrap_or(false),
+        });
+    }
+
+    Ok(opts)
 }
 
 fn build_write_options(incremental: bool, garbage: u8, compress: bool) -> WriteOptions {
@@ -1773,7 +2087,44 @@ pub unsafe extern "C" fn rupdf_signature_report_count(
     })
 }
 
-/// Returns `true` when signature `index` passed both digest verification and cryptographic check.
+struct SignatureFlags {
+    signature_valid: bool,
+    crypto_valid: bool,
+    chain_trusted: bool,
+    intact: bool,
+    is_valid: bool,
+}
+
+fn evaluate_signature_flags(rep: &SignatureReport) -> SignatureFlags {
+    let signature_valid = rep.signature_check == SignatureCheck::Valid;
+    let crypto_valid = rep.digest_matches && signature_valid;
+    let coverage_ok = matches!(
+        rep.coverage,
+        ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
+    );
+    let has_disallowed_changes =
+        rep.later_changes.has_changes && !rep.later_changes.allowed_by_locks;
+    let intact = coverage_ok && !has_disallowed_changes;
+    let chain_trusted = rep.chain.as_ref().is_some_and(|chain| {
+        chain.leads_to_supplied_root()
+            && !chain
+                .revocation
+                .iter()
+                .any(|rev| matches!(rev, RevocationStatus::Revoked { .. }))
+    });
+    let is_valid = crypto_valid && chain_trusted && intact;
+    SignatureFlags {
+        signature_valid,
+        crypto_valid,
+        chain_trusted,
+        intact,
+        is_valid,
+    }
+}
+
+/// Returns `true` ONLY when signature `index` passed digest verification, cryptographic signature
+/// verification, certificate chain trust against supplied roots, byte-range coverage, and had no
+/// disallowed post-signing changes.
 ///
 /// # Safety
 ///
@@ -1787,7 +2138,64 @@ pub unsafe extern "C" fn rupdf_signature_report_is_valid(
         // SAFETY: checked via `as_ref`.
         unsafe { report.as_ref() }
             .and_then(|r| r.reports.get(index))
-            .is_some_and(|s| s.digest_matches && s.signature_check == SignatureCheck::Valid)
+            .is_some_and(|s| evaluate_signature_flags(s).is_valid)
+    })
+}
+
+/// Returns `true` when signature `index` passed digest and cryptographic signature verification
+/// (independent of certificate trust or post-signing changes).
+///
+/// # Safety
+///
+/// `report` must be `NULL` or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_signature_report_crypto_valid(
+    report: *const RupdfSignatureReport,
+    index: usize,
+) -> bool {
+    ffi_catch(false, || {
+        // SAFETY: checked via `as_ref`.
+        unsafe { report.as_ref() }
+            .and_then(|r| r.reports.get(index))
+            .is_some_and(|s| evaluate_signature_flags(s).crypto_valid)
+    })
+}
+
+/// Returns `true` when signature `index`'s certificate chain leads cleanly to a caller-supplied
+/// trust anchor root without revocation or validation problems.
+///
+/// # Safety
+///
+/// `report` must be `NULL` or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_signature_report_chain_trusted(
+    report: *const RupdfSignatureReport,
+    index: usize,
+) -> bool {
+    ffi_catch(false, || {
+        // SAFETY: checked via `as_ref`.
+        unsafe { report.as_ref() }
+            .and_then(|r| r.reports.get(index))
+            .is_some_and(|s| evaluate_signature_flags(s).chain_trusted)
+    })
+}
+
+/// Returns `true` when signature `index`'s byte range covers the signed revision cleanly and no
+/// disallowed changes were appended after signing.
+///
+/// # Safety
+///
+/// `report` must be `NULL` or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_signature_report_intact(
+    report: *const RupdfSignatureReport,
+    index: usize,
+) -> bool {
+    ffi_catch(false, || {
+        // SAFETY: checked via `as_ref`.
+        unsafe { report.as_ref() }
+            .and_then(|r| r.reports.get(index))
+            .is_some_and(|s| evaluate_signature_flags(s).intact)
     })
 }
 
@@ -1879,6 +2287,18 @@ fn json_escape(s: &str) -> String {
 
 fn json_opt_str(opt: Option<&str>) -> String {
     opt.map_or_else(|| "null".to_owned(), json_escape)
+}
+
+fn json_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_escape(item));
+    }
+    out.push(']');
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -2212,19 +2632,23 @@ pub unsafe extern "C" fn rupdf_pdf_verify_signatures_json(
                 if i > 0 {
                     json.push(',');
                 }
-                let sig_valid = rep.signature_check == SignatureCheck::Valid;
-                let is_valid = rep.digest_matches && sig_valid;
+                let flags = evaluate_signature_flags(rep);
                 json.push_str(&format!(
-                    "{{\"field_name\":{},\"subfilter\":{},\"signer_name\":{},\"reason\":{},\"location\":{},\"digest_matches\":{},\"signature_valid\":{},\"is_valid\":{},\"has_later_changes\":{}}}",
+                    "{{\"field_name\":{},\"subfilter\":{},\"signer_name\":{},\"reason\":{},\"location\":{},\"digest_matches\":{},\"signature_valid\":{},\"crypto_valid\":{},\"chain_trusted\":{},\"intact\":{},\"is_valid\":{},\"has_later_changes\":{},\"disallowed_changes\":{},\"warnings\":{}}}",
                     json_escape(&rep.field_name),
                     json_escape(&rep.subfilter),
                     json_opt_str(rep.signer_name.as_deref()),
                     json_opt_str(rep.reason.as_deref()),
                     json_opt_str(rep.location.as_deref()),
                     rep.digest_matches,
-                    sig_valid,
-                    is_valid,
+                    flags.signature_valid,
+                    flags.crypto_valid,
+                    flags.chain_trusted,
+                    flags.intact,
+                    flags.is_valid,
                     rep.later_changes.has_changes,
+                    json_str_array(&rep.later_changes.disallowed_reasons),
+                    json_str_array(&rep.warnings),
                 ));
             }
             json.push(']');

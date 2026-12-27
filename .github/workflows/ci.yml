@@ -59,17 +59,21 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - name: Install ARM64 cross-linker and Linux desktop libraries
+      - name: Install ARM64 cross-linker, QEMU user emulator, and Linux desktop libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu \
+            gcc-aarch64-linux-gnu qemu-user \
             pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev
-      - name: Cross-check Linux ARM64 (C-31)
+      - name: Cross-check and run Linux ARM64 tests under QEMU (C-31)
         run: |
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo check --workspace --exclude rupdf-viewer --target aarch64-unknown-linux-gnu
+          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 \
+            cargo test -p rupdf-core --test geometry_props --target aarch64-unknown-linux-gnu
       - name: Check single-feature-off matrix (C-32)
         run: |
           cargo check -p rupdf-core --no-default-features --all-targets
@@ -235,10 +239,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Install mutool, qpdf, and poppler-utils
+      - name: Install mutool, qpdf, poppler-utils, and Noto fallback fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mupdf-tools qpdf poppler-utils
+          sudo apt-get install -y --no-install-recommends \
+            mupdf-tools qpdf poppler-utils fonts-noto-cjk fonts-noto-core
       - name: Cache external public test corpus
         uses: actions/cache@v4
         with:
@@ -265,7 +270,7 @@ jobs:
       - name: Run live differential parity and qpdf structural validation
         run: target/release/rupdf-parity ci-report --dpi 150 --out-dir target/parity
       - name: Run CI performance benchmarks (C-30)
-        run: target/release/rupdf-parity ci-bench --out-dir target/parity
+        run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 2.0
       - name: Validate PDF/A-2b output with veraPDF (WRT-05)
         run: |
           set -euo pipefail
@@ -296,18 +301,57 @@ jobs:
           EOF
           java -jar "$INSTALLER_JAR" /tmp/verapdf-auto-install.xml
           /tmp/verapdf/verapdf --version
-          cat << 'EOF' > target/parity/sample_src.txt
+          python3 -c '
+          import struct, zlib
+          w, h = 32, 32
+          rows = bytearray()
+          for y in range(h):
+              rows.append(0)
+              for x in range(w):
+                  rows.extend(((x * 8) & 0xFF, (y * 8) & 0xFF, ((x + y) * 4) & 0xFF))
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+          ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+          with open("target/parity/sample_img.png", "wb") as f:
+              f.write(png)
+          '
+          FONT_TTF=$(find /usr/share/fonts/truetype -name 'NotoSans-Regular.ttf' -o -name 'DejaVuSans.ttf' | head -n 1 || true)
+          if [ -z "$FONT_TTF" ]; then
+            FONT_TTF="Helvetica"
+          fi
+          cat << EOF > target/parity/sample_src.txt
           %%MediaBox 0 0 612 792
+          %%Font F1 ${FONT_TTF}
+          %%Image Im1 sample_img.png
           0.15 0.35 0.65 rg
           72 600 468 120 re f
           0.1 0.1 0.1 RG
           2 w
           72 560 m 540 560 l S
+          0 0 0 rg
+          BT /F1 14 Tf 72 740 Td (RuPDF PDF/A-2b Verification) Tj ET
+          q 120 0 0 80 72 440 cm /Im1 Do Q
           EOF
           target/release/rupdf create -o target/parity/sample_src.pdf target/parity/sample_src.txt
           target/release/rupdf pdfa --level pdfa-2b --title "RuPDF CI PDF/A-2b Sample" --lang en-US \
             -o target/parity/sample_pdfa2b.pdf target/parity/sample_src.pdf
           /tmp/verapdf/verapdf --flavour 2b --format text target/parity/sample_pdfa2b.pdf
+      - name: Verify digital signature interoperability with pdfsig (C-17)
+        run: |
+          set -euo pipefail
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout /tmp/ci-sign.key -out /tmp/ci-sign.crt \
+            -days 1 -subj "/CN=RuPDF CI Test Signer"
+          openssl pkcs12 -export \
+            -inkey /tmp/ci-sign.key -in /tmp/ci-sign.crt \
+            -out /tmp/ci-sign.p12 -passout pass:ci-test-pass
+          target/release/rupdf sign -s /tmp/ci-sign.p12 -P ci-test-pass \
+            -o target/parity/sample_signed.pdf target/parity/sample_src.pdf
+          SIG_OUT=$(pdfsig -nocert target/parity/sample_signed.pdf)
+          echo "$SIG_OUT"
+          echo "$SIG_OUT" | grep -Fq "Signature Validation: Signature is Valid."
+          rm -f /tmp/ci-sign.key /tmp/ci-sign.crt /tmp/ci-sign.p12
       - name: Publish differential parity summary
         if: always()
         run: |

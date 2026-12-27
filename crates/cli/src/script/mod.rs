@@ -50,6 +50,10 @@ pub struct ScriptConfig {
     pub script_args: Vec<String>,
     /// Optional base directory for resolving relative paths inside scripts.
     pub base_dir: Option<PathBuf>,
+    /// Additional font search directories loaded into the script font library.
+    pub font_dirs: Vec<PathBuf>,
+    /// Additional `CMap` search directories used when opening documents from scripts.
+    pub cmap_dirs: Vec<PathBuf>,
 }
 
 impl Default for ScriptConfig {
@@ -62,6 +66,8 @@ impl Default for ScriptConfig {
             limits,
             script_args: Vec::new(),
             base_dir: None,
+            font_dirs: Vec::new(),
+            cmap_dirs: Vec::new(),
         }
     }
 }
@@ -91,7 +97,7 @@ impl ScriptHost for CliScriptHost {
 
     fn console(&self, action: ConsoleAction<'_>) -> Result<(), ScriptError> {
         if let ConsoleAction::Print(text) = action {
-            self.state.borrow_mut().stdout.push_str(text);
+            self.state.borrow_mut().write_stdout(text);
         }
         Ok(())
     }
@@ -180,7 +186,7 @@ pub fn run_script_capturing_stdout(
     let handle = match thread::Builder::new()
         .name("rupdf-js".to_owned())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_script_on_thread(&script_name, &script_source, config))
+        .spawn(move || run_script_on_thread(&script_name, &script_source, config, None))
     {
         Ok(h) => h,
         Err(err) => {
@@ -202,6 +208,45 @@ pub fn run_script_capturing_stdout(
     }
 }
 
+/// Executes a `JavaScript` script while streaming each `print()` / `console.log()` chunk to
+/// `on_chunk` immediately before the script exits.
+pub(crate) fn run_script_streaming<F>(
+    name: &str,
+    source: &str,
+    config: ScriptConfig,
+    mut on_chunk: F,
+) -> CliResult<ScriptOutcome>
+where
+    F: FnMut(&str) -> CliResult<()>,
+{
+    let script_name = name.to_owned();
+    let script_source = source.to_owned();
+    let (tx, rx) = mpsc::channel::<String>();
+
+    let handle = thread::Builder::new()
+        .name("rupdf-js".to_owned())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run_script_on_thread(&script_name, &script_source, config, Some(tx)))
+        .map_err(|err| CliError::runtime(format!("failed to spawn JavaScript thread: {err}")))?;
+
+    let mut stream_err: Option<CliError> = None;
+    for chunk in rx {
+        if stream_err.is_none()
+            && let Err(err) = on_chunk(&chunk)
+        {
+            stream_err = Some(err);
+        }
+    }
+
+    let (_, result) = handle
+        .join()
+        .map_err(|_| CliError::runtime("JavaScript execution thread panicked"))?;
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    result
+}
+
 /// Evaluates a sequence of interactive REPL lines inside a single persistent `JavaScript` runtime.
 ///
 /// # Errors
@@ -213,7 +258,7 @@ pub fn run_repl_lines(lines: &[&str], config: ScriptConfig) -> CliResult<ScriptO
         .name("rupdf-js-repl".to_owned())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let (mut runtime, state) = init_runtime(config).map_err(|(_, e)| e)?;
+            let (mut runtime, state) = init_runtime(config, None).map_err(|(_, e)| e)?;
             let mut last_value = JsonValue::Null;
             for (idx, line) in owned_lines.iter().enumerate() {
                 if line.trim().is_empty() {
@@ -294,7 +339,7 @@ pub(crate) fn run_interactive_repl(
         .name("rupdf-js-repl".to_owned())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
-            let (mut runtime, state) = match init_runtime(config) {
+            let (mut runtime, state) = match init_runtime(config, None) {
                 Ok(pair) => pair,
                 Err((partial, err)) => {
                     let _ = rep_tx.send(ReplReply::InitError(partial, err));
@@ -487,8 +532,18 @@ pub(crate) fn run_interactive_repl(
     Ok(u8::try_from(exit_code).unwrap_or(1))
 }
 
-fn init_runtime(config: ScriptConfig) -> Result<(Runtime, SharedScriptState), (String, CliError)> {
-    let state = ScriptState::new(config.file_access, config.base_dir, config.limits);
+fn init_runtime(
+    config: ScriptConfig,
+    stdout_tx: Option<mpsc::Sender<String>>,
+) -> Result<(Runtime, SharedScriptState), (String, CliError)> {
+    let state = ScriptState::new(
+        config.file_access,
+        config.base_dir,
+        config.limits,
+        &config.font_dirs,
+        config.cmap_dirs,
+        stdout_tx,
+    );
     let host = CliScriptHost {
         state: Rc::clone(&state),
     };
@@ -520,8 +575,9 @@ fn run_script_on_thread(
     name: &str,
     source: &str,
     config: ScriptConfig,
+    stdout_tx: Option<mpsc::Sender<String>>,
 ) -> (String, CliResult<ScriptOutcome>) {
-    let (mut runtime, state) = match init_runtime(config) {
+    let (mut runtime, state) = match init_runtime(config, stdout_tx) {
         Ok(pair) => pair,
         Err((partial, err)) => return (partial, Err(err)),
     };
@@ -590,7 +646,7 @@ fn install_globals_and_namespace(
                 line.push_str(&val_to_string(scope, a)?);
             }
             line.push('\n');
-            print_state.borrow_mut().stdout.push_str(&line);
+            print_state.borrow_mut().write_stdout(&line);
             Ok(Value::Undefined)
         })?;
 
@@ -794,7 +850,7 @@ fn install_globals_and_namespace(
                 line.push_str(&val_to_string(scope, a)?);
             }
             line.push('\n');
-            log_state.borrow_mut().stdout.push_str(&line);
+            log_state.borrow_mut().write_stdout(&line);
             Ok(Value::Undefined)
         })?;
         let log_fn = scope.get(&console, "log")?;

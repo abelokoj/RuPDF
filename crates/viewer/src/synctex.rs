@@ -7,6 +7,8 @@
 //! streams and RFC 1952 gzip-compressed `.synctex.gz` files in pure Rust.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use rupdf::codec::{CodecError, Filter, Predictor, decode as codec_decode};
 use rupdf_core::{Point, Rect};
@@ -105,6 +107,31 @@ pub struct SyncTeXIndex {
 }
 
 impl SyncTeXIndex {
+    /// Returns candidate sidecar paths (`<stem>.synctex.gz`, `<stem>.synctex`) adjacent to
+    /// `pdf_path`.
+    #[must_use]
+    pub fn candidate_paths(pdf_path: &Path) -> [PathBuf; 2] {
+        [
+            pdf_path.with_extension("synctex.gz"),
+            pdf_path.with_extension("synctex"),
+        ]
+    }
+
+    /// Automatically searches for and parses `<stem>.synctex.gz` or `<stem>.synctex` next to
+    /// `pdf_path`, returning `None` if neither file exists or parsing fails.
+    #[must_use]
+    pub fn load_for_pdf(pdf_path: &Path) -> Option<Self> {
+        for candidate in Self::candidate_paths(pdf_path) {
+            if candidate.is_file()
+                && let Ok(bytes) = fs::read(&candidate)
+                && let Ok(index) = Self::parse(&bytes)
+            {
+                return Some(index);
+            }
+        }
+        None
+    }
+
     /// Parses a plain `.synctex` or gzip-compressed `.synctex.gz` byte slice into a searchable
     /// [`SyncTeXIndex`].
     ///

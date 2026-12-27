@@ -258,7 +258,11 @@ pub(super) fn decode_12bit(
 
         match marker {
             0xc0 | 0xc1 => {
-                let (parsed_specs, hm, vm) = parse_sof_12bit(body, width, height, options.limit)?;
+                if !specs.is_empty() {
+                    return Err(CodecError::Corrupt("multiple JPEG SOF headers"));
+                }
+                let (parsed_specs, hm, vm) =
+                    parse_sof_12bit(body, width, height, markers.components.len(), options.limit)?;
                 h_max = hm;
                 v_max = vm;
                 planes = parsed_specs
@@ -344,16 +348,22 @@ fn parse_sof_12bit(
     body: &[u8],
     width: usize,
     height: usize,
+    expected_components: usize,
     limit: usize,
 ) -> Result<(Vec<ComponentSpec>, usize, usize), CodecError> {
-    let Some(&[precision, _, _, _, _, count, ref rest @ ..]) = body.get(..) else {
+    let Some(&[precision, h_hi, h_lo, w_hi, w_lo, count, ref rest @ ..]) = body.get(..) else {
         return Err(CodecError::Corrupt("JPEG SOF header"));
     };
     if precision != 12 {
         return Err(CodecError::Unsupported("JPEG sample precision"));
     }
+    let sof_height = usize::from(u16::from_be_bytes([h_hi, h_lo]));
+    let sof_width = usize::from(u16::from_be_bytes([w_hi, w_lo]));
+    if sof_width != width || (sof_height != 0 && sof_height != height) {
+        return Err(CodecError::Corrupt("JPEG SOF dimensions mismatch"));
+    }
     let count = usize::from(count);
-    if !(1..=4).contains(&count) || rest.len() < count * 3 {
+    if count != expected_components || !(1..=4).contains(&count) || rest.len() < count * 3 {
         return Err(CodecError::Corrupt("JPEG SOF components"));
     }
     let (entries, _) = rest[..count * 3].as_chunks::<3>();
@@ -834,5 +844,53 @@ fn compose_12bit_output(
                 dst.copy_from_slice(&scale_12_to_16(s12).to_be_bytes());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_12bit_gray_jpeg(extra_after_scan: &[u8]) -> Vec<u8> {
+        let mut out = vec![0xff, 0xd8];
+        // DQT table 0 (8-bit precision, all 1s).
+        out.extend([0xff, 0xdb, 0x00, 0x43, 0x00]);
+        out.extend([1_u8; 64]);
+        // SOF1: 12-bit, 8x8, 1 component.
+        out.extend([0xff, 0xc1, 0x00, 0x0b, 12, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        // DHT DC table 0: code `0` -> symbol 0.
+        out.extend([0xff, 0xc4, 0x00, 0x14, 0x00, 1]);
+        out.extend([0_u8; 15]);
+        out.push(0x00);
+        // DHT AC table 0: code `0` -> symbol 0 (EOB).
+        out.extend([0xff, 0xc4, 0x00, 0x14, 0x10, 1]);
+        out.extend([0_u8; 15]);
+        out.push(0x00);
+        // SOS: 1 component.
+        out.extend([0xff, 0xda, 0x00, 0x08, 1, 1, 0x00, 0, 63, 0]);
+        // 1 block: DC=0 (bit 0), AC=EOB (bit 0), padded with 1s.
+        out.push(0x3f);
+        out.extend_from_slice(extra_after_scan);
+        out.extend([0xff, 0xd9]);
+        out
+    }
+
+    #[test]
+    fn rejects_second_sof_header_after_scan_without_panicking() {
+        let valid = minimal_12bit_gray_jpeg(&[]);
+        let decoded = super::super::decode(&valid, &DecodeOptions::default())
+            .expect("valid 1-component 12-bit JPEG decodes");
+        assert_eq!((decoded.image.width, decoded.image.height), (8, 8));
+        assert_eq!(decoded.image.bits_per_component, 16);
+
+        // Second SOF1 claiming 4 components after a 1-component scan (N-61).
+        let second_sof = [
+            0xff, 0xc1, 0x00, 0x14, 12, 0, 8, 0, 8, 4, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0, 4, 0x11,
+            0,
+        ];
+        let hostile = minimal_12bit_gray_jpeg(&second_sof);
+        let err = super::super::decode(&hostile, &DecodeOptions::default())
+            .expect_err("second SOF header must be rejected");
+        assert!(matches!(err, CodecError::Corrupt(_)));
     }
 }

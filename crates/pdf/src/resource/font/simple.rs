@@ -168,6 +168,7 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             stated => best_text([
                 stated,
                 encoding.unicode(code),
+                name.and_then(glyph_name_to_unicode_lenient),
                 BaseEncoding::WinAnsi
                     .unicode(code)
                     .filter(|_| (0x20..0x7f).contains(&code) && (code == b' ' || stream.is_some())),

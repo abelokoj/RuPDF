@@ -1,14 +1,13 @@
 //! `rupdf info` -- report document metadata, page boxes, fonts, images, shadings, patterns, and
 //! `XObject`s.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use rupdf::{Document, MetadataKey, OpenOptions};
 use rupdf_core::CancelToken;
-use rupdf_pdf::content::page_usage;
 use rupdf_pdf::protect::{InvoiceInfo, read_collection, read_invoice};
 use rupdf_pdf::syntax::write::{WriteOptions, save};
-use rupdf_pdf::syntax::{Dict, File, Object};
+use rupdf_pdf::syntax::{Dict, File};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -152,13 +151,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             })?,
             None => 72.0,
         };
-        let coverages = compute_ink_report(
-            pdf.file(),
-            pdf.loader(),
-            &selected,
-            ink_dpi,
-            &CancelToken::new(),
-        )?;
+        let coverages = compute_ink_report(pdf, &selected, ink_dpi, &CancelToken::new())?;
         if !any_section {
             write_ink_report(io, &coverages, json_mode)?;
             return Ok(());
@@ -175,12 +168,21 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut shadings_list: Vec<Value> = Vec::new();
     let mut xobjects_list: Vec<Value> = Vec::new();
     let mut seen_fonts: BTreeSet<String> = BTreeSet::new();
-    let mut seen_font_objs: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_font_objs: HashSet<u32> = HashSet::new();
     let mut seen_images: BTreeSet<String> = BTreeSet::new();
-    let mut seen_image_objs: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_image_objs: HashSet<u32> = HashSet::new();
     let mut seen_patterns: BTreeSet<String> = BTreeSet::new();
+    let mut seen_pattern_objs: HashSet<u32> = HashSet::new();
     let mut seen_shadings: BTreeSet<String> = BTreeSet::new();
+    let mut seen_shading_objs: HashSet<u32> = HashSet::new();
     let mut seen_xobjects: BTreeSet<String> = BTreeSet::new();
+    let mut seen_xobject_objs: HashSet<u32> = HashSet::new();
+    let mut seen_resources_objs: HashSet<u32> = HashSet::new();
+    let mut seen_font_dict_objs: HashSet<u32> = HashSet::new();
+    let mut seen_xobj_dict_objs: HashSet<u32> = HashSet::new();
+    let mut seen_pattern_dict_objs: HashSet<u32> = HashSet::new();
+    let mut seen_shading_dict_objs: HashSet<u32> = HashSet::new();
+    let mut visited_containers: HashSet<u32> = HashSet::new();
     let mut invoice_info: Option<InvoiceInfo> = None;
     let mut portfolio_json: Option<Value> = None;
 
@@ -200,7 +202,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 Err(_) => {}
             }
         }
-        let cancel = CancelToken::new();
+        let need_resources =
+            show_fonts || show_images || show_patterns || show_shadings || show_xobjects;
         for &idx in &selected {
             let page = file.page(idx)?;
             if show_media {
@@ -213,80 +216,46 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     "rotate": page.geometry(file).rotation(),
                 }));
             }
-            if (show_fonts || show_images)
-                && let Ok(usage) = page_usage(pdf.loader(), idx, &cancel)
-            {
-                if show_fonts {
-                    for f in &usage.fonts {
-                        let obj_num = f.object.as_reference().map(|r| r.number);
-                        if let Some(n) = obj_num {
-                            seen_font_objs.insert(n);
-                        }
-                        let key = format!("{}|{}", f.font.name(), f.is_embedded);
-                        if seen_fonts.insert(key) {
-                            fonts_list.push(json!({
-                                "page": idx + 1,
-                                "name": f.font.name(),
-                                "embedded": f.is_embedded,
-                                "glyphs_used": f.codes.len(),
-                                "object": obj_num,
-                            }));
-                        }
-                    }
+            if need_resources && let Some(res_obj) = page.attribute("Resources") {
+                if let Some(res_ref) = res_obj.as_reference()
+                    && !seen_resources_objs.insert(res_ref.number)
+                {
+                    continue;
                 }
-                if show_images {
-                    for img in &usage.images {
-                        let obj_num = img
-                            .object
-                            .as_ref()
-                            .and_then(Object::as_reference)
-                            .map(|r| r.number);
-                        if let Some(n) = obj_num {
-                            seen_image_objs.insert(n);
-                        }
-                        let key =
-                            format!("{:?}|{}x{}", obj_num, img.image.width(), img.image.height());
-                        if seen_images.insert(key) {
-                            images_list.push(json!({
-                                "page": idx + 1,
-                                "width": img.image.width(),
-                                "height": img.image.height(),
-                                "bpc": img.image.bits_per_component(),
-                                "object": obj_num,
-                            }));
-                        }
-                    }
+                let resolved_res = file.resolve(res_obj);
+                if let Some(res_dict) = resolved_res.as_dict() {
+                    let mut collector = RecursiveResourceCollector {
+                        file,
+                        page_num: idx + 1,
+                        show_fonts,
+                        show_images,
+                        show_patterns,
+                        show_shadings,
+                        show_xobjects,
+                        seen_fonts: &mut seen_fonts,
+                        seen_font_objs: &mut seen_font_objs,
+                        seen_images: &mut seen_images,
+                        seen_image_objs: &mut seen_image_objs,
+                        seen_patterns: &mut seen_patterns,
+                        seen_pattern_objs: &mut seen_pattern_objs,
+                        seen_shadings: &mut seen_shadings,
+                        seen_shading_objs: &mut seen_shading_objs,
+                        seen_xobjects: &mut seen_xobjects,
+                        seen_xobject_objs: &mut seen_xobject_objs,
+                        seen_resources_objs: &mut seen_resources_objs,
+                        seen_font_dict_objs: &mut seen_font_dict_objs,
+                        seen_xobj_dict_objs: &mut seen_xobj_dict_objs,
+                        seen_pattern_dict_objs: &mut seen_pattern_dict_objs,
+                        seen_shading_dict_objs: &mut seen_shading_dict_objs,
+                        visited_containers: &mut visited_containers,
+                        fonts_list: &mut fonts_list,
+                        images_list: &mut images_list,
+                        patterns_list: &mut patterns_list,
+                        shadings_list: &mut shadings_list,
+                        xobjects_list: &mut xobjects_list,
+                    };
+                    collector.walk_resources(res_dict, 0);
                 }
-            }
-            if show_fonts || show_images || show_patterns || show_shadings || show_xobjects {
-                let res = page
-                    .attribute("Resources")
-                    .map(|o| file.resolve(o))
-                    .and_then(|o| o.as_dict().cloned())
-                    .unwrap_or_default();
-                let mut visited_containers = BTreeSet::new();
-                let mut collector = RecursiveResourceCollector {
-                    file,
-                    page_num: idx + 1,
-                    show_fonts,
-                    show_images,
-                    show_patterns,
-                    show_shadings,
-                    show_xobjects,
-                    seen_fonts: &mut seen_fonts,
-                    seen_font_objs: &mut seen_font_objs,
-                    seen_images: &mut seen_images,
-                    seen_image_objs: &mut seen_image_objs,
-                    seen_patterns: &mut seen_patterns,
-                    seen_shadings: &mut seen_shadings,
-                    seen_xobjects: &mut seen_xobjects,
-                    fonts_list: &mut fonts_list,
-                    images_list: &mut images_list,
-                    patterns_list: &mut patterns_list,
-                    shadings_list: &mut shadings_list,
-                    xobjects_list: &mut xobjects_list,
-                };
-                collector.walk_resources(&res, &mut visited_containers);
             }
         }
     } else if show_media {
@@ -458,6 +427,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     Ok(())
 }
 
+const MAX_FORM_RESOURCE_DEPTH: usize = 16;
+
 struct RecursiveResourceCollector<'a> {
     file: &'a File,
     page_num: usize,
@@ -467,12 +438,21 @@ struct RecursiveResourceCollector<'a> {
     show_shadings: bool,
     show_xobjects: bool,
     seen_fonts: &'a mut BTreeSet<String>,
-    seen_font_objs: &'a mut BTreeSet<u32>,
+    seen_font_objs: &'a mut HashSet<u32>,
     seen_images: &'a mut BTreeSet<String>,
-    seen_image_objs: &'a mut BTreeSet<u32>,
+    seen_image_objs: &'a mut HashSet<u32>,
     seen_patterns: &'a mut BTreeSet<String>,
+    seen_pattern_objs: &'a mut HashSet<u32>,
     seen_shadings: &'a mut BTreeSet<String>,
+    seen_shading_objs: &'a mut HashSet<u32>,
     seen_xobjects: &'a mut BTreeSet<String>,
+    seen_xobject_objs: &'a mut HashSet<u32>,
+    seen_resources_objs: &'a mut HashSet<u32>,
+    seen_font_dict_objs: &'a mut HashSet<u32>,
+    seen_xobj_dict_objs: &'a mut HashSet<u32>,
+    seen_pattern_dict_objs: &'a mut HashSet<u32>,
+    seen_shading_dict_objs: &'a mut HashSet<u32>,
+    visited_containers: &'a mut HashSet<u32>,
     fonts_list: &'a mut Vec<Value>,
     images_list: &'a mut Vec<Value>,
     patterns_list: &'a mut Vec<Value>,
@@ -481,162 +461,215 @@ struct RecursiveResourceCollector<'a> {
 }
 
 impl RecursiveResourceCollector<'_> {
-    fn walk_resources(&mut self, resources: &Dict, visited: &mut BTreeSet<u32>) {
+    fn walk_resources(&mut self, resources: &Dict, depth: usize) {
+        if depth >= MAX_FORM_RESOURCE_DEPTH {
+            return;
+        }
+
         if self.show_fonts
-            && let Some(font_dict) = self.file.get(resources, "Font").as_dict()
+            && let Some(font_entry) = resources.get("Font")
+            && font_entry
+                .as_reference()
+                .is_none_or(|r| self.seen_font_dict_objs.insert(r.number))
         {
-            for (res_name, val) in font_dict.iter() {
-                let obj_num = val.as_reference().map(|r| r.number);
-                if let Some(n) = obj_num
-                    && self.seen_font_objs.contains(&n)
-                {
-                    continue;
-                }
-                let resolved = self.file.resolve(val);
-                let Some(fdict) = resolved.as_dict() else {
-                    continue;
-                };
-                let base_font = self.file.get(fdict, "BaseFont");
-                let fallback_name = self.file.get(fdict, "Name");
-                let font_name = base_font
-                    .as_name()
-                    .or_else(|| fallback_name.as_name())
-                    .map_or_else(
-                        || res_name.to_text().into_owned(),
-                        |n| n.to_text().into_owned(),
-                    );
-                let embedded = is_font_dict_embedded(self.file, fdict);
-                if let Some(n) = obj_num {
-                    self.seen_font_objs.insert(n);
-                }
-                let key = format!("{font_name}|{embedded}");
-                if self.seen_fonts.insert(key) {
-                    self.fonts_list.push(json!({
-                        "page": self.page_num,
-                        "name": font_name,
-                        "embedded": embedded,
-                        "glyphs_used": 0,
-                        "object": obj_num,
-                    }));
+            let resolved_font = self.file.resolve(font_entry);
+            if let Some(font_dict) = resolved_font.as_dict() {
+                for (res_name, val) in font_dict.iter() {
+                    let obj_num = val.as_reference().map(|r| r.number);
+                    if let Some(n) = obj_num
+                        && !self.seen_font_objs.insert(n)
+                    {
+                        continue;
+                    }
+                    let resolved = self.file.resolve(val);
+                    let Some(fdict) = resolved.as_dict() else {
+                        continue;
+                    };
+                    let base_font = self.file.get(fdict, "BaseFont");
+                    let fallback_name = self.file.get(fdict, "Name");
+                    let font_name = base_font
+                        .as_name()
+                        .or_else(|| fallback_name.as_name())
+                        .map_or_else(
+                            || res_name.to_text().into_owned(),
+                            |n| n.to_text().into_owned(),
+                        );
+                    let embedded = is_font_dict_embedded(self.file, fdict);
+                    let key = format!("{font_name}|{embedded}");
+                    if self.seen_fonts.insert(key) {
+                        self.fonts_list.push(json!({
+                            "page": self.page_num,
+                            "name": font_name,
+                            "embedded": embedded,
+                            "glyphs_used": 0,
+                            "object": obj_num,
+                        }));
+                    }
                 }
             }
         }
 
         if self.show_shadings
-            && let Some(sh_dict) = self.file.get(resources, "Shading").as_dict()
+            && let Some(sh_entry) = resources.get("Shading")
+            && sh_entry
+                .as_reference()
+                .is_none_or(|r| self.seen_shading_dict_objs.insert(r.number))
         {
-            for (name, val) in sh_dict.iter() {
-                let obj_num = val.as_reference().map(|r| r.number);
-                let key = format!("{}|{}|{:?}", self.page_num, name.to_text(), obj_num);
-                if !self.seen_shadings.insert(key) {
-                    continue;
-                }
-                let resolved = self.file.resolve(val);
-                let subtype = resolved.as_dict().and_then(|d| {
-                    self.file
-                        .get(d, "Subtype")
-                        .as_name()
-                        .map(|n| n.to_text().into_owned())
-                });
-                self.shadings_list.push(json!({
-                    "page": self.page_num,
-                    "name": name.to_text(),
-                    "object": obj_num,
-                    "subtype": subtype,
-                }));
-            }
-        }
-
-        if let Some(pat_dict) = self.file.get(resources, "Pattern").as_dict() {
-            for (name, val) in pat_dict.iter() {
-                let obj_num = val.as_reference().map(|r| r.number);
-                let resolved = self.file.resolve(val);
-                if self.show_patterns {
-                    let key = format!("{}|{}|{:?}", self.page_num, name.to_text(), obj_num);
-                    if self.seen_patterns.insert(key) {
-                        let subtype = resolved.as_dict().and_then(|d| {
-                            self.file
-                                .get(d, "Subtype")
-                                .as_name()
-                                .map(|n| n.to_text().into_owned())
-                        });
-                        self.patterns_list.push(json!({
-                            "page": self.page_num,
-                            "name": name.to_text(),
-                            "object": obj_num,
-                            "subtype": subtype,
-                        }));
+            let resolved_sh = self.file.resolve(sh_entry);
+            if let Some(sh_dict) = resolved_sh.as_dict() {
+                for (name, val) in sh_dict.iter() {
+                    let obj_num = val.as_reference().map(|r| r.number);
+                    if let Some(n) = obj_num
+                        && !self.seen_shading_objs.insert(n)
+                    {
+                        continue;
                     }
-                }
-                // Tiling patterns (PatternType 1) carry their own /Resources dictionary.
-                if let Some(pdict) = resolved.as_dict()
-                    && let Some(nested_res) = self.file.get(pdict, "Resources").as_dict()
-                {
-                    let can_enter = obj_num.is_none_or(|n| visited.insert(n));
-                    if can_enter {
-                        self.walk_resources(nested_res, visited);
+                    let key = format!("{}|{:?}", name.to_text(), obj_num);
+                    if !self.seen_shadings.insert(key) {
+                        continue;
                     }
+                    let resolved = self.file.resolve(val);
+                    let subtype = resolved.as_dict().and_then(|d| {
+                        self.file
+                            .get(d, "Subtype")
+                            .as_name()
+                            .map(|n| n.to_text().into_owned())
+                    });
+                    self.shadings_list.push(json!({
+                        "page": self.page_num,
+                        "name": name.to_text(),
+                        "object": obj_num,
+                        "subtype": subtype,
+                    }));
                 }
             }
         }
 
-        if let Some(xobj_dict) = self.file.get(resources, "XObject").as_dict() {
-            for (name, val) in xobj_dict.iter() {
-                let obj_num = val.as_reference().map(|r| r.number);
-                let resolved = self.file.resolve(val);
-                let subtype = resolved.as_dict().and_then(|d| {
-                    self.file
-                        .get(d, "Subtype")
-                        .as_name()
-                        .map(|n| n.to_text().into_owned())
-                });
-                if self.show_xobjects {
-                    let key = format!("{}|{}|{:?}", self.page_num, name.to_text(), obj_num);
-                    if self.seen_xobjects.insert(key) {
-                        self.xobjects_list.push(json!({
-                            "page": self.page_num,
-                            "name": name.to_text(),
-                            "object": obj_num,
-                            "subtype": subtype,
-                        }));
+        if let Some(pat_entry) = resources.get("Pattern")
+            && pat_entry
+                .as_reference()
+                .is_none_or(|r| self.seen_pattern_dict_objs.insert(r.number))
+        {
+            let resolved_pat = self.file.resolve(pat_entry);
+            if let Some(pat_dict) = resolved_pat.as_dict() {
+                for (name, val) in pat_dict.iter() {
+                    let obj_num = val.as_reference().map(|r| r.number);
+                    if let Some(n) = obj_num
+                        && !self.seen_pattern_objs.insert(n)
+                    {
+                        continue;
                     }
-                }
-                if self.show_images
-                    && subtype.as_deref() == Some("Image")
-                    && let Some(idict) = resolved.as_dict()
-                {
-                    let already = obj_num.is_some_and(|n| self.seen_image_objs.contains(&n));
-                    if !already {
-                        let w = self.file.get(idict, "Width").as_int().unwrap_or(0);
-                        let h = self.file.get(idict, "Height").as_int().unwrap_or(0);
-                        let is_mask = self.file.get(idict, "ImageMask").as_bool() == Some(true);
-                        let bpc = self
-                            .file
-                            .get(idict, "BitsPerComponent")
-                            .as_int()
-                            .unwrap_or(if is_mask { 1 } else { 8 });
-                        if let Some(n) = obj_num {
-                            self.seen_image_objs.insert(n);
-                        }
-                        let key = format!("{obj_num:?}|{w}x{h}");
-                        if self.seen_images.insert(key) {
-                            self.images_list.push(json!({
+                    let resolved = self.file.resolve(val);
+                    if self.show_patterns {
+                        let key = format!("{}|{:?}", name.to_text(), obj_num);
+                        if self.seen_patterns.insert(key) {
+                            let subtype = resolved.as_dict().and_then(|d| {
+                                self.file
+                                    .get(d, "Subtype")
+                                    .as_name()
+                                    .map(|n| n.to_text().into_owned())
+                            });
+                            self.patterns_list.push(json!({
                                 "page": self.page_num,
-                                "width": w,
-                                "height": h,
-                                "bpc": bpc,
+                                "name": name.to_text(),
                                 "object": obj_num,
+                                "subtype": subtype,
                             }));
                         }
                     }
+                    // Tiling patterns (PatternType 1) carry their own /Resources dictionary.
+                    if let Some(pdict) = resolved.as_dict()
+                        && let Some(nested_entry) = pdict.get("Resources")
+                        && nested_entry
+                            .as_reference()
+                            .is_none_or(|r| self.seen_resources_objs.insert(r.number))
+                    {
+                        let resolved_nested = self.file.resolve(nested_entry);
+                        if let Some(nested_res) = resolved_nested.as_dict() {
+                            let can_enter =
+                                obj_num.is_none_or(|n| self.visited_containers.insert(n));
+                            if can_enter {
+                                self.walk_resources(nested_res, depth + 1);
+                            }
+                        }
+                    }
                 }
-                if subtype.as_deref() == Some("Form")
-                    && let Some(fdict) = resolved.as_dict()
-                    && let Some(nested_res) = self.file.get(fdict, "Resources").as_dict()
-                {
-                    let can_enter = obj_num.is_none_or(|n| visited.insert(n));
-                    if can_enter {
-                        self.walk_resources(nested_res, visited);
+            }
+        }
+
+        if let Some(xobj_entry) = resources.get("XObject")
+            && xobj_entry
+                .as_reference()
+                .is_none_or(|r| self.seen_xobj_dict_objs.insert(r.number))
+        {
+            let resolved_xobj = self.file.resolve(xobj_entry);
+            if let Some(xobj_dict) = resolved_xobj.as_dict() {
+                for (name, val) in xobj_dict.iter() {
+                    let obj_num = val.as_reference().map(|r| r.number);
+                    if let Some(n) = obj_num
+                        && !self.seen_xobject_objs.insert(n)
+                    {
+                        continue;
+                    }
+                    let resolved = self.file.resolve(val);
+                    let subtype = resolved.as_dict().and_then(|d| {
+                        self.file
+                            .get(d, "Subtype")
+                            .as_name()
+                            .map(|n| n.to_text().into_owned())
+                    });
+                    if self.show_xobjects {
+                        let key = format!("{}|{:?}", name.to_text(), obj_num);
+                        if self.seen_xobjects.insert(key) {
+                            self.xobjects_list.push(json!({
+                                "page": self.page_num,
+                                "name": name.to_text(),
+                                "object": obj_num,
+                                "subtype": subtype,
+                            }));
+                        }
+                    }
+                    if self.show_images
+                        && subtype.as_deref() == Some("Image")
+                        && let Some(idict) = resolved.as_dict()
+                    {
+                        let already = obj_num.is_some_and(|n| !self.seen_image_objs.insert(n));
+                        if !already {
+                            let w = self.file.get(idict, "Width").as_int().unwrap_or(0);
+                            let h = self.file.get(idict, "Height").as_int().unwrap_or(0);
+                            let is_mask = self.file.get(idict, "ImageMask").as_bool() == Some(true);
+                            let bpc = self
+                                .file
+                                .get(idict, "BitsPerComponent")
+                                .as_int()
+                                .unwrap_or(if is_mask { 1 } else { 8 });
+                            let key = format!("{obj_num:?}|{w}x{h}");
+                            if self.seen_images.insert(key) {
+                                self.images_list.push(json!({
+                                    "page": self.page_num,
+                                    "width": w,
+                                    "height": h,
+                                    "bpc": bpc,
+                                    "object": obj_num,
+                                }));
+                            }
+                        }
+                    }
+                    if subtype.as_deref() == Some("Form")
+                        && let Some(fdict) = resolved.as_dict()
+                        && let Some(nested_entry) = fdict.get("Resources")
+                        && nested_entry
+                            .as_reference()
+                            .is_none_or(|r| self.seen_resources_objs.insert(r.number))
+                    {
+                        let resolved_nested = self.file.resolve(nested_entry);
+                        if let Some(nested_res) = resolved_nested.as_dict() {
+                            let can_enter =
+                                obj_num.is_none_or(|n| self.visited_containers.insert(n));
+                            if can_enter {
+                                self.walk_resources(nested_res, depth + 1);
+                            }
+                        }
                     }
                 }
             }

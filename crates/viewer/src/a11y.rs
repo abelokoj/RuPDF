@@ -785,9 +785,9 @@ impl AccessibilityTreeBuilder {
             ModalDialog::ConfirmExternalUri { .. } => "Confirm External Link",
             ModalDialog::ConfirmRemoteFile { .. } => "Confirm Open Remote File",
             ModalDialog::ConfirmLaunch { .. } => "Confirm Launch Application",
-            ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. } => {
-                "Unsaved Changes"
-            }
+            ModalDialog::ConfirmCloseTab { .. }
+            | ModalDialog::ConfirmReloadTab { .. }
+            | ModalDialog::ConfirmQuitUnsaved { .. } => "Unsaved Changes",
             ModalDialog::JsConsentPrompt => "Enable Document JavaScript",
             ModalDialog::Pkcs12PasswordPrompt { .. } => "Certificate Password Required",
         };
@@ -795,7 +795,9 @@ impl AccessibilityTreeBuilder {
 
         if matches!(
             modal,
-            ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. }
+            ModalDialog::ConfirmCloseTab { .. }
+                | ModalDialog::ConfirmReloadTab { .. }
+                | ModalDialog::ConfirmQuitUnsaved { .. }
         ) {
             let save_id = self.alloc();
             let mut save_btn = Node::new(Role::DefaultButton);
@@ -812,7 +814,9 @@ impl AccessibilityTreeBuilder {
         ok_btn.set_label(
             if matches!(
                 modal,
-                ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. }
+                ModalDialog::ConfirmCloseTab { .. }
+                    | ModalDialog::ConfirmReloadTab { .. }
+                    | ModalDialog::ConfirmQuitUnsaved { .. }
             ) {
                 "Discard"
             } else {

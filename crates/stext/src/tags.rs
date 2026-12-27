@@ -10,6 +10,8 @@ use crate::{StructureElement, StructureId, TextRole};
 
 /// Elements nested deeper than this count as their ancestor at this depth.
 const MAX_DEPTH: usize = 128;
+/// Maximum row/column span accepted from tagged table cell attributes.
+pub(crate) const MAX_TAGGED_SPAN: usize = 256;
 
 /// Returns the public name of a node, or `None` for 0.
 pub(crate) fn structure_id(node: u32) -> Option<StructureId> {
@@ -20,6 +22,8 @@ pub(crate) fn structure_id(node: u32) -> Option<StructureId> {
 #[derive(Debug, Default)]
 pub(crate) struct TagTree {
     elements: Vec<StructureElement>,
+    /// Optional `(row_span, col_span)` hints parsed only for `TableHeader` / `TableData` nodes.
+    spans: Vec<(Option<usize>, Option<usize>)>,
     depths: Vec<usize>,
     /// Finds an element that is opened again.
     known: HashMap<(u32, u32, Arc<str>), u32>,
@@ -42,6 +46,14 @@ impl TagTree {
             self.open.push(parent);
             return;
         }
+        let (clean_name, span_hints) = if matches!(
+            role,
+            Some(StructureRole::TableHeader | StructureRole::TableData)
+        ) {
+            strip_table_cell_span_suffix(name)
+        } else {
+            (Arc::clone(name), (None, None))
+        };
         let key = (parent, index, Arc::clone(name));
         if let Some(&node) = self.known.get(&key) {
             self.open.push(node);
@@ -54,9 +66,10 @@ impl TagTree {
         self.elements.push(StructureElement {
             parent: structure_id(parent),
             role,
-            name: Arc::clone(name),
+            name: clean_name,
             index,
         });
+        self.spans.push(span_hints);
         self.depths.push(depth);
         self.known.insert(key, node);
         self.open.push(node);
@@ -67,7 +80,7 @@ impl TagTree {
     }
 
     pub(crate) fn finish(self) -> Tags {
-        Tags::new(self.elements)
+        Tags::new(self.elements, self.spans)
     }
 }
 
@@ -75,12 +88,14 @@ impl TagTree {
 #[derive(Debug, Default)]
 pub(crate) struct Tags {
     elements: Vec<StructureElement>,
+    /// Parsed `(row_span, col_span)` hints aligned with `elements`.
+    spans: Vec<(Option<usize>, Option<usize>)>,
     /// Position of each node in logical order; node 0 comes first.
     ranks: Vec<u32>,
 }
 
 impl Tags {
-    fn new(elements: Vec<StructureElement>) -> Self {
+    fn new(elements: Vec<StructureElement>, spans: Vec<(Option<usize>, Option<usize>)>) -> Self {
         // Children always come after their parents, so nothing here can loop.
         let mut children: Vec<Vec<u32>> = vec![Vec::new(); elements.len() + 1];
         for (node, element) in (1_u32..).zip(&elements) {
@@ -106,7 +121,11 @@ impl Tags {
                 open.extend(siblings.iter().rev());
             }
         }
-        Self { elements, ranks }
+        Self {
+            elements,
+            spans,
+            ranks,
+        }
     }
 
     pub(crate) fn element(&self, node: u32) -> Option<&StructureElement> {
@@ -208,7 +227,11 @@ impl Tags {
                 cell_node = Some(id);
                 is_header = element.role == Some(StructureRole::TableHeader)
                     || element.name.as_ref() == "TH";
-                let (rs, cs) = parse_span_hints(&element.name);
+                let (rs, cs) = self
+                    .spans
+                    .get((id as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or((None, None));
                 row_span_hint = rs;
                 col_span_hint = cs;
             } else if row_node.is_none() && is_table_row_element(element) {
@@ -259,24 +282,43 @@ fn is_table_cell_element(element: &StructureElement) -> bool {
     ) || matches!(element.name.as_ref(), "TH" | "TD" | "TableCell")
 }
 
-/// Parses optional `rowspan=N` / `colspan=N` hints when encoded in a custom tag name.
-fn parse_span_hints(name: &str) -> (Option<usize>, Option<usize>) {
+/// Strips trailing `;RowSpan=R` and `;ColSpan=C` metadata suffixes attached to `TableHeader` /
+/// `TableData` structure names and returns `(clean_name, (row_span, col_span))` clamped to
+/// `1..=MAX_TAGGED_SPAN`.
+fn strip_table_cell_span_suffix(name: &Arc<str>) -> (Arc<str>, (Option<usize>, Option<usize>)) {
+    let mut base: &str = name;
     let mut row_span = None;
     let mut col_span = None;
-    for part in name.split([':', ';', ',', ' ']) {
-        if let Some(val) = part
-            .strip_prefix("rowspan=")
-            .or_else(|| part.strip_prefix("RowSpan="))
+
+    loop {
+        let Some((prefix, tail)) = base.rsplit_once(';') else {
+            break;
+        };
+        if let Some(val) = tail.strip_prefix("RowSpan=")
+            && let Ok(parsed) = val.parse::<usize>()
         {
-            row_span = val.parse::<usize>().ok().filter(|&n| n >= 1);
-        } else if let Some(val) = part
-            .strip_prefix("colspan=")
-            .or_else(|| part.strip_prefix("ColSpan="))
+            if parsed >= 1 {
+                row_span = Some(parsed.clamp(1, MAX_TAGGED_SPAN));
+            }
+            base = prefix;
+        } else if let Some(val) = tail.strip_prefix("ColSpan=")
+            && let Ok(parsed) = val.parse::<usize>()
         {
-            col_span = val.parse::<usize>().ok().filter(|&n| n >= 1);
+            if parsed >= 1 {
+                col_span = Some(parsed.clamp(1, MAX_TAGGED_SPAN));
+            }
+            base = prefix;
+        } else {
+            break;
         }
     }
-    (row_span, col_span)
+
+    let clean = if base.len() == name.len() {
+        Arc::clone(name)
+    } else {
+        Arc::from(base)
+    };
+    (clean, (row_span, col_span))
 }
 
 /// Elements that are parts of a line.
@@ -355,5 +397,43 @@ mod tests {
             tree.begin(None, &Arc::from("X"), 0);
         }
         assert_eq!(tree.finish().elements.len(), MAX_DEPTH);
+    }
+
+    #[test]
+    fn table_cell_span_suffix_is_parsed_clamped_and_stripped_only_for_table_cells() {
+        let mut tree = TagTree::default();
+        let table = open(&mut tree, StructureRole::Table, 0);
+        let row = open(&mut tree, StructureRole::TableRow, 0);
+        tree.begin(
+            Some(StructureRole::TableData),
+            &Arc::from("TD;RowSpan=999999;ColSpan=3"),
+            0,
+        );
+        let cell = tree.current();
+        tree.end();
+        tree.end();
+        tree.end();
+
+        // Non-cell role must keep its full name and not produce span hints.
+        tree.begin(
+            Some(StructureRole::Paragraph),
+            &Arc::from("P;RowSpan=2;ColSpan=9999"),
+            1,
+        );
+        let para = tree.current();
+        tree.end();
+
+        let tags = tree.finish();
+        assert_eq!(tags.element(cell).map(|e| e.name.as_ref()), Some("TD"));
+        assert_eq!(
+            tags.element(para).map(|e| e.name.as_ref()),
+            Some("P;RowSpan=2;ColSpan=9999")
+        );
+        let path = tags.table_cell_path(cell).expect("table cell path");
+        assert_eq!(path.table_node, table);
+        assert_eq!(path.row_node, Some(row));
+        assert_eq!(path.cell_node, cell);
+        assert_eq!(path.row_span_hint, Some(MAX_TAGGED_SPAN));
+        assert_eq!(path.col_span_hint, Some(3));
     }
 }

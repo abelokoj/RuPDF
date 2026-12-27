@@ -3,6 +3,7 @@
 //! `multifill` (`E-30`), `RAG` chunks and `hOCR`/`ALTO`/`TSV`/`exact-HTML` export (`E-34`, `E-35`,
 //! `E-42`, `E-45`), debug layout overlay rendering (`E-37`), and clip rectangle parsing (`E-38`).
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,11 +132,56 @@ const ALL_SUBCOMMANDS: &[(&str, &str)] = &[
         "debug-layout",
         "Render visual debug overlay of blocks, lines, words, and table cells",
     ),
+    (
+        "edit",
+        "Edit page objects, replace/insert text/HTML/images, autolink, OCG layers, embed fonts",
+    ),
+    (
+        "template",
+        "Render Mustache-style HTML or DOCX templates from JSON data",
+    ),
+    (
+        "pdfx",
+        "Prepare and validate PDF/X-1a, PDF/X-3, or PDF/X-4 prepress output",
+    ),
+    (
+        "intel",
+        "Run document intelligence: layout, chart-to-table, key-value, MathML",
+    ),
+    ("xfa", "List, export datasets XML from, or render XFA forms"),
 ];
 
 // =========================================================================
 // E-29: JSON Job Runner & Shell Completions
 // =========================================================================
+
+/// Maximum nesting depth allowed for recursive `rupdf job` invocations.
+const MAX_JOB_DEPTH: usize = 8;
+
+thread_local! {
+    static JOB_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct JobDepthGuard;
+
+impl JobDepthGuard {
+    fn enter() -> CliResult<Self> {
+        let current = JOB_DEPTH.with(Cell::get);
+        if current >= MAX_JOB_DEPTH {
+            return Err(CliError::runtime(format!(
+                "maximum nested job depth ({MAX_JOB_DEPTH}) exceeded"
+            )));
+        }
+        JOB_DEPTH.with(|d| d.set(current + 1));
+        Ok(Self)
+    }
+}
+
+impl Drop for JobDepthGuard {
+    fn drop(&mut self) {
+        JOB_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
 
 /// Executes a batch pipeline of `rupdf` CLI commands declared in a JSON job file at `job_path`
 /// (`E-29`).
@@ -147,8 +193,10 @@ const ALL_SUBCOMMANDS: &[(&str, &str)] = &[
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] if the job file cannot be read or its JSON schema is invalid.
+/// Returns [`CliError`] if the job file cannot be read, its JSON schema is invalid, or recursive
+/// job nesting exceeds [`MAX_JOB_DEPTH`].
 pub(crate) fn run_job_json(job_path: &str, io: &mut RunIo<'_>) -> CliResult<u8> {
+    let _depth_guard = JobDepthGuard::enter()?;
     let raw = fs::read_to_string(job_path)
         .map_err(|err| CliError::runtime(format!("cannot read job file {job_path:?}: {err}")))?;
     let root: Value = serde_json::from_str(&raw)?;
@@ -204,8 +252,6 @@ pub(crate) fn run_job_json(job_path: &str, io: &mut RunIo<'_>) -> CliResult<u8> 
             let mut step_io = RunIo::new(&mut step_out, &mut step_err, io.program.clone());
             crate::run_cli_with_io(&argv, &mut step_io)
         };
-        let stdout_text = String::from_utf8_lossy(&step_out).into_owned();
-        let stderr_text = String::from_utf8_lossy(&step_err).into_owned();
 
         if code == EXIT_OK {
             succeeded += 1;
@@ -217,21 +263,23 @@ pub(crate) fn run_job_json(job_path: &str, io: &mut RunIo<'_>) -> CliResult<u8> 
         }
 
         if !io.global_json {
-            if !stdout_text.is_empty() {
-                io.stdout.write_all(stdout_text.as_bytes())?;
+            if !step_out.is_empty() {
+                io.stdout.write_all(&step_out)?;
             }
-            if !stderr_text.is_empty() {
-                io.stderr.write_all(stderr_text.as_bytes())?;
+            if !step_err.is_empty() {
+                io.stderr.write_all(&step_err)?;
             }
+        } else {
+            let stdout_text = String::from_utf8_lossy(&step_out).into_owned();
+            let stderr_text = String::from_utf8_lossy(&step_err).into_owned();
+            results.push(json!({
+                "name": name,
+                "argv": argv,
+                "exit_code": code,
+                "stdout": stdout_text,
+                "stderr": stderr_text,
+            }));
         }
-
-        results.push(json!({
-            "name": name,
-            "argv": argv,
-            "exit_code": code,
-            "stdout": stdout_text,
-            "stderr": stderr_text,
-        }));
 
         if code != EXIT_OK && !continue_on_error {
             break;

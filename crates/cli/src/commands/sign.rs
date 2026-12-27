@@ -10,10 +10,12 @@ use std::time::Duration;
 
 use rupdf_core::Rect;
 use rupdf_pdf::protect::{
-    ByteRangeCoverage, Certificate, CertificateChain, Certification, ExternalError, KeySigner,
-    SignOptions, SignatureCheck, SignatureLevel, SignatureReport, TimestampSource,
-    ValidationRequest, ValidationSource, VerifyOptions, VisibleAppearance, add_document_timestamp,
-    clear_signature, sign_document, verify,
+    AiaValidationSource, ByteRangeCoverage, Certificate, CertificateChain, Certification,
+    CommandSignerBackend, DigestAlgorithm, Ed25519CmsSigner, Ed25519Keypair, ExternalError,
+    ExternalSigner, HttpFetcher, KeySigner, SignOptions, SignatureAlgorithm, SignatureCheck,
+    SignatureLevel, SignatureReport, Signer, TimestampSource, ValidationRequest, ValidationSource,
+    VerifyOptions, VisibleAppearance, add_document_timestamp, clear_signature,
+    parse_trust_list_xml, sign_document, verify,
 };
 use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, replace_file, save, write as write_pdf};
 use rupdf_pdf::syntax::{Dict, Edit, File, Object, OpenOptions, Stream};
@@ -37,6 +39,16 @@ const SIGN_LONG: &[LongFlag] = &[
     LongFlag::value("tsa"),
     LongFlag::value("tsa-file"),
     LongFlag::value("ca"),
+    LongFlag::value("lotl"),
+    LongFlag::switch("aia"),
+    LongFlag::value("external-signer"),
+    LongFlag::value("external-arg"),
+    LongFlag::value("cert"),
+    LongFlag::value("key-id"),
+    LongFlag::value("algorithm"),
+    LongFlag::switch("ed25519"),
+    LongFlag::value("ed25519-seed"),
+    LongFlag::value("cn"),
     LongFlag::value("certify"),
     LongFlag::value("doc-password"),
     LongFlag::value("cert-password"),
@@ -124,6 +136,73 @@ impl TimestampSource for HttpTimestampSource {
         }
 
         normalize_rfc3161_timestamp_response(&body)
+    }
+}
+
+/// Pure-Rust `HTTP(S)` [`HttpFetcher`] backing [`AiaValidationSource`] for `--aia`.
+struct UreqHttpFetcher {
+    agent: ureq::Agent,
+}
+
+impl UreqHttpFetcher {
+    fn new() -> Self {
+        Self {
+            agent: build_pure_rust_http_agent(),
+        }
+    }
+}
+
+impl HttpFetcher for UreqHttpFetcher {
+    fn get(&self, url: &str) -> Result<Vec<u8>, ExternalError> {
+        check_http_scheme(url, "AIA")?;
+        let mut resp =
+            self.agent.get(url).call().map_err(|err| -> ExternalError {
+                format!("AIA GET {url:?} failed: {err}").into()
+            })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(format!("AIA GET {url:?} returned HTTP status {status}").into());
+        }
+        let mut body = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_HTTP_RESPONSE_BYTES + 1)
+            .read_to_end(&mut body)
+            .map_err(|err| -> ExternalError {
+                format!("failed reading AIA response from {url:?}: {err}").into()
+            })?;
+        if body.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!("AIA response from {url:?} exceeded 4 MiB limit").into());
+        }
+        Ok(body)
+    }
+
+    fn post(&self, url: &str, content_type: &str, body: &[u8]) -> Result<Vec<u8>, ExternalError> {
+        check_http_scheme(url, "OCSP")?;
+        let mut resp = self
+            .agent
+            .post(url)
+            .header("Content-Type", content_type)
+            .send(body)
+            .map_err(|err| -> ExternalError {
+                format!("OCSP POST {url:?} failed: {err}").into()
+            })?;
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(format!("OCSP POST {url:?} returned HTTP status {status}").into());
+        }
+        let mut reply = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(MAX_HTTP_RESPONSE_BYTES + 1)
+            .read_to_end(&mut reply)
+            .map_err(|err| -> ExternalError {
+                format!("failed reading OCSP response from {url:?}: {err}").into()
+            })?;
+        if reply.len() as u64 > MAX_HTTP_RESPONSE_BYTES {
+            return Err(format!("OCSP response from {url:?} exceeded 4 MiB limit").into());
+        }
+        Ok(reply)
     }
 }
 
@@ -455,10 +534,62 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     )?;
 
     if let Some(pfx_path) = parsed.value('s') {
-        return run_sign(
+        let pfx_bytes = fs::read(pfx_path).map_err(|err| {
+            CliError::runtime(format!("cannot read certificate {pfx_path:?}: {err}"))
+        })?;
+        let key_pw = parsed
+            .value('P')
+            .or_else(|| parsed.value('w'))
+            .or_else(|| parsed.long_value("cert-password"))
+            .unwrap_or("");
+        let signer = KeySigner::from_pkcs12(&pfx_bytes, key_pw)?;
+        return run_sign_with_signer(
             &file,
             input_path,
-            pfx_path,
+            &signer,
+            "SHA-256",
+            &parsed,
+            doc_password,
+            json_mode,
+            io,
+        );
+    }
+    if let Some(ext_cmd) = parsed.long_value("external-signer") {
+        let certs = load_certs_from_flags(&parsed)?;
+        let alg = parse_signature_algorithm(parsed.long_value("algorithm"))?;
+        let key_id = parsed.long_value("key-id").unwrap_or("default");
+        let backend = CommandSignerBackend::new(ext_cmd)
+            .with_args(parsed.long_values("external-arg").to_vec());
+        let signer = ExternalSigner::new(backend, certs, alg, key_id)?;
+        return run_sign_with_signer(
+            &file,
+            input_path,
+            &signer,
+            alg.digest().pdf_name(),
+            &parsed,
+            doc_password,
+            json_mode,
+            io,
+        );
+    }
+    if parsed.has_long("ed25519") {
+        let seed = load_ed25519_seed(parsed.long_value("ed25519-seed"))?;
+        let keypair = Ed25519Keypair::from_seed(seed);
+        let signer = if !parsed.long_values("cert").is_empty() {
+            let certs = load_certs_from_flags(&parsed)?;
+            Ed25519CmsSigner::new(keypair, certs)?
+        } else {
+            let cn = parsed.long_value("cn").unwrap_or("RuPDF Ed25519 Signer");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1_700_000_000_i64, |d| d.as_secs() as i64);
+            Ed25519CmsSigner::self_signed(keypair, cn, now - 60, now + 365 * 86_400)?
+        };
+        return run_sign_with_signer(
+            &file,
+            input_path,
+            &signer,
+            "Ed25519",
             &parsed,
             doc_password,
             json_mode,
@@ -483,6 +614,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             verify_opts.roots.extend(certs);
         }
     }
+    for lotl_path in parsed.long_values("lotl") {
+        let lotl_bytes = fs::read(lotl_path).map_err(|err| {
+            CliError::runtime(format!("cannot read LOTL XML {lotl_path:?}: {err}"))
+        })?;
+        let trust_list = parse_trust_list_xml(&lotl_bytes)?;
+        verify_opts.roots.extend(trust_list.trusted_certificates());
+    }
     for crl_path in parsed
         .long_values("crl")
         .iter()
@@ -504,7 +642,32 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         verify_opts.extra_ocsps.push(raw_ocsp);
     }
 
-    let reports = verify(&file, &verify_opts)?;
+    let mut reports = verify(&file, &verify_opts)?;
+    if parsed.has_long("aia") && !reports.is_empty() {
+        let aia = AiaValidationSource::new(UreqHttpFetcher::new());
+        let mut fetched_any = false;
+        for rep in &reports {
+            if let Some(chain) = &rep.chain
+                && let Some(leaf) = chain.certificates.first()
+            {
+                let data = aia.collect_for_certificate(leaf);
+                if !data.issuer_certificates.is_empty()
+                    || !data.crls.is_empty()
+                    || !data.ocsp_responses.is_empty()
+                {
+                    verify_opts
+                        .extra_certificates
+                        .extend(data.issuer_certificates);
+                    verify_opts.extra_crls.extend(data.crls);
+                    verify_opts.extra_ocsps.extend(data.ocsp_responses);
+                    fetched_any = true;
+                }
+            }
+        }
+        if fetched_any {
+            reports = verify(&file, &verify_opts)?;
+        }
+    }
     let filtered: Vec<&SignatureReport> = if field_args.is_empty() {
         reports.iter().collect()
     } else {
@@ -679,24 +842,17 @@ fn run_clear(
     Ok(())
 }
 
-fn run_sign(
+#[allow(clippy::too_many_arguments)]
+fn run_sign_with_signer(
     file: &File,
     input_path: &str,
-    pfx_path: &str,
+    signer: &dyn Signer,
+    digest_label: &str,
     parsed: &ParsedArgs,
     doc_password: Option<String>,
     json_mode: bool,
     io: &mut RunIo<'_>,
 ) -> CliResult<()> {
-    let pfx_bytes = fs::read(pfx_path)
-        .map_err(|err| CliError::runtime(format!("cannot read certificate {pfx_path:?}: {err}")))?;
-    let key_pw = parsed
-        .value('P')
-        .or_else(|| parsed.value('w'))
-        .or_else(|| parsed.long_value("cert-password"))
-        .unwrap_or("");
-    let signer = KeySigner::from_pkcs12(&pfx_bytes, key_pw)?;
-
     let level = match parsed.long_value("level") {
         None => SignatureLevel::PadesBB,
         Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -785,7 +941,9 @@ fn run_sign(
         || !offline_crls.is_empty()
         || !offline_ocsps.is_empty();
     let allow_network = parsed.has_long("revocation") || is_lt_level;
-    let validation_source = enable_validation.then(|| {
+    let use_aia = parsed.has_long("aia");
+    let aia_source = use_aia.then(|| AiaValidationSource::new(UreqHttpFetcher::new()));
+    let validation_source = (!use_aia && enable_validation).then(|| {
         HttpValidationSource::new(
             allow_network,
             offline_ocsps.clone(),
@@ -819,7 +977,9 @@ fn run_sign(
     if let Some(ref tsa) = tsa_box {
         sign_opts.timestamps = Some(tsa.as_ref());
     }
-    if let Some(ref val_src) = validation_source {
+    if let Some(ref aia_src) = aia_source {
+        sign_opts.validation = Some(aia_src);
+    } else if let Some(ref val_src) = validation_source {
         sign_opts.validation = Some(val_src);
     }
     if let Some(vis) = parsed.long_value("visible") {
@@ -838,7 +998,7 @@ fn run_sign(
         });
     }
 
-    let mut signed = sign_document(file, &signer, &sign_opts)?;
+    let mut signed = sign_document(file, signer, &sign_opts)?;
     if is_lt_level && has_offline_revocation {
         signed = append_offline_dss_material(
             &signed,
@@ -865,11 +1025,95 @@ fn run_sign(
             "input": input_path,
             "output": output_path,
             "level": format!("{level:?}"),
-            "digest": "SHA-256",
+            "digest": digest_label,
             "bytes": signed.source().len(),
         }))?;
     }
     Ok(())
+}
+
+fn load_certs_from_flags(parsed: &ParsedArgs) -> CliResult<Vec<Certificate>> {
+    let paths = parsed.long_values("cert");
+    if paths.is_empty() {
+        return Err(CliError::usage(
+            "--external-signer requires at least one --cert <cert.pem|der>",
+        ));
+    }
+    let mut certs = Vec::new();
+    for path in paths {
+        let bytes = fs::read(path)
+            .map_err(|err| CliError::runtime(format!("cannot read certificate {path:?}: {err}")))?;
+        let pem = Certificate::all_from_pem(&bytes);
+        if pem.is_empty() {
+            certs.push(Certificate::from_bytes(&bytes)?);
+        } else {
+            certs.extend(pem);
+        }
+    }
+    Ok(certs)
+}
+
+fn parse_signature_algorithm(raw: Option<&str>) -> CliResult<SignatureAlgorithm> {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("rsa-sha256" | "rsa-pkcs1-sha256") => {
+            Ok(SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha256))
+        }
+        Some("rsa-sha384" | "rsa-pkcs1-sha384") => {
+            Ok(SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha384))
+        }
+        Some("rsa-sha512" | "rsa-pkcs1-sha512") => {
+            Ok(SignatureAlgorithm::RsaPkcs1(DigestAlgorithm::Sha512))
+        }
+        Some("rsa-pss-sha256") => Ok(SignatureAlgorithm::RsaPss(DigestAlgorithm::Sha256)),
+        Some("rsa-pss-sha384") => Ok(SignatureAlgorithm::RsaPss(DigestAlgorithm::Sha384)),
+        Some("rsa-pss-sha512") => Ok(SignatureAlgorithm::RsaPss(DigestAlgorithm::Sha512)),
+        Some("ecdsa-sha256") => Ok(SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256)),
+        Some("ecdsa-sha384") => Ok(SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha384)),
+        Some("ecdsa-sha512") => Ok(SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha512)),
+        Some(other) => Err(CliError::usage(format!(
+            "unknown --algorithm {other:?}; expected rsa-sha256, rsa-pss-sha256, or ecdsa-sha256"
+        ))),
+    }
+}
+
+fn load_ed25519_seed(raw: Option<&str>) -> CliResult<[u8; 32]> {
+    let Some(spec) = raw else {
+        let mut seed = [0_u8; 32];
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0_u128, |d| d.as_nanos());
+        let pid = u64::from(std::process::id());
+        let mut input = Vec::with_capacity(24);
+        input.extend_from_slice(&nanos.to_le_bytes());
+        input.extend_from_slice(&pid.to_le_bytes());
+        let digest = rupdf_codec::crypto::sha256(&input);
+        seed.copy_from_slice(&digest);
+        return Ok(seed);
+    };
+    let trimmed = spec.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut seed = [0_u8; 32];
+        for (idx, pair) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let s = str::from_utf8(pair)
+                .map_err(|_| CliError::usage("invalid hex in --ed25519-seed"))?;
+            seed[idx] = u8::from_str_radix(s, 16)
+                .map_err(|_| CliError::usage("invalid hex in --ed25519-seed"))?;
+        }
+        return Ok(seed);
+    }
+    let bytes = fs::read(trimmed).map_err(|err| {
+        CliError::runtime(format!(
+            "cannot read --ed25519-seed file {trimmed:?}: {err}"
+        ))
+    })?;
+    if bytes.len() == 32 {
+        let mut seed = [0_u8; 32];
+        seed.copy_from_slice(&bytes);
+        return Ok(seed);
+    }
+    Err(CliError::usage(
+        "--ed25519-seed must be 64 hex characters or a path to a 32-byte raw seed file",
+    ))
 }
 
 /// Ensures caller-supplied offline `--crl` and `--ocsp-response` streams are recorded in `/DSS`
@@ -1082,6 +1326,14 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --visible <spec>        Visible widget as '<page>:<x0>,<y0>,<x1>,<y1>'\n\
            --certify <1|2|3>       DocMDP certification level (1=none, 2=forms, 3=annots+forms)\n\
            --ca <roots.pem>        Trusted CA root certificate(s) for chain verification\n\
+           --lotl <trust.xml>      Trusted List / EU LOTL XML file for verification roots\n\
+           --aia                   Fetch RFC 5280 AIA issuer certs, OCSP, and CRLs over HTTP(S)\n\
+           --external-signer <cmd> External signing helper executable (requires --cert)\n\
+           --external-arg <arg>    Extra argument passed to --external-signer (repeatable)\n\
+           --cert <cert.pem|der>   Certificate chain for --external-signer or --ed25519\n\
+           --key-id <id>           Key identifier passed to --external-signer\n\
+           --algorithm <alg>       External signer algorithm (rsa-sha256, rsa-pss-sha256, ecdsa-sha256)\n\
+           --ed25519               Sign with PureEdDSA Ed25519 (optional --ed25519-seed, --cn)\n\
            --tsa <url>             Live HTTP(S) RFC 3161 Time-Stamp Authority URL\n\
            --tsa-file <tsr>        Offline DER RFC 3161 TimeStampResp or TimeStampToken file\n\
            --revocation            Fetch live OCSP/CRL/AIA validation data over HTTP(S) for LTV\n\

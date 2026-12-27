@@ -13,34 +13,39 @@ use rupdf_core::{CancelToken, Point, Quad, Rect};
 use rupdf_display::{Destination, Link, LinkTarget, MetadataKey};
 use rupdf_pdf::content::LayerState;
 use rupdf_pdf::interactive::{
-    ActionEffect, AnnotActionKind, AnnotationKind, FieldKind, FieldValue, Form, Interaction,
+    ActionEffect, AnnotActionKind, AnnotationKind, Color, FieldKind, FieldValue, Form, Interaction,
     InteractiveError, ScriptEngine, TabDirection, TabOrder, WritePolicy,
 };
 use rupdf_pdf::syntax::write::{WriteMode, WriteOptions};
 use rupdf_pdf::syntax::{File as PdfFile, ObjRef, Permissions};
 use rupdf_stext::{SearchDirection, SelectionMode, StextOptions, TextPage};
 
-use crate::accessibility_media::{MediaPanel, ReadAloudController, ViewerOcrController};
+use crate::accessibility_media::{
+    MediaPanel, OcrsViewerBackend, ReadAloudController, ReadAloudState, SpeechBackend,
+    SystemSpeechBackend, ViewerOcrController, ViewerOcrRegion,
+};
 use crate::actions::{
     Action, CursorKind, FullscreenState, PanelKind, PlatformCommand, PointerButton, PointerEvent,
 };
 use crate::canvas_tools::{
-    AltTextPanel, CanvasDraftCommit, CanvasToolState, MeasureTool, MeasureUnit,
+    AltTextPanel, CanvasDraftCommit, CanvasTool, CanvasToolState, MeasureTool, MeasureUnit,
+    PolygonClosure,
 };
 use crate::cli::{
     ColorFilterMode, DEFAULT_DPI, DocumentTarget, InitialZoomMode, OpenTarget, ViewerConfig,
 };
-use crate::color_mode::DisplayColorSettings;
+use crate::color_mode::{DisplayColorSettings, compute_page_crop_rect};
 use crate::error::ViewerError;
 use crate::gestures::{GestureEvent, GestureRecognizer, SwipeDirection, TouchPhase, TouchPoint};
 use crate::http::{HttpConfig, HttpProgress, HttpRangeSource, HttpTransport, UreqTransport};
 use crate::keymap::{KeyChord, KeyCode, KeyResolution, Keymap, PrefixState};
 use crate::panels::{
-    AnnotationSpec, AnnotationsPanel, ColorPanel, FormsPanel, JsConsentState, JsConsolePanel,
-    LayersPanel, OutlinePanel, RedactionPanel, SearchPanel, SignaturesPanel, SnapshotHistory,
-    ThumbnailPanel, page_rect_to_pdf_rect, pdf_rect_to_page_rect, with_disabled_script_engine,
+    AnnotationsPanel, ColorPanel, FormsPanel, JsConsentState, JsConsolePanel, LayersPanel,
+    OutlinePanel, RedactionPanel, SearchPanel, SignaturesPanel, SnapshotHistory, ThumbnailPanel,
+    page_rect_to_pdf_rect, pdf_rect_to_page_rect, with_disabled_script_engine,
 };
 use crate::print_job::{PrintJobConfig, PrintJobSummary, PrintSpooler, execute_print_job};
+use crate::synctex::{SyncTeXIndex, SyncTeXSourceLocation};
 use crate::tiles::{
     AsyncTileWorker, PreviewKey, RenderOutput, ThumbnailKey, TileCache, build_page_display_list,
     render_page_transition_frame, render_visible_tiles_sync, visible_tile_specs,
@@ -151,6 +156,13 @@ pub enum ModalDialog {
         /// Display title of the dirty tab.
         title: String,
     },
+    /// Confirmation prompt before reloading a tab containing unsaved PDF edits.
+    ConfirmReloadTab {
+        /// Identifier of the dirty tab requested to reload.
+        tab_id: TabId,
+        /// Display title of the dirty tab.
+        title: String,
+    },
     /// Confirmation prompt before quitting with unsaved PDF edits.
     ConfirmQuitUnsaved {
         /// Titles of tabs containing unsaved edits.
@@ -215,7 +227,17 @@ enum HttpWorkerEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingPostSave {
     CloseTab(TabId),
+    ReloadTab(TabId),
     Quit,
+}
+
+#[derive(Clone)]
+struct SpeechRunner(Arc<dyn SpeechBackend>);
+
+impl fmt::Debug for SpeechRunner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SpeechRunner(..)")
+    }
 }
 
 #[derive(Clone)]
@@ -305,6 +327,10 @@ pub struct DocumentTab {
     pub media: MediaPanel,
     /// Multi-touch gesture recognizer and pen-pressure stroke shaper (`E-79`).
     pub gestures: GestureRecognizer,
+    /// Auto-loaded `SyncTeX` bidirectional source-to-PDF index, if a sidecar `.synctex(.gz)` exists.
+    pub synctex: Option<SyncTeXIndex>,
+    /// Most recent `SyncTeX` inverse-search result triggered by `Ctrl+Click`.
+    pub last_synctex_location: Option<SyncTeXSourceLocation>,
     /// Whether hyperlink bounding boxes are highlighted (`L`).
     pub link_highlights: bool,
     /// Whether interactive form fields are highlighted (`F`).
@@ -401,6 +427,8 @@ impl DocumentTab {
             JsConsentState::DisabledDefault
         };
 
+        let synctex = source.local_path().and_then(SyncTeXIndex::load_for_pdf);
+
         let mut tab = Self {
             id,
             title,
@@ -432,6 +460,8 @@ impl DocumentTab {
             ocr: ViewerOcrController::new(),
             media: MediaPanel::new(),
             gestures: GestureRecognizer::new(),
+            synctex,
+            last_synctex_location: None,
             link_highlights: false,
             form_highlights: false,
             presentation_mode: false,
@@ -655,6 +685,11 @@ impl DocumentTab {
         };
         self.document = reopened;
         self.original_fixed = None;
+        self.synctex = self
+            .source
+            .local_path()
+            .and_then(SyncTeXIndex::load_for_pdf);
+        self.last_synctex_location = None;
         self.history = self.document.pdf_file().cloned().map(SnapshotHistory::new);
         self.viewport
             .set_page_sizes(collect_page_sizes(&self.document));
@@ -979,6 +1014,9 @@ impl DocumentTab {
         range: Range<u64>,
         cancel: &CancelToken,
     ) -> Result<bool, ViewerError> {
+        if self.is_dirty() {
+            return Ok(false);
+        }
         let Some(http_src) = self.source.http_source().cloned() else {
             return Ok(false);
         };
@@ -1066,10 +1104,45 @@ impl DocumentTab {
         self.transitions.start(from_frame, to_frame, presentation);
     }
 
+    /// Updates viewport per-page crop bounds from [`DisplayColorSettings::margin_auto_crop`].
+    pub fn refresh_margin_auto_crop(&mut self, cancel: &CancelToken) {
+        if !self.color.settings.margin_auto_crop.enabled {
+            self.viewport.clear_page_crops();
+            return;
+        }
+        let crop_cfg = self.color.settings.margin_auto_crop;
+        let layers = self.active_layers().cloned();
+        let pages: Vec<usize> = {
+            let mut list: Vec<usize> = self
+                .viewport
+                .visible_placements()
+                .into_iter()
+                .map(|p| p.page)
+                .collect();
+            let cur = self.viewport.current_page();
+            if self.viewport.page_count() > 0 && !list.contains(&cur) {
+                list.push(cur);
+            }
+            list
+        };
+        for page in pages {
+            if let Ok((list, raw_bounds)) =
+                build_page_display_list(&self.document, page, layers.as_ref(), cancel)
+            {
+                let cropped =
+                    compute_page_crop_rect(&self.document, &list, raw_bounds, crop_cfg, cancel);
+                self.viewport.set_page_crop(page, Some(cropped));
+            }
+        }
+    }
+
     /// Refreshes page-specific panels when the active page changes.
     pub fn on_page_changed(&mut self, cancel: &CancelToken) {
         let page = self.viewport.current_page();
         self.thumbnails.selected_page = page;
+        if self.color.settings.margin_auto_crop.enabled {
+            self.refresh_margin_auto_crop(cancel);
+        }
         if let Some(pdf_file) = self.document.pdf_file().cloned() {
             self.annotations.refresh(&pdf_file, page);
             self.media.refresh(&pdf_file, page);
@@ -1215,6 +1288,8 @@ pub struct ViewerApp {
     inflight_http_ranges: HashMap<TabId, CancelToken>,
     /// Deferred close/quit action awaiting completion of an OS Save-As dialog.
     pending_post_save: Option<PendingPostSave>,
+    /// Text-to-speech backend used by Read Aloud (`E-73`).
+    speech_backend: SpeechRunner,
 }
 
 impl ViewerApp {
@@ -1277,7 +1352,14 @@ impl ViewerApp {
             pending_http: Vec::new(),
             inflight_http_ranges: HashMap::new(),
             pending_post_save: None,
+            speech_backend: SpeechRunner(Arc::new(SystemSpeechBackend::new())),
         }
+    }
+
+    /// Overrides the Read Aloud [`SpeechBackend`] (e.g. with [`crate::MockSpeechBackend`] in
+    /// tests or a custom synthesizer).
+    pub fn set_speech_backend(&mut self, backend: Arc<dyn SpeechBackend>) {
+        self.speech_backend = SpeechRunner(backend);
     }
 
     /// Attaches an [`AsyncTileWorker`] so visible tiles, previews, and thumbnails render off the UI
@@ -1710,6 +1792,9 @@ impl ViewerApp {
         let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
             return;
         };
+        if tab.is_dirty() {
+            return;
+        }
         let Some(http_src) = tab.source.http_source().cloned() else {
             return;
         };
@@ -1920,6 +2005,29 @@ impl ViewerApp {
             return false;
         };
         self.force_close_tab(index)
+    }
+
+    fn force_reload_tab_by_id(&mut self, tab_id: TabId) -> Vec<PlatformCommand> {
+        let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return vec![PlatformCommand::RequestRedraw];
+        };
+        let res = self.tabs[index].reload();
+        match res {
+            Ok(()) => {
+                let title = self.tabs[index].title.clone();
+                self.announce(format!("Reloaded {title}"));
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Err(err) => {
+                self.announce(format!("Reload failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+        }
     }
 
     /// Returns the window title reflecting the active tab, page number, and unsaved marker.
@@ -2139,13 +2247,22 @@ impl ViewerApp {
                     if let Ok(updated_doc) = result
                         && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
                     {
-                        let sizes = collect_page_sizes(&updated_doc);
-                        tab.document = updated_doc;
-                        tab.viewport.set_page_sizes(sizes);
-                        let _ = tab.cache.bump_generation();
-                        if active_id == Some(tab_id) {
-                            should_reschedule = true;
-                            needs_redraw = true;
+                        if tab.is_dirty() {
+                            if active_id == Some(tab_id) {
+                                self.announce(
+                                    "Skipped progressive HTTP reload because tab has unsaved edits",
+                                );
+                                needs_redraw = true;
+                            }
+                        } else {
+                            let sizes = collect_page_sizes(&updated_doc);
+                            tab.document = updated_doc;
+                            tab.viewport.set_page_sizes(sizes);
+                            let _ = tab.cache.bump_generation();
+                            if active_id == Some(tab_id) {
+                                should_reschedule = true;
+                                needs_redraw = true;
+                            }
                         }
                     }
                 }
@@ -2252,6 +2369,26 @@ impl ViewerApp {
             .is_some_and(|tab| tab.search.input_focused)
         {
             return self.handle_search_key(chord);
+        }
+
+        // 2b. Inline annotation contents editor capture when active.
+        if self
+            .active_tab()
+            .is_some_and(|tab| tab.annotations.editing_contents.is_some())
+        {
+            match chord.key {
+                KeyCode::Escape => return self.cancel_edit_annotation_contents(),
+                KeyCode::Enter if !chord.modifiers.ctrl => {
+                    return self.commit_edit_annotation_contents();
+                }
+                KeyCode::Backspace => {
+                    if let Some(tab) = self.active_tab_mut() {
+                        tab.annotations.edit_contents_buf.pop();
+                    }
+                    return vec![PlatformCommand::RequestRedraw];
+                }
+                _ => return Vec::new(),
+            }
         }
 
         // 3. Active inline AcroForm TextSession capture.
@@ -2361,6 +2498,13 @@ impl ViewerApp {
         }
 
         if let Some(tab) = self.active_tab_mut()
+            && tab.annotations.editing_contents.is_some()
+        {
+            tab.annotations.edit_contents_buf.push_str(text);
+            return vec![PlatformCommand::RequestRedraw];
+        }
+
+        if let Some(tab) = self.active_tab_mut()
             && tab.forms.interaction.text_session().is_some()
         {
             if let Some(file) = tab.document.pdf_file().cloned() {
@@ -2427,6 +2571,7 @@ impl ViewerApp {
                     self.modal,
                     Some(
                         ModalDialog::ConfirmCloseTab { .. }
+                            | ModalDialog::ConfirmReloadTab { .. }
                             | ModalDialog::ConfirmQuitUnsaved { .. }
                     )
                 ) =>
@@ -2438,6 +2583,7 @@ impl ViewerApp {
                     self.modal,
                     Some(
                         ModalDialog::ConfirmCloseTab { .. }
+                            | ModalDialog::ConfirmReloadTab { .. }
                             | ModalDialog::ConfirmQuitUnsaved { .. }
                     )
                 ) =>
@@ -2527,18 +2673,42 @@ impl ViewerApp {
                 ]
             }
             ModalDialog::ConfirmRemoteFile { path } => {
-                self.announce(format!("Opening remote file: {path}"));
+                let raw = PathBuf::from(&path);
+                let resolved = if raw.is_absolute() {
+                    raw
+                } else if let Some(parent) = self
+                    .active_tab()
+                    .and_then(|t| t.source.local_path())
+                    .and_then(Path::parent)
+                {
+                    parent.join(&raw)
+                } else {
+                    raw
+                };
+                self.announce(format!("Opening remote file: {}", resolved.display()));
                 vec![
-                    PlatformCommand::OpenLocalFile(PathBuf::from(path)),
+                    PlatformCommand::OpenLocalFile(resolved),
                     PlatformCommand::RequestRedraw,
                 ]
             }
             ModalDialog::ConfirmLaunch { target } => {
-                self.announce(format!("Launching: {target}"));
-                vec![
-                    PlatformCommand::OpenExternalUri(target),
-                    PlatformCommand::RequestRedraw,
-                ]
+                let lower = target.to_ascii_lowercase();
+                let allowed_uri = lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mailto:");
+                if allowed_uri {
+                    self.announce(format!("Opening external URI: {target}"));
+                    vec![
+                        PlatformCommand::OpenExternalUri(target),
+                        PlatformCommand::RequestRedraw,
+                    ]
+                } else {
+                    self.announce("External application launch is disabled for security");
+                    vec![
+                        PlatformCommand::RefreshAccessibility,
+                        PlatformCommand::RequestRedraw,
+                    ]
+                }
             }
             ModalDialog::ConfirmCloseTab { tab_id, .. } => {
                 self.pending_post_save = None;
@@ -2548,6 +2718,10 @@ impl ViewerApp {
                     PlatformCommand::RefreshAccessibility,
                     PlatformCommand::RequestRedraw,
                 ]
+            }
+            ModalDialog::ConfirmReloadTab { tab_id, .. } => {
+                self.pending_post_save = None;
+                self.force_reload_tab_by_id(tab_id)
             }
             ModalDialog::ConfirmQuitUnsaved { .. } => {
                 self.pending_post_save = None;
@@ -2655,6 +2829,37 @@ impl ViewerApp {
                     ]
                 }
             }
+            ModalDialog::ConfirmReloadTab { tab_id, title } => {
+                let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+                    return vec![PlatformCommand::RequestRedraw];
+                };
+                if self.tabs[idx].source.local_path().is_some() {
+                    match self.tabs[idx].save_in_place() {
+                        Ok(path) => {
+                            let mut cmds = self.force_reload_tab_by_id(tab_id);
+                            self.announce(format!("Saved and reloaded {}", path.display()));
+                            cmds.push(PlatformCommand::RequestRedraw);
+                            cmds
+                        }
+                        Err(err) => {
+                            self.modal = Some(ModalDialog::ConfirmReloadTab { tab_id, title });
+                            self.announce(format!("Save failed: {err}"));
+                            vec![PlatformCommand::RequestRedraw]
+                        }
+                    }
+                } else {
+                    self.select_tab(idx);
+                    self.pending_post_save = Some(PendingPostSave::ReloadTab(tab_id));
+                    vec![
+                        PlatformCommand::SetWindowTitle(self.window_title()),
+                        PlatformCommand::PromptSaveAs {
+                            suggested_name: title,
+                        },
+                        PlatformCommand::RefreshAccessibility,
+                        PlatformCommand::RequestRedraw,
+                    ]
+                }
+            }
             ModalDialog::ConfirmQuitUnsaved { dirty_tabs } => {
                 let dirty_indices: Vec<usize> = self
                     .tabs
@@ -2715,6 +2920,9 @@ impl ViewerApp {
             Some(PendingPostSave::CloseTab(tab_id)) if tab_id == active_id => {
                 self.force_close_tab_by_id(tab_id);
             }
+            Some(PendingPostSave::ReloadTab(tab_id)) if tab_id == active_id => {
+                let _ = self.force_reload_tab_by_id(tab_id);
+            }
             Some(PendingPostSave::Quit) => {
                 if self.tabs.iter().all(|t| !t.is_dirty()) {
                     cmds.push(PlatformCommand::Exit);
@@ -2770,16 +2978,21 @@ impl ViewerApp {
                 cmds.push(PlatformCommand::RefreshAccessibility);
             }
             Action::Reload => {
-                if let Some(tab) = self.active_tab_mut() {
-                    match tab.reload() {
-                        Ok(()) => {
-                            let title = tab.title.clone();
-                            self.announce(format!("Reloaded {title}"));
-                            self.schedule_visible_tiles();
-                            cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
-                            cmds.push(PlatformCommand::RefreshAccessibility);
-                        }
-                        Err(err) => self.announce(format!("Reload failed: {err}")),
+                if let Some(tab) = self.active_tab() {
+                    if tab.is_dirty() {
+                        let tab_id = tab.id;
+                        let title = tab.title.clone();
+                        self.modal = Some(ModalDialog::ConfirmReloadTab {
+                            tab_id,
+                            title: title.clone(),
+                        });
+                        self.announce(format!(
+                            "Unsaved changes in {title}; save, discard and reload, or cancel"
+                        ));
+                        cmds.push(PlatformCommand::RefreshAccessibility);
+                    } else {
+                        let tab_id = tab.id;
+                        cmds.extend(self.force_reload_tab_by_id(tab_id));
                     }
                 }
             }
@@ -2824,7 +3037,13 @@ impl ViewerApp {
                 {
                     let _ = self.cancel_all_http_loads();
                 } else if let Some(tab) = self.active_tab_mut() {
-                    if tab.search.input_focused {
+                    if tab.canvas_tools.is_drawing || tab.canvas_tools.has_draft() {
+                        tab.canvas_tools.cancel_draft();
+                        self.announce("Cancelled drawing");
+                    } else if tab.annotations.editing_contents.is_some() {
+                        tab.annotations.editing_contents = None;
+                        tab.annotations.edit_contents_buf.clear();
+                    } else if tab.search.input_focused {
                         tab.search.input_focused = false;
                     } else if tab.selection.is_some() {
                         tab.selection = None;
@@ -3333,6 +3552,8 @@ impl ViewerApp {
                     tab.color.settings.margin_auto_crop.enabled =
                         !tab.color.settings.margin_auto_crop.enabled;
                     let on = tab.color.settings.margin_auto_crop.enabled;
+                    tab.refresh_margin_auto_crop(&cancel);
+                    let _ = tab.cache.bump_generation();
                     self.announce(format!(
                         "Margin auto-crop: {}",
                         if on { "ON" } else { "OFF" }
@@ -3352,12 +3573,37 @@ impl ViewerApp {
                 cmds.push(PlatformCommand::PrintDocument);
             }
             Action::ReadAloudToggle => {
-                if let Some(tab) = self.active_tab_mut() {
-                    if tab.read_aloud.sentences().is_empty() {
-                        let _ = tab.load_read_aloud_current_page();
+                let backend = Arc::clone(&self.speech_backend.0);
+                let announcement = if let Some(tab) = self.active_tab_mut() {
+                    if tab.read_aloud.state() == ReadAloudState::Speaking {
+                        match tab.read_aloud.stop(backend.as_ref()) {
+                            Ok(()) => Some("Read Aloud stopped".to_owned()),
+                            Err(err) => Some(format!("Read Aloud stop failed: {err}")),
+                        }
+                    } else {
+                        let page = tab.viewport.current_page();
+                        let wrong_page = tab
+                            .read_aloud
+                            .current_sentence()
+                            .is_some_and(|s| s.page != page);
+                        if tab.read_aloud.sentences().is_empty() || wrong_page {
+                            let _ = tab.load_read_aloud_current_page();
+                        }
+                        let total = tab.read_aloud.sentences().len();
+                        match tab.read_aloud.play(backend.as_ref()) {
+                            Ok(Some(sentence)) => Some(format!(
+                                "Read Aloud: sentence {}/{total}",
+                                sentence.index + 1
+                            )),
+                            Ok(None) => Some("Read Aloud: no text on page".to_owned()),
+                            Err(err) => Some(format!("Read Aloud failed: {err}")),
+                        }
                     }
-                    let count = tab.read_aloud.sentences().len();
-                    self.announce(format!("Read Aloud ready ({count} sentence(s) on page)"));
+                } else {
+                    None
+                };
+                if let Some(msg) = announcement {
+                    self.announce(msg);
                     cmds.push(PlatformCommand::RefreshAccessibility);
                 }
             }
@@ -3491,6 +3737,72 @@ impl ViewerApp {
         }
     }
 
+    /// Handles `Ctrl+Click` on the document canvas for `SyncTeX` inverse search (`E-74`).
+    ///
+    /// Returns `Some(cmds)` when the active tab has a loaded [`SyncTeXIndex`] and the click landed
+    /// on a page; returns `None` otherwise so normal pointer handling proceeds.
+    pub fn handle_ctrl_click(&mut self, pos: Point) -> Option<Vec<PlatformCommand>> {
+        let origin = self.canvas_origin();
+        let vp_pt = Point::new(pos.x - origin.x, pos.y - origin.y);
+        let found = {
+            let tab = self.tabs.get_mut(self.active_tab)?;
+            let synctex = tab.synctex.as_ref()?;
+            let (page, page_pt) = tab.viewport.viewport_to_page(vp_pt)?;
+            let loc = synctex.inverse_search(page, page_pt.x, page_pt.y);
+            tab.last_synctex_location = loc.clone();
+            Some(loc)
+        }?;
+        match found {
+            Some(loc) => {
+                let col_suffix = loc.column.map_or_else(String::new, |c| format!(":{c}"));
+                self.announce(format!("SyncTeX: {}:{}{col_suffix}", loc.file, loc.line));
+            }
+            None => {
+                self.announce("SyncTeX: no matching source line at click position");
+            }
+        }
+        Some(vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ])
+    }
+
+    /// Runs `SyncTeX` forward search on the active tab, jumping to the first matching PDF target.
+    pub fn synctex_forward_search(
+        &mut self,
+        source_file: &str,
+        line: u32,
+        column: Option<u32>,
+    ) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let target = self
+            .active_tab()
+            .and_then(|t| t.synctex.as_ref())
+            .and_then(|st| {
+                st.forward_search(source_file, line, column)
+                    .into_iter()
+                    .next()
+            });
+        if let Some(hit) = target {
+            if let Some(tab) = self.active_tab_mut() {
+                tab.viewport.jump_to_page_immediate(hit.page);
+                tab.viewport
+                    .scroll_to_page_point(hit.page, Point::new(hit.rect.x0, hit.rect.y0));
+                tab.on_page_changed(&cancel);
+            }
+            self.announce(format!("SyncTeX forward: page {}", hit.page + 1));
+            self.schedule_visible_tiles();
+            vec![
+                PlatformCommand::SetWindowTitle(self.window_title()),
+                PlatformCommand::RefreshAccessibility,
+                PlatformCommand::RequestRedraw,
+            ]
+        } else {
+            self.announce(format!("SyncTeX: no match for {source_file}:{line}"));
+            vec![PlatformCommand::RequestRedraw]
+        }
+    }
+
     /// Handles pointer movement, clicks, drags, wheel/Shift-wheel/Ctrl-wheel, and pinch gestures
     /// inside the document canvas.
     pub fn handle_canvas_pointer(&mut self, event: PointerEvent) -> Vec<PlatformCommand> {
@@ -3512,6 +3824,14 @@ impl ViewerApp {
                         tab.last_pointer = Some(vp_pt);
                         cursor = CursorKind::Grabbing;
                         panned = true;
+                    } else if tab.canvas_tools.is_drawing {
+                        if let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
+                            && tab.canvas_tools.active_page == Some(page)
+                        {
+                            tab.canvas_tools.update_drag(page_pt, 0.5);
+                        }
+                        tab.last_pointer = Some(vp_pt);
+                        cursor = tab.canvas_tools.active_tool.cursor();
                     } else if let Some((sel_page, anchor, mode)) = tab
                         .selection
                         .as_ref()
@@ -3532,6 +3852,14 @@ impl ViewerApp {
                         }
                         cursor = CursorKind::Text;
                         dragged_selection = true;
+                    } else if !matches!(
+                        tab.canvas_tools.active_tool,
+                        CanvasTool::Hand | CanvasTool::SelectText
+                    ) {
+                        tab.hover_tooltip =
+                            Some(format!("Tool: {}", tab.canvas_tools.active_tool.label()));
+                        cursor = tab.canvas_tools.active_tool.cursor();
+                        tab.last_pointer = Some(vp_pt);
                     } else {
                         // Hover feedback for links & form widgets.
                         tab.hover_tooltip = None;
@@ -3610,34 +3938,52 @@ impl ViewerApp {
                 let vp_pt = Point::new(pos.x - origin.x, pos.y - origin.y);
                 let mut quick_copy = None;
                 let mut widget_effects = Vec::new();
+                let mut completed_draft: Option<CanvasDraftCommit> = None;
+                let mut active_cursor = CursorKind::Default;
                 let cancel = self.cancel.clone();
 
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    active_cursor = tab.canvas_tools.active_tool.cursor();
                     if button == PointerButton::Middle {
                         tab.is_panning = false;
                     }
-                    if let Some(sel) = &mut tab.selection
-                        && sel.is_dragging
-                    {
-                        sel.is_dragging = false;
-                        if sel.auto_copy_on_release && !sel.text.is_empty() {
-                            quick_copy = Some(sel.text.clone());
+                    if button == PointerButton::Left && tab.canvas_tools.is_drawing {
+                        if let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
+                            && tab.canvas_tools.active_page == Some(page)
+                        {
+                            tab.canvas_tools.update_drag(page_pt, 0.5);
                         }
-                    }
-                    if button == PointerButton::Left
-                        && let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
-                        && let Some(before_file) = tab.document.pdf_file().cloned()
-                        && let Ok((out, committed)) =
-                            tab.run_form_interaction(move |interaction, engine| {
-                                interaction.pointer_up(engine, page, page_pt)
-                            })
-                    {
-                        widget_effects = out.effects;
-                        if out.changed || pdf_files_differ(&before_file, &committed) {
-                            let _ = tab.commit_pdf_snapshot("Edit form field", committed, &cancel);
+                        completed_draft = tab.canvas_tools.finish_drag();
+                    } else {
+                        if let Some(sel) = &mut tab.selection
+                            && sel.is_dragging
+                        {
+                            sel.is_dragging = false;
+                            if sel.auto_copy_on_release && !sel.text.is_empty() {
+                                quick_copy = Some(sel.text.clone());
+                            }
+                        }
+                        if button == PointerButton::Left
+                            && let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
+                            && let Some(before_file) = tab.document.pdf_file().cloned()
+                            && let Ok((out, committed)) =
+                                tab.run_form_interaction(move |interaction, engine| {
+                                    interaction.pointer_up(engine, page, page_pt)
+                                })
+                        {
+                            widget_effects = out.effects;
+                            if out.changed || pdf_files_differ(&before_file, &committed) {
+                                let _ =
+                                    tab.commit_pdf_snapshot("Edit form field", committed, &cancel);
+                            }
                         }
                     }
                 }
+
+                if let Some(draft) = completed_draft {
+                    cmds.extend(self.apply_completed_canvas_draft(draft));
+                }
+
                 self.schedule_visible_tiles();
                 cmds.push(PlatformCommand::SetWindowTitle(self.window_title()));
                 cmds.push(PlatformCommand::RefreshAccessibility);
@@ -3648,7 +3994,7 @@ impl ViewerApp {
                 for effect in widget_effects {
                     cmds.extend(self.apply_action_effect(effect));
                 }
-                cmds.push(PlatformCommand::SetCursor(CursorKind::Default));
+                cmds.push(PlatformCommand::SetCursor(active_cursor));
                 cmds.push(PlatformCommand::RequestRedraw);
             }
             PointerEvent::Wheel {
@@ -3714,6 +4060,18 @@ impl ViewerApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab)
             && let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
         {
+            // 0. Active interactive drawing, markup, stamp, redaction, measurement, or OCR tool.
+            if !matches!(
+                tab.canvas_tools.active_tool,
+                CanvasTool::Hand | CanvasTool::SelectText
+            ) {
+                let cursor = tab.canvas_tools.active_tool.cursor();
+                tab.canvas_tools.begin_drag(page, page_pt, 0.5);
+                cmds.push(PlatformCommand::SetCursor(cursor));
+                cmds.push(PlatformCommand::RequestRedraw);
+                return cmds;
+            }
+
             // 1. Check interactive links first on single-click.
             if click_count == 1
                 && let Ok(links) = tab.page_links(page)
@@ -3782,6 +4140,80 @@ impl ViewerApp {
             cmds.extend(self.activate_link_target(&target));
         }
         cmds
+    }
+
+    fn apply_completed_canvas_draft(&mut self, draft: CanvasDraftCommit) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        match draft.tool {
+            tool if tool.is_annotation_tool() => {
+                let res = self
+                    .tabs
+                    .get_mut(self.active_tab)
+                    .map(|tab| tab.commit_canvas_draft(&draft, &cancel));
+                match res {
+                    Some(Ok(_)) => {
+                        self.announce(format!("Added {} annotation", tool.label()));
+                    }
+                    Some(Err(err)) => {
+                        self.announce(format!("Canvas tool error: {err}"));
+                    }
+                    None => {}
+                }
+                Vec::new()
+            }
+            CanvasTool::Redact => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.redaction.mark_rect(draft.page, draft.page_rect);
+                    let total = tab.redaction.pending_areas.len();
+                    self.announce(format!("Queued redaction area ({total} pending)"));
+                }
+                Vec::new()
+            }
+            CanvasTool::MeasureDistance => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let p0 = draft
+                        .points
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| Point::new(draft.page_rect.x0, draft.page_rect.y0));
+                    let p1 = draft
+                        .points
+                        .last()
+                        .copied()
+                        .unwrap_or_else(|| Point::new(draft.page_rect.x1, draft.page_rect.y1));
+                    let measurement = tab.measure_tool.measure_distance(p0, p1);
+                    self.announce(format!("Distance: {}", measurement.format_display()));
+                }
+                Vec::new()
+            }
+            CanvasTool::MeasureArea => {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    let vertices = if draft.points.len() >= 3 {
+                        draft.points.clone()
+                    } else {
+                        let r = draft.page_rect;
+                        vec![
+                            Point::new(r.x0, r.y0),
+                            Point::new(r.x1, r.y0),
+                            Point::new(r.x1, r.y1),
+                            Point::new(r.x0, r.y1),
+                        ]
+                    };
+                    let area = tab.measure_tool.measure_area(&vertices);
+                    let perim = tab
+                        .measure_tool
+                        .measure_perimeter(&vertices, PolygonClosure::Closed);
+                    self.announce(format!(
+                        "Area: {} ({})",
+                        area.format_display(),
+                        perim.format_display()
+                    ));
+                }
+                Vec::new()
+            }
+            CanvasTool::OcrRegion => self.run_ocr_on_current_page(Some(draft.page_rect)),
+            _ => Vec::new(),
+        }
     }
 
     /// Follows a document or outline [`LinkTarget`], prompting explicitly before any external URI,
@@ -4167,6 +4599,9 @@ impl ViewerApp {
             let next = TOOLS[(pos + 1) % TOOLS.len()];
             tab.annotations.active_tool = Some(next);
             tab.annotations.draft.kind = next;
+            if let Some(canvas_tool) = annotation_kind_to_canvas_tool(next) {
+                tab.canvas_tools.select_tool(canvas_tool);
+            }
             self.announce(format!("Annotation tool: {next:?}"));
         }
         vec![
@@ -4279,7 +4714,8 @@ impl ViewerApp {
         ]
     }
 
-    /// Cycles the opacity of the annotation at `/Annots` index `annot_index` on the active page.
+    /// Cycles the opacity of the annotation at `/Annots` index `annot_index` on the active page,
+    /// modifying only `/CA` and `/ca` in place while preserving every other annotation attribute.
     pub fn cycle_annotation_opacity(&mut self, annot_index: usize) -> Vec<PlatformCommand> {
         let cancel = self.cancel.clone();
         let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
@@ -4299,21 +4735,17 @@ impl ViewerApp {
                 } else {
                     1.0
                 };
-                let spec = AnnotationSpec {
-                    kind: summary.kind.unwrap_or(AnnotationKind::Text),
-                    pdf_rect: summary.pdf_rect,
-                    contents: summary.contents,
-                    author: summary.author,
-                    opacity: next_opacity,
-                    ..tab.annotations.draft.clone()
-                };
                 Some(
-                    AnnotationsPanel::update_annotation(&file, page, annot_index, &spec).and_then(
-                        |updated| {
-                            tab.commit_pdf_snapshot("Update annotation", updated, &cancel)?;
-                            Ok(next_opacity)
-                        },
-                    ),
+                    AnnotationsPanel::set_annotation_opacity(
+                        &file,
+                        page,
+                        annot_index,
+                        next_opacity,
+                    )
+                    .and_then(|updated| {
+                        tab.commit_pdf_snapshot("Update annotation opacity", updated, &cancel)?;
+                        Ok(next_opacity)
+                    }),
                 )
             } else {
                 None
@@ -4331,6 +4763,369 @@ impl ViewerApp {
             ];
         }
         vec![PlatformCommand::RequestRedraw]
+    }
+
+    /// Starts inline editing of the `/Contents` text for annotation `annot_index` on the active
+    /// page.
+    pub fn begin_edit_annotation_contents(&mut self, annot_index: usize) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut()
+            && let Some(summary) = tab
+                .annotations
+                .page_annotations
+                .iter()
+                .find(|a| a.index == annot_index)
+        {
+            tab.annotations.editing_contents = Some(annot_index);
+            tab.annotations.edit_contents_buf = summary.contents.clone();
+            self.announce("Editing annotation text (Enter to save, Esc to cancel)");
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Commits the in-progress inline `/Contents` edit onto the selected PDF annotation.
+    pub fn commit_edit_annotation_contents(&mut self) -> Vec<PlatformCommand> {
+        let Some((annot_index, text)) = self.active_tab_mut().and_then(|tab| {
+            let idx = tab.annotations.editing_contents.take()?;
+            let text = std::mem::take(&mut tab.annotations.edit_contents_buf);
+            Some((idx, text))
+        }) else {
+            return vec![PlatformCommand::RequestRedraw];
+        };
+        self.set_annotation_contents(annot_index, &text)
+    }
+
+    /// Cancels inline annotation text editing without modifying the PDF.
+    pub fn cancel_edit_annotation_contents(&mut self) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.annotations.editing_contents = None;
+            tab.annotations.edit_contents_buf.clear();
+        }
+        self.announce("Cancelled annotation text edit");
+        vec![PlatformCommand::RequestRedraw]
+    }
+
+    /// Updates ONLY the `/Contents` text of annotation `annot_index` on the active page.
+    pub fn set_annotation_contents(
+        &mut self,
+        annot_index: usize,
+        contents: &str,
+    ) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let page = tab.viewport.current_page();
+            tab.document.pdf_file().cloned().map(|file| {
+                AnnotationsPanel::set_annotation_contents(&file, page, annot_index, contents)
+                    .and_then(|updated| {
+                        tab.commit_pdf_snapshot("Edit annotation contents", updated, &cancel)
+                    })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.announce("Updated annotation contents");
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Update annotation text failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Cycles the stroke/main color (`/C`) of annotation `annot_index` on the active page in place.
+    pub fn cycle_annotation_stroke_color(&mut self, annot_index: usize) -> Vec<PlatformCommand> {
+        const PALETTE: &[(&str, Color)] = &[
+            ("Yellow", Color::Rgb([1.0, 0.9, 0.25])),
+            ("Red", Color::Rgb([0.9, 0.2, 0.2])),
+            ("Blue", Color::Rgb([0.2, 0.45, 0.92])),
+            ("Green", Color::Rgb([0.18, 0.72, 0.32])),
+            ("Orange", Color::Rgb([0.95, 0.55, 0.12])),
+            ("Black", Color::Rgb([0.1, 0.1, 0.1])),
+        ];
+        let next = self
+            .active_tab()
+            .and_then(|t| {
+                t.annotations
+                    .page_annotations
+                    .iter()
+                    .find(|a| a.index == annot_index)
+                    .and_then(|a| a.color)
+            })
+            .and_then(|cur| {
+                PALETTE
+                    .iter()
+                    .position(|(_, c)| *c == cur)
+                    .map(|idx| PALETTE[(idx + 1) % PALETTE.len()])
+            })
+            .unwrap_or(PALETTE[1]);
+        self.set_annotation_colors(annot_index, Some(next.1), None, next.0)
+    }
+
+    /// Cycles the interior fill color (`/IC`) of annotation `annot_index` on the active page in
+    /// place.
+    pub fn cycle_annotation_fill_color(&mut self, annot_index: usize) -> Vec<PlatformCommand> {
+        const FILLS: &[(&str, Option<Color>)] = &[
+            ("None", None),
+            ("Light Yellow", Some(Color::Rgb([1.0, 0.97, 0.72]))),
+            ("Light Red", Some(Color::Rgb([1.0, 0.82, 0.82]))),
+            ("Light Blue", Some(Color::Rgb([0.82, 0.91, 1.0]))),
+            ("Light Green", Some(Color::Rgb([0.82, 0.97, 0.86]))),
+        ];
+        let next = self
+            .active_tab()
+            .and_then(|t| {
+                t.annotations
+                    .page_annotations
+                    .iter()
+                    .find(|a| a.index == annot_index)
+                    .map(|a| a.interior_color)
+            })
+            .and_then(|cur| {
+                FILLS
+                    .iter()
+                    .position(|(_, c)| *c == cur)
+                    .map(|idx| FILLS[(idx + 1) % FILLS.len()])
+            })
+            .unwrap_or(FILLS[1]);
+        self.set_annotation_colors(annot_index, None, Some(next.1), next.0)
+    }
+
+    fn set_annotation_colors(
+        &mut self,
+        annot_index: usize,
+        stroke: Option<Color>,
+        fill: Option<Option<Color>>,
+        label: &str,
+    ) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let page = tab.viewport.current_page();
+            tab.document.pdf_file().cloned().map(|file| {
+                AnnotationsPanel::set_annotation_colors(&file, page, annot_index, stroke, fill)
+                    .and_then(|updated| {
+                        tab.commit_pdf_snapshot("Update annotation color", updated, &cancel)
+                    })
+            })
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                let kind = if fill.is_some() { "fill" } else { "stroke" };
+                self.announce(format!("Updated annotation {kind} color to {label}"));
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Update annotation color failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Toggles OCR-aware fuzzy search (`rupdf_stext::search_fuzzy`) on the active tab (`N-34`).
+    pub fn toggle_fuzzy_search(&mut self) -> Vec<PlatformCommand> {
+        let should_rerun = if let Some(tab) = self.active_tab_mut() {
+            tab.search.fuzzy = !tab.search.fuzzy;
+            let on = tab.search.fuzzy;
+            let has_query = !tab.search.query.trim().is_empty();
+            self.announce(format!("Fuzzy search: {}", if on { "ON" } else { "OFF" }));
+            has_query
+        } else {
+            false
+        };
+        if should_rerun {
+            self.run_active_search()
+        } else {
+            vec![
+                PlatformCommand::RefreshAccessibility,
+                PlatformCommand::RequestRedraw,
+            ]
+        }
+    }
+
+    /// Approves the alt-text suggestion for figure `index` in [`AltTextPanel`] (`E-52`).
+    pub fn approve_alt_text_item(&mut self, index: usize) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.alt_text.approve(index)
+        {
+            tab.alt_text.selected = Some(index);
+            self.announce(format!("Approved alt text for figure {}", index + 1));
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Approves every unapproved figure in [`AltTextPanel`] (`E-52`).
+    pub fn approve_all_alt_text(&mut self) -> Vec<PlatformCommand> {
+        if let Some(tab) = self.active_tab_mut() {
+            let count = tab.alt_text.approve_all();
+            self.announce(format!("Approved alt text for {count} figure(s)"));
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Writes all approved alt-text descriptions in [`AltTextPanel`] back into the PDF structure
+    /// tree via [`rupdf_pdf::interactive::TagEditor`] (`E-52`).
+    pub fn apply_alt_text_to_pdf(&mut self) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if tab.alt_text.items.iter().all(|item| !item.approved) {
+                Some(Err(ViewerError::InvalidState(
+                    "no approved alt-text items to apply; approve a figure first".to_owned(),
+                )))
+            } else {
+                tab.document.pdf_file().cloned().map(|file| {
+                    tab.alt_text
+                        .apply_approved_to_pdf(&file)
+                        .and_then(|updated| {
+                            tab.commit_pdf_snapshot("Apply alt text", updated, &cancel)
+                        })
+                })
+            }
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.alt_text.status_message =
+                        Some("Applied approved alt text to PDF structure tree".to_owned());
+                }
+                self.announce("Applied approved alt text to PDF structure tree");
+                self.schedule_visible_tiles();
+                vec![
+                    PlatformCommand::SetWindowTitle(self.window_title()),
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            Some(Err(err)) => {
+                self.announce(format!("Apply alt text failed: {err}"));
+                vec![PlatformCommand::RequestRedraw]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Runs `OCR` on the active page (or dragged `region`) using [`OcrsViewerBackend`] reading
+    /// `RUPDF_OCR_MODEL_DIR` (`E-76`).
+    pub fn run_ocr_on_current_page(&mut self, region: Option<Rect>) -> Vec<PlatformCommand> {
+        let cancel = self.cancel.clone();
+        let backend = match OcrsViewerBackend::from_env("eng") {
+            Ok(b) => b,
+            Err(err) => {
+                self.announce(format!("OCR unavailable: {err}"));
+                return vec![
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ];
+            }
+        };
+        let res = if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let page = tab.viewport.current_page();
+            let dpi = tab.ocr.default_dpi();
+            let target = match region {
+                Some(rect) => ViewerOcrRegion::sub_region(page, rect, dpi),
+                None => ViewerOcrRegion::full_page(page, dpi),
+            };
+            Some(
+                tab.ocr
+                    .recognize_region(&tab.document, target, &backend, &cancel),
+            )
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(ocr_res)) => {
+                let chars = ocr_res.text.chars().count();
+                self.announce(format!(
+                    "OCR recognized {chars} chars ({} spans)",
+                    ocr_res.spans.len()
+                ));
+                let mut cmds = vec![
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ];
+                if !ocr_res.text.is_empty() {
+                    cmds.push(PlatformCommand::CopyClipboard(ocr_res.text));
+                }
+                cmds
+            }
+            Some(Err(err)) => {
+                self.announce(format!("OCR failed: {err}"));
+                vec![
+                    PlatformCommand::RefreshAccessibility,
+                    PlatformCommand::RequestRedraw,
+                ]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Steps Read Aloud to the next sentence on the active page (`E-73`).
+    pub fn read_aloud_next_sentence(&mut self) -> Vec<PlatformCommand> {
+        let backend = Arc::clone(&self.speech_backend.0);
+        let msg = if let Some(tab) = self.active_tab_mut() {
+            let total = tab.read_aloud.sentences().len();
+            match tab.read_aloud.next_sentence(backend.as_ref()) {
+                Ok(Some(s)) => Some(format!("Read Aloud: sentence {}/{total}", s.index + 1)),
+                Ok(None) => Some("Read Aloud: end of page".to_owned()),
+                Err(err) => Some(format!("Read Aloud failed: {err}")),
+            }
+        } else {
+            None
+        };
+        if let Some(text) = msg {
+            self.announce(text);
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
+    }
+
+    /// Steps Read Aloud to the previous sentence on the active page (`E-73`).
+    pub fn read_aloud_prev_sentence(&mut self) -> Vec<PlatformCommand> {
+        let backend = Arc::clone(&self.speech_backend.0);
+        let msg = if let Some(tab) = self.active_tab_mut() {
+            let total = tab.read_aloud.sentences().len();
+            match tab.read_aloud.prev_sentence(backend.as_ref()) {
+                Ok(Some(s)) => Some(format!("Read Aloud: sentence {}/{total}", s.index + 1)),
+                Ok(None) => Some("Read Aloud: no text on page".to_owned()),
+                Err(err) => Some(format!("Read Aloud failed: {err}")),
+            }
+        } else {
+            None
+        };
+        if let Some(text) = msg {
+            self.announce(text);
+        }
+        vec![
+            PlatformCommand::RefreshAccessibility,
+            PlatformCommand::RequestRedraw,
+        ]
     }
 
     /// Deletes the annotation at `/Annots` index `annot_index` on the active page.
@@ -4985,6 +5780,23 @@ fn pdf_files_differ(a: &PdfFile, b: &PdfFile) -> bool {
     ids_a != ids_b || ids_a.into_iter().any(|id| a.object(id) != b.object(id))
 }
 
+fn annotation_kind_to_canvas_tool(kind: AnnotationKind) -> Option<CanvasTool> {
+    match kind {
+        AnnotationKind::Text => Some(CanvasTool::StickyNote),
+        AnnotationKind::FreeText => Some(CanvasTool::FreeText),
+        AnnotationKind::Ink => Some(CanvasTool::Ink),
+        AnnotationKind::Highlight => Some(CanvasTool::Highlight),
+        AnnotationKind::Underline => Some(CanvasTool::Underline),
+        AnnotationKind::StrikeOut => Some(CanvasTool::StrikeOut),
+        AnnotationKind::Square => Some(CanvasTool::Rectangle),
+        AnnotationKind::Circle => Some(CanvasTool::Ellipse),
+        AnnotationKind::Line => Some(CanvasTool::Line),
+        AnnotationKind::Stamp => Some(CanvasTool::Stamp),
+        AnnotationKind::Redact => Some(CanvasTool::Redact),
+        _ => None,
+    }
+}
+
 fn link_tooltip(link: &Link) -> String {
     if let Some(desc) = &link.description
         && !desc.is_empty()
@@ -5626,5 +6438,293 @@ mod tests {
             Some(LayerVisibility::Shown)
         );
         assert!(tab.cache.generation() > gen_before);
+    }
+
+    #[test]
+    fn n07_mouse_drag_with_canvas_tool_draws_draft_and_commits_annotation() {
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.resize(800, 700);
+        app.open_bytes("draw.pdf", make_pdf_bytes(1), None)
+            .expect("open pdf");
+
+        // Select Rectangle drawing tool via CanvasToolState.
+        app.active_tab_mut()
+            .expect("tab")
+            .canvas_tools
+            .select_tool(CanvasTool::Rectangle);
+
+        let origin = app.canvas_origin();
+        let placed = app.active_tab().expect("tab").viewport.placements()[0];
+        let (sx, sy) = app.active_tab().expect("tab").viewport.scroll();
+        let to_win = |pt: Point| -> Point {
+            let c = placed.page_to_canvas(pt);
+            Point::new(origin.x + c.x - sx, origin.y + c.y - sy)
+        };
+
+        let start = to_win(Point::new(50.0, 60.0));
+        let mid = to_win(Point::new(110.0, 120.0));
+        let end = to_win(Point::new(180.0, 160.0));
+
+        // Pointer down starts draft without committing yet.
+        app.handle_canvas_pointer(PointerEvent::Down {
+            button: PointerButton::Left,
+            pos: start,
+            click_count: 1,
+        });
+        assert!(app.active_tab().expect("tab").canvas_tools.is_drawing);
+        assert!(app.active_tab().expect("tab").canvas_tools.has_draft());
+
+        // Pointer move appends live drag points.
+        app.handle_canvas_pointer(PointerEvent::Move { pos: mid });
+        let draft_bounds = app
+            .active_tab()
+            .expect("tab")
+            .canvas_tools
+            .draft_bounds_page_space()
+            .expect("draft bounds while dragging");
+        assert!(draft_bounds.width() > 40.0);
+
+        // Pointer up commits a real Square annotation onto the PDF and marks tab dirty.
+        app.handle_canvas_pointer(PointerEvent::Up {
+            button: PointerButton::Left,
+            pos: end,
+        });
+        let tab = app.active_tab().expect("tab");
+        assert!(!tab.canvas_tools.is_drawing);
+        assert!(tab.is_dirty());
+        assert_eq!(tab.annotations.page_annotations.len(), 1);
+        assert_eq!(
+            tab.annotations.page_annotations[0].kind,
+            Some(AnnotationKind::Square)
+        );
+    }
+
+    #[test]
+    fn n31_reload_on_dirty_tab_opens_confirm_modal_instead_of_discarding() {
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_bytes("dirty_reload.pdf", make_pdf_bytes(1), None)
+            .expect("open pdf");
+
+        app.create_annotation_on_current_page(Some(AnnotationKind::Text));
+        assert!(app.tabs()[0].is_dirty());
+        assert_eq!(app.tabs()[0].annotations.page_annotations.len(), 1);
+
+        // Pressing `r` (Action::Reload) on a dirty tab must prompt instead of wiping edits.
+        app.handle_action(Action::Reload, None);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::ConfirmReloadTab { .. })
+        ));
+        assert!(app.tabs()[0].is_dirty());
+        assert_eq!(app.tabs()[0].annotations.page_annotations.len(), 1);
+
+        // Cancelling keeps unsaved edits intact.
+        app.dismiss_modal();
+        assert!(app.modal.is_none());
+        assert!(app.tabs()[0].is_dirty());
+        assert_eq!(app.tabs()[0].annotations.page_annotations.len(), 1);
+
+        // Confirming Discard reloads cleanly and drops edits.
+        app.handle_action(Action::Reload, None);
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::ConfirmReloadTab { .. })
+        ));
+        app.confirm_modal();
+        assert!(app.modal.is_none());
+        assert!(!app.tabs()[0].is_dirty());
+        assert_eq!(app.tabs()[0].annotations.page_annotations.len(), 0);
+    }
+
+    #[test]
+    fn n32_cycle_opacity_preserves_color_quads_and_subtype_and_supports_contents_color_edits() {
+        use rupdf_pdf::interactive::annotations;
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_bytes("annot_opacity.pdf", make_pdf_bytes(1), None)
+            .expect("open pdf");
+
+        // Create a red Highlight annotation with two distinct quads.
+        let red = Color::Rgb([0.9, 0.1, 0.1]);
+        let two_quads = vec![
+            Quad::from_rect(Rect::new(40.0, 500.0, 180.0, 520.0)),
+            Quad::from_rect(Rect::new(40.0, 470.0, 160.0, 490.0)),
+        ];
+        {
+            let tab = app.active_tab_mut().expect("tab");
+            let file = tab.document.pdf_file().expect("pdf").clone();
+            let spec = crate::panels::AnnotationSpec {
+                kind: AnnotationKind::Highlight,
+                pdf_rect: Rect::new(40.0, 470.0, 180.0, 520.0),
+                contents: "Keep my highlight".to_owned(),
+                color: Some(red),
+                opacity: 1.0,
+                quads: two_quads.clone(),
+                ..crate::panels::AnnotationSpec::default()
+            };
+            let (updated, _) =
+                AnnotationsPanel::create_annotation(&file, 0, &spec).expect("create highlight");
+            tab.commit_pdf_snapshot("Add highlight", updated, &CancelToken::new())
+                .expect("commit");
+        }
+
+        // Change opacity through ViewerApp -> must NOT overwrite color, quads, or subtype!
+        app.cycle_annotation_opacity(0);
+        {
+            let file = app
+                .active_tab()
+                .expect("tab")
+                .document
+                .pdf_file()
+                .expect("pdf");
+            let list = annotations(file, 0).expect("list annots");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].kind(), Some(AnnotationKind::Highlight));
+            assert!((list[0].opacity() - 0.6).abs() < 0.01);
+            assert_eq!(list[0].color(), Some(red));
+            assert_eq!(list[0].quads().len(), 2);
+            assert_eq!(list[0].contents(), "Keep my highlight");
+        }
+
+        // Edit annotation contents & stroke color in place (VIE-02).
+        app.set_annotation_contents(0, "Updated note text");
+        app.cycle_annotation_stroke_color(0);
+        {
+            let file = app
+                .active_tab()
+                .expect("tab")
+                .document
+                .pdf_file()
+                .expect("pdf");
+            let list = annotations(file, 0).expect("list annots");
+            assert_eq!(list[0].contents(), "Updated note text");
+            assert_ne!(list[0].color(), Some(red));
+            assert_eq!(list[0].quads().len(), 2);
+            assert!((list[0].opacity() - 0.6).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn n66_progressive_http_range_arrival_does_not_overwrite_dirty_edits() {
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        let pdf_bytes = make_pdf_bytes(1);
+        let tab_id = app
+            .open_bytes("remote_dirty.pdf", Arc::clone(&pdf_bytes), None)
+            .expect("open pdf");
+
+        // User adds an annotation so the tab is dirty.
+        app.create_annotation_on_current_page(Some(AnnotationKind::Text));
+        assert!(app.tabs()[0].is_dirty());
+        assert_eq!(app.tabs()[0].annotations.page_annotations.len(), 1);
+
+        // Simulate a progressive HTTP range worker finishing with a freshly opened document.
+        let fresh_doc =
+            Document::from_bytes(pdf_bytes, Some("remote_dirty.pdf"), &OpenOptions::default())
+                .expect("fresh doc");
+        app.http_tx
+            .lock()
+            .expect("http_tx")
+            .send(HttpWorkerEvent::RangeFinished {
+                tab_id,
+                result: Ok(fresh_doc),
+            })
+            .expect("send range finished");
+
+        let _ = app.tick(0.016);
+
+        // User's unsaved annotation MUST still be present!
+        assert!(app.tabs()[0].is_dirty());
+        assert_eq!(app.tabs()[0].annotations.page_annotations.len(), 1);
+        assert!(
+            app.status_message.contains("unsaved edits"),
+            "unexpected status: {}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn n79_relative_remote_file_resolves_against_doc_dir_and_launch_is_honestly_refused() {
+        let dir = std::env::temp_dir().join(format!("rupdf_n79_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let doc_path = dir.join("main.pdf");
+        fs::write(&doc_path, make_pdf_bytes(1).as_ref()).expect("write main.pdf");
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_local(&doc_path, None).expect("open local pdf");
+
+        // 1. Relative GoToR link resolves against main.pdf's parent directory, not cwd.
+        let _ = app.activate_link_target(&LinkTarget::File {
+            path: "chapter2.pdf".to_owned(),
+            destination: None,
+            new_window: false,
+        });
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::ConfirmRemoteFile { .. })
+        ));
+        let cmds = app.confirm_modal();
+        let opened = cmds.iter().find_map(|c| match c {
+            PlatformCommand::OpenLocalFile(p) => Some(p.clone()),
+            _ => None,
+        });
+        assert_eq!(opened, Some(dir.join("chapter2.pdf")));
+
+        // 2. Non-web Launch action must NOT pretend to launch; must announce security refusal.
+        let _ = app.activate_link_target(&LinkTarget::Launch("/usr/bin/calc".to_owned()));
+        assert!(matches!(app.modal, Some(ModalDialog::ConfirmLaunch { .. })));
+        let launch_cmds = app.confirm_modal();
+        assert!(
+            !launch_cmds
+                .iter()
+                .any(|c| matches!(c, PlatformCommand::OpenExternalUri(_)))
+        );
+        assert_eq!(
+            app.status_message,
+            "External application launch is disabled for security"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn e52_apply_alt_text_writes_approved_figure_alt_via_tag_editor() {
+        use rupdf_pdf::interactive::TagEditor;
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_bytes("figures.pdf", make_pdf_bytes(1), None)
+            .expect("open pdf");
+
+        {
+            let tab = app.active_tab_mut().expect("tab");
+            tab.alt_text.items.push(crate::canvas_tools::AltTextItem {
+                figure_index: 0,
+                page: 0,
+                bbox: Rect::new(20.0, 20.0, 120.0, 100.0),
+                current_alt: None,
+                suggested_alt: "Bar chart of quarterly revenue".to_owned(),
+                approved: false,
+            });
+        }
+
+        app.approve_alt_text_item(0);
+        app.apply_alt_text_to_pdf();
+
+        let file = app
+            .active_tab()
+            .expect("tab")
+            .document
+            .pdf_file()
+            .expect("pdf");
+        let editor = TagEditor::load(file);
+        let fig_alts: Vec<Option<String>> = editor
+            .preorder()
+            .into_iter()
+            .filter(|(_, node)| node.role == "Figure")
+            .map(|(_, node)| node.alt.clone())
+            .collect();
+        assert_eq!(
+            fig_alts,
+            vec![Some("Bar chart of quarterly revenue".to_owned())]
+        );
     }
 }

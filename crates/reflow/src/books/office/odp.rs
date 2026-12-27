@@ -12,7 +12,8 @@ use rupdf_display::{MetadataKey, PagedDocument};
 use super::super::markup::{self, Css, Pt, address, identifier, length, push_text, squeeze};
 use super::super::package::Package;
 use super::odt::{
-    OdfPageLayout, OdfStyles, StylePart, TextPos, odf_shape_style_names, render_odf_vector_svg,
+    OdfPageLayout, OdfStyles, StylePart, TextPos, apply_odf_draw_transform, odf_shape_style_names,
+    render_odf_vector_svg,
 };
 use super::{
     MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHAPES, MAX_SLIDES, NotesPlacement, attr_local,
@@ -473,6 +474,7 @@ fn position_css(node: Node<'_>, styles: &OdfStyles) -> Css {
             css.set("height", Pt(h));
         }
     }
+    apply_odf_draw_transform(node, &mut css, true);
     css
 }
 

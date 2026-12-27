@@ -1445,6 +1445,31 @@ pub(crate) fn run_stamp(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         || parsed.long_value("footer-right").is_some();
 
     let (result_file, applied_id, mode_name) = if has_hf_or_bates {
+        if parsed.long_value("text").is_some()
+            || parsed.long_value("image").is_some()
+            || parsed.long_value("pdf").is_some()
+        {
+            return Err(CliError::usage(
+                "cannot combine --header/--footer/--bates with --text, --image, or --pdf in one command",
+            ));
+        }
+        let unsupported: Vec<&str> = [
+            (parsed.has_long("underlay"), "--underlay"),
+            (parsed.long_value("rotation").is_some(), "--rotation"),
+            (parsed.long_value("scale").is_some(), "--scale"),
+            (parsed.long_value("offset-x").is_some(), "--offset-x"),
+            (parsed.long_value("offset-y").is_some(), "--offset-y"),
+        ]
+        .into_iter()
+        .filter_map(|(present, flag)| present.then_some(flag))
+        .collect();
+        if !unsupported.is_empty() {
+            return Err(CliError::usage(format!(
+                "{} cannot be used with --header/--footer/--bates (use --margin-x/--margin-y instead)",
+                unsupported.join(", ")
+            )));
+        }
+
         let mut bates = BatesOptions::default();
         if let Some(prefix) = parsed.long_value("bates") {
             bates.prefix = prefix.to_owned();

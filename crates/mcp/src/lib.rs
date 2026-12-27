@@ -14,25 +14,30 @@ use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
 use rupdf::{
-    Conformance, Document, OpenOptions, PdfALevel, PdfUaLevel, RenderConfig, validate_pdf_detailed,
+    Conformance, Document, InsertTextOptions, OpenOptions, PdfALevel, PdfUaLevel, RenderConfig,
+    add_detected_web_links, insert_htmlbox, insert_text, validate_pdf_detailed,
 };
 use rupdf_codec::image::encode::png;
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::ColorSpaceKind;
-use rupdf_core::{CancelToken, Quad, Rect};
+use rupdf_core::{CancelToken, Point, Quad, Rect};
 use rupdf_display::MetadataKey;
+use rupdf_ocr::{LayoutClassifier, extract_charts_from_display_list, extract_key_value_pairs};
 use rupdf_output::{
     ChunkBoundary, ChunkOptions, ExactHtmlOptions, extract_rag_chunks, write_alto_v4,
     write_bbox_layout_xhtml, write_exact_html, write_hocr, write_tsv_words,
 };
+use rupdf_pdf::content::{CaseSensitivity, PageEditor, TextReplaceOptions};
 use rupdf_pdf::interactive::{FieldKind, Form};
+use rupdf_pdf::syntax::write::{WriteOptions as PdfSyntaxWriteOptions, save as save_pdf_file};
+use rupdf_reflow::{TemplateValue, render_docx_template_value, render_html_template_value};
 use rupdf_render::{Pixmap, Samples};
 use rupdf_stext::{
     Block, BlockContent, CaseMode, FuzzySearchOptions, NeedleSyntax, OcrConfusionWeights,
     OutputFormat as StextFormat, OutputOptions as StextOutputOptions, RunningMarginConfig,
     SearchOptions, Searcher, StextOptions, Table, TableStrategy, TextPage,
-    detect_running_headers_footers, detect_tables_with_strategy, search_fuzzy,
-    strip_running_headers_footers,
+    detect_running_headers_footers, detect_tables_with_strategy, extract_mathml_from_page,
+    search_fuzzy, strip_running_headers_footers,
 };
 use serde_json::{Map, Value, json};
 
@@ -282,6 +287,9 @@ impl McpServer {
             "rupdf_render_page" => self.tool_render_page(&args),
             "rupdf_validate" => self.tool_validate(&args),
             "rupdf_list_forms" => self.tool_list_forms(&args),
+            "rupdf_edit" => self.tool_edit(&args),
+            "rupdf_template" => self.tool_template(&args),
+            "rupdf_intel" => self.tool_intel(&args),
             unknown => {
                 return json_rpc_error(req_id, -32602, format!("unknown tool: {unknown}"));
             }
@@ -330,6 +338,46 @@ impl McpServer {
         }
         Err(McpError::AccessDenied(format!(
             "path {raw_path:?} is outside allowed roots or does not exist"
+        )))
+    }
+
+    /// Resolves a writable output path strictly inside the configured [`AllowedRoot`] sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`McpError::AccessDenied`] if the parent directory does not exist inside an allowed
+    /// root or the filename contains traversal components.
+    pub fn resolve_output_path(&self, raw_path: &str) -> Result<PathBuf, McpError> {
+        if self.config.allowed_roots.is_empty() {
+            return Err(McpError::AccessDenied(
+                "no allowed roots configured for MCP server".to_owned(),
+            ));
+        }
+        let candidate = Path::new(raw_path);
+        let file_name = candidate
+            .file_name()
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                McpError::InvalidArgument(format!("invalid output path {raw_path:?}"))
+            })?;
+        let raw_parent = candidate
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        for root in &self.config.allowed_roots {
+            let joined_parent = if raw_parent.is_absolute() {
+                raw_parent.to_path_buf()
+            } else {
+                root.path().join(raw_parent)
+            };
+            if let Ok(canon_parent) = fs::canonicalize(&joined_parent)
+                && canon_parent.starts_with(root.path())
+            {
+                return Ok(canon_parent.join(file_name));
+            }
+        }
+        Err(McpError::AccessDenied(format!(
+            "output path {raw_path:?} is outside allowed roots"
         )))
     }
 
@@ -991,6 +1039,293 @@ impl McpServer {
         });
         Ok(vec![text_content(payload.to_string())])
     }
+
+    // ---------------------------------------------------------------------
+    // Tool 9: rupdf_edit
+    // ---------------------------------------------------------------------
+
+    fn tool_edit(&self, args: &Map<String, Value>) -> Result<Vec<Value>, McpError> {
+        let (_, doc) = self.open_document(args)?;
+        let Some(pdf_file) = doc.pdf_file().cloned() else {
+            return Err(McpError::Document(
+                "rupdf_edit requires a PDF document".to_owned(),
+            ));
+        };
+        let operation = required_str(args, "operation")?;
+        let page_idx = args
+            .get("page")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+
+        match operation {
+            "objects" => {
+                let editor = PageEditor::open(&pdf_file, page_idx)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                let objs: Vec<Value> = editor
+                    .objects()
+                    .iter()
+                    .map(|o| {
+                        json!({
+                            "id": o.id.0,
+                            "kind": format!("{:?}", o.kind),
+                            "bounds": [o.bounds.x0, o.bounds.y0, o.bounds.x1, o.bounds.y1],
+                            "text": o.text,
+                            "resource": o.resource_name,
+                        })
+                    })
+                    .collect();
+                Ok(vec![text_content(
+                    json!({
+                        "operation": "objects",
+                        "page": page_idx,
+                        "count": objs.len(),
+                        "objects": objs,
+                    })
+                    .to_string(),
+                )])
+            }
+            "replace_text" => {
+                let find = required_str(args, "find")?;
+                let replacement = args.get("replace").and_then(Value::as_str).ok_or_else(|| {
+                    McpError::InvalidArgument("missing string argument 'replace'".to_owned())
+                })?;
+                let output_path = self.resolve_output_path(required_str(args, "output_path")?)?;
+                let mut opts = TextReplaceOptions::default();
+                if args
+                    .get("ignore_case")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    opts.case = CaseSensitivity::Insensitive;
+                }
+                let mut editor = PageEditor::open(&pdf_file, page_idx)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                let rep = editor
+                    .find_and_replace_text(find, replacement, &opts)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                let updated = editor
+                    .commit()
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                Ok(vec![text_content(
+                    json!({
+                        "operation": "replace_text",
+                        "output_path": output_path.display().to_string(),
+                        "occurrences_replaced": rep.occurrences_replaced,
+                        "objects_modified": rep.objects_modified,
+                    })
+                    .to_string(),
+                )])
+            }
+            "insert_text" => {
+                let text = required_str(args, "text")?;
+                let output_path = self.resolve_output_path(required_str(args, "output_path")?)?;
+                let x = args.get("x").and_then(Value::as_f64).unwrap_or(72.0) as f32;
+                let y = args.get("y").and_then(Value::as_f64).unwrap_or(72.0) as f32;
+                let font_size = args
+                    .get("font_size")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(12.0) as f32;
+                let opts = InsertTextOptions::new(text, Point::new(x, y), font_size);
+                let updated = insert_text(&pdf_file, page_idx, &opts)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                Ok(vec![text_content(
+                    json!({
+                        "operation": "insert_text",
+                        "page": page_idx,
+                        "output_path": output_path.display().to_string(),
+                    })
+                    .to_string(),
+                )])
+            }
+            "insert_html" => {
+                let html = required_str(args, "html")?;
+                let css = args.get("css").and_then(Value::as_str);
+                let rect_val = args.get("rect").ok_or_else(|| {
+                    McpError::InvalidArgument("insert_html requires 'rect'".to_owned())
+                })?;
+                let rect = parse_clip_value(rect_val)?;
+                let output_path = self.resolve_output_path(required_str(args, "output_path")?)?;
+                let updated = insert_htmlbox(&pdf_file, page_idx, rect, html, css)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                Ok(vec![text_content(
+                    json!({
+                        "operation": "insert_html",
+                        "page": page_idx,
+                        "output_path": output_path.display().to_string(),
+                    })
+                    .to_string(),
+                )])
+            }
+            "autolink" => {
+                let output_path = self.resolve_output_path(required_str(args, "output_path")?)?;
+                let (updated, added) = add_detected_web_links(&pdf_file)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                Ok(vec![text_content(
+                    json!({
+                        "operation": "autolink",
+                        "links_added": added,
+                        "output_path": output_path.display().to_string(),
+                    })
+                    .to_string(),
+                )])
+            }
+            other => Err(McpError::InvalidArgument(format!(
+                "unsupported rupdf_edit operation {other:?}; expected objects, replace_text, insert_text, insert_html, or autolink"
+            ))),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Tool 10: rupdf_template
+    // ---------------------------------------------------------------------
+
+    fn tool_template(&self, args: &Map<String, Value>) -> Result<Vec<Value>, McpError> {
+        let mode = args.get("mode").and_then(Value::as_str).unwrap_or("html");
+        let data_json = match args.get("data") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => "{}".to_owned(),
+        };
+        let data = TemplateValue::parse_json(&data_json)
+            .map_err(|err| McpError::InvalidArgument(format!("invalid template data: {err}")))?;
+
+        match mode {
+            "html" => {
+                let template_str =
+                    if let Some(inline) = args.get("template").and_then(Value::as_str) {
+                        inline.to_owned()
+                    } else {
+                        let path = self.resolve_path(required_str(args, "path")?)?;
+                        fs::read_to_string(&path)?
+                    };
+                let rendered = render_html_template_value(&template_str, &data)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                if let Some(out_raw) = args.get("output_path").and_then(Value::as_str) {
+                    let out_path = self.resolve_output_path(out_raw)?;
+                    fs::write(&out_path, rendered.as_bytes())?;
+                }
+                Ok(vec![text_content(
+                    json!({
+                        "mode": "html",
+                        "rendered": rendered,
+                    })
+                    .to_string(),
+                )])
+            }
+            "docx" => {
+                let in_path = self.resolve_path(required_str(args, "path")?)?;
+                let out_path = self.resolve_output_path(required_str(args, "output_path")?)?;
+                let raw_docx = fs::read(&in_path)?;
+                let rendered = render_docx_template_value(&raw_docx, &data)
+                    .map_err(|err| McpError::Document(err.to_string()))?;
+                fs::write(&out_path, &rendered)?;
+                Ok(vec![text_content(
+                    json!({
+                        "mode": "docx",
+                        "output_path": out_path.display().to_string(),
+                        "bytes": rendered.len(),
+                    })
+                    .to_string(),
+                )])
+            }
+            other => Err(McpError::InvalidArgument(format!(
+                "unsupported template mode {other:?}; expected html or docx"
+            ))),
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Tool 11: rupdf_intel
+    // ---------------------------------------------------------------------
+
+    fn tool_intel(&self, args: &Map<String, Value>) -> Result<Vec<Value>, McpError> {
+        let (_, doc) = self.open_document(args)?;
+        let pages_idx = self.select_pages(&doc, args.get("pages"))?;
+        let cancel = CancelToken::new();
+        let classifier = LayoutClassifier::new();
+        let mut stext_opts = StextOptions::default();
+        stext_opts.structured = true;
+
+        let mut pages_json = Vec::with_capacity(pages_idx.len());
+        for &page_idx in &pages_idx {
+            let page = doc
+                .page(page_idx)
+                .map_err(|err| McpError::Document(err.to_string()))?;
+            let list = page
+                .display_list()
+                .map_err(|err| McpError::Document(err.to_string()))?;
+            let tp = TextPage::from_display_list(&list, &stext_opts, &cancel)
+                .map_err(|err| McpError::Document(err.to_string()))?;
+
+            let layout: Vec<Value> = classifier
+                .classify_page(&tp)
+                .into_iter()
+                .map(|b| {
+                    json!({
+                        "kind": format!("{:?}", b.kind),
+                        "bbox": [b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1],
+                        "confidence": b.confidence,
+                        "text": b.text,
+                    })
+                })
+                .collect();
+            let charts: Vec<Value> = extract_charts_from_display_list(&list, &tp)
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "kind": format!("{:?}", c.kind),
+                        "title": c.title,
+                        "headers": c.headers,
+                        "rows": c.rows,
+                        "confidence": c.confidence,
+                    })
+                })
+                .collect();
+            let key_values: Vec<Value> = extract_key_value_pairs(&tp)
+                .into_iter()
+                .map(|kv| {
+                    json!({
+                        "key": kv.key,
+                        "value": kv.value,
+                        "confidence": kv.confidence,
+                    })
+                })
+                .collect();
+            let formulas: Vec<Value> = extract_mathml_from_page(&tp, page_idx)
+                .into_iter()
+                .map(|f| {
+                    json!({
+                        "page": f.page,
+                        "mathml": f.mathml,
+                        "latex_fallback": f.latex_fallback,
+                    })
+                })
+                .collect();
+            pages_json.push(json!({
+                "page": page_idx,
+                "layout": layout,
+                "charts": charts,
+                "key_values": key_values,
+                "formulas": formulas,
+            }));
+        }
+
+        Ok(vec![text_content(
+            json!({
+                "pages": pages_json,
+            })
+            .to_string(),
+        )])
+    }
 }
 
 // =========================================================================
@@ -1320,6 +1655,58 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["path"]
             }
+        },
+        {
+            "name": "rupdf_edit",
+            "description": "Inspect painted page objects, replace text, insert text or HTML boxes, or add auto-detected web links in a PDF.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "operation": { "type": "string", "enum": ["objects", "replace_text", "insert_text", "insert_html", "autolink"] },
+                    "page": { "type": "integer", "minimum": 0 },
+                    "output_path": { "type": "string" },
+                    "find": { "type": "string" },
+                    "replace": { "type": "string" },
+                    "ignore_case": { "type": "boolean" },
+                    "text": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "font_size": { "type": "number" },
+                    "html": { "type": "string" },
+                    "css": { "type": "string" },
+                    "rect": {},
+                    "password": { "type": "string" }
+                },
+                "required": ["path", "operation"]
+            }
+        },
+        {
+            "name": "rupdf_template",
+            "description": "Render Mustache-style HTML or DOCX templates using JSON data.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["html", "docx"] },
+                    "path": { "type": "string" },
+                    "template": { "type": "string" },
+                    "data": {},
+                    "output_path": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "rupdf_intel",
+            "description": "Run document intelligence: semantic layout classification, chart-to-table extraction, key-value extraction, and MathML formula extraction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "pages": {},
+                    "password": { "type": "string" }
+                },
+                "required": ["path"]
+            }
         }
     ])
 }
@@ -1468,7 +1855,7 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
         );
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 11);
 
         // 5. rupdf_info
         let info = call(
@@ -1594,6 +1981,42 @@ mod tests {
         assert_eq!(forms_body["has_form"], true);
         assert_eq!(forms_body["fields"][0]["name"], "customer");
         assert_eq!(forms_body["fields"][0]["value"], "Ada");
+
+        // 13. rupdf_edit (objects)
+        let edit_objs = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                "params": {"name": "rupdf_edit", "arguments": {"path": pdf_str, "operation": "objects", "page": 0}}
+            }),
+        );
+        assert_eq!(edit_objs["result"]["isError"], false);
+
+        // 14. rupdf_template (inline html)
+        let tpl = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                "params": {"name": "rupdf_template", "arguments": {"mode": "html", "template": "<p>Hello {{name}}</p>", "data": {"name": "RuPDF"}}}
+            }),
+        );
+        assert_eq!(tpl["result"]["isError"], false);
+        assert!(
+            tpl["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tpl")
+                .contains("Hello RuPDF")
+        );
+
+        // 15. rupdf_intel
+        let intel = call(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                "params": {"name": "rupdf_intel", "arguments": {"path": pdf_str}}
+            }),
+        );
+        assert_eq!(intel["result"]["isError"], false);
     }
 
     #[test]

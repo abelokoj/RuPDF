@@ -732,3 +732,27 @@ fn fe_displacement_diffuse_specular_lighting_and_css_clip_path_shapes_work_end_t
         "expected bluish lit opaque pixels"
     );
 }
+
+#[test]
+fn svg_generic_and_missing_fonts_fall_back_to_bundled_standard14_without_os_fonts() {
+    let options = OpenOptions {
+        fonts: Arc::new(rupdf_font::FontLibrary::bundled()),
+        ..OpenOptions::default()
+    };
+    let (svg_events, _warnings) = drawn(
+        "<text x='10' y='20' font-family='sans-serif' font-size='12'>Sans</text>
+         <text x='10' y='35' font-family='serif' font-size='12'>Serif</text>
+         <text x='10' y='50' font-family='monospace' font-size='12'>Mono</text>
+         <text x='10' y='65' font-family='system-ui' font-size='12'>Sys</text>
+         <text x='10' y='80' font-family='TotallyMissingFontXYZ' font-size='12'>Missing</text>",
+        &options,
+    );
+    let text_runs = svg_events
+        .iter()
+        .filter(|e| matches!(e, Event::FillText { .. }))
+        .count();
+    assert_eq!(
+        text_runs, 5,
+        "all 5 generic/missing font SVG text elements must render via bundled standard14 fonts"
+    );
+}

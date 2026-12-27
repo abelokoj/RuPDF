@@ -1,9 +1,9 @@
 //! Inspection and utility subcommands: `trace`, `grep`, and `cmapdump`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File as FsFile};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
@@ -15,7 +15,8 @@ use rupdf_display::{Device, DisplayList, Event, ReplayOptions, TraceDevice};
 use rupdf_font::WritingMode;
 use rupdf_font::cmap::CMap;
 use rupdf_stext::{
-    FlattenOptions, NeedleSyntax, SearchIndex, SearchOptions, Searcher, StextOptions, TextPage,
+    CaseMode, FlattenOptions, FuzzySearchOptions, NeedleSyntax, OcrConfusionWeights, SearchIndex,
+    SearchOptions, Searcher, StextOptions, TextPage, search_fuzzy,
 };
 use serde_json::{Value, json};
 
@@ -27,19 +28,27 @@ use crate::output_fmt::{
 };
 use crate::pages::parse_page_ranges;
 
-const TRACE_SHORT: &str = "p:o:W:H:S:U:Xd";
+/// Magic header written at the start of every `RuPDF` persistent `SearchIndex` file.
+pub(crate) const SEARCH_INDEX_MAGIC: &[u8; 8] = b"RuPDFsi\x01";
+
+const TRACE_SHORT: &str = "p:o:W:H:S:U:Xdb";
 const TRACE_LONG: &[LongFlag] = &[
     LongFlag::value("password"),
     LongFlag::value("output"),
+    LongFlag::switch("bbox"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
 
-const GREP_SHORT: &str = "p:iIrESwclnoHm:qO:P:T:";
+const GREP_SHORT: &str = "p:iIrEFavbSwclnoHm:qO:P:T:";
 const GREP_LONG: &[LongFlag] = &[
     LongFlag::switch("whole-words"),
     LongFlag::switch("regex"),
     LongFlag::switch("exact"),
+    LongFlag::switch("fixed-strings"),
+    LongFlag::switch("all"),
+    LongFlag::switch("invert-match"),
+    LongFlag::switch("bbox"),
     LongFlag::switch("ignore-case"),
     LongFlag::switch("case-sensitive"),
     LongFlag::switch("ignore-diacritics"),
@@ -187,6 +196,7 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                -S <pt>        Base font size for reflowable layout\n\
                -U <css>       User CSS stylesheet\n\
                -X             Disable document CSS styles\n\
+               -b / --bbox    Include explicit page bounding box attributes\n\
                -d             Print event count summary to stderr\n\
                --json         Emit JSON trace metadata and event summary",
             io.program
@@ -197,6 +207,7 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let input = &parsed.positionals()[0];
     let page_specs = &parsed.positionals()[1..];
     let show_stats = parsed.has('d');
+    let include_bbox = parsed.has('b') || parsed.has_long("bbox");
     let password = parsed.value('p').or_else(|| parsed.long_value("password"));
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
 
@@ -249,11 +260,19 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             )
         };
         let mut page_xml = Vec::new();
-        writeln!(
-            page_xml,
-            "<page number=\"{}\" mediabox=\"{mediabox}\">",
-            page_index + 1
-        )?;
+        if include_bbox {
+            writeln!(
+                page_xml,
+                "<page number=\"{}\" mediabox=\"{mediabox}\" bbox=\"{mediabox}\">",
+                page_index + 1
+            )?;
+        } else {
+            writeln!(
+                page_xml,
+                "<page number=\"{}\" mediabox=\"{mediabox}\">",
+                page_index + 1
+            )?;
+        }
         let mut device = TraceDevice::new(&mut page_xml);
         list.replay(&mut device, &ReplayOptions::default())?;
         device.finish()?;
@@ -321,14 +340,85 @@ struct FileGrepResult {
     matches: Vec<GrepMatch>,
 }
 
+/// Verifies that if `path` already exists on disk, it begins with [`SEARCH_INDEX_MAGIC`].
+///
+/// Returns `Ok(true)` when `path` exists and is a valid `RuPDF` search index file, `Ok(false)` when
+/// `path` does not exist yet, and `Err` when `path` already exists with unrelated content.
+pub(crate) fn verify_existing_index_file(path: &Path) -> CliResult<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    if !path.is_file() {
+        return Err(CliError::runtime(format!(
+            "cannot use non-file path {:?} for --index",
+            path.display()
+        )));
+    }
+    let mut f = FsFile::open(path)?;
+    let mut header = [0_u8; 8];
+    let n = f.read(&mut header)?;
+    if n < SEARCH_INDEX_MAGIC.len() || &header != SEARCH_INDEX_MAGIC {
+        return Err(CliError::runtime(format!(
+            "refusing to overwrite existing non-index file {:?} passed to --index",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
+/// Extracts `--fuzzy [<max_edits>]` or `--fuzzy=<max_edits>` before flag parsing so the optional
+/// numeric distance does not swallow the positional search pattern.
+fn extract_fuzzy_flag(args: &[String]) -> CliResult<(Vec<String>, Option<usize>)> {
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut fuzzy_max_edits: Option<usize> = None;
+    let mut i = 0;
+    let mut past_double_dash = false;
+    while i < args.len() {
+        let tok = &args[i];
+        if !past_double_dash && tok == "--" {
+            past_double_dash = true;
+            filtered.push(tok.clone());
+            i += 1;
+            continue;
+        }
+        if !past_double_dash && tok == "--fuzzy" {
+            let max_edits = if let Some(next) = args.get(i + 1)
+                && let Ok(n) = next.parse::<usize>()
+            {
+                i += 2;
+                n
+            } else {
+                i += 1;
+                1
+            };
+            fuzzy_max_edits = Some(max_edits);
+            continue;
+        }
+        if !past_double_dash && let Some(raw) = tok.strip_prefix("--fuzzy=") {
+            let n = raw.trim().parse::<usize>().map_err(|_| {
+                CliError::usage(format!(
+                    "invalid --fuzzy edit distance {raw:?}; expected non-negative integer"
+                ))
+            })?;
+            fuzzy_max_edits = Some(n);
+            i += 1;
+            continue;
+        }
+        filtered.push(tok.clone());
+        i += 1;
+    }
+    Ok((filtered, fuzzy_max_edits))
+}
+
 /// Runs `rupdf grep`.
 pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+    let (filtered_args, fuzzy_max_edits) = extract_fuzzy_flag(args)?;
     let spec = FlagSpec {
         short: GREP_SHORT,
         long: GREP_LONG,
         stop_at_first_positional: false,
     };
-    let parsed = ParsedArgs::parse(args, &spec)?;
+    let parsed = ParsedArgs::parse(&filtered_args, &spec)?;
     let json_mode = parsed.json || io.global_json;
 
     if parsed.help {
@@ -346,7 +436,10 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let count_only = parsed.has('c') || parsed.has_long("count");
     let files_only = parsed.has('l') || parsed.has_long("files-with-matches");
     let only_matching = parsed.has('o') || parsed.has_long("only-matching");
+    let invert_match = parsed.has('v') || parsed.has_long("invert-match");
+    let show_bbox = parsed.has('b') || parsed.has_long("bbox");
     let quiet = parsed.has('q') || parsed.has_long("quiet");
+    let _include_all = parsed.has('a') || parsed.has_long("all");
     let show_page_numbers = parsed.has('n')
         || parsed.has_long("page-number")
         || parsed.has_long("line-number")
@@ -376,8 +469,9 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .or_else(|| parsed.long_value("pages"))
         .map(str::to_owned);
 
-    let use_regex = parsed.has('r') || parsed.has_long("regex");
-    let use_exact = parsed.has('E') || parsed.has_long("exact");
+    let use_fixed = parsed.has('F') || parsed.has_long("fixed-strings");
+    let use_regex = !use_fixed && (parsed.has('r') || parsed.has_long("regex"));
+    let use_exact = use_fixed || parsed.has('E') || parsed.has_long("exact");
     let ignore_case = if parsed.has('I') || parsed.has_long("case-sensitive") {
         false
     } else if parsed.has('i') || parsed.has_long("ignore-case") {
@@ -422,6 +516,24 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         },
     };
 
+    let fuzzy_opts = fuzzy_max_edits.map(|max_dist| {
+        let mut opts = FuzzySearchOptions::default();
+        opts.max_distance = max_dist;
+        opts.min_similarity = if max_dist == 0 { 1.0 } else { 0.5 };
+        opts.ocr_confusion_weights = OcrConfusionWeights::Enabled;
+        opts.case_mode = if ignore_case {
+            CaseMode::Insensitive
+        } else {
+            CaseMode::Sensitive
+        };
+        opts.flatten = FlattenOptions {
+            keep_lines,
+            keep_paragraphs,
+            keep_hyphens,
+        };
+        opts
+    });
+
     let searcher = Searcher::new([pattern.as_str()], &search_opts)
         .map_err(|err| CliError::usage(format!("invalid search pattern {pattern:?}: {err}")))?;
 
@@ -454,7 +566,10 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         let cancel = CancelToken::new();
 
         let (candidate_pages, cached_pages): (Vec<usize>, BTreeMap<usize, TextPage>) =
-            if let Some(ref idx_target) = index_arg {
+            if let Some(ref idx_target) = index_arg
+                && fuzzy_opts.is_none()
+                && !invert_match
+            {
                 let raw_doc_bytes = fs::read(file_path)?;
                 let doc_hash = md5(&raw_doc_bytes);
                 drop(raw_doc_bytes);
@@ -464,7 +579,8 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     PathBuf::from(idx_target)
                 };
 
-                let existing_index = if idx_path.is_file() {
+                let is_existing_index = verify_existing_index_file(&idx_path)?;
+                let existing_index = if is_existing_index {
                     FsFile::open(&idx_path)
                         .ok()
                         .and_then(|f| SearchIndex::read_from(doc_hash, BufReader::new(f)).ok())
@@ -519,7 +635,70 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             };
 
         let collect_page_hits = |page_index: usize, text_page: &TextPage| -> Vec<GrepMatch> {
+            if let Some(ref fopts) = fuzzy_opts {
+                let hits = search_fuzzy(text_page, page_index, pattern, fopts);
+                let mut out = Vec::with_capacity(hits.len());
+                for hit in hits {
+                    let quads = hit
+                        .quads
+                        .iter()
+                        .map(|q| {
+                            [
+                                q.ul.x, q.ul.y, q.ur.x, q.ur.y, q.ll.x, q.ll.y, q.lr.x, q.lr.y,
+                            ]
+                        })
+                        .collect();
+                    out.push(GrepMatch {
+                        page: page_index + 1,
+                        line_text: hit.text.clone(),
+                        matched: hit.text,
+                        quads,
+                    });
+                }
+                if invert_match {
+                    if out.is_empty() {
+                        return text_page
+                            .lines()
+                            .iter()
+                            .map(|line| {
+                                let txt = text_page.line_text(line);
+                                GrepMatch {
+                                    page: page_index + 1,
+                                    matched: txt.clone(),
+                                    line_text: txt,
+                                    quads: Vec::new(),
+                                }
+                            })
+                            .collect();
+                    }
+                    return Vec::new();
+                }
+                return out;
+            }
+
             let hits = searcher.search_page(text_page, page_index);
+            if invert_match {
+                let matched_lines: HashSet<usize> = hits
+                    .iter()
+                    .filter_map(|h| text_page.line_of(h.chars.start))
+                    .collect();
+                let mut out = Vec::new();
+                for (line_idx, line) in text_page.lines().iter().enumerate() {
+                    if !matched_lines.contains(&line_idx) {
+                        let txt = text_page.line_text(line);
+                        if !txt.trim().is_empty() {
+                            out.push(GrepMatch {
+                                page: page_index + 1,
+                                matched: txt.clone(),
+                                line_text: txt,
+                                quads: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                return out;
+            }
+
             let mut out = Vec::with_capacity(hits.len());
             for hit in hits {
                 let matched = text_page.copy(hit.chars.clone());
@@ -629,6 +808,8 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "command": "grep",
             "pattern": pattern,
             "regex": use_regex,
+            "fuzzy_max_edits": fuzzy_max_edits,
+            "invert_match": invert_match,
             "ignore_case": ignore_case,
             "ignore_diacritics": ignore_diacritics,
             "whole_words": whole_words,
@@ -659,11 +840,32 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 } else {
                     &hit.line_text
                 };
+                let bbox_prefix = if show_bbox && !hit.quads.is_empty() {
+                    let mut x0 = f32::INFINITY;
+                    let mut y0 = f32::INFINITY;
+                    let mut x1 = f32::NEG_INFINITY;
+                    let mut y1 = f32::NEG_INFINITY;
+                    for q in &hit.quads {
+                        for &x in &[q[0], q[2], q[4], q[6]] {
+                            x0 = x0.min(x);
+                            x1 = x1.max(x);
+                        }
+                        for &y in &[q[1], q[3], q[5], q[7]] {
+                            y0 = y0.min(y);
+                            y1 = y1.max(y);
+                        }
+                    }
+                    format!("[{x0:.1},{y0:.1},{x1:.1},{y1:.1}]:")
+                } else {
+                    String::new()
+                };
                 match (show_filename, show_page_numbers) {
-                    (true, true) => writeln!(io.stdout, "{}:{}:{}", res.file, hit.page, text)?,
-                    (true, false) => writeln!(io.stdout, "{}:{}", res.file, text)?,
-                    (false, true) => writeln!(io.stdout, "{}:{}", hit.page, text)?,
-                    (false, false) => writeln!(io.stdout, "{text}")?,
+                    (true, true) => {
+                        writeln!(io.stdout, "{}:{}:{bbox_prefix}{text}", res.file, hit.page)?;
+                    }
+                    (true, false) => writeln!(io.stdout, "{}:{bbox_prefix}{text}", res.file)?,
+                    (false, true) => writeln!(io.stdout, "{}:{bbox_prefix}{text}", hit.page)?,
+                    (false, false) => writeln!(io.stdout, "{bbox_prefix}{text}")?,
                 }
             }
         }
@@ -685,6 +887,11 @@ fn write_grep_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -I / --case-sensitive      Case-sensitive search\n\
            -r / --regex               Regular expression search\n\
            -E / --exact               Exact literal match\n\
+           -F / --fixed-strings       Fixed literal string search\n\
+           --fuzzy [max_edits]        OCR-aware fuzzy search (default 1 edit)\n\
+           -a / --all                 Search all text\n\
+           -v / --invert-match        Select non-matching lines\n\
+           -b / --bbox                Include match bounding box coordinates\n\
            -S / --ignore-diacritics   Ignore diacritics / accents\n\
            -w / --whole-words         Whole words only\n\
            --keep-lines               Preserve line breaks instead of joining lines with spaces\n\

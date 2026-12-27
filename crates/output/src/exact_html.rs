@@ -7,12 +7,14 @@ use std::io::Write;
 use rupdf_core::number::format_real_f32;
 use rupdf_core::xml::escape_text;
 use rupdf_core::{ColorRgba8, Rect};
+use rupdf_display::DisplayList;
 use rupdf_font::WritingMode;
 use rupdf_stext::{
     Block, BlockContent, FontInfo, Line, Style, Table, TextChar, TextPage, TextRole,
 };
 
 use crate::OutputError;
+use crate::svg::{render_background_layer, render_text_page_background};
 
 // =========================================================================
 // E-45: Exact-Layout HTML + CSS
@@ -82,6 +84,32 @@ pub fn write_exact_html(
     options: &ExactHtmlOptions,
     out: &mut impl Write,
 ) -> Result<(), OutputError> {
+    let pairs: Vec<(&TextPage, Option<&DisplayList>)> = pages.iter().map(|p| (p, None)).collect();
+    write_exact_html_internal(&pairs, options, out)
+}
+
+/// Writes `pages` as a standalone pixel-accurate positioned `HTML`+`CSS` document (`E-45`) with
+/// an inline `<svg class="rupdf-bg">` background layer containing all non-text vector paths,
+/// shadings, and raster images from each page's [`DisplayList`].
+///
+/// # Errors
+///
+/// Returns [`OutputError::Io`] or rendering errors if writing to `out` fails.
+pub fn write_exact_html_with_display_lists(
+    pages: &[(&TextPage, &DisplayList)],
+    options: &ExactHtmlOptions,
+    out: &mut impl Write,
+) -> Result<(), OutputError> {
+    let pairs: Vec<(&TextPage, Option<&DisplayList>)> =
+        pages.iter().map(|&(p, dl)| (p, Some(dl))).collect();
+    write_exact_html_internal(&pairs, options, out)
+}
+
+fn write_exact_html_internal(
+    pages: &[(&TextPage, Option<&DisplayList>)],
+    options: &ExactHtmlOptions,
+    out: &mut impl Write,
+) -> Result<(), OutputError> {
     let scale = if options.scale.is_finite() && options.scale > 0.0 {
         options.scale
     } else {
@@ -109,6 +137,7 @@ pub fn write_exact_html(
          body{{margin:0;padding:{}px;background:{body_bg};display:flex;flex-direction:column;\
          align-items:center;gap:{}px;}}\n\
          .rupdf-page{{position:relative;background:#ffffff;overflow:hidden;{page_shadow_css}}}\n\
+         .rupdf-bg{{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;}}\n\
          .rupdf-line{{position:absolute;white-space:pre;margin:0;padding:0;line-height:1;}}\n\
          .rupdf-cell-guide{{position:absolute;border:0.5pt solid rgba(0,0,0,0.18);\
          pointer-events:none;box-sizing:border-box;}}\n\
@@ -120,7 +149,7 @@ pub fn write_exact_html(
         format_real_f32(gap),
     )?;
 
-    for (page_idx, page) in pages.iter().enumerate() {
+    for (page_idx, &(page, display_list)) in pages.iter().enumerate() {
         let bounds = page.bounds();
         let page_w = bounds.width() * scale;
         let page_h = bounds.height() * scale;
@@ -132,6 +161,14 @@ pub fn write_exact_html(
             format_real_f32(page_w),
             format_real_f32(page_h),
         )?;
+
+        let bg_svg = match display_list {
+            Some(list) => render_background_layer(list, bounds, scale)?,
+            None => render_text_page_background(page, bounds, scale),
+        };
+        if let Some(svg) = bg_svg {
+            writeln!(out, "{svg}")?;
+        }
 
         if options.table_layout == TableLayoutMode::WithGridGuides {
             for table in page.tables() {
@@ -177,35 +214,55 @@ fn write_positioned_line(
         return Ok(());
     }
 
-    let left = (line.bbox.x0 - bounds.x0) * scale;
-    let top = (line.bbox.y0 - bounds.y0) * scale;
-    let height = (line.bbox.height() * scale).max(1.0);
-
-    let mut style = format!(
-        "left:{}pt;top:{}pt;height:{}pt;",
-        format_real_f32(left),
-        format_real_f32(top),
-        format_real_f32(height),
-    );
-
     let is_vertical = line.writing_mode == WritingMode::Vertical;
-    if is_vertical {
-        style.push_str("writing-mode:vertical-rl;");
-    }
-
     let (ref_dx, ref_dy) = if is_vertical {
         (0.0_f32, 1.0_f32)
     } else {
         (1.0_f32, 0.0_f32)
     };
     let angle_rad = line.direction.y.atan2(line.direction.x) - ref_dy.atan2(ref_dx);
-    if angle_rad.abs() > 0.01 {
-        let _ = write!(
-            style,
-            "transform-origin:0 0;transform:rotate({}deg);",
-            format_real_f32(angle_rad.to_degrees()),
+    let is_rotated = angle_rad.abs() > 0.01;
+
+    let style = if is_rotated {
+        // Anchor rotated text directly at the line's baseline origin `(origin.x, origin.y)` so
+        // rotating around `transform-origin:0 0` does not displace the line by its AABB extent.
+        let first = &chars[0];
+        let left = (first.origin.x - bounds.x0) * scale;
+        let top = (first.origin.y - bounds.y0) * scale;
+        let ascent_em = page
+            .font(first.font)
+            .map_or(0.8, |f| if f.ascent > 0.0 { f.ascent } else { 0.8 });
+        let ascent_pt = (first.size * ascent_em * scale).max(0.0);
+        let mut s = format!(
+            "left:{}pt;top:{}pt;",
+            format_real_f32(left),
+            format_real_f32(top),
         );
-    }
+        if is_vertical {
+            s.push_str("writing-mode:vertical-rl;");
+        }
+        let _ = write!(
+            s,
+            "transform-origin:0 0;transform:rotate({}deg) translateY(-{}pt);",
+            format_real_f32(angle_rad.to_degrees()),
+            format_real_f32(ascent_pt),
+        );
+        s
+    } else {
+        let left = (line.bbox.x0 - bounds.x0) * scale;
+        let top = (line.bbox.y0 - bounds.y0) * scale;
+        let height = (line.bbox.height() * scale).max(1.0);
+        let mut s = format!(
+            "left:{}pt;top:{}pt;height:{}pt;",
+            format_real_f32(left),
+            format_real_f32(top),
+            format_real_f32(height),
+        );
+        if is_vertical {
+            s.push_str("writing-mode:vertical-rl;");
+        }
+        s
+    };
 
     let is_rtl = chars.iter().map(|c| c.bidi_level).min().unwrap_or(0) % 2 == 1;
     let dir_attr = if is_rtl { " dir=\"rtl\"" } else { "" };
@@ -835,7 +892,7 @@ mod tests {
     use std::sync::Arc;
 
     use rupdf_core::{CancelToken, Matrix, Point};
-    use rupdf_display::{DisplayList, Event, Paint, Text, TextFont, TextSpan};
+    use rupdf_display::{Event, Paint, Text, TextFont, TextSpan};
     use rupdf_stext::StextOptions;
 
     use super::*;
@@ -943,5 +1000,85 @@ mod tests {
         assert!(json.contains("\"id\": \"chunk-0001\""));
         assert!(json.contains("\"token_estimate\":"));
         assert!(json.contains("\"bboxes\":"));
+    }
+
+    #[test]
+    fn exact_html_emits_svg_background_and_anchors_rotated_text_at_origin() {
+        let font = proportional(
+            "TestSans",
+            1000.0,
+            " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:-",
+        );
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 300.0, 300.0));
+
+        // Add a non-text vector rectangle path.
+        let mut rect_path = rupdf_core::Path::new();
+        rect_path.rect(Rect::new(10.0, 20.0, 120.0, 80.0));
+        builder.push(Event::FillPath {
+            path: Arc::new(rect_path),
+            rule: rupdf_display::FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::rgb(1.0, 0.0, 0.0),
+        });
+
+        // Add a 90-degree rotated text line starting at baseline origin (100, 200) going upward.
+        let size = 12.0_f32;
+        let rot = Matrix::new(0.0, -size, -size, 0.0, 0.0, 0.0);
+        let mut span = TextSpan::new(TextFont::Font(font.clone()), rot, WritingMode::Horizontal);
+        let mut y = 200.0_f32;
+        for ch in "SIDEWAYS".chars() {
+            let id = font.glyph_for_char(ch);
+            let adv = id.map_or(0.6, |g| font.advance(g, WritingMode::Horizontal));
+            let mut buf = [0_u8; 4];
+            span.push(
+                id,
+                Point::new(100.0, y),
+                adv,
+                u32::from(ch),
+                ch.encode_utf8(&mut buf),
+            );
+            y -= adv * size;
+        }
+        builder.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::rgb(0.0, 0.0, 0.0),
+        });
+
+        let list = builder.finish();
+        let page =
+            TextPage::from_display_list(&list, &StextOptions::semantic(), &CancelToken::new())
+                .expect("extracts text page");
+
+        let mut out = Vec::new();
+        write_exact_html_with_display_lists(
+            &[(&page, &list)],
+            &ExactHtmlOptions::default(),
+            &mut out,
+        )
+        .expect("writes exact html with background");
+        let html = String::from_utf8(out).expect("utf8");
+
+        // Inline SVG background layer must exist and contain the red path, without duplicating text.
+        let svg_pos = html
+            .find("<svg class=\"rupdf-bg\"")
+            .expect("inline background svg");
+        let line_pos = html
+            .find("<div class=\"rupdf-line\"")
+            .expect("positioned text line");
+        assert!(svg_pos < line_pos, "background svg must precede text layer");
+        assert!(html.contains("#ff0000"), "red vector fill preserved in svg");
+        assert!(
+            !html[svg_pos..line_pos].contains("<text"),
+            "background svg must not duplicate text elements"
+        );
+
+        // Rotated line must anchor at baseline origin (100, 200), not AABB top-left (~y=142).
+        let line_tag = &html[line_pos..];
+        assert!(
+            line_tag.contains("left:100pt;top:200pt;"),
+            "rotated text must anchor at baseline origin (100, 200), got: {line_tag}"
+        );
+        assert!(line_tag.contains("transform-origin:0 0;transform:rotate(-90deg)"));
     }
 }

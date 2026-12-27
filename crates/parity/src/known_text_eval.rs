@@ -1,8 +1,10 @@
-//! Pure-Rust known-text synthesis and Gate 6 accuracy scorer.
+//! Pure-Rust known-text PDF round-trip synthesis and Gate 6 accuracy scorer.
 //!
 //! Synthesizes all 200 deterministic known-text documents (150 tuning `kt-000`..`kt-149` and
-//! 50 held-out `kt-150`..`kt-199`) directly into [`DisplayList`] pages using bundled URW fonts,
-//! runs [`TextPage::from_display_list`] with [`StextOptions::semantic`], and enforces Gate 6
+//! 50 held-out `kt-150`..`kt-199`), writes each document out to real PDF bytes via
+//! [`rupdf::create_pdf_writer`] with embedded subset CID-keyed fonts and `/ToUnicode` CMaps,
+//! reopens the raw PDF bytes via [`rupdf::Document::from_bytes`], extracts structured text via
+//! [`rupdf::Page::text`] with [`StextOptions::semantic`], and enforces Gate 6
 //! (`heldout_word_f1 >= 0.95` and `heldout_order_accuracy >= 0.95`) without any external binary.
 
 use std::collections::{BTreeMap, HashMap};
@@ -11,13 +13,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rupdf::{Document, OpenOptions, PageExtras, PdfWriteOptions, Sink, create_pdf_writer};
 use rupdf_core::text::{BaseDirection, BidiParagraph, Script as TextScript, normalize_nfkc};
-use rupdf_core::{CancelToken, Matrix, Path as GeomPath, Point, Rect};
+use rupdf_core::{Matrix, Path as GeomPath, Point, Rect};
 use rupdf_display::{
     DisplayList, DisplayListBuilder, Event, Paint, StrokeStyle, Text, TextFont, TextSpan,
 };
 use rupdf_font::{Font, FontLibrary, WritingMode};
-use rupdf_stext::{OutputFormat, OutputOptions, StextOptions, TextPage, TextWriter};
+use rupdf_stext::{OutputFormat, OutputOptions, StextOptions, TextWriter};
 
 use crate::known_text::{self, KnownTextDoc, Layout, Script, Split, TOTAL_DOCUMENTS};
 use crate::tsv;
@@ -144,9 +147,9 @@ fn parse_out_dir(root: &Path, args: &[&str]) -> Result<Option<PathBuf>, String> 
     }
 }
 
-/// Evaluates the deterministic known-text documents at `indices` in pure Rust.
+/// Evaluates the deterministic known-text documents at `indices` via real PDF write+parse round-trip.
 pub(crate) fn evaluate_indices(indices: &[usize]) -> Result<EvalSummary, String> {
-    let fonts = FontLibrary::bundled();
+    let fonts = Arc::new(FontLibrary::bundled());
     let regular = fonts
         .standard14("Times-Roman")
         .or_else(|| fonts.standard14("Helvetica"))
@@ -154,14 +157,16 @@ pub(crate) fn evaluate_indices(indices: &[usize]) -> Result<EvalSummary, String>
     let bold = fonts
         .standard14("Times-Bold")
         .unwrap_or_else(|| regular.clone());
+    let open_opts = OpenOptions::new().with_fonts(Arc::clone(&fonts));
     let options = StextOptions::semantic();
-    let cancel = CancelToken::new();
 
     let mut scores = Vec::with_capacity(indices.len());
     for &index in indices {
         let doc = known_text::build_document(index);
-        let pages = synthesize_document(&doc, &regular, &bold);
-        let extracted = extract_pages(&pages, &options, &cancel)?;
+        let (doc_regular, doc_bold) = select_document_fonts(&doc, &regular, &bold)?;
+        let pages = synthesize_document(&doc, &doc_regular, &doc_bold);
+        let pdf_bytes = serialize_pages_to_pdf(&pages)?;
+        let extracted = reopen_and_extract_pdf(&pdf_bytes, pages.len(), &open_opts, &options)?;
         let (ref_tokens, hyp_tokens, word_f1, order_accuracy) =
             score_texts(&doc.ground_truth, &extracted);
         scores.push(DocScore {
@@ -303,17 +308,222 @@ fn write_reports(out_dir: &Path, summary: &EvalSummary) -> Result<(), String> {
         .map_err(|error| format!("cannot write {}: {error}", summary_path.display()))
 }
 
-fn extract_pages(
-    pages: &[DisplayList],
+fn select_document_fonts(
+    doc: &KnownTextDoc,
+    regular: &Font,
+    bold: &Font,
+) -> Result<(Font, Font), String> {
+    let all_covered = doc
+        .ground_truth
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .chain([' ', '-'])
+        .all(|ch| regular.glyph_for_char(ch).is_some() && bold.glyph_for_char(ch).is_some());
+    if all_covered {
+        return Ok((regular.clone(), bold.clone()));
+    }
+    let reg_font = build_unicode_truetype_font(
+        &format!("KnownTextReg{}", doc.id),
+        &doc.ground_truth,
+        regular,
+        false,
+    )?;
+    let bold_font = build_unicode_truetype_font(
+        &format!("KnownTextBold{}", doc.id),
+        &doc.ground_truth,
+        bold,
+        true,
+    )?;
+    Ok((reg_font, bold_font))
+}
+
+/// Builds a valid TrueType font covering every non-control Unicode scalar in `text` (plus space
+/// and hyphen) so `PdfWriter` embeds a real subset CIDFontType2 with `/W` widths and `/ToUnicode`.
+fn build_unicode_truetype_font(
+    name: &str,
+    text: &str,
+    fallback: &Font,
+    is_bold: bool,
+) -> Result<Font, String> {
+    let mut unique = Vec::new();
+    for ch in [' ', '-']
+        .into_iter()
+        .chain(text.chars().filter(|ch| !ch.is_control()))
+    {
+        if !unique.contains(&ch) {
+            unique.push(ch);
+        }
+    }
+
+    let count = u16::try_from(unique.len() + 1).map_err(|_| {
+        format!(
+            "too many unique glyphs ({}) for TrueType font",
+            unique.len()
+        )
+    })?;
+    let words = |vals: &[i16]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_be_bytes()).collect() };
+
+    let mut glyf = Vec::new();
+    let mut loca = vec![0_u8; 8]; // glyph 0 (.notdef) is empty
+    for idx in 0..unique.len() {
+        let side = 300 + (idx as i16 % 20) * 10;
+        let pts: [(i16, i16); 4] = [(80, 0), (80, side), (80 + side, side), (80 + side, 0)];
+        let mut g = words(&[1, 80, 0, 500, 500, (pts.len() - 1) as i16, 0]);
+        g.extend(std::iter::repeat_n(1_u8, pts.len()));
+        let mut px = 0_i16;
+        for &(x, _) in &pts {
+            g.extend((x - px).to_be_bytes());
+            px = x;
+        }
+        let mut py = 0_i16;
+        for &(_, y) in &pts {
+            g.extend((y - py).to_be_bytes());
+            py = y;
+        }
+        g.resize(g.len().next_multiple_of(4), 0);
+        glyf.extend(g);
+        loca.extend((glyf.len() as u32).to_be_bytes());
+    }
+
+    let mut head = vec![0_u8; 54];
+    head[..4].copy_from_slice(&[0, 1, 0, 0]);
+    head[12..16].copy_from_slice(&0x5F0F_3CF5_u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+    head[36..44].copy_from_slice(&words(&[0, -200, 600, 800]));
+    if is_bold {
+        head[44..46].copy_from_slice(&1_u16.to_be_bytes());
+    }
+    head[51] = 1; // 32-bit loca offsets
+
+    let mut hhea = vec![0_u8; 36];
+    hhea[..8].copy_from_slice(&words(&[1, 0, 800, -200]));
+    hhea[34..36].copy_from_slice(&count.to_be_bytes());
+
+    let mut hmtx = Vec::with_capacity(usize::from(count) * 4);
+    hmtx.extend(600_u16.to_be_bytes());
+    hmtx.extend(0_i16.to_be_bytes());
+    for &ch in &unique {
+        let adv = (char_advance(fallback, ch) * 1000.0)
+            .round()
+            .clamp(0.0, 2000.0) as u16;
+        hmtx.extend(adv.to_be_bytes());
+        hmtx.extend(0_i16.to_be_bytes());
+    }
+
+    let mut maxp = vec![0_u8; 32];
+    maxp[..4].copy_from_slice(&[0, 1, 0, 0]);
+    maxp[4..6].copy_from_slice(&count.to_be_bytes());
+    maxp[7] = 64;
+    maxp[9] = 1;
+    maxp[15] = 2;
+
+    // Format 12 cmap (platform 3, encoding 10) covering all BMP and supplementary Unicode scalars.
+    let mut codes: Vec<(u32, u32)> = (1_u32..)
+        .zip(&unique)
+        .map(|(gid, &ch)| (u32::from(ch), gid))
+        .collect();
+    codes.sort_unstable();
+    let groups = codes.len() as u32;
+    let mut cmap = Vec::new();
+    for v in [0_u16, 1, 3, 10, 0, 12, 12, 0] {
+        cmap.extend(v.to_be_bytes());
+    }
+    for v in [16 + groups * 12, 0, groups] {
+        cmap.extend(v.to_be_bytes());
+    }
+    for (code, gid) in codes {
+        for v in [code, code, gid] {
+            cmap.extend(v.to_be_bytes());
+        }
+    }
+
+    let utf16_name: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let name_len = u16::try_from(utf16_name.len())
+        .map_err(|_| format!("font name '{name}' too long for TrueType name table"))?;
+    let mut name_tbl = Vec::new();
+    for v in [
+        0_u16, 2, 30, 3, 1, 0x409, 1, name_len, 0, 3, 1, 0x409, 6, name_len, 0,
+    ] {
+        name_tbl.extend(v.to_be_bytes());
+    }
+    name_tbl.extend(utf16_name);
+
+    let mut tables = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+        (*b"name", name_tbl),
+    ];
+    tables.sort_by_key(|(tag, _)| *tag);
+
+    let mut sfnt = vec![0_u8, 1, 0, 0];
+    sfnt.extend((tables.len() as u16).to_be_bytes());
+    sfnt.extend([0_u8; 6]);
+    let mut offset = 12 + tables.len() * 16;
+    for (tag, data) in &tables {
+        sfnt.extend(tag);
+        sfnt.extend([0_u8; 4]);
+        sfnt.extend((offset as u32).to_be_bytes());
+        sfnt.extend((data.len() as u32).to_be_bytes());
+        offset += data.len().next_multiple_of(4);
+    }
+    for (_, data) in &tables {
+        sfnt.extend(data);
+        sfnt.resize(sfnt.len().next_multiple_of(4), 0);
+    }
+    Font::from_bytes(Arc::from(sfnt), 0)
+        .map_err(|error| format!("cannot load synthesized TrueType font '{name}': {error}"))
+}
+
+fn serialize_pages_to_pdf(pages: &[DisplayList]) -> Result<Vec<u8>, String> {
+    let (sink, buffer) = Sink::memory();
+    let mut writer = create_pdf_writer(PdfWriteOptions::default(), sink)
+        .map_err(|error| format!("cannot create PDF writer: {error}"))?;
+    let extras = PageExtras::default();
+    for (number, list) in pages.iter().enumerate() {
+        writer
+            .add_page_with(list, &extras)
+            .map_err(|error| format!("cannot write PDF page {}: {error}", number + 1))?;
+    }
+    writer
+        .finish()
+        .map_err(|error| format!("cannot finish PDF document: {error}"))?;
+    let pdf_bytes = buffer.take();
+    if !pdf_bytes.starts_with(b"%PDF-") {
+        return Err("serialized known-text PDF is missing %PDF- header".to_owned());
+    }
+    Ok(pdf_bytes)
+}
+
+fn reopen_and_extract_pdf(
+    pdf_bytes: &[u8],
+    expected_pages: usize,
+    open_opts: &OpenOptions,
     options: &StextOptions,
-    cancel: &CancelToken,
 ) -> Result<String, String> {
+    let document = Document::from_bytes(Arc::from(pdf_bytes), Some("known-text.pdf"), open_opts)
+        .map_err(|error| format!("cannot reopen synthesized PDF bytes: {error}"))?;
+    let page_count = document.page_count();
+    if page_count != expected_pages {
+        return Err(format!(
+            "reopened PDF page count mismatch: wrote {expected_pages}, read {page_count}"
+        ));
+    }
+
     let mut writer = TextWriter::new(Vec::new(), OutputFormat::Text, OutputOptions::default())
         .map_err(|error| format!("cannot initialize text writer: {error}"))?;
-    for (number, list) in pages.iter().enumerate() {
-        let page = TextPage::from_display_list(list, options, cancel)
+    for number in 0..page_count {
+        let page = document
+            .page(number)
+            .map_err(|error| format!("cannot load reopened PDF page {}: {error}", number + 1))?;
+        let text_page = page
+            .text(options)
             .map_err(|error| format!("stext extraction failed on page {}: {error}", number + 1))?;
-        writer.write_page(&page, number).map_err(|error| {
+        writer.write_page(&text_page, number).map_err(|error| {
             format!(
                 "cannot write extracted text for page {}: {error}",
                 number + 1
@@ -1507,7 +1717,7 @@ mod tests {
     #[test]
     fn evaluates_four_document_tuning_and_heldout_slice_above_gate6() {
         // 2 tuning documents (SingleProse + TwoColumn) and 2 held-out documents
-        // (MergedTable + Footnotes) exercising pure-Rust DisplayList synthesis + stext.
+        // (MergedTable/Cyrillic + Footnotes/Arabic) exercising real PDF write + reopen + stext.
         let summary = evaluate_indices(&[0, 11, 153, 154]).expect("evaluate 4-doc slice");
         assert_eq!(summary.tuning_count, 2);
         assert_eq!(summary.heldout_count, 2);
@@ -1516,6 +1726,25 @@ mod tests {
             summary.passes_gate6(),
             "expected Gate 6 pass on 4-doc slice: {summary:?}"
         );
+        for score in &summary.scores {
+            assert!(
+                score.word_f1 >= 0.95 && score.order_accuracy >= 0.95,
+                "{} ({:?}/{:?}): word_f1={:.4}, order={:.4}",
+                score.id,
+                score.script,
+                score.layout,
+                score.word_f1,
+                score.order_accuracy
+            );
+        }
+    }
+
+    #[test]
+    fn roundtrips_non_latin_scripts_through_real_pdf() {
+        // Arabic (40), Hebrew (50), Devanagari (60), and CJK (70) must write real PDF bytes with
+        // embedded CID fonts + ToUnicode CMaps and extract cleanly above Gate 6 thresholds.
+        let summary = evaluate_indices(&[40, 50, 60, 70]).expect("evaluate non-Latin PDF slice");
+        assert_eq!(summary.scores.len(), 4);
         for score in &summary.scores {
             assert!(
                 score.word_f1 >= 0.95 && score.order_accuracy >= 0.95,

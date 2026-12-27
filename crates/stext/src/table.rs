@@ -8,11 +8,13 @@ use crate::cover::{Cover, Span};
 use crate::frame::{Frame, shared, touches};
 use crate::lines::{measure, part_of};
 use crate::raw::{RawBlock, RawCell, RawChar, RawContent, RawLine, RawTable, Rule};
-use crate::tags::{TaggedCellPath, Tags};
+use crate::tags::{MAX_TAGGED_SPAN, TaggedCellPath, Tags};
 use crate::{StextOptions, Style, TableKind, Tuning};
 
 /// Ruled tables looked for on one page.
 const MAX_TABLES: usize = 256;
+/// Maximum total cells (`rows * cols`) allocated for a single structure-tagged table grid.
+const MAX_TAGGED_TABLE_CELLS: usize = 65_536;
 /// Aligned lines from which a row is split although all its cells have borders.
 const SPLIT_BORDERED: usize = 3;
 /// Aligned lines from which a row is split when some borders are missing.
@@ -401,13 +403,20 @@ fn build_one_tagged_table(
         .iter()
         .map(|row| {
             row.iter()
-                .map(|c| c.col_span_hint.unwrap_or(1))
-                .sum::<usize>()
+                .map(|c| c.col_span_hint.unwrap_or(1).clamp(1, MAX_TAGGED_SPAN))
+                .fold(0_usize, usize::saturating_add)
         })
         .max()
         .unwrap_or(0);
 
-    if num_rows == 0 || max_logical_cols == 0 || (num_rows < 2 && max_logical_cols < 2) {
+    let grid_too_large = num_rows
+        .checked_mul(max_logical_cols)
+        .is_none_or(|cells| cells > MAX_TAGGED_TABLE_CELLS);
+    if num_rows == 0
+        || max_logical_cols == 0
+        || (num_rows < 2 && max_logical_cols < 2)
+        || grid_too_large
+    {
         let restore: Vec<RawLine> = draft_rows
             .into_iter()
             .flat_map(|r| r.into_iter().flat_map(|c| c.lines))
@@ -459,7 +468,10 @@ fn build_one_tagged_table(
 
             let (col_start, col_span) = if let Some(explicit_cs) = draft.col_span_hint {
                 let start = cursor_col.min(num_cols - 1);
-                let span = explicit_cs.min(num_cols - start).max(1);
+                let span = explicit_cs
+                    .clamp(1, MAX_TAGGED_SPAN)
+                    .min(num_cols - start)
+                    .max(1);
                 (start, span)
             } else if use_geom_spans && row_len < num_cols {
                 let first_match = ref_spans
@@ -497,9 +509,9 @@ fn build_one_tagged_table(
                 (start, 1)
             };
 
-            let row_span = draft
-                .row_span_hint
-                .map_or(1, |rs| rs.min(num_rows - r_idx).max(1));
+            let row_span = draft.row_span_hint.map_or(1, |rs| {
+                rs.clamp(1, MAX_TAGGED_SPAN).min(num_rows - r_idx).max(1)
+            });
 
             for row_occ in occupied
                 .iter_mut()
@@ -1487,5 +1499,88 @@ fn add_to_row(cells: &mut Vec<RawCell>, line: RawLine, row: usize, columns: &[Sp
             bbox: line.bbox,
             lines: vec![line],
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rupdf_core::ColorRgba8;
+    use rupdf_display::StructureRole;
+
+    use super::*;
+    use crate::tags::TagTree;
+    use crate::{FontId, TextChar};
+
+    fn dummy_line(node: u32, x0: f32, y0: f32) -> RawLine {
+        let quad = Quad::from_rect(Rect::new(x0, y0, x0 + 20.0, y0 + 10.0));
+        let raw_char = RawChar {
+            ch: TextChar {
+                c: 'A',
+                origin: Point::new(x0, y0 + 8.0),
+                quad,
+                size: 10.0,
+                color: ColorRgba8::BLACK,
+                style: Style::default(),
+                bidi_level: 0,
+                font: FontId(0),
+                language: None,
+                structure: None,
+            },
+            pen: Point::new(x0, y0 + 8.0),
+            end: Point::new(x0 + 20.0, y0 + 8.0),
+            frame: Frame::HORIZONTAL,
+            is_vertical: false,
+            starts: true,
+            node,
+            seq: node,
+        };
+        RawLine {
+            chars: vec![raw_char],
+            frame: Frame::HORIZONTAL,
+            is_vertical: false,
+            u0: x0,
+            u1: x0 + 20.0,
+            v: y0 + 8.0,
+            size: 10.0,
+            bbox: Rect::new(x0, y0, x0 + 20.0, y0 + 10.0),
+            is_rtl: false,
+            node,
+            seq: node,
+        }
+    }
+
+    #[test]
+    fn tagged_table_rejects_oversized_grid_allocation() {
+        let mut tree = TagTree::default();
+        tree.begin(Some(StructureRole::Table), &Arc::from("Table"), 0);
+        let mut lines = Vec::new();
+        // 300 rows * 256 cols = 76_800 > MAX_TAGGED_TABLE_CELLS (65_536).
+        for row_idx in 0..300_u32 {
+            tree.begin(Some(StructureRole::TableRow), &Arc::from("TR"), row_idx);
+            let cell_name = if row_idx == 0 {
+                "TD;ColSpan=999999"
+            } else {
+                "TD"
+            };
+            tree.begin(Some(StructureRole::TableData), &Arc::from(cell_name), 0);
+            let cell_node = tree.current();
+            lines.push(dummy_line(cell_node, 10.0, row_idx as f32 * 12.0));
+            tree.end();
+            tree.end();
+        }
+        tree.end();
+        let tags = tree.finish();
+
+        let (tables, untagged) =
+            extract_tagged_tables(lines, &[], &tags, &Tuning::default(), &CancelToken::new())
+                .expect("extracts without OOM");
+        assert!(tables.is_empty(), "oversized tagged table must be rejected");
+        assert_eq!(
+            untagged.len(),
+            300,
+            "rejected table lines must be preserved as untagged lines"
+        );
     }
 }

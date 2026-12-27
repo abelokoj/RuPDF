@@ -10,10 +10,11 @@ use rupdf_font::{
     FallbackQuery, Font, FontLibrary, GlyphId, ShapeDirection, ShapeOptions, shape_with_fallback,
 };
 use rupdf_pdf::content::LayerVisibility;
-use rupdf_pdf::interactive::{AnnotationKind, FieldKind, FieldValue, Form};
+use rupdf_pdf::interactive::{AnnotationKind, Color, FieldKind, FieldValue, Form};
 use rupdf_pdf::syntax::ObjRef;
 
 use crate::actions::{Action, PanelKind, PlatformCommand};
+use crate::canvas_tools::CanvasTool;
 use crate::panels::{JsConsentState, SignaturesPanel, pdf_rect_to_page_rect};
 use crate::tabs::{
     ModalDialog, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT, TabId, ViewerApp,
@@ -194,6 +195,61 @@ impl Framebuffer {
         self.fill_rect(x0, y1 - t, x1, y1, rgba);
         self.fill_rect(x0, y0 + t, x0 + t, y1 - t, rgba);
         self.fill_rect(x1 - t, y0 + t, x1, y1 - t, rgba);
+    }
+
+    /// Draws an anti-jagged stepped line segment from `(x0, y0)` to `(x1, y1)` clipped to `clip`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "software line rasterizer taking segment endpoints, thickness, color, and clip rect"
+    )]
+    pub fn draw_line(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        thickness: i32,
+        rgba: [u8; 4],
+        clip: Rect,
+    ) {
+        let half = (thickness.max(1) - 1) / 2;
+        let span = thickness.max(1);
+        let clip_x0 = (clip.x0.floor() as i32).clamp(0, self.width as i32);
+        let clip_y0 = (clip.y0.floor() as i32).clamp(0, self.height as i32);
+        let clip_x1 = (clip.x1.ceil() as i32).clamp(0, self.width as i32);
+        let clip_y1 = (clip.y1.ceil() as i32).clamp(0, self.height as i32);
+        if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+            return;
+        }
+        let dx = (x1 - x0).abs();
+        let dy = -(y1 - y0).abs();
+        let sx = if x0 < x1 { 1 } else { -1 };
+        let sy = if y0 < y1 { 1 } else { -1 };
+        let mut err = dx + dy;
+        let mut cx = x0;
+        let mut cy = y0;
+        let max_steps = (dx.saturating_add(-dy)).saturating_add(2).min(16_384);
+        for _ in 0..max_steps {
+            let rx0 = (cx - half).max(clip_x0);
+            let ry0 = (cy - half).max(clip_y0);
+            let rx1 = (cx - half + span).min(clip_x1);
+            let ry1 = (cy - half + span).min(clip_y1);
+            if rx1 > rx0 && ry1 > ry0 {
+                self.fill_rect(rx0, ry0, rx1, ry1, rgba);
+            }
+            if cx == x1 && cy == y1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                cx += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                cy += sy;
+            }
+        }
     }
 
     /// Blits a tightly packed RGBA8 bitmap at `(dst_x, dst_y)`, clipped against `clip_rect`.
@@ -539,7 +595,7 @@ impl fmt::Debug for UiFontCache {
 
 impl Default for UiFontCache {
     fn default() -> Self {
-        Self::with_library(FontLibrary::new().with_system_fonts())
+        Self::with_library(FontLibrary::bundled().with_system_fonts())
     }
 }
 
@@ -910,16 +966,36 @@ pub enum UiHitTarget {
     ToggleLayer(ObjRef),
     /// Jump to search hit index.
     SearchHit(usize),
+    /// Toggle OCR-aware fuzzy search in the Search panel (`N-34`).
+    ToggleFuzzySearch,
     /// Cycle the active annotation creation tool in the Annotations panel.
     CycleAnnotationTool,
     /// Create a new annotation on the active page (using optional explicit kind).
     CreateAnnotation(Option<AnnotationKind>),
     /// Select annotation index inside `AnnotationsPanel::page_annotations`.
     SelectAnnotation(usize),
+    /// Begin inline editing of `/Contents` for the annotation at `/Annots` index `usize`.
+    EditAnnotationContents(usize),
+    /// Cycle stroke/main color (`/C`) of the annotation at `/Annots` index `usize`.
+    CycleAnnotationStrokeColor(usize),
+    /// Cycle interior fill color (`/IC`) of the annotation at `/Annots` index `usize`.
+    CycleAnnotationFillColor(usize),
     /// Cycle opacity of the annotation at `/Annots` index `usize`.
     CycleAnnotationOpacity(usize),
     /// Delete the annotation at `/Annots` index `usize` on the active page.
     DeleteAnnotation(usize),
+    /// Approve alt-text suggestion for figure index `usize` in [`PanelKind::AltText`].
+    ApproveAltText(usize),
+    /// Approve all unapproved figures in [`PanelKind::AltText`].
+    ApproveAllAltText,
+    /// Write approved alt-text descriptions into the PDF structure tree via `TagEditor`.
+    ApplyAltText,
+    /// Run in-viewer `OCR` on the active page (`E-76`).
+    RunOcrPage,
+    /// Step Read Aloud to the previous sentence (`E-73`).
+    ReadAloudPrev,
+    /// Step Read Aloud to the next sentence (`E-73`).
+    ReadAloudNext,
     /// Select and interact with `FormsPanel::fields[usize]` (toggle/cycle/focus).
     ActivateFormField(usize),
     /// Clear value of `FormsPanel::fields[usize]`.
@@ -1435,6 +1511,148 @@ impl UiCompositor {
                             2,
                             [255, 60, 60, 240],
                         );
+                    }
+                }
+            }
+
+            // Live in-progress interactive canvas drawing / measurement draft overlay (`N-07`).
+            if tab.canvas_tools.active_page == Some(placed.page) && tab.canvas_tools.has_draft() {
+                let map_page_pt = |pt: Point| -> (i32, i32) {
+                    let c = placed.page_to_canvas(pt);
+                    (
+                        (canvas_rect.x0 + c.x - scroll_x).round() as i32,
+                        (canvas_rect.y0 + c.y - scroll_y).round() as i32,
+                    )
+                };
+                let stroke_rgba = pdf_color_to_rgba8(
+                    tab.canvas_tools.stroke_color,
+                    (tab.canvas_tools.opacity * 255.0)
+                        .round()
+                        .clamp(64.0, 255.0) as u8,
+                );
+                let fill_rgba = [
+                    stroke_rgba[0],
+                    stroke_rgba[1],
+                    stroke_rgba[2],
+                    (stroke_rgba[3] / 3).max(32),
+                ];
+                let line_w = (tab.canvas_tools.stroke_width.round() as i32).clamp(2, 6);
+
+                match tab.canvas_tools.active_tool {
+                    CanvasTool::Ink => {
+                        for stroke in &tab.canvas_tools.ink_strokes {
+                            if stroke.len() == 1 {
+                                let (x, y) = map_page_pt(stroke[0].point);
+                                fb.fill_rect(x - 2, y - 2, x + 2, y + 2, stroke_rgba);
+                            } else {
+                                for pair in stroke.windows(2) {
+                                    let (x0, y0) = map_page_pt(pair[0].point);
+                                    let (x1, y1) = map_page_pt(pair[1].point);
+                                    fb.draw_line(x0, y0, x1, y1, line_w, stroke_rgba, canvas_rect);
+                                }
+                            }
+                        }
+                    }
+                    CanvasTool::Line | CanvasTool::MeasureDistance => {
+                        if let (Some(&p0), Some(&p1)) = (
+                            tab.canvas_tools.drag_points.first(),
+                            tab.canvas_tools.drag_points.last(),
+                        ) {
+                            let (x0, y0) = map_page_pt(p0);
+                            let (x1, y1) = map_page_pt(p1);
+                            let color =
+                                if tab.canvas_tools.active_tool == CanvasTool::MeasureDistance {
+                                    [40, 175, 255, 240]
+                                } else {
+                                    stroke_rgba
+                                };
+                            fb.draw_line(x0, y0, x1, y1, line_w, color, canvas_rect);
+                            fb.fill_rect(x0 - 3, y0 - 3, x0 + 3, y0 + 3, color);
+                            fb.fill_rect(x1 - 3, y1 - 3, x1 + 3, y1 + 3, color);
+                            if tab.canvas_tools.active_tool == CanvasTool::MeasureDistance {
+                                let pts = f64::from(p1.x - p0.x).hypot(f64::from(p1.y - p0.y));
+                                let scaled = tab.measure_tool.scale.points_to_units(pts);
+                                let label =
+                                    format!("{scaled:.2} {}", tab.measure_tool.scale.unit.symbol());
+                                let mx = (x0 + x1) / 2 + 6;
+                                let my = (y0 + y1) / 2 - 12;
+                                fb.fill_rect(mx - 2, my - 2, mx + 96, my + 12, [16, 20, 28, 220]);
+                                self.draw_str(
+                                    fb,
+                                    mx,
+                                    my,
+                                    &label,
+                                    font_scale,
+                                    canvas_rect.x1 as i32 - 4,
+                                    [240, 245, 255, 255],
+                                );
+                            }
+                        }
+                    }
+                    CanvasTool::MeasureArea => {
+                        let pts = &tab.canvas_tools.drag_points;
+                        if pts.len() >= 3 {
+                            for pair in pts.windows(2) {
+                                let (x0, y0) = map_page_pt(pair[0]);
+                                let (x1, y1) = map_page_pt(pair[1]);
+                                fb.draw_line(x0, y0, x1, y1, 2, [40, 195, 160, 240], canvas_rect);
+                            }
+                            if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+                                let (x0, y0) = map_page_pt(last);
+                                let (x1, y1) = map_page_pt(first);
+                                fb.draw_line(x0, y0, x1, y1, 2, [40, 195, 160, 180], canvas_rect);
+                            }
+                        } else if let Some(b) = tab.canvas_tools.draft_bounds_page_space() {
+                            let r = map_page_quad(Quad::from_rect(b));
+                            if !r.is_empty() {
+                                fb.fill_rect(
+                                    r.x0 as i32,
+                                    r.y0 as i32,
+                                    r.x1 as i32,
+                                    r.y1 as i32,
+                                    [40, 195, 160, 64],
+                                );
+                                fb.stroke_rect(
+                                    r.x0 as i32,
+                                    r.y0 as i32,
+                                    r.x1 as i32,
+                                    r.y1 as i32,
+                                    2,
+                                    [40, 195, 160, 240],
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(b) = tab.canvas_tools.draft_bounds_page_space() {
+                            let r = map_page_quad(Quad::from_rect(b));
+                            if !r.is_empty() {
+                                let (box_fill, box_stroke) = if tab.canvas_tools.active_tool
+                                    == CanvasTool::Redact
+                                {
+                                    ([220, 40, 40, 95], [255, 60, 60, 240])
+                                } else if tab.canvas_tools.active_tool == CanvasTool::OcrRegion {
+                                    ([60, 180, 255, 70], [60, 190, 255, 240])
+                                } else {
+                                    (fill_rgba, stroke_rgba)
+                                };
+                                fb.fill_rect(
+                                    r.x0 as i32,
+                                    r.y0 as i32,
+                                    r.x1 as i32,
+                                    r.y1 as i32,
+                                    box_fill,
+                                );
+                                fb.stroke_rect(
+                                    r.x0 as i32,
+                                    r.y0 as i32,
+                                    r.x1 as i32,
+                                    r.y1 as i32,
+                                    2,
+                                    box_stroke,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -2016,25 +2234,43 @@ impl UiCompositor {
             }
             PanelKind::Search => {
                 let cursor = if tab.search.input_focused { "_" } else { "" };
-                fb.fill_rect(x0 + 6, y, x1 - 6, y + row_h, theme.surface_bg);
+                let fuzzy_w = 58 * font_scale;
+                let find_right = (x1 - fuzzy_w - 10).max(x0 + 60);
+                fb.fill_rect(x0 + 6, y, find_right, y + row_h, theme.surface_bg);
                 self.draw_str(
                     fb,
                     x0 + 10,
                     y + 4,
                     &format!("Find: {}{cursor}", tab.search.query),
                     font_scale,
-                    x1 - 10,
+                    find_right - 4,
                     theme.text,
                 );
                 layout.regions.push(UiHitRegion {
                     rect: Rect::new(
                         (x0 + 6) as f32,
                         y as f32,
-                        (x1 - 6) as f32,
+                        find_right as f32,
                         (y + row_h) as f32,
                     ),
                     target: UiHitTarget::Action(Action::FocusSearch),
                 });
+                draw_small_btn(
+                    self,
+                    fb,
+                    layout,
+                    find_right + 4,
+                    y,
+                    fuzzy_w,
+                    row_h,
+                    if tab.search.fuzzy { "Fuzzy*" } else { "Fuzzy" },
+                    if tab.search.fuzzy {
+                        theme.accent_bg
+                    } else {
+                        theme.surface_bg
+                    },
+                    UiHitTarget::ToggleFuzzySearch,
+                );
                 y += row_h + 6;
                 if let Some(msg) = &tab.search.status_message {
                     self.draw_str(fb, x0 + 8, y, msg, font_scale, x1 - 8, theme.text_muted);
@@ -2129,6 +2365,70 @@ impl UiCompositor {
                     theme.text_muted,
                 );
                 y += row_h;
+
+                if let Some(sel_idx) = tab.annotations.selected
+                    && let Some(sel) = tab.annotations.page_annotations.get(sel_idx)
+                    && y + row_h * 2 <= y1
+                {
+                    let is_editing = tab.annotations.editing_contents == Some(sel.index);
+                    let display_text = if is_editing {
+                        format!("Text: {}_", tab.annotations.edit_contents_buf)
+                    } else if sel.contents.is_empty() {
+                        "Text: (click to edit)".to_owned()
+                    } else {
+                        format!("Text: {}", sel.contents)
+                    };
+                    fb.fill_rect(x0 + 6, y, x1 - 6, y + row_h - 1, theme.surface_bg);
+                    self.draw_str(
+                        fb,
+                        x0 + 10,
+                        y + 3,
+                        &display_text,
+                        font_scale,
+                        x1 - 10,
+                        theme.text,
+                    );
+                    layout.regions.push(UiHitRegion {
+                        rect: Rect::new(
+                            (x0 + 6) as f32,
+                            y as f32,
+                            (x1 - 6) as f32,
+                            (y + row_h) as f32,
+                        ),
+                        target: UiHitTarget::EditAnnotationContents(sel.index),
+                    });
+                    y += row_h + 2;
+
+                    let w_col = 54 * font_scale;
+                    let w_fill = 48 * font_scale;
+                    draw_small_btn(
+                        self,
+                        fb,
+                        layout,
+                        x0 + 6,
+                        y,
+                        w_col,
+                        bh,
+                        "Color",
+                        theme.surface_bg,
+                        UiHitTarget::CycleAnnotationStrokeColor(sel.index),
+                    );
+                    if x0 + 10 + w_col + w_fill < x1 {
+                        draw_small_btn(
+                            self,
+                            fb,
+                            layout,
+                            x0 + 10 + w_col,
+                            y,
+                            w_fill,
+                            bh,
+                            "Fill",
+                            theme.surface_bg,
+                            UiHitTarget::CycleAnnotationFillColor(sel.index),
+                        );
+                    }
+                    y += row_h + 4;
+                }
 
                 let annots = &tab.annotations.page_annotations;
                 let start = raw_scroll.min(annots.len().saturating_sub(1));
@@ -2670,6 +2970,37 @@ impl UiCompositor {
                 }
             }
             PanelKind::AltText => {
+                let bh = row_h - 2;
+                let w_approve = 86 * font_scale;
+                let w_apply = 104 * font_scale;
+                draw_small_btn(
+                    self,
+                    fb,
+                    layout,
+                    x0 + 6,
+                    y,
+                    w_approve,
+                    bh,
+                    "Approve All",
+                    theme.surface_bg,
+                    UiHitTarget::ApproveAllAltText,
+                );
+                if x0 + 10 + w_approve + w_apply < x1 {
+                    draw_small_btn(
+                        self,
+                        fb,
+                        layout,
+                        x0 + 10 + w_approve,
+                        y,
+                        w_apply,
+                        bh,
+                        "Apply Alt Text",
+                        theme.accent_bg,
+                        UiHitTarget::ApplyAltText,
+                    );
+                }
+                y += row_h + 4;
+
                 if let Some(msg) = &tab.alt_text.status_message
                     && y + row_h <= y1
                 {
@@ -2688,9 +3019,12 @@ impl UiCompositor {
                     );
                 } else {
                     let start = raw_scroll.min(tab.alt_text.items.len().saturating_sub(1));
-                    for item in tab.alt_text.items.iter().skip(start) {
+                    for (idx, item) in tab.alt_text.items.iter().enumerate().skip(start) {
                         if y + row_h > y1 {
                             break;
+                        }
+                        if tab.alt_text.selected == Some(idx) {
+                            fb.fill_rect(x0 + 2, y, x1 - 3, y + row_h - 2, theme.surface_bg);
                         }
                         let mark = if item.approved { "[ok]" } else { "[?]" };
                         let text = item.current_alt.as_deref().unwrap_or(&item.suggested_alt);
@@ -2703,11 +3037,75 @@ impl UiCompositor {
                             x1 - 8,
                             theme.text,
                         );
+                        layout.regions.push(UiHitRegion {
+                            rect: Rect::new(x0 as f32, y as f32, x1 as f32, (y + row_h) as f32),
+                            target: UiHitTarget::ApproveAltText(idx),
+                        });
                         y += row_h;
                     }
                 }
             }
             PanelKind::Media => {
+                let bh = row_h - 2;
+                let w_play = 54 * font_scale;
+                let w_step = 42 * font_scale;
+                let w_ocr = 68 * font_scale;
+                draw_small_btn(
+                    self,
+                    fb,
+                    layout,
+                    x0 + 6,
+                    y,
+                    w_play,
+                    bh,
+                    "Read",
+                    theme.accent_bg,
+                    UiHitTarget::Action(Action::ReadAloudToggle),
+                );
+                if x0 + 10 + w_play + w_step < x1 {
+                    draw_small_btn(
+                        self,
+                        fb,
+                        layout,
+                        x0 + 10 + w_play,
+                        y,
+                        w_step,
+                        bh,
+                        "Prev",
+                        theme.surface_bg,
+                        UiHitTarget::ReadAloudPrev,
+                    );
+                }
+                if x0 + 14 + w_play + w_step * 2 < x1 {
+                    draw_small_btn(
+                        self,
+                        fb,
+                        layout,
+                        x0 + 14 + w_play + w_step,
+                        y,
+                        w_step,
+                        bh,
+                        "Next",
+                        theme.surface_bg,
+                        UiHitTarget::ReadAloudNext,
+                    );
+                }
+                if x0 + 18 + w_play + w_step * 2 + w_ocr < x1 {
+                    draw_small_btn(
+                        self,
+                        fb,
+                        layout,
+                        x0 + 18 + w_play + w_step * 2,
+                        y,
+                        w_ocr,
+                        bh,
+                        "OCR Page",
+                        theme.surface_bg,
+                        UiHitTarget::RunOcrPage,
+                    );
+                }
+                y += row_h + 4;
+
                 self.draw_str(
                     fb,
                     x0 + 8,
@@ -2879,6 +3277,13 @@ impl UiCompositor {
                     "Choose Save (S), Discard (D / Enter), or Cancel (Esc).".to_owned(),
                 ],
             ),
+            ModalDialog::ConfirmReloadTab { title, .. } => (
+                "Reload Tab With Unsaved Changes?",
+                vec![
+                    format!("Tab '{title}' has unsaved PDF edits."),
+                    "Reloading discards unsaved edits. Choose Save (S), Discard (D / Enter), or Cancel (Esc).".to_owned(),
+                ],
+            ),
             ModalDialog::ConfirmQuitUnsaved { dirty_tabs } => (
                 "Quit With Unsaved Changes?",
                 vec![
@@ -2924,7 +3329,9 @@ impl UiCompositor {
         let btn_h = 24 * font_scale;
         let is_unsaved_guard = matches!(
             modal,
-            ModalDialog::ConfirmCloseTab { .. } | ModalDialog::ConfirmQuitUnsaved { .. }
+            ModalDialog::ConfirmCloseTab { .. }
+                | ModalDialog::ConfirmReloadTab { .. }
+                | ModalDialog::ConfirmQuitUnsaved { .. }
         );
         if is_unsaved_guard {
             let save_x = x1 - btn_w * 3 - 34;
@@ -3142,11 +3549,27 @@ pub fn dispatch_chrome_click(
                 PlatformCommand::RequestRedraw,
             ]
         }
+        UiHitTarget::ToggleFuzzySearch => app.toggle_fuzzy_search(),
         UiHitTarget::CycleAnnotationTool => app.cycle_annotation_tool(),
         UiHitTarget::CreateAnnotation(kind) => app.create_annotation_on_current_page(kind),
         UiHitTarget::SelectAnnotation(idx) => app.select_annotation(idx),
+        UiHitTarget::EditAnnotationContents(annot_idx) => {
+            app.begin_edit_annotation_contents(annot_idx)
+        }
+        UiHitTarget::CycleAnnotationStrokeColor(annot_idx) => {
+            app.cycle_annotation_stroke_color(annot_idx)
+        }
+        UiHitTarget::CycleAnnotationFillColor(annot_idx) => {
+            app.cycle_annotation_fill_color(annot_idx)
+        }
         UiHitTarget::CycleAnnotationOpacity(annot_idx) => app.cycle_annotation_opacity(annot_idx),
         UiHitTarget::DeleteAnnotation(annot_idx) => app.delete_page_annotation(annot_idx),
+        UiHitTarget::ApproveAltText(idx) => app.approve_alt_text_item(idx),
+        UiHitTarget::ApproveAllAltText => app.approve_all_alt_text(),
+        UiHitTarget::ApplyAltText => app.apply_alt_text_to_pdf(),
+        UiHitTarget::RunOcrPage => app.run_ocr_on_current_page(None),
+        UiHitTarget::ReadAloudPrev => app.read_aloud_prev_sentence(),
+        UiHitTarget::ReadAloudNext => app.read_aloud_next_sentence(),
         UiHitTarget::ActivateFormField(idx) => app.activate_form_field_in_panel(idx),
         UiHitTarget::ClearFormField(idx) => app.clear_form_field_in_panel(idx),
         UiHitTarget::ResetFormFields => app.reset_all_form_fields(),
@@ -3195,6 +3618,33 @@ pub fn dispatch_chrome_click(
         UiHitTarget::ModalDismiss => app.dismiss_modal(),
     };
     Some(cmds)
+}
+
+fn pdf_color_to_rgba8(color: Color, alpha: u8) -> [u8; 4] {
+    match color {
+        Color::Transparent => [0, 0, 0, 0],
+        Color::Gray(g) => {
+            let v = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            [v, v, v, alpha]
+        }
+        Color::Rgb([r, g, b]) => [
+            (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            alpha,
+        ],
+        Color::Cmyk([c, m, y, k]) => {
+            let r = (1.0 - c.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0));
+            let g = (1.0 - m.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0));
+            let b = (1.0 - y.clamp(0.0, 1.0)) * (1.0 - k.clamp(0.0, 1.0));
+            [
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8,
+                alpha,
+            ]
+        }
+    }
 }
 
 fn draw_thumb_in_box(fb: &mut Framebuffer, bmp: &TileBitmap, target: Rect, clip: Rect) {
@@ -3344,6 +3794,17 @@ mod tests {
                 .iter()
                 .any(|r| r.target == UiHitTarget::ModalDismiss)
         );
+    }
+
+    #[test]
+    fn vie_04_default_ui_font_cache_includes_bundled_fonts() {
+        let bundled_only = UiFontCache::with_library(FontLibrary::bundled());
+        assert!(
+            bundled_only.primary_font().is_some(),
+            "bundled URW fonts must provide a primary UI font without system fonts"
+        );
+        let default_cache = UiFontCache::default();
+        assert!(default_cache.primary_font().is_some());
     }
 
     fn build_minimal_unicode_ttf() -> Arc<[u8]> {

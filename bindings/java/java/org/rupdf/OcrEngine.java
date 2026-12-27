@@ -5,7 +5,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Pure-Rust OCR engine handle backed by {@code rupdf_ocr::TemplateOcrEngine}.
+ * Pure-Rust OCR engine handle backed by {@code rupdf_ocr::OcrsEngine} (from local {@code .rten}
+ * models or in-memory bytes) or the explicit 40-glyph {@code rupdf_ocr::TemplateOcrEngine}.
  */
 public class OcrEngine extends NativeHandle {
     /** One recognized word with bounding box and confidence score. */
@@ -40,9 +41,40 @@ public class OcrEngine extends NativeHandle {
         super(handle);
     }
 
-    /** Creates the built-in zero-download Latin OCR engine. */
+    /**
+     * Loads {@code OcrsEngine} from {@code modelDir} (or the {@code RUPDF_OCR_MODEL_DIR}
+     * environment variable when {@code modelDir} is {@code null} or blank) for {@code language}.
+     *
+     * <p>Throws {@link RuPdfException} ({@code ModelNotFound}) when models are missing; never
+     * silently falls back to the 40-glyph template engine.
+     */
+    public static OcrEngine fromDir(String modelDir, String language) {
+        return new OcrEngine(NativeBridge.ocrEngineFromDir(modelDir, language));
+    }
+
+    /** Loads {@code OcrsEngine} from {@code modelDir} for English ({@code "eng"}). */
+    public static OcrEngine fromDir(String modelDir) {
+        return fromDir(modelDir, "eng");
+    }
+
+    /** Loads {@code OcrsEngine} from {@code RUPDF_OCR_MODEL_DIR} for English ({@code "eng"}). */
+    public static OcrEngine fromDir() {
+        return fromDir(null, "eng");
+    }
+
+    /** Loads {@code OcrsEngine} directly from in-memory {@code .rten} detection and recognition bytes. */
+    public static OcrEngine fromBytes(byte[] detectionBytes, byte[] recognitionBytes) {
+        return new OcrEngine(NativeBridge.ocrEngineFromBytes(detectionBytes, recognitionBytes));
+    }
+
+    /** Creates the explicit 40-glyph Latin/ASCII template OCR engine. */
+    public static OcrEngine template() {
+        return new OcrEngine(NativeBridge.ocrEngineTemplate());
+    }
+
+    /** Explicit alias for {@link #template()} (40-glyph Latin/ASCII template engine). */
     public static OcrEngine builtinLatin() {
-        return new OcrEngine(NativeBridge.ocrEngineBuiltin());
+        return template();
     }
 
     /** Runs OCR on {@code pixmap} with optional BCP 47 / Tesseract {@code language} code. */

@@ -1,7 +1,7 @@
 //! `MicroPDF417` (ISO/IEC 24728) encoder and decoder: all 34 symbol variants (`1..=4` columns),
 //! authentic 52-entry Left/Right and Centre Row Address Patterns (RAPs), ISO/IEC 15438 Clusters
 //! `0`/`3`/`6`, explicit mode-latched compaction without a length descriptor, and `GF(929)`
-//! Reed-Solomon error correction (`fcr = 465`).
+//! Reed-Solomon error correction (`fcr = 1`).
 
 use std::cmp::Reverse;
 
@@ -23,9 +23,9 @@ use crate::{
     ScanEffort, SymbolGeometry, SymbolOrientation,
 };
 
-/// ISO/IEC 24728 Annex F first consecutive root in `GF(929)`: `3^465 == -3 (mod 929)`,
-/// yielding generator `G(x) = prod_{i=1..=k} (x + 3^i)`.
-const MICRO_FCR: usize = 465;
+/// ISO/IEC 24728 Annex F first consecutive root in `GF(929)`: `3^1 = 3`,
+/// yielding generator `G(x) = prod_{i=1..=k} (x - 3^i) (mod 929)`.
+const MICRO_FCR: usize = 1;
 
 /// Vertical height in square modules rendered per `MicroPDF417` logical row.
 const ROW_HEIGHT_MODULES: u32 = 2;
@@ -961,6 +961,21 @@ mod tests {
             };
             let found = decode_pixmap(&pm, &dec).expect("decode binary micropdf");
             assert_eq!(found[0].raw_bytes, raw, "len={len}");
+        }
+    }
+
+    #[test]
+    fn micro_pdf417_ecc_generator_matches_iso_24728_annex_f() {
+        let gf = Gf929::new();
+        // G(x) = prod_{i=1..=7} (x - 3^i) mod 929 (highest-degree first).
+        let generator = crate::rs::gf929_generator_fcr(&gf, 7, MICRO_FCR);
+        assert_eq!(generator, vec![1, 437, 691, 784, 597, 537, 925, 76]);
+        for i in 1..=7 {
+            let root = gf.exp(i);
+            let eval = generator
+                .iter()
+                .fold(0_u16, |acc, &c| Gf929::add(Gf929::mul(acc, root), c));
+            assert_eq!(eval, 0, "G(3^{i}) must be 0 mod 929");
         }
     }
 }

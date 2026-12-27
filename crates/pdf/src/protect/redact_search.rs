@@ -28,7 +28,7 @@ use crate::content::{
     ResourceKind, Step, StreamKind, inspect_page, rewrite_pages,
 };
 use crate::resource::{Loader, PaintSpace, PdfFont};
-use crate::syntax::{Dict, Edit, File, Object, PdfString, Stream};
+use crate::syntax::{Dict, Edit, File, Name, Object, PdfString, Stream};
 
 const FLATE_LEVEL: u8 = 6;
 const MAX_INK_RASTER_DIM: usize = 2048;
@@ -151,10 +151,48 @@ pub fn preview_redaction_matches(
             continue;
         }
 
+        let folded_space = build_folded_text(&extracted.text, false);
+        let folded_dehyphen = build_folded_text(&extracted.text, true);
+
         let mut seen_spans: HashSet<(usize, usize, String)> = HashSet::new();
         for query in &compiled {
-            let spans = query.find_spans(&extracted.text);
-            for (byte_start, byte_end) in spans {
+            let mut orig_spans: Vec<(usize, usize)> = Vec::new();
+            match &query.kind {
+                CompiledQueryKind::Literal(_) => {
+                    for (s, e) in query.find_spans(&folded_space.text) {
+                        if let Some(mapped) = folded_space.map_span(s, e) {
+                            orig_spans.push(mapped);
+                        }
+                    }
+                    for (s, e) in query.find_spans(&folded_dehyphen.text) {
+                        if let Some(mapped) = folded_dehyphen.map_span(s, e) {
+                            orig_spans.push(mapped);
+                        }
+                    }
+                }
+                CompiledQueryKind::Regex(_) => {
+                    orig_spans.extend(query.find_spans(&extracted.text));
+                    for (s, e) in query.find_spans(&folded_space.text) {
+                        if let Some(mapped) = folded_space.map_span(s, e) {
+                            orig_spans.push(mapped);
+                        }
+                    }
+                    for (s, e) in query.find_spans(&folded_dehyphen.text) {
+                        if let Some(mapped) = folded_dehyphen.map_span(s, e) {
+                            orig_spans.push(mapped);
+                        }
+                    }
+                }
+                CompiledQueryKind::Pii(_) => {
+                    for (s, e) in query.find_spans(&folded_space.text) {
+                        if let Some(mapped) = folded_space.map_span(s, e) {
+                            orig_spans.push(mapped);
+                        }
+                    }
+                }
+            }
+
+            for (byte_start, byte_end) in orig_spans {
                 let Some(matched_text) = extracted.text.get(byte_start..byte_end) else {
                     continue;
                 };
@@ -204,10 +242,16 @@ pub fn redact_by_queries(
     let mut effective_options = options.clone();
     for hit in &matches {
         areas.push(RedactionArea::quads(hit.page, hit.quads.clone()));
-        if (options.scrub_metadata || options.scrub_structure)
-            && !effective_options.extra_terms.contains(&hit.matched_text)
-        {
-            effective_options.extra_terms.push(hit.matched_text.clone());
+        if options.scrub_metadata || options.scrub_structure {
+            let folded_hit = build_folded_text(&hit.matched_text, true).text;
+            let term = folded_hit.trim();
+            let is_literal = hit.rule_label.starts_with("literal:");
+            if !term.is_empty()
+                && (is_literal || term.chars().count() >= 4)
+                && !effective_options.extra_terms.iter().any(|t| t == term)
+            {
+                effective_options.extra_terms.push(term.to_owned());
+            }
         }
     }
 
@@ -410,10 +454,11 @@ fn compile_queries(queries: &[RedactionQuery]) -> Result<Vec<CompiledQuery>, Pro
         let label = query.rule_label();
         let kind = match query {
             RedactionQuery::Literal(text) => {
-                if text.is_empty() {
+                let normalized = normalize_literal_needle(text);
+                if normalized.is_empty() {
                     continue;
                 }
-                CompiledQueryKind::Literal(text.to_lowercase())
+                CompiledQueryKind::Literal(normalized)
             }
             RedactionQuery::Regex(pattern) => {
                 let compiled = NfaRegex::compile(pattern)?;
@@ -424,6 +469,158 @@ fn compile_queries(queries: &[RedactionQuery]) -> Result<Vec<CompiledQuery>, Pro
         out.push(CompiledQuery { label, kind });
     }
     Ok(out)
+}
+
+struct FoldedText {
+    text: String,
+    /// `(norm_start, norm_end, orig_start, orig_end)` for each emitted normalized character.
+    spans: Vec<(usize, usize, usize, usize)>,
+}
+
+impl FoldedText {
+    fn map_span(&self, norm_start: usize, norm_end: usize) -> Option<(usize, usize)> {
+        let mut orig_start = usize::MAX;
+        let mut orig_end = 0usize;
+        for &(ns, ne, os, oe) in &self.spans {
+            if ne <= norm_start || ns >= norm_end {
+                continue;
+            }
+            orig_start = orig_start.min(os);
+            orig_end = orig_end.max(oe);
+        }
+        (orig_start < orig_end).then_some((orig_start, orig_end))
+    }
+}
+
+const fn expand_latin_ligature(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{FB00}' => Some("ff"),
+        '\u{FB01}' => Some("fi"),
+        '\u{FB02}' => Some("fl"),
+        '\u{FB03}' => Some("ffi"),
+        '\u{FB04}' => Some("ffl"),
+        '\u{FB05}' | '\u{FB06}' => Some("st"),
+        _ => None,
+    }
+}
+
+const fn is_foldable_space(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '\r' | '\n' | '\u{00A0}' | '\u{2007}' | '\u{202F}'
+    )
+}
+
+const fn is_horizontal_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{2007}' | '\u{202F}')
+}
+
+fn normalize_literal_needle(needle: &str) -> String {
+    let folded = build_folded_text(needle, true);
+    folded.text.trim().to_lowercase()
+}
+
+/// Builds a normalized search projection over `raw` that maps NBSP and line breaks to single
+/// spaces, strips soft hyphens (`U+00AD`), expands common Latin ligatures (`U+FB00..=U+FB06`),
+/// and optionally joins line-end hard hyphens (`<alpha>-\n<alpha>`), while preserving exact
+/// byte-span mappings back to `raw`.
+fn build_folded_text(raw: &str, join_hard_hyphens: bool) -> FoldedText {
+    let chars: Vec<(usize, usize, char)> = raw
+        .char_indices()
+        .map(|(idx, ch)| (idx, idx + ch.len_utf8(), ch))
+        .collect();
+    let mut text = String::with_capacity(raw.len());
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut last_was_space = false;
+    let mut last_was_alpha = false;
+
+    while i < chars.len() {
+        let (orig_start, orig_end, ch) = chars[i];
+
+        // Soft hyphen (U+00AD): always drop; if followed by a line break, drop the break too.
+        if ch == '\u{00AD}' {
+            let mut end_byte = orig_end;
+            let mut k = i + 1;
+            while k < chars.len() && is_horizontal_space(chars[k].2) {
+                k += 1;
+            }
+            if k < chars.len() && chars[k].2 == '\n' {
+                end_byte = chars[k].1;
+                k += 1;
+                while k < chars.len() && is_horizontal_space(chars[k].2) {
+                    end_byte = chars[k].1;
+                    k += 1;
+                }
+                i = k;
+            } else {
+                i += 1;
+            }
+            if let Some(last) = spans.last_mut() {
+                last.3 = last.3.max(end_byte);
+            }
+            continue;
+        }
+
+        // Line-end hard hyphen between alphabetic characters: join across the line break while
+        // extending the preceding span so redaction covers the hyphen on line 1 too.
+        if join_hard_hyphens && matches!(ch, '-' | '\u{2010}') && last_was_alpha {
+            let mut k = i + 1;
+            while k < chars.len() && is_horizontal_space(chars[k].2) {
+                k += 1;
+            }
+            if k < chars.len() && chars[k].2 == '\n' {
+                k += 1;
+                while k < chars.len() && is_horizontal_space(chars[k].2) {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k].2.is_alphabetic() {
+                    if let Some(last) = spans.last_mut() {
+                        last.3 = last.3.max(orig_end);
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(expanded) = expand_latin_ligature(ch) {
+            for exp_ch in expanded.chars() {
+                let ns = text.len();
+                text.push(exp_ch);
+                spans.push((ns, text.len(), orig_start, orig_end));
+            }
+            last_was_space = false;
+            last_was_alpha = true;
+            i += 1;
+            continue;
+        }
+
+        if is_foldable_space(ch) {
+            if last_was_space {
+                if let Some(last) = spans.last_mut() {
+                    last.3 = last.3.max(orig_end);
+                }
+            } else {
+                let ns = text.len();
+                text.push(' ');
+                spans.push((ns, text.len(), orig_start, orig_end));
+                last_was_space = true;
+            }
+            last_was_alpha = false;
+            i += 1;
+            continue;
+        }
+
+        let ns = text.len();
+        text.push(ch);
+        spans.push((ns, text.len(), orig_start, orig_end));
+        last_was_space = false;
+        last_was_alpha = ch.is_alphabetic();
+        i += 1;
+    }
+
+    FoldedText { text, spans }
 }
 
 fn find_literal_case_insensitive(haystack: &str, needle_lower: &str) -> Vec<(usize, usize)> {
@@ -542,19 +739,25 @@ fn find_credit_cards(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
-        if !bytes[i].is_ascii_digit() || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric())) {
+        if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
             i += 1;
             continue;
         }
         let mut j = i;
-        let mut digits = Vec::with_capacity(20);
+        let mut digits = Vec::with_capacity(24);
+        let mut boundaries: Vec<(usize, usize)> = Vec::new();
         let mut last_sep = false;
-        while j < bytes.len() && digits.len() <= 19 {
+        while j < bytes.len() && digits.len() < 24 {
             let b = bytes[j];
             if b.is_ascii_digit() {
                 digits.push(b - b'0');
                 last_sep = false;
                 j += 1;
+                if (13..=19).contains(&digits.len())
+                    && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric())
+                {
+                    boundaries.push((digits.len(), j));
+                }
             } else if matches!(b, b'-' | b' ') && !last_sep {
                 last_sep = true;
                 j += 1;
@@ -562,13 +765,16 @@ fn find_credit_cards(text: &str) -> Vec<(usize, usize)> {
                 break;
             }
         }
-        // Trim trailing separator.
-        let mut end = j;
-        while end > i && matches!(bytes[end - 1], b'-' | b' ') {
-            end -= 1;
+        // Test valid token/group boundary prefixes from longest (<= 19 digits) to shortest (>= 13)
+        // so trailing dates or CVVs like "4111 1111 1111 1111 12/27" do not defeat Luhn matching.
+        let mut matched_end = None;
+        for &(len, end) in boundaries.iter().rev() {
+            if luhn_valid(&digits[..len]) {
+                matched_end = Some(end);
+                break;
+            }
         }
-        let bounded_right = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if bounded_right && (13..=19).contains(&digits.len()) && luhn_valid(&digits) {
+        if let Some(end) = matched_end {
             out.push((i, end));
             i = end;
         } else {
@@ -716,15 +922,21 @@ fn find_ibans(text: &str) -> Vec<(usize, usize)> {
             continue;
         }
         let mut j = i + 4;
-        let mut compact = Vec::with_capacity(34);
+        let mut compact = Vec::with_capacity(48);
         compact.extend_from_slice(&bytes[i..i + 4]);
+        let mut boundaries: Vec<(usize, usize)> = Vec::new();
         let mut prev_space = false;
-        while j < bytes.len() && compact.len() < 34 {
+        while j < bytes.len() && compact.len() < 48 {
             let b = bytes[j];
             if b.is_ascii_uppercase() || b.is_ascii_digit() {
                 compact.push(b);
                 prev_space = false;
                 j += 1;
+                if (15..=34).contains(&compact.len())
+                    && (j == bytes.len() || !bytes[j].is_ascii_alphanumeric())
+                {
+                    boundaries.push((compact.len(), j));
+                }
             } else if b == b' ' && !prev_space {
                 prev_space = true;
                 j += 1;
@@ -732,12 +944,16 @@ fn find_ibans(text: &str) -> Vec<(usize, usize)> {
                 break;
             }
         }
-        let mut end = j;
-        while end > i && bytes[end - 1] == b' ' {
-            end -= 1;
+        // Test valid token/group boundary prefixes from longest (<= 34 chars) to shortest (>= 15)
+        // so a trailing BIC (e.g. "DE89 3704 0044 0532 0130 00 COBADEFFXXX") matches cleanly.
+        let mut matched_end = None;
+        for &(len, end) in boundaries.iter().rev() {
+            if iban_mod97_valid(&compact[..len]) {
+                matched_end = Some(end);
+                break;
+            }
         }
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if right_ok && (15..=34).contains(&compact.len()) && iban_mod97_valid(&compact) {
+        if let Some(end) = matched_end {
             out.push((i, end));
             i = end;
         } else {
@@ -1416,28 +1632,37 @@ impl RegexParser<'_> {
 // Per-Page CMYK Ink Coverage (E-66)
 // =========================================================================
 
-/// Per-page `CMYK` ink coverage summary in percent (`0.0..=100.0` per channel, `0.0..=400.0` `TAC`).
+/// Per-page `CMYK` ink coverage analytic estimate in percent (`0.0..=100.0` per channel,
+/// `0.0..=400.0` `TAC`).
+///
+/// Computed directly from the page content stream (display-list analytic estimate) using
+/// scanline path fills, realistic text glyph fill density (`~0.35` of each non-whitespace glyph
+/// em-box), clip-rect intersection, decoded raster images, and shading bounding boxes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct InkCoverage {
     /// Zero-based page index measured.
     pub page: usize,
-    /// Mean cyan channel coverage across the page (`0.0..=100.0`).
+    /// Estimated mean cyan channel coverage across the page (`0.0..=100.0`).
     pub cyan_pct: f32,
-    /// Mean magenta channel coverage across the page (`0.0..=100.0`).
+    /// Estimated mean magenta channel coverage across the page (`0.0..=100.0`).
     pub magenta_pct: f32,
-    /// Mean yellow channel coverage across the page (`0.0..=100.0`).
+    /// Estimated mean yellow channel coverage across the page (`0.0..=100.0`).
     pub yellow_pct: f32,
-    /// Mean black (key) channel coverage across the page (`0.0..=100.0`).
+    /// Estimated mean black (key) channel coverage across the page (`0.0..=100.0`).
     pub black_pct: f32,
-    /// Mean total ink coverage (`C + M + Y + K`, `0.0..=400.0`).
+    /// Estimated mean total ink coverage (`C + M + Y + K`, `0.0..=400.0`).
     pub total_ink_pct: f32,
-    /// Peak single-pixel Total Area Coverage (`max(C + M + Y + K)`, `0.0..=400.0`).
+    /// Estimated peak single-pixel Total Area Coverage (`max(C + M + Y + K)`, `0.0..=400.0`).
     pub max_pixel_tac_pct: f32,
 }
 
-/// Computes `CMYK` ink coverage statistics for `page_index` by rasterizing page vector paths,
-/// text, images, and shadings into `DeviceCMYK` at `dpi` resolution.
+/// Computes a display-list analytic estimate of `CMYK` ink coverage for `page_index` at `dpi`
+/// resolution.
+///
+/// Vector fills/strokes and raster images are sampled in `DeviceCMYK` while respecting rectangular
+/// clip intersections; text glyphs use an average ink fill density (~35% of the non-whitespace
+/// glyph box) and shadings are estimated across their clipped bounding boxes.
 ///
 /// # Errors
 ///
@@ -1457,7 +1682,9 @@ pub fn page_ink_coverage(
         ));
     }
     let page = file.page(page_index)?;
-    let (page_w, page_h) = page.geometry(file).size();
+    let geom = page.geometry(file);
+    let (page_w, page_h) = geom.size();
+    let page_bounds = geom.bounds();
     let scale = dpi / 72.0;
     let raw_w = (page_w * scale).round().max(1.0) as usize;
     let raw_h = (page_h * scale).round().max(1.0) as usize;
@@ -1476,9 +1703,13 @@ pub fn page_ink_coverage(
         height,
         sx,
         sy,
+        page_bounds,
         pixels: vec![[0.0f32; 4]; width * height],
         subpaths: Vec::new(),
         current_subpath: Vec::new(),
+        active_clip: None,
+        clip_stack: Vec::new(),
+        pending_clip: false,
     };
     inspect_page(loader, page_index, &mut rasterizer, cancel)?;
 
@@ -1520,14 +1751,21 @@ pub fn page_ink_coverage(
     })
 }
 
+/// Approximate ink density inside a non-whitespace glyph's em-box for analytic ink estimation.
+const TEXT_GLYPH_FILL_FACTOR: f32 = 0.35;
+
 struct CmykInkRasterizer {
     width: usize,
     height: usize,
     sx: f32,
     sy: f32,
+    page_bounds: Rect,
     pixels: Vec<[f32; 4]>,
     subpaths: Vec<(Vec<Point>, bool)>,
     current_subpath: Vec<Point>,
+    active_clip: Option<Rect>,
+    clip_stack: Vec<Option<Rect>>,
+    pending_clip: bool,
 }
 
 impl CmykInkRasterizer {
@@ -1535,9 +1773,35 @@ impl CmykInkRasterizer {
         Point::new(pt.x * self.sx, pt.y * self.sy)
     }
 
+    fn current_path_page_bounds(&self, ctm: Matrix) -> Option<Rect> {
+        let mut bounds: Option<Rect> = None;
+        for (pts, _) in self
+            .subpaths
+            .iter()
+            .chain(std::iter::once(&(self.current_subpath.clone(), false)))
+        {
+            for &p in pts {
+                let tp = ctm.transform_point(p);
+                let pt_rect = Rect::new(tp.x, tp.y, tp.x, tp.y);
+                bounds = Some(match bounds {
+                    Some(b) => b.enclose(pt_rect),
+                    None => pt_rect,
+                });
+            }
+        }
+        bounds.filter(|b| b.is_valid())
+    }
+
     fn blend_pixel(&mut self, x: usize, y: usize, cmyk: [f32; 4], alpha: f32) {
         if x >= self.width || y >= self.height || alpha <= 0.0 {
             return;
+        }
+        if let Some(clip) = self.active_clip {
+            let px = (x as f32 + 0.5) / self.sx;
+            let py = (y as f32 + 0.5) / self.sy;
+            if px < clip.x0 || px > clip.x1 || py < clip.y0 || py > clip.y1 {
+                return;
+            }
         }
         let a = alpha.clamp(0.0, 1.0);
         let inv = 1.0 - a;
@@ -1813,6 +2077,55 @@ fn current_color_to_cmyk(target: PaintTarget, context: &FilterContext<'_>) -> Op
     Some(out)
 }
 
+fn shading_representative_cmyk(name: &Name, context: &FilterContext<'_>) -> [f32; 4] {
+    let fallback = [0.0, 0.0, 0.0, 0.5];
+    let Some(listed) = context.resource(ResourceKind::Shading, name) else {
+        return fallback;
+    };
+    let file = context.loader().file();
+    let resolved = file.resolve(&listed);
+    let Some(dict) = resolved.as_dict() else {
+        return fallback;
+    };
+    let Some(cs_obj) = dict.get("ColorSpace") else {
+        return fallback;
+    };
+    let resources = context.resources();
+    let Ok(space) = context.loader().color_space(cs_obj, &resources) else {
+        return fallback;
+    };
+    let comp_count = space.components();
+    if comp_count == 0 {
+        return fallback;
+    }
+    // Sample midpoint color from a Type 2 function (/C0, /C1) or /Background, otherwise 0.5 mid-tone.
+    let mut sample = vec![0.5f32; comp_count];
+    if let Some(fn_obj) = dict.get("Function")
+        && let Some(fn_dict) = file.resolve(fn_obj).as_dict()
+    {
+        let c0 = read::numbers(file, fn_dict, "C0");
+        let c1 = read::numbers(file, fn_dict, "C1");
+        if c0.len() == comp_count && c1.len() == comp_count {
+            for ((dst, &a), &b) in sample.iter_mut().zip(&c0).zip(&c1) {
+                *dst = (a + b) * 0.5;
+            }
+        }
+    } else {
+        let bg = read::numbers(file, dict, "Background");
+        if bg.len() == comp_count {
+            sample = bg;
+        }
+    }
+    let resolved_space = context.default_color_spaces().resolve(&space);
+    let params = context.state().color_params(PaintTarget::Fill);
+    let Ok(converter) = Converter::new(&resolved_space, &ColorSpace::device_cmyk(), params) else {
+        return fallback;
+    };
+    let mut out = [0.0f32; 4];
+    converter.convert(&sample, &mut out);
+    out
+}
+
 fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, dst: &mut Vec<Point>) {
     const STEPS: usize = 8;
     for step in 1..=STEPS {
@@ -1837,6 +2150,16 @@ impl ContentFilter for CmykInkRasterizer {
         context: &mut FilterContext<'_>,
     ) -> Result<Step, ContentError> {
         match operation {
+            Operation::Save => {
+                self.clip_stack.push(self.active_clip);
+            }
+            Operation::Restore => {
+                self.active_clip = self.clip_stack.pop().flatten();
+                self.pending_clip = false;
+            }
+            Operation::Clip(_) => {
+                self.pending_clip = true;
+            }
             Operation::MoveTo(pt) => {
                 self.flush_subpath(false);
                 self.current_subpath.push(*pt);
@@ -1874,6 +2197,12 @@ impl ContentFilter for CmykInkRasterizer {
             Operation::PaintPath(painting) => {
                 let state = context.state();
                 let ctm = state.ctm;
+                let clip_bounds = if self.pending_clip {
+                    self.pending_clip = false;
+                    self.current_path_page_bounds(ctm)
+                } else {
+                    None
+                };
                 if let Some(rule) = painting.fill()
                     && let Some(cmyk) = current_color_to_cmyk(PaintTarget::Fill, context)
                 {
@@ -1884,8 +2213,35 @@ impl ContentFilter for CmykInkRasterizer {
                 {
                     self.stroke_current_path(ctm, state.line.width, cmyk, state.stroke_alpha);
                 }
+                if let Some(cb) = clip_bounds {
+                    self.active_clip = Some(match self.active_clip {
+                        Some(prev) => prev.intersect(cb),
+                        None => cb,
+                    });
+                }
                 self.subpaths.clear();
                 self.current_subpath.clear();
+            }
+            Operation::Shading(name) => {
+                let state = context.state();
+                let ctm = state.ctm;
+                let file = context.loader().file();
+                let mut bounds = context
+                    .resource(ResourceKind::Shading, name)
+                    .and_then(|listed| {
+                        let resolved = file.resolve(&listed);
+                        let dict = resolved.as_dict()?;
+                        let bbox = read::rect(file, dict, "BBox")?;
+                        Some(ctm.transform_rect(bbox))
+                    })
+                    .unwrap_or_else(|| self.active_clip.unwrap_or(self.page_bounds));
+                if let Some(clip) = self.active_clip {
+                    bounds = bounds.intersect(clip);
+                }
+                if bounds.is_valid() && !bounds.is_empty() {
+                    let cmyk = shading_representative_cmyk(name, context);
+                    self.fill_rect_page(bounds, cmyk, state.fill_alpha);
+                }
             }
             Operation::XObject(name) => {
                 if let Some(listed) = context.resource(ResourceKind::XObject, name)
@@ -1927,6 +2283,12 @@ impl ContentFilter for CmykInkRasterizer {
                     let writing = font.writing_mode();
                     let mut boxes = Vec::new();
                     text_state.show(op, |code, glyph_mat| {
+                        if code.is_space
+                            || (!code.text.as_str().is_empty()
+                                && code.text.as_str().trim().is_empty())
+                        {
+                            return;
+                        }
                         let adv = match (writing, &code.vertical) {
                             (WritingMode::Vertical, Some(v)) => v.advance,
                             _ => code.width,
@@ -1934,8 +2296,9 @@ impl ContentFilter for CmykInkRasterizer {
                         let em = glyph_em_rect(&font, writing, adv);
                         boxes.push(glyph_mat.concat(ctm).transform_rect(em));
                     });
+                    let effective_alpha = alpha * TEXT_GLYPH_FILL_FACTOR;
                     for rect in boxes {
-                        self.fill_rect_page(rect, cmyk, alpha);
+                        self.fill_rect_page(rect, cmyk, effective_alpha);
                     }
                 }
             }
@@ -2050,44 +2413,51 @@ pub fn recolor_to_icc_profile(
     };
     rewrite_pages(&mut edit, loader, &pages, &mut filter, cancel)?;
 
-    // Embed the ICC profile stream as /DestOutputProfile in /OutputIntents.
-    let compressed_icc = encode_flate(icc_profile, FLATE_LEVEL);
-    let mut icc_dict = Dict::new();
-    icc_dict.set("N", channels as i64);
-    icc_dict.set("Alternate", Object::name(device_name));
-    icc_dict.set("Filter", Object::name("FlateDecode"));
-    icc_dict.set("Length", compressed_icc.len() as i64);
-    let icc_ref = edit.add(Stream::new(icc_dict, compressed_icc));
+    let page_count = file.page_count();
+    let recolored_set: HashSet<usize> = pages.iter().copied().collect();
+    let all_pages_recolored = page_count > 0 && recolored_set.len() >= page_count;
+    let existing_intents = read::array(file, &file.root(), "OutputIntents");
 
-    let identifier = if options.output_condition_identifier.is_empty() {
-        let desc = parsed.description();
-        if desc.is_empty() {
-            "Custom ICC Profile".to_owned()
+    if all_pages_recolored || existing_intents.is_empty() {
+        // Embed the ICC profile stream as /DestOutputProfile in /OutputIntents.
+        let compressed_icc = encode_flate(icc_profile, FLATE_LEVEL);
+        let mut icc_dict = Dict::new();
+        icc_dict.set("N", channels as i64);
+        icc_dict.set("Alternate", Object::name(device_name));
+        icc_dict.set("Filter", Object::name("FlateDecode"));
+        icc_dict.set("Length", compressed_icc.len() as i64);
+        let icc_ref = edit.add(Stream::new(icc_dict, compressed_icc));
+
+        let identifier = if options.output_condition_identifier.is_empty() {
+            let desc = parsed.description();
+            if desc.is_empty() {
+                "Custom ICC Profile".to_owned()
+            } else {
+                desc.to_owned()
+            }
         } else {
-            desc.to_owned()
+            options.output_condition_identifier.clone()
+        };
+
+        let mut intent = Dict::new();
+        intent.set("Type", Object::name("OutputIntent"));
+        intent.set("S", Object::name(options.intent_subtype.pdf_name()));
+        intent.set(
+            "OutputConditionIdentifier",
+            PdfString::from_text(&identifier),
+        );
+        if let Some(cond) = &options.output_condition {
+            intent.set("OutputCondition", PdfString::from_text(cond));
         }
-    } else {
-        options.output_condition_identifier.clone()
-    };
+        if let Some(reg) = &options.registry_name {
+            intent.set("RegistryName", PdfString::from_text(reg));
+        }
+        intent.set("DestOutputProfile", icc_ref);
 
-    let mut intent = Dict::new();
-    intent.set("Type", Object::name("OutputIntent"));
-    intent.set("S", Object::name(options.intent_subtype.pdf_name()));
-    intent.set(
-        "OutputConditionIdentifier",
-        PdfString::from_text(&identifier),
-    );
-    if let Some(cond) = &options.output_condition {
-        intent.set("OutputCondition", PdfString::from_text(cond));
+        edit.update_root(|root| {
+            root.set("OutputIntents", vec![Object::from(intent)]);
+        });
     }
-    if let Some(reg) = &options.registry_name {
-        intent.set("RegistryName", PdfString::from_text(reg));
-    }
-    intent.set("DestOutputProfile", icc_ref);
-
-    edit.update_root(|root| {
-        root.set("OutputIntents", vec![Object::from(intent)]);
-    });
 
     Ok(edit.commit())
 }
@@ -2467,5 +2837,57 @@ mod tests {
             Some(b"GTS_PDFX".as_slice())
         );
         assert!(dict.contains_key("DestOutputProfile"));
+    }
+
+    #[test]
+    fn search_matches_across_line_breaks_hyphens_nbsp_and_ligatures() {
+        // Two lines: "John" at y=80 and "Smith" at y=60, plus "confi-" / "dential" across lines.
+        let file = page_file(
+            "/Resources << /Font << /F1 5 0 R >> >>",
+            "BT /F1 12 Tf 10 80 Td (John) Tj 0 -20 Td (Smith) Tj \
+             0 -20 Td (confi-) Tj 0 -20 Td (dential) Tj ET",
+            "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj\n",
+        );
+        let loader = test_loader(&file);
+        let queries = vec![
+            RedactionQuery::Literal("John Smith".to_owned()),
+            RedactionQuery::Literal("confidential".to_owned()),
+        ];
+        let matches = preview_redaction_matches(&file, &loader, &queries, &CancelToken::default())
+            .expect("previews wrapped matches");
+        assert_eq!(matches.len(), 2, "expected 2 cross-line hits: {matches:?}");
+        for hit in &matches {
+            assert_eq!(
+                hit.quads.len(),
+                2,
+                "each wrapped match should produce one quad per line: {hit:?}"
+            );
+        }
+
+        // NBSP and Latin ligature folding map back to exact original byte spans.
+        let sample = "John\u{00A0}Smith con\u{FB01}dential o\u{FB03}ce";
+        let folded = build_folded_text(sample, true);
+        assert_eq!(folded.text, "John Smith confidential office");
+        let fi_pos = folded.text.find("confidential").expect("confidential");
+        let (os, oe) = folded
+            .map_span(fi_pos, fi_pos + "confidential".len())
+            .expect("maps back");
+        assert_eq!(&sample[os..oe], "con\u{FB01}dential");
+    }
+
+    #[test]
+    fn credit_card_and_iban_match_cleanly_before_expiry_and_bic() {
+        let card_text = "Card 4111 1111 1111 1111 12/27 paid";
+        let cards = find_pii_spans(card_text, PiiPattern::CreditCard);
+        assert_eq!(cards.len(), 1, "cards: {cards:?}");
+        assert_eq!(&card_text[cards[0].0..cards[0].1], "4111 1111 1111 1111");
+
+        let iban_text = "IBAN DE89 3704 0044 0532 0130 00 COBADEFFXXX";
+        let ibans = find_pii_spans(iban_text, PiiPattern::Iban);
+        assert_eq!(ibans.len(), 1, "ibans: {ibans:?}");
+        assert_eq!(
+            &iban_text[ibans[0].0..ibans[0].1],
+            "DE89 3704 0044 0532 0130 00"
+        );
     }
 }

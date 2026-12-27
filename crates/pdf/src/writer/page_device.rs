@@ -750,7 +750,11 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                         frame.resources.default_rgb = prev_default_rgb;
                         frame.resources.default_cmyk = prev_default_cmyk;
                         let xname = frame.resources.xobject(form_ref);
-                        let _ = writeln!(frame.content, "/{xname} Do");
+                        let _ = writeln!(frame.content, "q\n/{xname} Do\nQ");
+                        // Fresh content stream starts at the PDF default graphics state; reset
+                        // every tracked field so line width, dash, alpha, blend mode, text mode,
+                        // and color spaces are emitted accurately for subsequent operations.
+                        *frame.state_mut() = TrackedState::default();
                     }
                     let state = self.frame_mut().state_mut();
                     state.fill_cs = None;

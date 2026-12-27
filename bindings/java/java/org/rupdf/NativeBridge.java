@@ -19,6 +19,10 @@ final class NativeBridge {
     static native boolean release(long handle);
     static native String version();
     static native long activeHandleCount();
+    static native void contextSetAntiAliasLevel(int bits);
+    static native int contextGetAntiAliasLevel();
+    static native void contextSetIccEnabled(boolean enabled);
+    static native boolean contextIsIccEnabled();
 
     // CancelToken / Cookie (doc.rs)
     static native long cancelTokenNew();
@@ -34,6 +38,7 @@ final class NativeBridge {
     static native boolean docNeedsPassword(long handle);
     static native boolean docAuthenticatePassword(long handle, String password);
     static native int docCountPages(long handle);
+    static native int docCountChapters(long handle);
     static native long docLoadPage(long handle, int pageIndex);
     static native boolean docIsReflowable(long handle);
     static native void docLayout(long handle, float width, float height, float em);
@@ -371,6 +376,9 @@ final class NativeBridge {
     static native long barcodeEncodeToPixmap(String formatName, String payload, int scale);
     static native String barcodeEncodeToSvg(String formatName, String payload, int scale);
     static native String barcodeDecodeJson(long handle, boolean isPage, long cookieHandle);
+    static native long ocrEngineFromDir(String modelDir, String language);
+    static native long ocrEngineFromBytes(byte[] detectionBytes, byte[] recognitionBytes);
+    static native long ocrEngineTemplate();
     static native long ocrEngineBuiltin();
     static native String ocrRecognizePixmapJson(long engineHandle, long pixmapHandle, String language, long cookieHandle);
 

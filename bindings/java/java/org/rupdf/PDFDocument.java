@@ -780,7 +780,11 @@ public class PDFDocument extends Document {
 
     // --- OCR text layer, outline writing, optional-content layers ---
 
-    /** Overlays an invisible searchable OCR text layer on {@code pageIndex} using the built-in OCR engine. */
+    /**
+     * Overlays an invisible searchable OCR text layer on {@code pageIndex} using
+     * {@code OcrsEngine} loaded from {@code RUPDF_OCR_MODEL_DIR} (throws {@link RuPdfException}
+     * if models are missing; pass an explicit {@link OcrEngine} otherwise).
+     */
     public void addOcrLayer(int pageIndex) {
         addOcrLayer(pageIndex, null, 150.0f, "eng");
     }

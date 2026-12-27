@@ -518,7 +518,7 @@ fn write_barcode_help(io: &mut RunIo<'_>) -> CliResult<()> {
         "Usage: {} barcode [options] [file [pages...]]\n\
            or: {} barcode -c [options] <text>\n\
          \n\
-         Decode or encode 20 1D and 2D barcode symbologies.\n\
+         Decode or encode 21 1D and 2D barcode symbologies.\n\
          \n\
          Options:\n\
            -d / --decode           Decode barcodes from a document or raster image\n\
