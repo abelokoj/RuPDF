@@ -1463,6 +1463,7 @@ mod tests {
         make_obu(OBU_FRAME, &payload)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_synthetic_avif(
         width: u32,
         height: u32,

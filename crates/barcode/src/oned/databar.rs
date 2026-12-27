@@ -2211,7 +2211,7 @@ mod tests {
         push_gtin9_core(&mut b_393, [1, 234, 567, 890]);
         push_msb(&mut b_393, 2, 2); // last AI digit = 2
         push_msb(&mut b_393, 40, 10); // currency 040
-        push_msb(&mut b_393, 1 * 11 + 2 + 8, 7); // "12"
+        push_msb(&mut b_393, 11 + 2 + 8, 7); // "12"
         push_msb(&mut b_393, 3 * 11 + 4 + 8, 7); // "34"
         assert_eq!(
             decode_exp_bits(&b_393).as_deref(),
@@ -2259,8 +2259,10 @@ mod tests {
 
     #[test]
     fn expanded_stacked_reverses_odd_rows_and_roundtrips() {
-        let mut opts = EncodeOptions::default();
-        opts.stacked = StackedMode::Stacked;
+        let opts = EncodeOptions {
+            stacked: StackedMode::Stacked,
+            ..EncodeOptions::default()
+        };
         let payload = "(01)09501101530003(17)261231(10)STACKED7";
         let sym = encode_databar_expanded(payload, &opts).expect("encode stacked");
         let pm = sym.to_pixmap(4).expect("pixmap");

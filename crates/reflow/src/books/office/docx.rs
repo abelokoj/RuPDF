@@ -1862,10 +1862,8 @@ fn header_footer_has_page_field(package: &Package, part_path: &str) -> bool {
                     return true;
                 }
             }
-            "instrText" => {
-                if is_page_counter_instr(&node.text()) {
-                    return true;
-                }
+            "instrText" if is_page_counter_instr(&node.text()) => {
+                return true;
             }
             _ => {}
         }

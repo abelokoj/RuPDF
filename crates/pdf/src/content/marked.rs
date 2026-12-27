@@ -235,7 +235,7 @@ impl Tags {
         let mut col_span = 1_usize;
 
         let apply_attr_dict = |attr: &Dict, row_span: &mut usize, col_span: &mut usize| {
-            if read::name(file, attr, "O").as_deref() != Some("Table") {
+            if read::name(file, attr, "O").as_ref().map(Name::as_bytes) != Some(b"Table") {
                 return;
             }
             if let Some(r) = file.get(attr, "RowSpan").as_int()

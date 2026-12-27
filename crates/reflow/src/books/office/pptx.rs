@@ -3206,7 +3206,7 @@ fn extract_chart_pts(container: Node<'_>) -> BTreeMap<usize, String> {
         let idx = attr_local(pt, "idx")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(pos);
-        if idx < super::MAX_COLS
+        if idx < MAX_COLS
             && let Some(v) = pt.child("v")
         {
             pts.insert(idx, v.text().trim().to_owned());

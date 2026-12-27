@@ -736,7 +736,7 @@ fn fe_displacement_diffuse_specular_lighting_and_css_clip_path_shapes_work_end_t
 #[test]
 fn svg_generic_and_missing_fonts_fall_back_to_bundled_standard14_without_os_fonts() {
     let options = OpenOptions {
-        fonts: Arc::new(rupdf_font::FontLibrary::bundled()),
+        fonts: Arc::new(FontLibrary::bundled()),
         ..OpenOptions::default()
     };
     let (svg_events, _warnings) = drawn(

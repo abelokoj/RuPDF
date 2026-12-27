@@ -2831,9 +2831,7 @@ mod tests {
         let intent = recolored.resolve(&arr[0]);
         let dict = intent.as_dict().expect("OutputIntent dict");
         assert_eq!(
-            dict.get("S")
-                .and_then(Object::as_name)
-                .map(crate::syntax::Name::as_bytes),
+            dict.get("S").and_then(Object::as_name).map(Name::as_bytes),
             Some(b"GTS_PDFX".as_slice())
         );
         assert!(dict.contains_key("DestOutputProfile"));

@@ -958,16 +958,16 @@ fn rect_overlaps_existing_content_or_widgets(
                 text_mat = m;
                 line_mat = m;
             }
-            Operation::TextMove(tx, ty) => {
-                line_mat = Matrix::translate(tx, ty).concat(line_mat);
+            Operation::MoveText(pt) => {
+                line_mat = Matrix::translate(pt.x, pt.y).concat(line_mat);
                 text_mat = line_mat;
             }
-            Operation::TextMoveLeading(tx, ty) => {
-                leading = -ty;
-                line_mat = Matrix::translate(tx, ty).concat(line_mat);
+            Operation::MoveTextSetLeading(pt) => {
+                leading = -pt.y;
+                line_mat = Matrix::translate(pt.x, pt.y).concat(line_mat);
                 text_mat = line_mat;
             }
-            Operation::TextLeading(l) => leading = l,
+            Operation::Leading(l) => leading = l,
             Operation::NextLine => {
                 line_mat = Matrix::translate(0.0, -leading).concat(line_mat);
                 text_mat = line_mat;
@@ -1035,8 +1035,7 @@ fn rect_overlaps_existing_content_or_widgets(
                         };
                         if read::name(older, &stream.dict, "Subtype").as_deref() == Some("Form") {
                             let bbox = read::rect(older, &stream.dict, "BBox")?;
-                            let mat = read::matrix(older, &stream.dict, "Matrix")
-                                .unwrap_or(Matrix::IDENTITY);
+                            let mat = read::matrix(older, &stream.dict, "Matrix");
                             Some(mat.transform_rect(bbox))
                         } else {
                             Some(Rect::new(0.0, 0.0, 1.0, 1.0))

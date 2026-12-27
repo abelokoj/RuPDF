@@ -948,8 +948,8 @@ impl PageEditor {
                         has_leading_op = true;
                         new_ops.push(op);
                     }
-                    Operation::TextMoveLeading(_, ty) => {
-                        cur_leading = -ty;
+                    Operation::MoveTextSetLeading(pt) => {
+                        cur_leading = -pt.y;
                         has_leading_op = true;
                         new_ops.push(op);
                     }

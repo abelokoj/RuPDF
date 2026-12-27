@@ -290,10 +290,7 @@ fn strip_table_cell_span_suffix(name: &Arc<str>) -> (Arc<str>, (Option<usize>, O
     let mut row_span = None;
     let mut col_span = None;
 
-    loop {
-        let Some((prefix, tail)) = base.rsplit_once(';') else {
-            break;
-        };
+    while let Some((prefix, tail)) = base.rsplit_once(';') {
         if let Some(val) = tail.strip_prefix("RowSpan=")
             && let Ok(parsed) = val.parse::<usize>()
         {

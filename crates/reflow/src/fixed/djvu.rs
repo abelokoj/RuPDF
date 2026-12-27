@@ -11,8 +11,9 @@
 //!   fallback) mapped from bottom-up `DjVu` pixels to top-down 72-DPI page points.
 //! - **`IW44` (`BG44` / `FG44`) & `JPEG` (`BGjp` / `FGjp`) image layers:** 5-level
 //!   Deslauriers-Dubuc `(4, 4)` lifting inverse wavelet transform with `YCbCr` to `RGB`
-//!   conversion, embedded `JPEG` decoding, and `Sjbz` (`JB2`) layer fallback so every page
-//!   renders cleanly to a [`DisplayList`] with selectable text.
+//!   conversion, embedded `JPEG` decoding, and explicit `ReflowError::Unsupported` reporting for
+//!   bitonal `JB2` (`Sjbz`) mask pages so supported pages render cleanly to a [`DisplayList`] with
+//!   selectable text.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};

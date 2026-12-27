@@ -754,14 +754,9 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
         )
         .expect("encode stacked expanded");
         let pm = sym.to_pixmap(5).expect("stacked expanded pixmap");
-        let dec = decode_pixmap(
-            &pm,
-            &DecodeOptions {
-                formats: vec![BarcodeFormat::DataBarExpanded],
-                ..DecodeOptions::default()
-            },
-        )
-        .expect("decode stacked expanded");
+        let mut exp_dec = DecodeOptions::default();
+        exp_dec.formats = vec![BarcodeFormat::DataBarExpanded];
+        let dec = decode_pixmap(&pm, &exp_dec).expect("decode stacked expanded");
         assert_eq!(dec[0].text, stacked_payload);
     }
 
