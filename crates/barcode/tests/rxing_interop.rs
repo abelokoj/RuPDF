@@ -738,7 +738,8 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
     stacked_exp.stacked = StackedMode::Stacked;
     for stacked_payload in [
         "(01)09501101530003(17)261231(10)STACKED7",
-        "(01)09501101530003(10)ABC(21)12345",
+        "(01)09501101530003(10)XYZ(21)12345",
+        "(01)09501101530003(10)LOT99(21)12345",
     ] {
         assert_rupdf_to_rxing(
             BarcodeFormat::DataBarExpanded,
@@ -747,6 +748,16 @@ fn rupdf_and_rxing_interop_for_databar_rmqr_maxicode_dxfilmedge_and_dm144() {
             stacked_payload,
             &stacked_exp,
         );
+    }
+    // Also verify RuPDF stacked roundtrip across all 3-row and 4-row vectors (including payloads
+    // whose Mod-211 check character ends in [2, 5, 4, 1], where rxing 0.9.4's non-backtracking
+    // retrieveNextPair mistakes check_w + S1 for FINDER_E).
+    for stacked_payload in [
+        "(01)09501101530003(17)261231(10)STACKED7",
+        "(01)09501101530003(10)ABC(21)12345",
+        "(01)09501101530003(10)XYZ(21)12345",
+        "(01)09501101530003(10)LOT99(21)12345",
+    ] {
         let sym = encode(
             BarcodeFormat::DataBarExpanded,
             stacked_payload,
