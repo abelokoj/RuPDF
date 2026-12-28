@@ -2616,7 +2616,10 @@ fn parse_lenient_date(raw: &str) -> Option<PdfDate> {
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(d) = PdfDate::parse(trimmed) {
+    // ISO-8601 / slash dates (`YYYY-MM-DD...` or `YYYY/MM/DD...`) must not hit `PdfDate::parse`
+    // directly because `PdfDate::parse` treats the `D:` prefix as optional and stops at `-`/`/`.
+    let looks_delimited_date = matches!(trimmed.as_bytes().get(4), Some(b'-' | b'/'));
+    if !looks_delimited_date && let Some(d) = PdfDate::parse(trimmed) {
         return Some(d);
     }
     // Accept ISO-like or slash-separated forms: `YYYY-MM-DD[T| ]HH:MM:SS[Z|+HH:MM]`.

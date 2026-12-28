@@ -893,6 +893,7 @@ impl Field {
                     }
                 }
                 other => match read::text_of(&self.file, &other) {
+                    Some(text) if self.is_multi_select() => FieldValue::Choices(vec![text]),
                     Some(text) => FieldValue::Text(text),
                     None => FieldValue::None,
                 },

@@ -712,7 +712,7 @@ test("PDFDocument and PDFPage map TRY_LATER errors to TryLaterError", () => {
   } as unknown as rupdf.RawPDFPage);
 
   const fakeCs = rupdf.ColorSpace._fromRaw({ free() {} } as unknown as rupdf.RawColorSpace);
-  const fakeDev = new rupdf.Device({ close() {}, free() {} } as unknown as rupdf.RawDevice);
+  const fakeDev = rupdf.Device._fromRaw({ close() {}, free() {} } as unknown as rupdf.RawDevice);
   assert.throws(() => page.toPixmap(Matrix.identity(), fakeCs), (err: unknown) => err instanceof TryLaterError);
   assert.throws(() => page.toDisplayList(), (err: unknown) => err instanceof TryLaterError);
   assert.throws(() => page.toStructuredText(), (err: unknown) => err instanceof TryLaterError);
@@ -746,13 +746,15 @@ test("RenderPool rejects init/searchAll errors, forwards WASM URLs, and serializ
         setTimeout(() => {
           order.push("render:end");
           this.onmessage?.({
-            id: msg.id,
-            ok: true,
-            type: "renderPage",
-            pageIndex: msg.pageIndex,
-            width: 1,
-            height: 1,
-            rgba: new Uint8Array(4).buffer,
+            data: {
+              id: msg.id,
+              ok: true,
+              type: "renderPage",
+              pageIndex: msg.pageIndex,
+              width: 1,
+              height: 1,
+              rgba: new Uint8Array(4).buffer,
+            },
           });
         }, 25);
       } else if (msg.type === "searchPage") {

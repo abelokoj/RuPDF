@@ -431,7 +431,13 @@ impl BodyWriter<'_> {
         let mut filters = self.file.stream_filters(stream);
         let mut dict = stream.dict.clone();
         let stored = filters.clone();
-        if !matches!(self.options.encryption, EncryptionChange::Keep) || self.security.is_none() {
+        let is_eff_stream = dict.is_type("EmbeddedFile")
+            && filters.first().is_some_and(|filter| filter.name == "Crypt")
+            && !self.file.get(&self.file.root(), "EFF").is_null();
+        if !is_eff_stream
+            && (!matches!(self.options.encryption, EncryptionChange::Keep)
+                || self.security.is_none())
+        {
             // The names of crypt filters mean nothing under another key.
             filters.retain(|filter| filter.name != "Crypt");
         }
@@ -459,7 +465,7 @@ impl BodyWriter<'_> {
             .get("Subtype")
             .and_then(Object::as_name)
             .is_some_and(|n| *n == "Image");
-        let (effective_mode, force_compress) = if dict.is_type("ObjStm") {
+        let (effective_mode, force_compress) = if dict.is_type("ObjStm") || is_eff_stream {
             (StreamMode::Keep, false)
         } else if is_font {
             match self.options.compress_fonts {

@@ -2978,24 +2978,23 @@ mod tests {
         );
 
         // 4. copy_encryption_settings resolves indirect /CF, StdCF, and /CFM.
-        let raw_enc = "\
-%PDF-1.7
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
-2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj
-10 0 obj << /Filter /Standard /V 4 /R 4 /P -4 /CF 11 0 R >> endobj
-11 0 obj << /StdCF 12 0 R >> endobj
-12 0 obj << /CFM 13 0 R >> endobj
-13 0 obj /AESV2 endobj
-trailer << /Root 1 0 R /Encrypt 10 0 R >>
-startxref
-0
-%%EOF
-";
-        let enc_stub = File::open(
-            Arc::from(raw_enc.as_bytes().to_vec()),
-            &OpenOptions::default(),
-        )
-        .expect("opens stub");
+        let mut enc_edit = Edit::new(&File::empty());
+        let cfm_ref = enc_edit.add(Object::name("AESV2"));
+        let mut std_cf = Dict::new();
+        std_cf.set("CFM", Object::Reference(cfm_ref));
+        let std_cf_ref = enc_edit.add(std_cf);
+        let mut cf_dict = Dict::new();
+        cf_dict.set("StdCF", Object::Reference(std_cf_ref));
+        let cf_ref = enc_edit.add(cf_dict);
+        let mut enc_dict = Dict::new();
+        enc_dict.set("Filter", Object::name("Standard"));
+        enc_dict.set("V", Object::Int(4));
+        enc_dict.set("R", Object::Int(4));
+        enc_dict.set("P", Object::Int(-4));
+        enc_dict.set("CF", Object::Reference(cf_ref));
+        let enc_ref = enc_edit.add(enc_dict);
+        enc_edit.set_trailer_entry("Encrypt", Some(Object::Reference(enc_ref)));
+        let enc_stub = enc_edit.commit();
         let copied = copy_encryption_settings(&enc_stub).expect("reads indirect CF");
         assert_eq!(copied.method, EncryptionMethod::Aes128);
     }

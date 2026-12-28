@@ -1734,6 +1734,12 @@ const _: () = {
 /// the deepest existing ancestor, rejecting non-normal trailing components, and rejecting any live
 /// or dangling symlink at the destination.
 fn resolve_output_within_root(joined: &Path, root_canonical: &Path) -> Option<PathBuf> {
+    if joined
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
+    {
+        return None;
+    }
     if let Ok(meta) = fs::symlink_metadata(joined)
         && meta.file_type().is_symlink()
     {

@@ -142,6 +142,12 @@ impl ScriptState {
                 if raw_path.is_empty() {
                     return Err(ScriptError::not_allowed("empty path"));
                 }
+                if candidate
+                    .components()
+                    .any(|comp| matches!(comp, Component::ParentDir))
+                {
+                    return Err(ScriptError::not_allowed("path outside --allow-dir"));
+                }
                 if write
                     && !matches!(
                         candidate.components().next_back(),

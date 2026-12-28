@@ -2849,6 +2849,7 @@ fn scrub_redacted_page_artifacts(edit: &mut Edit, page_index: usize) -> Result<(
 }
 
 fn collect_annot_or_field_terms(file: &File, dict: &Dict, out: &mut Vec<String>) {
+    let is_redact_annot = read::name(file, dict, "Subtype").as_deref() == Some("Redact");
     for key in [
         "Contents",
         "Subj",
@@ -2859,6 +2860,11 @@ fn collect_annot_or_field_terms(file: &File, dict: &Dict, out: &mut Vec<String>)
         "RV",
         "TU",
     ] {
+        // A `/Redact` annotation's `/OverlayText` is the replacement label painted onto the
+        // redacted area, not secret content to verify absent after redaction.
+        if is_redact_annot && key == "OverlayText" {
+            continue;
+        }
         if let Some(text) = read::text(file, dict, key) {
             let trimmed = text.trim();
             if !trimmed.is_empty() && !out.iter().any(|t| t == trimmed) {
