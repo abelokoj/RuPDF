@@ -1648,7 +1648,7 @@ fn clean_next_field(
                 context_id,
                 depth + 1,
             );
-            (Some(Object::Dict(cleaned)), changed)
+            (Some(Object::Dict(Arc::new(cleaned))), changed)
         }
         Object::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
@@ -1794,7 +1794,7 @@ fn strip_forbidden_in_object(
                 depth,
             );
             if changed {
-                (Object::Dict(cleaned), true)
+                (Object::Dict(Arc::new(cleaned)), true)
             } else {
                 (obj.clone(), false)
             }
@@ -2518,7 +2518,7 @@ fn document_has_javascript(file: &File) -> bool {
     for id in file.object_ids().into_iter().take(MAX_WALK) {
         let obj = file.object(id);
         let target = match &obj {
-            Object::Stream(s) => Object::Dict(s.dict.clone()),
+            Object::Stream(s) => Object::Dict(Arc::new(s.dict.clone())),
             other => other.clone(),
         };
         if object_has_javascript(file, &target, 0) {
@@ -2791,11 +2791,8 @@ mod tests {
             report.remaining_violations
         );
         // Pre-existing GTS_PDFX OutputIntent must survive alongside GTS_PDFA1.
-        let intents = converted
-            .get(&converted.root(), "OutputIntents")
-            .as_array()
-            .expect("OutputIntents")
-            .clone();
+        let intents_obj = converted.get(&converted.root(), "OutputIntents");
+        let intents = intents_obj.as_array().expect("OutputIntents");
         assert_eq!(intents.len(), 2);
         // Inline /Next /JavaScript must be gone.
         assert!(!document_has_javascript(&converted));

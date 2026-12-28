@@ -1623,7 +1623,8 @@ pub fn read_protected_attachment(
             .ok_or(SyntaxError::Damaged(
                 "protected attachment /EFF crypt filter is missing",
             ))?;
-        let cfm = file.get(&eff_dict, "CFM").as_name().map(Name::as_bytes);
+        let cfm_obj = file.get(&eff_dict, "CFM");
+        let cfm = cfm_obj.as_name().map(Name::as_bytes);
         if cfm != Some(b"AESV3") {
             return Err(SyntaxError::UnsupportedEncryption(
                 "protected attachment /EFF crypt filter must use /CFM /AESV3".into(),

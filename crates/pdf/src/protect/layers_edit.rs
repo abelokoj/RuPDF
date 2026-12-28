@@ -404,7 +404,7 @@ pub fn delete_layer(
                     if let Some(aref) = kept_item.as_reference() {
                         edit.update_dict(aref, |d| d.set("AP", updated_ap))?;
                     } else if let Object::Dict(mut d) = kept_item {
-                        d.set("AP", updated_ap);
+                        Arc::make_mut(&mut d).set("AP", updated_ap);
                         kept_item = Object::Dict(d);
                         annots_changed = true;
                     }

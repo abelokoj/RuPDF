@@ -1519,14 +1519,14 @@ impl PageEditor {
 
         for item in items {
             match item {
-                TextItem::Offset(off) => {
+                TextItem::Adjust(off) => {
                     // Preserve every TJ displacement outside a matched span; only drop kerning
                     // strictly inside a replaced match.
                     let inside_match = match_ranges
                         .iter()
                         .any(|r| cur_byte_pos > r.start && cur_byte_pos < r.end);
                     if !inside_match {
-                        out.push(TextItem::Offset(*off));
+                        out.push(TextItem::Adjust(*off));
                     }
                 }
                 TextItem::Text(orig_s) => {
@@ -2573,8 +2573,12 @@ fn try_encode_type0_pdf_font(
     });
     let encoding_cmap = font_dict.and_then(|d| match file.get(d, "Encoding") {
         Object::Stream(stream) => CMap::parse(&file.stream_bytes(&stream).data, &NoCMaps).ok(),
-        Object::Name(n) if *n == "Identity-H" => Some(CMap::identity(WritingMode::Horizontal)),
-        Object::Name(n) if *n == "Identity-V" => Some(CMap::identity(WritingMode::Vertical)),
+        Object::Name(n) if n.as_bytes() == b"Identity-H" => {
+            Some(CMap::identity(WritingMode::Horizontal))
+        }
+        Object::Name(n) if n.as_bytes() == b"Identity-V" => {
+            Some(CMap::identity(WritingMode::Vertical))
+        }
         _ => None,
     });
 

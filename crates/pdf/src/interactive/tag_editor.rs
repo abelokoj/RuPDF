@@ -708,7 +708,7 @@ impl TagEditor {
                                 mcr.set("Pg", pg_ref);
                             }
                             mcr.set("MCID", mcid_i64);
-                            kids.push(Object::Dict(mcr));
+                            kids.push(Object::Dict(Arc::new(mcr)));
                         }
                     }
                     TagChild::Objr { obj, page } => {
@@ -720,7 +720,7 @@ impl TagEditor {
                             objr.set("Pg", pg_ref);
                         }
                         objr.set("Obj", obj);
-                        kids.push(Object::Dict(objr));
+                        kids.push(Object::Dict(Arc::new(objr)));
                     }
                 }
             }

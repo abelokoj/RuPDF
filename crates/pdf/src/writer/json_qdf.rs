@@ -2936,7 +2936,10 @@ mod tests {
         flate_dp.set("Predictor", 12_i64);
         d.set(
             "DecodeParms",
-            vec![Object::Dict(crypt_dp), Object::Dict(flate_dp)],
+            vec![
+                Object::Dict(Arc::new(crypt_dp)),
+                Object::Dict(Arc::new(flate_dp)),
+            ],
         );
         strip_crypt_filter_from_dict(&mut d);
         assert_eq!(d.get("Filter"), Some(&Object::name("FlateDecode")));

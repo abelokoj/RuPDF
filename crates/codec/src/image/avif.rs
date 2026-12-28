@@ -720,11 +720,7 @@ fn parse_iloc(payload: &[u8], state: &mut MetaState<'_>) -> Result<(), CodecErro
             return Err(CodecError::LimitExceeded);
         }
         let remaining = payload.len().saturating_sub(at);
-        let max_possible = if extent_bytes > 0 {
-            remaining / extent_bytes
-        } else {
-            0
-        };
+        let max_possible = remaining.checked_div(extent_bytes).unwrap_or(0);
         let mut extents = Vec::with_capacity(extent_count.min(max_possible).min(64));
         for _ in 0..extent_count {
             if total_extents >= MAX_TOTAL_EXTENTS {

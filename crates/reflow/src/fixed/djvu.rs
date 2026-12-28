@@ -3144,7 +3144,7 @@ mod tests {
         let first_gid = dl
             .events()
             .find_map(|e| match e {
-                Event::FillText { text, .. } => text.spans.first()?.glyphs.first()?.glyph,
+                Event::FillText { text, .. } => text.spans.first()?.glyphs.first()?.id,
                 _ => None,
             })
             .expect("emitted FillText glyph");

@@ -4060,7 +4060,7 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
                             if tile_ordinal > 0 {
                                 cloned.remove("StructParent");
                             }
-                            tile_annots.push(Object::Dict(cloned));
+                            tile_annots.push(Object::Dict(Arc::new(cloned)));
                         }
                     }
                     if tile_annots.is_empty() {
@@ -5175,7 +5175,7 @@ mod tests {
 
     use super::*;
     use crate::protect::navigation::set_outline;
-    use crate::protect::testing::{open_text, page_file, stream};
+    use crate::protect::testing::{open_text, page_file, page_text, stream};
     use crate::syntax::OpenOptions;
 
     fn reopen(file: &File) -> File {
@@ -5692,13 +5692,18 @@ mod tests {
     #[test]
     fn non_ascii_stamp_id_round_trips_and_removes_cleanly_and_win_ansi_maps_cp1252() {
         let base = page_file("", "10 10 40 20 re f", "");
-        let mut opts = StampOptions::new(StampContent::text("Draft\u{2014}TM\u{2122}\u{2026}"));
+        let mut opts = StampOptions::new(StampContent::text(
+            "Draft\u{2014}TM\u{2122}\u{2026}",
+            18.0,
+            [0.8, 0.1, 0.1],
+            0.0,
+        ));
         opts.id = Some(StampId::new("tampon-\u{00E9}-\u{30B9}"));
         let (stamped, id) = apply_stamp(&base, &opts).expect("applies non-ascii stamp");
         assert_eq!(id.as_str(), "tampon-\u{00E9}-\u{30B9}");
         assert_eq!(list_stamps(&stamped).len(), 1);
 
-        let (cleaned, removed) = remove_stamps(&stamped, &StampFilter::ById(id))
+        let (cleaned, removed) = remove_stamps(&stamped, StampFilter::ById(id))
             .expect("removes non-ascii stamp cleanly");
         assert_eq!(removed, 1);
         assert!(list_stamps(&cleaned).is_empty());
