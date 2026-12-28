@@ -359,6 +359,14 @@ impl McpServer {
             ));
         }
         let candidate = Path::new(raw_path);
+        if candidate
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir))
+        {
+            return Err(McpError::AccessDenied(format!(
+                "output path {raw_path:?} contains disallowed parent directory traversal"
+            )));
+        }
         let has_normal_leaf = matches!(
             candidate.components().next_back(),
             Some(Component::Normal(_))

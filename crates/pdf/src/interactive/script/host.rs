@@ -136,9 +136,16 @@ pub enum ActionEffect {
 pub trait FormScriptHost {
     /// Current time in milliseconds since 1970-01-01 UTC.
     fn now(&self) -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0.0, |d| d.as_secs_f64() * 1000.0) as i64
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64() * 1000.0) as i64
+        }
     }
 
     /// Seconds to add to UTC to obtain local time at `unix_seconds`.

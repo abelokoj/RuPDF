@@ -75,6 +75,22 @@ fn default_loader(file: &PdfFile) -> Loader {
     Loader::new(file.clone(), default_loader_options())
 }
 
+fn wasm_unix_time_secs() -> Option<i64> {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let ms = js_sys::Date::now();
+        if ms.is_finite() && ms >= 0.0 {
+            Some((ms / 1000.0) as i64)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        None
+    }
+}
+
 fn sanitize_ps_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -2522,6 +2538,7 @@ impl PDFDocument {
         opts.field_name = field_name.filter(|s| !s.is_empty()).map(str::to_owned);
         opts.reason = reason.filter(|s| !s.is_empty()).map(str::to_owned);
         opts.location = location.filter(|s| !s.is_empty()).map(str::to_owned);
+        opts.signing_time = wasm_unix_time_secs();
         let signed = sign_document(&file, &signer, &opts)?;
         self.commit(signed, "sign document")
     }
@@ -2702,6 +2719,7 @@ impl PDFDocument {
         let file = self.pdf_file()?;
         let mut opts = VerifyOptions::default();
         opts.roots = parse_framed_root_certs(roots_framed)?;
+        opts.validation_time = wasm_unix_time_secs();
         let reports = verify(&file, &opts)?;
         let dtos: Vec<SigReportDto> = reports
             .into_iter()
@@ -5832,6 +5850,7 @@ impl PDFWidget {
         }
         let mut opts = VerifyOptions::default();
         opts.roots = parse_framed_root_certs(roots_framed)?;
+        opts.validation_time = wasm_unix_time_secs();
         let reports = verify(&file, &opts)?;
         let found = reports
             .into_iter()
