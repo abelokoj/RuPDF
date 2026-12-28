@@ -695,7 +695,7 @@ impl Sampler {
                     let sy = (at_y.floor() as usize).min(max_y);
                     let src_row = &samples[sy * row_stride..(sy + 1) * row_stride];
                     if channels == 4 && img_ch == 4 {
-                        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+                        for (x, pixel) in (x0..).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
                             let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
                             let base = sx * 4;
                             pixel.copy_from_slice(&src_row[base..base + 4]);
@@ -726,7 +726,7 @@ impl Sampler {
                     let row0 = &samples[y0 * row_stride..(y0 + 1) * row_stride];
                     let row1 = &samples[y1 * row_stride..(y1 + 1) * row_stride];
                     if channels == 4 && img_ch == 4 {
-                        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+                        for (x, pixel) in (x0..).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
                             let px = (f64::from(x) + 0.5) * a + e - 0.5;
                             let left = px.floor();
                             let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
@@ -797,7 +797,7 @@ impl Sampler {
         }
 
         if self.filter == ImageFilter::Linear && channels == 4 && img_ch == 4 {
-            for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+            for (x, pixel) in (x0..).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
                 let at = center(x);
                 let (px, py) = (at.x - 0.5, at.y - 0.5);
                 let (left, top) = (px.floor(), py.floor());

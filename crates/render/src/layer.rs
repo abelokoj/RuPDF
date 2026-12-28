@@ -536,14 +536,14 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                 if r == g && g == b {
                                     pixels.fill(r);
                                 } else {
-                                    for p in pixels.chunks_exact_mut(3) {
+                                    for p in pixels.as_chunks_mut::<3>().0 {
                                         p[0] = r;
                                         p[1] = g;
                                         p[2] = b;
                                     }
                                 }
                             } else {
-                                for p in pixels.chunks_exact_mut(3) {
+                                for p in pixels.as_chunks_mut::<3>().0 {
                                     p[0] = r.saturating_add(p[0].mul(kept));
                                     p[1] = g.saturating_add(p[1].mul(kept));
                                     p[2] = b.saturating_add(p[2].mul(kept));
@@ -562,7 +562,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                 if c0 == c1 && c1 == c2 && c2 == c3 {
                                     pixels.fill(c0);
                                 } else {
-                                    for p in pixels.chunks_exact_mut(4) {
+                                    for p in pixels.as_chunks_mut::<4>().0 {
                                         p[0] = c0;
                                         p[1] = c1;
                                         p[2] = c2;
@@ -570,7 +570,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                     }
                                 }
                             } else {
-                                for p in pixels.chunks_exact_mut(4) {
+                                for p in pixels.as_chunks_mut::<4>().0 {
                                     p[0] = c0.saturating_add(p[0].mul(kept));
                                     p[1] = c1.saturating_add(p[1].mul(kept));
                                     p[2] = c2.saturating_add(p[2].mul(kept));
@@ -618,7 +618,8 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                         let (r, g, b) = (color[0], color[1], color[2]);
                         if alpha == 255 {
                             if r == 0 && g == 0 && b == 0 {
-                                for (p, &cov) in pixels.chunks_exact_mut(3).zip(covs) {
+                                for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs)
+                                {
                                     if cov == 0 {
                                         continue;
                                     }
@@ -634,7 +635,8 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                     }
                                 }
                             } else {
-                                for (p, &cov) in pixels.chunks_exact_mut(3).zip(covs) {
+                                for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs)
+                                {
                                     if cov == 0 {
                                         continue;
                                     }
@@ -651,7 +653,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                 }
                             }
                         } else {
-                            for (p, &cov) in pixels.chunks_exact_mut(3).zip(covs) {
+                            for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs) {
                                 if cov == 0 {
                                     continue;
                                 }
@@ -665,7 +667,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                     4 => {
                         let [c0, c1, c2, c3] = [color[0], color[1], color[2], color[3]];
                         if alpha == 255 {
-                            for (p, &cov) in pixels.chunks_exact_mut(4).zip(covs) {
+                            for (p, &cov) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(covs) {
                                 if cov == 0 {
                                     continue;
                                 }
@@ -683,7 +685,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                 }
                             }
                         } else {
-                            for (p, &cov) in pixels.chunks_exact_mut(4).zip(covs) {
+                            for (p, &cov) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(covs) {
                                 if cov == 0 {
                                     continue;
                                 }
@@ -750,7 +752,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
             if run.shape == Cover::FULL && run.opacity == Cover::FULL {
                 match (channels, size) {
                     (3, 4) => {
-                        for (p, src) in pixels.chunks_exact_mut(3).zip(sources) {
+                        for (p, src) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(sources) {
                             let a = src[3];
                             if a == 255 {
                                 p[0] = src[0];
@@ -766,7 +768,7 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                         return;
                     }
                     (4, 4) => {
-                        for (p, src) in pixels.chunks_exact_mut(4).zip(sources) {
+                        for (p, src) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(sources) {
                             let a = src[3];
                             if a == 255 {
                                 p.copy_from_slice(src);
@@ -841,7 +843,7 @@ fn blend_opaque_8(
                     match channels {
                         3 => {
                             let (sr, sg, sb) = (src[0], src[1], src[2]);
-                            for p in pixels.chunks_exact_mut(3) {
+                            for p in pixels.as_chunks_mut::<3>().0 {
                                 p[0] = blend_channel_8(mode, p[0], sr);
                                 p[1] = blend_channel_8(mode, p[1], sg);
                                 p[2] = blend_channel_8(mode, p[2], sb);
@@ -866,7 +868,7 @@ fn blend_opaque_8(
                     match channels {
                         3 => {
                             let (sr, sg, sb) = (src[0], src[1], src[2]);
-                            for p in pixels.chunks_exact_mut(3) {
+                            for p in pixels.as_chunks_mut::<3>().0 {
                                 p[0] = blend_channel_8(mode, p[0], sr)
                                     .mul(level)
                                     .saturating_add(p[0].mul(inv));
