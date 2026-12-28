@@ -169,6 +169,40 @@ fn decode_base_cids(archive: &Archive, base_idx: u16) -> Option<Vec<CidRange>> {
     read_cid_ranges(&mut reader)
 }
 
+/// Reads the direct CID ranges of a named archive entry, skipping any projection header.
+fn decode_direct_cids(archive: &Archive, name: &str) -> Option<Vec<CidRange>> {
+    let idx = archive
+        .entries
+        .binary_search_by(|(entry_name, _)| (**entry_name).cmp(name))
+        .ok()?;
+    let (_, offset) = *archive.entries.get(idx)?;
+    let mut reader = ByteReader::new(&archive.blob, offset);
+    let _ = (
+        reader.str()?,
+        reader.str()?,
+        reader.svar()?,
+        reader.u8()?,
+        reader.str()?,
+    );
+    let cs_count = reader.uvar()?;
+    for _ in 0..cs_count {
+        let _ = (reader.u8()?, reader.uvar()?, reader.uvar()?);
+    }
+    let nd_count = reader.uvar()?;
+    for _ in 0..nd_count {
+        let _ = (reader.u8()?, reader.uvar()?, reader.uvar()?, reader.uvar()?);
+    }
+    let proj_mode = reader.u8()?;
+    if proj_mode != 0 {
+        let _ = reader.u16_le()?;
+        let rem_count = reader.uvar()?;
+        for _ in 0..rem_count {
+            let _ = (reader.u8()?, reader.svar()?, reader.uvar()?);
+        }
+    }
+    read_cid_ranges(&mut reader)
+}
+
 fn decode_cmap(archive: &Archive, name: &str, offset: usize) -> Option<Vec<u8>> {
     let mut reader = ByteReader::new(&archive.blob, offset);
     let registry = reader.str()?;
@@ -261,7 +295,14 @@ fn decode_cmap(archive: &Archive, name: &str, offset: usize) -> Option<Vec<u8>> 
         }
         (coalesce_cids(&map), bfs)
     } else {
-        let base_cids = decode_base_cids(archive, proj_base)?;
+        let mut base_cids = decode_base_cids(archive, proj_base)?;
+        // `UniJIS-UTF32-H` omits halfwidth Latin CIDs (231..=325); merge them from the bundled
+        // halfwidth companion CMap before applying any per-CID `bfs` overrides.
+        if name == "Adobe-Japan1-UCS2"
+            && let Some(hw_cids) = decode_direct_cids(archive, "UniJIS-UCS2-HW-H")
+        {
+            base_cids.extend(hw_cids);
+        }
         let mut map = project_utf32_to_unicode(&base_cids);
         for (len, low, high) in proj_removed {
             for code in low..=high {
@@ -348,6 +389,24 @@ fn project_utf32_cids(base_cids: &[CidRange], mode: u8) -> Option<BTreeMap<(u8, 
     Some(out)
 }
 
+/// Ranks Unicode code points for CID-to-Unicode projection (lower is preferred).
+///
+/// Ordinary canonical characters (including CJK Unified Ideographs) take precedence over
+/// Kangxi/CJK radicals, compatibility ideographs, presentation forms, and private-use codes.
+const fn unicode_projection_rank(ch: char) -> u8 {
+    match ch {
+        '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}' => 2,
+        '\u{2329}'
+        | '\u{232A}'
+        | '\u{2E80}'..='\u{2FDF}'
+        | '\u{F900}'..='\u{FAFF}'
+        | '\u{FE10}'..='\u{FE6F}'
+        | '\u{FF00}'..='\u{FFEF}'
+        | '\u{2F800}'..='\u{2FA1F}' => 1,
+        _ => 0,
+    }
+}
+
 fn project_utf32_to_unicode(base_cids: &[CidRange]) -> BTreeMap<(u8, u32), Vec<u8>> {
     let mut best_char: BTreeMap<u32, char> = BTreeMap::new();
     for &(_, low, high, cid) in base_cids {
@@ -360,12 +419,12 @@ fn project_utf32_to_unicode(base_cids: &[CidRange]) -> BTreeMap<(u8, u32), Vec<u
             let Some(ch) = char::from_u32(cp) else {
                 continue;
             };
-            let is_pua = ('\u{E000}'..='\u{F8FF}').contains(&ch);
+            let rank = unicode_projection_rank(ch);
             best_char
                 .entry(target_cid)
                 .and_modify(|prev| {
-                    let prev_pua = ('\u{E000}'..='\u{F8FF}').contains(prev);
-                    if (prev_pua && !is_pua) || (prev_pua == is_pua && ch < *prev) {
+                    let prev_rank = unicode_projection_rank(*prev);
+                    if (rank, ch) < (prev_rank, *prev) {
                         *prev = ch;
                     }
                 })

@@ -43,6 +43,11 @@ const MAX_VECTORS_CHECKED: usize = 8;
 const VECTOR_GAP: f32 = 1.0;
 /// Copies closer than this, in em, are at the same place.
 const SAME_PLACE: f32 = 0.005;
+/// Smallest effective text size, in points, kept for text extraction.
+///
+/// Spans smaller than this come from collapsed transforms (such as gigantic form bounding boxes)
+/// where single-precision coordinates cannot represent glyph geometry.
+const MIN_TEXT_SIZE: f32 = 1e-4;
 
 static BUNDLED_MATCHER: OnceLock<Arc<GlyphMatcher>> = OnceLock::new();
 
@@ -417,7 +422,7 @@ impl TextDevice {
         } else {
             linear.expansion()
         };
-        if !(linear.is_finite() && size.is_finite() && size > 0.0) {
+        if !(linear.is_finite() && size.is_finite() && size >= MIN_TEXT_SIZE) {
             return;
         }
         let is_vertical = span.writing_mode == WritingMode::Vertical;
@@ -444,8 +449,9 @@ impl TextDevice {
         };
         // Whether the glyph before this one was kept, so that this one can extend it.
         let mut has_previous = false;
-        for glyph in &span.glyphs {
-            has_previous = self.add_glyph(span, glyph, transform, &look, has_previous);
+        for (index, glyph) in span.glyphs.iter().enumerate() {
+            let next_glyph = span.glyphs.get(index + 1);
+            has_previous = self.add_glyph(span, glyph, next_glyph, transform, &look, has_previous);
         }
     }
 
@@ -454,6 +460,7 @@ impl TextDevice {
         &mut self,
         span: &TextSpan,
         glyph: &TextGlyph,
+        next_glyph: Option<&TextGlyph>,
         transform: Matrix,
         look: &SpanLook,
         has_previous: bool,
@@ -467,11 +474,35 @@ impl TextDevice {
             f: origin.y,
             ..look.linear
         };
-        let advance = if glyph.advance.is_finite() {
+        let mut advance = if glyph.advance.is_finite() {
             glyph.advance
         } else {
             0.0
         };
+        // Composite fonts without `/W` default to `DW = 1000` (1.0 em) and rely on positive `TJ`
+        // adjustments to back up to each glyph's real width. Clamp the visual advance against the
+        // font's own advance and the actual step to the next glyph so fake overlaps do not split
+        // the line or suppress explicit spaces.
+        if !look.is_vertical
+            && advance > 0.0
+            && let (TextFont::Font(font), Some(id), Some(next)) = (&span.font, glyph.id, next_glyph)
+        {
+            let own = font.advance(id, WritingMode::Horizontal);
+            let next_origin = transform.transform_point(next.origin);
+            let scale_u = look.linear.a.hypot(look.linear.b);
+            if own > 0.0
+                && own < advance * 0.9
+                && scale_u > 0.0
+                && next_origin.x.is_finite()
+                && next_origin.y.is_finite()
+                && (look.frame.v(next_origin) - look.frame.v(origin)).abs() < 0.1 * look.size
+            {
+                let step = (look.frame.u(next_origin) - look.frame.u(origin)) / scale_u;
+                if step > 0.0 && step < advance * 0.95 {
+                    advance = own.max(step).min(advance);
+                }
+            }
+        }
         let (pen, end, area) = self.measure(span, glyph, advance, look);
         let (pen, end) = (place.transform_point(pen), place.transform_point(end));
         let quad = place.transform_quad(Quad {
@@ -1354,6 +1385,116 @@ mod tests {
                 .as_str()
                 .trim(),
             "Hello"
+        );
+    }
+
+    #[test]
+    fn sub_precision_collapsed_text_is_ignored() {
+        let library = FontLibrary::bundled();
+        let font = library
+            .standard14("Helvetica")
+            .expect("bundled Helvetica font");
+        let mut span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            Matrix::new(12.0, 0.0, 0.0, -6e-22, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let gid = font.glyph_for_char('o').expect("glyph id");
+        span.push(
+            Some(gid),
+            Point::new(101.0, 667.0),
+            0.556,
+            u32::from(b'o'),
+            "o",
+        );
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 612.0, 792.0));
+        builder.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        let page = TextPage::from_display_list(
+            &builder.finish(),
+            &StextOptions::default(),
+            &CancelToken::new(),
+        )
+        .expect("text page");
+        assert!(page.chars().is_empty());
+    }
+
+    #[test]
+    fn inflated_default_advance_with_positive_tj_backup_preserves_spaces() {
+        let library = FontLibrary::bundled();
+        let font = library
+            .standard14("Helvetica")
+            .expect("bundled Helvetica font");
+        let size = 9.0_f32;
+        let mut span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            Matrix::new(size, 0.0, 0.0, -size, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let mut x = 12.5_f32;
+        for ch in "Our 2015 Graduates".chars() {
+            let gid = font.glyph_for_char(ch).expect("glyph id");
+            let real_adv = font.advance(gid, WritingMode::Horizontal);
+            let mut buf = [0_u8; 4];
+            span.push(
+                Some(gid),
+                Point::new(x, 20.0),
+                1.0,
+                u32::from(ch),
+                ch.encode_utf8(&mut buf),
+            );
+            x += real_adv * size;
+        }
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 40.0));
+        builder.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        let page = TextPage::from_display_list(
+            &builder.finish(),
+            &StextOptions::default(),
+            &CancelToken::new(),
+        )
+        .expect("text page");
+        assert_eq!(
+            page.flatten(&FlattenOptions::default()).as_str().trim(),
+            "Our 2015 Graduates"
+        );
+    }
+
+    #[test]
+    fn explicit_replacement_on_code_zero_is_not_swallowed_as_continuation() {
+        let library = FontLibrary::bundled();
+        let font = library
+            .standard14("Helvetica")
+            .expect("bundled Helvetica font");
+        let mut span = TextSpan::new(
+            TextFont::Font(font),
+            Matrix::new(20.0, 0.0, 0.0, -20.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        span.push(None, Point::new(10.0, 20.0), 0.5, 0x002F, "\u{FFFD}");
+        span.push(None, Point::new(20.0, 20.0), 0.265, 0x0000, "\u{FFFD}");
+        span.push(None, Point::new(25.3, 20.0), 0.5, 0x0011, "\u{FFFD}");
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 50.0));
+        builder.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        let page = TextPage::from_display_list(
+            &builder.finish(),
+            &StextOptions::default(),
+            &CancelToken::new(),
+        )
+        .expect("text page");
+        assert_eq!(
+            page.flatten(&FlattenOptions::default()).as_str().trim(),
+            "\u{FFFD}\u{FFFD}\u{FFFD}"
         );
     }
 }

@@ -75,12 +75,16 @@ fn build(scope: &Scope<'_>, object: &Object, resources: &Dict) -> Result<Loaded,
             let [x0, y0, r0, x1, y1, r1] = scope
                 .array(dict, "Coords")
                 .ok_or(ResourceError::Missing("Coords"))?;
+            // ISO 32000-2, table 81: both radii must be non-negative.
+            if r0 < 0.0 || r1 < 0.0 {
+                return Err(ResourceError::Invalid("Coords"));
+            }
             let (extend_start, extend_end) = extend(scope, dict);
             ShadingKind::Radial {
                 start: Point::new(x0, y0),
-                start_radius: r0.max(0.0),
+                start_radius: r0,
                 end: Point::new(x1, y1),
-                end_radius: r1.max(0.0),
+                end_radius: r1,
                 domain: scope.array(dict, "Domain").unwrap_or([0.0, 1.0]),
                 extend_start,
                 extend_end,
@@ -442,13 +446,26 @@ mod tests {
         assert_eq!(out, [0.25]);
 
         let radial = shading(&object(&format!(
-            "<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [0 0 -1 5 5 2] {RAMP} >>"
+            "<< /ShadingType 3 /ColorSpace /DeviceGray /Coords [0 0 0 5 5 2] {RAMP} >>"
         )));
         assert!(matches!(
             radial.kind,
             ShadingKind::Radial { start_radius, end_radius, .. }
                 if start_radius == 0.0 && end_radius == 2.0
         ));
+
+        for bad_coords in ["[0 0 -1 5 5 2]", "[0 0 1 5 5 -10]"] {
+            let invalid = object(&format!(
+                "<< /ShadingType 3 /ColorSpace /DeviceGray /Coords {bad_coords} {RAMP} >>"
+            ));
+            assert!(
+                matches!(
+                    loader().shading(&invalid, &Dict::new()),
+                    Err(ResourceError::Invalid("Coords"))
+                ),
+                "expected invalid Coords for {bad_coords}"
+            );
+        }
     }
 
     #[test]

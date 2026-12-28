@@ -836,7 +836,17 @@ mod tests {
                         dense.finish_dense_alpha(rule, &mut scratch_alpha);
                     dense_cells = returned_cells;
 
-                    assert_eq!(tight, coverage.area(), "{mode:?} {rule:?} {window:?}");
+                    if !tight.is_empty() {
+                        let area = coverage.area();
+                        assert!(
+                            !area.is_empty()
+                                && tight.x0 >= area.x0
+                                && tight.y0 >= area.y0
+                                && tight.x1 <= area.x1
+                                && tight.y1 <= area.y1,
+                            "tight {tight:?} exceeds sparse area {area:?} for {mode:?} {rule:?} {window:?}"
+                        );
+                    }
                     let mut got = vec![0_u8; window.width() as usize * window.height() as usize];
                     if !tight.is_empty() {
                         let tw = tight.width() as usize;

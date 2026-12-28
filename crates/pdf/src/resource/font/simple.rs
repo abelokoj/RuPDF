@@ -130,7 +130,12 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         None => Finder::Substitute(descriptor.substitute(scope, &name, 'a', None)),
     };
     let font = finder.font();
-    let missing_width = descriptor.missing_width.map(|width| width / 1000.0);
+    // Per ISO 32000-2 Tables 111 & 122, when `/Widths` is stated and a `/FontDescriptor` exists,
+    // an omitted `/MissingWidth` defaults to 0 for codes outside `[FirstChar, LastChar]`.
+    let missing_width = descriptor
+        .missing_width
+        .or(descriptor.has_descriptor.then_some(0.0))
+        .map(|width| width / 1000.0);
     let codes = (0..=u8::MAX).map(|code| {
         let glyph_name = encoding.name(code);
         let stated = to_unicode
@@ -145,13 +150,19 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
                     let next = match step {
                         0 => Some(stated.take()),
                         1 => Some(encoding.unicode(code)),
-                        2 => Some(
+                        2 => Some(found.and_then(|glyph| font?.glyph_name(glyph)).and_then(
+                            |name| {
+                                glyph_name_to_unicode_lenient(&name)
+                                    .map(std::borrow::Cow::into_owned)
+                            },
+                        )),
+                        3 => Some(
                             found
                                 .and_then(|glyph| font?.char_for_glyph(glyph))
                                 .map(String::from),
                         ),
                         // Subset fonts without names mostly keep the codes of the original text.
-                        3 => Some(
+                        4 => Some(
                             BaseEncoding::WinAnsi
                                 .unicode(code)
                                 .filter(|_| is_embedded && (0x20..0x7f).contains(&code)),
@@ -255,11 +266,10 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
                     encoding.unicode(code),
                     name.and_then(glyph_name_to_unicode_lenient)
                         .map(std::borrow::Cow::into_owned),
-                    BaseEncoding::WinAnsi.unicode(code).filter(|_| {
-                        name.is_none()
-                            && (0x20..0x7f).contains(&code)
-                            && (code == b' ' || stream.is_some())
-                    }),
+                    name.and_then(|name| type3_code_glyph_text(name, code)),
+                    BaseEncoding::WinAnsi
+                        .unicode(code)
+                        .filter(|_| name.is_none() && (0x20..0x7f).contains(&code)),
                 ]);
                 if resolved.as_str().is_empty()
                     && name.is_some_and(|n| n != ".notdef")
@@ -301,6 +311,22 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         kind: FontKind::Type3 { font, codes },
     };
     (font, cost)
+}
+
+/// Maps pdfTeX/dvips code-indexed Type 3 glyph names such as `a224` or `c65` whose decimal
+/// number matches `code` to their Windows-1252 / Latin-1 character.
+fn type3_code_glyph_text(name: &str, code: u8) -> Option<String> {
+    let digits = name
+        .strip_prefix('a')
+        .or_else(|| name.strip_prefix('c'))
+        .or_else(|| name.strip_prefix('C'))?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u8 = digits.parse().ok()?;
+    (parsed == code && code >= 0x20)
+        .then(|| BaseEncoding::Windows1252.unicode(code))
+        .flatten()
 }
 
 /// Reads the glyph-space advance declared by `d0` or `d1` at the start of a Type 3 glyph stream.
@@ -868,5 +894,103 @@ mod tests {
         let sym_program = truetype(3, &[(3, 0, &[(0xf001, 1)]), (3, 1, &[(0x005A, 1)])]);
         let sym = embedded(&sym_program, 4, "");
         assert_eq!(text(&sym, &[0x01]), "Z");
+    }
+
+    #[test]
+    fn omitted_missing_width_in_font_descriptor_defaults_to_zero_outside_widths() {
+        let program = truetype(4, &[(3, 1, &[(0x0020, 1), (0x0041, 2)])]);
+        let file = Object::Stream(stream("<< >>", &program));
+        let (loader, [file]) = loader_with([file]);
+        // Code 2 is `< FirstChar` (3) while `/FontDescriptor` omits `/MissingWidth`.
+        let font = object(&format!(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /Test \
+             /FirstChar 3 /LastChar 65 /Widths [{} 600] \
+             /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [2 /uni0020] >> \
+             /FontDescriptor << /Flags 32 /FontFile2 {file} >> >>",
+            "500 ".repeat(62),
+        ));
+        let font = loader.font(&font).expect("font");
+        let widths: Vec<f32> = font.decode(&[2, 65]).map(|c| c.width).collect();
+        assert!((widths[0] - 0.0).abs() < 1e-6, "got {widths:?}");
+        assert!((widths[1] - 0.6).abs() < 1e-6, "got {widths:?}");
+    }
+
+    #[test]
+    fn embedded_type1_pua_glyph_names_resolve_to_public_unicode() {
+        let mut type1 = Vec::new();
+        type1.extend_from_slice(
+            b"%!PS-AdobeFont-1.0: MathTest\n\
+              /FontName /MathTest def\n\
+              /FontMatrix [0.001 0 0 0.001 0 0] readonly def\n\
+              /FontBBox {0 0 500 500} readonly def\n\
+              /Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n\
+              dup 58 /braceleftbt put\ndup 60 /braceleftmid put\nreadonly def\n\
+              currentfile eexec\n\
+              dup /Private 4 dict dup begin\n/lenIV -1 def\n\
+              2 index /CharStrings 3 dict dup begin\n",
+        );
+        // Unencrypted charstring: `0 50 hsbw endchar` -> `[139, 189, 13, 14]`.
+        let cs = [139_u8, 189, 13, 14];
+        for name in [".notdef", "braceleftbt", "braceleftmid"] {
+            type1.extend_from_slice(format!("/{name} {} -| ", cs.len()).as_bytes());
+            type1.extend_from_slice(&cs);
+            type1.extend_from_slice(b" |-\n");
+        }
+        type1.extend_from_slice(b"end\nend\nreadonly put\nmark currentfile closefile\n");
+
+        let file = Object::Stream(stream("<< >>", &type1));
+        let (loader, [file]) = loader_with([file]);
+        let font = object(&format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /MathTest \
+             /FontDescriptor << /Flags 4 /FontFile {file} >> >>"
+        ));
+        let font = loader.font(&font).expect("Type1 font");
+        assert_eq!(text(&font, b"<:"), "\u{23A8}\u{23A9}");
+    }
+
+    #[test]
+    fn type3_code_indexed_names_and_unmapped_ascii_codes_decode_cleanly() {
+        let proc_stream = Object::Stream(stream("<< >>", b"60 0 0 0 50 50 d1 0 0 50 50 re f"));
+        let (loader, [proc_stream]) = loader_with([proc_stream]);
+
+        // pdfTeX-style `/a<N>` Type 3 bitmap font (French diacritics & Latin-1).
+        let pdftex = object(&format!(
+            "<< /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] \
+             /CharProcs << /a16 {proc_stream} /a49 {proc_stream} /a65 {proc_stream} \
+             /a224 {proc_stream} /a225 {proc_stream} >> \
+             /Encoding << /Differences [16 /a16 49 /a49 65 /a65 224 /a224 225 /a225] >> \
+             /FirstChar 16 /Widths [60] >>"
+        ));
+        let pdftex = loader.font(&pdftex).expect("pdfTeX Type 3 font");
+        assert_eq!(
+            text(&pdftex, &[16, 49, 65, 224, 225]),
+            "\u{FFFD}1A\u{00E0}\u{00E1}"
+        );
+
+        // Cairo-style Type 3 font where ASCII `'9'` (57) is absent from `/Differences` and `/CharProcs`.
+        let cairo = object(&format!(
+            "<< /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] \
+             /CharProcs << /uni0035 {proc_stream} /uni0030 {proc_stream} /uni0033 {proc_stream} >> \
+             /Encoding << /Differences [48 /uni0030 51 /uni0033 53 /uni0035] >> \
+             /FirstChar 48 /Widths [60 0 0 60 0 60 0 0 0 0] >>"
+        ));
+        let cairo = loader.font(&cairo).expect("Cairo Type 3 font");
+        assert_eq!(text(&cairo, b"5039"), "5039");
+    }
+
+    #[test]
+    fn standalone_feff_to_unicode_mapping_is_preserved() {
+        let program = truetype(2, &[(1, 0, &[(1, 1)])]);
+        let cmap = b"1 begincodespacerange <00> <ff> endcodespacerange \
+                     1 beginbfchar <01> <feff> endbfchar";
+        let file = Object::Stream(stream("<< >>", &program));
+        let cmap = Object::Stream(stream("<< >>", cmap));
+        let (loader, [file, cmap]) = loader_with([file, cmap]);
+        let font = object(&format!(
+            "<< /Subtype /TrueType /ToUnicode {cmap} \
+             /FontDescriptor << /Flags 6 /FontFile2 {file} >> >>"
+        ));
+        let font = loader.font(&font).expect("TrueType font");
+        assert_eq!(text(&font, &[0x01]), "\u{FEFF}");
     }
 }

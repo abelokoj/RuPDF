@@ -28,7 +28,7 @@ impl Layout {
         let row_bits = pixel_bits.checked_mul(u64::from(columns))?;
         Some(Self {
             row: usize::try_from(row_bits.div_ceil(8)).ok()?,
-            pixel: usize::try_from((pixel_bits / 8).max(1)).ok()?,
+            pixel: usize::try_from(pixel_bits.div_ceil(8)).ok()?,
         })
     }
 }
@@ -273,6 +273,11 @@ mod tests {
         ];
         let (out, warning) = undo(&rows, options(12, 1, 8, 3));
         assert_eq!(out, [1, 2, 3, 1, 2, 3, 2, 3, 4, 2, 3, 4, 3, 4, 5]);
+        assert_eq!(warning, None);
+
+        // 3 colors x 4 bits = 12 bits -> PNG bpp = ceil(12 / 8) = 2 bytes.
+        let (out, warning) = undo(&[1, 10, 20, 1, 2, 3, 4], options(11, 3, 4, 4));
+        assert_eq!(out, [10, 20, 11, 22, 14, 26]);
         assert_eq!(warning, None);
     }
 

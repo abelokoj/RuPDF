@@ -433,7 +433,150 @@ pub(super) fn page_resources(file: &File, page: &Page) -> Result<Arc<Dict>, Synt
     })
 }
 
-/// Returns the decoded content of a page. Its streams are joined with a line break.
+/// Lexical state tracked across concatenated `/Contents` streams so tokens and inline-image
+/// payloads split across stream boundaries are joined without corrupting bytes, while comments
+/// and adjacent regular tokens still separate cleanly.
+#[derive(Debug, Default)]
+struct ContentJoinState {
+    paren_depth: usize,
+    escaped: bool,
+    in_hex: bool,
+    in_comment: bool,
+    in_inline_dict: bool,
+    in_inline_image: bool,
+    /// Pending `ID` operator waiting for its single trailing white-space byte.
+    expect_id_ws: bool,
+    /// Last two bytes of the current regular keyword (when length <= 2).
+    word: [u8; 2],
+    word_len: u8,
+}
+
+impl ContentJoinState {
+    /// Returns whether a newline separator is needed before appending `next` to `content`.
+    fn needs_separator(&self, content: &[u8], next: &[u8]) -> bool {
+        let (Some(&last), Some(&first)) = (content.last(), next.first()) else {
+            return false;
+        };
+        if self.in_comment {
+            return true;
+        }
+        if self.paren_depth > 0 || self.in_hex || self.in_inline_image || self.expect_id_ws {
+            return false;
+        }
+        crate::syntax::is_regular(last) && crate::syntax::is_regular(first)
+    }
+
+    fn flush_word(&mut self) {
+        if self.word_len == 2 {
+            match &self.word {
+                b"BI" => self.in_inline_dict = true,
+                b"ID" if self.in_inline_dict => {
+                    self.in_inline_dict = false;
+                    self.expect_id_ws = true;
+                }
+                _ => {}
+            }
+        }
+        self.word_len = 0;
+    }
+
+    /// Advances the lexical state across a newly appended content stream slice.
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut i = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if self.in_inline_image {
+                if crate::syntax::is_whitespace(byte)
+                    && bytes.get(i + 1..i + 3) == Some(b"EI")
+                    && bytes.get(i + 3).is_none_or(|&b| {
+                        crate::syntax::is_whitespace(b) || crate::syntax::is_delimiter(b)
+                    })
+                {
+                    self.in_inline_image = false;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if self.expect_id_ws {
+                self.expect_id_ws = false;
+                if crate::syntax::is_whitespace(byte) {
+                    self.in_inline_image = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            if self.in_comment {
+                if matches!(byte, b'\n' | b'\r') {
+                    self.in_comment = false;
+                }
+                i += 1;
+                continue;
+            }
+            if self.paren_depth > 0 {
+                if self.escaped {
+                    self.escaped = false;
+                } else {
+                    match byte {
+                        b'\\' => self.escaped = true,
+                        b'(' => self.paren_depth += 1,
+                        b')' => self.paren_depth -= 1,
+                        _ => {}
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if self.in_hex {
+                if byte == b'>' {
+                    self.in_hex = false;
+                }
+                i += 1;
+                continue;
+            }
+            if crate::syntax::is_regular(byte) {
+                if (self.word_len as usize) < self.word.len() {
+                    self.word[self.word_len as usize] = byte;
+                    self.word_len += 1;
+                } else {
+                    self.word_len = u8::MAX;
+                }
+                i += 1;
+                continue;
+            }
+            self.flush_word();
+            if self.expect_id_ws {
+                self.expect_id_ws = false;
+                if crate::syntax::is_whitespace(byte) {
+                    self.in_inline_image = true;
+                    i += 1;
+                    continue;
+                }
+            }
+            if byte == b'%' {
+                self.in_comment = true;
+                i += 1;
+            } else if byte == b'(' {
+                self.paren_depth = 1;
+                i += 1;
+            } else if byte == b'<' {
+                if bytes.get(i + 1) == Some(&b'<') {
+                    i += 2;
+                } else {
+                    self.in_hex = true;
+                    i += 1;
+                }
+            } else if byte == b'>' && bytes.get(i + 1) == Some(&b'>') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Returns the decoded content of a page, joining stream arrays without splitting tokens.
 pub(super) fn page_content(file: &File, page: &Page) -> Result<Vec<u8>, SyntaxError> {
     let contents = match page.dict().get("Contents") {
         Some(contents) => file.try_resolve(contents)?,
@@ -445,6 +588,7 @@ pub(super) fn page_content(file: &File, page: &Page) -> Result<Vec<u8>, SyntaxEr
     };
     let limit = file.limits().max_decoded_stream;
     let mut content = Vec::new();
+    let mut join_state = ContentJoinState::default();
     for part in parts {
         let Object::Stream(stream) = file.try_resolve(part)? else {
             file.diagnostics()
@@ -455,14 +599,28 @@ pub(super) fn page_content(file: &File, page: &Page) -> Result<Vec<u8>, SyntaxEr
         if let Some(error) = decoded.error {
             file.diagnostics().warn(format!("page content: {error}"));
         }
-        if content.len().saturating_add(decoded.data.len()) > limit {
-            return Err(SyntaxError::LimitExceeded("page content"));
-        }
         if parts.len() == 1 {
+            if decoded.data.len() > limit {
+                return Err(SyntaxError::LimitExceeded("page content"));
+            }
             return Ok(decoded.data);
         }
+        let add_sep = join_state.needs_separator(&content, &decoded.data);
+        let extra = usize::from(add_sep);
+        if content
+            .len()
+            .saturating_add(extra)
+            .saturating_add(decoded.data.len())
+            > limit
+        {
+            return Err(SyntaxError::LimitExceeded("page content"));
+        }
+        if add_sep {
+            content.push(b'\n');
+            join_state.feed(b"\n");
+        }
         content.extend_from_slice(&decoded.data);
-        content.push(b'\n');
+        join_state.feed(&decoded.data);
     }
     Ok(content)
 }

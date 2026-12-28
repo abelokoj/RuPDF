@@ -66,6 +66,12 @@ enum AlphaUse {
     Premultiplied,
 }
 
+/// A predictor filter whose `/Columns` defaulted to or specified `1` on a wider image.
+enum PredictorColumnsFallback {
+    Png(Stream),
+    Tiff(Stream),
+}
+
 /// The image source for the display list.
 struct PdfImage {
     file: File,
@@ -787,7 +793,34 @@ impl PdfImage {
         let row_bytes =
             usize::try_from(row_bits.div_ceil(8)).map_err(|_| CodecError::LimitExceeded)?;
         let height = self.height as usize;
-        let input = self.file.stream_bytes(&self.stream);
+        let expected = row_bytes.saturating_mul(height);
+        let mut input = self.file.stream_bytes(&self.stream);
+        if matches!(self.coding, Coding::Raw)
+            && let Some(fallback) = self.predictor_columns_fallback()
+        {
+            match fallback {
+                PredictorColumnsFallback::Png(repaired)
+                    if input.error.is_some() || input.data.len() < expected =>
+                {
+                    let retry = self.file.stream_bytes(&repaired);
+                    let improved = (retry.error.is_none()
+                        && (input.error.is_some() || retry.data.len() > input.data.len()))
+                        || (retry.data.len() >= expected
+                            && input.data.len() < expected
+                            && (retry.error.is_none() || input.error.is_some()));
+                    if improved {
+                        input = retry;
+                    }
+                }
+                PredictorColumnsFallback::Tiff(repaired) => {
+                    let retry = self.file.stream_bytes(&repaired);
+                    if retry.error.is_none() && retry.data.len() >= input.data.len() {
+                        input = retry;
+                    }
+                }
+                PredictorColumnsFallback::Png(_) => {}
+            }
+        }
         let mut error = input.error;
         let (data, stride) = match &self.coding {
             Coding::Ccitt(params) => {
@@ -833,6 +866,71 @@ impl PdfImage {
 
     fn warn(&self, error: &CodecError) {
         self.file.diagnostics().warn(format!("image: {error}"));
+    }
+
+    /// Builds a copy of `self.stream` with `/Columns` set to `self.width` when a predictor
+    /// filter omitted `/Columns` or set `/Columns 1` on a wider image.
+    fn predictor_columns_fallback(&self) -> Option<PredictorColumnsFallback> {
+        if self.width <= 1 {
+            return None;
+        }
+        let mut filters = self.file.stream_filters(&self.stream);
+        let mut is_png = false;
+        let mut changed = false;
+        for filter in &mut filters {
+            if !matches!(
+                filter.name.as_bytes(),
+                b"FlateDecode" | b"LZWDecode" | b"BrotliDecode"
+            ) {
+                continue;
+            }
+            let kind = self
+                .file
+                .get(&filter.params, "Predictor")
+                .as_int()
+                .unwrap_or(1);
+            if !matches!(kind, 2 | 10..=15) {
+                continue;
+            }
+            let columns = self
+                .file
+                .get(&filter.params, "Columns")
+                .as_int()
+                .unwrap_or(1);
+            if columns <= 1 {
+                filter.params.set("Columns", i64::from(self.width));
+                changed = true;
+                if kind >= 10 {
+                    is_png = true;
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        let mut stream = self.stream.clone();
+        let names: Vec<Object> = filters
+            .iter()
+            .map(|filter| Object::Name(filter.name.clone()))
+            .collect();
+        let params: Vec<Object> = filters
+            .iter()
+            .map(|filter| {
+                if filter.params.is_empty() {
+                    Object::Null
+                } else {
+                    filter.params.clone().into()
+                }
+            })
+            .collect();
+        stream.dict.set("Filter", names);
+        stream.dict.set("DecodeParms", params);
+        stream.dict.remove("DP");
+        Some(if is_png {
+            PredictorColumnsFallback::Png(stream)
+        } else {
+            PredictorColumnsFallback::Tiff(stream)
+        })
     }
 
     /// Returns how many samples to average along each side.
@@ -1243,7 +1341,7 @@ impl Average {
 mod tests {
     use rupdf_codec::image::ImageData;
     use rupdf_codec::image::encode::{self, Jpeg2000Quality};
-    use rupdf_codec::{encode_ccitt_g4, encode_flate};
+    use rupdf_codec::{Predictor, apply_png_predictor, encode_ccitt_g4, encode_flate};
 
     use super::super::loader::testing::{dict, loader, stream};
     use super::*;
@@ -1520,5 +1618,72 @@ mod tests {
             matches!(codec_err, ResourceError::Codec(_)),
             "expected codec error after policy gate, got: {codec_err:?}"
         );
+    }
+
+    #[test]
+    fn png_predictor_with_missing_or_unit_columns_falls_back_to_image_width() {
+        // 8-bit grayscale 32x8 encoded with PNG optimal predictor at 32 columns, declared with
+        // `/Columns 1` (and with `/Columns` omitted).
+        let gray_pixels: Vec<u8> = (0..32_u32 * 8)
+            .map(|i| ((i * 7 + (i / 32) * 19) % 256) as u8)
+            .collect();
+        let gray_predicted = apply_png_predictor(
+            &gray_pixels,
+            Predictor {
+                kind: 15,
+                colors: 1,
+                bits_per_component: 8,
+                columns: 32,
+            },
+        );
+        let gray_flate = encode_flate(&gray_predicted, 6);
+        for cols_clause in ["/Columns 1", ""] {
+            let entries = format!(
+                "/Width 32 /Height 8 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+                 /Filter [/FlateDecode] \
+                 /DecodeParms [<< /Predictor 15 /Colors 1 /BitsPerComponent 8 {cols_clause} >>]"
+            );
+            assert_eq!(samples(&entries, &gray_flate), gray_pixels, "{cols_clause}");
+        }
+
+        // 16-bit RGB 8x4 encoded with PNG predictor at 8 columns, declared with omitted `/Columns`.
+        let rgb16: Vec<u16> = (0..8_u32 * 4 * 3)
+            .map(|i| ((i * 1021) % 65_536) as u16)
+            .collect();
+        let rgb16_bytes: Vec<u8> = rgb16.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let rgb16_predicted = apply_png_predictor(
+            &rgb16_bytes,
+            Predictor {
+                kind: 15,
+                colors: 3,
+                bits_per_component: 16,
+                columns: 8,
+            },
+        );
+        let rgb16_flate = encode_flate(&rgb16_predicted, 6);
+        let rgb16_entries = "/Width 8 /Height 4 /ColorSpace /DeviceRGB /BitsPerComponent 16 \
+                             /Filter [/FlateDecode] \
+                             /DecodeParms [<< /Predictor 15 /Colors 3 /BitsPerComponent 16 >>]";
+        assert_eq!(
+            decode(&load(rgb16_entries, &rgb16_flate), FULL).samples,
+            RasterSamples::Sixteen(rgb16)
+        );
+
+        // A genuinely 1-column PNG-predicted stream still decodes cleanly without fallback.
+        let one_col_pixels = vec![10_u8, 40, 80, 120, 160, 200, 220, 250];
+        let one_col_predicted = apply_png_predictor(
+            &one_col_pixels,
+            Predictor {
+                kind: 12,
+                colors: 1,
+                bits_per_component: 8,
+                columns: 1,
+            },
+        );
+        let one_col_flate = encode_flate(&one_col_predicted, 6);
+        let one_col_entries = "/Width 4 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+                               /Filter /FlateDecode \
+                               /DecodeParms << /Predictor 12 /Colors 1 /BitsPerComponent 8 /Columns 1 >>";
+        assert_eq!(samples(one_col_entries, &one_col_flate), one_col_pixels);
     }
 }

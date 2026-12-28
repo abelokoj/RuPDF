@@ -230,7 +230,8 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
-    use rupdf_display::Event;
+    use rupdf_display::{Event, GlyphDrawing, TextFont};
+    use rupdf_font::GlyphId;
 
     use super::super::testing::{events, page_file, stream_object};
 
@@ -277,5 +278,56 @@ mod tests {
             "expected 1 blue fill: {fill_colors:?}"
         );
         assert_eq!(fill_colors[0].as_slice(), [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn invalid_radial_shading_inside_type3_glyph_is_skipped_cleanly() {
+        let broken = stream_object("", "1000 0 d0 /Sh0 sh");
+        let valid = stream_object("", "1000 0 d0 1 0 0 rg 0 0 500 500 re f");
+        let bad_shading = "<< /ShadingType 3 /ColorSpace /DeviceRGB \
+                           /Coords [500 500 -10 500 500 500] \
+                           /Function << /FunctionType 2 /Domain [0 1] \
+                           /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+        let font = "<< /Type /Font /Subtype /Type3 \
+                    /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] \
+                    /CharProcs << /bad 11 0 R /good 12 0 R >> \
+                    /Encoding << /Type /Encoding /Differences [97 /bad /good] >> \
+                    /FirstChar 97 /LastChar 98 /Widths [1000 1000] \
+                    /Resources << /Shading << /Sh0 13 0 R >> >> >>";
+        let file = page_file(
+            "BT /F1 50 Tf 10 10 Td (ab) Tj ET",
+            "/Resources << /Font << /F1 10 0 R >> >>",
+            &[(10, font), (11, &broken), (12, &valid), (13, bad_shading)],
+        );
+
+        let recorded = events(&file);
+        let program = recorded
+            .iter()
+            .find_map(|event| match event {
+                Event::FillText { text, .. } => {
+                    text.spans.iter().find_map(|span| match &span.font {
+                        TextFont::Program(program) => Some(program),
+                        TextFont::Font(_) => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("Type 3 text event");
+
+        // Negative radial radius is invalid and must not paint anything for glyph 'a'.
+        let bad_events = match program.glyph(GlyphId(97)) {
+            Some(GlyphDrawing::Shape(list) | GlyphDrawing::Colored(list)) => list.len(),
+            None => 0,
+        };
+        assert_eq!(bad_events, 0, "invalid radial shading must emit no events");
+
+        // The following valid glyph 'b' in the same text run must still render normally.
+        let good_has_fill = match program.glyph(GlyphId(98)) {
+            Some(GlyphDrawing::Shape(list) | GlyphDrawing::Colored(list)) => list
+                .events()
+                .any(|event| matches!(event, Event::FillPath { .. })),
+            None => false,
+        };
+        assert!(good_has_fill, "subsequent valid Type 3 glyph must render");
     }
 }

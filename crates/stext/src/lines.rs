@@ -389,11 +389,14 @@ fn add_lines(
 
 /// Returns the letter spacing of a line, in em: the gap that most neighboring letters have.
 fn tracking(clusters: &[Cluster], tuning: &Tuning, gaps: &mut Vec<f32>) -> f32 {
+    if tuning.max_tracking <= 0.0 {
+        return 0.0;
+    }
     gaps.clear();
     for pair in clusters.windows(2) {
         if let [a, b] = pair
-            && !a.is_space()
-            && !b.is_space()
+            && a.first.is_alphanumeric()
+            && b.first.is_alphanumeric()
         {
             gaps.push((b.u0 - a.u1) / a.size.min(b.size));
         }
@@ -722,5 +725,91 @@ mod tests {
         assert_eq!(lines_ov.len(), 1);
         let text_ov: String = lines_ov[0].letters().collect();
         assert_eq!(text_ov, "ab");
+    }
+
+    #[test]
+    fn gaps_of_016_em_and_dotted_leaders_insert_spaces_consistently() {
+        let options = StextOptions::default();
+        let rules = LineRules {
+            options: &options,
+            tags: None,
+        };
+
+        // 0.16 em gaps (including IEEE-754 rounding just under 0.16) split consistently.
+        let mut x = 0.0_f32;
+        let mut seq = 0_u32;
+        let mut chars = Vec::new();
+        for (word_idx, word) in ["AAA", "BBB", "CCC"].iter().enumerate() {
+            if word_idx > 0 {
+                x += if word_idx == 1 { 1.599_998_5 } else { 1.6 };
+            }
+            for ch in word.chars() {
+                chars.push(make_raw_char(ch, x, x + 6.67, seq));
+                x += 6.67;
+                seq += 1;
+            }
+        }
+        let lines = build(&chars, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].letters().collect();
+        assert_eq!(text, "AAA BBB CCC");
+
+        // Uniform 0.16 em gaps and 0.278 em word gaps are not collapsed by tracking.
+        let mut tracked = Vec::new();
+        let mut tx = 0.0_f32;
+        for (i, ch) in "REASONSAND".chars().enumerate() {
+            if i > 0 {
+                tx += if i == 7 { 2.78 } else { 1.6 };
+            }
+            tracked.push(make_raw_char(ch, tx, tx + 6.67, i as u32));
+            tx += 6.67;
+        }
+        let tracked_lines = build(&tracked, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(tracked_lines.len(), 1);
+        let tracked_text: String = tracked_lines[0].letters().collect();
+        assert_eq!(tracked_text, "R E A S O N S A N D");
+
+        // Dotted leader TOC (`-190` between dots, `-250` between words) keeps words separated
+        // both with default tuning and when a caller opts into `max_tracking`.
+        let mut toc = Vec::new();
+        let mut lx = 0.0_f32;
+        let mut lseq = 0_u32;
+        for word in ["1.1", "Research", "question"] {
+            if lseq > 0 {
+                lx += 2.5;
+            }
+            for ch in word.chars() {
+                toc.push(make_raw_char(ch, lx, lx + 5.0, lseq));
+                lx += 5.0;
+                lseq += 1;
+            }
+        }
+        for _ in 0..16 {
+            lx += 1.9;
+            toc.push(make_raw_char('.', lx, lx + 2.5, lseq));
+            lx += 2.5;
+            lseq += 1;
+        }
+        lx += 2.5;
+        toc.push(make_raw_char('5', lx, lx + 5.0, lseq));
+        for max_tracking in [0.0, 0.5] {
+            let mut opts = StextOptions::default();
+            opts.tuning.max_tracking = max_tracking;
+            let custom = LineRules {
+                options: &opts,
+                tags: None,
+            };
+            let toc_lines = build(&toc, custom, &CancelToken::new()).expect("not cancelled");
+            assert_eq!(toc_lines.len(), 1);
+            let toc_text: String = toc_lines[0].letters().collect();
+            assert!(
+                toc_text.starts_with("1.1 Research question "),
+                "max_tracking={max_tracking}: {toc_text:?}"
+            );
+            assert!(
+                toc_text.ends_with(" 5"),
+                "max_tracking={max_tracking}: {toc_text:?}"
+            );
+        }
     }
 }

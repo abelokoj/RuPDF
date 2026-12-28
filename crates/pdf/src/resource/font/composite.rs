@@ -1008,4 +1008,46 @@ mod tests {
         assert_eq!(sjis_chars[1].glyph, Some(GlyphId(3)));
         assert!((sjis_chars[1].width - 1.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn identity_to_unicode_name_maps_utf16_codes_directly() {
+        // Embedded TrueType font without any cmap subtables, using `/ToUnicode /Identity-H`.
+        let program = truetype(4, &[]);
+        let file = Object::Stream(stream("<< >>", &program));
+        let (loader, [file]) = loader_with([file]);
+        let font = object(&format!(
+            "<< /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /ToUnicode /Identity-H \
+             /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont /Test \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /FontDescriptor << /Flags 4 /FontFile2 {file} >> >>] >>"
+        ));
+        let font = loader.font(&font).expect("Type0 font");
+        let text: String = font
+            .decode(&[0x00, 0x56, 0x00, 0xFD, 0x01, 0x59])
+            .map(|c| c.text.as_str().to_owned())
+            .collect();
+        assert_eq!(text, "V\u{00FD}\u{0159}");
+    }
+
+    #[test]
+    fn explicit_replacement_to_unicode_preserves_code_zero_as_replacement() {
+        let program = truetype(4, &[]);
+        let cmap = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                     2 beginbfchar <0000> <FFFD> <0001> <FFFD> endbfchar";
+        let file = Object::Stream(stream("<< >>", &program));
+        let cmap = Object::Stream(stream("<< >>", cmap));
+        let (loader, [file, cmap]) = loader_with([file, cmap]);
+        let font = object(&format!(
+            "<< /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /ToUnicode {cmap} \
+             /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont /Test \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /FontDescriptor << /Flags 4 /FontFile2 {file} >> >>] >>"
+        ));
+        let font = loader.font(&font).expect("Type0 font");
+        let texts: Vec<String> = font
+            .decode(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x01])
+            .map(|c| c.text.as_str().to_owned())
+            .collect();
+        assert_eq!(texts, ["\u{FFFD}", "\u{FFFD}", "\u{FFFD}"]);
+    }
 }

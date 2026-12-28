@@ -26,13 +26,9 @@ pub(crate) const UNIT_SQUARE: Rect = Rect {
     x1: 1.0,
     y1: 1.0,
 };
-/// Magnification at or above which 1-bit images and stencils switch to sharp nearest sampling,
-/// preserving crisp pixel boundaries for bar codes and bilevel masks.
-const SHARP_FROM_BILEVEL: f64 = 6.0;
-/// Magnification at or above which multi-bit continuous-tone images switch to sharp nearest
-/// sampling under [`Interpolation::Automatic`], keeping moderate upscales smooth while retaining
-/// crisp synthetic tiles at extreme enlargement.
-const SHARP_FROM_CONTINUOUS: f64 = 10.0;
+/// Magnification at or above which images switch to sharp nearest sampling under
+/// [`Interpolation::Automatic`], preserving crisp pixel boundaries at strong enlargement.
+const SHARP_FROM: f64 = 6.0;
 /// Most halvings asked of a decoder.
 const MAX_REDUCE: u8 = 7;
 /// Fractional bits in the 32.32 fixed-point DDA used for axis-aligned 8-bit image rows.
@@ -216,16 +212,11 @@ impl Placement {
         let (width, height) = (prepared.width as f64, prepared.height as f64);
         let enlarged = (self.lengths.0 / width).max(self.lengths.1 / height);
         let is_exact = self.rect.is_some() && self.lengths == (width, height);
-        let sharp_from = if image.bits_per_component() <= 1 || image.color_space().is_none() {
-            SHARP_FROM_BILEVEL
-        } else {
-            SHARP_FROM_CONTINUOUS
-        };
         let filter = match (image.interpolation(), filter) {
             _ if is_exact => ImageFilter::Nearest,
             (Interpolation::Nearest, _) => ImageFilter::Nearest,
             (Interpolation::Smooth, ImageFilter::Nearest) => ImageFilter::Linear,
-            (Interpolation::Automatic, _) if enlarged >= sharp_from => ImageFilter::Nearest,
+            (Interpolation::Automatic, _) if enlarged >= SHARP_FROM => ImageFilter::Nearest,
             (_, filter) => filter,
         };
         Some(Sampler {
@@ -1584,23 +1575,22 @@ mod tests {
     }
 
     #[test]
-    fn continuous_tone_enlargement_uses_higher_sharp_threshold_than_bilevel() {
+    fn automatic_interpolation_switches_to_nearest_at_sharp_threshold() {
         let continuous = gray(2, 1, &[0, 100]);
-        // 7x enlargement is between SHARP_FROM_BILEVEL (6.0) and SHARP_FROM_CONTINUOUS (10.0),
-        // so 8-bit continuous-tone images stay smooth under Automatic interpolation.
-        let smooth_7x = draw(&continuous, upright(14.0, 1.0), IntRect::new(0, 0, 14, 1));
+        // 4x enlargement is below SHARP_FROM (6.0), so Automatic stays smooth.
+        let smooth_4x = draw(&continuous, upright(8.0, 1.0), IntRect::new(0, 0, 8, 1));
         assert!(
-            smooth_7x.iter().any(|&v| v > 0 && v < 100),
-            "expected smooth interpolation at 7x, got {smooth_7x:?}"
+            smooth_4x.iter().any(|&v| v > 0 && v < 100),
+            "expected smooth interpolation at 4x, got {smooth_4x:?}"
         );
-        // 12x enlargement exceeds SHARP_FROM_CONTINUOUS (10.0) and switches to Nearest.
-        let sharp_12x = draw(&continuous, upright(24.0, 1.0), IntRect::new(0, 0, 24, 1));
+        // 7x enlargement meets SHARP_FROM (6.0) and switches to Nearest.
+        let sharp_7x = draw(&continuous, upright(14.0, 1.0), IntRect::new(0, 0, 14, 1));
         assert!(
-            sharp_12x.iter().all(|&v| v == 0 || v == 100),
-            "expected nearest interpolation at 12x, got {sharp_12x:?}"
+            sharp_7x.iter().all(|&v| v == 0 || v == 100),
+            "expected nearest interpolation at 7x, got {sharp_7x:?}"
         );
 
-        // 1-bit bilevel image switches to Nearest at 7x (>= SHARP_FROM_BILEVEL = 6.0).
+        // 1-bit bilevel image also switches to Nearest at 7x (>= SHARP_FROM = 6.0).
         let bilevel_raster = Raster {
             width: 2,
             height: 1,
@@ -1624,20 +1614,20 @@ mod tests {
         let explicit_nearest = continuous
             .clone()
             .with_interpolation(Interpolation::Nearest);
-        let nearest_7x = draw(
+        let nearest_4x = draw(
             &explicit_nearest,
+            upright(8.0, 1.0),
+            IntRect::new(0, 0, 8, 1),
+        );
+        assert!(nearest_4x.iter().all(|&v| v == 0 || v == 100));
+
+        let explicit_smooth = continuous.with_interpolation(Interpolation::Smooth);
+        let smooth_7x = draw(
+            &explicit_smooth,
             upright(14.0, 1.0),
             IntRect::new(0, 0, 14, 1),
         );
-        assert!(nearest_7x.iter().all(|&v| v == 0 || v == 100));
-
-        let explicit_smooth = continuous.with_interpolation(Interpolation::Smooth);
-        let smooth_12x = draw(
-            &explicit_smooth,
-            upright(24.0, 1.0),
-            IntRect::new(0, 0, 24, 1),
-        );
-        assert!(smooth_12x.iter().any(|&v| v > 0 && v < 100));
+        assert!(smooth_7x.iter().any(|&v| v > 0 && v < 100));
     }
 
     fn ref_nearest_row_8(

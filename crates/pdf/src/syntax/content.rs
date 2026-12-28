@@ -96,6 +96,7 @@ impl<'a> ContentParser<'a> {
 
     fn inline_image(&mut self) -> ContentItem<'a> {
         let mut dict = Dict::new();
+        let mut abbreviated = 0_u16;
         loop {
             let before = self.parser.position();
             match self.parser.item() {
@@ -103,13 +104,26 @@ impl<'a> ContentParser<'a> {
                     let before = self.parser.position();
                     match self.parser.item() {
                         Item::Value(value) => {
-                            let key = full_key(&key);
-                            let value = if key == "ColorSpace" || key == "Filter" {
-                                full_value(value)
-                            } else {
-                                value
+                            let (key, skip) = match abbreviated_key(key.as_bytes()) {
+                                Some((full, bit)) => {
+                                    abbreviated |= bit;
+                                    (Name::new(full), false)
+                                }
+                                None => {
+                                    let bit = full_key_bit(key.as_bytes());
+                                    (key, bit != 0 && (abbreviated & bit) != 0)
+                                }
                             };
-                            dict.insert(key, value);
+                            if !skip {
+                                let value = if key == "ColorSpace" {
+                                    full_color_space(value)
+                                } else if key == "Filter" {
+                                    full_filter_value(value)
+                                } else {
+                                    value
+                                };
+                                dict.insert(key, value);
+                            }
                         }
                         Item::Keyword(_) => self.parser.seek(before),
                         Item::Eof => break,
@@ -172,26 +186,43 @@ impl<'a> Iterator for ContentParser<'a> {
     }
 }
 
-/// Writes out an abbreviated inline image key (ISO 32000-2, table 91).
-fn full_key(key: &Name) -> Name {
-    let full = match key.as_bytes() {
-        b"BPC" => "BitsPerComponent",
-        b"CS" => "ColorSpace",
-        b"D" => "Decode",
-        b"DP" => "DecodeParms",
-        b"F" => "Filter",
-        b"H" => "Height",
-        b"IM" => "ImageMask",
-        b"I" => "Interpolate",
-        b"L" => "Length",
-        b"W" => "Width",
-        _ => return key.clone(),
-    };
-    Name::new(full)
+/// Maps an abbreviated inline image key to its full name and a unique precedence bit
+/// (ISO 32000-2, table 91).
+fn abbreviated_key(key: &[u8]) -> Option<(&'static str, u16)> {
+    Some(match key {
+        b"BPC" => ("BitsPerComponent", 1 << 0),
+        b"CS" => ("ColorSpace", 1 << 1),
+        b"D" => ("Decode", 1 << 2),
+        b"DP" => ("DecodeParms", 1 << 3),
+        b"F" => ("Filter", 1 << 4),
+        b"H" => ("Height", 1 << 5),
+        b"IM" => ("ImageMask", 1 << 6),
+        b"I" => ("Interpolate", 1 << 7),
+        b"L" => ("Length", 1 << 8),
+        b"W" => ("Width", 1 << 9),
+        _ => return None,
+    })
 }
 
-/// Writes out abbreviated color spaces and filters (ISO 32000-2, table 92).
-fn full_value(value: Object) -> Object {
+/// Returns the precedence bit for a full inline image key that has an abbreviation.
+fn full_key_bit(key: &[u8]) -> u16 {
+    match key {
+        b"BitsPerComponent" => 1 << 0,
+        b"ColorSpace" => 1 << 1,
+        b"Decode" => 1 << 2,
+        b"DecodeParms" => 1 << 3,
+        b"Filter" => 1 << 4,
+        b"Height" => 1 << 5,
+        b"ImageMask" => 1 << 6,
+        b"Interpolate" => 1 << 7,
+        b"Length" => 1 << 8,
+        b"Width" => 1 << 9,
+        _ => 0,
+    }
+}
+
+/// Writes out abbreviated inline image color space names (ISO 32000-2, table 92).
+fn full_color_space(value: Object) -> Object {
     match value {
         Object::Name(name) => {
             let full = match name.as_bytes() {
@@ -199,15 +230,27 @@ fn full_value(value: Object) -> Object {
                 b"RGB" => "DeviceRGB",
                 b"CMYK" => "DeviceCMYK",
                 b"I" => "Indexed",
-                short => match full_filter_name(short) {
-                    Some(full) => full,
-                    None => return Object::Name(name),
-                },
+                _ => return Object::Name(name),
             };
             Object::name(full)
         }
         Object::Array(items) => {
-            let items: Vec<Object> = items.iter().cloned().map(full_value).collect();
+            let items: Vec<Object> = items.iter().cloned().map(full_color_space).collect();
+            items.into()
+        }
+        other => other,
+    }
+}
+
+/// Writes out abbreviated inline image filter names (ISO 32000-2, table 92).
+fn full_filter_value(value: Object) -> Object {
+    match value {
+        Object::Name(name) => match full_filter_name(name.as_bytes()) {
+            Some(full) => Object::name(full),
+            None => Object::Name(name),
+        },
+        Object::Array(items) => {
+            let items: Vec<Object> = items.iter().cloned().map(full_filter_value).collect();
             items.into()
         }
         other => other,
@@ -348,6 +391,67 @@ mod tests {
         assert_eq!(dict.get("ColorSpace"), Some(&Object::name("DeviceGray")));
         assert_eq!(dict.get("Width"), Some(&Object::Int(2)));
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn inline_image_abbreviated_keys_take_precedence_over_full_keys() {
+        // When both abbreviated (table 91) and full keys appear, abbreviated keys must win
+        // regardless of key order.
+        let both = items(
+            b"BI /W 20 /Width 10 /Height 40 /H 10 /BPC 8 /BitsPerComponent 4 \
+              /CS /RGB /ColorSpace /CustomCS /F [/AHx /Fl] /Filter [/A85] \
+              /D [0 1 0 1 0 1] /Decode [1 0 1 0 1 0] /I false /Interpolate true \
+              /DP [null <</Predictor 15>>] /DecodeParms [null null] \
+              /L 4 /Length 999 ID abcd\nEI",
+        );
+        let ContentItem::InlineImage { dict, data } = &both[0] else {
+            panic!("an inline image");
+        };
+        assert_eq!(*data, b"abcd");
+        assert_eq!(dict.get("Width"), Some(&Object::Int(20)));
+        assert_eq!(dict.get("Height"), Some(&Object::Int(10)));
+        assert_eq!(dict.get("BitsPerComponent"), Some(&Object::Int(8)));
+        assert_eq!(dict.get("ColorSpace"), Some(&Object::name("DeviceRGB")));
+        assert_eq!(
+            dict.get("Filter"),
+            Some(&Object::from(vec![
+                Object::name("ASCIIHexDecode"),
+                Object::name("FlateDecode"),
+            ]))
+        );
+        assert_eq!(
+            dict.get("Decode"),
+            Some(&Object::from(vec![
+                Object::Int(0),
+                Object::Int(1),
+                Object::Int(0),
+                Object::Int(1),
+                Object::Int(0),
+                Object::Int(1),
+            ]))
+        );
+        assert_eq!(dict.get("Interpolate"), Some(&Object::Bool(false)));
+        assert_eq!(dict.get("Length"), Some(&Object::Int(4)));
+        let dp = dict
+            .get("DecodeParms")
+            .and_then(Object::as_array)
+            .expect("decode parms array");
+        assert_eq!(
+            dp.get(1)
+                .and_then(Object::as_dict)
+                .and_then(|d| d.get("Predictor")),
+            Some(&Object::Int(15))
+        );
+
+        // Full keys alone still work, and custom color space names matching filter abbreviations
+        // are not rewritten as filter names.
+        let full_only =
+            items(b"BI /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /Fl ID ab\nEI");
+        let ContentItem::InlineImage { dict, .. } = &full_only[0] else {
+            panic!("an inline image");
+        };
+        assert_eq!(dict.get("Width"), Some(&Object::Int(2)));
+        assert_eq!(dict.get("ColorSpace"), Some(&Object::name("Fl")));
     }
 
     #[test]

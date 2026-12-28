@@ -19,6 +19,10 @@ pub(crate) const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "
 /// Nested page tree nodes. Real trees have fewer than ten levels.
 const MAX_TREE_DEPTH: usize = 256;
 
+/// Upper bound on blank pages synthesized when a damaged page tree has `/Count > 0` and only
+/// broken `/Kids` entries, preventing hostile `/Count` values from allocating unbounded objects.
+const MAX_SYNTHETIC_PAGES: usize = 64;
+
 /// US Letter, used when a page has no media box.
 pub(crate) const DEFAULT_MEDIA_BOX: Rect = Rect {
     x0: 0.0,
@@ -51,6 +55,8 @@ pub(crate) struct PageIndex {
     pub(crate) entries: Vec<PageEntry>,
     /// What is wrong with the tree.
     pub(crate) problems: Vec<String>,
+    /// Number of non-dictionary `/Kids` entries encountered beneath `/Pages` nodes.
+    pub(crate) broken_kids: usize,
 }
 
 /// One level of the walk through the tree.
@@ -89,6 +95,9 @@ impl PageIndex {
             let parent = frame.node.clone();
             let object = file.try_resolve(&kid)?;
             let Some(dict) = object.as_dict() else {
+                if parent.is_some() {
+                    index.broken_kids = index.broken_kids.saturating_add(1);
+                }
                 index.problems.push(match kid.as_reference() {
                     Some(id) => format!("page tree item {id} is not a dictionary"),
                     None => "a page tree item is not a dictionary".into(),
@@ -362,11 +371,42 @@ pub(crate) fn restore_structure(file: File) -> Result<File, SyntaxError> {
     let pages = in_file_order("Page");
     let has_root = !file.root().is_empty();
     if pages.is_empty() {
-        return if has_root {
-            Ok(file)
-        } else {
-            Err(SyntaxError::Damaged("it has no catalog and no pages"))
-        };
+        if !has_root {
+            return Err(SyntaxError::Damaged("it has no catalog and no pages"));
+        }
+        let broken_kids = file.page_index()?.broken_kids;
+        let root = file.root();
+        let pages_obj = file.get(&root, "Pages");
+        let stated_count = pages_obj
+            .as_dict()
+            .and_then(|dict| file.get(dict, "Count").as_int())
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(0);
+        let synthetic_count = stated_count.min(broken_kids).min(MAX_SYNTHETIC_PAGES);
+        if synthetic_count == 0 {
+            return Ok(file);
+        }
+        file.diagnostics()
+            .warn("the page tree has no valid page dictionaries; synthesizing blank pages");
+        let mut edit = Edit::new(&file);
+        let pages_dict = pages_obj.as_dict();
+        let mut synthetic = Vec::with_capacity(synthetic_count);
+        for _ in 0..synthetic_count {
+            let mut page_dict = Dict::new();
+            page_dict.set("Type", Object::name("Page"));
+            if let Some(pages_dict) = pages_dict {
+                for key in INHERITABLE {
+                    if let Some(value) = pages_dict.get(key)
+                        && !value.is_null()
+                    {
+                        page_dict.set(key, value.clone());
+                    }
+                }
+            }
+            synthetic.push(edit.add(page_dict));
+        }
+        edit.rebuild_page_tree(&synthetic)?;
+        return Ok(edit.commit());
     }
     file.diagnostics()
         .warn("the page tree was rebuilt from the pages found");
@@ -458,5 +498,41 @@ mod tests {
             file.page(1).expect("page 2").media_box(&file),
             DEFAULT_MEDIA_BOX
         );
+    }
+
+    #[test]
+    fn broken_page_tree_with_stated_count_synthesizes_bounded_blank_pages() {
+        // Reproduces a page tree whose `/Kids` points to an array of invalid references (e.g.
+        // duplicate xref offset pointing back to the array) with `/Count 1` and no `/Type /Page`.
+        let file = open(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids 5 0 R /Count 1 >> endobj\n\
+             5 0 obj [ 6 0 R 6 0 R 6 0 R 6 0 R ] endobj\n\
+             trailer << /Root 1 0 R >>",
+        );
+        assert_eq!(file.page_count(), 1);
+        assert_eq!(
+            file.page(0).expect("synthesized page").media_box(&file),
+            DEFAULT_MEDIA_BOX
+        );
+
+        // Hostile `/Count` is still bounded by the actual broken `/Kids` entries.
+        let hostile = open(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [ 99 0 R ] /Count 1000000 >> endobj\n\
+             trailer << /Root 1 0 R >>",
+        );
+        assert_eq!(hostile.page_count(), 1);
+
+        // Legitimately empty documents remain at 0 pages.
+        let empty = open(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n\
+             trailer << /Root 1 0 R >>",
+        );
+        assert_eq!(empty.page_count(), 0);
     }
 }

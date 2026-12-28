@@ -23,6 +23,8 @@ const BOLD_STEMS: f32 = 120.0;
 #[derive(Default)]
 pub(super) struct Descriptor {
     pub(super) program: Option<Program>,
+    /// Whether the font dictionary carried a `FontDescriptor` dictionary.
+    pub(super) has_descriptor: bool,
     /// The width of characters without one, in thousandths of an em.
     pub(super) missing_width: Option<f32>,
     flags: i64,
@@ -49,6 +51,7 @@ impl Descriptor {
         };
         Self {
             program: read_program(scope, dict),
+            has_descriptor: true,
             missing_width: scope.number(dict, "MissingWidth"),
             flags: scope.int(dict, "Flags").unwrap_or(0),
             weight: scope.number(dict, "FontWeight"),

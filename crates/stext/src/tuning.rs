@@ -159,11 +159,11 @@ impl Tuning {
         run_overlap: 0.5,
         line_gap: 1.0,
         line_gap_with_space: 2.0,
-        space_gap: 0.16,
+        space_gap: 0.14,
         ideograph_space_gap: 0.8,
         spurious_space_gap: 0.02,
         tracking_samples: 6,
-        max_tracking: 0.5,
+        max_tracking: 0.0,
 
         script_size: 0.85,
         superscript_rise: 0.12,

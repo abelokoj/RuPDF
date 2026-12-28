@@ -1392,19 +1392,29 @@ impl Base {
             return Ok(());
         };
         let encrypt_number = entry.as_reference().map(|id| id.number);
-        if let Some(number) = encrypt_number {
-            // Reports bytes that have not arrived, which the resolver below cannot.
-            self.load(&self.table, number, 0)?;
-        }
+        let loaded = match encrypt_number {
+            Some(number) => {
+                // Reports bytes that have not arrived, which the resolver below cannot.
+                self.load(&self.table, number, 0)?
+            }
+            None => None,
+        };
         let resolver = TableResolver {
             base: self,
             table: &self.table,
             depth: 0,
         };
         let dict = resolver.resolve_inside(entry, 4)?;
-        let dict = dict
-            .as_dict()
-            .ok_or(SyntaxError::Damaged("the encryption dictionary is missing"))?;
+        let Some(dict) = dict.as_dict() else {
+            if !self.scanned && encrypt_number.is_some() && loaded.is_none() {
+                // The cross-reference entry may point to a wrong offset; allow repair to scan
+                // the file before treating the encryption dictionary as absent.
+                return Err(SyntaxError::Damaged("the encryption dictionary is missing"));
+            }
+            self.diagnostics
+                .warn("the encryption dictionary is missing; opening without decryption");
+            return Ok(());
+        };
         if password.is_none()
             && let Some(existing) = existing_security
             && existing.matches_dict(dict)
@@ -1601,6 +1611,50 @@ mod tests {
             "/Root 1 0 R/Encrypt 4 0 R",
         );
         assert!(open(&dag_encrypt).is_err());
+    }
+
+    #[test]
+    fn missing_or_corrupt_encrypt_dict_opens_without_decryption() {
+        // Corrupted `/Encrypt` object whose opening `<<` was damaged to `E<` (not a dict).
+        let corrupt_encrypt = build(
+            &[
+                CATALOG,
+                TREE,
+                PAGE,
+                "E< /Filter /Standard /V 5 /R 6 /Length 256 >>",
+            ],
+            "/Root 1 0 R/Encrypt 4 0 R",
+        );
+        let file = open(&corrupt_encrypt).expect("opens when /Encrypt is not a dictionary");
+        assert_eq!(file.page_count(), 1);
+        assert!(!file.is_encrypted());
+
+        // Missing indirect `/Encrypt` target and explicit `/Encrypt null` both open unencrypted.
+        let dangling = build(&[CATALOG, TREE, PAGE], "/Root 1 0 R/Encrypt 99 0 R");
+        let file = open(&dangling).expect("opens when /Encrypt target is missing");
+        assert_eq!(file.page_count(), 1);
+        assert!(!file.is_encrypted());
+
+        let explicit_null = build(&[CATALOG, TREE, PAGE], "/Root 1 0 R/Encrypt null");
+        let file = open(&explicit_null).expect("opens when /Encrypt is null");
+        assert_eq!(file.page_count(), 1);
+        assert!(!file.is_encrypted());
+
+        // A genuine `/Encrypt` dictionary at a wrong xref offset must still trigger repair and
+        // enforce password authentication rather than silently opening unencrypted.
+        let zeros = "00".repeat(32);
+        let encrypt_dict = format!("<</Filter/Standard/V 1/R 2/O<{zeros}>/U<{zeros}>/P -4>>");
+        let real_encrypted = build(
+            &[CATALOG, TREE, PAGE, &encrypt_dict],
+            "/Root 1 0 R/Encrypt 4 0 R",
+        );
+        let text = String::from_utf8(real_encrypted).expect("ascii");
+        let obj4_offset = text.find("4 0 obj").expect("obj 4");
+        let broken_xref = text.replace(&format!("{obj4_offset:010}"), "0000000011");
+        assert_eq!(
+            open(broken_xref.as_bytes()).err(),
+            Some(SyntaxError::PasswordRequired)
+        );
     }
 
     #[test]

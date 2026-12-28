@@ -16,7 +16,9 @@ use read_fonts::types::{GlyphId as RawGlyphId, NameId};
 use rupdf_core::{Matrix, Path, Point, Rect};
 use skrifa::ScalerFont;
 
-use crate::encoding::{glyph_name_to_unicode, unicode_to_glyph_name, zapf_dingbats_char_to_name};
+use crate::encoding::{
+    glyph_name_to_unicode_lenient, unicode_to_glyph_name, zapf_dingbats_char_to_name,
+};
 use crate::sfnt::{self, Sfnt, SharedSlice};
 use crate::synthetic::SyntheticStyle;
 use crate::type1::Type1Font;
@@ -690,21 +692,40 @@ impl Font {
     pub fn char_for_glyph(&self, glyph: GlyphId) -> Option<char> {
         let chars = self.inner.chars.get_or_init(|| {
             let mut chars = HashMap::new();
+            let mut record = |code: u32, raw_glyph: RawGlyphId| {
+                // Private codes say nothing about the meaning.
+                let character = char::from_u32(code)
+                    .filter(|character| !matches!(character, '\u{e000}'..='\u{f8ff}'));
+                if let Some(character) = character {
+                    let known = chars.entry(raw_glyph.to_u32()).or_insert(character);
+                    *known = character.min(*known);
+                }
+            };
             if let Face::Model(face) = &self.inner.face {
-                for (code, glyph) in face.font.charmap().unicodes() {
-                    // Private codes say nothing about the meaning.
-                    let character = char::from_u32(code)
-                        .filter(|character| !matches!(character, '\u{e000}'..='\u{f8ff}'));
-                    if let Some(character) = character {
-                        let known = chars.entry(glyph.to_u32()).or_insert(character);
-                        *known = character.min(*known);
+                let charmap = face.font.charmap();
+                for (code, raw_glyph) in charmap.unicodes() {
+                    record(code, raw_glyph);
+                }
+                // `read-fonts` prefers a `(3, 0)` symbol subtable over Unicode subtables in
+                // `unicodes()`. When both exist, also scan the SFNT Unicode subtables so
+                // non-private code points are not hidden behind private-use symbol entries.
+                if charmap.unicode_is_symbol() {
+                    for encoding in charmap.encodings() {
+                        let is_unicode = encoding.sfnt_ids().is_some_and(|(platform, enc)| {
+                            platform == 0 || (platform == 3 && matches!(enc, 1 | 10))
+                        });
+                        if is_unicode {
+                            for (code, raw_glyph) in charmap.codes(encoding) {
+                                record(code, raw_glyph);
+                            }
+                        }
                     }
                 }
             }
             chars
         });
         chars.get(&glyph.0).copied().or_else(|| {
-            let text = glyph_name_to_unicode(&self.glyph_name(glyph)?)?;
+            let text = glyph_name_to_unicode_lenient(&self.glyph_name(glyph)?)?;
             let mut characters = text.chars();
             characters.next().filter(|_| characters.next().is_none())
         })

@@ -113,7 +113,13 @@ impl Text {
             .iter()
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
         let text: String = char::decode_utf16(units).filter_map(Result::ok).collect();
-        Self::from_str(text.trim_start_matches('\u{FEFF}'))
+        let stripped = text.trim_start_matches('\u{FEFF}');
+        let effective = if stripped.is_empty() {
+            text.as_str()
+        } else {
+            stripped
+        };
+        Self::from_str(effective)
     }
 
     fn from_str(text: &str) -> Option<Self> {
@@ -246,6 +252,29 @@ impl CMap {
                 target: Cid(0),
             }),
             ..Self::default()
+        }
+    }
+
+    /// Creates an identity `ToUnicode` `CMap` (`Identity-H` or `Identity-V`), where two-byte
+    /// codes stand directly for BMP Unicode scalar values.
+    #[must_use]
+    pub fn identity_unicode(writing_mode: WritingMode) -> Self {
+        let mut text = RangesBuilder::new();
+        text.insert(Range {
+            low: 0x0001,
+            high: 0xD7FF,
+            len: 0,
+            target: Text::Char('\u{0001}'),
+        });
+        text.insert(Range {
+            low: 0xE000,
+            high: 0xFFFF,
+            len: 0,
+            target: Text::Char('\u{E000}'),
+        });
+        Self {
+            text: text.finish(),
+            ..Self::identity(writing_mode)
         }
     }
 
@@ -1122,5 +1151,52 @@ mod tests {
                 "{ucs2_name} CID {cid}"
             );
         }
+    }
+
+    #[test]
+    fn identity_unicode_maps_bmp_codes_directly() {
+        let cmap = CMap::identity_unicode(WritingMode::Horizontal);
+        assert_eq!(cmap.writing_mode(), WritingMode::Horizontal);
+        assert_eq!(cmap.unicode(0x0056).as_deref(), Some("V"));
+        assert_eq!(cmap.unicode(0x00FD).as_deref(), Some("\u{00FD}"));
+        assert_eq!(cmap.unicode(0x0159).as_deref(), Some("\u{0159}"));
+        assert_eq!(cmap.unicode(0xFEFF).as_deref(), Some("\u{FEFF}"));
+        assert_eq!(cmap.unicode(0x0000), None);
+        assert_eq!(cmap.unicode(0xD800), None);
+        assert_eq!(cmap.unicode(0x1_0000), None);
+    }
+
+    #[test]
+    fn standalone_bom_in_to_unicode_is_preserved_while_leading_bom_is_trimmed() {
+        let cmap = parse(
+            "1 begincodespacerange <00> <FF> endcodespacerange
+             2 beginbfchar <01> <FEFF> <02> <FEFF0041> endbfchar",
+        );
+        assert_eq!(cmap.unicode(0x01).as_deref(), Some("\u{FEFF}"));
+        assert_eq!(cmap.unicode(0x02).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn bundled_ucs2_prefers_unified_ideographs_and_includes_japan1_halfwidth() {
+        let gb_enc = CMap::predefined("GBKp-EUC-H", &BundledCMaps).expect("GBKp-EUC-H");
+        let gb_ucs = CMap::predefined("Adobe-GB1-UCS2", &BundledCMaps).expect("Adobe-GB1-UCS2");
+        // GBK 0xBADA is '黑' (U+9ED1), which shares a CID with Kangxi Radical Black (U+2FCA).
+        let hei_cid = gb_enc.cid_with_len(0xBADA, 2).expect("CID for 黑");
+        assert_eq!(gb_ucs.unicode(hei_cid).as_deref(), Some("\u{9ED1}"));
+        // GBK 0xD2BB is '一' (U+4E00), which shares a CID with Kangxi Radical One (U+2F00).
+        let yi_cid = gb_enc.cid_with_len(0xD2BB, 2).expect("CID for 一");
+        assert_eq!(gb_ucs.unicode(yi_cid).as_deref(), Some("\u{4E00}"));
+
+        // Adobe-Japan1 halfwidth ASCII CIDs 231..=324 come from UniJIS-UCS2-HW-H while CID 325
+        // keeps its explicit Adobe-Japan1-UCS2 overline override (U+203E).
+        let jp_ucs =
+            CMap::predefined("Adobe-Japan1-UCS2", &BundledCMaps).expect("Adobe-Japan1-UCS2");
+        assert_eq!(jp_ucs.unicode(231).as_deref(), Some(" "));
+        assert_eq!(jp_ucs.unicode(247).as_deref(), Some("0"));
+        assert_eq!(jp_ucs.unicode(248).as_deref(), Some("1"));
+        assert_eq!(jp_ucs.unicode(249).as_deref(), Some("2"));
+        assert_eq!(jp_ucs.unicode(264).as_deref(), Some("A"));
+        assert_eq!(jp_ucs.unicode(291).as_deref(), Some("\u{00A5}"));
+        assert_eq!(jp_ucs.unicode(325).as_deref(), Some("\u{203E}"));
     }
 }

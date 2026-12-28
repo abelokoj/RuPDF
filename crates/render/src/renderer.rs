@@ -385,7 +385,7 @@ impl Renderer {
         };
         let layer = Layer::page(pixmap, Arc::clone(inks));
         let mut device = RasterDevice::with_layer(Arc::clone(&self.shared), layer);
-        if let Some(scratch) = scratch.as_deref_mut() {
+        if let Some(scratch) = scratch.as_mut() {
             device.attach_scratch(scratch);
         }
         // Whole-page single-tile renders apply `options.transform` directly in the device to avoid
@@ -406,7 +406,7 @@ impl Renderer {
                 .replay(page, options.transform, area_filter)
                 .and_then(|()| device.finish())
         };
-        if let Some(scratch) = scratch.as_deref_mut() {
+        if let Some(scratch) = scratch {
             device.detach_scratch(scratch);
         }
         draw_result?;

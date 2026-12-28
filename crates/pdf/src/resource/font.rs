@@ -700,14 +700,22 @@ fn decode_legacy_cjk_next(
 /// Loads the `ToUnicode` `CMap` of a font.
 fn to_unicode(scope: &Scope<'_>, dict: &Dict) -> Option<Arc<CMap>> {
     let object = dict.get("ToUnicode")?;
-    // A name there can only be Identity, which gives no text.
-    scope.resolve(object).as_stream()?;
-    match load_cmap(scope, object) {
-        Ok(cmap) => Some(cmap),
-        Err(error) => {
-            scope.warn(format!("ToUnicode of a font: {error}"));
-            None
-        }
+    match scope.resolve(object) {
+        Object::Stream(_) => match load_cmap(scope, object) {
+            Ok(cmap) => Some(cmap),
+            Err(error) => {
+                scope.warn(format!("ToUnicode of a font: {error}"));
+                None
+            }
+        },
+        Object::Name(name) => match name.to_text().as_ref() {
+            "Identity-H" | "Identity" => {
+                Some(Arc::new(CMap::identity_unicode(WritingMode::Horizontal)))
+            }
+            "Identity-V" => Some(Arc::new(CMap::identity_unicode(WritingMode::Vertical))),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -769,15 +777,24 @@ fn read_base(scope: &Scope<'_>, dict: &Dict) -> Option<Arc<CMap>> {
 /// Picks the first text that says something to a reader, or else the first at all.
 fn best_text(candidates: impl IntoIterator<Item = Option<String>>) -> CharText {
     let mut second_best = None;
+    let mut has_replacement = false;
     for text in candidates.into_iter().flatten() {
         if is_readable(&text) {
             return text.as_str().into();
         }
         if second_best.is_none() && !text.chars().all(|c| matches!(c, '\0' | '\u{fffd}')) {
             second_best = Some(text);
+        } else if text.contains('\u{fffd}') {
+            has_replacement = true;
         }
     }
-    second_best.as_deref().unwrap_or_default().into()
+    if let Some(text) = second_best {
+        text.as_str().into()
+    } else if has_replacement {
+        "\u{fffd}".into()
+    } else {
+        CharText::default()
+    }
 }
 
 /// Whether text has more than control characters, private ones, and signs of a failed conversion.
