@@ -928,7 +928,9 @@ mod tests {
         };
         assert_eq!(best(&["\u{f041}", "A"]), "A");
         assert_eq!(best(&["\0", "\u{f041}"]), "\u{f041}");
-        assert_eq!(best(&["\u{fffd}", ""]), "");
+        assert_eq!(best(&["\u{fffd}", "A"]), "A");
+        assert_eq!(best(&["\u{fffd}", ""]), "\u{fffd}");
+        assert_eq!(best(&["\0", ""]), "");
         assert_eq!(best(&["B", "A"]), "B");
     }
 
