@@ -555,6 +555,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
             let renderer_cache: Mutex<HashMap<([u32; 6], Vec<String>), Renderer>> =
                 Mutex::new(HashMap::new());
+            let pixmap_reuse: Mutex<Option<Pixmap>> = Mutex::new(None);
 
             let render_with_list = |(seq, page_idx): (usize, usize),
                                     list: Arc<DisplayList>,
@@ -686,7 +687,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 } else if let Some(bh) = eff_band {
                     render_banded_into_pixmap(&renderer, &list, bh)?
                 } else {
-                    renderer.render(&list)?
+                    let mut reuse_slot = pixmap_reuse
+                        .lock()
+                        .expect("pixmap reuse lock poisoned")
+                        .take();
+                    renderer.render_reusing(&list, &mut reuse_slot)?
                 };
                 drop(list);
                 if eff_spots
@@ -732,44 +737,50 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
                 let mut written_path: Option<String> = None;
                 let mut stdout_bytes: Vec<u8> = Vec::new();
-                if !discard_output {
-                    if let Some(ref pat) = pattern {
-                        let dest = pat.page(seq + 1);
-                        if let Some(parent) = dest.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let mut file_out = BufWriter::new(FsFile::create(&dest)?);
-                        write_pixmap_format(
-                            pixmap,
-                            fmt,
-                            effective_cs.mono,
-                            &direct_opts,
-                            eff_dpi_x,
-                            &mut file_out,
-                        )?;
-                        file_out.flush()?;
-                        written_path = Some(dest.display().to_string());
-                    } else if output_path == Some("-") || output_path.is_none() {
-                        if matches!(
-                            fmt,
-                            OutputFormat::Pnm
-                                | OutputFormat::Pgm
-                                | OutputFormat::Ppm
-                                | OutputFormat::Pam
-                        ) {
-                            stdout_bytes.reserve(bytes_len.saturating_add(64));
-                        }
-                        write_pixmap_format(
-                            pixmap,
-                            fmt,
-                            effective_cs.mono,
-                            &direct_opts,
-                            eff_dpi_x,
-                            &mut stdout_bytes,
-                        )?;
+                if discard_output {
+                    *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(pixmap);
+                } else if let Some(ref pat) = pattern {
+                    let dest = pat.page(seq + 1);
+                    if let Some(parent) = dest.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
                     }
+                    let mut file_out = BufWriter::new(FsFile::create(&dest)?);
+                    if let Some(reusable) = write_pixmap_format(
+                        pixmap,
+                        fmt,
+                        effective_cs.mono,
+                        &direct_opts,
+                        eff_dpi_x,
+                        &mut file_out,
+                    )? {
+                        *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(reusable);
+                    }
+                    file_out.flush()?;
+                    written_path = Some(dest.display().to_string());
+                } else if output_path == Some("-") || output_path.is_none() {
+                    if matches!(
+                        fmt,
+                        OutputFormat::Pnm
+                            | OutputFormat::Pgm
+                            | OutputFormat::Ppm
+                            | OutputFormat::Pam
+                    ) {
+                        stdout_bytes.reserve(bytes_len.saturating_add(64));
+                    }
+                    if let Some(reusable) = write_pixmap_format(
+                        pixmap,
+                        fmt,
+                        effective_cs.mono,
+                        &direct_opts,
+                        eff_dpi_x,
+                        &mut stdout_bytes,
+                    )? {
+                        *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(reusable);
+                    }
+                } else {
+                    *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(pixmap);
                 }
 
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2448,7 +2459,7 @@ fn write_pixmap_format<W: Write>(
     opts: &DirectRasterExtraOpts,
     dpi: f32,
     out: &mut W,
-) -> CliResult<()> {
+) -> CliResult<Option<Pixmap>> {
     if fmt == OutputFormat::Pkm {
         let mut cmyk_pm = if pixmap.has_alpha() {
             pixmap.to_opaque()?
@@ -2486,7 +2497,8 @@ fn write_pixmap_format<W: Write>(
             orientation: 1,
         };
         header.stride = header.row_bytes();
-        return write_image_to_band_encoder(&header, BandFormat::Pkm, out);
+        write_image_to_band_encoder(&header, BandFormat::Pkm, out)?;
+        return Ok(None);
     }
 
     if mono || fmt == OutputFormat::Pbm {
@@ -2518,20 +2530,22 @@ fn write_pixmap_format<W: Write>(
             orientation: 1,
         };
         img.stride = img.row_bytes();
-        return match fmt {
-            OutputFormat::Png => write_image_to_band_encoder(&img, BandFormat::Png, out),
+        match fmt {
+            OutputFormat::Png => write_image_to_band_encoder(&img, BandFormat::Png, out)?,
             OutputFormat::Tiff => {
                 out.write_all(&tiff(&img)?)?;
-                Ok(())
             }
             OutputFormat::Pbm | OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => {
-                write_image_to_band_encoder(&img, BandFormat::Pnm, out)
+                write_image_to_band_encoder(&img, BandFormat::Pnm, out)?;
             }
-            _ => Err(CliError::usage(format!(
-                "monochrome (-c mono) is not supported for {} output",
-                fmt.name()
-            ))),
-        };
+            _ => {
+                return Err(CliError::usage(format!(
+                    "monochrome (-c mono) is not supported for {} output",
+                    fmt.name()
+                )));
+            }
+        }
+        return Ok(None);
     }
 
     let src_pm = if fmt == OutputFormat::Pgm
@@ -2581,7 +2595,7 @@ fn write_pixmap_format<W: Write>(
                     }
                 }
             }
-            return Ok(());
+            return Ok(Some(src_pm));
         }
     }
 
@@ -2598,7 +2612,7 @@ fn write_pixmap_format<W: Write>(
         let mut scratch = Vec::new();
         write_pixmap_rows_to_band_encoder(&src_pm, encoder.as_mut(), &mut scratch)?;
         encoder.finish()?;
-        return Ok(());
+        return Ok(Some(src_pm));
     }
 
     let img = pixmap_into_image_data(src_pm)?;
@@ -2622,7 +2636,7 @@ fn write_pixmap_format<W: Write>(
         }
     };
     out.write_all(&encoded)?;
-    Ok(())
+    Ok(None)
 }
 
 fn write_image_to_band_encoder<W: Write>(

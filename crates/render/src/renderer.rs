@@ -106,11 +106,27 @@ impl Renderer {
     /// more memory than the limits allow. Content that cannot be read is left out and reported to
     /// `diagnostics` instead.
     pub fn render(&self, page: &DisplayList) -> Result<Pixmap, RenderError> {
+        self.render_reusing(page, &mut None)
+    }
+
+    /// Draws a page, reusing `reuse`'s backing [`Pixmap`] allocation when its area and pixel
+    /// format match the rendered output.
+    ///
+    /// # Errors
+    ///
+    /// Fails for the same reasons as [`Renderer::render`].
+    pub fn render_reusing(
+        &self,
+        page: &DisplayList,
+        reuse: &mut Option<Pixmap>,
+    ) -> Result<Pixmap, RenderError> {
         let area = self.area(page);
-        self.draw(
+        self.draw_reusing(
             page,
             area,
             &self.counter(tile_count(area, self.tile_side())),
+            true,
+            reuse,
         )
     }
 
@@ -186,13 +202,24 @@ impl Renderer {
         area: IntRect,
         counter: &Counter,
     ) -> Result<Pixmap, RenderError> {
+        self.draw_reusing(page, area, counter, false, &mut None)
+    }
+
+    fn draw_reusing(
+        &self,
+        page: &DisplayList,
+        area: IntRect,
+        counter: &Counter,
+        whole_page: bool,
+        reuse: &mut Option<Pixmap>,
+    ) -> Result<Pixmap, RenderError> {
         let options = self.options();
         options.cancel.check()?;
         let inks = Inks::new(&options.drawing_space(), options.separations.clone())?;
         let inks = Arc::new(inks);
         let side = self.tile_side();
         if tile_count(area, side) <= 1 {
-            let mut pixmap = self.draw_tile(page, area, &inks)?;
+            let mut pixmap = self.draw_tile_reusing(page, area, &inks, whole_page, reuse.take())?;
             pixmap.set_resolution(options.resolution);
             self.advance(counter);
             return Ok(pixmap);
@@ -204,7 +231,7 @@ impl Renderer {
         let out = Mutex::new(out);
         let tiles = tiles(area, side.unwrap_or(TILE_SIDE));
         tiles.par_iter().try_for_each(|tile| {
-            let part = self.draw_tile(page, *tile, &inks)?;
+            let part = self.draw_tile_reusing(page, *tile, &inks, false, None)?;
             out.lock()
                 .expect("rendered output pixmap lock poisoned")
                 .copy_from(&part)?;
@@ -243,22 +270,30 @@ impl Renderer {
     }
 
     /// Draws some pixels on the calling thread and converts them to the output format.
-    fn draw_tile(
+    fn draw_tile_reusing(
         &self,
         page: &DisplayList,
         area: IntRect,
         inks: &Arc<Inks>,
+        whole_page: bool,
+        reuse: Option<Pixmap>,
     ) -> Result<Pixmap, RenderError> {
         let options = self.options();
         let format = inks.format(options.alpha, options.depth);
-        let pixmap =
-            Pixmap::new_cleared(area, format, options.background, options.limits.max_bitmap)?;
+        let pixmap = match reuse {
+            Some(mut existing) if existing.reset_cleared(area, &format, options.background) => {
+                existing
+            }
+            _ => Pixmap::new_cleared(area, format, options.background, options.limits.max_bitmap)?,
+        };
         let layer = Layer::page(pixmap, Arc::clone(inks));
         let mut device = RasterDevice::with_layer(Arc::clone(&self.shared), layer);
-        // Thin lines and images can reach a little past the bounds of their events.
-        let margin = 2.0 + options.min_line_width.max(0.0);
-        let near = Rect::from(area).inset(-margin, -margin);
-        device.replay(page, options.transform, Some(near))?;
+        // Whole-page single-tile renders replay every event without building the spatial grid.
+        let area_filter = (!whole_page).then(|| {
+            let margin = 2.0 + options.min_line_width.max(0.0);
+            Rect::from(area).inset(-margin, -margin)
+        });
+        device.replay(page, options.transform, area_filter)?;
         device.finish()?;
         let pixmap = device.into_pixmap();
         if self.is_converted(inks) {

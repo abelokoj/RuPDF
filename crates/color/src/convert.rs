@@ -164,7 +164,12 @@ impl Converter {
                 return;
             }
             if extra.source == 0 && extra.destination == 1 && rows.source_colors == 3 {
-                for (from, to) in input.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+                for (from, to) in input
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(output.as_chunks_mut::<4>().0.iter_mut())
+                {
                     to[0] = from[0];
                     to[1] = from[1];
                     to[2] = from[2];

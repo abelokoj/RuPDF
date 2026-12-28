@@ -1,6 +1,6 @@
 //! In-process unit tests exercising the `rupdf_c` C ABI directly.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
 use crate::*;
@@ -21,7 +21,7 @@ const SAMPLE_HTML: &[u8] =
 const SAMPLE_SVG: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"60\">\
 <rect width=\"120\" height=\"60\" fill=\"#224488\"/></svg>";
 
-fn take_c_string(ptr: *mut std::ffi::c_char) -> String {
+fn take_c_string(ptr: *mut c_char) -> String {
     assert!(!ptr.is_null(), "expected non-null C string");
     // SAFETY: `ptr` was allocated by a `rupdf_*` function and is freed immediately below.
     let s = unsafe { CStr::from_ptr(ptr) }

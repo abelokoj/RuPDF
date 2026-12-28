@@ -248,6 +248,22 @@ impl Pixmap {
         Ok(pixmap)
     }
 
+    /// Reuses this pixmap's backing sample buffer when `area` and `format` match, resetting
+    /// resolution to 72 DPI and clearing all samples to `background` without reallocating.
+    pub fn reset_cleared(
+        &mut self,
+        area: IntRect,
+        format: &PixelFormat,
+        background: Background,
+    ) -> bool {
+        if self.area != area || self.format != *format {
+            return false;
+        }
+        self.resolution = (72.0, 72.0);
+        self.clear(background);
+        true
+    }
+
     /// Creates a pixmap from existing samples, with `stride` samples from row to row.
     ///
     /// # Errors
