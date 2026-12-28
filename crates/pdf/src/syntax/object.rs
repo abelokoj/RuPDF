@@ -344,7 +344,7 @@ enum RealText {
         len: u8,
         bytes: [u8; INLINE_REAL_CAP],
     },
-    Heap(Box<String>),
+    Heap(Box<str>),
 }
 
 /// A real number that remembers how the file wrote it.
@@ -374,7 +374,7 @@ impl Real {
                 bytes,
             }
         } else {
-            RealText::Heap(Box::new(text.to_owned()))
+            RealText::Heap(Box::from(text))
         };
         Self {
             value,
@@ -394,7 +394,7 @@ impl Real {
         match &self.text {
             RealText::None => None,
             RealText::Inline { len, bytes } => str::from_utf8(&bytes[..usize::from(*len)]).ok(),
-            RealText::Heap(text) => Some(text.as_str()),
+            RealText::Heap(text) => Some(text),
         }
     }
 }

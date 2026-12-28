@@ -621,7 +621,7 @@ impl<'a> OperationParser<'a> {
         }
         Operation::Other {
             operator: Name::new(operator),
-            operands: self.operands.drain(..).collect(),
+            operands: std::mem::take(&mut self.operands),
         }
     }
 }

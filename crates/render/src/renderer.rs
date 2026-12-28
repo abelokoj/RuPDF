@@ -280,11 +280,12 @@ impl Renderer {
     ) -> Result<Pixmap, RenderError> {
         let options = self.options();
         let format = inks.format(options.alpha, options.depth);
-        let pixmap = match reuse {
-            Some(mut existing) if existing.reset_cleared(area, &format, options.background) => {
-                existing
-            }
-            _ => Pixmap::new_cleared(area, format, options.background, options.limits.max_bitmap)?,
+        let pixmap = if let Some(mut existing) = reuse
+            && existing.reset_cleared(area, &format, options.background)
+        {
+            existing
+        } else {
+            Pixmap::new_cleared(area, format, options.background, options.limits.max_bitmap)?
         };
         let layer = Layer::page(pixmap, Arc::clone(inks));
         let mut device = RasterDevice::with_layer(Arc::clone(&self.shared), layer);
