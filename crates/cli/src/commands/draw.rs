@@ -553,7 +553,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             base_render_opts.resolution = (eff_dpi_x, eff_dpi_y);
             base_render_opts.limits = doc.limits();
 
-            let renderer_cache: Mutex<HashMap<([u32; 6], Vec<String>), Renderer>> =
+            type RendererCacheKey = ([u32; 6], Vec<String>);
+            let renderer_cache: Mutex<HashMap<RendererCacheKey, Renderer>> =
                 Mutex::new(HashMap::new());
             let pixmap_reuse: Mutex<Option<Pixmap>> = Mutex::new(None);
 

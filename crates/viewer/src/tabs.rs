@@ -397,10 +397,14 @@ pub struct DocumentTab {
     /// Lazily cached page links (cleared on edit/reload/reflow).
     cached_links: HashMap<usize, Vec<Link>>,
     /// Lazily cached per-page links for read-only compositor overlays (keyed by doc generation).
-    overlay_links: Mutex<(u64, HashMap<usize, Arc<[Link]>>)>,
+    overlay_links: Mutex<LinkOverlayCache>,
     /// Lazily cached per-page `AcroForm` widget rectangles for compositor overlays (keyed by doc generation).
-    overlay_form_widgets: Mutex<Option<(u64, HashMap<usize, Arc<[(Option<ObjRef>, Rect)]>>)>>,
+    overlay_form_widgets: Mutex<Option<(u64, FormWidgetOverlayMap)>>,
 }
+
+type LinkOverlayCache = (u64, HashMap<usize, Arc<[Link]>>);
+type FormWidgetRectList = Arc<[(Option<ObjRef>, Rect)]>;
+type FormWidgetOverlayMap = HashMap<usize, FormWidgetRectList>;
 
 impl DocumentTab {
     /// Builds a [`DocumentTab`] from an already-opened [`Document`].
@@ -1022,7 +1026,7 @@ impl DocumentTab {
                         }
                     }
                 }
-                let frozen: HashMap<usize, Arc<[(Option<ObjRef>, Rect)]>> = by_page
+                let frozen: FormWidgetOverlayMap = by_page
                     .into_iter()
                     .map(|(p, items)| (p, Arc::from(items)))
                     .collect();

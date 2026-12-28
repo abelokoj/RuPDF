@@ -526,14 +526,14 @@ fn build_fused_channel_luts(
         f32::from(settings.white_tint.b),
     ];
     let mut luts = [[0_u8; 256]; 3];
-    for i in 0..256 {
-        let g_val = if has_gamma {
-            let v = (i as f32 / 255.0).powf(settings.gamma);
-            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-        } else {
-            i as u8
-        };
-        for ch in 0..3 {
+    for (ch, lut) in luts.iter_mut().enumerate() {
+        for (i, slot) in lut.iter_mut().enumerate() {
+            let g_val = if has_gamma {
+                let v = (i as f32 / 255.0).powf(settings.gamma);
+                (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+            } else {
+                i as u8
+            };
             let after_filter = if include_filter_and_night {
                 match settings.filter_mode {
                     ColorFilterMode::Normal | ColorFilterMode::DarkPhotoPreserving => g_val,
@@ -546,7 +546,7 @@ fn build_fused_channel_luts(
             } else {
                 g_val
             };
-            luts[ch][i] = if let Some(m) = night_m {
+            *slot = if let Some(m) = night_m {
                 (f32::from(after_filter) * m[ch] + 0.5).clamp(0.0, 255.0) as u8
             } else {
                 after_filter
