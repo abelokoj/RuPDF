@@ -16,9 +16,7 @@ use read_fonts::types::{GlyphId as RawGlyphId, NameId};
 use rupdf_core::{Matrix, Path, Point, Rect};
 use skrifa::ScalerFont;
 
-use crate::encoding::{
-    glyph_name_to_unicode_lenient, unicode_to_glyph_name, zapf_dingbats_char_to_name,
-};
+use crate::encoding::{glyph_name_to_unicode, unicode_to_glyph_name, zapf_dingbats_char_to_name};
 use crate::sfnt::{self, Sfnt, SharedSlice};
 use crate::synthetic::SyntheticStyle;
 use crate::type1::Type1Font;
@@ -725,7 +723,7 @@ impl Font {
             chars
         });
         chars.get(&glyph.0).copied().or_else(|| {
-            let text = glyph_name_to_unicode_lenient(&self.glyph_name(glyph)?)?;
+            let text = glyph_name_to_unicode(&self.glyph_name(glyph)?)?;
             let mut characters = text.chars();
             characters.next().filter(|_| characters.next().is_none())
         })

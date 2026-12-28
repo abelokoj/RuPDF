@@ -6,8 +6,8 @@ use std::iter;
 
 use rupdf_core::{Matrix, Point, Rect};
 use rupdf_font::encoding::{
-    BaseEncoding, Encoding, glyph_name_to_unicode_lenient, unicode_to_glyph_name,
-    zapf_dingbats_name_to_unicode,
+    BaseEncoding, Encoding, glyph_name_to_unicode, glyph_name_to_unicode_lenient,
+    unicode_to_glyph_name, zapf_dingbats_name_to_unicode,
 };
 use rupdf_font::{CmapTable, Font, GlyphId, WritingMode, standard_font_name};
 
@@ -144,36 +144,63 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         let found = finder.glyph(code, glyph_name, stated.as_deref());
         let text = match stated {
             Some(text) if is_readable(&text) => text.as_str().into(),
-            mut stated => {
-                let mut step = 0_u8;
-                let candidates = iter::from_fn(|| {
-                    let next = match step {
-                        0 => Some(stated.take()),
-                        1 => Some(encoding.unicode(code)),
-                        2 => Some(found.and_then(|glyph| font?.glyph_name(glyph)).and_then(
-                            |name| {
-                                glyph_name_to_unicode_lenient(&name)
-                                    .map(std::borrow::Cow::into_owned)
-                            },
-                        )),
-                        3 => Some(
-                            found
+            mut stated => match encoding.unicode(code) {
+                Some(enc_text) if is_readable(&enc_text) => enc_text.as_str().into(),
+                mut from_encoding => {
+                    let font_glyph_name = found.and_then(|glyph| font?.glyph_name(glyph));
+                    let agl = font_glyph_name
+                        .as_deref()
+                        .and_then(glyph_name_to_unicode)
+                        .filter(|text| !text.chars().all(|c| matches!(c, '\0' | '\u{fffd}')));
+                    match agl {
+                        Some(agl_text) if is_readable(&agl_text) => agl_text.as_str().into(),
+                        Some(agl_pua) if stated.is_none() => {
+                            // ISO 32000-2 9.10.2: preserve explicit Adobe Glyph List 2.0 code
+                            // points (including Corporate Use Area symbols such as `braceleftmid`
+                            // -> U+F8F2 and `braceleftbt` -> U+F8F3) unless the font's own cmap
+                            // gives a readable character, instead of guessing WinAnsi.
+                            let cmap_char = found
                                 .and_then(|glyph| font?.char_for_glyph(glyph))
-                                .map(String::from),
-                        ),
-                        // Subset fonts without names mostly keep the codes of the original text.
-                        4 => Some(
-                            BaseEncoding::WinAnsi
-                                .unicode(code)
-                                .filter(|_| is_embedded && (0x20..0x7f).contains(&code)),
-                        ),
-                        _ => None,
-                    };
-                    step = step.saturating_add(1);
-                    next
-                });
-                best_text(candidates)
-            }
+                                .map(String::from);
+                            match cmap_char.as_deref() {
+                                Some(text) if is_readable(text) => text.into(),
+                                _ => agl_pua.as_str().into(),
+                            }
+                        }
+                        _ => {
+                            let mut step = 0_u8;
+                            let candidates = iter::from_fn(|| {
+                                let next = match step {
+                                    0 => Some(stated.take()),
+                                    1 => Some(from_encoding.take()),
+                                    2 => Some(
+                                        font_glyph_name
+                                            .as_deref()
+                                            .and_then(glyph_name_to_unicode_lenient)
+                                            .map(std::borrow::Cow::into_owned),
+                                    ),
+                                    3 => Some(
+                                        found
+                                            .and_then(|glyph| font?.char_for_glyph(glyph))
+                                            .map(String::from),
+                                    ),
+                                    // Subset fonts without names mostly keep the codes of the
+                                    // original text.
+                                    4 => {
+                                        Some(BaseEncoding::WinAnsi.unicode(code).filter(|_| {
+                                            is_embedded && (0x20..0x7f).contains(&code)
+                                        }))
+                                    }
+                                    _ => None,
+                                };
+                                step = step.saturating_add(1);
+                                next
+                            });
+                            best_text(candidates)
+                        }
+                    }
+                }
+            },
         };
         let is_blank = glyph_name.is_none() && !is_embedded
             || glyph_name == Some(".notdef")
@@ -916,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn embedded_type1_pua_glyph_names_resolve_to_public_unicode() {
+    fn embedded_type1_agl_pua_glyph_names_preserve_agl_code_points() {
         let mut type1 = Vec::new();
         type1.extend_from_slice(
             b"%!PS-AdobeFont-1.0: MathTest\n\
@@ -924,14 +951,15 @@ mod tests {
               /FontMatrix [0.001 0 0 0.001 0 0] readonly def\n\
               /FontBBox {0 0 500 500} readonly def\n\
               /Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n\
-              dup 58 /braceleftbt put\ndup 60 /braceleftmid put\nreadonly def\n\
+              dup 58 /braceleftbt put\ndup 60 /braceleftmid put\n\
+              dup 65 /uni20ac put\nreadonly def\n\
               currentfile eexec\n\
               dup /Private 4 dict dup begin\n/lenIV -1 def\n\
-              2 index /CharStrings 3 dict dup begin\n",
+              2 index /CharStrings 4 dict dup begin\n",
         );
         // Unencrypted charstring: `0 50 hsbw endchar` -> `[139, 189, 13, 14]`.
         let cs = [139_u8, 189, 13, 14];
-        for name in [".notdef", "braceleftbt", "braceleftmid"] {
+        for name in [".notdef", "braceleftbt", "braceleftmid", "uni20ac"] {
             type1.extend_from_slice(format!("/{name} {} -| ", cs.len()).as_bytes());
             type1.extend_from_slice(&cs);
             type1.extend_from_slice(b" |-\n");
@@ -945,7 +973,7 @@ mod tests {
              /FontDescriptor << /Flags 4 /FontFile {file} >> >>"
         ));
         let font = loader.font(&font).expect("Type1 font");
-        assert_eq!(text(&font, b"<:"), "\u{23A8}\u{23A9}");
+        assert_eq!(text(&font, b"<:A"), "\u{F8F2}\u{F8F3}\u{20AC}");
     }
 
     #[test]

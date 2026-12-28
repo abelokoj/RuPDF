@@ -1282,25 +1282,30 @@ fn document_with_zoom_switches_ocg_usage_zoom_layers() {
 }
 
 #[test]
-fn split_content_streams_preserve_split_strings_and_inline_images() {
+fn split_content_streams_separate_strings_and_preserve_inline_images() {
     use std::fmt::Write as _;
 
-    let s1 = stream_object("", "BT /F1 12 Tf 10 20 Td (Pot");
-    let s2 = stream_object("", "ato) Tj ET");
-    let s3 = stream_object("", "q 1 0 0 1 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x11");
-    let s4 = stream_object("", "\x22 EI Q");
+    let s1 = stream_object("", "BT % trailing comment");
+    let s2 = stream_object("", "/F1 12 Tf 10 20 Td (Pot");
+    let s3 = stream_object("", "ato) Tj ET");
+    let s4 = stream_object("", "q 1 0 0 1 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x11");
+    let s5 = stream_object("", "\x22 EI Q");
     let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
                 /Resources << /Font << /F1 4 0 R >> >> \
-                /Contents [5 0 R 6 0 R 7 0 R 8 0 R] >>";
+                /Contents [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R] >>";
     let objects = [
         (1_u32, "<< /Type /Catalog /Pages 2 0 R >>"),
         (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
         (3, page),
-        (4, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        (
+            4,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        ),
         (5, s1.as_str()),
         (6, s2.as_str()),
         (7, s3.as_str()),
         (8, s4.as_str()),
+        (9, s5.as_str()),
     ];
     let mut body = String::from("%PDF-1.4\n");
     let mut offsets = Vec::with_capacity(objects.len());
@@ -1331,17 +1336,17 @@ fn split_content_streams_preserve_split_strings_and_inline_images() {
                 text.spans
                     .iter()
                     .flat_map(|s| s.glyphs.iter())
-                    .map(|g| g.text.as_str())
+                    .map(rupdf_display::TextGlyph::text)
                     .collect::<String>(),
             ),
             _ => None,
         })
         .collect();
-    assert_eq!(extracted, "Potato");
+    assert_eq!(extracted, "Pot ato");
     assert!(
         recorded
             .iter()
-            .any(|ev| matches!(ev, Event::DrawImage { .. })),
-        "split inline image stream should decode cleanly without extra newline bytes"
+            .any(|ev| matches!(ev, Event::FillImage { .. })),
+        "split inline image stream should decode cleanly without extra separator bytes"
     );
 }

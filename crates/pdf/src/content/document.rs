@@ -433,9 +433,9 @@ pub(super) fn page_resources(file: &File, page: &Page) -> Result<Arc<Dict>, Synt
     })
 }
 
-/// Lexical state tracked across concatenated `/Contents` streams so tokens and inline-image
-/// payloads split across stream boundaries are joined without corrupting bytes, while comments
-/// and adjacent regular tokens still separate cleanly.
+/// Lexical state tracked across concatenated `/Contents` streams so trailing comments terminate
+/// with a line break, inline-image binary payloads stay intact across stream boundaries, and
+/// adjacent streams separate with a space byte per ISO 32000-2 7.7.3.3.
 #[derive(Debug, Default)]
 struct ContentJoinState {
     paren_depth: usize,
@@ -452,18 +452,21 @@ struct ContentJoinState {
 }
 
 impl ContentJoinState {
-    /// Returns whether a newline separator is needed before appending `next` to `content`.
-    fn needs_separator(&self, content: &[u8], next: &[u8]) -> bool {
-        let (Some(&last), Some(&first)) = (content.last(), next.first()) else {
-            return false;
-        };
+    /// Returns the separator byte to insert before appending `next` to `content`, if any.
+    fn separator(&self, content: &[u8], next: &[u8]) -> Option<u8> {
+        let (&last, &first) = (content.last()?, next.first()?);
         if self.in_comment {
-            return true;
+            return Some(b'\n');
         }
-        if self.paren_depth > 0 || self.in_hex || self.in_inline_image || self.expect_id_ws {
-            return false;
+        if self.in_inline_image || self.expect_id_ws {
+            return None;
         }
-        crate::syntax::is_regular(last) && crate::syntax::is_regular(first)
+        if self.paren_depth > 0
+            || (crate::syntax::is_regular(last) && crate::syntax::is_regular(first))
+        {
+            return Some(b' ');
+        }
+        None
     }
 
     fn flush_word(&mut self) {
@@ -576,7 +579,7 @@ impl ContentJoinState {
     }
 }
 
-/// Returns the decoded content of a page, joining stream arrays without splitting tokens.
+/// Returns the decoded content of a page, joining stream arrays with standard separators.
 pub(super) fn page_content(file: &File, page: &Page) -> Result<Vec<u8>, SyntaxError> {
     let contents = match page.dict().get("Contents") {
         Some(contents) => file.try_resolve(contents)?,
@@ -605,8 +608,8 @@ pub(super) fn page_content(file: &File, page: &Page) -> Result<Vec<u8>, SyntaxEr
             }
             return Ok(decoded.data);
         }
-        let add_sep = join_state.needs_separator(&content, &decoded.data);
-        let extra = usize::from(add_sep);
+        let sep = join_state.separator(&content, &decoded.data);
+        let extra = usize::from(sep.is_some());
         if content
             .len()
             .saturating_add(extra)
@@ -615,9 +618,9 @@ pub(super) fn page_content(file: &File, page: &Page) -> Result<Vec<u8>, SyntaxEr
         {
             return Err(SyntaxError::LimitExceeded("page content"));
         }
-        if add_sep {
-            content.push(b'\n');
-            join_state.feed(b"\n");
+        if let Some(byte) = sep {
+            content.push(byte);
+            join_state.feed(&[byte]);
         }
         content.extend_from_slice(&decoded.data);
         join_state.feed(&decoded.data);
