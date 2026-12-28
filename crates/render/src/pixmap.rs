@@ -130,6 +130,36 @@ fn checked_size(
     }
 }
 
+/// Computes the unit-range channel values for a background fill.
+fn background_pixel(
+    format: &PixelFormat,
+    background: Background,
+) -> ([f32; MAX_COLORANTS + 1], usize) {
+    let transparent =
+        background == Background::Transparent && format.alpha == AlphaChannel::Premultiplied;
+    let process = format.space.components();
+    let colorants = format.colorants();
+    let channels = format.channels();
+    let polarity = Polarity::of(&format.space);
+    let mut pixel = [0.0_f32; MAX_COLORANTS + 1];
+    for (channel, slot) in pixel[..channels].iter_mut().enumerate() {
+        *slot = if transparent {
+            0.0
+        } else if channel >= colorants {
+            1.0
+        } else if channel >= process {
+            0.0
+        } else {
+            match polarity {
+                Some(polarity) => polarity.paper(),
+                None if channel == 0 => 1.0,
+                None => 0.5,
+            }
+        };
+    }
+    (pixel, channels)
+}
+
 impl Pixmap {
     /// Creates a pixmap with every sample 0, using at most `limit` bytes.
     ///
@@ -150,6 +180,71 @@ impl Pixmap {
             limit,
             samples,
         })
+    }
+
+    /// Creates a pixmap initialized directly with `background`, using at most `limit` bytes.
+    ///
+    /// For uniform backgrounds such as white paper in gray or RGB and transparent pages, the
+    /// sample buffer is allocated directly with the fill value in a single pass.
+    ///
+    /// # Errors
+    ///
+    /// Fails before allocating anything if the area is empty or out of range, if there are too many
+    /// colorants, or if the samples would not fit the limit.
+    pub fn new_cleared(
+        area: IntRect,
+        format: PixelFormat,
+        background: Background,
+        limit: usize,
+    ) -> Result<Self, PixmapError> {
+        let (stride, total) = checked_size(area, &format, limit)?;
+        let (pixel, channels) = background_pixel(&format, background);
+        match format.depth {
+            Depth::Eight => {
+                let mut samples = [0_u8; MAX_COLORANTS + 1];
+                for (slot, &value) in samples[..channels].iter_mut().zip(&pixel[..channels]) {
+                    *slot = u8::from_unit(value);
+                }
+                let first = samples[0];
+                if samples[1..channels].iter().all(|&s| s == first) {
+                    return Ok(Self {
+                        area,
+                        format,
+                        stride,
+                        resolution: (72.0, 72.0),
+                        limit,
+                        samples: Samples::Eight(vec![first; total]),
+                    });
+                }
+            }
+            Depth::Sixteen => {
+                let mut samples = [0_u16; MAX_COLORANTS + 1];
+                for (slot, &value) in samples[..channels].iter_mut().zip(&pixel[..channels]) {
+                    *slot = u16::from_unit(value);
+                }
+                let first = samples[0];
+                if samples[1..channels].iter().all(|&s| s == first) {
+                    return Ok(Self {
+                        area,
+                        format,
+                        stride,
+                        resolution: (72.0, 72.0),
+                        limit,
+                        samples: Samples::Sixteen(vec![first; total]),
+                    });
+                }
+            }
+        }
+        let mut pixmap = Self {
+            area,
+            format,
+            stride,
+            resolution: (72.0, 72.0),
+            limit,
+            samples: Samples::zeroed(format.depth, total),
+        };
+        pixmap.fill(&pixel[..channels]);
+        Ok(pixmap)
     }
 
     /// Creates a pixmap from existing samples, with `stride` samples from row to row.
@@ -403,28 +498,8 @@ impl Pixmap {
     /// Spaces that are neither additive nor subtractive, such as L\*a\*b\*, get their lightest
     /// value in the first component and the middle of the range in the others.
     pub fn clear(&mut self, background: Background) {
-        let transparent = background == Background::Transparent && self.has_alpha();
-        let process = self.format.space.components();
-        let colorants = self.format.colorants();
-        let polarity = Polarity::of(&self.format.space);
-        let pixel: Vec<f32> = (0..self.channels())
-            .map(|channel| {
-                if transparent {
-                    0.0
-                } else if channel >= colorants {
-                    1.0
-                } else if channel >= process {
-                    0.0
-                } else {
-                    match polarity {
-                        Some(polarity) => polarity.paper(),
-                        None if channel == 0 => 1.0,
-                        None => 0.5,
-                    }
-                }
-            })
-            .collect();
-        self.fill(&pixel);
+        let (pixel, channels) = background_pixel(&self.format, background);
+        self.fill(&pixel[..channels]);
     }
 
     /// Fills every pixel with the same samples, given as shares from 0 to 1.
@@ -432,10 +507,27 @@ impl Pixmap {
     /// Missing values count as 0. With alpha, colorants must already be multiplied by it.
     pub fn fill(&mut self, pixel: &[f32]) {
         fn run<S: Sample>(pixmap: &mut Pixmap, pixel: &[f32]) {
-            let samples: Vec<S> = (0..pixmap.channels())
-                .map(|c| S::from_unit(pixel.get(c).copied().unwrap_or(0.0)))
-                .collect();
-            pixmap.each_pixel(|pixel: &mut [S]| pixel.copy_from_slice(&samples));
+            let channels = pixmap.channels();
+            let mut samples = [S::default(); MAX_COLORANTS + 1];
+            for (c, slot) in samples[..channels].iter_mut().enumerate() {
+                *slot = S::from_unit(pixel.get(c).copied().unwrap_or(0.0));
+            }
+            let pattern = &samples[..channels];
+            let first = pattern[0];
+            if pattern[1..].iter().all(|&s| s == first) {
+                let row_len = pixmap.row_len();
+                if pixmap.stride == row_len {
+                    S::of_mut(&mut pixmap.samples).fill(first);
+                } else {
+                    for y in pixmap.area.y0..pixmap.area.y1 {
+                        if let Some(row) = pixmap.row_mut::<S>(y) {
+                            row.fill(first);
+                        }
+                    }
+                }
+                return;
+            }
+            pixmap.each_pixel(|pixel: &mut [S]| pixel.copy_from_slice(pattern));
         }
         match self.format.depth {
             Depth::Eight => run::<u8>(self, pixel),

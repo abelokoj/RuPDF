@@ -74,8 +74,9 @@ pub struct OpenOptions {
     pub svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
     /// Custom SVG filter rasterizer; `None` wires a `rupdf-render`-backed rasterizer.
     pub rasterizer: Option<Arc<dyn Rasterizer>>,
-    /// Opt-in flag permitting non-standard `/JXLDecode` PDF image streams (default `false`).
-    pub jxl_filter: bool,
+    /// Policy controlling opt-in decoding of non-standard `/JXLDecode` PDF image streams
+    /// (default [`JxlFilterPolicy::Disabled`]).
+    pub jxl_filter: JxlFilterPolicy,
 }
 
 impl OpenOptions {
@@ -141,10 +142,10 @@ impl OpenOptions {
         self
     }
 
-    /// Enables or disables opt-in decoding of non-standard `/JXLDecode` PDF image streams.
+    /// Sets the opt-in policy for decoding non-standard `/JXLDecode` PDF image streams.
     #[must_use]
-    pub const fn with_jxl_filter(mut self, allow: bool) -> Self {
-        self.jxl_filter = allow;
+    pub const fn with_jxl_filter(mut self, policy: JxlFilterPolicy) -> Self {
+        self.jxl_filter = policy;
         self
     }
 
@@ -233,14 +234,14 @@ fn default_cmaps() -> Arc<dyn CMapSource + Send + Sync> {
 pub(crate) fn build_pdf_document(
     file: PdfFile,
     loader_options: LoaderOptions,
-    jxl_filter: bool,
+    jxl_filter: JxlFilterPolicy,
 ) -> PdfDocument {
     let appearances = Arc::new(InteractiveAppearances::new(loader_options.clone()));
     let doc = PdfDocument::new(file, loader_options).with_appearance_builder(appearances);
-    if jxl_filter {
-        doc.with_jxl_filter(JxlFilterPolicy::Enabled)
-    } else {
+    if jxl_filter == JxlFilterPolicy::Disabled {
         doc
+    } else {
+        doc.with_jxl_filter(jxl_filter)
     }
 }
 

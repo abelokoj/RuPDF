@@ -1,5 +1,6 @@
 //! Results kept for reuse while drawing.
 
+use std::fmt;
 use std::sync::Arc;
 
 use rupdf_color::{ColorParams, ColorSpace, DefaultColorSpaces};
@@ -20,7 +21,7 @@ pub(crate) enum FontKey {
 }
 
 /// A glyph at a size and a position between pixels.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct GlyphKey {
     pub(crate) font: FontKey,
     pub(crate) glyph: u32,
@@ -70,6 +71,63 @@ pub(crate) struct Cell {
     pub(crate) pixmap: Pixmap,
     /// Keeps the address in the key from being used again.
     pub(crate) _defaults: Option<Arc<DefaultColorSpaces>>,
+}
+
+/// Number of slots in a device-local direct-mapped L1 glyph mask cache.
+const L1_GLYPH_SLOTS: usize = 256;
+
+/// Small non-locking per-device L1 cache of recently used glyph masks.
+#[derive(Default)]
+pub(crate) struct GlyphL1 {
+    slots: Vec<Option<(GlyphKey, Arc<GlyphMask>)>>,
+}
+
+impl fmt::Debug for GlyphL1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlyphL1")
+            .field("allocated", &!self.slots.is_empty())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GlyphL1 {
+    pub(crate) const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, key: &GlyphKey) -> Option<&GlyphMask> {
+        let entry = self.slots.get(l1_slot(key))?.as_ref()?;
+        if entry.0 == *key {
+            Some(&entry.1)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: GlyphKey, mask: Arc<GlyphMask>) {
+        if self.slots.is_empty() {
+            self.slots.resize_with(L1_GLYPH_SLOTS, || None);
+        }
+        self.slots[l1_slot(&key)] = Some((key, mask));
+    }
+}
+
+#[inline]
+fn l1_slot(key: &GlyphKey) -> usize {
+    let font_bits = match key.font {
+        FontKey::Font(id) => id,
+        FontKey::Program(addr) => addr as u64,
+    };
+    let mut h = font_bits.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(key.glyph).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ ((u64::from(key.phase.0) << 4) | u64::from(key.phase.1))
+            .wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ (u64::from(key.matrix[0]) ^ u64::from(key.matrix[3]).rotate_left(16));
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    (h as usize) & (L1_GLYPH_SLOTS - 1)
 }
 
 /// Caches shared by all threads that draw with the same options.

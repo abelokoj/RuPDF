@@ -7,12 +7,13 @@ use std::sync::{Arc, OnceLock};
 
 use miniz_oxide::inflate::decompress_to_vec;
 
-use crate::AssetSource;
+use crate::{AssetSource, Font};
 
 struct FontSlot {
     name: &'static str,
     compressed: &'static [u8],
     unpacked: OnceLock<Option<Arc<[u8]>>>,
+    parsed: OnceLock<Option<Font>>,
 }
 
 impl FontSlot {
@@ -21,6 +22,7 @@ impl FontSlot {
             name,
             compressed,
             unpacked: OnceLock::new(),
+            parsed: OnceLock::new(),
         }
     }
 
@@ -30,6 +32,15 @@ impl FontSlot {
                 decompress_to_vec(self.compressed)
                     .ok()
                     .map(Arc::<[u8]>::from)
+            })
+            .clone()
+    }
+
+    fn load_font(&self) -> Option<Font> {
+        self.parsed
+            .get_or_init(|| {
+                self.load()
+                    .and_then(|bytes| Font::from_bytes(bytes, 0).ok())
             })
             .clone()
     }
@@ -106,5 +117,12 @@ impl AssetSource for BundledAssets {
             .iter()
             .find(|slot| slot.name == name)
             .and_then(FontSlot::load)
+    }
+
+    fn load_font(&self, name: &str) -> Option<Font> {
+        STANDARD_14_SLOTS
+            .iter()
+            .find(|slot| slot.name == name)
+            .and_then(FontSlot::load_font)
     }
 }

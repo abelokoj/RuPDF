@@ -9,7 +9,7 @@ use rupdf_color::{ColorSpace, ComponentMask};
 use rupdf_core::IntRect;
 use rupdf_display::BlendMode;
 
-use crate::blend::Blender;
+use crate::blend::{Blender, Polarity};
 use crate::coverage::{Cover, Coverage, CoverageBuilder, scale};
 use crate::inks::{Inks, Link, Solid};
 use crate::pixmap::MAX_COLORANTS;
@@ -226,9 +226,37 @@ impl Layer {
     /// Paints one run.
     pub(crate) fn composite(&mut self, run: &Run<'_>, colors: Colors<'_>, mixing: Mixing) {
         match self.depth() {
-            Depth::Eight => self.composite_in::<u8>(run, colors, mixing),
+            Depth::Eight => self.composite_8(run, colors, mixing),
             Depth::Sixteen => self.composite_in::<u16>(run, colors, mixing),
         }
+    }
+
+    fn composite_8(&mut self, run: &Run<'_>, colors: Colors<'_>, mixing: Mixing) {
+        let colorants = self.inks.colorants();
+        let all = ComponentMask::first(colorants);
+        let writes_all = mixing.written.bits() & all.bits() == all.bits();
+        if mixing.mode == BlendMode::Normal && writes_all && !self.is_knockout {
+            let channels = self.pixmap.channels();
+            if let Some(pixels) = self.pixmap.part_mut::<u8>(run.y, run.x0, run.x1) {
+                paint_over_8(pixels, channels, run, colors);
+            }
+        } else if !self.is_knockout
+            && writes_all
+            && self.pixmap.channels() == colorants
+            && self.inks.polarity == Polarity::Additive
+            && self.inks.process() == colorants
+            && matches!(
+                mixing.mode,
+                BlendMode::Multiply | BlendMode::Screen | BlendMode::Darken | BlendMode::Lighten
+            )
+        {
+            if let Some(pixels) = self.pixmap.part_mut::<u8>(run.y, run.x0, run.x1) {
+                blend_opaque_8(pixels, colorants, run, colors, mixing.mode);
+            }
+        } else {
+            self.mix::<u8>(run, colors, mixing);
+        }
+        self.track(run, colors);
     }
 
     fn composite_in<S: Sample>(&mut self, run: &Run<'_>, colors: Colors<'_>, mixing: Mixing) {
@@ -264,11 +292,12 @@ impl Layer {
             return;
         };
         let mut below = [0.0_f32; MAX_COLORANTS + 1];
+        let mut straight = [0.0_f32; MAX_COLORANTS];
         let mut source = [0.0_f32; MAX_COLORANTS];
         let mut mixed = [0.0_f32; MAX_COLORANTS];
         if let Colors::Solid(solid) = colors {
-            for (value, unit) in source.iter_mut().zip(&solid.unit) {
-                *value = *unit;
+            for (value, &unit) in source[..colorants].iter_mut().zip(solid.unit()) {
+                *value = unit;
             }
         }
         for (index, pixel) in pixels.chunks_exact_mut(channels).enumerate() {
@@ -284,9 +313,15 @@ impl Layer {
             } else {
                 pixel
             };
-            below.fill(0.0);
-            for (value, sample) in below.iter_mut().zip(under) {
-                *value = sample.to_unit();
+            if under.len() >= channels {
+                for (value, sample) in below[..channels].iter_mut().zip(under) {
+                    *value = sample.to_unit();
+                }
+            } else {
+                below[..channels].fill(0.0);
+                for (value, sample) in below[..channels].iter_mut().zip(under) {
+                    *value = sample.to_unit();
+                }
             }
             // Only a page can be without alpha, and it is not a knockout group.
             let under_alpha = if channels > colorants {
@@ -308,8 +343,8 @@ impl Layer {
             } else {
                 0.0
             };
-            let mut straight = [0.0_f32; MAX_COLORANTS];
-            for (value, premultiplied) in straight[..colorants].iter_mut().zip(&below) {
+            for (value, &premultiplied) in straight[..colorants].iter_mut().zip(&below[..colorants])
+            {
                 *value = (premultiplied * scale).min(1.0);
             }
             blender.blend(
@@ -425,10 +460,24 @@ fn copy_opaque<S: Sample>(from: &Pixmap, to: &mut Pixmap) {
         let source = from.part::<S>(y, area.x0, area.x1);
         let target = to.part_mut::<S>(y, area.x0, area.x1);
         if let (Some(source), Some(target)) = (source, target) {
-            let pixels = source.chunks_exact(channels);
-            for (i, o) in pixels.zip(target.chunks_exact_mut(new_channels)) {
-                for (o, i) in o.iter_mut().zip(i.iter().chain([&S::MAX])) {
-                    *o = *i;
+            if channels == new_channels {
+                target.copy_from_slice(source);
+            } else if new_channels == channels + 1 {
+                for (i, o) in source
+                    .chunks_exact(channels)
+                    .zip(target.chunks_exact_mut(new_channels))
+                {
+                    o[..channels].copy_from_slice(i);
+                    o[channels] = S::MAX;
+                }
+            } else {
+                for (i, o) in source
+                    .chunks_exact(channels)
+                    .zip(target.chunks_exact_mut(new_channels))
+                {
+                    for (o, i) in o.iter_mut().zip(i.iter().chain([&S::MAX])) {
+                        *o = *i;
+                    }
                 }
             }
         }
@@ -458,25 +507,484 @@ fn strength<S: Sample>(
     }
 }
 
+/// Specialized 8-bit normal-mode compositing with unrolled 1/3/4-channel fast paths.
+fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Colors<'_>) {
+    match colors {
+        Colors::Solid(solid) => {
+            let color = solid.pixel_8();
+            let Some(&alpha) = color.last() else {
+                return;
+            };
+            if alpha == 0 {
+                return;
+            }
+            match (run.shape, run.opacity) {
+                (Cover::Uniform(shape), Cover::Uniform(opacity)) => {
+                    let level = scale(shape, opacity);
+                    if level == 0 {
+                        return;
+                    }
+                    let kept = 255 - alpha.mul(level);
+                    match channels {
+                        3 => {
+                            let (r, g, b) = (
+                                color[0].mul(level),
+                                color[1].mul(level),
+                                color[2].mul(level),
+                            );
+                            if kept == 0 {
+                                if r == g && g == b {
+                                    pixels.fill(r);
+                                } else {
+                                    for p in pixels.chunks_exact_mut(3) {
+                                        p[0] = r;
+                                        p[1] = g;
+                                        p[2] = b;
+                                    }
+                                }
+                            } else {
+                                for p in pixels.chunks_exact_mut(3) {
+                                    p[0] = r.saturating_add(p[0].mul(kept));
+                                    p[1] = g.saturating_add(p[1].mul(kept));
+                                    p[2] = b.saturating_add(p[2].mul(kept));
+                                }
+                            }
+                            return;
+                        }
+                        4 => {
+                            let [c0, c1, c2, c3] = [
+                                color[0].mul(level),
+                                color[1].mul(level),
+                                color[2].mul(level),
+                                color[3].mul(level),
+                            ];
+                            if kept == 0 {
+                                if c0 == c1 && c1 == c2 && c2 == c3 {
+                                    pixels.fill(c0);
+                                } else {
+                                    for p in pixels.chunks_exact_mut(4) {
+                                        p[0] = c0;
+                                        p[1] = c1;
+                                        p[2] = c2;
+                                        p[3] = c3;
+                                    }
+                                }
+                            } else {
+                                for p in pixels.chunks_exact_mut(4) {
+                                    p[0] = c0.saturating_add(p[0].mul(kept));
+                                    p[1] = c1.saturating_add(p[1].mul(kept));
+                                    p[2] = c2.saturating_add(p[2].mul(kept));
+                                    p[3] = c3.saturating_add(p[3].mul(kept));
+                                }
+                            }
+                            return;
+                        }
+                        1 => {
+                            let c0 = color[0].mul(level);
+                            if kept == 0 {
+                                pixels.fill(c0);
+                            } else {
+                                for p in pixels {
+                                    *p = c0.saturating_add(p.mul(kept));
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                    let mut scaled = [0_u8; MAX_COLORANTS + 1];
+                    for (dst, &sample) in scaled[..channels].iter_mut().zip(color) {
+                        *dst = sample.mul(level);
+                    }
+                    let scaled = &scaled[..channels];
+                    if kept == 0 {
+                        if scaled[1..].iter().all(|&s| s == scaled[0]) {
+                            pixels.fill(scaled[0]);
+                        } else {
+                            for pixel in pixels.chunks_exact_mut(channels) {
+                                pixel.copy_from_slice(scaled);
+                            }
+                        }
+                    } else {
+                        for pixel in pixels.chunks_exact_mut(channels) {
+                            for (below, &sample) in pixel.iter_mut().zip(scaled) {
+                                *below = sample.saturating_add(below.mul(kept));
+                            }
+                        }
+                    }
+                }
+                (Cover::Values(covs), Cover::Uniform(255)) => match channels {
+                    3 => {
+                        let (r, g, b) = (color[0], color[1], color[2]);
+                        if alpha == 255 {
+                            if r == 0 && g == 0 && b == 0 {
+                                for (p, &cov) in pixels.chunks_exact_mut(3).zip(covs) {
+                                    if cov == 0 {
+                                        continue;
+                                    }
+                                    if cov == 255 {
+                                        p[0] = 0;
+                                        p[1] = 0;
+                                        p[2] = 0;
+                                    } else {
+                                        let inv = 255 - cov;
+                                        p[0] = p[0].mul(inv);
+                                        p[1] = p[1].mul(inv);
+                                        p[2] = p[2].mul(inv);
+                                    }
+                                }
+                            } else {
+                                for (p, &cov) in pixels.chunks_exact_mut(3).zip(covs) {
+                                    if cov == 0 {
+                                        continue;
+                                    }
+                                    if cov == 255 {
+                                        p[0] = r;
+                                        p[1] = g;
+                                        p[2] = b;
+                                    } else {
+                                        let inv = 255 - cov;
+                                        p[0] = r.mul(cov).saturating_add(p[0].mul(inv));
+                                        p[1] = g.mul(cov).saturating_add(p[1].mul(inv));
+                                        p[2] = b.mul(cov).saturating_add(p[2].mul(inv));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (p, &cov) in pixels.chunks_exact_mut(3).zip(covs) {
+                                if cov == 0 {
+                                    continue;
+                                }
+                                let kept = 255 - alpha.mul(cov);
+                                p[0] = r.mul(cov).saturating_add(p[0].mul(kept));
+                                p[1] = g.mul(cov).saturating_add(p[1].mul(kept));
+                                p[2] = b.mul(cov).saturating_add(p[2].mul(kept));
+                            }
+                        }
+                    }
+                    4 => {
+                        let [c0, c1, c2, c3] = [color[0], color[1], color[2], color[3]];
+                        if alpha == 255 {
+                            for (p, &cov) in pixels.chunks_exact_mut(4).zip(covs) {
+                                if cov == 0 {
+                                    continue;
+                                }
+                                if cov == 255 {
+                                    p[0] = c0;
+                                    p[1] = c1;
+                                    p[2] = c2;
+                                    p[3] = c3;
+                                } else {
+                                    let inv = 255 - cov;
+                                    p[0] = c0.mul(cov).saturating_add(p[0].mul(inv));
+                                    p[1] = c1.mul(cov).saturating_add(p[1].mul(inv));
+                                    p[2] = c2.mul(cov).saturating_add(p[2].mul(inv));
+                                    p[3] = c3.mul(cov).saturating_add(p[3].mul(inv));
+                                }
+                            }
+                        } else {
+                            for (p, &cov) in pixels.chunks_exact_mut(4).zip(covs) {
+                                if cov == 0 {
+                                    continue;
+                                }
+                                let kept = 255 - alpha.mul(cov);
+                                p[0] = c0.mul(cov).saturating_add(p[0].mul(kept));
+                                p[1] = c1.mul(cov).saturating_add(p[1].mul(kept));
+                                p[2] = c2.mul(cov).saturating_add(p[2].mul(kept));
+                                p[3] = c3.mul(cov).saturating_add(p[3].mul(kept));
+                            }
+                        }
+                    }
+                    1 => {
+                        let c0 = color[0];
+                        if alpha == 255 {
+                            if c0 == 0 {
+                                for (p, &cov) in pixels.iter_mut().zip(covs) {
+                                    if cov == 255 {
+                                        *p = 0;
+                                    } else if cov != 0 {
+                                        *p = p.mul(255 - cov);
+                                    }
+                                }
+                            } else {
+                                for (p, &cov) in pixels.iter_mut().zip(covs) {
+                                    if cov == 255 {
+                                        *p = c0;
+                                    } else if cov != 0 {
+                                        *p = c0.mul(cov).saturating_add(p.mul(255 - cov));
+                                    }
+                                }
+                            }
+                        } else {
+                            for (p, &cov) in pixels.iter_mut().zip(covs) {
+                                if cov != 0 {
+                                    let kept = 255 - alpha.mul(cov);
+                                    *p = c0.mul(cov).saturating_add(p.mul(kept));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (index, pixel) in pixels.chunks_exact_mut(channels).enumerate() {
+                            over(pixel, color, alpha, run, index);
+                        }
+                    }
+                },
+                _ => {
+                    for (index, pixel) in pixels.chunks_exact_mut(channels).enumerate() {
+                        over(pixel, color, alpha, run, index);
+                    }
+                }
+            }
+        }
+        Colors::Pixels(buffer) => {
+            let src_all = u8::of(&buffer.samples);
+            let Some(size) = src_all
+                .len()
+                .checked_div(run.x1.abs_diff(run.x0) as usize)
+                .filter(|size| *size >= channels)
+            else {
+                return;
+            };
+            let sources = src_all.chunks_exact(size);
+            if run.shape == Cover::FULL && run.opacity == Cover::FULL {
+                match (channels, size) {
+                    (3, 4) => {
+                        for (p, src) in pixels.chunks_exact_mut(3).zip(sources) {
+                            let a = src[3];
+                            if a == 255 {
+                                p[0] = src[0];
+                                p[1] = src[1];
+                                p[2] = src[2];
+                            } else if a != 0 {
+                                let kept = 255 - a;
+                                p[0] = src[0].saturating_add(p[0].mul(kept));
+                                p[1] = src[1].saturating_add(p[1].mul(kept));
+                                p[2] = src[2].saturating_add(p[2].mul(kept));
+                            }
+                        }
+                        return;
+                    }
+                    (4, 4) => {
+                        for (p, src) in pixels.chunks_exact_mut(4).zip(sources) {
+                            let a = src[3];
+                            if a == 255 {
+                                p.copy_from_slice(src);
+                            } else if a != 0 {
+                                let kept = 255 - a;
+                                p[0] = src[0].saturating_add(p[0].mul(kept));
+                                p[1] = src[1].saturating_add(p[1].mul(kept));
+                                p[2] = src[2].saturating_add(p[2].mul(kept));
+                                p[3] = a.saturating_add(p[3].mul(kept));
+                            }
+                        }
+                        return;
+                    }
+                    (1, 2) => {
+                        for (p, src) in pixels.iter_mut().zip(sources) {
+                            let a = src[1];
+                            if a == 255 {
+                                *p = src[0];
+                            } else if a != 0 {
+                                *p = src[0].saturating_add(p.mul(255 - a));
+                            }
+                        }
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            for (index, (pixel, color)) in
+                pixels.chunks_exact_mut(channels).zip(sources).enumerate()
+            {
+                over(pixel, color, color[size - 1], run, index);
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_channel_8(mode: BlendMode, b: u8, s: u8) -> u8 {
+    match mode {
+        BlendMode::Multiply => b.mul(s),
+        BlendMode::Screen => b.invert().mul(s.invert()).invert(),
+        BlendMode::Darken => b.min(s),
+        BlendMode::Lighten => b.max(s),
+        _ => s,
+    }
+}
+
+/// 8-bit integer fast path for opaque additive RGB/Gray separable blend modes.
+fn blend_opaque_8(
+    pixels: &mut [u8],
+    channels: usize,
+    run: &Run<'_>,
+    colors: Colors<'_>,
+    mode: BlendMode,
+) {
+    match colors {
+        Colors::Solid(solid) => {
+            let src_alpha = u8::from_unit(solid.alpha);
+            if src_alpha == 0 {
+                return;
+            }
+            let mut src = [0_u8; MAX_COLORANTS];
+            for (dst, &value) in src[..channels].iter_mut().zip(solid.unit()) {
+                *dst = u8::from_unit(value);
+            }
+            if let (Cover::Uniform(shape), Cover::Uniform(opacity)) = (run.shape, run.opacity) {
+                let level = src_alpha.mul(scale(shape, opacity));
+                if level == 0 {
+                    return;
+                }
+                if level == 255 {
+                    match channels {
+                        3 => {
+                            let (sr, sg, sb) = (src[0], src[1], src[2]);
+                            for p in pixels.chunks_exact_mut(3) {
+                                p[0] = blend_channel_8(mode, p[0], sr);
+                                p[1] = blend_channel_8(mode, p[1], sg);
+                                p[2] = blend_channel_8(mode, p[2], sb);
+                            }
+                        }
+                        1 => {
+                            let sg = src[0];
+                            for p in pixels {
+                                *p = blend_channel_8(mode, *p, sg);
+                            }
+                        }
+                        _ => {
+                            for p in pixels.chunks_exact_mut(channels) {
+                                for (dst, &s) in p.iter_mut().zip(&src[..channels]) {
+                                    *dst = blend_channel_8(mode, *dst, s);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let inv = 255 - level;
+                    match channels {
+                        3 => {
+                            let (sr, sg, sb) = (src[0], src[1], src[2]);
+                            for p in pixels.chunks_exact_mut(3) {
+                                p[0] = blend_channel_8(mode, p[0], sr)
+                                    .mul(level)
+                                    .saturating_add(p[0].mul(inv));
+                                p[1] = blend_channel_8(mode, p[1], sg)
+                                    .mul(level)
+                                    .saturating_add(p[1].mul(inv));
+                                p[2] = blend_channel_8(mode, p[2], sb)
+                                    .mul(level)
+                                    .saturating_add(p[2].mul(inv));
+                            }
+                        }
+                        1 => {
+                            let sg = src[0];
+                            for p in pixels {
+                                *p = blend_channel_8(mode, *p, sg)
+                                    .mul(level)
+                                    .saturating_add(p.mul(inv));
+                            }
+                        }
+                        _ => {
+                            for p in pixels.chunks_exact_mut(channels) {
+                                for (dst, &s) in p.iter_mut().zip(&src[..channels]) {
+                                    *dst = blend_channel_8(mode, *dst, s)
+                                        .mul(level)
+                                        .saturating_add(dst.mul(inv));
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            for (index, p) in pixels.chunks_exact_mut(channels).enumerate() {
+                let level = src_alpha.mul(scale(run.shape.at(index), run.opacity.at(index)));
+                if level == 0 {
+                    continue;
+                }
+                if level == 255 {
+                    for (dst, &s) in p.iter_mut().zip(&src[..channels]) {
+                        *dst = blend_channel_8(mode, *dst, s);
+                    }
+                } else {
+                    let inv = 255 - level;
+                    for (dst, &s) in p.iter_mut().zip(&src[..channels]) {
+                        *dst = blend_channel_8(mode, *dst, s)
+                            .mul(level)
+                            .saturating_add(dst.mul(inv));
+                    }
+                }
+            }
+        }
+        Colors::Pixels(buffer) => {
+            let src_all = u8::of(&buffer.samples);
+            let size = channels + 1;
+            for (index, (p, from)) in pixels
+                .chunks_exact_mut(channels)
+                .zip(src_all.chunks_exact(size))
+                .enumerate()
+            {
+                let src_a = from[channels];
+                if src_a == 0 {
+                    continue;
+                }
+                let level = src_a.mul(scale(run.shape.at(index), run.opacity.at(index)));
+                if level == 0 {
+                    continue;
+                }
+                if level == 255 {
+                    for (dst, &raw) in p.iter_mut().zip(&from[..channels]) {
+                        *dst = blend_channel_8(mode, *dst, raw);
+                    }
+                } else {
+                    let inv = 255 - level;
+                    for (dst, &raw) in p.iter_mut().zip(&from[..channels]) {
+                        let straight = if src_a == 255 {
+                            raw
+                        } else if raw >= src_a {
+                            255
+                        } else {
+                            ((u32::from(raw) * 255 + u32::from(src_a / 2)) / u32::from(src_a)) as u8
+                        };
+                        *dst = blend_channel_8(mode, *dst, straight)
+                            .mul(level)
+                            .saturating_add(dst.mul(inv));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Paints all colorants with the normal blend mode.
 fn paint_over<S: Sample>(pixels: &mut [S], channels: usize, run: &Run<'_>, colors: Colors<'_>) {
     match colors {
         Colors::Solid(solid) => {
-            let color = S::of(&solid.pixel);
+            let color = S::of_solid(solid);
             let Some(&alpha) = color.last() else {
                 return;
             };
             if let (Cover::Uniform(shape), Cover::Uniform(opacity)) = (run.shape, run.opacity) {
                 let level = S::from_u8(scale(shape, opacity));
-                let color: Vec<S> = color.iter().map(|sample| sample.mul(level)).collect();
+                let mut scaled = [S::default(); MAX_COLORANTS + 1];
+                for (dst, sample) in scaled[..channels].iter_mut().zip(color) {
+                    *dst = sample.mul(level);
+                }
+                let scaled = &scaled[..channels];
                 let kept = alpha.mul(level).invert();
                 if kept == S::default() {
-                    for pixel in pixels.chunks_exact_mut(channels) {
-                        pixel.copy_from_slice(&color[..channels]);
+                    if scaled[1..].iter().all(|&s| s == scaled[0]) {
+                        pixels.fill(scaled[0]);
+                    } else {
+                        for pixel in pixels.chunks_exact_mut(channels) {
+                            pixel.copy_from_slice(scaled);
+                        }
                     }
                 } else {
                     for pixel in pixels.chunks_exact_mut(channels) {
-                        for (below, sample) in pixel.iter_mut().zip(&color) {
+                        for (below, sample) in pixel.iter_mut().zip(scaled) {
                             *below = sample.add(below.mul(kept));
                         }
                     }
@@ -684,7 +1192,7 @@ mod tests {
     }
 
     fn solid(level: f32, alpha: f32) -> Solid {
-        Solid::new(vec![level], alpha, ComponentMask::first(1), Depth::Eight)
+        Solid::new(&[level], alpha, ComponentMask::first(1), Depth::Eight)
     }
 
     fn mixing(mode: BlendMode) -> Mixing {

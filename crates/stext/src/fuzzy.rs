@@ -178,12 +178,19 @@ pub fn search_fuzzy(
     spans.sort_unstable();
     spans.dedup();
 
+    let limit = max_dist + 1e-4;
+    let mut scratch = DamerauScratch::default();
     let mut raw_hits: Vec<CandidateHit> = Vec::new();
     for (c_start, c_end) in spans {
         let slice = &hay_chars[c_start..c_end];
-        let dist =
-            weighted_damerau_levenshtein(&needle_chars, slice, options.ocr_confusion_weights);
-        if dist > max_dist + 1e-4 {
+        let dist = weighted_damerau_levenshtein_bounded(
+            &needle_chars,
+            slice,
+            options.ocr_confusion_weights,
+            limit,
+            &mut scratch,
+        );
+        if dist > limit {
             continue;
         }
         let denom = n_len.max(slice.len()).max(1) as f32;
@@ -277,10 +284,33 @@ fn extract_token_spans(chars: &[char]) -> Vec<(usize, usize)> {
     tokens
 }
 
+/// Reusable 3-row rolling scratch buffer for `Damerau-Levenshtein` DP.
+#[derive(Default)]
+struct DamerauScratch {
+    prev2: Vec<f32>,
+    prev1: Vec<f32>,
+    curr: Vec<f32>,
+}
+
 /// Computes weighted `Damerau-Levenshtein` distance between `a` and `b`, including adjacent
 /// transpositions and optional `OCR` single-character and digraph confusion discounts.
+#[cfg(test)]
 #[must_use]
 fn weighted_damerau_levenshtein(a: &[char], b: &[char], ocr: OcrConfusionWeights) -> f32 {
+    let mut scratch = DamerauScratch::default();
+    weighted_damerau_levenshtein_bounded(a, b, ocr, f32::INFINITY, &mut scratch)
+}
+
+/// Computes weighted `Damerau-Levenshtein` distance using a 3-row rolling buffer with diagonal
+/// banding and early row-minimum bailout when the distance must exceed `limit`.
+#[must_use]
+fn weighted_damerau_levenshtein_bounded(
+    a: &[char],
+    b: &[char],
+    ocr: OcrConfusionWeights,
+    limit: f32,
+    scratch: &mut DamerauScratch,
+) -> f32 {
     let m = a.len();
     let n = b.len();
     if m == 0 {
@@ -290,50 +320,83 @@ fn weighted_damerau_levenshtein(a: &[char], b: &[char], ocr: OcrConfusionWeights
         return m as f32;
     }
 
-    let cols = n + 1;
-    let mut dp = vec![0.0_f32; (m + 1) * cols];
-    for i in 0..=m {
-        dp[i * cols] = i as f32;
-    }
-    for (j, slot) in dp.iter_mut().enumerate().take(n + 1) {
-        *slot = j as f32;
-    }
+    let min_step = if ocr == OcrConfusionWeights::Enabled {
+        0.30_f32
+    } else {
+        1.0_f32
+    };
+    let band = if limit.is_finite() {
+        if (m.abs_diff(n) as f32) * min_step > limit {
+            return f32::INFINITY;
+        }
+        ((limit / min_step).ceil() as usize).saturating_add(1)
+    } else {
+        m.max(n)
+    };
 
+    let cols = n + 1;
+    scratch.prev2.clear();
+    scratch.prev2.resize(cols, f32::INFINITY);
+    scratch.prev1.clear();
+    scratch.prev1.reserve(cols);
+    for j in 0..cols {
+        scratch.prev1.push(j as f32);
+    }
+    scratch.curr.clear();
+    scratch.curr.resize(cols, f32::INFINITY);
+
+    let mut prev1_min = 0.0_f32;
     for i in 1..=m {
+        scratch.curr.fill(f32::INFINITY);
+        scratch.curr[0] = i as f32;
+        let mut curr_min = scratch.curr[0];
         let ca = a[i - 1];
-        for j in 1..=n {
+        let j_start = i.saturating_sub(band).max(1);
+        let j_end = i.saturating_add(band).min(n);
+
+        for j in j_start..=j_end {
             let cb = b[j - 1];
             let sub = substitution_cost(ca, cb, ocr);
-            let del = dp[(i - 1) * cols + j] + 1.0;
-            let ins = dp[i * cols + (j - 1)] + 1.0;
-            let rep = dp[(i - 1) * cols + (j - 1)] + sub;
+            let del = scratch.prev1[j] + 1.0;
+            let ins = scratch.curr[j - 1] + 1.0;
+            let rep = scratch.prev1[j - 1] + sub;
             let mut best = del.min(ins).min(rep);
 
             // Adjacent transposition (Damerau).
-            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                let trans = dp[(i - 2) * cols + (j - 2)] + 1.0;
+            if i > 1 && j > 1 && ca == b[j - 2] && a[i - 2] == cb {
+                let trans = scratch.prev2[j - 2] + 1.0;
                 best = best.min(trans);
             }
 
             // OCR 2-to-1 and 1-to-2 digraph confusions (`rn` <-> `m`, `cl` <-> `d`, etc.).
             if ocr == OcrConfusionWeights::Enabled {
                 if i > 1
-                    && let Some(cost) = digraph_confusion_cost(a[i - 2], a[i - 1], cb)
+                    && let Some(cost) = digraph_confusion_cost(a[i - 2], ca, cb)
                 {
-                    best = best.min(dp[(i - 2) * cols + (j - 1)] + cost);
+                    best = best.min(scratch.prev2[j - 1] + cost);
                 }
                 if j > 1
-                    && let Some(cost) = digraph_confusion_cost(b[j - 2], b[j - 1], ca)
+                    && let Some(cost) = digraph_confusion_cost(b[j - 2], cb, ca)
                 {
-                    best = best.min(dp[(i - 1) * cols + (j - 2)] + cost);
+                    best = best.min(scratch.prev1[j - 2] + cost);
                 }
             }
 
-            dp[i * cols + j] = best;
+            scratch.curr[j] = best;
+            if best < curr_min {
+                curr_min = best;
+            }
         }
+
+        if curr_min > limit && prev1_min > limit {
+            return f32::INFINITY;
+        }
+        std::mem::swap(&mut scratch.prev2, &mut scratch.prev1);
+        std::mem::swap(&mut scratch.prev1, &mut scratch.curr);
+        prev1_min = curr_min;
     }
 
-    dp[m * cols + n]
+    scratch.prev1[n]
 }
 
 fn substitution_cost(a: char, b: char, ocr: OcrConfusionWeights) -> f32 {

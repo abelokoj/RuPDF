@@ -117,6 +117,39 @@ impl PdfFont {
             Some(character)
         })
     }
+
+    /// Calls `visit` with each decoded character of `text`, borrowing cached [`CharCode`] entries
+    /// directly and holding at most one read lock per string for composite fonts.
+    ///
+    /// `visit` must not call back into methods on the same [`PdfFont`] that acquire a write lock.
+    pub fn for_each_code(&self, text: &[u8], mut visit: impl FnMut(&CharCode)) {
+        match &self.kind {
+            FontKind::Simple { codes, .. } | FontKind::Type3 { codes, .. } => {
+                for &byte in text {
+                    let Some(character) = codes.get(usize::from(byte)) else {
+                        break;
+                    };
+                    visit(character);
+                }
+            }
+            FontKind::LegacyCjkSimple {
+                font,
+                encoding,
+                ascii,
+                cjk_width,
+            } => {
+                let mut rest = text;
+                while let Some(character) =
+                    decode_legacy_cjk_next(rest, font.as_ref(), *encoding, ascii, *cjk_width)
+                {
+                    let step = character.len.max(1);
+                    visit(&character);
+                    rest = rest.get(step..).unwrap_or_default();
+                }
+            }
+            FontKind::Composite(font) => font.for_each_code(text, visit),
+        }
+    }
 }
 
 /// One character of a string: what to draw, how far to move, and what it says.

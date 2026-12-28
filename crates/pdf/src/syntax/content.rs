@@ -31,6 +31,20 @@ pub enum ContentItem<'a> {
     },
 }
 
+/// One step of a content stream when reusing a caller-owned operand buffer.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ContentStep<'a> {
+    /// An operator whose operands were placed in the caller's buffer.
+    Operation(&'a [u8]),
+    /// An inline image: everything from `BI` to `EI`.
+    InlineImage {
+        /// The image dictionary, with abbreviated keys, filters, and color spaces written out.
+        dict: Dict,
+        /// The encoded image data.
+        data: &'a [u8],
+    },
+}
+
 /// Iterates over the operations of a decoded content stream, skipping what makes no sense.
 #[derive(Debug, Clone)]
 pub struct ContentParser<'a> {
@@ -52,6 +66,32 @@ impl<'a> ContentParser<'a> {
     #[must_use]
     pub const fn position(&self) -> usize {
         self.parser.position()
+    }
+
+    /// Reads the next operation, reusing `operands` across calls to avoid per-operator allocations.
+    pub(crate) fn next_into(&mut self, operands: &mut Vec<Object>) -> Option<ContentStep<'a>> {
+        operands.clear();
+        loop {
+            match self.parser.item() {
+                Item::Value(value) => {
+                    if operands.len() == MAX_OPERANDS {
+                        // The operator uses the operands nearest to it.
+                        operands.drain(..MAX_OPERANDS / 2);
+                    }
+                    operands.push(value);
+                }
+                Item::Keyword(b"BI") => {
+                    operands.clear();
+                    let ContentItem::InlineImage { dict, data } = self.inline_image() else {
+                        unreachable!();
+                    };
+                    return Some(ContentStep::InlineImage { dict, data });
+                }
+                Item::Keyword(operator) => return Some(ContentStep::Operation(operator)),
+                Item::ArrayClose | Item::DictClose => {}
+                Item::Eof => return None,
+            }
+        }
     }
 
     fn inline_image(&mut self) -> ContentItem<'a> {

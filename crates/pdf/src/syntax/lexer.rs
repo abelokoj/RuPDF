@@ -201,6 +201,14 @@ impl<'a> Lexer<'a> {
         if let Some(value) = parse_int(text) {
             return Token::Int(value);
         }
+        if let Some(value) = parse_decimal_fast(text) {
+            return Token::Real(match self.number_text {
+                NumberText::Keep => {
+                    Real::with_text(value, std::str::from_utf8(text).unwrap_or_default())
+                }
+                NumberText::Drop => Real::new(value),
+            });
+        }
         if is_decimal(text) {
             let text = std::str::from_utf8(text).unwrap_or_default();
             // Rust reads "4." and ".5", and a decimal without an exponent never fails.
@@ -325,6 +333,18 @@ struct ScannedString {
 
 /// Reads a string in parentheses, starting just past the opening one.
 fn scan_literal(data: &[u8], start: usize) -> ScannedString {
+    let rest = data.get(start..).unwrap_or_default();
+    if let Some(special) = rest
+        .iter()
+        .position(|&b| matches!(b, b')' | b'(' | b'\\' | b'\r'))
+        && rest[special] == b')'
+    {
+        return ScannedString {
+            bytes: rest[..special].to_vec(),
+            end: start + special + 1,
+            closed: true,
+        };
+    }
     let mut bytes = Vec::new();
     let mut at = start;
     let mut depth = 1usize;
@@ -420,6 +440,56 @@ fn parse_int(text: &[u8]) -> Option<i64> {
             scaled.checked_add(digit)
         }
     })
+}
+
+/// Exact powers of ten for fast IEEE-754 decimal scaling (up to 15 fractional digits).
+const POW10: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
+/// Fast-path parser for standard PDF decimal literals with at most 15 significant digits and at
+/// most 15 fractional digits, returning exact IEEE-754 results without `str::parse`.
+fn parse_decimal_fast(text: &[u8]) -> Option<f64> {
+    let (negative, unsigned) = match text {
+        [b'-', rest @ ..] => (true, rest),
+        [b'+', rest @ ..] => (false, rest),
+        _ => (false, text),
+    };
+    let mut digits = 0_u64;
+    let mut sig_digits = 0_usize;
+    let mut total_digits = 0_usize;
+    let mut frac_digits = 0_usize;
+    let mut seen_dot = false;
+    for &byte in unsigned {
+        match byte {
+            b'0'..=b'9' => {
+                total_digits += 1;
+                if seen_dot {
+                    frac_digits += 1;
+                }
+                if digits != 0 || byte != b'0' {
+                    sig_digits += 1;
+                    if sig_digits > 15 {
+                        return None;
+                    }
+                    digits = digits * 10 + u64::from(byte - b'0');
+                }
+            }
+            b'.' if !seen_dot => seen_dot = true,
+            _ => return None,
+        }
+    }
+    if total_digits == 0 {
+        return None;
+    }
+    let value = if digits == 0 {
+        0.0
+    } else if frac_digits < POW10.len() {
+        digits as f64 / POW10[frac_digits]
+    } else {
+        return None;
+    };
+    Some(if negative { -value } else { value })
 }
 
 /// Returns whether `text` is a real number as the standard writes it.

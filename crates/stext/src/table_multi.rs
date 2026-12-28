@@ -93,6 +93,15 @@ impl ScoredTable {
 /// `[0.0, 1.0]`.
 #[must_use]
 pub fn score_table(table: &Table, page: &TextPage) -> TableQualityScore {
+    let rules = collect_page_rules(page);
+    score_table_with_rules(table, page, &rules)
+}
+
+fn score_table_with_rules(
+    table: &Table,
+    page: &TextPage,
+    rules: &(Vec<AxisRule>, Vec<AxisRule>),
+) -> TableQualityScore {
     let rows = table.rows();
     let cols = table.columns();
     if rows == 0 || cols == 0 {
@@ -158,7 +167,7 @@ pub fn score_table(table: &Table, page: &TextPage) -> TableQualityScore {
     };
 
     // 3. Ruling support: corroborate row/column edges with VectorBlock rules on the page.
-    let (h_rules, v_rules) = collect_page_rules(page);
+    let (h_rules, v_rules) = rules;
     let total_edges = table.row_edges.len() + table.column_edges.len();
     let table_box = table_bbox(table);
     let mut matched_edges = 0_usize;
@@ -234,17 +243,28 @@ pub fn score_table(table: &Table, page: &TextPage) -> TableQualityScore {
 /// [`TableQualityScore`].
 #[must_use]
 pub fn detect_tables_with_strategy(page: &TextPage, strategy: TableStrategy) -> Vec<ScoredTable> {
+    let rules = collect_page_rules(page);
     match strategy {
-        TableStrategy::Lattice => detect_lattice(page),
-        TableStrategy::Stream => detect_stream(page),
-        TableStrategy::Grid => detect_grid(page),
-        TableStrategy::Hybrid => detect_hybrid(page),
+        TableStrategy::Lattice => detect_lattice(page, &rules),
+        TableStrategy::Stream => {
+            let fragments = collect_text_fragments(page);
+            detect_stream(page, &rules, &fragments)
+        }
+        TableStrategy::Grid => {
+            let fragments = collect_text_fragments(page);
+            detect_grid(page, &rules, &fragments)
+        }
+        TableStrategy::Hybrid => {
+            let fragments = collect_text_fragments(page);
+            detect_hybrid(page, &rules, &fragments)
+        }
         TableStrategy::Auto => {
+            let fragments = collect_text_fragments(page);
             let mut candidates = Vec::new();
-            candidates.extend(detect_lattice(page));
-            candidates.extend(detect_hybrid(page));
-            candidates.extend(detect_stream(page));
-            candidates.extend(detect_grid(page));
+            candidates.extend(detect_lattice(page, &rules));
+            candidates.extend(detect_hybrid(page, &rules, &fragments));
+            candidates.extend(detect_stream(page, &rules, &fragments));
+            candidates.extend(detect_grid(page, &rules, &fragments));
 
             // Sort best score first; prefer Lattice > Hybrid > Stream > Grid on ties.
             candidates.sort_by(|a, b| {
@@ -294,20 +314,20 @@ const fn strategy_priority(strategy: TableStrategy) -> u8 {
 }
 
 /// Strategy 1: Lattice -- ruled tables from existing ruled grids or `VectorBlock` rule grids.
-fn detect_lattice(page: &TextPage) -> Vec<ScoredTable> {
+fn detect_lattice(page: &TextPage, rules: &(Vec<AxisRule>, Vec<AxisRule>)) -> Vec<ScoredTable> {
     let mut out = Vec::new();
 
     for table in page.tables() {
         if table.kind == TableKind::Ruled {
             out.push(ScoredTable {
-                score: score_table(table, page),
+                score: score_table_with_rules(table, page, rules),
                 table: table.clone(),
                 strategy: TableStrategy::Lattice,
             });
         }
     }
 
-    let (h_rules, v_rules) = collect_page_rules(page);
+    let (h_rules, v_rules) = rules;
     if h_rules.len() >= 2 && v_rules.len() >= 2 {
         let mut ys: Vec<f32> = h_rules.iter().map(|r| r.at).collect();
         let mut xs: Vec<f32> = v_rules.iter().map(|r| r.at).collect();
@@ -316,7 +336,7 @@ fn detect_lattice(page: &TextPage) -> Vec<ScoredTable> {
         if ys.len() >= 3 && xs.len() >= 3 {
             let table = build_table_from_edges(page, xs, ys, TableKind::Ruled);
             if table_nonempty_cells(&table, page) >= 2 && !already_covered(&out, &table) {
-                let score = score_table(&table, page);
+                let score = score_table_with_rules(&table, page, rules);
                 out.push(ScoredTable {
                     table,
                     strategy: TableStrategy::Lattice,
@@ -330,24 +350,27 @@ fn detect_lattice(page: &TextPage) -> Vec<ScoredTable> {
 }
 
 /// Strategy 2: Stream -- borderless column clustering from text-line / word whitespace gaps.
-fn detect_stream(page: &TextPage) -> Vec<ScoredTable> {
+fn detect_stream(
+    page: &TextPage,
+    rules: &(Vec<AxisRule>, Vec<AxisRule>),
+    fragments: &[TextFragment],
+) -> Vec<ScoredTable> {
     let mut out = Vec::new();
 
     for table in page.tables() {
         if table.kind == TableKind::Unruled {
             out.push(ScoredTable {
-                score: score_table(table, page),
+                score: score_table_with_rules(table, page, rules),
                 table: table.clone(),
                 strategy: TableStrategy::Stream,
             });
         }
     }
 
-    let fragments = collect_text_fragments(page);
-    if let Some(table) = cluster_stream_fragments(page, &fragments, TableKind::Unruled)
+    if let Some(table) = cluster_stream_fragments(page, fragments, TableKind::Unruled)
         && !already_covered(&out, &table)
     {
-        let score = score_table(&table, page);
+        let score = score_table_with_rules(&table, page, rules);
         out.push(ScoredTable {
             table,
             strategy: TableStrategy::Stream,
@@ -359,14 +382,17 @@ fn detect_stream(page: &TextPage) -> Vec<ScoredTable> {
 }
 
 /// Strategy 3: Grid -- regular Cartesian projection splitting using wide inter-column gaps.
-fn detect_grid(page: &TextPage) -> Vec<ScoredTable> {
+fn detect_grid(
+    page: &TextPage,
+    rules: &(Vec<AxisRule>, Vec<AxisRule>),
+    fragments: &[TextFragment],
+) -> Vec<ScoredTable> {
     let mut out = Vec::new();
-    let fragments = collect_text_fragments(page);
     if fragments.len() < 4 {
         return out;
     }
 
-    let rows = group_fragments_into_rows(&fragments);
+    let rows = group_fragments_into_rows(fragments);
     let multi_col_rows: Vec<&Vec<TextFragment>> =
         rows.iter().filter(|row| row.len() >= 2).collect();
     if multi_col_rows.len() < 2 {
@@ -417,7 +443,7 @@ fn detect_grid(page: &TextPage) -> Vec<ScoredTable> {
 
     let table = build_table_from_edges(page, col_edges, row_edges, TableKind::Unruled);
     if table_nonempty_cells(&table, page) >= 4 {
-        let score = score_table(&table, page);
+        let score = score_table_with_rules(&table, page, rules);
         out.push(ScoredTable {
             table,
             strategy: TableStrategy::Grid,
@@ -428,20 +454,24 @@ fn detect_grid(page: &TextPage) -> Vec<ScoredTable> {
 }
 
 /// Strategy 4: Hybrid -- combines horizontal/vertical rules with whitespace column alignment.
-fn detect_hybrid(page: &TextPage) -> Vec<ScoredTable> {
+fn detect_hybrid(
+    page: &TextPage,
+    rules: &(Vec<AxisRule>, Vec<AxisRule>),
+    fragments: &[TextFragment],
+) -> Vec<ScoredTable> {
     let mut out = Vec::new();
 
     for table in page.tables() {
         if table.kind == TableKind::PartlyRuled {
             out.push(ScoredTable {
-                score: score_table(table, page),
+                score: score_table_with_rules(table, page, rules),
                 table: table.clone(),
                 strategy: TableStrategy::Hybrid,
             });
         }
     }
 
-    let (h_rules, _) = collect_page_rules(page);
+    let (h_rules, _) = rules;
     if h_rules.len() >= 2 {
         let y_min = h_rules.iter().map(|r| r.at).fold(f32::INFINITY, f32::min);
         let y_max = h_rules
@@ -454,14 +484,15 @@ fn detect_hybrid(page: &TextPage) -> Vec<ScoredTable> {
             .map(|r| r.to)
             .fold(f32::NEG_INFINITY, f32::max);
         let region = Rect::new(x_min - 4.0, y_min - 16.0, x_max + 4.0, y_max + 16.0);
-        let inside: Vec<TextFragment> = collect_text_fragments(page)
-            .into_iter()
+        let inside: Vec<TextFragment> = fragments
+            .iter()
             .filter(|f| touches(f.bbox, region))
+            .cloned()
             .collect();
         if let Some(table) = cluster_stream_fragments(page, &inside, TableKind::PartlyRuled)
             && !already_covered(&out, &table)
         {
-            let score = score_table(&table, page);
+            let score = score_table_with_rules(&table, page, rules);
             out.push(ScoredTable {
                 table,
                 strategy: TableStrategy::Hybrid,
@@ -663,8 +694,60 @@ fn build_table_from_edges(
         column_edges.last().copied().unwrap_or(0.0),
         row_edges.last().copied().unwrap_or(0.0),
     );
-    let mut cells = Vec::with_capacity(rows * cols);
+    let mut cell_lines: Vec<Vec<u32>> = vec![Vec::new(); rows * cols];
 
+    if rows > 0 && cols > 0 {
+        for (line_idx, line) in page.lines().iter().enumerate() {
+            if line.bbox.y1 < outer.y0 - 1.0
+                || line.bbox.y0 > outer.y1 + 1.0
+                || line.bbox.x1 < outer.x0 - 1.0
+                || line.bbox.x0 > outer.x1 + 1.0
+            {
+                continue;
+            }
+            let idx_u32 = line_idx as u32;
+            for ch in page.line_chars(line) {
+                if ch.c.is_whitespace() {
+                    continue;
+                }
+                let cb = ch.quad.bounds();
+                let cx = f32::midpoint(cb.x0, cb.x1);
+                let cy = f32::midpoint(cb.y0, cb.y1);
+                if cx < outer.x0 - 1.0
+                    || cx > outer.x1 + 1.0
+                    || cy < outer.y0 - 1.0
+                    || cy > outer.y1 + 1.0
+                {
+                    continue;
+                }
+                let r = row_edges
+                    .partition_point(|&e| e <= cy)
+                    .saturating_sub(1)
+                    .min(rows - 1);
+                let c = column_edges
+                    .partition_point(|&e| e <= cx)
+                    .saturating_sub(1)
+                    .min(cols - 1);
+                let cell_box = Rect::new(
+                    column_edges[c],
+                    row_edges[r],
+                    column_edges[c + 1],
+                    row_edges[r + 1],
+                );
+                if line.bbox.y1 >= cell_box.y0 - 1.0
+                    && line.bbox.y0 <= cell_box.y1 + 1.0
+                    && char_center_in_cell(ch, cell_box, outer)
+                {
+                    let slot = &mut cell_lines[r * cols + c];
+                    if slot.last().copied() != Some(idx_u32) {
+                        slot.push(idx_u32);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cells = Vec::with_capacity(rows * cols);
     for r in 0..rows {
         let y0 = row_edges[r];
         let y1 = row_edges[r + 1];
@@ -672,25 +755,10 @@ fn build_table_from_edges(
             let x0 = column_edges[c];
             let x1 = column_edges[c + 1];
             let cell_box = Rect::new(x0, y0, x1, y1);
-
-            let mut matched_lines: Vec<u32> = Vec::new();
-            for (line_idx, line) in page.lines().iter().enumerate() {
-                // Match lines overlapping this row whose non-whitespace character centers fall
-                // strictly within this cell's non-overlapping bounds. Callers reading cell text
-                // via `ScoredTable::cell_text` / `ScoredTable::rows_text` clip multi-column lines
-                // to the same cell bounds.
-                if line.bbox.y1 >= y0 - 1.0 && line.bbox.y0 <= y1 + 1.0 {
-                    let has_char_in_cell = page.line_chars(line).iter().any(|ch| {
-                        !ch.c.is_whitespace() && char_center_in_cell(ch, cell_box, outer)
-                    });
-                    if has_char_in_cell {
-                        matched_lines.push(line_idx as u32);
-                    }
-                }
-            }
+            let matched_lines = &cell_lines[r * cols + c];
 
             let mut blocks = Vec::new();
-            for run in contiguous_u32_runs(&matched_lines) {
+            for run in contiguous_u32_runs(matched_lines) {
                 blocks.push(Block {
                     bbox: cell_box,
                     content: BlockContent::Text(TextBlock {
@@ -954,15 +1022,20 @@ pub fn detect_running_headers_footers(
         let mut seen_footer = BTreeSet::new();
 
         for line in page.lines() {
+            let in_header = line.bbox.y1 <= header_limit;
+            let in_footer = !in_header && line.bbox.y0 >= footer_limit;
+            if !in_header && !in_footer {
+                continue;
+            }
             let norm = normalize_margin_line(&page.line_text(line));
             if norm.is_empty() {
                 continue;
             }
-            if line.bbox.y1 <= header_limit && seen_header.insert(norm.clone()) {
+            if in_header && seen_header.insert(norm.clone()) {
                 let entry = header_counts.entry(norm).or_insert((0, bounds.y0));
                 entry.0 += 1;
                 entry.1 = entry.1.max(line.bbox.y1);
-            } else if line.bbox.y0 >= footer_limit && seen_footer.insert(norm.clone()) {
+            } else if in_footer && seen_footer.insert(norm.clone()) {
                 let entry = footer_counts.entry(norm).or_insert((0, bounds.y1));
                 entry.0 += 1;
                 entry.1 = entry.1.min(line.bbox.y0);
@@ -1025,15 +1098,17 @@ pub fn strip_running_headers_footers(page: &TextPage, margins: &RunningMargins) 
             keep_line[idx] = false;
             continue;
         }
-        let norm = normalize_margin_line(&page.line_text(line));
-        let is_header = !header_set.is_empty()
-            && line.bbox.y1 <= margins.header_y_cutoff + 2.0
-            && header_set.contains(norm.as_str());
-        let is_footer = !footer_set.is_empty()
+        let may_be_header = !header_set.is_empty() && line.bbox.y1 <= margins.header_y_cutoff + 2.0;
+        let may_be_footer = !footer_set.is_empty()
             && margins.footer_y_cutoff > 0.0
-            && line.bbox.y0 >= margins.footer_y_cutoff - 2.0
-            && footer_set.contains(norm.as_str());
-        if is_header || is_footer {
+            && line.bbox.y0 >= margins.footer_y_cutoff - 2.0;
+        if !may_be_header && !may_be_footer {
+            continue;
+        }
+        let norm = normalize_margin_line(&page.line_text(line));
+        if (may_be_header && header_set.contains(norm.as_str()))
+            || (may_be_footer && footer_set.contains(norm.as_str()))
+        {
             keep_line[idx] = false;
         }
     }

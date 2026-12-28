@@ -180,6 +180,83 @@ impl Brush {
             }
         }
     }
+
+    /// Paints `area` with a uniform object coverage `cover` through `clip`.
+    pub(crate) fn paint_uniform(
+        &mut self,
+        layer: &mut Layer,
+        clip: &Clip,
+        area: IntRect,
+        cover: u8,
+        source: &mut Source<'_>,
+        mixing: Mixing,
+    ) {
+        if cover == 0 {
+            return;
+        }
+        if cover == 255 {
+            self.paint(layer, clip, None, area, source, mixing);
+            return;
+        }
+        if self.buffer.samples.depth() != layer.depth() {
+            self.buffer = RowBuffer::new(layer.depth());
+        }
+        let area = area.intersect(clip.area).intersect(layer.area());
+        if area.is_empty() {
+            return;
+        }
+        let shape = clip.shape.as_deref().map(Placed::new);
+        let opacity = clip.opacity.as_deref().map(Placed::new);
+        if shape.is_none() && opacity.is_none() {
+            for y in area.y0..area.y1 {
+                let run = Run {
+                    y,
+                    x0: area.x0,
+                    x1: area.x1,
+                    shape: Cover::Uniform(cover),
+                    opacity: Cover::FULL,
+                };
+                paint_run(layer, &mut self.buffer, &run, source, mixing);
+            }
+            return;
+        }
+        let is_split = layer.tracks_shape() && opacity.is_some();
+        let width = area.width() as usize;
+        for y in area.y0..area.y1 {
+            self.shape.clear();
+            self.shape.resize(width, cover);
+            self.opacity.clear();
+            self.opacity.resize(width, 255);
+            if let Some(mask) = &shape {
+                multiply(mask, y, area.x0, &mut self.shape);
+            }
+            if let Some(mask) = &opacity {
+                let target = if is_split {
+                    &mut self.opacity
+                } else {
+                    &mut self.shape
+                };
+                multiply(mask, y, area.x0, target);
+            }
+            let mut x = area.x0;
+            for part in self.shape.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+                let start = x.abs_diff(area.x0) as usize;
+                let end = x + part.len() as i32;
+                if part[0] != 0 {
+                    let opacity_slice = &self.opacity[start..start + part.len()];
+                    let run = Run {
+                        y,
+                        x0: x,
+                        x1: end,
+                        shape: Cover::Values(part),
+                        opacity: Cover::Values(opacity_slice),
+                    };
+                    paint_run(layer, &mut self.buffer, &run, source, mixing);
+                }
+                x = end;
+            }
+        }
+    }
 }
 
 fn multiply(mask: &Placed<'_>, y: i32, x0: i32, out: &mut [u8]) {
@@ -231,7 +308,7 @@ mod tests {
         let area = IntRect::new(0, 0, 6, 1);
         let pixmap = Pixmap::new(area, format, 1 << 10).expect("small");
         let mut layer = Layer::page(pixmap, Arc::new(inks));
-        let white = Solid::new(vec![1.0], 1.0, ComponentMask::first(1), Depth::Eight);
+        let white = Solid::new(&[1.0], 1.0, ComponentMask::first(1), Depth::Eight);
         let mixing = Mixing {
             mode: BlendMode::Normal,
             written: ComponentMask::first(1),

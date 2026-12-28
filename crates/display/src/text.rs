@@ -138,17 +138,28 @@ impl TextSpan {
     /// Returns the area covered by the glyphs, in text space.
     #[must_use]
     pub fn bounds(&self) -> Rect {
-        self.glyphs.iter().fold(Rect::INVALID, |area, glyph| {
-            let Some(id) = glyph.id else {
-                return area;
-            };
-            let own = self.font.glyph_bounds(id);
-            if own.is_valid() {
-                area.enclose(self.glyph_matrix(glyph).transform_rect(own))
-            } else {
-                area
-            }
-        })
+        if self.glyphs.is_empty() {
+            return Rect::INVALID;
+        }
+        match &self.font {
+            TextFont::Font(font) => font.glyphs_bounds(
+                self.matrix,
+                self.glyphs
+                    .iter()
+                    .filter_map(|glyph| Some((glyph.id?, glyph.origin))),
+            ),
+            TextFont::Program(program) => self.glyphs.iter().fold(Rect::INVALID, |area, glyph| {
+                let Some(id) = glyph.id else {
+                    return area;
+                };
+                let own = program.glyph_bounds(id);
+                if own.is_valid() {
+                    area.enclose(self.glyph_matrix(glyph).transform_rect(own))
+                } else {
+                    area
+                }
+            }),
+        }
     }
 }
 

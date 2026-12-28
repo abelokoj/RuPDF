@@ -60,11 +60,28 @@ pub struct CheckReport {
 /// Returns [`SyntaxError::MissingData`] if the file is partly loaded, and
 /// [`SyntaxError::Cancelled`] if the work was cancelled.
 pub fn check(file: &File) -> Result<CheckReport, SyntaxError> {
+    check_with(file, true)
+}
+
+/// Checks and mends PDF structure without decompressing stream payloads.
+///
+/// Covers unreadable objects, the catalog, the page tree, page boxes, name and number trees, and
+/// the outline. Use [`check`] when stream-level decompression repair is also needed.
+///
+/// # Errors
+///
+/// Returns [`SyntaxError::MissingData`] if the file is partly loaded, and
+/// [`SyntaxError::Cancelled`] if the work was cancelled.
+pub fn check_structure(file: &File) -> Result<CheckReport, SyntaxError> {
+    check_with(file, false)
+}
+
+fn check_with(file: &File, verify_streams: bool) -> Result<CheckReport, SyntaxError> {
     let mut checker = Checker {
         edit: Edit::new(file),
         problems: Vec::new(),
     };
-    checker.objects()?;
+    checker.objects(verify_streams)?;
     checker.catalog();
     checker.page_tree()?;
     checker.pages()?;
@@ -104,8 +121,8 @@ impl Checker {
         });
     }
 
-    /// Reads every object and decodes every stream.
-    fn objects(&mut self) -> Result<(), SyntaxError> {
+    /// Reads every object and optionally decodes every stream.
+    fn objects(&mut self, verify_streams: bool) -> Result<(), SyntaxError> {
         let file = self.edit.file().clone();
         let findings: Vec<(ObjRef, Finding)> = file
             .object_ids()
@@ -114,7 +131,7 @@ impl Checker {
                 check_cancel(file.cancel_token())?;
                 let finding = match file.try_object(*id)? {
                     Object::Null => Some(Finding::Unreadable),
-                    Object::Stream(stream) => check_stream(&file, &stream),
+                    Object::Stream(stream) if verify_streams => check_stream(&file, &stream),
                     _ => None,
                 };
                 Ok(finding.map(|finding| (*id, finding)))

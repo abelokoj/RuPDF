@@ -8,7 +8,7 @@ use rupdf_core::{Matrix, Point, Rect};
 use rupdf_display::{FillRule, LineCap, LineJoin};
 
 use crate::syntax::{
-    ContentItem, ContentParser, Dict, Name, Object, PdfString, Stream, is_regular,
+    ContentParser, ContentStep, Dict, Name, Object, PdfString, Stream, is_regular,
 };
 
 /// Every operator of PDF 2.0.
@@ -589,6 +589,8 @@ fn split_joined(word: &[u8]) -> Option<Vec<&[u8]>> {
 #[derive(Debug, Clone)]
 pub struct OperationParser<'a> {
     items: ContentParser<'a>,
+    /// Reusable operand buffer across operators.
+    operands: Vec<Object>,
     /// Operations that were run together with the last one returned.
     pending: VecDeque<Operation>,
 }
@@ -599,18 +601,19 @@ impl<'a> OperationParser<'a> {
     pub const fn new(data: &'a [u8], max_depth: usize) -> Self {
         Self {
             items: ContentParser::new(data, max_depth),
+            operands: Vec::new(),
             pending: VecDeque::new(),
         }
     }
 
-    fn operation(&mut self, operator: &[u8], operands: Vec<Object>) -> Operation {
-        if let Some(operation) = read_operation(operator, &operands) {
+    fn operation(&mut self, operator: &[u8]) -> Operation {
+        if let Some(operation) = read_operation(operator, &self.operands) {
             return operation;
         }
         if !OPERATORS.contains(&operator)
             && let Some(parts) = split_joined(operator)
             && let Some((first, others)) = parts.split_first()
-            && let Some(operation) = read_operation(first, &operands)
+            && let Some(operation) = read_operation(first, &self.operands)
         {
             let others = others.iter().filter_map(|part| read_operation(part, &[]));
             self.pending.extend(others);
@@ -618,7 +621,7 @@ impl<'a> OperationParser<'a> {
         }
         Operation::Other {
             operator: Name::new(operator),
-            operands,
+            operands: self.operands.drain(..).collect(),
         }
     }
 }
@@ -630,11 +633,11 @@ impl Iterator for OperationParser<'_> {
         if let Some(operation) = self.pending.pop_front() {
             return Some(operation);
         }
-        Some(match self.items.next()? {
-            ContentItem::InlineImage { dict, data } => {
+        Some(match self.items.next_into(&mut self.operands)? {
+            ContentStep::InlineImage { dict, data } => {
                 Operation::InlineImage(Arc::new(Stream::new(dict, data)))
             }
-            ContentItem::Operation { operands, operator } => self.operation(operator, operands),
+            ContentStep::Operation(operator) => self.operation(operator),
         })
     }
 }

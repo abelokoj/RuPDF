@@ -164,7 +164,7 @@ pub(super) fn fit_with_flags(
     fitted.is_finite().then_some(fitted)
 }
 
-impl Interpreter<'_> {
+impl Interpreter<'_, '_> {
     /// Draws the annotations of a page. `to_page` maps the default user space to page space.
     pub(super) fn draw_annotations(
         &mut self,

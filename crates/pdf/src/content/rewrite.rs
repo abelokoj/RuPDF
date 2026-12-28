@@ -2,6 +2,7 @@
 //! what becomes of it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use rupdf_codec::encode_flate;
@@ -172,6 +173,16 @@ pub struct FilterContext<'a> {
     converted: &'a mut HashMap<(ObjRef, u64), Object>,
     frame: &'a Frame,
     names: &'a mut Names,
+}
+
+impl fmt::Debug for FilterContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FilterContext")
+            .field("kind", &self.kind())
+            .field("depth", &self.depth())
+            .field("converted", &self.converted.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> FilterContext<'a> {

@@ -7,7 +7,7 @@
 use std::fmt;
 use std::io::Read;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rupdf_core::CancelToken;
@@ -624,7 +624,7 @@ impl HttpRangeSource {
             && total > 0
         {
             {
-                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut st = self.state.lock().expect("http range source lock poisoned");
                 st.supports_ranges = true;
                 st.total_len = Some(total);
                 st.buffer.resize(total, 0);
@@ -637,7 +637,7 @@ impl HttpRangeSource {
         }
 
         if let Some(total) = probe.content_length {
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = self.state.lock().expect("http range source lock poisoned");
             st.total_len = Some(total);
         }
         on_progress(self.progress());
@@ -645,7 +645,7 @@ impl HttpRangeSource {
         // Server does not advertise Accept-Ranges: bytes (or length is unknown); stream sequentially.
         let mut report = |done: usize, total: Option<usize>| {
             let snap = {
-                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut st = self.state.lock().expect("http range source lock poisoned");
                 st.streamed_bytes = done;
                 if let Some(t) = total {
                     st.total_len = Some(t);
@@ -666,7 +666,7 @@ impl HttpRangeSource {
             &mut report,
         )?;
         let len = full.len();
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.lock().expect("http range source lock poisoned");
         st.buffer = full;
         st.ranges = if len > 0 {
             std::iter::once(0..len).collect()
@@ -696,7 +696,7 @@ impl HttpRangeSource {
     ) -> Result<HttpProgress, ViewerError> {
         cancel.check()?;
         let (gaps, supports_ranges, total_len) = {
-            let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let st = self.state.lock().expect("http range source lock poisoned");
             if st.complete {
                 return Ok(HttpProgress {
                     downloaded_bytes: st.downloaded_bytes(),
@@ -737,7 +737,7 @@ impl HttpRangeSource {
                 self.config.max_bytes,
                 cancel,
             )?;
-            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut st = self.state.lock().expect("http range source lock poisoned");
             if resp.status == 200 {
                 // Server ignored Range and sent the full payload.
                 if resp.bytes.len() > self.config.max_bytes {
@@ -815,7 +815,7 @@ impl HttpRangeSource {
     ) -> Result<HttpProgress, ViewerError> {
         let mut report = |done: usize, total: Option<usize>| {
             let snap = {
-                let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut st = self.state.lock().expect("http range source lock poisoned");
                 st.streamed_bytes = st.streamed_bytes.max(done);
                 if let Some(t) = total {
                     st.total_len = Some(t);
@@ -836,7 +836,7 @@ impl HttpRangeSource {
             &mut report,
         )?;
         let len = data.len();
-        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut st = self.state.lock().expect("http range source lock poisoned");
         st.buffer = data;
         st.ranges = if len > 0 {
             std::iter::once(0..len).collect()
@@ -856,7 +856,7 @@ impl HttpRangeSource {
     /// when the file is already complete and can be opened without progressive tracking).
     #[must_use]
     pub fn snapshot(&self) -> (Arc<[u8]>, Option<Available>) {
-        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = self.state.lock().expect("http range source lock poisoned");
         let bytes: Arc<[u8]> = Arc::from(st.buffer.as_slice());
         if st.complete {
             (bytes, None)
@@ -875,7 +875,7 @@ impl HttpRangeSource {
     /// Returns current download progress statistics.
     #[must_use]
     pub fn progress(&self) -> HttpProgress {
-        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let st = self.state.lock().expect("http range source lock poisoned");
         HttpProgress {
             downloaded_bytes: st.downloaded_bytes(),
             total_bytes: st.total_len,

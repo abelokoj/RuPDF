@@ -42,7 +42,8 @@ mod trees;
 pub mod write;
 mod xref;
 
-pub use check::{CheckReport, Problem, check};
+pub use check::{CheckReport, Problem, check, check_structure};
+pub(crate) use content::ContentStep;
 pub use content::{ContentItem, ContentParser};
 pub use crypt::{Access, EncryptionMethod, EncryptionSettings, Permissions};
 pub use edit::{Edit, History};

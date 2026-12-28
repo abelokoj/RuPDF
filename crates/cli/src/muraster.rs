@@ -277,10 +277,7 @@ struct StdoutStage(Arc<Mutex<Vec<u8>>>);
 
 impl StdoutStage {
     fn drain_to(&self, out: &mut dyn Write) -> io::Result<()> {
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.0.lock().expect("muraster stdout stage lock poisoned");
         if !guard.is_empty() {
             out.write_all(&guard)?;
             guard.clear();
@@ -294,10 +291,7 @@ impl StdoutStage {
 
 impl Write for StdoutStage {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut guard = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = self.0.lock().expect("muraster stdout stage lock poisoned");
         guard.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -322,10 +316,7 @@ impl<W: Write> Write for CountingHashWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         if n > 0 {
-            let mut m = self
-                .metrics
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut m = self.metrics.lock().expect("muraster metrics lock poisoned");
             m.bytes_written = m.bytes_written.saturating_add(n);
             if let Some(ref mut h) = m.hasher {
                 h.update(&buf[..n]);
@@ -577,24 +568,48 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     writer_opts.limits = doc.limits();
     writer_opts.cancel = cancel.clone();
 
-    // Extract muraster-level raster pipeline options (`gamma`, `overprint`, `parallel`) from
-    // `writer_opts.options` so both CLI flags (`-G`, `--overprint`, `-P`) and `-O` equivalents are
-    // honored while `Options::finish()` still reports genuine unknown options to `diagnostics`.
-    let effective_gamma = match writer_opts.options.take_number("gamma")? {
-        Some(g) => parse_gamma(Some(g as f32))?,
-        None => gamma,
-    };
-    let effective_overprint = match writer_opts.options.take_string("overprint") {
-        None => OverprintMode::Follow,
-        Some(mode) => match mode.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "no" | "false" => OverprintMode::Ignore,
-            "1" | "on" | "yes" | "true" | "2" | "simulate" | "sim" => OverprintMode::Follow,
-            other => {
-                return Err(CliError::usage(format!(
-                    "invalid overprint option {other:?}; expected off, on, or simulate"
-                )));
+    // For Drawing-backed raster/print/CBZ formats, validate `gamma` and `overprint` in place so
+    // `rupdf_output::Drawing` applies them directly in a single render pass without double
+    // rasterizing through `GammaBandSource`. For any other format, extract and emulate them here.
+    let (effective_gamma, effective_overprint) = if format_uses_drawing(format) {
+        if let Some(raw_g) = writer_opts.options.get("gamma") {
+            let parsed_g = raw_g.trim().parse::<f32>().ok().ok_or_else(|| {
+                CliError::usage(format!(
+                    "invalid gamma option {raw_g:?}; expected a positive number"
+                ))
+            })?;
+            let _ = parse_gamma(Some(parsed_g))?;
+        }
+        if let Some(raw_op) = writer_opts.options.get("overprint") {
+            match raw_op.trim().to_ascii_lowercase().as_str() {
+                "" | "0" | "off" | "no" | "false" | "disable" | "1" | "on" | "yes" | "true"
+                | "enable" | "2" | "simulate" | "sim" => {}
+                other => {
+                    return Err(CliError::usage(format!(
+                        "invalid overprint option {other:?}; expected off, on, or simulate"
+                    )));
+                }
             }
-        },
+        }
+        (None, OverprintMode::Follow)
+    } else {
+        let eff_gamma = match writer_opts.options.take_number("gamma")? {
+            Some(g) => parse_gamma(Some(g as f32))?,
+            None => gamma,
+        };
+        let eff_overprint = match writer_opts.options.take_string("overprint") {
+            None => OverprintMode::Follow,
+            Some(mode) => match mode.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "no" | "false" => OverprintMode::Ignore,
+                "1" | "on" | "yes" | "true" | "2" | "simulate" | "sim" => OverprintMode::Follow,
+                other => {
+                    return Err(CliError::usage(format!(
+                        "invalid overprint option {other:?}; expected off, on, or simulate"
+                    )));
+                }
+            },
+        };
+        (eff_gamma, eff_overprint)
     };
     let effective_parallel = writer_opts
         .options
@@ -807,24 +822,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let (mut written_bytes, mut digest_hex) = {
-        let mut m = metrics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut m = metrics.lock().expect("muraster metrics lock poisoned");
         let bytes = Some(m.bytes_written);
         let digest = m.hasher.take().map(|h| hex_lower(&h.finalize()));
         (bytes, digest)
     };
 
-    if let Some(pat) = pattern_output_paths {
+    if let Some(pat) = pattern_output_paths
+        && (want_hash || want_mem || json_mode)
+    {
         let mut total_file_bytes = 0_usize;
         let mut file_hasher = want_hash.then(StreamingSha256::new);
         for seq in 1..=pages_rendered {
             let p = pat.page(seq);
-            if let Ok(data) = fs::read(&p) {
-                total_file_bytes = total_file_bytes.saturating_add(data.len());
-                if let Some(ref mut h) = file_hasher {
+            if let Some(ref mut h) = file_hasher {
+                if let Ok(data) = fs::read(&p) {
+                    total_file_bytes = total_file_bytes.saturating_add(data.len());
                     h.update(&data);
                 }
+            } else if let Ok(meta) = fs::metadata(&p) {
+                total_file_bytes = total_file_bytes.saturating_add(meta.len() as usize);
             }
         }
         written_bytes = Some(total_file_bytes);
@@ -979,7 +996,33 @@ fn resolve_effective_color_mode(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+const fn format_uses_drawing(format: OutputFormat) -> bool {
+    matches!(
+        format,
+        OutputFormat::Png
+            | OutputFormat::Jpeg
+            | OutputFormat::Jpeg2000
+            | OutputFormat::Tiff
+            | OutputFormat::Psd
+            | OutputFormat::Pnm
+            | OutputFormat::Pgm
+            | OutputFormat::Ppm
+            | OutputFormat::Pam
+            | OutputFormat::Pbm
+            | OutputFormat::Pkm
+            | OutputFormat::Pwg
+            | OutputFormat::Urf
+            | OutputFormat::Pcl
+            | OutputFormat::Pclm
+            | OutputFormat::PostScript
+            | OutputFormat::Cbz
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page layout, rotation, and optional gamma/overprint fallback parameters"
+)]
 fn prepare_page_display_list(
     list: Arc<DisplayList>,
     rotation_spec: RotationSpec,

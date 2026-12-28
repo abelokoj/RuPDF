@@ -1022,7 +1022,6 @@ fn object_mentions_ref(file: &File, obj: &Object, target: ObjRef, depth: usize) 
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clean_appearance_stream_for_deleted_layer(
     edit: &mut Edit,
     entry: &Object,
@@ -1113,7 +1112,6 @@ fn clean_appearance_stream_for_deleted_layer(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clean_appearance_dict_for_deleted_layer(
     edit: &mut Edit,
     ap_dict: &Dict,
@@ -1180,7 +1178,10 @@ fn clean_appearance_dict_for_deleted_layer(
     Ok(ap_changed.then_some(updated_ap))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive layer-deletion walk threads edit state, stream/resources, layer target, mode, visited set, and depth"
+)]
 fn clean_stream_and_resources_for_deleted_layer(
     edit: &mut Edit,
     resources: &Dict,
@@ -1729,7 +1730,10 @@ fn collect_fonts_from_ap_entry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive font discovery walk threads file, owner/page context, resource dict, output accumulators, visited sets, and depth"
+)]
 fn collect_fonts_from_resources(
     file: &File,
     owner_id: Option<ObjRef>,

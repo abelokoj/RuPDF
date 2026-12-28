@@ -3,19 +3,20 @@
 use std::collections::HashSet;
 use std::mem;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use rupdf_color::{
-    ColorParams, ColorSpace, ComponentMask, Converter, DefaultColorSpaces, Overprint, Separations,
+    ColorError, ColorParams, ColorSpace, ComponentMask, Converter, DefaultColorSpaces, Overprint,
+    Separations,
 };
-use rupdf_core::{IntRect, Matrix, Path, Rect};
+use rupdf_core::{IntRect, Matrix, Path, Point, Rect};
 use rupdf_display::{
     BlendMode, Device, DeviceError, DisplayList, Event, FillRule, Group, Image, ImageFit,
     ImageSourceError, Mask, MaskKind, Paint, RenderHints, ReplayOptions, Shading, ShadingKind,
     StrokeStyle,
 };
 
-use crate::cache::{FontKey, RenderCache};
+use crate::cache::{FontKey, GlyphL1, RenderCache};
 use crate::clip::{Brush, Clip, Placed, Source};
 use crate::coverage::Coverage;
 use crate::error::device_error;
@@ -25,7 +26,8 @@ use crate::inks::{Inks, Link, Solid, can_draw_in};
 use crate::layer::{GroupKind, GroupRows, Layer, MaskSource, Mixing};
 use crate::options::{OverprintMode, RenderOptions};
 use crate::pattern::Recording;
-use crate::raster::{AntiAliasing, Rasterizer};
+use crate::pixmap::MAX_COLORANTS;
+use crate::raster::{AntiAliasing, Cell, Rasterizer, UNIT, shade_value, steps};
 use crate::sample::Sample;
 use crate::shading::{ColorPipe, ShadingRows};
 use crate::stroke::{StrokeSettings, stroke_path};
@@ -41,13 +43,17 @@ const ON_PIXEL: f32 = 1.0 / 4096.0;
 #[derive(Debug)]
 pub(crate) struct Shared {
     pub(crate) options: RenderOptions,
-    pub(crate) cache: RenderCache,
+    pub(crate) cache: Arc<RenderCache>,
     warnings: Mutex<HashSet<String>>,
 }
 
 impl Shared {
     pub(crate) fn new(options: RenderOptions) -> Self {
-        let cache = RenderCache::new(options.limits.max_cache);
+        let cache = Arc::new(RenderCache::new(options.limits.max_cache));
+        Self::with_cache(options, cache)
+    }
+
+    pub(crate) fn with_cache(options: RenderOptions, cache: Arc<RenderCache>) -> Self {
         Self {
             options,
             cache,
@@ -58,7 +64,7 @@ impl Shared {
     /// Reports something that was left out. The same message is sent only once.
     pub(crate) fn warn(&self, message: impl Into<String>) {
         let message = message.into();
-        let mut warnings = self.warnings.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut warnings = self.warnings.lock().expect("render warnings lock poisoned");
         if warnings.len() < MAX_WARNINGS && !warnings.contains(&message) {
             warnings.insert(message.clone());
             drop(warnings);
@@ -83,6 +89,15 @@ enum Scope {
     Mask(Clip, Option<Arc<Mask>>),
     /// The group is `None` when its content goes straight to the layer below.
     Group(Clip, Option<Arc<Group>>),
+}
+
+/// One-slot device-local cache of the most recently used color conversion link.
+#[derive(Debug)]
+struct LinkSlot {
+    source: ColorSpace,
+    inks: Arc<Inks>,
+    params: ColorParams,
+    link: Link,
 }
 
 /// Draws page events into a [`Pixmap`].
@@ -130,7 +145,10 @@ pub struct RasterDevice {
     scopes: Vec<Scope>,
     pub(crate) hints: RenderHints,
     pub(crate) defaults: Option<Arc<DefaultColorSpaces>>,
-    brush: Brush,
+    pub(crate) brush: Brush,
+    pub(crate) glyph_l1: GlyphL1,
+    cells: Vec<Cell>,
+    link_cache: Option<LinkSlot>,
     recording: Option<Recording>,
     /// Glyph programs being drawn, outermost first.
     pub(crate) programs: Vec<(FontKey, u32)>,
@@ -169,6 +187,9 @@ impl RasterDevice {
             hints: RenderHints::default(),
             defaults: None,
             brush: Brush::new(),
+            glyph_l1: GlyphL1::new(),
+            cells: Vec::new(),
+            link_cache: None,
             recording: None,
             programs: Vec::new(),
             is_cut: Arc::default(),
@@ -263,27 +284,81 @@ impl RasterDevice {
         }
     }
 
+    fn cached_link(
+        &mut self,
+        source: &ColorSpace,
+        params: ColorParams,
+    ) -> Result<Link, ColorError> {
+        if let Some(slot) = &self.link_cache
+            && slot.source == *source
+            && Arc::ptr_eq(&slot.inks, &self.layer.inks)
+            && slot.params.intent == params.intent
+            && slot.params.black_point == params.black_point
+        {
+            return Ok(slot.link.clone());
+        }
+        let link = self.layer.inks.link(source, params)?;
+        self.link_cache = Some(LinkSlot {
+            source: source.clone(),
+            inks: Arc::clone(&self.layer.inks),
+            params,
+            link: link.clone(),
+        });
+        Ok(link)
+    }
+
     /// Converts a paint, or returns `None` when it would not be visible.
-    pub(crate) fn solid(&self, paint: &Paint) -> Option<Solid> {
+    pub(crate) fn solid(&mut self, paint: &Paint) -> Option<Solid> {
         if self.clip.area.is_empty() || paint.alpha <= 0.0 {
             return None;
         }
-        let space = self.resolve(&paint.space);
+        let resolved;
+        let space = match &self.defaults {
+            Some(defaults) => {
+                resolved = defaults.resolve(&paint.space);
+                &resolved
+            }
+            None => &paint.space,
+        };
         let params = self.params(paint.params);
-        let mut components = paint.components.to_vec();
-        components.resize(space.components(), 0.0);
+        let needed = space.components();
+        let mut stack = [0.0_f32; MAX_COLORANTS];
+        let mut heap = Vec::new();
+        let components: &[f32] = if paint.components.len() == needed {
+            &paint.components
+        } else if needed <= MAX_COLORANTS {
+            let copy = paint.components.len().min(needed);
+            stack[..copy].copy_from_slice(&paint.components[..copy]);
+            &stack[..needed]
+        } else {
+            heap.extend_from_slice(&paint.components);
+            heap.resize(needed, 0.0);
+            &heap
+        };
         let depth = self.layer.depth();
-        let solid = self
-            .layer
-            .inks
-            .solid(&space, &components, paint.alpha, params, depth);
-        match solid {
-            Ok(solid) => (!solid.is_invisible()).then_some(solid),
+        if let Some(solid) =
+            self.layer
+                .inks
+                .solid_fast(space, components, paint.alpha, params.overprint, depth)
+        {
+            return (!solid.is_invisible()).then_some(solid);
+        }
+        let link = match self.cached_link(space, params) {
+            Ok(link) => link,
             Err(error) => {
                 self.shared.warn(format!("object left out: {error}"));
-                None
+                return None;
             }
-        }
+        };
+        let solid = self.layer.inks.solid_with_link(
+            &link,
+            space,
+            components,
+            paint.alpha,
+            params.overprint,
+            depth,
+        );
+        (!solid.is_invisible()).then_some(solid)
     }
 
     pub(crate) fn paint(
@@ -305,9 +380,43 @@ impl RasterDevice {
         self.paint(object, area, &mut Source::Solid(solid), mixing);
     }
 
-    pub(crate) fn rasterizer(&self, window: IntRect, mode: AntiAliasing) -> Rasterizer {
+    fn paint_solid_uniform(&mut self, solid: &Solid, area: IntRect, cover: u8) {
+        let mixing = Mixing {
+            mode: BlendMode::Normal,
+            written: solid.written,
+        };
+        self.brush.paint_uniform(
+            &mut self.layer,
+            &self.clip,
+            area,
+            cover,
+            &mut Source::Solid(solid),
+            mixing,
+        );
+    }
+
+    pub(crate) fn rasterizer_reusing(&mut self, window: IntRect, mode: AntiAliasing) -> Rasterizer {
         let options = &self.shared.options;
-        Rasterizer::new(window, mode, options.tolerance(), options.limits.max_bitmap)
+        let cells = mem::take(&mut self.cells);
+        Rasterizer::with_cells(
+            window,
+            mode,
+            options.tolerance(),
+            options.limits.max_bitmap,
+            cells,
+        )
+    }
+
+    pub(crate) fn finish_rasterizer(
+        &mut self,
+        rasterizer: Rasterizer,
+        rule: FillRule,
+    ) -> Result<Coverage, DeviceError> {
+        let (result, cells) = rasterizer.finish_reuse(rule);
+        if cells.capacity() <= 65_536 {
+            self.cells = cells;
+        }
+        result
     }
 
     pub(crate) fn stroke_settings(&self) -> StrokeSettings {
@@ -333,53 +442,152 @@ impl RasterDevice {
         (x0 < x1 && y0 < y1).then_some(IntRect { x0, y0, x1, y1 })
     }
 
+    /// Analytical fast path for strictly axis-aligned rectangles with fractional coordinates.
+    ///
+    /// Matches [`Rasterizer`]'s `UNIT = 1024` quantization and [`shade_value`] bit-for-bit across
+    /// `Full`, `Bits`, `Off`, and `CenterOfPixel`.
+    fn fill_rect_fast(
+        &mut self,
+        path: &Path,
+        rule: FillRule,
+        transform: Matrix,
+        solid: &Solid,
+    ) -> bool {
+        let mode = self.shared.options.anti_aliasing;
+        if mode == AntiAliasing::AnyPartOfPixel || !transform.is_finite() {
+            return false;
+        }
+        let is_axis_aligned = (transform.b == 0.0 && transform.c == 0.0)
+            || (transform.a == 0.0 && transform.d == 0.0);
+        if !is_axis_aligned {
+            return false;
+        }
+        let Some(local) = path_rect(path) else {
+            return false;
+        };
+        let affine = Affine::from(transform);
+        let p0 = affine.apply_point(Point::new(local.x0, local.y0));
+        let p1 = affine.apply_point(Point::new(local.x1, local.y1));
+        let (x0, x1) = (p0.x.min(p1.x), p0.x.max(p1.x));
+        let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
+        if ![x0, x1, y0, y1]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() < 1e8)
+        {
+            return false;
+        }
+        if x0 >= x1 || y0 >= y1 {
+            return true;
+        }
+        let clip = self.clip.area;
+        if x1 <= f64::from(clip.x0)
+            || x0 >= f64::from(clip.x1)
+            || y1 <= f64::from(clip.y0)
+            || y0 >= f64::from(clip.y1)
+        {
+            return true;
+        }
+        if mode == AntiAliasing::CenterOfPixel {
+            let area = IntRect {
+                x0: (x0 - 0.5).ceil() as i32,
+                y0: (y0 - 0.5).ceil() as i32,
+                x1: (x1 - 0.5).ceil() as i32,
+                y1: (y1 - 0.5).ceil() as i32,
+            };
+            if !area.is_empty() {
+                self.paint_solid(solid, None, area);
+            }
+            return true;
+        }
+        let ix0 = x0.floor() as i32;
+        let ix1 = x1.ceil() as i32;
+        let iy0 = y0.floor() as i32;
+        let iy1 = y1.ceil() as i32;
+        let fx0 = steps(x0 - f64::from(ix0));
+        let fy0 = steps(y0 - f64::from(iy0));
+
+        let mut paint_band = |row_y0: i32, row_y1: i32, h: i32| {
+            if h <= 0 || row_y0 >= row_y1 {
+                return;
+            }
+            let h = i64::from(h);
+            if ix0 + 1 == ix1 {
+                let w = i64::from(steps(x1 - f64::from(ix0)) - fx0);
+                let cov = shade_value(rule, mode, 2 * h * w);
+                self.paint_solid_uniform(solid, IntRect::new(ix0, row_y0, ix1, row_y1), cov);
+                return;
+            }
+            let w_left = i64::from(UNIT - fx0);
+            let cov_left = shade_value(rule, mode, 2 * h * w_left);
+            self.paint_solid_uniform(solid, IntRect::new(ix0, row_y0, ix0 + 1, row_y1), cov_left);
+            if ix0 + 1 < ix1 - 1 {
+                let cov_mid = shade_value(rule, mode, 2 * h * i64::from(UNIT));
+                self.paint_solid_uniform(
+                    solid,
+                    IntRect::new(ix0 + 1, row_y0, ix1 - 1, row_y1),
+                    cov_mid,
+                );
+            }
+            let w_right = i64::from(steps(x1 - f64::from(ix1 - 1)));
+            let cov_right = shade_value(rule, mode, 2 * h * w_right);
+            self.paint_solid_uniform(solid, IntRect::new(ix1 - 1, row_y0, ix1, row_y1), cov_right);
+        };
+
+        if iy0 + 1 == iy1 {
+            let h = steps(y1 - f64::from(iy0)) - fy0;
+            paint_band(iy0, iy1, h);
+        } else {
+            paint_band(iy0, iy0 + 1, UNIT - fy0);
+            if iy0 + 1 < iy1 - 1 {
+                paint_band(iy0 + 1, iy1 - 1, UNIT);
+            }
+            paint_band(iy1 - 1, iy1, steps(y1 - f64::from(iy1 - 1)));
+        }
+        true
+    }
+
     fn path_shape(
-        &self,
+        &mut self,
         path: &Path,
         rule: FillRule,
         transform: Matrix,
     ) -> Result<Coverage, DeviceError> {
         let mode = self.shared.options.anti_aliasing;
-        let mut rasterizer = self.rasterizer(self.clip.area, mode);
+        let mut rasterizer = self.rasterizer_reusing(self.clip.area, mode);
         rasterizer.path(path, &Affine::from(transform));
-        rasterizer.finish(rule)
+        self.finish_rasterizer(rasterizer, rule)
     }
 
     fn stroke_shape(
-        &self,
+        &mut self,
         path: &Path,
         style: &StrokeStyle,
         transform: Matrix,
     ) -> Result<Coverage, DeviceError> {
         let mode = self.shared.options.anti_aliasing;
-        let mut rasterizer = self.rasterizer(self.clip.area, mode);
+        let settings = self.stroke_settings();
+        let mut rasterizer = self.rasterizer_reusing(self.clip.area, mode);
         let matrix = Affine::from(transform);
-        stroke_path(
-            &mut rasterizer,
-            path,
-            style,
-            &matrix,
-            self.stroke_settings(),
-        );
-        rasterizer.finish(FillRule::NonZero)
+        stroke_path(&mut rasterizer, path, style, &matrix, settings);
+        self.finish_rasterizer(rasterizer, FillRule::NonZero)
     }
 
     /// The pixels of a transformed rectangle.
     fn rect_shape(
-        &self,
+        &mut self,
         rect: Rect,
         matrix: &Affine,
         mode: AntiAliasing,
     ) -> Result<Coverage, DeviceError> {
-        let mut rasterizer = self.rasterizer(self.clip.area, mode);
+        let mut rasterizer = self.rasterizer_reusing(self.clip.area, mode);
         rasterizer.polygon(&corners(rect, matrix));
-        rasterizer.finish(FillRule::NonZero)
+        self.finish_rasterizer(rasterizer, FillRule::NonZero)
     }
 
     /// Starts a clip that lasts until its `PopClip`.
     fn clip_to(
         &mut self,
-        shape: impl FnOnce(&Self) -> Result<Coverage, DeviceError>,
+        shape: impl FnOnce(&mut Self) -> Result<Coverage, DeviceError>,
     ) -> Result<(), DeviceError> {
         let saved = self.clip.clone();
         if !self.clip.area.is_empty() {
@@ -402,6 +610,9 @@ impl RasterDevice {
         };
         if let Some(area) = self.whole_pixels(path, transform) {
             self.paint_solid(&solid, None, area);
+            return Ok(());
+        }
+        if self.fill_rect_fast(path, rule, transform, &solid) {
             return Ok(());
         }
         let shape = self.path_shape(path, rule, transform)?;
@@ -436,7 +647,7 @@ impl RasterDevice {
 
     /// The pixels of an image that does not fill whole ones.
     fn image_shape(
-        &self,
+        &mut self,
         placement: &Placement,
         transform: Matrix,
         fit: Option<ImageFit>,
@@ -490,7 +701,7 @@ impl RasterDevice {
         let source = self.resolve(space);
         let params = self.params(params);
         let inks = Arc::clone(&self.layer.inks);
-        let link = match inks.link(&source, params) {
+        let link = match self.cached_link(&source, params) {
             Ok(link) => link,
             Err(error) => {
                 self.shared.warn(format!("image left out: {error}"));
@@ -533,18 +744,18 @@ impl RasterDevice {
     }
 
     /// The coverage of a stencil, which is empty when it cannot be read.
-    fn stencil_shape(&self, image: &Image, transform: Matrix) -> Result<Coverage, DeviceError> {
+    fn stencil_shape(&mut self, image: &Image, transform: Matrix) -> Result<Coverage, DeviceError> {
         let fit = self.image_fit();
         let Some(placement) = self.placement(transform, fit) else {
             return Ok(Coverage::default());
         };
+        let edge = self.image_shape(&placement, transform, fit)?;
+        let window = edge.as_ref().map_or(self.clip.area, Coverage::area);
         let loader = Loader {
             options: &self.shared.options,
             cache: &self.shared.cache,
             depth: Depth::Eight,
         };
-        let edge = self.image_shape(&placement, transform, fit)?;
-        let window = edge.as_ref().map_or(self.clip.area, Coverage::area);
         let stencil = match loader.stencil(image, &placement, window) {
             Ok(stencil) => stencil,
             Err(error) => {
@@ -573,7 +784,7 @@ impl RasterDevice {
         let source = self.resolve(&shading.space);
         let params = self.params(params);
         let inks = Arc::clone(&self.layer.inks);
-        let link = match inks.link(&source, params) {
+        let link = match self.cached_link(&source, params) {
             Ok(link) => link,
             Err(error) => {
                 self.shared.warn(format!("shading left out: {error}"));
@@ -940,7 +1151,7 @@ impl Device for RasterDevice {
 mod tests {
     use std::sync::Weak;
 
-    use rupdf_core::{CancelToken, Point};
+    use rupdf_core::CancelToken;
     use rupdf_display::{
         Backdrop, GlyphDrawing, GlyphProgram, ImageKind, ImageRequest, ImageSource, Raster,
         RasterSamples, Text, TextFont, TextSpan, Tile,

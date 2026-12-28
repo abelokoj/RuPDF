@@ -1,5 +1,7 @@
 //! `FlateDecode` and `BrotliDecode`, both directions.
 
+use std::cell::RefCell;
+
 use brotli::enc::StandardAlloc;
 use brotli::enc::backward_references::BrotliEncoderParams;
 use brotli::{BrotliDecompressStream, BrotliResult, BrotliState};
@@ -9,8 +11,100 @@ use miniz_oxide::inflate::core::{
     DecompressorOxide, TINFL_LZ_DICT_SIZE, decompress, inflate_flags,
 };
 
-use crate::CodecError;
 use crate::stream::{Engine, Status};
+use crate::{CodecError, Decoded};
+
+thread_local! {
+    static FLATE_DECOMPRESSOR: RefCell<Box<DecompressorOxide>> = RefCell::new(Box::default());
+}
+
+/// Decides how to read Flate data from its first two bytes.
+///
+/// Returns `(bytes_to_skip, tinfl_flags, optional_warning)`. A low half of 8 names the deflate
+/// method; raw deflate data does not start that way because it would mean a stored block with
+/// nonzero padding.
+fn inspect_header(
+    first: u8,
+    second: Option<u8>,
+) -> Result<(usize, u32, Option<CodecError>), CodecError> {
+    const DICTIONARY: u8 = 0x20;
+    let word = u16::from_be_bytes([first, second.unwrap_or(0)]);
+    if first & 0x0F != 8 {
+        return Ok((0, 0, Some(CodecError::Corrupt("zlib header is missing"))));
+    }
+    if word % 31 != 0 || first >> 4 > 7 {
+        return Ok((2, 0, Some(CodecError::Corrupt("zlib header is damaged"))));
+    }
+    if second.is_some_and(|flags| flags & DICTIONARY != 0) {
+        return Err(CodecError::Unsupported("zlib preset dictionary"));
+    }
+    Ok((0, inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER, None))
+}
+
+/// Decodes a whole `FlateDecode` buffer without a row predictor directly into the output `Vec`,
+/// reusing a thread-local `DecompressorOxide` and avoiding the 32 KiB wrapping window copy.
+pub(crate) fn decode_flate_slice(input: &[u8], limit: usize) -> Decoded {
+    const TOO_SHORT: CodecError = CodecError::Corrupt("deflate data ends too soon");
+    let Some(&first) = input.first() else {
+        return Decoded::failed(TOO_SHORT);
+    };
+    let (skip, header_flags, warning) = match inspect_header(first, input.get(1).copied()) {
+        Ok(parsed) => parsed,
+        Err(error) => return Decoded::failed(error),
+    };
+    let flags = header_flags | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let max_buf = limit.saturating_add(1);
+    let initial = input
+        .len()
+        .saturating_mul(3)
+        .clamp(64, 4 << 20)
+        .min(max_buf);
+    let mut out = vec![0_u8; initial];
+    let mut rest = input.get(skip..).unwrap_or_default();
+    let mut out_pos = 0_usize;
+
+    let error = FLATE_DECOMPRESSOR.with(|cell| {
+        let mut core = cell.borrow_mut();
+        core.init();
+        loop {
+            let (status, read, written) = decompress(&mut core, rest, &mut out, out_pos, flags);
+            out_pos += written;
+            if out_pos > limit {
+                out.truncate(limit);
+                return Some(CodecError::LimitExceeded);
+            }
+            match status {
+                TINFLStatus::Done => {
+                    out.truncate(out_pos);
+                    return warning;
+                }
+                TINFLStatus::Adler32Mismatch => {
+                    out.truncate(out_pos);
+                    return Some(CodecError::Corrupt("zlib checksum does not match"));
+                }
+                TINFLStatus::HasMoreOutput => {
+                    rest = rest.get(read..).unwrap_or_default();
+                    if out.len() >= max_buf {
+                        out.truncate(out_pos.min(limit));
+                        return Some(CodecError::LimitExceeded);
+                    }
+                    let next_len = out.len().saturating_mul(2).max(64).min(max_buf);
+                    out.resize(next_len, 0);
+                }
+                TINFLStatus::NeedsMoreInput | TINFLStatus::FailedCannotMakeProgress => {
+                    out.truncate(out_pos);
+                    return Some(TOO_SHORT);
+                }
+                _ => {
+                    out.truncate(out_pos);
+                    return Some(CodecError::Corrupt("deflate data"));
+                }
+            }
+        }
+    });
+
+    Decoded { data: out, error }
+}
 
 pub(crate) struct FlateDecoder {
     core: Box<DecompressorOxide>,
@@ -33,28 +127,11 @@ impl FlateDecoder {
         }
     }
 
-    /// Decides how to read the data from its first two bytes, and returns how many to skip.
-    ///
-    /// A low half of 8 names the deflate method. Raw deflate data does not start that way: it
-    /// would mean a stored block with nonzero padding.
     fn read_header(&mut self, first: u8, second: Option<u8>) -> Result<usize, CodecError> {
-        const DICTIONARY: u8 = 0x20;
-        let word = u16::from_be_bytes([first, second.unwrap_or(0)]);
-        if first & 0x0F != 8 {
-            self.flags = Some(0);
-            self.warning = Some(CodecError::Corrupt("zlib header is missing"));
-            return Ok(0);
-        }
-        if word % 31 != 0 || first >> 4 > 7 {
-            self.flags = Some(0);
-            self.warning = Some(CodecError::Corrupt("zlib header is damaged"));
-            return Ok(2);
-        }
-        if second.is_some_and(|flags| flags & DICTIONARY != 0) {
-            return Err(CodecError::Unsupported("zlib preset dictionary"));
-        }
-        self.flags = Some(inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER);
-        Ok(0)
+        let (skip, flags, warning) = inspect_header(first, second)?;
+        self.flags = Some(flags);
+        self.warning = warning;
+        Ok(skip)
     }
 }
 

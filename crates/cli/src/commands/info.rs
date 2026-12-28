@@ -113,7 +113,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let show_xobjects = !any_section || parsed.has('X');
     let show_invoice = !any_section || explicit_invoice;
 
-    let mut meta_map = serde_json::Map::new();
+    let mut meta_entries: Vec<(&'static str, String)> = Vec::new();
     for (label, key) in [
         ("format", MetadataKey::Format),
         ("encryption", MetadataKey::Encryption),
@@ -128,7 +128,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ("language", MetadataKey::Language),
     ] {
         if let Some(val) = doc.metadata(key) {
-            meta_map.insert(label.to_owned(), Value::String(val));
+            meta_entries.push((label, val));
         }
     }
 
@@ -163,12 +163,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ink_coverages = Some(coverages);
     }
 
-    let mut media_boxes: Vec<Value> = Vec::new();
-    let mut fonts_list: Vec<Value> = Vec::new();
-    let mut images_list: Vec<Value> = Vec::new();
-    let mut patterns_list: Vec<Value> = Vec::new();
-    let mut shadings_list: Vec<Value> = Vec::new();
-    let mut xobjects_list: Vec<Value> = Vec::new();
+    let mut media_boxes: Vec<MediaBoxEntry> = Vec::new();
+    let mut fonts_list: Vec<FontEntry> = Vec::new();
+    let mut images_list: Vec<ImageEntry> = Vec::new();
+    let mut patterns_list: Vec<StaticSubtypeEntry> = Vec::new();
+    let mut shadings_list: Vec<StaticSubtypeEntry> = Vec::new();
+    let mut xobjects_list: Vec<XObjectEntry> = Vec::new();
     let mut seen_fonts: BTreeSet<String> = BTreeSet::new();
     let mut seen_font_objs: HashSet<u32> = HashSet::new();
     let mut seen_images: BTreeSet<String> = BTreeSet::new();
@@ -186,18 +186,18 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut seen_shading_dict_objs: HashSet<u32> = HashSet::new();
     let mut visited_containers: HashSet<u32> = HashSet::new();
     let mut invoice_info: Option<InvoiceInfo> = None;
-    let mut portfolio_json: Option<Value> = None;
+    let mut portfolio_info: Option<PortfolioEntry> = None;
 
     if let Some(pdf) = doc.as_pdf() {
         let file = pdf.file();
         if let Some(col) = read_collection(file) {
-            portfolio_json = Some(json!({
-                "view": collection_view_name(col.view),
-                "initial_document": col.initial_document,
-                "schema_fields": col.schema.len(),
-            }));
+            portfolio_info = Some(PortfolioEntry {
+                view: collection_view_name(col.view),
+                initial_document: col.initial_document,
+                schema_fields: col.schema.len(),
+            });
         }
-        if show_invoice {
+        if show_invoice && pdf_may_have_invoice(file) {
             match read_invoice(file) {
                 Ok(inv) => invoice_info = inv,
                 Err(err) if explicit_invoice => return Err(err.into()),
@@ -211,12 +211,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if show_media {
                 let mb = page.media_box(file);
                 let cb = page.crop_box(file);
-                media_boxes.push(json!({
-                    "page": idx + 1,
-                    "media_box": [mb.x0, mb.y0, mb.x1, mb.y1],
-                    "crop_box": [cb.x0, cb.y0, cb.x1, cb.y1],
-                    "rotate": page.geometry(file).rotation(),
-                }));
+                media_boxes.push(MediaBoxEntry {
+                    page: idx + 1,
+                    media_box: [mb.x0, mb.y0, mb.x1, mb.y1],
+                    crop_box: Some([cb.x0, cb.y0, cb.x1, cb.y1]),
+                    rotate: Some(page.geometry(file).rotation()),
+                });
             }
             if need_resources && let Some(res_obj) = page.attribute("Resources") {
                 if let Some(res_ref) = res_obj.as_reference()
@@ -263,32 +263,119 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     } else if show_media {
         for &idx in &selected {
             if let Ok(b) = doc.page_bounds(idx) {
-                media_boxes.push(json!({
-                    "page": idx + 1,
-                    "media_box": [b.x0, b.y0, b.x1, b.y1],
-                }));
+                media_boxes.push(MediaBoxEntry {
+                    page: idx + 1,
+                    media_box: [b.x0, b.y0, b.x1, b.y1],
+                    crop_box: None,
+                    rotate: None,
+                });
             }
         }
     }
 
-    let invoice_json = invoice_info.as_ref().map(|inv| {
-        json!({
-            "standard": format!("{:?}", inv.standard),
-            "profile": inv.profile.conformance_level(),
-            "filename": inv.filename,
-            "xml_bytes": inv.xml.len(),
-            "invoice_number": inv.invoice_number,
-            "issue_date": inv.issue_date,
-            "seller_name": inv.seller_name,
-            "buyer_name": inv.buyer_name,
-            "currency": inv.currency,
-            "grand_total": inv.grand_total,
-            "due_payable": inv.due_payable,
-            "checksum_matches": inv.checksum_matches,
-        })
-    });
-
     if json_mode {
+        let mut meta_map = serde_json::Map::with_capacity(meta_entries.len());
+        for (label, val) in meta_entries {
+            meta_map.insert(label.to_owned(), Value::String(val));
+        }
+        let invoice_json = invoice_info.as_ref().map(|inv| {
+            json!({
+                "standard": format!("{:?}", inv.standard),
+                "profile": inv.profile.conformance_level(),
+                "filename": inv.filename,
+                "xml_bytes": inv.xml.len(),
+                "invoice_number": inv.invoice_number,
+                "issue_date": inv.issue_date,
+                "seller_name": inv.seller_name,
+                "buyer_name": inv.buyer_name,
+                "currency": inv.currency,
+                "grand_total": inv.grand_total,
+                "due_payable": inv.due_payable,
+                "checksum_matches": inv.checksum_matches,
+            })
+        });
+        let portfolio_json = portfolio_info.as_ref().map(|port| {
+            json!({
+                "view": port.view,
+                "initial_document": port.initial_document,
+                "schema_fields": port.schema_fields,
+            })
+        });
+        let media_json: Vec<Value> = media_boxes
+            .iter()
+            .map(|m| {
+                if let (Some(cb), Some(rot)) = (m.crop_box, m.rotate) {
+                    json!({
+                        "page": m.page,
+                        "media_box": m.media_box,
+                        "crop_box": cb,
+                        "rotate": rot,
+                    })
+                } else {
+                    json!({
+                        "page": m.page,
+                        "media_box": m.media_box,
+                    })
+                }
+            })
+            .collect();
+        let fonts_json: Vec<Value> = fonts_list
+            .iter()
+            .map(|f| {
+                json!({
+                    "page": f.page,
+                    "name": f.name,
+                    "embedded": f.embedded,
+                    "glyphs_used": Value::Null,
+                    "object": f.object,
+                })
+            })
+            .collect();
+        let images_json: Vec<Value> = images_list
+            .iter()
+            .map(|img| {
+                json!({
+                    "page": img.page,
+                    "width": img.width,
+                    "height": img.height,
+                    "bpc": img.bpc,
+                    "object": img.object,
+                })
+            })
+            .collect();
+        let patterns_json: Vec<Value> = patterns_list
+            .iter()
+            .map(|p| {
+                json!({
+                    "page": p.page,
+                    "name": p.name,
+                    "object": p.object,
+                    "subtype": p.subtype,
+                })
+            })
+            .collect();
+        let shadings_json: Vec<Value> = shadings_list
+            .iter()
+            .map(|s| {
+                json!({
+                    "page": s.page,
+                    "name": s.name,
+                    "object": s.object,
+                    "subtype": s.subtype,
+                })
+            })
+            .collect();
+        let xobjects_json: Vec<Value> = xobjects_list
+            .iter()
+            .map(|x| {
+                json!({
+                    "page": x.page,
+                    "name": x.name,
+                    "object": x.object,
+                    "subtype": x.subtype,
+                })
+            })
+            .collect();
         let mut payload = json!({
             "command": "info",
             "input": input_path,
@@ -298,12 +385,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "metadata": Value::Object(meta_map),
             "invoice": invoice_json,
             "portfolio": portfolio_json,
-            "media_boxes": media_boxes,
-            "fonts": fonts_list,
-            "images": images_list,
-            "patterns": patterns_list,
-            "shadings": shadings_list,
-            "xobjects": xobjects_list,
+            "media_boxes": media_json,
+            "fonts": fonts_json,
+            "images": images_json,
+            "patterns": patterns_json,
+            "shadings": shadings_json,
+            "xobjects": xobjects_json,
         });
         if let Some(coverages) = &ink_coverages
             && let Some(obj) = payload.as_object_mut()
@@ -331,15 +418,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     writeln!(io.stdout, "{input_path}:")?;
     writeln!(io.stdout, "Format: {:?}", doc.format())?;
     writeln!(io.stdout, "Pages: {page_count}")?;
-    for (k, v) in &meta_map {
-        if let Some(s) = v.as_str() {
-            writeln!(io.stdout, "  {k}: {s}")?;
-        }
+    for (k, v) in &meta_entries {
+        writeln!(io.stdout, "  {k}: {v}")?;
     }
     if show_media && !media_boxes.is_empty() {
         writeln!(io.stdout, "Mediaboxes ({}):", media_boxes.len())?;
         for m in &media_boxes {
-            writeln!(io.stdout, "  page {}: {}", m["page"], m["media_box"])?;
+            write!(io.stdout, "  page {}: ", m.page)?;
+            write_compact_box(io.stdout, m.media_box)?;
+            writeln!(io.stdout)?;
         }
     }
     if show_fonts && !fonts_list.is_empty() {
@@ -348,9 +435,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             writeln!(
                 io.stdout,
                 "  page {}: {} (embedded={})",
-                f["page"],
-                f["name"].as_str().unwrap_or(""),
-                f["embedded"]
+                f.page, f.name, f.embedded
             )?;
         }
     }
@@ -360,30 +445,20 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             writeln!(
                 io.stdout,
                 "  page {}: {}x{} {}bpc",
-                img["page"], img["width"], img["height"], img["bpc"]
+                img.page, img.width, img.height, img.bpc
             )?;
         }
     }
     if show_patterns && !patterns_list.is_empty() {
         writeln!(io.stdout, "Patterns ({}):", patterns_list.len())?;
         for p in &patterns_list {
-            writeln!(
-                io.stdout,
-                "  page {}: /{}",
-                p["page"],
-                p["name"].as_str().unwrap_or("")
-            )?;
+            writeln!(io.stdout, "  page {}: /{}", p.page, p.name)?;
         }
     }
     if show_shadings && !shadings_list.is_empty() {
         writeln!(io.stdout, "Shadings ({}):", shadings_list.len())?;
         for s in &shadings_list {
-            writeln!(
-                io.stdout,
-                "  page {}: /{}",
-                s["page"],
-                s["name"].as_str().unwrap_or("")
-            )?;
+            writeln!(io.stdout, "  page {}: /{}", s.page, s.name)?;
         }
     }
     if show_xobjects && !xobjects_list.is_empty() {
@@ -392,9 +467,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             writeln!(
                 io.stdout,
                 "  page {}: /{} ({})",
-                x["page"],
-                x["name"].as_str().unwrap_or(""),
-                x["subtype"].as_str().unwrap_or("unknown")
+                x.page,
+                x.name,
+                x.subtype.as_deref().unwrap_or("unknown")
             )?;
         }
     }
@@ -437,15 +512,79 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
     }
 
-    if let Some(ref port) = portfolio_json {
-        writeln!(
-            io.stdout,
-            "Portfolio: view={}",
-            port["view"].as_str().unwrap_or("details")
-        )?;
+    if let Some(ref port) = portfolio_info {
+        writeln!(io.stdout, "Portfolio: view={}", port.view)?;
     }
 
     Ok(())
+}
+
+struct MediaBoxEntry {
+    page: usize,
+    media_box: [f32; 4],
+    crop_box: Option<[f32; 4]>,
+    rotate: Option<i32>,
+}
+
+struct FontEntry {
+    page: usize,
+    name: String,
+    embedded: bool,
+    object: Option<u32>,
+}
+
+struct ImageEntry {
+    page: usize,
+    width: i64,
+    height: i64,
+    bpc: i64,
+    object: Option<u32>,
+}
+
+struct StaticSubtypeEntry {
+    page: usize,
+    name: String,
+    object: Option<u32>,
+    subtype: Option<&'static str>,
+}
+
+struct XObjectEntry {
+    page: usize,
+    name: String,
+    object: Option<u32>,
+    subtype: Option<String>,
+}
+
+struct PortfolioEntry {
+    view: &'static str,
+    initial_document: Option<String>,
+    schema_fields: usize,
+}
+
+fn pdf_may_have_invoice(file: &File) -> bool {
+    let root = file.root();
+    if root.contains_key("AF") {
+        return true;
+    }
+    file.get(&root, "Names")
+        .as_dict()
+        .is_some_and(|names| names.contains_key("EmbeddedFiles"))
+}
+
+fn write_compact_box(out: &mut dyn std::io::Write, b: [f32; 4]) -> std::io::Result<()> {
+    out.write_all(b"[")?;
+    for (i, v) in b.into_iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        let d = f64::from(v);
+        if d.is_finite() && d.fract() == 0.0 && d.abs() < 1e15 {
+            write!(out, "{d:.1}")?;
+        } else {
+            write!(out, "{d}")?;
+        }
+    }
+    out.write_all(b"]")
 }
 
 const MAX_FORM_RESOURCE_DEPTH: usize = 16;
@@ -474,11 +613,11 @@ struct RecursiveResourceCollector<'a> {
     seen_pattern_dict_objs: &'a mut HashSet<u32>,
     seen_shading_dict_objs: &'a mut HashSet<u32>,
     visited_containers: &'a mut HashSet<u32>,
-    fonts_list: &'a mut Vec<Value>,
-    images_list: &'a mut Vec<Value>,
-    patterns_list: &'a mut Vec<Value>,
-    shadings_list: &'a mut Vec<Value>,
-    xobjects_list: &'a mut Vec<Value>,
+    fonts_list: &'a mut Vec<FontEntry>,
+    images_list: &'a mut Vec<ImageEntry>,
+    patterns_list: &'a mut Vec<StaticSubtypeEntry>,
+    shadings_list: &'a mut Vec<StaticSubtypeEntry>,
+    xobjects_list: &'a mut Vec<XObjectEntry>,
 }
 
 impl RecursiveResourceCollector<'_> {
@@ -518,13 +657,12 @@ impl RecursiveResourceCollector<'_> {
                     let embedded = is_font_dict_embedded(self.file, fdict);
                     let key = format!("{font_name}|{embedded}");
                     if self.seen_fonts.insert(key) {
-                        self.fonts_list.push(json!({
-                            "page": self.page_num,
-                            "name": font_name,
-                            "embedded": embedded,
-                            "glyphs_used": Value::Null,
-                            "object": obj_num,
-                        }));
+                        self.fonts_list.push(FontEntry {
+                            page: self.page_num,
+                            name: font_name,
+                            embedded,
+                            object: obj_num,
+                        });
                     }
                 }
             }
@@ -556,12 +694,12 @@ impl RecursiveResourceCollector<'_> {
                             .as_int()
                             .and_then(shading_type_name)
                     });
-                    self.shadings_list.push(json!({
-                        "page": self.page_num,
-                        "name": name.to_text(),
-                        "object": obj_num,
-                        "subtype": subtype,
-                    }));
+                    self.shadings_list.push(StaticSubtypeEntry {
+                        page: self.page_num,
+                        name: name.to_text().into_owned(),
+                        object: obj_num,
+                        subtype,
+                    });
                 }
             }
         }
@@ -590,12 +728,12 @@ impl RecursiveResourceCollector<'_> {
                                     .as_int()
                                     .and_then(pattern_type_name)
                             });
-                            self.patterns_list.push(json!({
-                                "page": self.page_num,
-                                "name": name.to_text(),
-                                "object": obj_num,
-                                "subtype": subtype,
-                            }));
+                            self.patterns_list.push(StaticSubtypeEntry {
+                                page: self.page_num,
+                                name: name.to_text().into_owned(),
+                                object: obj_num,
+                                subtype,
+                            });
                         }
                     }
                     // Tiling patterns (PatternType 1) carry their own /Resources dictionary.
@@ -642,12 +780,12 @@ impl RecursiveResourceCollector<'_> {
                     if self.show_xobjects {
                         let key = format!("{}|{:?}", name.to_text(), obj_num);
                         if self.seen_xobjects.insert(key) {
-                            self.xobjects_list.push(json!({
-                                "page": self.page_num,
-                                "name": name.to_text(),
-                                "object": obj_num,
-                                "subtype": subtype,
-                            }));
+                            self.xobjects_list.push(XObjectEntry {
+                                page: self.page_num,
+                                name: name.to_text().into_owned(),
+                                object: obj_num,
+                                subtype: subtype.clone(),
+                            });
                         }
                     }
                     if self.show_images
@@ -666,13 +804,13 @@ impl RecursiveResourceCollector<'_> {
                                 .unwrap_or(if is_mask { 1 } else { 8 });
                             let key = format!("{obj_num:?}|{w}x{h}");
                             if self.seen_images.insert(key) {
-                                self.images_list.push(json!({
-                                    "page": self.page_num,
-                                    "width": w,
-                                    "height": h,
-                                    "bpc": bpc,
-                                    "object": obj_num,
-                                }));
+                                self.images_list.push(ImageEntry {
+                                    page: self.page_num,
+                                    width: w,
+                                    height: h,
+                                    bpc,
+                                    object: obj_num,
+                                });
                             }
                         }
                     }

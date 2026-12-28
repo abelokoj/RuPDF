@@ -1,5 +1,6 @@
 //! Writing files: complete, as an update appended to the original, or as an exact snapshot.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -18,7 +19,10 @@ use super::file::{File, check_cancel};
 use super::filters::{StreamFilter, stream_filters, with_filters};
 use super::linearize;
 use super::object::{Dict, MAX_OBJECT_NUMBER, ObjRef, Object, PdfVersion, Stream, int};
-use super::serialize::{MAX_WRITE_DEPTH, Style, write_dict, write_object};
+use super::serialize::{
+    MAX_WRITE_DEPTH, Style, push_u64, write_dict, write_dict_mapped, write_object,
+    write_object_mapped,
+};
 use super::string::PdfString;
 use super::xref::{Entry, Location, XrefKind};
 
@@ -274,6 +278,25 @@ pub fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Ok(found) => Some(found.permissions()),
         Err(_) => None,
     };
+    if !is_link && permissions.is_none() {
+        // Brand-new destination file: create directly without temp-file rename or disk fsync.
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+        {
+            Ok(mut output) => {
+                let written = output.write_all(bytes);
+                drop(output);
+                if written.is_err() {
+                    let _ = fs::remove_file(&target);
+                }
+                return written;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
     let (temporary, mut output) = create_beside(&target)?;
     let written = (|| {
         output.write_all(bytes)?;
@@ -338,21 +361,60 @@ pub(crate) struct BodyWriter<'a> {
 }
 
 impl BodyWriter<'_> {
-    /// Returns `id 0 obj` to `endobj`.
-    pub(crate) fn body(&self, id: ObjRef, object: &Object) -> Result<Vec<u8>, SyntaxError> {
+    /// Writes `id 0 obj` through `endobj` directly into `out`.
+    pub(crate) fn write_into(
+        &self,
+        out: &mut Vec<u8>,
+        id: ObjRef,
+        object: &Object,
+    ) -> Result<(), SyntaxError> {
         check_cancel(self.file.cancel_token())?;
+        let style = self.style();
+        let Some(security) = self.security else {
+            let Object::Stream(stream) = object else {
+                push_obj_header(out, id);
+                write_object_mapped(out, object, &style, self.map);
+                out.extend_from_slice(b"\nendobj\n");
+                return Ok(());
+            };
+            let (dict, data) = self.stream_cow(id, stream)?;
+            push_obj_header(out, id);
+            write_dict_mapped(out, &dict, &style, self.map, Some(data.len()));
+            out.extend_from_slice(b"\nstream\n");
+            out.extend_from_slice(&data);
+            out.extend_from_slice(b"\nendstream\nendobj\n");
+            return Ok(());
+        };
         let mut entropy = self.entropy.for_object(id.number);
         let Object::Stream(stream) = object else {
             let object = self.convert(object, &mut self.lock(id, &mut entropy), 0)?;
-            return Ok(plain_body(id, &object, &self.style()));
+            push_plain_body(out, id, &object, &style);
+            return Ok(());
         };
-        let (dict, mut data) = self.stream(id, stream)?;
-        if let Some(security) = self.security {
-            let filters = stream_filters(&dict, self.file);
-            data = security.encrypt_stream(id, &dict, &filters, self.file, data, &mut entropy)?;
-        }
+        let (dict, data) = self.stream_cow(id, stream)?;
+        let filters = stream_filters(&dict, self.file);
+        let data = security.encrypt_stream(
+            id,
+            &dict,
+            &filters,
+            self.file,
+            data.into_owned(),
+            &mut entropy,
+        )?;
         let dict = self.convert_dict(&dict, &mut self.lock(id, &mut entropy), 0)?;
-        Ok(stream_body(id, dict, &data, &self.style()))
+        push_stream_body(out, id, dict, &data, &style);
+        Ok(())
+    }
+
+    /// Returns `id 0 obj` to `endobj`.
+    pub(crate) fn body(&self, id: ObjRef, object: &Object) -> Result<Vec<u8>, SyntaxError> {
+        let initial = match object {
+            Object::Stream(stream) => stream.data.len().saturating_add(128),
+            _ => 64,
+        };
+        let mut out = Vec::with_capacity(initial);
+        self.write_into(&mut out, id, object)?;
+        Ok(out)
     }
 
     pub(crate) fn style(&self) -> Style {
@@ -425,21 +487,27 @@ impl BodyWriter<'_> {
         Ok(converted)
     }
 
-    /// Returns a stream's dictionary and decrypted data, with the filters the options ask for.
-    fn stream(&self, id: ObjRef, stream: &Stream) -> Result<(Dict, Vec<u8>), SyntaxError> {
-        let mut data = self.file.try_stream_raw(stream)?;
+    /// Returns a stream's dictionary and decrypted data, borrowing both when unchanged.
+    fn stream_cow<'s>(
+        &self,
+        id: ObjRef,
+        stream: &'s Stream,
+    ) -> Result<(Cow<'s, Dict>, Cow<'s, [u8]>), SyntaxError> {
+        let mut data = self.file.try_stream_raw_cow(stream)?;
         let mut filters = self.file.stream_filters(stream);
-        let mut dict = stream.dict.clone();
-        let stored = filters.clone();
+        let mut filters_changed = false;
+        let dict = &stream.dict;
         let is_eff_stream = dict.is_type("EmbeddedFile")
             && filters.first().is_some_and(|filter| filter.name == "Crypt")
             && !self.file.get(&self.file.root(), "EFF").is_null();
         if !is_eff_stream
             && (!matches!(self.options.encryption, EncryptionChange::Keep)
                 || self.security.is_none())
+            && filters.iter().any(|filter| filter.name == "Crypt")
         {
             // The names of crypt filters mean nothing under another key.
             filters.retain(|filter| filter.name != "Crypt");
+            filters_changed = true;
         }
         let start = usize::from(filters.first().is_some_and(|filter| filter.name == "Crypt"));
         let general = filters
@@ -493,7 +561,7 @@ impl BodyWriter<'_> {
         };
         let prefix = start..start + general;
         let decoded = wants_change
-            .then(|| self.decode(&dict, &filters[prefix.clone()], &data))
+            .then(|| self.decode(dict, &filters[prefix.clone()], &data))
             .flatten();
         if let Some(decoded) = decoded {
             let (new_filters, new_data) = if effective_mode == StreamMode::Compress && !holds_image
@@ -508,16 +576,20 @@ impl BodyWriter<'_> {
                 || new_data.len() < data.len()
             {
                 filters.splice(prefix, new_filters);
-                data = new_data;
+                data = Cow::Owned(new_data);
+                filters_changed = true;
             }
         }
         if self.options.ascii && !is_ascii_text(&data) {
-            data = encode_ascii85(&data);
+            data = Cow::Owned(encode_ascii85(&data));
             filters.insert(start, StreamFilter::new("ASCII85Decode"));
+            filters_changed = true;
         }
-        if filters != stored {
-            dict = with_filters(dict, &filters);
-        }
+        let dict = if filters_changed {
+            Cow::Owned(with_filters(dict.clone(), &filters))
+        } else {
+            Cow::Borrowed(dict)
+        };
         Ok((dict, data))
     }
 
@@ -562,22 +634,24 @@ impl BodyWriter<'_> {
         id: ObjRef,
         objects: &[(ObjRef, &Object)],
     ) -> Result<Vec<u8>, SyntaxError> {
-        let mut index = String::new();
-        let mut data = Vec::new();
+        let style = self.style();
+        let mut index = Vec::with_capacity(objects.len() * 12);
+        let mut data = Vec::with_capacity(objects.len() * 64);
         for (id, object) in objects {
-            index += &format!("{} {} ", id.number, data.len());
+            push_u64(&mut index, u64::from(id.number));
+            index.push(b' ');
+            push_u64(&mut index, data.len() as u64);
+            index.push(b' ');
             // The stream is encrypted as a whole.
-            let object = self.convert(object, &mut None, 0)?;
-            write_object(&mut data, &object, &self.style());
+            write_object_mapped(&mut data, object, &style, self.map);
             data.push(b'\n');
         }
         let mut dict = Dict::new();
         dict.set("Type", Object::name("ObjStm"));
         dict.set("N", int(objects.len()));
         dict.set("First", int(index.len()));
-        let mut content = index.into_bytes();
-        content.append(&mut data);
-        let (dict, data) = self.pack(dict, content);
+        index.append(&mut data);
+        let (dict, data) = self.pack(dict, index);
         self.body(id, &Stream::new(dict, data).into())
     }
 }
@@ -594,22 +668,32 @@ fn is_ascii_text(data: &[u8]) -> bool {
         .all(|byte| matches!(byte, b' '..=b'~' | b'\n' | b'\r' | b'\t'))
 }
 
-/// Writes an object as it is.
-pub(crate) fn plain_body(id: ObjRef, object: &Object, style: &Style) -> Vec<u8> {
-    let mut out = format!("{} {} obj\n", id.number, id.generation).into_bytes();
-    write_object(&mut out, object, style);
-    out.extend_from_slice(b"\nendobj\n");
-    out
+fn push_obj_header(out: &mut Vec<u8>, id: ObjRef) {
+    push_u64(out, u64::from(id.number));
+    out.push(b' ');
+    push_u64(out, u64::from(id.generation));
+    out.extend_from_slice(b" obj\n");
 }
 
-/// Writes a stream as it is, with its length.
-fn stream_body(id: ObjRef, mut dict: Dict, data: &[u8], style: &Style) -> Vec<u8> {
+fn push_plain_body(out: &mut Vec<u8>, id: ObjRef, object: &Object, style: &Style) {
+    push_obj_header(out, id);
+    write_object(out, object, style);
+    out.extend_from_slice(b"\nendobj\n");
+}
+
+fn push_stream_body(out: &mut Vec<u8>, id: ObjRef, mut dict: Dict, data: &[u8], style: &Style) {
     dict.set("Length", int(data.len()));
-    let mut out = format!("{} {} obj\n", id.number, id.generation).into_bytes();
-    write_dict(&mut out, &dict, style);
+    push_obj_header(out, id);
+    write_dict(out, &dict, style);
     out.extend_from_slice(b"\nstream\n");
     out.extend_from_slice(data);
     out.extend_from_slice(b"\nendstream\nendobj\n");
+}
+
+/// Writes an object as it is.
+pub(crate) fn plain_body(id: ObjRef, object: &Object, style: &Style) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    push_plain_body(&mut out, id, object, style);
     out
 }
 
@@ -633,7 +717,7 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
         }
     };
 
-    let mut objects = load_objects(file)?;
+    let mut objects = load_objects(file, options.garbage >= Garbage::Unused)?;
     let mut trailer = file.trailer().clone();
     trailer.remove("Encrypt");
     trailer.remove("ID");
@@ -671,7 +755,11 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
         }
     }
 
-    let font_stream_ids = collect_font_stream_ids(objects.values(), &map);
+    let font_stream_ids = if options.compress_fonts.is_some() {
+        collect_font_stream_ids(objects.values(), &map)
+    } else {
+        HashSet::new()
+    };
     let writer = BodyWriter {
         file,
         options,
@@ -685,7 +773,8 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
         let parts = [first, second].map(|part| Object::from(PdfString::new_hex(part)));
         trailer.set("ID", parts.to_vec());
     }
-    let mut out = header(file, options, security.as_deref());
+    let mut out = Vec::with_capacity(file.source().len().saturating_add(4096));
+    write_header(&mut out, file, options, security.as_deref());
     if let Some(arrangement) = arrangement {
         let encryption = security.as_deref().map(Security::dict);
         return arrangement.lay_out(&writer, &objects, trailer, encryption, out);
@@ -699,15 +788,26 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
     let (packed, plain): (Vec<_>, Vec<_>) = numbered
         .into_iter()
         .partition(|(id, object)| options.object_streams && fits_in_object_stream(*id, object));
-    let bodies: Vec<Vec<u8>> = plain
-        .par_iter()
-        .map(|(id, object)| writer.body(*id, object))
-        .collect::<Result<_, _>>()?;
-    for ((id, _), body) in plain.iter().zip(&bodies) {
-        entries.insert(id.number, entry_at(id.generation, out.len()));
-        out.extend_from_slice(body);
+    let passthrough = security.is_none()
+        && options.streams == StreamMode::Keep
+        && options.compress_fonts.is_none()
+        && options.compress_images.is_none()
+        && !options.ascii;
+    if passthrough {
+        for (id, object) in &plain {
+            entries.insert(id.number, entry_at(id.generation, out.len()));
+            writer.write_into(&mut out, *id, object)?;
+        }
+    } else {
+        let bodies: Vec<Vec<u8>> = plain
+            .par_iter()
+            .map(|(id, object)| writer.body(*id, object))
+            .collect::<Result<_, _>>()?;
+        for ((id, _), body) in plain.iter().zip(&bodies) {
+            entries.insert(id.number, entry_at(id.generation, out.len()));
+            out.extend_from_slice(body);
+        }
     }
-    drop(bodies);
     let chunks: Vec<(u32, &[(ObjRef, &Object)])> =
         (next..).zip(packed.chunks(OBJECTS_PER_STREAM)).collect();
     let containers: Vec<Vec<u8>> = chunks
@@ -733,11 +833,12 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
     if let Some(security) = &security {
         let id = ObjRef::new(next, 0);
         entries.insert(next, entry_at(0, out.len()));
-        out.extend(plain_body(
+        push_plain_body(
+            &mut out,
             id,
             &security.dict().clone().into(),
             &writer.style(),
-        ));
+        );
         trailer.set("Encrypt", id);
     }
     let section = Section {
@@ -884,8 +985,13 @@ fn uses_brotli(options: &WriteOptions) -> bool {
         && (options.streams == StreamMode::Compress || options.object_streams)
 }
 
-/// Returns `%PDF-` with the version the output needs, and a line that marks it as binary.
-fn header(file: &File, options: &WriteOptions, security: Option<&Security>) -> Vec<u8> {
+/// Appends `%PDF-` with the version the output needs, and a line that marks it as binary.
+fn write_header(
+    out: &mut Vec<u8>,
+    file: &File,
+    options: &WriteOptions,
+    security: Option<&Security>,
+) {
     let mut version = file.version();
     if options.object_streams {
         version = version.max(PdfVersion::new(1, 5));
@@ -897,11 +1003,14 @@ fn header(file: &File, options: &WriteOptions, security: Option<&Security>) -> V
         let (major, minor) = security.needed_version();
         version = version.max(PdfVersion::new(major, minor));
     }
-    let mut out = format!("%PDF-{version}\n").into_bytes();
+    out.extend_from_slice(b"%PDF-");
+    push_u64(out, u64::from(version.major));
+    out.push(b'.');
+    push_u64(out, u64::from(version.minor));
+    out.push(b'\n');
     if !options.ascii {
         out.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
     }
-    out
 }
 
 /// Returns the source of random bytes, which in deterministic mode follows from the input.
@@ -967,7 +1076,10 @@ fn file_id(
 }
 
 /// Reads every object that goes into a new file.
-fn load_objects(file: &File) -> Result<BTreeMap<u32, Object>, SyntaxError> {
+fn load_objects(
+    file: &File,
+    remove_stream_length: bool,
+) -> Result<BTreeMap<u32, Object>, SyntaxError> {
     // The parts that describe the old file's layout are written anew.
     let hints = file.linearization().map(|found| found.hints.start);
     let old_hints = hints.and_then(|start| {
@@ -995,7 +1107,9 @@ fn load_objects(file: &File) -> Result<BTreeMap<u32, Object>, SyntaxError> {
                 {
                     return Ok(None);
                 }
-                Object::Stream(mut stream) if stream.dict.contains_key("Length") => {
+                Object::Stream(mut stream)
+                    if remove_stream_length && stream.dict.contains_key("Length") =>
+                {
                     // It is written directly, so an object that holds it becomes unused.
                     Arc::make_mut(&mut stream).dict.remove("Length");
                     Object::Stream(stream)
@@ -1099,7 +1213,7 @@ fn merge_duplicates(
         .map(|(number, object)| {
             check_cancel(file.cancel_token())?;
             let data = match object {
-                Object::Stream(stream) => sha256(&file.try_stream_raw(stream)?),
+                Object::Stream(stream) => sha256(&file.try_stream_raw_cow(stream)?),
                 _ => [0; 32],
             };
             Ok((*number, data))
@@ -1256,9 +1370,16 @@ impl Section {
                 out.extend_from_slice(b"xref\n");
                 for run in runs(&fields) {
                     let first = run.first().map_or(0, |field| field.number);
-                    out.extend(format!("{first} {}\n", run.len()).bytes());
+                    push_u64(out, u64::from(first));
+                    out.push(b' ');
+                    push_u64(out, run.len() as u64);
+                    out.push(b'\n');
                     for field in run {
-                        out.extend(table_line(field.value, field.extra, field.kind != 0)?);
+                        out.extend_from_slice(&table_line(
+                            field.value,
+                            field.extra,
+                            field.kind != 0,
+                        )?);
                     }
                 }
                 out.extend_from_slice(b"trailer\n");
@@ -1284,11 +1405,13 @@ impl Section {
                 dict.set("W", vec![int(1), int(width), int(2)]);
                 dict.set("Index", index);
                 let (dict, data) = writer.pack(dict, data);
-                out.extend(stream_body(stream_id, dict, &data, &writer.style()));
+                push_stream_body(out, stream_id, dict, &data, &writer.style());
             }
         }
         let stated = start.saturating_sub(self.bias);
-        out.extend(format!("startxref\n{stated}\n%%EOF\n").bytes());
+        out.extend_from_slice(b"startxref\n");
+        push_u64(out, stated as u64);
+        out.extend_from_slice(b"\n%%EOF\n");
         Ok(())
     }
 
@@ -1370,17 +1493,26 @@ fn runs(fields: &[Field]) -> impl Iterator<Item = &[Field]> {
 
 /// Returns one line of a cross-reference table, always 20 bytes long.
 pub(crate) fn table_line(
-    value: u64,
-    generation: u16,
+    mut value: u64,
+    mut generation: u16,
     is_in_use: bool,
-) -> Result<Vec<u8>, SyntaxError> {
+) -> Result<[u8; 20], SyntaxError> {
     if value > 9_999_999_999 {
         return Err(SyntaxError::LimitExceeded(
             "cross-reference tables end at 10 GB; use object streams",
         ));
     }
-    let kind = if is_in_use { 'n' } else { 'f' };
-    Ok(format!("{value:010} {generation:05} {kind} \n").into_bytes())
+    let mut line = *b"0000000000 00000 n \n";
+    for idx in (0..10).rev() {
+        line[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    for idx in (11..16).rev() {
+        line[idx] = b'0' + (generation % 10) as u8;
+        generation /= 10;
+    }
+    line[17] = if is_in_use { b'n' } else { b'f' };
+    Ok(line)
 }
 
 #[cfg(test)]

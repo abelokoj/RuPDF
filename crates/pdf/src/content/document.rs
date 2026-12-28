@@ -6,8 +6,8 @@ use std::sync::{Arc, OnceLock};
 use rupdf_color::DefaultColorSpaces;
 use rupdf_core::{CancelToken, DocumentFormat, Matrix, Rect};
 use rupdf_display::{
-    BlendMode, Destination, DisplayList, Event, Group, Link, MetadataKey, OutlineItem, PageError,
-    PageOptions, PageParts, PagedDocument,
+    BlendMode, Destination, Device, DeviceError, DisplayList, Event, Group, Link, MetadataKey,
+    OutlineItem, PageError, PageOptions, PageParts, PagedDocument,
 };
 
 use super::action::{Action, Navigator, find_named_text};
@@ -237,6 +237,99 @@ impl PdfDocument {
             .get_or_init(|| Navigator::new(self.file()))
     }
 
+    /// Streams the drawing events of page `page` directly into `device`, avoiding [`DisplayList`]
+    /// materialization when the page has no transparency group requiring buffered blending.
+    ///
+    /// Does not call [`Device::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageError`] if the page cannot be read, the operation is cancelled, or `device`
+    /// returns an error.
+    pub fn interpret_into(
+        &self,
+        page: usize,
+        options: &PageOptions,
+        device: &mut dyn Device,
+    ) -> Result<(), PageError> {
+        let file = self.file();
+        options.cancel.check()?;
+        let page = file.page(page).map_err(page_error)?;
+        let geometry = page.geometry(file);
+        let to_page = geometry.to_page();
+        let bounds = geometry.bounds();
+        let resources = page_resources(file, &page).map_err(page_error)?;
+        let content = if options.parts == PageParts::Annotations {
+            Vec::new()
+        } else {
+            page_content(file, &page).map_err(page_error)?
+        };
+        let layers = self.layers.for_usage(file, options.usage);
+        let defaults = self.loader.page_color_spaces(page.dict(), &resources);
+
+        if options.parts != PageParts::Annotations && page_has_transparency_group(file, &page) {
+            let mut interpreter = Interpreter::new(
+                &self.loader,
+                &self.programs,
+                layers,
+                &options.cancel,
+                bounds,
+            );
+            if defaults != DefaultColorSpaces::default() {
+                interpreter.set_defaults(defaults);
+            }
+            let start = interpreter.buffered_len();
+            let mut frame = Frame::new(GraphicsState::new(to_page), Arc::clone(&resources));
+            frame.struct_parents = file.get(page.dict(), "StructParents").as_int();
+            interpreter.run_page(&content, frame);
+            blend_page(&mut interpreter, start, &page, &resources, bounds);
+            if options.parts != PageParts::Contents {
+                let builder = self.appearances.as_deref();
+                interpreter.draw_annotations(&page, to_page, &resources, options.usage, builder);
+            }
+            if interpreter.stopped == Some(Stop::Cancelled) {
+                return Err(PageError::Cancelled);
+            }
+            for event in interpreter.into_events() {
+                options.cancel.check()?;
+                match device.event(&event) {
+                    Ok(()) => {}
+                    Err(DeviceError::Cancelled) => return Err(PageError::Cancelled),
+                    Err(err) => return Err(PageError::Document(Box::new(err))),
+                }
+            }
+            return Ok(());
+        }
+
+        let mut interpreter = Interpreter::new_direct(
+            &self.loader,
+            &self.programs,
+            layers,
+            &options.cancel,
+            bounds,
+            device,
+        );
+        if defaults != DefaultColorSpaces::default() {
+            interpreter.set_defaults(defaults);
+        }
+        if options.parts != PageParts::Annotations {
+            let mut frame = Frame::new(GraphicsState::new(to_page), Arc::clone(&resources));
+            frame.struct_parents = file.get(page.dict(), "StructParents").as_int();
+            interpreter.run_page(&content, frame);
+        }
+        if options.parts != PageParts::Contents && interpreter.stopped.is_none() {
+            let builder = self.appearances.as_deref();
+            interpreter.draw_annotations(&page, to_page, &resources, options.usage, builder);
+        }
+        if interpreter.stopped == Some(Stop::Cancelled) {
+            return Err(PageError::Cancelled);
+        }
+        if let Some(err) = interpreter.take_device_error() {
+            return Err(PageError::Document(Box::new(err)));
+        }
+        Ok(())
+    }
+
     fn draw(&self, index: usize, options: &PageOptions) -> Result<DisplayList, PageError> {
         let file = self.file();
         options.cancel.check()?;
@@ -264,7 +357,7 @@ impl PdfDocument {
             interpreter.set_defaults(defaults);
         }
         if options.parts != PageParts::Annotations {
-            let start = interpreter.events.len();
+            let start = interpreter.buffered_len();
             let mut frame = Frame::new(GraphicsState::new(to_page), Arc::clone(&resources));
             frame.struct_parents = file.get(page.dict(), "StructParents").as_int();
             interpreter.run_page(&content, frame);
@@ -277,17 +370,27 @@ impl PdfDocument {
         if interpreter.stopped == Some(Stop::Cancelled) {
             return Err(PageError::Cancelled);
         }
-        let mut list = DisplayList::builder(bounds);
-        for event in interpreter.events {
+        let events = interpreter.into_events();
+        let mut list = DisplayList::builder_with_capacity(bounds, events.len());
+        for event in events {
             list.push(event);
         }
         Ok(list.finish())
     }
 }
 
+/// Returns whether the page declares a transparency group with a blending color space.
+fn page_has_transparency_group(file: &File, page: &Page) -> bool {
+    let group = file.get(page.dict(), "Group");
+    group.as_dict().is_some_and(|group| {
+        read::name(file, group, "S").is_some_and(|kind| kind == "Transparency")
+            && !file.get(group, "CS").is_null()
+    })
+}
+
 /// Puts the page content into its transparency group, if that has a color space to blend in.
 fn blend_page(
-    interpreter: &mut Interpreter<'_>,
+    interpreter: &mut Interpreter<'_, '_>,
     start: usize,
     page: &Page,
     resources: &Dict,
@@ -316,7 +419,7 @@ fn blend_page(
         blend_mode: BlendMode::Normal,
         alpha: 1.0,
     }));
-    interpreter.events.insert(start, begin);
+    interpreter.insert_buffered_event(start, begin);
     interpreter.emit(Event::EndGroup);
 }
 

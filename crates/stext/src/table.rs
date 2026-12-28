@@ -730,9 +730,18 @@ fn lattices(across: &[Stroke], down: &[Stroke], tuning: &Tuning) -> Vec<Lattice>
     let mut groups = Groups::new(across.len() + down.len());
     let snap = tuning.rule_snap;
     let reaches = |stroke: &Stroke, at: f32| (stroke.from - snap..=stroke.to + snap).contains(&at);
+    let mut down_order: Vec<usize> = (0..down.len()).collect();
+    down_order.sort_by(|&a, &b| down[a].at.total_cmp(&down[b].at));
     for (row, a) in across.iter().enumerate() {
-        for (column, d) in down.iter().enumerate() {
-            if reaches(a, d.at) && reaches(d, a.at) {
+        let min_x = a.from - snap;
+        let max_x = a.to + snap;
+        let start = down_order.partition_point(|&col| down[col].at < min_x);
+        for &column in &down_order[start..] {
+            let d = &down[column];
+            if d.at > max_x {
+                break;
+            }
+            if reaches(d, a.at) {
                 groups.join(row, across.len() + column);
             }
         }
@@ -829,13 +838,24 @@ fn place_of(edges: &[f32], position: f32) -> Option<usize> {
     (after > 0 && after < edges.len()).then(|| after - 1)
 }
 
-/// Returns the edge closest to a position.
+/// Returns the edge closest to a position in a sorted `edges` slice.
 fn nearest_edge(edges: &[f32], position: f32) -> usize {
-    edges
-        .iter()
-        .enumerate()
-        .min_by(|a, b| (a.1 - position).abs().total_cmp(&(b.1 - position).abs()))
-        .map_or(0, |(index, _)| index)
+    if edges.is_empty() {
+        return 0;
+    }
+    let right = edges.partition_point(|edge| *edge < position);
+    if right == 0 {
+        return 0;
+    }
+    if right >= edges.len() {
+        return edges.len() - 1;
+    }
+    let left = right - 1;
+    if (position - edges[left]).abs() <= (edges[right] - position).abs() {
+        left
+    } else {
+        right
+    }
 }
 
 /// Tells which sides along `edges` are drawn. The result has one row for each place between

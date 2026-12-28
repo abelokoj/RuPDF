@@ -1,5 +1,7 @@
 //! An opened file: an immutable snapshot whose objects load when first used.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
@@ -64,36 +66,89 @@ impl fmt::Debug for OpenOptions {
     }
 }
 
+thread_local! {
+    /// Containers currently being unpacked by this thread, preventing self-deadlock on cyclic
+    /// malformed object streams.
+    static OPENING_CONTAINERS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Removes a container number from [`OPENING_CONTAINERS`] when unpacking returns or unwinds.
+struct OpeningGuard;
+
+impl Drop for OpeningGuard {
+    fn drop(&mut self) {
+        OPENING_CONTAINERS.with(|active| {
+            active.borrow_mut().pop();
+        });
+    }
+}
+
+/// Per-container synchronization gate ensuring an object stream is unpacked once across threads.
+struct ContainerGate {
+    done: AtomicBool,
+    lock: Mutex<()>,
+}
+
+impl ContainerGate {
+    const fn new() -> Self {
+        Self {
+            done: AtomicBool::new(false),
+            lock: Mutex::new(()),
+        }
+    }
+}
+
 /// One entry of the cross-reference table, with its object once loaded.
 struct Slot {
     entry: Entry,
     object: OnceLock<Object>,
+    /// Present only on slots that serve as object-stream containers.
+    container_gate: OnceLock<ContainerGate>,
 }
 
 struct Table {
     /// Object numbers in rising order, matching `slots`.
     numbers: Vec<u32>,
     slots: Vec<Slot>,
-    /// Object streams already read.
-    opened: Mutex<HashSet<u32>>,
+    /// Starting object number of the leading contiguous run in `numbers`.
+    dense_base: u32,
+    /// Length of the leading contiguous run `dense_base..dense_base + dense_len`.
+    dense_len: usize,
 }
 
 impl Table {
     fn new(entries: &Entries) -> Self {
+        let numbers: Vec<u32> = entries.keys().copied().collect();
+        let dense_base = numbers.first().copied().unwrap_or(0);
+        let dense_len = numbers
+            .iter()
+            .enumerate()
+            .take_while(|&(index, &number)| {
+                number.checked_sub(dense_base) == u32::try_from(index).ok()
+            })
+            .count();
         Self {
-            numbers: entries.keys().copied().collect(),
+            numbers,
             slots: entries
                 .values()
                 .map(|entry| Slot {
                     entry: *entry,
                     object: OnceLock::new(),
+                    container_gate: OnceLock::new(),
                 })
                 .collect(),
-            opened: Mutex::new(HashSet::new()),
+            dense_base,
+            dense_len,
         }
     }
 
     fn find(&self, number: u32) -> Option<&Slot> {
+        if let Some(offset) = number.checked_sub(self.dense_base) {
+            let index = offset as usize;
+            if index < self.dense_len {
+                return self.slots.get(index);
+            }
+        }
         self.slots.get(self.numbers.binary_search(&number).ok()?)
     }
 
@@ -103,8 +158,8 @@ impl Table {
             if Some(*number) != keep {
                 slot.object = OnceLock::new();
             }
+            slot.container_gate = OnceLock::new();
         }
-        self.opened = Mutex::new(HashSet::new());
     }
 }
 
@@ -505,17 +560,19 @@ impl File {
         data.into_owned()
     }
 
-    /// Decrypts a stream without undoing filters, returning [`SyntaxError::Encryption`] if
-    /// decryption fails instead of substituting an empty byte vector.
-    pub(crate) fn try_stream_raw(&self, stream: &Stream) -> Result<Vec<u8>, SyntaxError> {
+    /// Decrypts a stream without undoing filters, borrowing stored bytes directly when
+    /// unencrypted and returning [`SyntaxError::Encryption`] if decryption fails.
+    pub(crate) fn try_stream_raw_cow<'a>(
+        &self,
+        stream: &'a Stream,
+    ) -> Result<Cow<'a, [u8]>, SyntaxError> {
         let stored = stream.data.stored();
         let Some(crypt) = stream.data.crypt() else {
-            return Ok(stored.to_vec());
+            return Ok(Cow::Borrowed(stored));
         };
         let filters = self.stream_filters(stream);
         crypt
             .decrypt(&stream.dict, &filters, self, stored)
-            .map(|cow| cow.into_owned())
             .map_err(|err| match err {
                 SyntaxError::Encryption(msg) => SyntaxError::Encryption(msg),
                 other => SyntaxError::Encryption(other.to_string()),
@@ -1251,10 +1308,42 @@ impl Base {
         container: u32,
         depth: usize,
     ) -> Result<(), SyntaxError> {
-        let opened = || table.opened.lock().expect("object stream lock poisoned");
-        if opened().contains(&container) {
+        let Some(container_slot) = table.find(container) else {
+            return Ok(());
+        };
+        let gate = container_slot
+            .container_gate
+            .get_or_init(ContainerGate::new);
+        if gate.done.load(Ordering::Acquire) {
             return Ok(());
         }
+        let nested = OPENING_CONTAINERS.with(|active| {
+            let active = active.borrow();
+            if active.contains(&container) {
+                None
+            } else {
+                Some(!active.is_empty())
+            }
+        });
+        let Some(is_nested) = nested else {
+            // Cyclic self-reference inside a malformed object stream.
+            return Ok(());
+        };
+        let _lock = if is_nested {
+            // Avoid potential cross-thread AB-BA deadlock on cyclic malformed object streams.
+            match gate.lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("object stream lock poisoned"),
+            }
+        } else {
+            gate.lock.lock().expect("object stream lock poisoned")
+        };
+        if gate.done.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        OPENING_CONTAINERS.with(|active| active.borrow_mut().push(container));
+        let _opening = OpeningGuard;
         if let Some(Container { data, index }) = self.read_container(table, container, depth)? {
             let mut starts: Vec<usize> = index.iter().map(|(_, offset)| *offset).collect();
             starts.sort_unstable();
@@ -1288,7 +1377,7 @@ impl Base {
                 let _ = slot.object.set(object.clone());
             }
         }
-        opened().insert(container);
+        gate.done.store(true, Ordering::Release);
         Ok(())
     }
 

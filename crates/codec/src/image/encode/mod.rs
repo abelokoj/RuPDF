@@ -111,7 +111,7 @@ pub fn band_encoder<'a, W: Write + 'a>(
 ///
 /// Fails if the image is not gray, RGB or a palette image, or if rows are missing.
 pub fn png(image: &ImageData) -> Result<Vec<u8>, CodecError> {
-    whole(image, BandFormat::Png)
+    png::encode_whole(image)
 }
 
 /// Encodes a PBM, PGM or PPM file, whichever fits.
@@ -160,7 +160,16 @@ pub fn psd(image: &ImageData) -> Result<Vec<u8>, CodecError> {
 }
 
 fn whole(image: &ImageData, format: BandFormat) -> Result<Vec<u8>, CodecError> {
-    let mut out = Vec::new();
+    if format == BandFormat::Png {
+        return png::encode_whole(image);
+    }
+    let initial = match format {
+        BandFormat::Pnm | BandFormat::Pam => image.data.len().saturating_add(128),
+        BandFormat::Pbm | BandFormat::Pkm => (image.data.len() / 8).saturating_add(128),
+        BandFormat::Psd => image.data.len().saturating_add(256),
+        BandFormat::Png => 0,
+    };
+    let mut out = Vec::with_capacity(initial);
     write_whole(&mut out, image, format).map_err(|error| {
         // Writing to memory does not fail, so the reason is always one of ours.
         error
@@ -174,8 +183,16 @@ fn whole(image: &ImageData, format: BandFormat) -> Result<Vec<u8>, CodecError> {
 
 fn write_whole(out: &mut Vec<u8>, image: &ImageData, format: BandFormat) -> io::Result<()> {
     let mut encoder = band_encoder(out, format, image)?;
-    for y in 0..image.height {
-        encoder.write_rows(image.row(y).ok_or_else(|| refuse(MISSING_ROWS))?)?;
+    let row_bytes = image.row_bytes();
+    if image.stride == row_bytes
+        && let Some(total) = row_bytes.checked_mul(image.height as usize)
+        && let Some(all) = image.data.get(..total)
+    {
+        encoder.write_rows(all)?;
+    } else {
+        for y in 0..image.height {
+            encoder.write_rows(image.row(y).ok_or_else(|| refuse(MISSING_ROWS))?)?;
+        }
     }
     encoder.finish()
 }
@@ -211,6 +228,17 @@ impl Rows {
             row_bytes: header.row_bytes(),
             left: header.height,
         })
+    }
+
+    fn consume(&mut self, band: &[u8]) -> io::Result<()> {
+        let count = band.len() / self.row_bytes;
+        let left = u32::try_from(count)
+            .ok()
+            .and_then(|count| self.left.checked_sub(count))
+            .filter(|_| band.len().is_multiple_of(self.row_bytes))
+            .ok_or_else(|| refuse(CodecError::Corrupt("rows do not fit the image")))?;
+        self.left = left;
+        Ok(())
     }
 
     fn split<'a>(
@@ -308,6 +336,36 @@ impl Shape {
         if self.direct {
             return row;
         }
+        if self.header.bits_per_component == 8
+            && !matches!(self.header.model, SampleModel::Indexed { .. })
+            && self.header.alpha == AlphaMode::Premultiplied
+            && self.alpha == AlphaUse::Straight
+        {
+            let colors = self.model().components();
+            let samples = colors + 1;
+            self.out.clear();
+            self.out.reserve(row.len());
+            for pixel in row.chunks_exact(samples) {
+                let alpha = pixel[colors];
+                if alpha == 255 {
+                    self.out.extend_from_slice(pixel);
+                } else if alpha == 0 {
+                    self.out.resize(self.out.len() + samples, 0);
+                } else {
+                    let recip = UNPREMUL_RECIP[usize::from(alpha)];
+                    for &v in &pixel[..colors] {
+                        let straight = if v >= alpha {
+                            255
+                        } else {
+                            ((u32::from(v) * recip + (1 << 19)) >> 20) as u8
+                        };
+                        self.out.push(straight);
+                    }
+                    self.out.push(alpha);
+                }
+            }
+            return &self.out;
+        }
         let colors = self.model().components();
         let samples = colors + usize::from(self.header.alpha != AlphaMode::None);
         self.wide.resize(self.header.width as usize * samples, 0);
@@ -345,6 +403,17 @@ impl Shape {
         &self.out
     }
 }
+
+/// Fixed-point reciprocals `ceil(255 * 2^20 / a)` for bit-exact 8-bit unpremultiplication.
+const UNPREMUL_RECIP: [u32; 256] = {
+    let mut table = [0_u32; 256];
+    let mut a = 1_usize;
+    while a < 256 {
+        table[a] = ((255_u32 << 20) + (a as u32) - 1) / (a as u32);
+        a += 1;
+    }
+    table
+};
 
 /// Sample `i` of white paper.
 fn white(model: &SampleModel, i: usize, bits: u8) -> u32 {

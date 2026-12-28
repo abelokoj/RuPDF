@@ -565,6 +565,64 @@ const RUN_CONTEXT: usize = 17;
 const UNIFORM_CONTEXT: usize = 18;
 const STRIPE: usize = 4;
 
+/// Builds a 256-entry zero-coding context lookup table indexed by the 8-neighbor significance mask:
+/// bit 0 = left, bit 1 = right, bit 2 = above, bit 3 = below,
+/// bit 4 = above-left, bit 5 = above-right, bit 6 = below-left, bit 7 = below-right.
+const fn build_zc_lut(kind: u8) -> [u8; 256] {
+    let mut lut = [0_u8; 256];
+    let mut mask = 0_usize;
+    while mask < 256 {
+        let sides = ((mask & 1) + ((mask >> 1) & 1)) as u8;
+        let ends = (((mask >> 2) & 1) + ((mask >> 3) & 1)) as u8;
+        let corners =
+            (((mask >> 4) & 1) + ((mask >> 5) & 1) + ((mask >> 6) & 1) + ((mask >> 7) & 1)) as u8;
+        lut[mask] = if kind == 2 {
+            let hv = sides + ends;
+            match (corners, hv) {
+                (3.., _) => 8,
+                (2, 1..) => 7,
+                (2, 0) => 6,
+                (1, 2..) => 5,
+                (1, 1) => 4,
+                (1, 0) => 3,
+                (0, 2..) => 2,
+                (0, 1) => 1,
+                (0, 0) => 0,
+            }
+        } else {
+            let (along, across) = if kind == 1 {
+                (ends, sides)
+            } else {
+                (sides, ends)
+            };
+            match (along, across, corners) {
+                (2.., _, _) => 8,
+                (1, 1.., _) => 7,
+                (1, 0, 1..) => 6,
+                (1, 0, 0) => 5,
+                (0, 2.., _) => 4,
+                (0, 1, _) => 3,
+                (0, 0, 2..) => 2,
+                (0, 0, 1) => 1,
+                (0, 0, 0) => 0,
+            }
+        };
+        mask += 1;
+    }
+    lut
+}
+
+const ZC_LUT_LL_LH: [u8; 256] = build_zc_lut(0);
+const ZC_LUT_HL: [u8; 256] = build_zc_lut(1);
+const ZC_LUT_HH: [u8; 256] = build_zc_lut(2);
+
+/// Reusable Tier-1 scratch buffers kept across all code-blocks of a tile.
+#[derive(Default)]
+pub(super) struct Tier1Scratch {
+    state: BlockState,
+    combined: Vec<u8>,
+}
+
 struct BlockState {
     magnitudes: Vec<u32>,
     lowest_plane: Vec<u8>,
@@ -577,23 +635,38 @@ struct BlockState {
     contexts: [MqContext; 19],
 }
 
+impl Default for BlockState {
+    fn default() -> Self {
+        Self {
+            magnitudes: Vec::new(),
+            lowest_plane: Vec::new(),
+            states: Vec::new(),
+            width: 0,
+            height: 0,
+            stride: 0,
+            kind: SubBandKind::LowLow,
+            style: CodeBlockStyle::default(),
+            contexts: [MqContext::default(); 19],
+        }
+    }
+}
+
 impl BlockState {
-    fn new(width: usize, height: usize, kind: SubBandKind, style: CodeBlockStyle) -> Self {
+    fn reset(&mut self, width: usize, height: usize, kind: SubBandKind, style: CodeBlockStyle) {
         let stride = width + 2;
         let len = stride * (height + 2);
-        let mut s = Self {
-            magnitudes: vec![0; len],
-            lowest_plane: vec![0; len],
-            states: vec![0; len],
-            width,
-            height,
-            stride,
-            kind,
-            style,
-            contexts: [MqContext::default(); 19],
-        };
-        s.reset_contexts();
-        s
+        self.magnitudes.clear();
+        self.magnitudes.resize(len, 0);
+        self.lowest_plane.clear();
+        self.lowest_plane.resize(len, 0);
+        self.states.clear();
+        self.states.resize(len, 0);
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        self.kind = kind;
+        self.style = style;
+        self.reset_contexts();
     }
 
     fn reset_contexts(&mut self) {
@@ -603,56 +676,37 @@ impl BlockState {
         self.contexts[UNIFORM_CONTEXT].index = 46;
     }
 
+    #[inline]
     fn is(&self, at: usize, mask: u8) -> bool {
         self.states[at] & mask != 0
     }
 
-    fn neighbors(&self, at: usize, allow_below: bool) -> (u8, u8, u8) {
-        let sig = |idx: usize| self.states[idx] & SIGNIFICANT;
+    #[inline]
+    fn neighbor_mask(&self, at: usize, allow_below: bool) -> usize {
+        let states = &self.states;
         let above = at - self.stride;
-        let below = at + self.stride;
-        let sides = sig(at - 1) + sig(at + 1);
-        let ends = sig(above) + if allow_below { sig(below) } else { 0 };
-        let corners = sig(above - 1)
-            + sig(above + 1)
-            + if allow_below {
-                sig(below - 1) + sig(below + 1)
-            } else {
-                0
-            };
-        (sides, ends, corners)
+        let mut mask = usize::from(states[at - 1] & SIGNIFICANT)
+            | (usize::from(states[at + 1] & SIGNIFICANT) << 1)
+            | (usize::from(states[above] & SIGNIFICANT) << 2)
+            | (usize::from(states[above - 1] & SIGNIFICANT) << 4)
+            | (usize::from(states[above + 1] & SIGNIFICANT) << 5);
+        if allow_below {
+            let below = at + self.stride;
+            mask |= (usize::from(states[below] & SIGNIFICANT) << 3)
+                | (usize::from(states[below - 1] & SIGNIFICANT) << 6)
+                | (usize::from(states[below + 1] & SIGNIFICANT) << 7);
+        }
+        mask
     }
 
+    #[inline]
     fn zero_context(&self, at: usize, allow_below: bool) -> usize {
-        let (sides, ends, corners) = self.neighbors(at, allow_below);
-        let (along, across) = match self.kind {
-            SubBandKind::HighHigh => {
-                return match (corners, sides + ends) {
-                    (3.., _) => 8,
-                    (2, 1..) => 7,
-                    (2, 0) => 6,
-                    (1, 2..) => 5,
-                    (1, 1) => 4,
-                    (1, 0) => 3,
-                    (0, 2..) => 2,
-                    (0, 1) => 1,
-                    (0, 0) => 0,
-                };
-            }
-            SubBandKind::HighLow => (ends, sides),
-            SubBandKind::LowLow | SubBandKind::LowHigh => (sides, ends),
+        let lut = match self.kind {
+            SubBandKind::HighHigh => &ZC_LUT_HH,
+            SubBandKind::HighLow => &ZC_LUT_HL,
+            SubBandKind::LowLow | SubBandKind::LowHigh => &ZC_LUT_LL_LH,
         };
-        match (along, across, corners) {
-            (2.., _, _) => 8,
-            (1, 1.., _) => 7,
-            (1, 0, 1..) => 6,
-            (1, 0, 0) => 5,
-            (0, 2.., _) => 4,
-            (0, 1, _) => 3,
-            (0, 0, 2..) => 2,
-            (0, 0, 1) => 1,
-            (0, 0, 0) => 0,
-        }
+        usize::from(lut[self.neighbor_mask(at, allow_below)])
     }
 
     fn decode_sign<D: PassDecoder>(&mut self, dec: &mut D, at: usize, allow_below: bool) {
@@ -700,10 +754,13 @@ impl BlockState {
                 let top = (y + 1) * stride + 1 + x;
                 for row in 0..rows {
                     let at = top + row * stride;
+                    if self.is(at, SIGNIFICANT) {
+                        continue;
+                    }
                     let allow_below =
                         !self.style.causal || (row + 1 < rows || y + rows >= self.height);
                     let ctx = self.zero_context(at, allow_below);
-                    if self.is(at, SIGNIFICANT) || ctx == 0 {
+                    if ctx == 0 {
                         continue;
                     }
                     let bit = dec.bit(&mut self.contexts[ctx]);
@@ -733,7 +790,7 @@ impl BlockState {
                         !self.style.causal || (row + 1 < rows || y + rows >= self.height);
                     let ctx = if self.is(at, REFINED) {
                         16
-                    } else if self.neighbors(at, allow_below) == (0, 0, 0) {
+                    } else if self.neighbor_mask(at, allow_below) == 0 {
                         14
                     } else {
                         15
@@ -831,7 +888,7 @@ impl BlockState {
 /// Decodes all layers/segments of one code-block into signed magnitudes and lowest decoded bitplanes.
 #[expect(
     clippy::too_many_arguments,
-    reason = "code-block parameters and output slices"
+    reason = "code-block parameters, scratch state, and output slices"
 )]
 pub(super) fn decode_code_block(
     width: usize,
@@ -841,6 +898,7 @@ pub(super) fn decode_code_block(
     missing_bitplanes: u8,
     style: CodeBlockStyle,
     segments: &[SegmentSlice<'_>],
+    scratch: &mut Tier1Scratch,
     out_values: &mut [i32],
     out_lowest_plane: &mut [u8],
 ) {
@@ -854,16 +912,23 @@ pub(super) fn decode_code_block(
         return;
     }
     let max_passes = 1_u8.saturating_add((planes - 1).saturating_mul(3));
-    let mut state = BlockState::new(width, height, kind, style);
+    let state = &mut scratch.state;
+    let combined = &mut scratch.combined;
+    state.reset(width, height, kind, style);
 
     if !style.bypass && !style.term_all {
-        let mut combined = Vec::new();
-        let mut total_passes = 0_u8;
-        for seg in segments {
-            combined.extend_from_slice(seg.data);
-            total_passes = total_passes.saturating_add(seg.passes);
-        }
-        let mut mq = MqDecoder::new(&combined);
+        let (data, total_passes) = if segments.len() == 1 {
+            (segments[0].data, segments[0].passes)
+        } else {
+            combined.clear();
+            let mut total_passes = 0_u8;
+            for seg in segments {
+                combined.extend_from_slice(seg.data);
+                total_passes = total_passes.saturating_add(seg.passes);
+            }
+            (combined.as_slice(), total_passes)
+        };
+        let mut mq = MqDecoder::new(data);
         state.run_passes(&mut mq, 0, total_passes.min(max_passes), planes);
     } else {
         // Group consecutive contributions that belong to the same terminated segment index.
@@ -871,10 +936,9 @@ pub(super) fn decode_code_block(
         let mut pass_cursor = 0_u8;
         while pos < segments.len() {
             let idx = segments[pos].seg_idx;
-            let mut buf = Vec::new();
+            let group_start = pos;
             let mut seg_passes = 0_u8;
             while pos < segments.len() && segments[pos].seg_idx == idx {
-                buf.extend_from_slice(segments[pos].data);
                 seg_passes = seg_passes.saturating_add(segments[pos].passes);
                 pos += 1;
             }
@@ -884,12 +948,21 @@ pub(super) fn decode_code_block(
             if start >= end {
                 continue;
             }
+            let data = if pos - group_start == 1 {
+                segments[group_start].data
+            } else {
+                combined.clear();
+                for seg in &segments[group_start..pos] {
+                    combined.extend_from_slice(seg.data);
+                }
+                combined.as_slice()
+            };
             let use_mq = !style.bypass || start <= 9 || start.is_multiple_of(3);
             if use_mq {
-                let mut mq = MqDecoder::new(&buf);
+                let mut mq = MqDecoder::new(data);
                 state.run_passes(&mut mq, start, end, planes);
             } else {
-                let mut raw = BypassReader(StuffedBits::new(&buf));
+                let mut raw = BypassReader(StuffedBits::new(data));
                 state.run_passes(&mut raw, start, end, planes);
             }
         }

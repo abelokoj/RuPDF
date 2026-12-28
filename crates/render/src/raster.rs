@@ -12,9 +12,13 @@ use crate::coverage::{Coverage, CoverageBuilder};
 use crate::geom::{Affine, Vec2, curve_steps, flatten_curve};
 
 /// Steps per pixel to which edges are rounded where they cross pixel borders.
-const UNIT: i32 = 1024;
-/// Twice the area of a pixel, in square steps.
-const FULL: i64 = 2 * (UNIT as i64) * (UNIT as i64);
+pub(crate) const UNIT: i32 = 1024;
+/// Shift corresponding to `FULL = 2 * UNIT * UNIT = 1 << 21`.
+const FULL_SHIFT: u32 = 21;
+/// Twice the area of a pixel, in square steps (`1 << 21`).
+const FULL_U64: u64 = 1_u64 << FULL_SHIFT;
+/// Bitmask for modulo `2 * FULL` (`(1 << 22) - 1`).
+const TWO_FULL_MASK: u64 = (2 * FULL_U64) - 1;
 /// Coordinates are clamped to this distance from the origin.
 const FAR: f64 = (1 << 30) as f64;
 /// Cells collected before equal ones are merged.
@@ -38,7 +42,7 @@ pub enum AntiAliasing {
 
 /// What an edge adds to one pixel.
 #[derive(Debug, Clone, Copy)]
-struct Cell {
+pub(crate) struct Cell {
     /// Row within the window times two, plus one if the pixel must be painted.
     key: u32,
     x: i32,
@@ -49,6 +53,11 @@ struct Cell {
 impl Cell {
     const fn row(&self) -> u32 {
         self.key >> 1
+    }
+
+    /// Packed `(row, x)` order-preserving key for single-integer sorting.
+    const fn sort_key(&self) -> u64 {
+        (u64::from(self.row()) << 32) | u64::from((self.x as u32) ^ 0x8000_0000)
     }
 }
 
@@ -67,11 +76,23 @@ pub(crate) struct Rasterizer {
 impl Rasterizer {
     /// Creates a rasterizer for the pixels in `window`, using at most about `limit` bytes.
     pub(crate) fn new(window: IntRect, mode: AntiAliasing, tolerance: f64, limit: usize) -> Self {
+        Self::with_cells(window, mode, tolerance, limit, Vec::new())
+    }
+
+    /// Creates a rasterizer that reuses an existing `cells` scratch buffer.
+    pub(crate) fn with_cells(
+        window: IntRect,
+        mode: AntiAliasing,
+        tolerance: f64,
+        limit: usize,
+        mut cells: Vec<Cell>,
+    ) -> Self {
+        cells.clear();
         Self {
             window,
             mode,
             tolerance,
-            cells: Vec::new(),
+            cells,
             merge_at: MERGE_AT,
             max_cells: (limit / size_of::<Cell>()).max(MERGE_AT),
             overflowed: false,
@@ -214,11 +235,30 @@ impl Rasterizer {
             (lower, upper, -sign)
         };
         let (start, end) = (f64::from(self.window.x0), f64::from(self.window.x1));
+        if left.x == right.x {
+            let x = left.x;
+            let cover = sign * (steps(right.y) - steps(left.y));
+            if x < start {
+                self.add(row, self.window.x0 - 1, cover, 0, false);
+            } else if x < end {
+                let column = x.floor();
+                let pos = steps(x - column);
+                self.add(
+                    row,
+                    column as i32,
+                    cover,
+                    cover * (2 * UNIT - 2 * pos),
+                    pos > 0,
+                );
+            }
+            return;
+        }
+        let dy_dx = (right.y - left.y) / (right.x - left.x);
         let y_at = |x: f64| {
             if x >= right.x {
                 steps(right.y)
             } else {
-                steps(left.y + (x - left.x) * (right.y - left.y) / (right.x - left.x))
+                steps(left.y + (x - left.x) * dy_dx)
             }
         };
         let mut x = left.x;
@@ -291,20 +331,31 @@ impl Rasterizer {
 
     /// Sorts the cells and joins those of the same pixel.
     fn merge(&mut self) {
-        self.cells.sort_unstable_by_key(|cell| (cell.row(), cell.x));
+        self.cells.sort_unstable_by_key(Cell::sort_key);
         self.cells.dedup_by(|next, kept| kept.merge(next));
         self.merge_at = self.cells.len().saturating_mul(2).max(MERGE_AT);
         self.overflowed = self.cells.len() > self.max_cells;
     }
 
     /// Returns the pixels inside the edges added so far.
-    pub(crate) fn finish(mut self, rule: FillRule) -> Result<Coverage, DeviceError> {
+    pub(crate) fn finish(self, rule: FillRule) -> Result<Coverage, DeviceError> {
+        self.finish_reuse(rule).0
+    }
+
+    /// Returns the coverage and the underlying `cells` buffer for reuse.
+    pub(crate) fn finish_reuse(
+        mut self,
+        rule: FillRule,
+    ) -> (Result<Coverage, DeviceError>, Vec<Cell>) {
         self.merge();
         if self.overflowed {
-            return Err(DeviceError::LimitExceeded("path complexity"));
+            return (
+                Err(DeviceError::LimitExceeded("path complexity")),
+                self.cells,
+            );
         }
         let Some(first) = self.cells.first().map(Cell::row) else {
-            return Ok(Coverage::default());
+            return (Ok(Coverage::default()), self.cells);
         };
         let shade = Shade {
             rule,
@@ -340,7 +391,7 @@ impl Rasterizer {
             builder.uniform(x, self.window.x1, rest);
         }
         builder.end_row();
-        Ok(builder.finish())
+        (Ok(builder.finish()), self.cells)
     }
 }
 
@@ -371,29 +422,35 @@ struct Shade {
 
 impl Shade {
     fn value(&self, area: i64) -> u8 {
-        let inside = match self.rule {
-            FillRule::NonZero => area.abs().min(FULL),
-            FillRule::EvenOdd => {
-                let rest = area.abs() % (2 * FULL);
-                rest.min(2 * FULL - rest)
-            }
-        };
-        let level = |levels: i64| (inside * levels + FULL / 2) / FULL;
-        let painted = match self.mode {
-            AntiAliasing::Full => return level(255) as u8,
-            AntiAliasing::Bits(bits) => {
-                let levels = (1 << bits.clamp(1, 8)) - 1;
-                return (level(levels) * 255 / levels) as u8;
-            }
-            AntiAliasing::Off | AntiAliasing::CenterOfPixel => inside * 2 >= FULL,
-            AntiAliasing::AnyPartOfPixel => inside > 0,
-        };
-        if painted { 255 } else { 0 }
+        shade_value(self.rule, self.mode, area)
     }
 }
 
+/// Converts a quantized signed area (in units of `1 / FULL`) into 8-bit coverage.
+pub(crate) fn shade_value(rule: FillRule, mode: AntiAliasing, area: i64) -> u8 {
+    let abs = area.unsigned_abs();
+    let inside = match rule {
+        FillRule::NonZero => abs.min(FULL_U64),
+        FillRule::EvenOdd => {
+            let rest = abs & TWO_FULL_MASK;
+            rest.min(2 * FULL_U64 - rest)
+        }
+    };
+    let painted = match mode {
+        AntiAliasing::Full => return ((inside * 255 + (FULL_U64 >> 1)) >> FULL_SHIFT) as u8,
+        AntiAliasing::Bits(bits) => {
+            let levels = (1_u64 << bits.clamp(1, 8)) - 1;
+            let stepped = (inside * levels + (FULL_U64 >> 1)) >> FULL_SHIFT;
+            return (stepped * 255 / levels) as u8;
+        }
+        AntiAliasing::Off | AntiAliasing::CenterOfPixel => inside >= (FULL_U64 >> 1),
+        AntiAliasing::AnyPartOfPixel => inside > 0,
+    };
+    if painted { 255 } else { 0 }
+}
+
 /// Rounds a position inside a pixel, from 0 to 1.
-fn steps(position: f64) -> i32 {
+pub(crate) fn steps(position: f64) -> i32 {
     (position * f64::from(UNIT)).round() as i32
 }
 

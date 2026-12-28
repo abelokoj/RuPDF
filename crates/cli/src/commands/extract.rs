@@ -245,7 +245,10 @@ fn collect_page_content_bytes(file: &File, page_dict: &Dict) -> Vec<u8> {
 /// Maximum nested Form `XObject` recursion depth when scanning for inline images.
 const MAX_FORM_DEPTH: usize = 64;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive inline-image scan state and CLI output channels"
+)]
 fn scan_stream_for_inline_images(
     file: &File,
     loader: &Loader,
@@ -404,7 +407,10 @@ fn resolve_icc_from_cs_object(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "image extraction inputs, options, and cancellation token"
+)]
 fn extract_image(
     file: &File,
     loader: &Loader,

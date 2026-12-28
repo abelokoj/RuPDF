@@ -42,7 +42,7 @@ pub(super) enum Inks {
 }
 
 pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
-    let markers = Markers::read(data)?;
+    let markers = Markers::read_info(data)?;
     Ok(ImageInfo {
         format: ImageFormat::Jpeg,
         width: u32::from(markers.width),
@@ -218,7 +218,16 @@ struct Markers<'a> {
 }
 
 impl<'a> Markers<'a> {
+    /// Reads only header markers up to `SOS`, skipping the full-payload `EOI` scan and ICC copies.
+    fn read_info(data: &'a [u8]) -> Result<Self, CodecError> {
+        Self::parse(data, false)
+    }
+
     fn read(data: &'a [u8]) -> Result<Self, CodecError> {
+        Self::parse(data, true)
+    }
+
+    fn parse(data: &'a [u8], read_full: bool) -> Result<Self, CodecError> {
         let mut markers = Self::default();
         let mut at = 2;
         let mut scan_at = data.len();
@@ -254,7 +263,7 @@ impl<'a> Markers<'a> {
                 }
                 0xe0 => markers.jfif(body),
                 0xe1 if body.starts_with(b"Exif\0\0") => markers.exif = Exif::parse(body),
-                0xe2 => {
+                0xe2 if read_full => {
                     if let Some([number, _count, piece @ ..]) = body.strip_prefix(b"ICC_PROFILE\0")
                     {
                         markers.profile.push((*number, piece));
@@ -268,7 +277,9 @@ impl<'a> Markers<'a> {
             at = end;
         }
         let scans = data.get(scan_at..).unwrap_or_default();
-        markers.has_end = scans.windows(2).any(|pair| pair == [0xff, 0xd9]);
+        if read_full {
+            markers.has_end = scans.windows(2).any(|pair| pair == [0xff, 0xd9]);
+        }
         if markers.height == 0 && height_at > 0 {
             // DNL, the "define number of lines" marker.
             if let Some(found) = scans

@@ -5,7 +5,9 @@
 use std::ops::Range;
 
 use super::super::bytes::Endian;
-use super::tier1::{CodeBlockStyle, SegmentSlice, StuffedBits, SubBandKind, decode_code_block};
+use super::tier1::{
+    CodeBlockStyle, SegmentSlice, StuffedBits, SubBandKind, Tier1Scratch, decode_code_block,
+};
 use crate::CodecError;
 
 const BE: Endian = Endian::Big;
@@ -1123,8 +1125,7 @@ fn decode_tile_into<'a>(
     let tile_mct_fits_i32 =
         tile_mct_all_reversible && tile.components[..3].iter().all(|c| c.siz.precision <= 16);
 
-    let mut cb_vals = Vec::new();
-    let mut cb_lowest = Vec::new();
+    let mut cb_scratch = CbScratch::default();
     let mut tile_planes: Vec<(Rect32, TileSamples)> = Vec::with_capacity(num_comps);
     for (comp_idx, comp) in tile.components.iter().enumerate() {
         let max_res = comp.coding.decomp_levels.saturating_sub(skipped_levels);
@@ -1140,8 +1141,7 @@ fn decode_tile_into<'a>(
                 &comp_res[comp_idx],
                 &subbands,
                 max_res,
-                &mut cb_vals,
-                &mut cb_lowest,
+                &mut cb_scratch,
             )?;
             (TileSamples::I32(buf), rect)
         } else if exact_int {
@@ -1150,8 +1150,7 @@ fn decode_tile_into<'a>(
                 &comp_res[comp_idx],
                 &subbands,
                 max_res,
-                &mut cb_vals,
-                &mut cb_lowest,
+                &mut cb_scratch,
             )?;
             (TileSamples::I64(buf), rect)
         } else {
@@ -1160,8 +1159,7 @@ fn decode_tile_into<'a>(
                 &comp_res[comp_idx],
                 &subbands,
                 max_res,
-                &mut cb_vals,
-                &mut cb_lowest,
+                &mut cb_scratch,
             )?;
             (TileSamples::F32(buf), rect)
         };
@@ -1742,23 +1740,30 @@ fn precinct_at(
     }
 }
 
+/// Scratch buffers reused across all code-blocks decoded within a tile.
+#[derive(Default)]
+struct CbScratch {
+    vals: Vec<i32>,
+    lowest: Vec<u8>,
+    tier1: Tier1Scratch,
+}
+
 fn reconstruct_component_int<T: RevSample>(
     comp: &TileComponentCfg,
     resolutions: &[ResolutionGeom],
     subbands: &[SubBandState<'_>],
     max_res: u8,
-    cb_vals: &mut Vec<i32>,
-    cb_lowest: &mut Vec<u8>,
+    scratch: &mut CbScratch,
 ) -> Result<(Vec<T>, Rect32), CodecError> {
     let ll_sb = &subbands[resolutions[0].subbands.start];
-    let mut cur = decode_subband_int::<T>(comp, ll_sb, cb_vals, cb_lowest)?;
+    let mut cur = decode_subband_int::<T>(comp, ll_sb, scratch)?;
     let mut cur_rect = resolutions[0].rect;
 
     for rg in &resolutions[1..=usize::from(max_res)] {
         let sbs = &subbands[rg.subbands.clone()];
-        let hl = decode_subband_int::<T>(comp, &sbs[0], cb_vals, cb_lowest)?;
-        let lh = decode_subband_int::<T>(comp, &sbs[1], cb_vals, cb_lowest)?;
-        let hh = decode_subband_int::<T>(comp, &sbs[2], cb_vals, cb_lowest)?;
+        let hl = decode_subband_int::<T>(comp, &sbs[0], scratch)?;
+        let lh = decode_subband_int::<T>(comp, &sbs[1], scratch)?;
+        let hh = decode_subband_int::<T>(comp, &sbs[2], scratch)?;
         cur = idwt_2d_53_int(&cur, &hl, &lh, &hh, rg.rect);
         cur_rect = rg.rect;
     }
@@ -1768,8 +1773,7 @@ fn reconstruct_component_int<T: RevSample>(
 fn decode_subband_int<T: RevSample>(
     comp: &TileComponentCfg,
     sb: &SubBandState<'_>,
-    cb_vals: &mut Vec<i32>,
-    cb_lowest: &mut Vec<u8>,
+    scratch: &mut CbScratch,
 ) -> Result<Vec<T>, CodecError> {
     let w = sb.rect.width() as usize;
     let h = sb.rect.height() as usize;
@@ -1798,8 +1802,8 @@ fn decode_subband_int<T: RevSample>(
             }
             let cb_w = cb.rect.width() as usize;
             let cb_h = cb.rect.height() as usize;
-            cb_vals.resize(cb_w * cb_h, 0);
-            cb_lowest.resize(cb_w * cb_h, 0);
+            scratch.vals.resize(cb_w * cb_h, 0);
+            scratch.lowest.resize(cb_w * cb_h, 0);
             decode_code_block(
                 cb_w,
                 cb_h,
@@ -1808,15 +1812,16 @@ fn decode_subband_int<T: RevSample>(
                 cb.missing_planes,
                 comp.coding.cb_style,
                 &cb.segments,
-                cb_vals,
-                cb_lowest,
+                &mut scratch.tier1,
+                &mut scratch.vals,
+                &mut scratch.lowest,
             );
             let x_off = (cb.rect.x0 - sb.rect.x0) as usize;
             let y_off = (cb.rect.y0 - sb.rect.y0) as usize;
             for y in 0..cb_h {
                 let dst_row = &mut out[(y_off + y) * w + x_off..(y_off + y) * w + x_off + cb_w];
-                let src_row = &cb_vals[y * cb_w..(y + 1) * cb_w];
-                let low_row = &cb_lowest[y * cb_w..(y + 1) * cb_w];
+                let src_row = &scratch.vals[y * cb_w..(y + 1) * cb_w];
+                let low_row = &scratch.lowest[y * cb_w..(y + 1) * cb_w];
                 for ((dst, &val), &low) in dst_row.iter_mut().zip(src_row).zip(low_row) {
                     if val == 0 {
                         continue;
@@ -1841,18 +1846,17 @@ fn reconstruct_component_float(
     resolutions: &[ResolutionGeom],
     subbands: &[SubBandState<'_>],
     max_res: u8,
-    cb_vals: &mut Vec<i32>,
-    cb_lowest: &mut Vec<u8>,
+    scratch: &mut CbScratch,
 ) -> Result<(Vec<f32>, Rect32), CodecError> {
     let ll_sb = &subbands[resolutions[0].subbands.start];
-    let mut cur = decode_subband_float(comp, ll_sb, cb_vals, cb_lowest)?;
+    let mut cur = decode_subband_float(comp, ll_sb, scratch)?;
     let mut cur_rect = resolutions[0].rect;
 
     for rg in &resolutions[1..=usize::from(max_res)] {
         let sbs = &subbands[rg.subbands.clone()];
-        let hl = decode_subband_float(comp, &sbs[0], cb_vals, cb_lowest)?;
-        let lh = decode_subband_float(comp, &sbs[1], cb_vals, cb_lowest)?;
-        let hh = decode_subband_float(comp, &sbs[2], cb_vals, cb_lowest)?;
+        let hl = decode_subband_float(comp, &sbs[0], scratch)?;
+        let lh = decode_subband_float(comp, &sbs[1], scratch)?;
+        let hh = decode_subband_float(comp, &sbs[2], scratch)?;
         cur = idwt_2d_float(&cur, &hl, &lh, &hh, rg.rect, comp.coding.wavelet);
         cur_rect = rg.rect;
     }
@@ -1862,8 +1866,7 @@ fn reconstruct_component_float(
 fn decode_subband_float(
     comp: &TileComponentCfg,
     sb: &SubBandState<'_>,
-    cb_vals: &mut Vec<i32>,
-    cb_lowest: &mut Vec<u8>,
+    scratch: &mut CbScratch,
 ) -> Result<Vec<f32>, CodecError> {
     let w = sb.rect.width() as usize;
     let h = sb.rect.height() as usize;
@@ -1904,8 +1907,8 @@ fn decode_subband_float(
             }
             let cb_w = cb.rect.width() as usize;
             let cb_h = cb.rect.height() as usize;
-            cb_vals.resize(cb_w * cb_h, 0);
-            cb_lowest.resize(cb_w * cb_h, 0);
+            scratch.vals.resize(cb_w * cb_h, 0);
+            scratch.lowest.resize(cb_w * cb_h, 0);
             decode_code_block(
                 cb_w,
                 cb_h,
@@ -1914,15 +1917,16 @@ fn decode_subband_float(
                 cb.missing_planes,
                 comp.coding.cb_style,
                 &cb.segments,
-                cb_vals,
-                cb_lowest,
+                &mut scratch.tier1,
+                &mut scratch.vals,
+                &mut scratch.lowest,
             );
             let x_off = (cb.rect.x0 - sb.rect.x0) as usize;
             let y_off = (cb.rect.y0 - sb.rect.y0) as usize;
             for y in 0..cb_h {
                 let dst_row = &mut out[(y_off + y) * w + x_off..(y_off + y) * w + x_off + cb_w];
-                let src_row = &cb_vals[y * cb_w..(y + 1) * cb_w];
-                let low_row = &cb_lowest[y * cb_w..(y + 1) * cb_w];
+                let src_row = &scratch.vals[y * cb_w..(y + 1) * cb_w];
+                let low_row = &scratch.lowest[y * cb_w..(y + 1) * cb_w];
                 for ((dst, &val), &low) in dst_row.iter_mut().zip(src_row).zip(low_row) {
                     if val == 0 {
                         continue;
@@ -2043,6 +2047,29 @@ fn idwt_1d_53_int<T: RevSample>(line: &mut [T], start_coord: u32) {
     }
 }
 
+fn idwt_1d_53_int_8<T: RevSample>(strip: &mut [[T; 8]], start_coord: u32) {
+    let len = strip.len();
+    let first_even = (start_coord & 1) as usize;
+    let first_odd = 1 - first_even;
+    for i in (first_even..len).step_by(2) {
+        let left = strip[mirror_left(i)];
+        let right = strip[mirror_right(i, len)];
+        let cur = &mut strip[i];
+        for k in 0..8 {
+            cur[k] =
+                T::from_i64(cur[k].to_i64() - ((left[k].to_i64() + right[k].to_i64() + 2) >> 2));
+        }
+    }
+    for i in (first_odd..len).step_by(2) {
+        let left = strip[mirror_left(i)];
+        let right = strip[mirror_right(i, len)];
+        let cur = &mut strip[i];
+        for k in 0..8 {
+            cur[k] = T::from_i64(cur[k].to_i64() + ((left[k].to_i64() + right[k].to_i64()) >> 1));
+        }
+    }
+}
+
 fn idwt_2d_53_int<T: RevSample>(ll: &[T], hl: &[T], lh: &[T], hh: &[T], rect: Rect32) -> Vec<T> {
     let w = rect.width() as usize;
     let h = rect.height() as usize;
@@ -2053,17 +2080,103 @@ fn idwt_2d_53_int<T: RevSample>(ll: &[T], hl: &[T], lh: &[T], hh: &[T], rect: Re
     for row in buf.chunks_exact_mut(w) {
         idwt_1d_53_int(row, rect.x0);
     }
-    let mut col = vec![T::default(); h];
-    for x in 0..w {
-        for (y, slot) in col.iter_mut().enumerate() {
-            *slot = buf[y * w + x];
+    if h == 1 {
+        if !rect.y0.is_multiple_of(2) {
+            for val in &mut buf {
+                *val = T::from_i64(val.to_i64() >> 1);
+            }
         }
-        idwt_1d_53_int(&mut col, rect.y0);
-        for (y, &val) in col.iter().enumerate() {
-            buf[y * w + x] = val;
+        return buf;
+    }
+    let chunks = w / 8;
+    if chunks > 0 {
+        let mut strip = vec![[T::default(); 8]; h];
+        for chunk in 0..chunks {
+            let x = chunk * 8;
+            for (y, slot) in strip.iter_mut().enumerate() {
+                slot.copy_from_slice(&buf[y * w + x..y * w + x + 8]);
+            }
+            idwt_1d_53_int_8(&mut strip, rect.y0);
+            for (y, row) in strip.iter().enumerate() {
+                buf[y * w + x..y * w + x + 8].copy_from_slice(row);
+            }
+        }
+    }
+    let rem_start = chunks * 8;
+    if rem_start < w {
+        let mut col = vec![T::default(); h];
+        for x in rem_start..w {
+            for (y, slot) in col.iter_mut().enumerate() {
+                *slot = buf[y * w + x];
+            }
+            idwt_1d_53_int(&mut col, rect.y0);
+            for (y, &val) in col.iter().enumerate() {
+                buf[y * w + x] = val;
+            }
         }
     }
     buf
+}
+
+fn idwt_1d_float_8(strip: &mut [[f32; 8]], start_coord: u32, wavelet: Wavelet) {
+    let len = strip.len();
+    let first_even = (start_coord & 1) as usize;
+    let first_odd = 1 - first_even;
+    match wavelet {
+        Wavelet::Reversible53 => {
+            for i in (first_even..len).step_by(2) {
+                let left = strip[mirror_left(i)];
+                let right = strip[mirror_right(i, len)];
+                let cur = &mut strip[i];
+                for k in 0..8 {
+                    cur[k] -= ((left[k] + right[k] + 2.0) * 0.25).floor();
+                }
+            }
+            for i in (first_odd..len).step_by(2) {
+                let left = strip[mirror_left(i)];
+                let right = strip[mirror_right(i, len)];
+                let cur = &mut strip[i];
+                for k in 0..8 {
+                    cur[k] += ((left[k] + right[k]) * 0.5).floor();
+                }
+            }
+        }
+        Wavelet::Irreversible97 => {
+            const NEG_ALPHA: f32 = 1.586_134_3;
+            const NEG_BETA: f32 = 0.052_980_117;
+            const NEG_GAMMA: f32 = -0.882_911_1;
+            const NEG_DELTA: f32 = -0.443_506_87;
+            const KAPPA: f32 = 1.230_174_1;
+            const INV_KAPPA: f32 = 1.0 / KAPPA;
+
+            let (k0, k1) = if first_even == 0 {
+                (KAPPA, INV_KAPPA)
+            } else {
+                (INV_KAPPA, KAPPA)
+            };
+            for (idx, row) in strip.iter_mut().enumerate() {
+                let scale = if idx.is_multiple_of(2) { k0 } else { k1 };
+                for val in row.iter_mut() {
+                    *val *= scale;
+                }
+            }
+            for (start, factor) in [
+                (first_even, NEG_DELTA),
+                (first_odd, NEG_GAMMA),
+                (first_even, NEG_BETA),
+                (first_odd, NEG_ALPHA),
+            ] {
+                for i in (start..len).step_by(2) {
+                    let left = strip[mirror_left(i)];
+                    let right = strip[mirror_right(i, len)];
+                    let cur = &mut strip[i];
+                    for k in 0..8 {
+                        cur[k] += factor * (left[k] + right[k]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn idwt_1d_float(line: &mut [f32], start_coord: u32, wavelet: Wavelet) {
@@ -2141,14 +2254,39 @@ fn idwt_2d_float(
     for row in buf.chunks_exact_mut(w) {
         idwt_1d_float(row, rect.x0, wavelet);
     }
-    let mut col = vec![0.0_f32; h];
-    for x in 0..w {
-        for (y, slot) in col.iter_mut().enumerate() {
-            *slot = buf[y * w + x];
+    if h == 1 {
+        if !rect.y0.is_multiple_of(2) {
+            for val in &mut buf {
+                *val *= 0.5;
+            }
         }
-        idwt_1d_float(&mut col, rect.y0, wavelet);
-        for (y, &val) in col.iter().enumerate() {
-            buf[y * w + x] = val;
+        return buf;
+    }
+    let chunks = w / 8;
+    if chunks > 0 {
+        let mut strip = vec![[0.0_f32; 8]; h];
+        for chunk in 0..chunks {
+            let x = chunk * 8;
+            for (y, slot) in strip.iter_mut().enumerate() {
+                slot.copy_from_slice(&buf[y * w + x..y * w + x + 8]);
+            }
+            idwt_1d_float_8(&mut strip, rect.y0, wavelet);
+            for (y, row) in strip.iter().enumerate() {
+                buf[y * w + x..y * w + x + 8].copy_from_slice(row);
+            }
+        }
+    }
+    let rem_start = chunks * 8;
+    if rem_start < w {
+        let mut col = vec![0.0_f32; h];
+        for x in rem_start..w {
+            for (y, slot) in col.iter_mut().enumerate() {
+                *slot = buf[y * w + x];
+            }
+            idwt_1d_float(&mut col, rect.y0, wavelet);
+            for (y, &val) in col.iter().enumerate() {
+                buf[y * w + x] = val;
+            }
         }
     }
     buf

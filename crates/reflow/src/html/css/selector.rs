@@ -1,6 +1,7 @@
 //! Selectors: parsing, specificity, and matching (Selectors Level 3 and part of Level 4).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use super::token::{Token, matching_close, split_commas, trim};
 use crate::html::dom::{Dom, Namespace, NodeId};
@@ -102,6 +103,8 @@ pub(crate) enum Key<'s> {
     Id(&'s str),
     Class(&'s str),
     Tag(&'s str),
+    Attr(&'s str),
+    Tags(Vec<&'s str>),
     Any,
 }
 
@@ -110,16 +113,53 @@ impl Selector {
     pub(crate) fn key(&self) -> Key<'_> {
         let first = self.compounds.first();
         let simple = first.map(|c| c.simple.as_slice()).unwrap_or_default();
-        let mut key = Key::Any;
+        let mut class_key: Option<&str> = None;
+        let mut tag_key: Option<&str> = None;
+        let mut attr_key: Option<&str> = None;
+        let mut any_tags: Option<Vec<&str>> = None;
         for test in simple {
             match test {
                 Simple::Id(id) => return Key::Id(id),
-                Simple::Class(class) => key = Key::Class(class),
-                Simple::Tag(tag) if key == Key::Any => key = Key::Tag(tag),
+                Simple::Class(class) => class_key = Some(class),
+                Simple::Tag(tag) if tag_key.is_none() => tag_key = Some(tag),
+                Simple::Attribute { name, .. } if attr_key.is_none() => attr_key = Some(name),
+                Simple::Any(list)
+                    if class_key.is_none()
+                        && tag_key.is_none()
+                        && attr_key.is_none()
+                        && any_tags.is_none()
+                        && !list.is_empty() =>
+                {
+                    let mut collected = Vec::with_capacity(list.len());
+                    let mut all_tags = true;
+                    for sub in list {
+                        match sub.key() {
+                            Key::Tag(tag) => collected.push(tag),
+                            Key::Tags(tags) => collected.extend(tags),
+                            _ => {
+                                all_tags = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_tags && !collected.is_empty() {
+                        any_tags = Some(collected);
+                    }
+                }
                 _ => {}
             }
         }
-        key
+        if let Some(class) = class_key {
+            Key::Class(class)
+        } else if let Some(tag) = tag_key {
+            Key::Tag(tag)
+        } else if let Some(attr) = attr_key {
+            Key::Attr(attr)
+        } else if let Some(tags) = any_tags {
+            Key::Tags(tags)
+        } else {
+            Key::Any
+        }
     }
 }
 
@@ -452,7 +492,7 @@ fn parse_attribute(tokens: &[Token]) -> Option<Simple> {
         _ => return None,
     };
     Some(Simple::Attribute {
-        name: name.clone(),
+        name: name.to_ascii_lowercase().into(),
         test,
         value,
         ignore_case,
@@ -472,7 +512,7 @@ struct Place {
 #[derive(Debug)]
 pub(crate) struct Matcher<'dom> {
     dom: &'dom Dom,
-    places: HashMap<NodeId, Place>,
+    places: OnceLock<HashMap<NodeId, Place>>,
 }
 
 /// Why a match failed, which tells how far back to look for another one.
@@ -489,15 +529,24 @@ enum Outcome {
 
 impl<'dom> Matcher<'dom> {
     pub(crate) fn new(dom: &'dom Dom) -> Self {
-        let mut places = HashMap::new();
-        let mut parent = Some(dom.root());
-        while let Some(node) = parent {
-            if dom.first_child(node).is_some() {
-                place_children(dom, node, &mut places);
-            }
-            parent = dom.following(node, dom.root());
+        Self {
+            dom,
+            places: OnceLock::new(),
         }
-        Self { dom, places }
+    }
+
+    fn places(&self) -> &HashMap<NodeId, Place> {
+        self.places.get_or_init(|| {
+            let mut places = HashMap::new();
+            let mut parent = Some(self.dom.root());
+            while let Some(node) = parent {
+                if self.dom.first_child(node).is_some() {
+                    place_children(self.dom, node, &mut places);
+                }
+                parent = self.dom.following(node, self.dom.root());
+            }
+            places
+        })
     }
 
     pub(crate) fn matches(&self, selector: &Selector, node: NodeId) -> bool {
@@ -588,7 +637,7 @@ impl<'dom> Matcher<'dom> {
                 })
                 .any(|(_, actual)| {
                     if *ignore_case {
-                        test.holds(&actual.to_lowercase(), &value.to_lowercase())
+                        test.holds_ignore_case(actual, value)
                     } else {
                         test.holds(actual, value)
                     }
@@ -622,10 +671,9 @@ impl<'dom> Matcher<'dom> {
                     current = self.dom.parent(node);
                 };
                 language.is_some_and(|language| {
-                    ranges.iter().any(|range| {
-                        AttributeTest::Language
-                            .holds(&language.to_ascii_lowercase(), &range.to_ascii_lowercase())
-                    })
+                    ranges
+                        .iter()
+                        .any(|range| AttributeTest::Language.holds_ignore_case(language, range))
                 })
             }
             Simple::Nth {
@@ -636,7 +684,7 @@ impl<'dom> Matcher<'dom> {
                 of,
             } => {
                 let position = if of.is_empty() {
-                    let place = self.places.get(&node).copied().unwrap_or_default();
+                    let place = self.places().get(&node).copied().unwrap_or_default();
                     match (from_end, of_type) {
                         (false, false) => place.from_start,
                         (true, false) => place.from_end,
@@ -656,7 +704,7 @@ impl<'dom> Matcher<'dom> {
                 }
             }
             Simple::OnlyChild { of_type } => {
-                let place = self.places.get(&node).copied().unwrap_or_default();
+                let place = self.places().get(&node).copied().unwrap_or_default();
                 if *of_type {
                     place.type_from_start == 1 && place.type_from_end == 1
                 } else {
@@ -722,6 +770,47 @@ impl AttributeTest {
             Self::Suffix => !value.is_empty() && actual.ends_with(value),
             Self::Contains => !value.is_empty() && actual.contains(value),
         }
+    }
+
+    fn holds_ignore_case(self, actual: &str, value: &str) -> bool {
+        if self == Self::Exists {
+            return true;
+        }
+        if actual.is_ascii() && value.is_ascii() {
+            let ab = actual.as_bytes();
+            let vb = value.as_bytes();
+            return match self {
+                Self::Exists => true,
+                Self::Equals => ab.eq_ignore_ascii_case(vb),
+                Self::Word => {
+                    !value.is_empty()
+                        && actual
+                            .split_ascii_whitespace()
+                            .any(|w| w.eq_ignore_ascii_case(value))
+                }
+                Self::Language => {
+                    ab.len() >= vb.len()
+                        && ab[..vb.len()].eq_ignore_ascii_case(vb)
+                        && (ab.len() == vb.len() || ab[vb.len()] == b'-')
+                }
+                Self::Prefix => {
+                    !vb.is_empty()
+                        && ab.len() >= vb.len()
+                        && ab[..vb.len()].eq_ignore_ascii_case(vb)
+                }
+                Self::Suffix => {
+                    !vb.is_empty()
+                        && ab.len() >= vb.len()
+                        && ab[ab.len() - vb.len()..].eq_ignore_ascii_case(vb)
+                }
+                Self::Contains => {
+                    !vb.is_empty()
+                        && ab.len() >= vb.len()
+                        && ab.windows(vb.len()).any(|w| w.eq_ignore_ascii_case(vb))
+                }
+            };
+        }
+        self.holds(&actual.to_lowercase(), &value.to_lowercase())
     }
 }
 

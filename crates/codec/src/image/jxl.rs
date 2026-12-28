@@ -1,5 +1,7 @@
 //! JPEG XL decoder on top of the `jxl-oxide` crate.
 
+use std::fmt;
+
 use jxl_oxide::image::ExtraChannelInfo;
 use jxl_oxide::{AllocTracker, AuxBoxData, InitializeResult, JxlImage, JxlThreadPool, PixelFormat};
 
@@ -9,7 +11,16 @@ use super::{
 };
 use crate::CodecError;
 
-const DAMAGED: CodecError = CodecError::Corrupt("JPEG XL data");
+fn classify_jxl_error(err: &impl fmt::Display, phase: &'static str) -> CodecError {
+    let text = err.to_string().to_ascii_lowercase();
+    if text.contains("alloc") || text.contains("memory") || text.contains("limit") {
+        CodecError::LimitExceeded
+    } else if text.contains("unsupported") || text.contains("not supported") {
+        CodecError::Unsupported(phase)
+    } else {
+        CodecError::Corrupt(phase)
+    }
+}
 
 pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
     let (reader, _) = open(data, DecodeOptions::default().limit)?;
@@ -38,13 +49,20 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     )?;
     let loaded = reader.num_loaded_keyframes();
     let (frame, error) = if options.frame < loaded {
-        let frame = reader.render_frame(options.frame).map_err(|_| DAMAGED)?;
+        let frame = reader
+            .render_frame(options.frame)
+            .map_err(|err| classify_jxl_error(&err, "JPEG XL frame render"))?;
         (frame, None)
     } else if options.frame == loaded && !reader.is_loading_done() {
         // The file ends inside this frame. What is there may still show the whole picture,
         // with less detail.
-        let frame = reader.render_loading_frame().map_err(|_| DAMAGED)?;
-        (frame, Some(damage.unwrap_or(DAMAGED)))
+        let frame = reader
+            .render_loading_frame()
+            .map_err(|err| classify_jxl_error(&err, "JPEG XL partial frame render"))?;
+        (
+            frame,
+            Some(damage.unwrap_or(CodecError::Corrupt("JPEG XL truncated frame"))),
+        )
     } else {
         return Err(damage.unwrap_or(CodecError::Corrupt("no such frame")));
     };
@@ -53,7 +71,7 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     if (samples.width(), samples.height()) != (image.width, image.height)
         || samples.channels() as usize != image.samples_per_pixel()
     {
-        return Err(DAMAGED);
+        return Err(CodecError::Corrupt("JPEG XL frame dimensions"));
     }
     if bits == 8 {
         samples.write_to_buffer(&mut image.data);
@@ -97,12 +115,17 @@ fn open(data: &[u8], limit: usize) -> Result<(JxlImage, Option<CodecError>), Cod
     let mut rest = data;
     let mut image = loop {
         let piece = &rest[..rest.len().min(PIECE)];
-        let used = waiting.feed_bytes(piece).map_err(|_| DAMAGED)?;
+        let used = waiting
+            .feed_bytes(piece)
+            .map_err(|err| classify_jxl_error(&err, "JPEG XL header stream"))?;
         if used == 0 {
-            return Err(DAMAGED);
+            return Err(CodecError::Corrupt("JPEG XL header truncated"));
         }
         rest = rest.get(used..).unwrap_or_default();
-        match waiting.try_init().map_err(|_| DAMAGED)? {
+        match waiting
+            .try_init()
+            .map_err(|err| classify_jxl_error(&err, "JPEG XL header init"))?
+        {
             InitializeResult::Initialized(image) => break image,
             InitializeResult::NeedMoreData(back) => waiting = back,
         }
@@ -111,10 +134,19 @@ fn open(data: &[u8], limit: usize) -> Result<(JxlImage, Option<CodecError>), Cod
         let piece = &rest[..rest.len().min(PIECE)];
         match image.feed_bytes(piece) {
             Ok(used) if used > 0 => rest = rest.get(used..).unwrap_or_default(),
-            _ => return Ok((image, Some(DAMAGED))),
+            Ok(_) => return Ok((image, Some(CodecError::Corrupt("JPEG XL truncated stream")))),
+            Err(err) => {
+                return Ok((
+                    image,
+                    Some(classify_jxl_error(&err, "JPEG XL frame stream")),
+                ));
+            }
         }
     }
-    let end = image.finalize().err().map(|_| DAMAGED);
+    let end = image
+        .finalize()
+        .err()
+        .map(|err| classify_jxl_error(&err, "JPEG XL stream finalize"));
     Ok((image, end))
 }
 

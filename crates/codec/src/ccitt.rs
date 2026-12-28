@@ -598,22 +598,30 @@ fn find_changes(row: &[u8], width: u32, changes: &mut Vec<u32>) {
     }
 }
 
+/// Framing options for [`encode_ccitt_g3_1d`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CcittG3Options {
+    /// Whether each scanline is preceded by the 12-bit end-of-line (`EOL`) code (`000000000001`).
+    pub eol: bool,
+    /// Whether zero fill bits are inserted before each scanline so run-length data begins on a
+    /// byte boundary.
+    pub byte_align: bool,
+}
+
 /// Encodes a bitmap in Group 3 one-dimensional Modified Huffman coding (`CCITTFaxDecode` `K = 0`).
 ///
 /// `bitmap` holds one bit per pixel (`1` for black, `0` for white, matching [`encode_ccitt_g4`]),
-/// packed MSB-first with each scanline padded to `width.div_ceil(8)` bytes. When `eol` is `true`,
-/// each scanline is preceded by the 12-bit end-of-line code (`000000000001`). When `byte_align` is
-/// `true`, zero fill bits are inserted before each scanline (ahead of `EOL` when `eol` is `true`)
-/// so that the encoded run-length data of every scanline begins on a byte boundary. Six consecutive
-/// `EOL` codes (`RTC`) close the stream.
+/// packed MSB-first with each scanline padded to `width.div_ceil(8)` bytes. Framing (`EOL` codes
+/// and byte alignment) is controlled by [`CcittG3Options`]. Six consecutive `EOL` codes (`RTC`)
+/// close the stream.
 #[must_use]
 pub fn encode_ccitt_g3_1d(
     bitmap: &[u8],
     width: usize,
     height: usize,
-    eol: bool,
-    byte_align: bool,
+    options: CcittG3Options,
 ) -> Vec<u8> {
+    let CcittG3Options { eol, byte_align } = options;
     let Ok(width_u32) = u32::try_from(width) else {
         return Vec::new();
     };
@@ -901,11 +909,16 @@ mod tests {
         let inverse = TEST_ROWS.map(|byte| !byte);
         let known = hex("0013505c004d5cd8009ad33001a8004d4170013543a1d0e8743a1d0e87");
         let rtc = [0x00_u8, 0x10, 0x01, 0x00, 0x10, 0x01, 0x00, 0x10, 0x01];
-        let got = encode_ccitt_g3_1d(&inverse, 16, 6, true, false);
+        let eol_only = CcittG3Options {
+            eol: true,
+            byte_align: false,
+        };
+        let got = encode_ccitt_g3_1d(&inverse, 16, 6, eol_only);
         assert_eq!(&got[..known.len()], &known[..]);
         assert_eq!(&got[known.len()..], &rtc[..]);
 
         for (eol, byte_align) in [(false, false), (true, false), (false, true), (true, true)] {
+            let options = CcittG3Options { eol, byte_align };
             for (width, height) in [(1_usize, 7_usize), (7, 5), (16, 6), (65, 19), (3000, 5)] {
                 let row_bytes = width.div_ceil(8);
                 let mut bits = noise(row_bytes * height);
@@ -914,7 +927,7 @@ mod tests {
                 for last in bits.iter_mut().skip(row_bytes - 1).step_by(row_bytes) {
                     *last &= padding;
                 }
-                let encoded = encode_ccitt_g3_1d(&bits, width, height, eol, byte_align);
+                let encoded = encode_ccitt_g3_1d(&bits, width, height, options);
                 for rows in [0_u32, height as u32] {
                     let p = CcittParams {
                         k: 0,
@@ -938,7 +951,7 @@ mod tests {
                 }
             }
         }
-        assert!(encode_ccitt_g3_1d(&[], 0, 4, true, false).is_empty());
-        assert!(encode_ccitt_g3_1d(&[], 8, 0, true, false).is_empty());
+        assert!(encode_ccitt_g3_1d(&[], 0, 4, eol_only).is_empty());
+        assert!(encode_ccitt_g3_1d(&[], 8, 0, eol_only).is_empty());
     }
 }

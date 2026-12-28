@@ -1,6 +1,7 @@
 //! WebAssembly bindings for `Cookie`, `Archive`, `Buffer`, `DisplayList`, `OutlineIterator`,
 //! `Page`, `Document`, `DocumentWriter`, and `ProgressiveDocument`.
 
+use std::mem;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -155,7 +156,7 @@ impl Archive {
     ///
     /// Returns [`WasmError::Archive`] if `bytes` is not a recognized archive format.
     pub fn from_bytes_inner(bytes: &[u8]) -> WasmResult<Self> {
-        let base = open_core_archive(Arc::from(bytes.to_vec()))?;
+        let base = open_core_archive(Arc::from(bytes))?;
         Ok(Self {
             overlay: MemoryArchive::new(),
             base: Some(base),
@@ -1257,8 +1258,7 @@ impl Document {
     ///
     /// Returns [`WasmError`] on unsupported or corrupt input.
     pub fn open_inner(bytes: &[u8], magic: Option<&str>) -> WasmResult<Self> {
-        let doc =
-            CoreDocument::from_bytes(Arc::from(bytes.to_vec()), magic, &OpenOptions::default())?;
+        let doc = CoreDocument::from_bytes(Arc::from(bytes), magic, &OpenOptions::default())?;
         Ok(Self {
             state: WasmDocState::new(doc),
         })
@@ -1291,7 +1291,7 @@ impl Document {
         } else {
             Available { total_len, ranges }
         });
-        let doc = CoreDocument::from_bytes(Arc::from(bytes.to_vec()), magic, &opts)?;
+        let doc = CoreDocument::from_bytes(Arc::from(bytes), magic, &opts)?;
         Ok(Self {
             state: WasmDocState::new(doc),
         })
@@ -1522,11 +1522,17 @@ impl Document {
     }
 }
 
+enum ProgressiveStorage {
+    Mutable(Vec<u8>),
+    Frozen(Arc<[u8]>),
+}
+
 /// Chunked progressive PDF loader that accumulates HTTP byte-range chunks and opens a [`Document`]
 /// incrementally as ranges arrive.
 #[wasm_bindgen]
 pub struct ProgressiveDocument {
-    buffer: Vec<u8>,
+    storage: Mutex<ProgressiveStorage>,
+    total_len: usize,
     ranges: Vec<Range<usize>>,
     magic: Option<String>,
 }
@@ -1538,7 +1544,8 @@ impl ProgressiveDocument {
     #[must_use]
     pub fn new(total_len: usize, magic: Option<String>) -> Self {
         Self {
-            buffer: vec![0_u8; total_len],
+            storage: Mutex::new(ProgressiveStorage::Mutable(vec![0_u8; total_len])),
+            total_len,
             ranges: Vec::new(),
             magic,
         }
@@ -1561,7 +1568,7 @@ impl ProgressiveDocument {
     #[wasm_bindgen(js_name = isComplete)]
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.received_bytes() >= self.buffer.len()
+        self.received_bytes() >= self.total_len
     }
 
     /// Attempts to open a [`Document`] with the byte ranges loaded so far. Throws a structured
@@ -1582,13 +1589,26 @@ impl ProgressiveDocument {
         let end = offset.checked_add(chunk.len()).ok_or_else(|| {
             WasmError::InvalidArgument("range offset + chunk length overflow".into())
         })?;
-        if end > self.buffer.len() {
+        if end > self.total_len {
             return Err(WasmError::InvalidArgument(format!(
                 "range {offset}..{end} exceeds total length {}",
-                self.buffer.len()
+                self.total_len
             )));
         }
-        self.buffer[offset..end].copy_from_slice(chunk);
+        let storage = self
+            .storage
+            .get_mut()
+            .expect("progressive buffer lock poisoned");
+        match storage {
+            ProgressiveStorage::Mutable(buf) => {
+                buf[offset..end].copy_from_slice(chunk);
+            }
+            ProgressiveStorage::Frozen(shared) => {
+                let mut buf = shared.to_vec();
+                buf[offset..end].copy_from_slice(chunk);
+                *storage = ProgressiveStorage::Mutable(buf);
+            }
+        }
         self.ranges.push(offset..end);
         self.ranges.sort_by_key(|r| r.start);
         let mut merged: Vec<Range<usize>> = Vec::with_capacity(self.ranges.len());
@@ -1611,15 +1631,30 @@ impl ProgressiveDocument {
     ///
     /// Returns [`WasmError::TryLater`] if a needed range is missing.
     pub fn try_open_inner(&self) -> WasmResult<Document> {
+        let complete = self.is_complete();
         let mut opts = OpenOptions::default();
-        if !self.is_complete() {
+        if !complete {
             opts.available = Some(Available {
-                total_len: self.buffer.len(),
+                total_len: self.total_len,
                 ranges: self.ranges.clone(),
             });
         }
-        let doc =
-            CoreDocument::from_bytes(Arc::from(self.buffer.clone()), self.magic.as_deref(), &opts)?;
+        let bytes = {
+            let mut storage = self
+                .storage
+                .lock()
+                .expect("progressive buffer lock poisoned");
+            match &mut *storage {
+                ProgressiveStorage::Frozen(shared) => Arc::clone(shared),
+                ProgressiveStorage::Mutable(buf) if complete => {
+                    let shared: Arc<[u8]> = Arc::from(mem::take(buf));
+                    *storage = ProgressiveStorage::Frozen(Arc::clone(&shared));
+                    shared
+                }
+                ProgressiveStorage::Mutable(buf) => Arc::from(buf.as_slice()),
+            }
+        };
+        let doc = CoreDocument::from_bytes(bytes, self.magic.as_deref(), &opts)?;
         Ok(Document::from_state(WasmDocState::new(doc)))
     }
 }

@@ -82,6 +82,32 @@ impl Event {
             _ => Rect::INVALID,
         }
     }
+
+    /// Returns a conservative superset of [`Self::bounds`] using curve control points instead of
+    /// exact cubic extrema, suitable for spatial culling.
+    #[must_use]
+    pub(crate) fn conservative_bounds(&self) -> Rect {
+        match self {
+            Self::FillPath {
+                path, transform, ..
+            }
+            | Self::ClipPath {
+                path, transform, ..
+            } => transform.transform_rect(path.control_bounds()),
+            Self::StrokePath {
+                path,
+                style,
+                transform,
+                ..
+            }
+            | Self::ClipStrokePath {
+                path,
+                style,
+                transform,
+            } => transform.transform_rect(grown(path.control_bounds(), style)),
+            _ => self.bounds(),
+        }
+    }
 }
 
 /// What an open painting scope restores when it ends.
@@ -124,10 +150,19 @@ impl ClipTracker {
 
     /// Takes the next event and returns its visible extent.
     pub(crate) fn accept(&mut self, event: &Event) -> Extent {
+        self.accept_with(event, Event::bounds)
+    }
+
+    /// Takes the next event and returns a conservative visible extent suitable for culling.
+    pub(crate) fn accept_conservative(&mut self, event: &Event) -> Extent {
+        self.accept_with(event, Event::conservative_bounds)
+    }
+
+    fn accept_with(&mut self, event: &Event, bounds_of: fn(&Event) -> Rect) -> Extent {
         let area = if self.current.repeated {
             Rect::INFINITE
         } else {
-            overlap(event.bounds(), self.current.clip)
+            overlap(bounds_of(event), self.current.clip)
         };
         let mut paints = false;
         match event {

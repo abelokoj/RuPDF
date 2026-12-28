@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use crate::OutputError;
 
@@ -246,7 +246,7 @@ impl SharedBuffer {
     /// Returns the bytes written so far and empties the buffer.
     #[must_use]
     pub fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.0.lock().expect("shared buffer lock poisoned"))
     }
 }
 
@@ -254,7 +254,7 @@ impl Write for SharedBuffer {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.0
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("shared buffer lock poisoned")
             .extend_from_slice(data);
         Ok(data.len())
     }

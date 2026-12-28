@@ -10,12 +10,12 @@ use rupdf_font::{
     FallbackQuery, Font, FontLibrary, GlyphId, ShapeDirection, ShapeOptions, shape_with_fallback,
 };
 use rupdf_pdf::content::LayerVisibility;
-use rupdf_pdf::interactive::{AnnotationKind, Color, FieldKind, FieldValue, Form};
+use rupdf_pdf::interactive::{AnnotationKind, Color, FieldKind, FieldValue};
 use rupdf_pdf::syntax::ObjRef;
 
 use crate::actions::{Action, PanelKind, PlatformCommand};
 use crate::canvas_tools::CanvasTool;
-use crate::panels::{JsConsentState, SignaturesPanel, pdf_rect_to_page_rect};
+use crate::panels::{JsConsentState, SignaturesPanel};
 use crate::tabs::{
     ModalDialog, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT, TabId, ViewerApp,
 };
@@ -154,27 +154,25 @@ impl Framebuffer {
         if alpha == 255 {
             for y in cy0..cy1 {
                 let row = y as usize * stride;
-                for x in cx0..cx1 {
-                    let idx = row + x as usize * 4;
-                    self.pixels[idx..idx + 4].copy_from_slice(&rgba);
+                let row_slice = &mut self.pixels[row + cx0 as usize * 4..row + cx1 as usize * 4];
+                for px in row_slice.as_chunks_mut::<4>().0 {
+                    *px = rgba;
                 }
             }
         } else {
-            let a = u16::from(alpha);
+            let a = u32::from(alpha);
             let inv = 255 - a;
+            let sr = u32::from(rgba[0]) * a;
+            let sg = u32::from(rgba[1]) * a;
+            let sb = u32::from(rgba[2]) * a;
             for y in cy0..cy1 {
                 let row = y as usize * stride;
-                for x in cx0..cx1 {
-                    let idx = row + x as usize * 4;
-                    self.pixels[idx] =
-                        ((u16::from(rgba[0]) * a + u16::from(self.pixels[idx]) * inv) / 255) as u8;
-                    self.pixels[idx + 1] = ((u16::from(rgba[1]) * a
-                        + u16::from(self.pixels[idx + 1]) * inv)
-                        / 255) as u8;
-                    self.pixels[idx + 2] = ((u16::from(rgba[2]) * a
-                        + u16::from(self.pixels[idx + 2]) * inv)
-                        / 255) as u8;
-                    self.pixels[idx + 3] = 255;
+                let row_slice = &mut self.pixels[row + cx0 as usize * 4..row + cx1 as usize * 4];
+                for px in row_slice.as_chunks_mut::<4>().0 {
+                    px[0] = (((sr + u32::from(px[0]) * inv) * 257 + 128) >> 16) as u8;
+                    px[1] = (((sg + u32::from(px[1]) * inv) * 257 + 128) >> 16) as u8;
+                    px[2] = (((sb + u32::from(px[2]) * inv) * 257 + 128) >> 16) as u8;
+                    px[3] = 255;
                 }
             }
         }
@@ -312,22 +310,40 @@ impl Framebuffer {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let dw = dst_rect.width().max(1.0);
-        let dh = dst_rect.height().max(1.0);
-        let sw_f = src_w as f32;
-        let sh_f = src_h as f32;
+        let src_w_usize = src_w as usize;
+        let src_h_usize = src_h as usize;
+        if src.len() < src_w_usize.saturating_mul(src_h_usize).saturating_mul(4) {
+            return;
+        }
+        let dw = f64::from(dst_rect.width().max(1.0));
+        let dh = f64::from(dst_rect.height().max(1.0));
+        let sw_f = f64::from(src_w);
+        let sh_f = f64::from(src_h);
+        let step_x = ((sw_f / dw) * 65_536.0) as i64;
+        let step_y = ((sh_f / dh) * 65_536.0) as i64;
+        let start_x = (((f64::from(x0) - f64::from(dst_rect.x0)) / dw) * sw_f * 65_536.0) as i64;
+        let mut acc_y = (((f64::from(y0) - f64::from(dst_rect.y0)) / dh) * sh_f * 65_536.0) as i64;
+        let max_sx = (src_w - 1) as i64;
+        let max_sy = (src_h - 1) as i64;
+        let fb_w = self.width as usize;
 
         for dy in y0..y1 {
-            let sy = (((dy as f32 - dst_rect.y0) / dh) * sh_f).clamp(0.0, sh_f - 1.0) as usize;
-            let dst_row = dy as usize * self.width as usize;
-            let src_row = sy * src_w as usize;
-            for dx in x0..x1 {
-                let sx = (((dx as f32 - dst_rect.x0) / dw) * sw_f).clamp(0.0, sw_f - 1.0) as usize;
-                let s_idx = (src_row + sx) * 4;
-                let d_idx = (dst_row + dx as usize) * 4;
-                if s_idx + 4 <= src.len() && d_idx + 4 <= self.pixels.len() {
-                    self.pixels[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
-                }
+            let sy = (acc_y >> 16).clamp(0, max_sy) as usize;
+            acc_y = acc_y.wrapping_add(step_y);
+            let src_row = &src[sy * src_w_usize * 4..(sy + 1) * src_w_usize * 4];
+            let dst_row = &mut self.pixels
+                [(dy as usize * fb_w + x0 as usize) * 4..(dy as usize * fb_w + x1 as usize) * 4];
+            let mut acc_x = start_x;
+            for dst_px in dst_row.as_chunks_mut::<4>().0 {
+                let sx = (acc_x >> 16).clamp(0, max_sx) as usize;
+                acc_x = acc_x.wrapping_add(step_x);
+                let s_off = sx * 4;
+                *dst_px = [
+                    src_row[s_off],
+                    src_row[s_off + 1],
+                    src_row[s_off + 2],
+                    src_row[s_off + 3],
+                ];
             }
         }
     }
@@ -519,7 +535,7 @@ impl Framebuffer {
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        let base_alpha = u16::from(rgba[3]);
+        let base_alpha = u32::from(rgba[3]);
         let stride = self.width as usize * 4;
         for py in y0..y1 {
             let my = (py - dst_y) as usize;
@@ -531,7 +547,7 @@ impl Framebuffer {
                 if cov == 0 {
                     continue;
                 }
-                let a = (base_alpha * u16::from(cov)) / 255;
+                let a = (base_alpha * u32::from(cov) * 257 + 128) >> 16;
                 if a == 0 {
                     continue;
                 }
@@ -544,13 +560,16 @@ impl Framebuffer {
                 } else {
                     let inv = 255 - a;
                     self.pixels[idx] =
-                        ((u16::from(rgba[0]) * a + u16::from(self.pixels[idx]) * inv) / 255) as u8;
-                    self.pixels[idx + 1] = ((u16::from(rgba[1]) * a
-                        + u16::from(self.pixels[idx + 1]) * inv)
-                        / 255) as u8;
-                    self.pixels[idx + 2] = ((u16::from(rgba[2]) * a
-                        + u16::from(self.pixels[idx + 2]) * inv)
-                        / 255) as u8;
+                        (((u32::from(rgba[0]) * a + u32::from(self.pixels[idx]) * inv) * 257 + 128)
+                            >> 16) as u8;
+                    self.pixels[idx + 1] =
+                        (((u32::from(rgba[1]) * a + u32::from(self.pixels[idx + 1]) * inv) * 257
+                            + 128)
+                            >> 16) as u8;
+                    self.pixels[idx + 2] =
+                        (((u32::from(rgba[2]) * a + u32::from(self.pixels[idx + 2]) * inv) * 257
+                            + 128)
+                            >> 16) as u8;
                     self.pixels[idx + 3] = 255;
                 }
             }
@@ -1322,45 +1341,87 @@ impl UiCompositor {
             if clipped.is_empty() {
                 continue;
             }
-            // Paper backdrop & drop shadow.
-            fb.fill_rect(
-                clipped.x0 as i32 + 4,
-                clipped.y0 as i32 + 4,
-                clipped.x1 as i32 + 4,
-                clipped.y1 as i32 + 4,
-                [12, 14, 18, 120],
-            );
-            fb.fill_rect(
-                clipped.x0 as i32,
-                clipped.y0 as i32,
-                clipped.x1 as i32,
-                clipped.y1 as i32,
-                [245, 245, 245, 255],
-            );
+            // Drop shadow as two disjoint 4px L-strips (right + bottom edge) to avoid full-page
+            // alpha-blend overdraw.
+            let px0 = clipped.x0 as i32;
+            let py0 = clipped.y0 as i32;
+            let px1 = clipped.x1 as i32;
+            let py1 = clipped.y1 as i32;
+            fb.fill_rect(px1, py0 + 4, px1 + 4, py1 + 4, [12, 14, 18, 120]);
+            fb.fill_rect(px0 + 4, py1, px1, py1 + 4, [12, 14, 18, 120]);
 
-            // Progressive low-res preview fallback behind missing crisp tiles.
-            let pkey = PreviewKey {
-                tab_id,
-                doc_generation: doc_gen,
-                page: placed.page,
-                rotation_quadrants: rot_q,
-                color_fingerprint: fp,
-            };
-            if let Some(preview) = tab.cache.peek_preview(pkey) {
-                fb.blit_scaled_rgba8(
-                    page_win,
-                    preview.width,
-                    preview.height,
-                    &preview.pixels,
-                    canvas_rect,
-                );
+            // Partition visible tiles into cached hits and missing rects so paper fill and
+            // scaled low-res preview are only drawn where crisp tiles are missing.
+            let page_ox = page_win.x0.round() as i32;
+            let page_oy = page_win.y0.round() as i32;
+            let tile_specs = visible_tile_specs(&placed, &tab.viewport, tab_id, doc_gen, fp);
+            let mut hit_tiles: Vec<(i32, i32, &TileBitmap)> = Vec::with_capacity(tile_specs.len());
+            let mut missing_rects: Vec<Rect> = Vec::new();
+            for (tkey, area) in tile_specs {
+                if let Some(tile) = tab.cache.peek_tile(tkey) {
+                    hit_tiles.push((page_ox + area.x0, page_oy + area.y0, tile));
+                } else {
+                    let miss = Rect::new(
+                        (page_ox + area.x0) as f32,
+                        (page_oy + area.y0) as f32,
+                        (page_ox + area.x1) as f32,
+                        (page_oy + area.y1) as f32,
+                    )
+                    .intersect(clipped);
+                    if !miss.is_empty() {
+                        missing_rects.push(miss);
+                    }
+                }
             }
 
-            // Crisp cached tiles.
-            for (tkey, area) in visible_tile_specs(&placed, &tab.viewport, tab_id, doc_gen, fp) {
-                if let Some(tile) = tab.cache.peek_tile(tkey) {
-                    let dx = (page_win.x0.round() as i32) + area.x0;
-                    let dy = (page_win.y0.round() as i32) + area.y0;
+            if hit_tiles.is_empty() {
+                fb.fill_rect(px0, py0, px1, py1, [245, 245, 245, 255]);
+                let pkey = PreviewKey {
+                    tab_id,
+                    doc_generation: doc_gen,
+                    page: placed.page,
+                    rotation_quadrants: rot_q,
+                    color_fingerprint: fp,
+                };
+                if let Some(preview) = tab.cache.peek_preview(pkey) {
+                    fb.blit_scaled_rgba8(
+                        page_win,
+                        preview.width,
+                        preview.height,
+                        &preview.pixels,
+                        canvas_rect,
+                    );
+                }
+            } else {
+                if !missing_rects.is_empty() {
+                    let pkey = PreviewKey {
+                        tab_id,
+                        doc_generation: doc_gen,
+                        page: placed.page,
+                        rotation_quadrants: rot_q,
+                        color_fingerprint: fp,
+                    };
+                    let preview = tab.cache.peek_preview(pkey);
+                    for mr in &missing_rects {
+                        fb.fill_rect(
+                            mr.x0 as i32,
+                            mr.y0 as i32,
+                            mr.x1.ceil() as i32,
+                            mr.y1.ceil() as i32,
+                            [245, 245, 245, 255],
+                        );
+                        if let Some(prev) = preview {
+                            fb.blit_scaled_rgba8(
+                                page_win,
+                                prev.width,
+                                prev.height,
+                                &prev.pixels,
+                                *mr,
+                            );
+                        }
+                    }
+                }
+                for (dx, dy, tile) in hit_tiles {
                     fb.blit_rgba8(dx, dy, tile.width, tile.height, &tile.pixels, canvas_rect);
                 }
             }
@@ -1414,11 +1475,10 @@ impl UiCompositor {
             }
 
             // Hyperlink highlight overlay (`L`).
-            if tab.link_highlights
-                && let Ok(links) = tab.document.page(placed.page).and_then(|p| p.links())
-            {
-                for link in links {
-                    for q in link.areas {
+            if tab.link_highlights {
+                let links = tab.overlay_links(placed.page);
+                for link in links.iter() {
+                    for &q in &link.areas {
                         let r = map_page_quad(q);
                         if !r.is_empty() {
                             fb.stroke_rect(
@@ -1435,54 +1495,48 @@ impl UiCompositor {
             }
 
             // Form field highlight overlay (`F`) & focused widget outline.
-            if let Some(file) = tab.document.pdf_file() {
+            if tab.document.pdf_file().is_some() {
                 let focused = tab.forms.interaction.focused();
                 if tab.form_highlights || focused.is_some_and(|(p, _)| p == placed.page) {
-                    let form = Form::new(file);
-                    for field in form.fields() {
-                        for widget in field.widgets() {
-                            if widget.page() != Some(placed.page) {
-                                continue;
-                            }
-                            let is_focused = focused == widget.id().map(|id| (placed.page, id));
-                            if !tab.form_highlights && !is_focused {
-                                continue;
-                            }
-                            let pr = pdf_rect_to_page_rect(file, placed.page, widget.rect());
-                            let r = map_page_quad(Quad::from_rect(pr));
-                            if !r.is_empty() {
-                                fb.fill_rect(
-                                    r.x0 as i32,
-                                    r.y0 as i32,
-                                    r.x1 as i32,
-                                    r.y1 as i32,
-                                    if is_focused {
-                                        [90, 175, 255, 90]
-                                    } else {
-                                        [110, 170, 240, 55]
-                                    },
+                    let widgets = tab.overlay_form_widgets(placed.page);
+                    for &(widget_id, pr) in widgets.iter() {
+                        let is_focused = focused == widget_id.map(|id| (placed.page, id));
+                        if !tab.form_highlights && !is_focused {
+                            continue;
+                        }
+                        let r = map_page_quad(Quad::from_rect(pr));
+                        if !r.is_empty() {
+                            fb.fill_rect(
+                                r.x0 as i32,
+                                r.y0 as i32,
+                                r.x1 as i32,
+                                r.y1 as i32,
+                                if is_focused {
+                                    [90, 175, 255, 90]
+                                } else {
+                                    [110, 170, 240, 55]
+                                },
+                            );
+                            fb.stroke_rect(
+                                r.x0 as i32,
+                                r.y0 as i32,
+                                r.x1 as i32,
+                                r.y1 as i32,
+                                if is_focused { 2 } else { 1 },
+                                [45, 130, 240, 230],
+                            );
+                            if is_focused
+                                && let Some(session) = tab.forms.interaction.text_session()
+                            {
+                                self.draw_str(
+                                    fb,
+                                    r.x0 as i32 + 3,
+                                    r.y0 as i32 + 3,
+                                    &format!("{}|", session.text()),
+                                    font_scale,
+                                    r.x1 as i32 - 2,
+                                    [16, 16, 16, 255],
                                 );
-                                fb.stroke_rect(
-                                    r.x0 as i32,
-                                    r.y0 as i32,
-                                    r.x1 as i32,
-                                    r.y1 as i32,
-                                    if is_focused { 2 } else { 1 },
-                                    [45, 130, 240, 230],
-                                );
-                                if is_focused
-                                    && let Some(session) = tab.forms.interaction.text_session()
-                                {
-                                    self.draw_str(
-                                        fb,
-                                        r.x0 as i32 + 3,
-                                        r.y0 as i32 + 3,
-                                        &format!("{}|", session.text()),
-                                        font_scale,
-                                        r.x1 as i32 - 2,
-                                        [16, 16, 16, 255],
-                                    );
-                                }
                             }
                         }
                     }
@@ -3772,6 +3826,8 @@ const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
 
 #[cfg(test)]
 mod tests {
+    use rupdf_pdf::interactive::Form;
+
     use super::*;
     use crate::cli::ViewerConfig;
 

@@ -1180,7 +1180,10 @@ fn push_rule(builder: &mut DisplayListBuilder, x0: f32, y0: f32, x1: f32, y1: f3
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synthetic text fixture layout coordinates and font parameters"
+)]
 fn emit_wrapped(
     builder: &mut DisplayListBuilder,
     text: &str,
@@ -1199,7 +1202,10 @@ fn emit_wrapped(
     y
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synthetic text fixture line placement and font parameters"
+)]
 fn emit_line(
     builder: &mut DisplayListBuilder,
     text: &str,

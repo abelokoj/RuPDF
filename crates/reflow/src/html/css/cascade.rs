@@ -1,8 +1,9 @@
 //! The cascade: finds the rules for each element and computes its style.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::media::MediaContext;
@@ -10,7 +11,9 @@ use super::page::{PageQuery, PageRule, PageStyle, parse_size};
 use super::properties::{self, BOLDER, LIGHTER, Sources};
 use super::selector::{Key, Matcher, PseudoKind, Selector};
 use super::sheet::{Declaration, Stylesheet, parse_style_attribute};
-use super::style::*;
+use super::style::{
+    CustomProperties, Decoration, DecorationLines, Display, Float, Style, Turn, WritingMode,
+};
 use super::token::{Token, matching_close, trim};
 use super::values::Units;
 use crate::html::dom::{Dom, Namespace, NodeId};
@@ -44,6 +47,7 @@ struct Index<'s> {
     ids: HashMap<&'s str, Vec<u32>>,
     classes: HashMap<&'s str, Vec<u32>>,
     tags: HashMap<&'s str, Vec<u32>>,
+    attrs: HashMap<&'s str, Vec<u32>>,
     others: Vec<u32>,
 }
 
@@ -53,6 +57,7 @@ impl Index<'_> {
             && self.ids.is_empty()
             && self.classes.is_empty()
             && self.tags.is_empty()
+            && self.attrs.is_empty()
     }
 }
 
@@ -117,29 +122,35 @@ impl<'s> Cascade<'s> {
         };
         let selector = entry.selector;
         let index = &mut self.indexes[index_of(selector.pseudo)];
-        let list = match selector.key() {
-            Key::Id(name) => index.ids.entry(name).or_default(),
-            Key::Class(name) => index.classes.entry(name).or_default(),
-            Key::Tag(name) => index.tags.entry(name).or_default(),
-            Key::Any => &mut index.others,
-        };
-        list.push(id);
+        match selector.key() {
+            Key::Id(name) => index.ids.entry(name).or_default().push(id),
+            Key::Class(name) => index.classes.entry(name).or_default().push(id),
+            Key::Tag(name) => index.tags.entry(name).or_default().push(id),
+            Key::Attr(name) => index.attrs.entry(name).or_default().push(id),
+            Key::Tags(tags) => {
+                for tag in tags {
+                    index.tags.entry(tag).or_default().push(id);
+                }
+            }
+            Key::Any => index.others.push(id),
+        }
         self.entries.push(entry);
     }
 
-    /// Returns the rules that match an element or its pseudo-element, in the order in which they
-    /// were given.
-    fn matching(
+    /// Collects the rules that match an element or its pseudo-element into `found`, in the order
+    /// in which they were given.
+    fn matching_into(
         &self,
         dom: &Dom,
         matcher: &Matcher<'_>,
         node: NodeId,
         pseudo: Option<PseudoKind>,
-    ) -> Vec<u32> {
+        found: &mut Vec<u32>,
+    ) {
+        found.clear();
         let index = &self.indexes[index_of(pseudo)];
-        let mut found = Vec::new();
         if index.is_empty() {
-            return found;
+            return;
         }
         let mut check = |list: Option<&Vec<u32>>| {
             for &id in list.into_iter().flatten() {
@@ -148,27 +159,50 @@ impl<'s> Cascade<'s> {
                 }
             }
         };
-        if let Some(id) = dom.attribute(node, "id") {
+        if !index.ids.is_empty()
+            && let Some(id) = dom.attribute(node, "id")
+        {
             check(index.ids.get(id));
         }
-        for class in dom
-            .attribute(node, "class")
-            .unwrap_or_default()
-            .split_ascii_whitespace()
+        if !index.classes.is_empty()
+            && let Some(classes) = dom.attribute(node, "class")
         {
-            check(index.classes.get(class));
+            for class in classes.split_ascii_whitespace() {
+                check(index.classes.get(class));
+            }
         }
-        if let Some(name) = dom.name(node) {
+        if !index.tags.is_empty()
+            && let Some(name) = dom.name(node)
+        {
             if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
                 check(index.tags.get(name.to_ascii_lowercase().as_str()));
             } else {
                 check(index.tags.get(name));
             }
         }
-        check(Some(&index.others));
+        if !index.attrs.is_empty()
+            && let Some(element) = dom.element(node)
+        {
+            for (attr_name, _) in &element.attributes {
+                if attr_name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    let lower = attr_name.to_ascii_lowercase();
+                    check(index.attrs.get(lower.as_str()));
+                    if let Some((_, local)) = lower.rsplit_once(':') {
+                        check(index.attrs.get(local));
+                    }
+                } else {
+                    check(index.attrs.get(&**attr_name));
+                    if let Some((_, local)) = attr_name.rsplit_once(':') {
+                        check(index.attrs.get(local));
+                    }
+                }
+            }
+        }
+        if !index.others.is_empty() {
+            check(Some(&index.others));
+        }
         found.sort_unstable();
         found.dedup();
-        found
     }
 
     /// Computes the style of a page and of its margin boxes.
@@ -282,12 +316,15 @@ impl<'s> Cascade<'s> {
                 ordered.extend(important.map(|declaration| (declaration, origin)));
             }
         }
-        let own: HashMap<&str, &[Token]> = ordered
+        if ordered
             .iter()
-            .filter(|(declaration, _)| declaration.name.starts_with("--"))
-            .map(|(declaration, _)| (&*declaration.name, &*declaration.value))
-            .collect();
-        if !own.is_empty() {
+            .any(|(declaration, _)| declaration.name.starts_with("--"))
+        {
+            let own: HashMap<&str, &[Token]> = ordered
+                .iter()
+                .filter(|(declaration, _)| declaration.name.starts_with("--"))
+                .map(|(declaration, _)| (&*declaration.name, &*declaration.value))
+                .collect();
             style.custom = Arc::new(custom_properties(&parent.custom, &own));
         }
 
@@ -547,8 +584,35 @@ fn finish(style: &mut Style, parent: &Style) {
     }
 }
 
+/// Borrowed view shared by [`StyleKey`] and zero-alloc lookup keys.
+trait StyleKeyView {
+    fn parent(&self) -> usize;
+    fn rules(&self) -> &[u32];
+    fn attributes(&self) -> &str;
+    fn language(&self) -> Option<&str>;
+}
+
+impl PartialEq for dyn StyleKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parent() == other.parent()
+            && self.rules() == other.rules()
+            && self.attributes() == other.attributes()
+            && self.language() == other.language()
+    }
+}
+
+impl Eq for dyn StyleKeyView + '_ {}
+
+impl Hash for dyn StyleKeyView + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parent().hash(state);
+        self.rules().hash(state);
+        self.attributes().hash(state);
+        self.language().hash(state);
+    }
+}
+
 /// What decides the style of an element, apart from the document as a whole.
-#[derive(PartialEq, Eq, Hash)]
 struct StyleKey {
     /// Address of the style of the parent, which the cache keeps alive.
     parent: usize,
@@ -556,6 +620,75 @@ struct StyleKey {
     /// Declarations from attributes.
     attributes: String,
     language: Option<Arc<str>>,
+}
+
+impl StyleKeyView for StyleKey {
+    fn parent(&self) -> usize {
+        self.parent
+    }
+
+    fn rules(&self) -> &[u32] {
+        &self.rules
+    }
+
+    fn attributes(&self) -> &str {
+        &self.attributes
+    }
+
+    fn language(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+}
+
+impl<'a> Borrow<dyn StyleKeyView + 'a> for StyleKey {
+    fn borrow(&self) -> &(dyn StyleKeyView + 'a) {
+        self
+    }
+}
+
+impl PartialEq for StyleKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.parent == other.parent
+            && self.rules == other.rules
+            && self.attributes == other.attributes
+            && self.language.as_deref() == other.language.as_deref()
+    }
+}
+
+impl Eq for StyleKey {}
+
+impl Hash for StyleKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parent.hash(state);
+        self.rules.as_slice().hash(state);
+        self.attributes.as_str().hash(state);
+        self.language.as_deref().hash(state);
+    }
+}
+
+struct StyleKeyRef<'a> {
+    parent: usize,
+    rules: &'a [u32],
+    attributes: &'a str,
+    language: Option<&'a str>,
+}
+
+impl StyleKeyView for StyleKeyRef<'_> {
+    fn parent(&self) -> usize {
+        self.parent
+    }
+
+    fn rules(&self) -> &[u32] {
+        self.rules
+    }
+
+    fn attributes(&self) -> &str {
+        self.attributes
+    }
+
+    fn language(&self) -> Option<&str> {
+        self.language
+    }
 }
 
 /// Computes the styles of the elements of one document.
@@ -570,6 +703,9 @@ pub(crate) struct Styler<'c> {
     root_font_size: Option<f32>,
     /// Styles that were computed before, with the style of the parent.
     cache: HashMap<StyleKey, (Arc<Style>, Arc<Style>)>,
+    /// Reusable scratch buffers to avoid per-element allocations on cache hits.
+    rules_buf: Vec<u32>,
+    attr_buf: String,
 }
 
 impl<'c> Styler<'c> {
@@ -587,6 +723,8 @@ impl<'c> Styler<'c> {
             uses_attributes,
             root_font_size: None,
             cache: HashMap::new(),
+            rules_buf: Vec::new(),
+            attr_buf: String::new(),
         }
     }
 
@@ -599,20 +737,22 @@ impl<'c> Styler<'c> {
 
     /// Computes the style of an element whose parent has the style `parent`.
     pub(crate) fn style(&mut self, node: NodeId, parent: &Arc<Style>) -> Arc<Style> {
-        let rules = self.cascade.matching(self.dom, &self.matcher, node, None);
-        let mut attributes = String::new();
+        let dom = self.dom;
+        self.cascade
+            .matching_into(dom, &self.matcher, node, None, &mut self.rules_buf);
+        self.attr_buf.clear();
         let mut hint_length = 0;
         if self.uses_attributes {
-            hints(self.dom, node, &mut attributes);
-            hint_length = attributes.len();
-            attributes.push_str(self.dom.attribute(node, "style").unwrap_or_default());
+            hints(dom, node, &mut self.attr_buf);
+            hint_length = self.attr_buf.len();
+            if let Some(attr) = dom.attribute(node, "style") {
+                self.attr_buf.push_str(attr);
+            }
         }
-        let language = self
-            .dom
+        let language = dom
             .attribute(node, "xml:lang")
-            .or_else(|| self.dom.attribute(node, "lang"))
-            .map(Arc::from);
-        let style = self.cached(parent, rules, (attributes, hint_length), language);
+            .or_else(|| dom.attribute(node, "lang"));
+        let style = self.cached_from_bufs(parent, hint_length, language);
         if self.root_font_size.is_none() {
             self.root_font_size = Some(style.font_size);
         }
@@ -626,32 +766,45 @@ impl<'c> Styler<'c> {
         kind: PseudoKind,
         own: &Arc<Style>,
     ) -> Option<Arc<Style>> {
-        let rules = self
-            .cascade
-            .matching(self.dom, &self.matcher, node, Some(kind));
-        if rules.is_empty() {
+        self.cascade.matching_into(
+            self.dom,
+            &self.matcher,
+            node,
+            Some(kind),
+            &mut self.rules_buf,
+        );
+        if self.rules_buf.is_empty() {
             return None;
         }
-        Some(self.cached(own, rules, (String::new(), 0), None))
+        self.attr_buf.clear();
+        Some(self.cached_from_bufs(own, 0, None))
     }
 
-    /// Computes a style from rules and attributes, whose first part are presentational hints.
-    fn cached(
+    /// Computes a style from `self.rules_buf` and `self.attr_buf`, whose first part are
+    /// presentational hints.
+    fn cached_from_bufs(
         &mut self,
         parent: &Arc<Style>,
-        rules: Vec<u32>,
-        (attributes, hint_length): (String, usize),
-        language: Option<Arc<str>>,
+        hint_length: usize,
+        language: Option<&str>,
     ) -> Arc<Style> {
-        let key = StyleKey {
-            parent: Arc::as_ptr(parent) as usize,
-            rules,
-            attributes,
+        let parent_ptr = Arc::as_ptr(parent) as usize;
+        let lookup = StyleKeyRef {
+            parent: parent_ptr,
+            rules: &self.rules_buf,
+            attributes: &self.attr_buf,
             language,
         };
-        if let Some((_, style)) = self.cache.get(&key) {
+        let lookup_key: &dyn StyleKeyView = &lookup;
+        if let Some((_, style)) = self.cache.get(lookup_key) {
             return Arc::clone(style);
         }
+        let key = StyleKey {
+            parent: parent_ptr,
+            rules: self.rules_buf.clone(),
+            attributes: self.attr_buf.clone(),
+            language: language.map(Arc::from),
+        };
         let (hints, attribute) = key.attributes.split_at(hint_length);
         let parse = |text: &str| -> Arc<[Declaration]> {
             if text.is_empty() {
@@ -931,6 +1084,7 @@ fn font_size(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::super::color::Rgba;
+    use super::super::style::TextAlign;
     use super::super::values::Length;
     use super::*;
 

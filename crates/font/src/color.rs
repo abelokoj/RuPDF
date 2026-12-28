@@ -134,7 +134,7 @@ pub enum GradientExtend {
 ///
 /// The names and formulas are those of the W3C compositing and blending specification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[allow(missing_docs, reason = "the names are the documentation")]
+#[expect(missing_docs, reason = "the names are the documentation")]
 pub enum CompositeMode {
     Clear,
     Source,
@@ -197,6 +197,9 @@ impl Font {
     /// could be read. Artificial slant applies to vector paint only.
     #[must_use]
     pub fn color_glyph(&self, glyph: GlyphId) -> Option<ColorGlyph> {
+        if !self.has_color_tables() {
+            return None;
+        }
         let Face::Model(face) = self.face() else {
             return None;
         };

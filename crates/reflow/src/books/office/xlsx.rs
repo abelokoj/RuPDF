@@ -225,7 +225,7 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
     let mut chapters = Vec::with_capacity(loaded_sheets.len());
     let mut toc = Vec::with_capacity(loaded_sheets.len());
 
-    for ls in &loaded_sheets {
+    for ls in loaded_sheets {
         let Some(sheet_root) = ls.doc.root() else {
             continue;
         };
@@ -250,6 +250,8 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
                 include_hidden: options.office.include_hidden,
             },
         );
+        // Drop the parsed worksheet XML document immediately after generating its HTML.
+        drop(ls.doc);
         let mut source = HtmlSource::xhtml(
             markup::document(
                 if doc_title.is_empty() {
@@ -477,6 +479,8 @@ struct WorkbookStyles {
     fills: Vec<Option<String>>,
     borders: Vec<BorderDef>,
     xfs: Vec<CellXf>,
+    /// Pre-formatted CSS rules (`table.sheet td.xf{i}{...}`) indexed by `xfs` index.
+    xf_rules: Vec<String>,
 }
 
 impl Default for WorkbookStyles {
@@ -488,6 +492,7 @@ impl Default for WorkbookStyles {
             fills: Vec::new(),
             borders: Vec::new(),
             xfs: Vec::new(),
+            xf_rules: Vec::new(),
         }
     }
 }
@@ -646,6 +651,16 @@ impl WorkbookStyles {
                 });
             }
         }
+        out.xf_rules = (0..out.xfs.len())
+            .map(|idx| {
+                let css = out.cell_css(Some(idx), false);
+                if css.is_empty() {
+                    String::new()
+                } else {
+                    format!("\ntable.sheet td.xf{idx}{{{}}}", css.as_str())
+                }
+            })
+            .collect();
         out
     }
 
@@ -784,7 +799,6 @@ struct AnchoredDrawing {
     html: String,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_worksheet_drawings(
     sheet_root: Node<'_>,
     ctx: &SheetRenderCtx<'_>,
@@ -824,7 +838,10 @@ fn read_worksheet_drawings(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive worksheet drawing anchor traversal state"
+)]
 fn collect_drawing_anchors(
     parent: Node<'_>,
     ctx: &SheetRenderCtx<'_>,
@@ -1555,7 +1572,9 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         }
     }
 
-    let (page_css, is_landscape) = resolve_page_setup(root, visible_cols.len());
+    let (mut page_css, is_landscape) = resolve_page_setup(root, visible_cols.len());
+    let mut used_xfs = vec![false; ctx.styles.xf_rules.len()];
+    let mut used_xn = false;
 
     let mut html = String::new();
     let _ = write!(
@@ -1629,18 +1648,55 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 emitted_cells += 1;
                 let cell = row_cells.and_then(|rc| rc.get(&c));
                 let has_drawing = cell.is_some_and(|cd| !cd.drawings.is_empty());
-                let css = match cell {
-                    Some(cd) => ctx.styles.cell_css(cd.style, cd.is_number),
-                    None => Css::default(),
-                };
-                let _ = write!(
-                    html,
-                    "<td id=\"sheet-{}-{}\"",
-                    ctx.sheet_idx,
-                    format_cell_ref(r_idx, c)
-                );
-                if has_drawing {
-                    html.push_str(" class=\"has-drawing\"");
+                let xf_idx = cell.and_then(|cd| cd.style).filter(|&idx| {
+                    ctx.styles
+                        .xf_rules
+                        .get(idx)
+                        .is_some_and(|rule| !rule.is_empty())
+                });
+                let needs_num_right = cell.is_some_and(|cd| {
+                    cd.is_number
+                        && cd
+                            .style
+                            .and_then(|idx| ctx.styles.xfs.get(idx))
+                            .is_none_or(|xf| xf.align_h.is_none())
+                });
+                if let Some(idx) = xf_idx {
+                    used_xfs[idx] = true;
+                }
+                if needs_num_right {
+                    used_xn = true;
+                }
+                html.push_str("<td");
+                if ctx.target_cells.contains(&(r_idx, c)) {
+                    let _ = write!(
+                        html,
+                        " id=\"sheet-{}-{}\"",
+                        ctx.sheet_idx,
+                        format_cell_ref(r_idx, c)
+                    );
+                }
+                if has_drawing || xf_idx.is_some() || needs_num_right {
+                    html.push_str(" class=\"");
+                    let mut first_cls = true;
+                    if has_drawing {
+                        html.push_str("has-drawing");
+                        first_cls = false;
+                    }
+                    if let Some(idx) = xf_idx {
+                        if !first_cls {
+                            html.push(' ');
+                        }
+                        let _ = write!(html, "xf{idx}");
+                        first_cls = false;
+                    }
+                    if needs_num_right {
+                        if !first_cls {
+                            html.push(' ');
+                        }
+                        html.push_str("xn");
+                    }
+                    html.push('"');
                 }
                 if let Some(&(rowspan, colspan)) = merge_origins.get(&(r_idx, c)) {
                     if colspan > 1 {
@@ -1650,7 +1706,6 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                         let _ = write!(html, " rowspan=\"{rowspan}\"");
                     }
                 }
-                html.push_str(&css.attribute());
                 html.push('>');
                 if let Some(cd) = cell {
                     if !cd.content.is_empty() {
@@ -1697,6 +1752,15 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
             html.push_str("</div>");
         }
         html.push_str("</div>");
+    }
+
+    for (idx, &used) in used_xfs.iter().enumerate() {
+        if used {
+            page_css.push_str(&ctx.styles.xf_rules[idx]);
+        }
+    }
+    if used_xn {
+        page_css.push_str("\ntable.sheet td.xn{text-align:right;}");
     }
 
     (html, page_css)
@@ -3319,12 +3383,12 @@ mod tests {
             "indexed color 10 (#ff0000) missing: {s1_html}"
         );
         assert!(
-            s1_html.contains("#339966"),
-            "indexed color 57 (#339966) missing: {s1_html}"
+            s1_html.contains("class=\"xf1") && s1_css.contains("#339966"),
+            "indexed color 57 (#339966) missing: {s1_css}"
         );
         assert!(
-            s1_html.contains("#ffff99"),
-            "indexed color 43 (#ffff99) missing: {s1_html}"
+            s1_css.contains("#ffff99"),
+            "indexed color 43 (#ffff99) missing: {s1_css}"
         );
         assert!(
             s1_html.contains("/xl/media/badge.svg") && s1_html.contains("width:48pt;height:24pt;"),

@@ -3,6 +3,8 @@
 use rupdf_color::{Converter, ExtraChannels};
 use rupdf_display::RasterSamples;
 
+use crate::inks::Solid;
+
 /// Bits per sample of a [`Pixmap`](crate::Pixmap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Depth {
@@ -80,17 +82,6 @@ impl Samples {
     }
 }
 
-/// Runs the same code for either depth, with the vector bound to a name.
-macro_rules! with_samples {
-    ($samples:expr, $name:ident => $body:expr) => {
-        match $samples {
-            $crate::sample::Samples::Eight($name) => $body,
-            $crate::sample::Samples::Sixteen($name) => $body,
-        }
-    };
-}
-pub(crate) use with_samples;
-
 /// A sample as a fraction from 0 to its largest value.
 pub(crate) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
     const MAX: Self;
@@ -114,6 +105,7 @@ pub(crate) trait Sample: Copy + Default + PartialEq + Send + Sync + 'static {
     /// The samples if they have this depth, else an empty slice.
     fn of(samples: &Samples) -> &[Self];
     fn of_mut(samples: &mut Samples) -> &mut [Self];
+    fn of_solid(solid: &Solid) -> &[Self];
     fn of_raster(samples: &RasterSamples) -> &[Self];
     fn convert(converter: &Converter, input: &[Self], output: &mut [Self], extra: ExtraChannels);
 }
@@ -176,6 +168,10 @@ impl Sample for u8 {
             Samples::Eight(samples) => samples,
             Samples::Sixteen(_) => &mut [],
         }
+    }
+
+    fn of_solid(solid: &Solid) -> &[Self] {
+        solid.pixel_8()
     }
 
     fn of_raster(samples: &RasterSamples) -> &[Self] {
@@ -248,6 +244,10 @@ impl Sample for u16 {
             Samples::Eight(_) => &mut [],
             Samples::Sixteen(samples) => samples,
         }
+    }
+
+    fn of_solid(solid: &Solid) -> &[Self] {
+        solid.pixel_16()
     }
 
     fn of_raster(samples: &RasterSamples) -> &[Self] {

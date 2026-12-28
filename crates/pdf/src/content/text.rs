@@ -36,7 +36,7 @@ pub(super) struct TextGroup {
     glyphs: usize,
 }
 
-impl Interpreter<'_> {
+impl Interpreter<'_, '_> {
     /// Handles an operator that shows text.
     pub(super) fn show_text(&mut self, operation: &Operation) {
         let Some(font) = self.state().text.font.clone() else {
@@ -65,6 +65,7 @@ impl Interpreter<'_> {
                 mode.painting = GlyphPainting::Fill;
             }
         }
+        let language = self.tags.language();
         text.show(operation, |code, matrix| {
             if self.stopped.is_some() {
                 return;
@@ -80,8 +81,7 @@ impl Interpreter<'_> {
                 mode.painting = GlyphPainting::Invisible;
             }
             self.add_glyph(
-                &font,
-                &text_font,
+                (&font, &text_font, language.as_ref()),
                 code,
                 matrix,
                 (mode, knockout),
@@ -93,8 +93,7 @@ impl Interpreter<'_> {
 
     fn add_glyph(
         &mut self,
-        font: &Arc<PdfFont>,
-        text_font: &TextFont,
+        (font, text_font, language): (&Arc<PdfFont>, &TextFont, Option<&Arc<str>>),
         code: &CharCode,
         matrix: Matrix,
         (mode, knockout): (TextMode, bool),
@@ -103,7 +102,6 @@ impl Interpreter<'_> {
         if self.frame.run.as_ref().is_some_and(|run| run.mode != mode) {
             self.flush_text();
         }
-        let language = self.tags.language();
         let linear = Matrix {
             e: 0.0,
             f: 0.0,
@@ -118,10 +116,10 @@ impl Interpreter<'_> {
         });
         let last = run.text.spans.last();
         let continues = Arc::ptr_eq(&run.font, font)
-            && last.is_some_and(|span| span.matrix == linear && span.language == language);
+            && last.is_some_and(|span| span.matrix == linear && span.language.as_ref() == language);
         if !continues {
             let mut span = TextSpan::new(text_font.clone(), linear, font.writing_mode());
-            span.language = language;
+            span.language = language.cloned();
             run.text.spans.push(span);
             run.font = Arc::clone(font);
         }
@@ -194,10 +192,8 @@ impl Interpreter<'_> {
             return;
         }
         self.close_mask();
-        self.frame.text_group = Some(TextGroup {
-            start: self.events.len(),
-            glyphs,
-        });
+        let start = self.begin_group_buffer();
+        self.frame.text_group = Some(TextGroup { start, glyphs });
     }
 
     /// Puts the collected glyphs in a knockout group, where the last of them wins.
@@ -206,26 +202,25 @@ impl Interpreter<'_> {
             return;
         };
         self.close_mask();
-        if group.glyphs < 2 {
-            return;
+        if group.glyphs >= 2 {
+            let events = self.buffered_events_from(group.start);
+            let area = events
+                .iter()
+                .fold(Rect::INVALID, |area, event| area.enclose(event.bounds()));
+            self.uses_transparency = true;
+            let begin = Event::BeginGroup(Arc::new(Group {
+                area: self.group_area(area),
+                transform: Matrix::IDENTITY,
+                space: None,
+                isolated: false,
+                knockout: true,
+                blend_mode: BlendMode::Normal,
+                alpha: 1.0,
+            }));
+            self.insert_buffered_event(group.start, begin);
+            self.emit(Event::EndGroup);
         }
-        let events = self.events.get(group.start..).unwrap_or_default();
-        let area = events
-            .iter()
-            .fold(Rect::INVALID, |area, event| area.enclose(event.bounds()));
-        self.uses_transparency = true;
-        let begin = Event::BeginGroup(Arc::new(Group {
-            area: self.group_area(area),
-            transform: Matrix::IDENTITY,
-            space: None,
-            isolated: false,
-            knockout: true,
-            blend_mode: BlendMode::Normal,
-            alpha: 1.0,
-        }));
-        self.events
-            .insert(group.start.min(self.events.len()), begin);
-        self.emit(Event::EndGroup);
+        self.end_group_buffer();
     }
 
     /// Ends a text object: the glyphs shown in a clipping mode narrow the clip together.

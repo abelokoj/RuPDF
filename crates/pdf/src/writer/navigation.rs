@@ -186,7 +186,6 @@ fn remote_dest_object(target: &LinkTarget) -> Option<Object> {
 /// Writes a `/Subtype /Link` annotation for `link` on `page_ref` and returns its [`ObjRef`].
 ///
 /// If `preallocated` is `Some`, writes into that object number instead of allocating a new one.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_link_annotation<L: PageLocator + ?Sized>(
     locator: &mut L,
     preallocated: Option<ObjRef>,

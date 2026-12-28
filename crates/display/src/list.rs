@@ -1,6 +1,7 @@
 //! Recorded drawing events.
 
 use std::mem;
+use std::sync::OnceLock;
 
 use rupdf_core::{CancelToken, Matrix, Rect};
 
@@ -66,9 +67,8 @@ struct SpatialSpan {
 #[derive(Debug, Clone)]
 pub struct DisplayList {
     bounds: Rect,
-    grid_bounds: Rect,
     entries: Vec<Entry>,
-    spans: Vec<SpatialSpan>,
+    spatial: OnceLock<(Rect, Vec<SpatialSpan>)>,
 }
 
 /// How [`DisplayList::replay`] sends events.
@@ -96,9 +96,15 @@ impl DisplayList {
     /// Starts recording a page with the given bounds.
     #[must_use]
     pub fn builder(bounds: Rect) -> DisplayListBuilder {
+        Self::builder_with_capacity(bounds, 0)
+    }
+
+    /// Starts recording a page with the given bounds and pre-allocated event capacity.
+    #[must_use]
+    pub fn builder_with_capacity(bounds: Rect, capacity: usize) -> DisplayListBuilder {
         DisplayListBuilder {
             bounds,
-            entries: Vec::new(),
+            entries: Vec::with_capacity(capacity),
             tracker: ClipTracker::new(),
             scopes: Vec::new(),
             open: [0; ScopeKind::COUNT],
@@ -129,6 +135,11 @@ impl DisplayList {
         self.entries.iter().map(|entry| &entry.event)
     }
 
+    fn spatial(&self) -> &(Rect, Vec<SpatialSpan>) {
+        self.spatial
+            .get_or_init(|| build_spatial_index(self.bounds, &self.entries))
+    }
+
     /// Sends the events to `device`. It does not call [`Device::finish`].
     ///
     /// # Errors
@@ -142,38 +153,39 @@ impl DisplayList {
         let moved = options.transform != Matrix::IDENTITY;
         let mut sent = 0;
 
-        if let Some(clip_area) = options.area
-            && !self.spans.is_empty()
-        {
-            let query_mask = query_bucket_mask(self.grid_bounds, options.transform, clip_area);
-            for span in &self.spans {
-                if sent % CANCEL_INTERVAL == 0 {
-                    options.cancel.check()?;
-                }
-                if span.buckets != MANDATORY_BUCKETS {
-                    if (span.buckets & query_mask) == 0 {
-                        sent += 1;
-                        continue;
+        if let Some(clip_area) = options.area {
+            let (grid_bounds, spans) = self.spatial();
+            if !spans.is_empty() {
+                let query_mask = query_bucket_mask(*grid_bounds, options.transform, clip_area);
+                for span in spans {
+                    if sent % CANCEL_INTERVAL == 0 {
+                        options.cancel.check()?;
                     }
-                    if !touches(
-                        options.transform.transform_rect(span.area),
-                        clip_area,
-                        AREA_MARGIN,
-                    ) {
-                        sent += 1;
-                        continue;
+                    if span.buckets != MANDATORY_BUCKETS {
+                        if (span.buckets & query_mask) == 0 {
+                            sent += 1;
+                            continue;
+                        }
+                        if !touches(
+                            options.transform.transform_rect(span.area),
+                            clip_area,
+                            AREA_MARGIN,
+                        ) {
+                            sent += 1;
+                            continue;
+                        }
                     }
+                    self.replay_range(
+                        span.start as usize,
+                        span.end as usize,
+                        moved,
+                        options,
+                        device,
+                        &mut sent,
+                    )?;
                 }
-                self.replay_range(
-                    span.start as usize,
-                    span.end as usize,
-                    moved,
-                    options,
-                    device,
-                    &mut sent,
-                )?;
+                return Ok(());
             }
-            return Ok(());
         }
 
         self.replay_range(0, self.entries.len(), moved, options, device, &mut sent)
@@ -385,18 +397,15 @@ impl DisplayListBuilder {
                 self.append(end.clone(), Skip::Never);
             }
         }
-        self.entries.shrink_to_fit();
-        let (grid_bounds, spans) = build_spatial_index(self.bounds, &self.entries);
         DisplayList {
             bounds: self.bounds,
-            grid_bounds,
             entries: self.entries,
-            spans,
+            spatial: OnceLock::new(),
         }
     }
 
     fn append(&mut self, event: Event, skip: Skip) {
-        let area = self.tracker.accept(&event).area;
+        let area = self.tracker.accept_conservative(&event).area;
         self.entries.push(Entry { event, area, skip });
     }
 
@@ -798,10 +807,10 @@ mod tests {
             }
         }
         let list = builder.finish();
+        let span_count = list.spatial().1.len();
         assert!(
-            list.spans.len() > 2,
-            "expected multiple spatial spans, got {}",
-            list.spans.len()
+            span_count > 2,
+            "expected multiple spatial spans, got {span_count}"
         );
 
         for transform in [

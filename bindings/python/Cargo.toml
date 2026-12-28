@@ -34,6 +34,8 @@ rupdf-stext = { path = "../../crates/stext" }
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "forbid"
 missing_docs = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
 keyword_idents_2024 = "forbid"
 
 [lints.clippy]
@@ -42,3 +44,4 @@ todo = "warn"
 unwrap_used = "warn"
 semicolon_if_nothing_returned = "warn"
 use_self = "warn"
+doc_markdown = "warn"

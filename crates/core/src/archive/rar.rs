@@ -6,7 +6,7 @@ mod modern;
 mod window;
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use super::{
     Archive, ArchiveError, Decoded, NameIndex, available, conclude, copy_limited, crc32,
@@ -326,12 +326,12 @@ impl RarArchive {
     fn take_session(&self) -> Option<Session> {
         self.session
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("RAR session lock poisoned")
             .take()
     }
 
     fn put_session(&self, session: Session) {
-        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
+        *self.session.lock().expect("RAR session lock poisoned") = Some(session);
     }
 }
 

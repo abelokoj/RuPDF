@@ -163,23 +163,38 @@ pub(super) fn decode_generic(
             let mut bits_2 = window(&above_2, right_2);
             let mut bits_1 = window(&above_1, right_1);
             let mut left = 0_usize;
-            current.fill(0);
-            for x in MARGIN..MARGIN + width {
-                bits_2 = ((bits_2 << 1) | usize::from(above_2[x + right_2])) & mask_2;
-                bits_1 = ((bits_1 << 1) | usize::from(above_1[x + right_1])) & mask_1;
-                let mut pixel = 0;
-                if skip.is_none_or(|skip| skip.pixel((x - MARGIN) as i64, y.into()) == 0) {
-                    let mut number = (((bits_2 << count_1) | bits_1) << template.left) | left;
-                    number &= fixed_mask;
-                    for ((bit, (dx, dy)), row) in moved.iter().zip(&moved_rows) {
-                        let row = if *dy == 0 { &current } else { row };
-                        let value = row.get(x.wrapping_add_signed((*dx).into()));
-                        number |= usize::from(value.copied().unwrap_or(0)) << bit;
-                    }
-                    pixel = decoder.bit(&mut contexts[number]) as u8;
+            if moved.is_empty() && skip.is_none() {
+                let row_2 = &above_2[MARGIN + right_2..MARGIN + right_2 + width];
+                let row_1 = &above_1[MARGIN + right_1..MARGIN + right_1 + width];
+                let cur = &mut current[MARGIN..MARGIN + width];
+                let left_shift = template.left;
+                for ((dst, &p2), &p1) in cur.iter_mut().zip(row_2).zip(row_1) {
+                    bits_2 = ((bits_2 << 1) | usize::from(p2)) & mask_2;
+                    bits_1 = ((bits_1 << 1) | usize::from(p1)) & mask_1;
+                    let number = (((bits_2 << count_1) | bits_1) << left_shift) | left;
+                    let pixel = decoder.bit(&mut contexts[number]) as u8;
+                    *dst = pixel;
+                    left = ((left << 1) | usize::from(pixel)) & left_mask;
                 }
-                current[x] = pixel;
-                left = ((left << 1) | usize::from(pixel)) & left_mask;
+            } else {
+                current.fill(0);
+                for x in MARGIN..MARGIN + width {
+                    bits_2 = ((bits_2 << 1) | usize::from(above_2[x + right_2])) & mask_2;
+                    bits_1 = ((bits_1 << 1) | usize::from(above_1[x + right_1])) & mask_1;
+                    let mut pixel = 0;
+                    if skip.is_none_or(|skip| skip.pixel((x - MARGIN) as i64, y.into()) == 0) {
+                        let mut number = (((bits_2 << count_1) | bits_1) << template.left) | left;
+                        number &= fixed_mask;
+                        for ((bit, (dx, dy)), row) in moved.iter().zip(&moved_rows) {
+                            let row = if *dy == 0 { &current } else { row };
+                            let value = row.get(x.wrapping_add_signed((*dx).into()));
+                            number |= usize::from(value.copied().unwrap_or(0)) << bit;
+                        }
+                        pixel = decoder.bit(&mut contexts[number]) as u8;
+                    }
+                    current[x] = pixel;
+                    left = ((left << 1) | usize::from(pixel)) & left_mask;
+                }
             }
             bitmap.pack(y, &current[MARGIN..MARGIN + width]);
             std::mem::swap(&mut above_2, &mut above_1);

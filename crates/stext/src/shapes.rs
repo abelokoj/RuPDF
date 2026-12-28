@@ -31,9 +31,52 @@ pub(crate) struct PaintedPath<'page> {
     pub(crate) seq: u32,
 }
 
+/// Fixed-capacity stack buffer for rectangle candidate corners (up to [`MAX_CORNERS`]).
+#[derive(Clone, Copy)]
+struct Corners {
+    pts: [Point; MAX_CORNERS],
+    len: u8,
+}
+
+impl Corners {
+    const fn new() -> Self {
+        Self {
+            pts: [Point::new(0.0, 0.0); MAX_CORNERS],
+            len: 0,
+        }
+    }
+
+    const fn with_first(point: Point) -> Self {
+        let mut pts = [Point::new(0.0, 0.0); MAX_CORNERS];
+        pts[0] = point;
+        Self { pts, len: 1 }
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.len)
+    }
+
+    fn push(&mut self, point: Point) {
+        let idx = self.len();
+        if idx < MAX_CORNERS {
+            self.pts[idx] = point;
+            self.len += 1;
+        }
+    }
+
+    fn as_slice(&self) -> &[Point] {
+        &self.pts[..self.len()]
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Point] {
+        let len = self.len();
+        &mut self.pts[..len]
+    }
+}
+
 /// Returns `true` when a path is one upright rectangle.
 pub(crate) fn is_rectangle(path: &Path, transform: Matrix) -> bool {
-    let mut corners = Vec::new();
+    let mut corners = Corners::new();
     for (index, segment) in path.segments().iter().enumerate() {
         match *segment {
             PathSegment::MoveTo(point) if index == 0 => corners.push(point),
@@ -42,10 +85,10 @@ pub(crate) fn is_rectangle(path: &Path, transform: Matrix) -> bool {
             _ => return false,
         }
     }
-    for corner in &mut corners {
+    for corner in corners.as_mut_slice() {
         *corner = transform.transform_point(*corner);
     }
-    rectangle(&corners).is_some_and(|area| !area.is_empty())
+    rectangle(corners.as_slice()).is_some_and(|area| !area.is_empty())
 }
 
 /// Returns the bounds of points that all lie on the corners of their bounds.
@@ -65,25 +108,38 @@ fn rectangle(corners: &[Point]) -> Option<Rect> {
 
 impl Shapes {
     /// Adds the lines and rectangles of a path. Returns `false` when there was no room left.
+    #[cfg(test)]
     pub(crate) fn add(&mut self, painted: &PaintedPath<'_>, tuning: &Tuning) -> bool {
+        self.add_with(painted, tuning, true)
+    }
+
+    /// Adds the lines (and optionally background panels) of a path.
+    pub(crate) fn add_with(
+        &mut self,
+        painted: &PaintedPath<'_>,
+        tuning: &Tuning,
+        collect_panels: bool,
+    ) -> bool {
         // Corners of the current part; `None` once it cannot be a rectangle.
-        let mut corners: Option<Vec<Point>> = Some(Vec::new());
+        let mut corners: Option<Corners> = Some(Corners::new());
         let mut start = Point::default();
         let mut current = Point::default();
         for segment in painted.path.segments() {
-            if self.rules.len() >= tuning.max_rules || self.panels.len() >= tuning.max_rules {
+            if self.rules.len() >= tuning.max_rules
+                || (collect_panels && self.panels.len() >= tuning.max_rules)
+            {
                 return false;
             }
             match *segment {
                 PathSegment::MoveTo(point) => {
-                    self.finish_part(corners.take(), painted, tuning);
+                    self.finish_part(corners.take(), painted, tuning, collect_panels);
                     start = painted.transform.transform_point(point);
                     current = start;
-                    corners = Some(vec![start]);
+                    corners = Some(Corners::with_first(start));
                 }
                 PathSegment::LineTo(point) => {
                     let point = painted.transform.transform_point(point);
-                    self.add_side(current, point, painted, tuning);
+                    self.add_side(current, point, painted, tuning, collect_panels);
                     current = point;
                     corners = corners.filter(|known| known.len() < MAX_CORNERS);
                     if let Some(known) = &mut corners {
@@ -95,19 +151,26 @@ impl Shapes {
                     corners = None;
                 }
                 PathSegment::Close => {
-                    self.add_side(current, start, painted, tuning);
-                    self.finish_part(corners.take(), painted, tuning);
+                    self.add_side(current, start, painted, tuning, collect_panels);
+                    self.finish_part(corners.take(), painted, tuning, collect_panels);
                     current = start;
-                    corners = Some(vec![start]);
+                    corners = Some(Corners::with_first(start));
                 }
             }
         }
-        self.finish_part(corners, painted, tuning);
+        self.finish_part(corners, painted, tuning, collect_panels);
         true
     }
 
     /// Adds one side of a stroked path.
-    fn add_side(&mut self, a: Point, b: Point, painted: &PaintedPath<'_>, tuning: &Tuning) {
+    fn add_side(
+        &mut self,
+        a: Point,
+        b: Point,
+        painted: &PaintedPath<'_>,
+        tuning: &Tuning,
+        collect_panels: bool,
+    ) {
         let Painting::Stroke(color, width) = painted.painting else {
             return;
         };
@@ -118,28 +181,46 @@ impl Shapes {
         let half = width / 2.0;
         let area = Rect::new(a.x, a.y, b.x, b.y);
         if dx > dy * LEVEL_RATIO {
-            self.add_area(area.inset(0.0, -half), Some(color), painted, tuning);
+            self.add_area(
+                area.inset(0.0, -half),
+                Some(color),
+                painted,
+                tuning,
+                collect_panels,
+            );
         } else if dy > dx * LEVEL_RATIO {
-            self.add_area(area.inset(-half, 0.0), Some(color), painted, tuning);
+            self.add_area(
+                area.inset(-half, 0.0),
+                Some(color),
+                painted,
+                tuning,
+                collect_panels,
+            );
         }
     }
 
     /// Adds a finished part of a path if it is a rectangle.
     fn finish_part(
         &mut self,
-        corners: Option<Vec<Point>>,
+        corners: Option<Corners>,
         painted: &PaintedPath<'_>,
         tuning: &Tuning,
+        collect_panels: bool,
     ) {
-        let Some(area) = corners.and_then(|corners| rectangle(&corners)) else {
+        if !collect_panels && matches!(painted.painting, Painting::Stroke(..)) {
+            return;
+        }
+        let Some(area) = corners.and_then(|corners| rectangle(corners.as_slice())) else {
             return;
         };
         match painted.painting {
-            Painting::Fill(color) => self.add_area(area, Some(color), painted, tuning),
+            Painting::Fill(color) => {
+                self.add_area(area, Some(color), painted, tuning, collect_panels);
+            }
             // The sides are already there; the inside may frame other content.
             Painting::Stroke(..) => {
                 if area.width().min(area.height()) > tuning.rule_thickness {
-                    self.add_area(area, None, painted, tuning);
+                    self.add_area(area, None, painted, tuning, collect_panels);
                 }
             }
         }
@@ -151,6 +232,7 @@ impl Shapes {
         fill: Option<ColorRgba8>,
         painted: &PaintedPath<'_>,
         tuning: &Tuning,
+        collect_panels: bool,
     ) {
         let area = overlap(area, painted.clip);
         if !area.is_valid() {
@@ -173,7 +255,7 @@ impl Shapes {
                 to: area.y1,
                 thickness: width,
             });
-        } else if width > 0.0 && height > 0.0 {
+        } else if collect_panels && width > 0.0 && height > 0.0 {
             self.panels.push(Panel {
                 area,
                 fill,

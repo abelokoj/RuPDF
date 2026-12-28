@@ -144,7 +144,10 @@ fn push_distinct(points: &mut Vec<Point>, p: Point) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive cubic Bezier flattener passes four control points, flatness, depth, output buffer, and segment cap"
+)]
 fn flatten_cubic(
     p0: Point,
     p1: Point,
@@ -445,7 +448,10 @@ fn stroke_closed(out: &mut Path, pts: &[Point], half: f32, join: LineJoin, miter
 }
 
 /// Connects `p + n0 * half` to `p + n1 * half` at vertex `p`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stroke join helper receives output path, corner point, incoming/outgoing tangents and normals, half width, join style, and miter limit"
+)]
 fn append_join(
     out: &mut Path,
     p: Point,

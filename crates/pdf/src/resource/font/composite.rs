@@ -78,8 +78,10 @@ enum Codes {
         unicode: Option<UnicodeCodes>,
         /// Legacy CJK byte encoding behind a predefined `CMap`, used as a secondary text fallback.
         fallback_encoding: Option<(Encoding, u8)>,
-        /// Whether this `CMap` is `Identity-H` or `Identity-V`.
+        /// Whether this `CMap` is `Identity-H` or `Identity-V` (or uses an Identity ordering).
         is_identity: bool,
+        /// Whether this `CMap` is the predefined 2-byte `Identity-H` / `Identity-V` mapping.
+        is_identity_two_byte: bool,
     },
     /// The encoding behind a predefined `CMap` whose file is not available. It gives the character
     /// but not the CID.
@@ -280,7 +282,10 @@ fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
             } else {
                 None
             };
-            let is_identity = matches!(cmap_name, "Identity-H" | "Identity-V")
+            let is_identity_two_byte =
+                resolved.as_stream().is_none() && matches!(cmap_name, "Identity-H" | "Identity-V");
+            let is_identity = is_identity_two_byte
+                || matches!(cmap_name, "Identity-H" | "Identity-V")
                 || cmap
                     .system_info()
                     .is_some_and(|info| info.ordering == "Identity");
@@ -297,6 +302,7 @@ fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
                 unicode,
                 fallback_encoding,
                 is_identity,
+                is_identity_two_byte,
             };
             return (codes, mode_for(is_vertical));
         }
@@ -320,6 +326,7 @@ fn read_codes(scope: &Scope<'_>, dict: &Dict) -> (Codes, WritingMode) {
         unicode: None,
         fallback_encoding: None,
         is_identity: true,
+        is_identity_two_byte: true,
     };
     (codes, mode)
 }
@@ -449,16 +456,46 @@ impl Codes {
         }
     }
 
-    fn next(&self, bytes: &[u8]) -> Code {
+    /// Splits off the next raw `(code, byte_len)` without resolving CIDs or fallback text.
+    fn next_raw(&self, bytes: &[u8]) -> (u32, usize) {
+        match self {
+            Self::CMap {
+                is_identity_two_byte: true,
+                ..
+            } => match bytes {
+                [high, low, ..] => (u32::from(u16::from_be_bytes([*high, *low])), 2),
+                [only] => (u32::from(*only), 1),
+                [] => (0, 0),
+            },
+            Self::CMap { cmap, .. } => cmap.next_code(bytes),
+            Self::Text {
+                encoding, high_bit, ..
+            } => {
+                let mut raised = [0_u8; 4];
+                let count = bytes.len().min(4);
+                for (dst, &src) in raised[..count].iter_mut().zip(&bytes[..count]) {
+                    *dst = src | high_bit;
+                }
+                let len = char_len(&raised[..count], *encoding);
+                let code = bytes[..len]
+                    .iter()
+                    .fold(0_u32, |acc, byte| (acc << 8) | u32::from(*byte));
+                (code, len)
+            }
+        }
+    }
+
+    /// Resolves CID and Unicode fallback information for a cache-missed `(code, len)`.
+    fn resolve(&self, bytes: &[u8], code: u32, len: usize) -> Code {
+        let slice = bytes.get(..len).unwrap_or_default();
         match self {
             Self::CMap {
                 cmap,
                 unicode,
                 fallback_encoding,
+                is_identity_two_byte,
                 ..
             } => {
-                let (code, len) = cmap.next_code(bytes);
-                let slice = bytes.get(..len).unwrap_or_default();
                 let character = match unicode {
                     Some(UnicodeCodes::Utf16Be) => utf16_char(code),
                     Some(UnicodeCodes::Utf8) => std::str::from_utf8(slice)
@@ -467,17 +504,26 @@ impl Codes {
                     None => None,
                 };
                 let fallback_char = fallback_encoding.and_then(|(encoding, high_bit)| {
-                    let raised: Vec<u8> = slice.iter().map(|byte| byte | high_bit).collect();
-                    text::decode(&raised, encoding)
+                    let mut raised = [0_u8; 4];
+                    let count = slice.len().min(4);
+                    for (dst, &src) in raised[..count].iter_mut().zip(&slice[..count]) {
+                        *dst = src | high_bit;
+                    }
+                    text::decode(&raised[..count], encoding)
                         .chars()
                         .next()
                         .filter(|c| *c != '\u{fffd}')
                 });
+                let cid = if *is_identity_two_byte && len == 2 {
+                    code
+                } else {
+                    cmap.cid_with_len(code, len).unwrap_or(0)
+                };
                 Code {
                     code,
                     len,
                     // Codes without a character select CID 0.
-                    cid: Some(cmap.cid_with_len(code, len).unwrap_or(0)),
+                    cid: Some(cid),
                     character,
                     fallback_char,
                 }
@@ -485,19 +531,17 @@ impl Codes {
             Self::Text {
                 encoding, high_bit, ..
             } => {
-                // No code is longer than four bytes.
-                let raised: Vec<u8> = bytes.iter().take(4).map(|byte| byte | high_bit).collect();
-                let len = char_len(&raised, *encoding);
-                let bytes = bytes.get(..len).unwrap_or_default();
-                let raised = raised.get(..len).unwrap_or_default();
-                let character = text::decode(raised, *encoding)
+                let mut raised = [0_u8; 4];
+                let count = slice.len().min(4);
+                for (dst, &src) in raised[..count].iter_mut().zip(&slice[..count]) {
+                    *dst = src | high_bit;
+                }
+                let character = text::decode(&raised[..count], *encoding)
                     .chars()
                     .next()
                     .filter(|character| *character != '\u{fffd}');
                 Code {
-                    code: bytes
-                        .iter()
-                        .fold(0, |code, byte| (code << 8) | u32::from(*byte)),
+                    code,
                     len,
                     cid: None,
                     character,
@@ -515,19 +559,53 @@ impl CompositeFont {
 
     /// Reads the first character of a string that is not empty.
     pub(super) fn next(&self, bytes: &[u8]) -> CharCode {
-        let code = self.codes.next(bytes);
-        let key = (code.code, code.len);
+        let (raw_code, raw_len) = self.codes.next_raw(bytes);
+        let key = (raw_code, raw_len);
         let known = self.remembered.read().expect("lock poisoned");
         if let Some(character) = known.get(&key) {
             return character.clone();
         }
         drop(known);
+        let code = self.codes.resolve(bytes, raw_code, raw_len);
         let character = self.character(&code);
         let mut known = self.remembered.write().expect("lock poisoned");
         if known.len() < MAX_REMEMBERED {
             known.insert(key, character.clone());
         }
         character
+    }
+
+    /// Decodes every character in `bytes`, holding at most one read lock per string on cache hits.
+    pub(super) fn for_each_code(&self, mut bytes: &[u8], mut visit: impl FnMut(&CharCode)) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut guard = Some(self.remembered.read().expect("lock poisoned"));
+        while !bytes.is_empty() {
+            let (raw_code, raw_len) = self.codes.next_raw(bytes);
+            let key = (raw_code, raw_len);
+            if let Some(character) = guard.as_ref().and_then(|known| known.get(&key)) {
+                let step = character.len.max(1);
+                visit(character);
+                bytes = bytes.get(step..).unwrap_or_default();
+                continue;
+            }
+            guard = None;
+            let code = self.codes.resolve(bytes, raw_code, raw_len);
+            let character = self.character(&code);
+            {
+                let mut known = self.remembered.write().expect("lock poisoned");
+                if known.len() < MAX_REMEMBERED {
+                    known.insert(key, character.clone());
+                }
+            }
+            let step = character.len.max(1);
+            visit(&character);
+            bytes = bytes.get(step..).unwrap_or_default();
+            if !bytes.is_empty() {
+                guard = Some(self.remembered.read().expect("lock poisoned"));
+            }
+        }
     }
 
     fn character(&self, code: &Code) -> CharCode {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use read_fonts::TableProvider;
 use read_fonts::model::attribute::{Attributes, Style};
@@ -12,7 +12,7 @@ use read_fonts::model::metrics::Decoration;
 use read_fonts::model::{Blob, Font as ModelFont};
 use read_fonts::ps::cff::CffFontRef;
 use read_fonts::types::{GlyphId as RawGlyphId, NameId};
-use rupdf_core::{Path, Point, Rect};
+use rupdf_core::{Matrix, Path, Point, Rect};
 use skrifa::ScalerFont;
 
 use crate::encoding::{glyph_name_to_unicode, unicode_to_glyph_name, zapf_dingbats_char_to_name};
@@ -80,12 +80,74 @@ pub struct Font {
     inner: Arc<Inner>,
 }
 
+/// Maximum glyph count that uses a direct-indexed lock-free [`OnceLock`] table for bounds.
+const DENSE_BOUNDS_LIMIT: usize = 4096;
+
+/// Per-face cache for exact glyph bounding boxes.
+enum GlyphBoundsCache {
+    /// Lazily allocated direct-indexed cache for faces with at most [`DENSE_BOUNDS_LIMIT`] glyphs.
+    Dense {
+        len: usize,
+        slots: OnceLock<Box<[OnceLock<Rect>]>>,
+    },
+    /// Map fallback for large (e.g. CJK) faces.
+    Sparse(RwLock<HashMap<u32, Rect>>),
+}
+
+impl GlyphBoundsCache {
+    fn new(glyph_count: u32) -> Self {
+        let len = glyph_count as usize;
+        if len <= DENSE_BOUNDS_LIMIT {
+            Self::Dense {
+                len,
+                slots: OnceLock::new(),
+            }
+        } else {
+            Self::Sparse(RwLock::new(HashMap::new()))
+        }
+    }
+
+    fn get_or_init(&self, glyph: GlyphId, compute: impl FnOnce(GlyphId) -> Rect) -> Rect {
+        match self {
+            Self::Dense { len, slots } => {
+                let index = glyph.0 as usize;
+                if index < *len {
+                    let table = slots.get_or_init(|| {
+                        (0..*len)
+                            .map(|_| OnceLock::new())
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice()
+                    });
+                    *table[index].get_or_init(|| compute(glyph))
+                } else {
+                    compute(glyph)
+                }
+            }
+            Self::Sparse(map) => {
+                if let Some(&bounds) = map
+                    .read()
+                    .expect("glyph bounds cache lock poisoned")
+                    .get(&glyph.0)
+                {
+                    return bounds;
+                }
+                let bounds = compute(glyph);
+                map.write()
+                    .expect("glyph bounds cache lock poisoned")
+                    .insert(glyph.0, bounds);
+                bounds
+            }
+        }
+    }
+}
+
 struct Inner {
     id: u64,
     face: Face,
     synthetic: SyntheticStyle,
     traits: Traits,
     chars: OnceLock<HashMap<u32, char>>,
+    glyph_bounds: GlyphBoundsCache,
 }
 
 /// What [`Font::from_bytes`] works out once.
@@ -98,6 +160,7 @@ struct Traits {
     is_italic: bool,
     is_serif: bool,
     is_monospace: bool,
+    has_color_tables: bool,
 }
 
 #[derive(Clone)]
@@ -246,6 +309,7 @@ impl Font {
             is_italic: is_italic_name(&name),
             is_serif: is_serif_name(&name),
             is_monospace,
+            has_color_tables: false,
             units: if units > 0.0 { units } else { 1000.0 },
             name,
             family,
@@ -259,6 +323,10 @@ impl Font {
 
     fn new(face: Face, traits: Traits, synthetic: SyntheticStyle) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let glyph_count = match &face {
+            Face::Model(face) => face.font.num_glyphs(),
+            Face::Type1(font) => font.glyph_count(),
+        };
         Self {
             inner: Arc::new(Inner {
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -266,6 +334,7 @@ impl Font {
                 synthetic,
                 traits,
                 chars: OnceLock::new(),
+                glyph_bounds: GlyphBoundsCache::new(glyph_count),
             }),
         }
     }
@@ -367,6 +436,12 @@ impl Font {
     #[must_use]
     pub fn is_monospace(&self) -> bool {
         self.inner.traits.is_monospace
+    }
+
+    /// Returns whether the font contains color paint, bitmap strike, or SVG glyph tables.
+    #[must_use]
+    pub fn has_color_tables(&self) -> bool {
+        self.inner.traits.has_color_tables
     }
 
     /// Returns the size of the em square in the units of the font file.
@@ -640,7 +715,7 @@ impl Font {
         match &self.inner.face {
             Face::Type1(font) => {
                 let path = font.outline(glyph.0)?;
-                Some(path.transformed(rupdf_core::Matrix::scale(scale, scale)))
+                Some(path.transformed(Matrix::scale(scale, scale)))
             }
             Face::Model(face) => {
                 let mut sink = PathBuilder::new(scale);
@@ -653,6 +728,103 @@ impl Font {
     /// Returns the exact bounds of a glyph, empty for glyphs without ink.
     #[must_use]
     pub fn glyph_bounds(&self, glyph: GlyphId) -> Rect {
+        self.inner
+            .glyph_bounds
+            .get_or_init(glyph, |id| self.compute_glyph_bounds(id))
+    }
+
+    /// Returns the bounding area of positioned glyphs in text space using cached glyph bounds.
+    ///
+    /// `matrix` maps glyph space (1 unit = 1 em, y up) to text space; its translation components
+    /// are replaced by each glyph's origin.
+    #[must_use]
+    pub fn glyphs_bounds(
+        &self,
+        matrix: Matrix,
+        glyphs: impl IntoIterator<Item = (GlyphId, Point)>,
+    ) -> Rect {
+        let mut area = Rect::INVALID;
+        match &self.inner.glyph_bounds {
+            GlyphBoundsCache::Dense { len, slots } => {
+                let mut table: Option<&[OnceLock<Rect>]> = None;
+                let mut last: Option<(GlyphId, Rect)> = None;
+                for (glyph, origin) in glyphs {
+                    let own = if let Some((prev_id, prev_bounds)) = last
+                        && prev_id == glyph
+                    {
+                        prev_bounds
+                    } else {
+                        let index = glyph.0 as usize;
+                        let bounds = if index < *len {
+                            let slice = table.get_or_insert_with(|| {
+                                slots.get_or_init(|| {
+                                    (0..*len)
+                                        .map(|_| OnceLock::new())
+                                        .collect::<Vec<_>>()
+                                        .into_boxed_slice()
+                                })
+                            });
+                            *slice[index].get_or_init(|| self.compute_glyph_bounds(glyph))
+                        } else {
+                            self.compute_glyph_bounds(glyph)
+                        };
+                        last = Some((glyph, bounds));
+                        bounds
+                    };
+                    if own.is_valid() {
+                        let glyph_matrix = Matrix {
+                            e: origin.x,
+                            f: origin.y,
+                            ..matrix
+                        };
+                        area = area.enclose(glyph_matrix.transform_rect(own));
+                    }
+                }
+            }
+            GlyphBoundsCache::Sparse(map) => {
+                let mut read_guard = None;
+                let mut last: Option<(GlyphId, Rect)> = None;
+                for (glyph, origin) in glyphs {
+                    let own = if let Some((prev_id, prev_bounds)) = last
+                        && prev_id == glyph
+                    {
+                        prev_bounds
+                    } else {
+                        let cached = read_guard
+                            .get_or_insert_with(|| {
+                                map.read().expect("glyph bounds cache lock poisoned")
+                            })
+                            .get(&glyph.0)
+                            .copied();
+                        let bounds = match cached {
+                            Some(bounds) => bounds,
+                            None => {
+                                read_guard = None;
+                                let computed = self.compute_glyph_bounds(glyph);
+                                map.write()
+                                    .expect("glyph bounds cache lock poisoned")
+                                    .insert(glyph.0, computed);
+                                computed
+                            }
+                        };
+                        last = Some((glyph, bounds));
+                        bounds
+                    };
+                    if own.is_valid() {
+                        let glyph_matrix = Matrix {
+                            e: origin.x,
+                            f: origin.y,
+                            ..matrix
+                        };
+                        area = area.enclose(glyph_matrix.transform_rect(own));
+                    }
+                }
+            }
+        }
+        area
+    }
+
+    fn compute_glyph_bounds(&self, glyph: GlyphId) -> Rect {
         let bounds = self
             .outline(glyph)
             .map_or(Rect::INVALID, |path| path.bounds());
@@ -742,6 +914,9 @@ impl Traits {
             (_, 8) => false,
             _ => is_serif_name(&name),
         };
+        let has_color_tables = !font.color_glyphs().is_empty()
+            || !font.bitmap_strikes().is_empty()
+            || tables.svg().is_ok();
         Self {
             family: family.unwrap_or_else(|| name.clone()),
             is_italic: attributes.style != Style::Normal || is_italic_name(&name),
@@ -749,6 +924,7 @@ impl Traits {
             weight,
             is_serif,
             is_monospace,
+            has_color_tables,
             name,
         }
     }

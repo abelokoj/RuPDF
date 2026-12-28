@@ -35,7 +35,7 @@ use crate::text::{PySearchHit, PyTextPage};
 /// Cooperative cancellation token shared across long-running operations.
 #[pyclass(name = "CancelToken")]
 #[derive(Debug, Clone)]
-pub struct PyCancelToken {
+pub(crate) struct PyCancelToken {
     pub(crate) inner: CancelToken,
 }
 
@@ -75,7 +75,7 @@ impl PyCancelToken {
 /// Read-only archive resource container (directory, ZIP, TAR, CFB, RAR, 7z).
 #[pyclass(name = "Archive")]
 #[derive(Clone)]
-pub struct PyArchive {
+pub(crate) struct PyArchive {
     pub(crate) inner: Arc<dyn Archive>,
 }
 
@@ -160,7 +160,7 @@ fn link_target_info(target: &LinkTarget) -> (&'static str, Option<usize>, Option
 /// A hyperlink region on a page.
 #[pyclass(name = "Link")]
 #[derive(Debug, Clone)]
-pub struct PyLink {
+pub(crate) struct PyLink {
     inner: Link,
 }
 
@@ -224,7 +224,7 @@ impl PyLink {
 /// A table-of-contents / bookmark entry in a document outline tree.
 #[pyclass(name = "OutlineItem")]
 #[derive(Debug, Clone)]
-pub struct PyOutlineItem {
+pub(crate) struct PyOutlineItem {
     inner: OutlineItem,
 }
 
@@ -299,7 +299,7 @@ impl PyOutlineItem {
 /// Handle to one numbered page of a [`PyDocument`].
 #[pyclass(name = "Page")]
 #[derive(Clone)]
-pub struct PyPage {
+pub(crate) struct PyPage {
     pub(crate) inner: Page,
 }
 
@@ -361,7 +361,10 @@ impl PyPage {
         bits_per_sample = 8,
         cancel = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python Page.render() mirrors flat keyword-argument render API"
+    )]
     fn render(
         &self,
         py: Python<'_>,
@@ -517,7 +520,7 @@ impl PyPage {
 // =========================================================================
 
 #[pyclass]
-pub struct PyDocumentIter {
+pub(crate) struct PyDocumentIter {
     doc: Document,
     index: usize,
     count: usize,
@@ -601,7 +604,7 @@ fn format_name(fmt: DocumentFormat) -> &'static str {
 /// rendering, text extraction, parallel search, conversion, reflow, validation, and comparison.
 #[pyclass(name = "Document")]
 #[derive(Clone)]
-pub struct PyDocument {
+pub(crate) struct PyDocument {
     pub(crate) inner: Option<Document>,
 }
 
@@ -631,7 +634,10 @@ impl PyDocument {
         max_memory = None,
         cancel = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python Document.__new__() mirrors flat keyword-argument open API"
+    )]
     fn new(
         py: Python<'_>,
         path: Option<PathBuf>,
@@ -968,7 +974,10 @@ impl PyDocument {
         permissions = None,
         decrypt = false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python Document.save() mirrors flat keyword-argument PDF save API"
+    )]
     fn save(
         &self,
         py: Python<'_>,
@@ -1009,7 +1018,10 @@ impl PyDocument {
         permissions = None,
         decrypt = false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python Document.tobytes() mirrors flat keyword-argument PDF save API"
+    )]
     fn tobytes<'py>(
         &self,
         py: Python<'py>,
@@ -1176,7 +1188,10 @@ fn resolve_index(index: isize, len: usize) -> PyResult<usize> {
     Ok(resolved as usize)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps flat Python save/tobytes keyword parameters into WriteOptions"
+)]
 pub(crate) fn make_write_options(
     incremental: bool,
     garbage: u8,
@@ -1345,7 +1360,7 @@ pub(crate) fn parse_conformance(
 /// Office-document facade for DOCX, XLSX, PPTX, ODT, ODS, ODP, and HWPX files.
 #[pyclass(name = "OfficeDocument")]
 #[derive(Clone)]
-pub struct PyOfficeDocument {
+pub(crate) struct PyOfficeDocument {
     doc: PyDocument,
 }
 
@@ -1447,7 +1462,7 @@ impl PyOfficeDocument {
 /// Result of comparing two documents by text and/or visual appearance.
 #[pyclass(name = "ComparisonReport")]
 #[derive(Debug, Clone)]
-pub struct PyComparisonReport {
+pub(crate) struct PyComparisonReport {
     pub(crate) inner: ComparisonReport,
 }
 
@@ -1506,7 +1521,7 @@ impl PyComparisonReport {
 /// Result of structural PDF validation and `PDF/A` / `PDF/UA` conformance checks.
 #[pyclass(name = "ValidationReport")]
 #[derive(Debug, Clone)]
-pub struct PyValidationReport {
+pub(crate) struct PyValidationReport {
     pub(crate) inner: ValidationReport,
 }
 

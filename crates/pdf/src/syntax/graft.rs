@@ -493,7 +493,10 @@ impl Graft {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive graft dictionary translation threads edit state, merge plan, object context, work queue, and depth"
+    )]
     fn translate_merge_dict(
         &mut self,
         edit: &mut Edit,

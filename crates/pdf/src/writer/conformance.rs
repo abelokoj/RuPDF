@@ -1659,7 +1659,10 @@ fn note_color_space_with_defaults(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive conformance scan threads file, page/resource context, visited set, and color/transparency flags"
+)]
 fn walk_page_and_nested_streams(
     file: &File,
     page: &Dict,
@@ -1730,7 +1733,10 @@ fn walk_page_and_nested_streams(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive appearance conformance scan threads file, entry/resources, visited set, and color/transparency flags"
+)]
 fn walk_appearance_entry(
     file: &File,
     entry: &Object,
@@ -1786,7 +1792,10 @@ fn walk_appearance_entry(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive form/pattern conformance scan threads file, stream/resources, visited set, color/transparency flags, and depth"
+)]
 fn walk_form_or_pattern_stream(
     file: &File,
     stream: &Stream,
@@ -1822,7 +1831,10 @@ fn walk_form_or_pattern_stream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive resource conformance scan threads file, resources, visited set, color/transparency flags, and depth"
+)]
 fn walk_resources_recursively(
     file: &File,
     res: &Dict,

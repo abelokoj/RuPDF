@@ -20,6 +20,12 @@ const MAX_CHOICES: usize = 1 << 14;
 pub trait AssetSource: Send + Sync {
     /// Returns the bytes of the font file with this name.
     fn load(&self, name: &str) -> Option<Arc<[u8]>>;
+
+    /// Returns a parsed [`Font`] for `name`, allowing sources to share parsed faces.
+    fn load_font(&self, name: &str) -> Option<Font> {
+        self.load(name)
+            .and_then(|bytes| Font::from_bytes(bytes, 0).ok())
+    }
 }
 
 /// What a fallback font should be like. The default is an upright regular sans serif.
@@ -228,9 +234,7 @@ impl FontLibrary {
             return known.clone();
         }
         // The source is foreign code, so no lock is held while it runs.
-        let font = assets
-            .load(name)
-            .and_then(|bytes| Font::from_bytes(bytes, 0).ok());
+        let font = assets.load_font(name);
         let mut loaded = self.loaded.lock().expect("lock poisoned");
         // If another thread was faster, use its font: equal fonts should have equal IDs.
         loaded.entry(name.to_owned()).or_insert(font).clone()

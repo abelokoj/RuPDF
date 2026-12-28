@@ -27,6 +27,10 @@ use crate::document::{
     parse_conformance,
 };
 use crate::error::map_rupdf_err;
+pub use crate::error::{
+    CancelledError, LimitExceededError, PasswordRequiredError, RuPdfError, UnsupportedFormatError,
+    WrongPasswordError,
+};
 use crate::geometry::{PyIRect, PyMatrix, PyPoint, PyQuad, PyRect};
 use crate::graphics::{
     PyColorSpace, PyDevice, PyDisplayList, PyDrawDevice, PyFont, PyImage, PyPath, PyPixmap,
@@ -40,7 +44,7 @@ use crate::story_writer::{
 };
 use crate::text::{PySearchHit, PyTable, PyTextPage};
 
-/// Returns the RuPDF library version string.
+/// Returns the `RuPDF` library version string.
 #[pyfunction]
 const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -62,7 +66,10 @@ const fn version() -> &'static str {
     max_memory = None,
     cancel = None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Python open() mirrors flat keyword-argument document open API"
+)]
 fn open(
     py: Python<'_>,
     path: Option<PathBuf>,
@@ -187,7 +194,7 @@ fn py_reflow_document(
     Ok(PyDocument { inner: Some(out) })
 }
 
-/// Native RuPDF Python extension module.
+/// Native `RuPDF` Python extension module.
 #[pymodule]
 fn _rupdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(m)?;

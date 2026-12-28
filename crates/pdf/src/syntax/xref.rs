@@ -260,26 +260,36 @@ pub(crate) fn load(
             }
             Err(error) => return Err(error),
         };
-        let own: HashSet<u32> = section
-            .entries
-            .iter()
-            .filter(|(number, _)| !entries.contains_key(number))
-            .map(|(number, _)| *number)
-            .collect();
-        for (number, entry) in &section.entries {
-            // Within one section the last mention wins; between sections the newest does.
-            if own.contains(number) {
+        let is_first = entries.is_empty();
+        let own = if is_first {
+            for (number, entry) in &section.entries {
                 entries.insert(*number, *entry);
             }
-        }
+            None
+        } else {
+            let own: HashSet<u32> = section
+                .entries
+                .iter()
+                .filter(|(number, _)| !entries.contains_key(number))
+                .map(|(number, _)| *number)
+                .collect();
+            for (number, entry) in &section.entries {
+                // Within one section the last mention wins; between sections the newest does.
+                if own.contains(number) {
+                    entries.insert(*number, *entry);
+                }
+            }
+            Some(own)
+        };
         if let Some(extra) = section_offset(&section.trailer, "XRefStm") {
             // A hybrid file marks its hidden objects as free in the table.
             match read_section(source, extra.saturating_add(bias), bias) {
                 Ok(hidden) => {
                     for (number, entry) in hidden.entries {
-                        let free = entries
-                            .get(&number)
-                            .is_none_or(|e| own.contains(&number) && e.location == Location::Free);
+                        let free = entries.get(&number).is_none_or(|e| {
+                            e.location == Location::Free
+                                && own.as_ref().is_none_or(|set| set.contains(&number))
+                        });
                         if free {
                             entries.insert(number, entry);
                         }

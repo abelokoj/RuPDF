@@ -162,9 +162,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         };
         File::open(raw_bytes, &open_opts)?
     };
-    let checked = check(&opened)?;
-    let problems_found = checked.problems.len();
-    let mut file = checked.file;
+    let verbose = parsed.has('v') || parsed.has_long("verbose");
+    let (mut file, problems_found) = if opened.was_repaired() || verbose || json_mode {
+        let checked = check(&opened)?;
+        (checked.file, checked.problems.len())
+    } else {
+        (opened, 0)
+    };
 
     // Optional page subsetting.
     let orig_page_count = file.page_count();
@@ -413,7 +417,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
     let output_len = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
 
-    if (parsed.has('v') || parsed.has_long("verbose")) && !json_mode {
+    if verbose && !json_mode {
         writeln!(
             io.stderr,
             "clean: {input_path} -> {output_path} ({input_len} -> {output_len} bytes, {} pages, zopfli_streams={zopfli_streams_optimized})",

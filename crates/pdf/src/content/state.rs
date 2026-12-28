@@ -1,5 +1,7 @@
 //! The graphics state (ISO 32000-2, 8.4 and 9.3) and the operators that change it.
 
+use std::fmt;
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 
 use rupdf_color::{BlackPoint, ColorParams, ColorSpace, Overprint, RenderingIntent};
@@ -23,13 +25,153 @@ pub struct PatternSource {
     pub(super) base: Matrix,
 }
 
+/// Color component values stored inline for up to 4 channels (Gray, RGB, CMYK, Lab) and on the
+/// heap for larger spaces.
+#[derive(Clone)]
+pub enum ColorValues {
+    /// Inline storage for 0 to 4 components.
+    Inline([f32; 4], u8),
+    /// Shared heap storage for color spaces with more than 4 components.
+    Heap(Arc<[f32]>),
+}
+
+impl ColorValues {
+    /// Returns the color components as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Inline(values, len) => &values[..usize::from(*len)],
+            Self::Heap(values) => values,
+        }
+    }
+
+    /// Creates inline or shared storage from a slice.
+    #[must_use]
+    pub fn from_slice(values: &[f32]) -> Self {
+        if values.len() <= 4 {
+            let mut inline = [0.0_f32; 4];
+            inline[..values.len()].copy_from_slice(values);
+            Self::Inline(inline, values.len() as u8)
+        } else {
+            Self::Heap(Arc::from(values))
+        }
+    }
+
+    /// Converts the values into a shared slice for display-list paints, reusing static singletons
+    /// for common solid black and white colors.
+    #[must_use]
+    pub fn to_arc(&self) -> Arc<[f32]> {
+        static GRAY_BLACK: LazyLock<Arc<[f32]>> = LazyLock::new(|| Arc::from([0.0_f32]));
+        static GRAY_WHITE: LazyLock<Arc<[f32]>> = LazyLock::new(|| Arc::from([1.0_f32]));
+        static RGB_BLACK: LazyLock<Arc<[f32]>> = LazyLock::new(|| Arc::from([0.0_f32, 0.0, 0.0]));
+        static RGB_WHITE: LazyLock<Arc<[f32]>> = LazyLock::new(|| Arc::from([1.0_f32, 1.0, 1.0]));
+        static CMYK_BLACK: LazyLock<Arc<[f32]>> =
+            LazyLock::new(|| Arc::from([0.0_f32, 0.0, 0.0, 1.0]));
+
+        match self {
+            Self::Heap(shared) => Arc::clone(shared),
+            Self::Inline(values, len) => match &values[..usize::from(*len)] {
+                [x] if x.to_bits() == 0.0_f32.to_bits() => Arc::clone(&GRAY_BLACK),
+                [x] if x.to_bits() == 1.0_f32.to_bits() => Arc::clone(&GRAY_WHITE),
+                [r, g, b]
+                    if r.to_bits() == 0.0_f32.to_bits()
+                        && g.to_bits() == 0.0_f32.to_bits()
+                        && b.to_bits() == 0.0_f32.to_bits() =>
+                {
+                    Arc::clone(&RGB_BLACK)
+                }
+                [r, g, b]
+                    if r.to_bits() == 1.0_f32.to_bits()
+                        && g.to_bits() == 1.0_f32.to_bits()
+                        && b.to_bits() == 1.0_f32.to_bits() =>
+                {
+                    Arc::clone(&RGB_WHITE)
+                }
+                [c, m, y, k]
+                    if c.to_bits() == 0.0_f32.to_bits()
+                        && m.to_bits() == 0.0_f32.to_bits()
+                        && y.to_bits() == 0.0_f32.to_bits()
+                        && k.to_bits() == 1.0_f32.to_bits() =>
+                {
+                    Arc::clone(&CMYK_BLACK)
+                }
+                slice => Arc::from(slice),
+            },
+        }
+    }
+}
+
+impl Default for ColorValues {
+    fn default() -> Self {
+        Self::Inline([0.0; 4], 0)
+    }
+}
+
+impl Deref for ColorValues {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[f32]> for ColorValues {
+    fn as_ref(&self) -> &[f32] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for ColorValues {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl fmt::Debug for ColorValues {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl<const N: usize> From<[f32; N]> for ColorValues {
+    fn from(values: [f32; N]) -> Self {
+        Self::from_slice(&values)
+    }
+}
+
+impl From<&[f32]> for ColorValues {
+    fn from(values: &[f32]) -> Self {
+        Self::from_slice(values)
+    }
+}
+
+impl From<Vec<f32>> for ColorValues {
+    fn from(values: Vec<f32>) -> Self {
+        if values.len() <= 4 {
+            Self::from_slice(&values)
+        } else {
+            Self::Heap(values.into())
+        }
+    }
+}
+
+impl From<Arc<[f32]>> for ColorValues {
+    fn from(values: Arc<[f32]>) -> Self {
+        if values.len() <= 4 {
+            Self::from_slice(&values)
+        } else {
+            Self::Heap(values)
+        }
+    }
+}
+
 /// The current color for filling or stroking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CurrentColor {
     /// The current color space.
     pub space: PaintSpace,
     /// One value for each component of `space`, or of the space under a pattern space.
-    pub components: Arc<[f32]>,
+    pub components: ColorValues,
     /// The pattern, if the space is a pattern space and one was chosen.
     pub pattern: Option<PatternSource>,
     /// Whether the space only stands in for one that could not be read.
@@ -41,7 +183,7 @@ pub struct CurrentColor {
 impl CurrentColor {
     /// Creates a plain color.
     #[must_use]
-    pub fn new(space: ColorSpace, components: impl Into<Arc<[f32]>>) -> Self {
+    pub fn new(space: ColorSpace, components: impl Into<ColorValues>) -> Self {
         Self {
             space: PaintSpace::Color(space),
             components: components.into(),
@@ -63,12 +205,14 @@ impl CurrentColor {
     /// Selects a color space with its initial color.
     fn select(space: PaintSpace) -> Self {
         let components = match &space {
-            PaintSpace::Color(space) | PaintSpace::Pattern(Some(space)) => space.default_color(),
-            PaintSpace::Pattern(None) => Vec::new(),
+            PaintSpace::Color(space) | PaintSpace::Pattern(Some(space)) => {
+                ColorValues::from(space.default_color())
+            }
+            PaintSpace::Pattern(None) => ColorValues::default(),
         };
         Self {
             space,
-            components: components.into(),
+            components,
             pattern: None,
             is_guess: false,
             is_inherited: false,
@@ -86,12 +230,17 @@ impl CurrentColor {
             self.space = PaintSpace::Color(space);
         }
         let wanted = self.color_space().map_or(0, ColorSpace::components);
-        self.components = if components.len() == wanted {
-            components.into()
+        self.components = if wanted <= 4 {
+            let mut inline = [0.0_f32; 4];
+            let copy = components.len().min(wanted);
+            inline[..copy].copy_from_slice(&components[..copy]);
+            ColorValues::Inline(inline, wanted as u8)
+        } else if components.len() == wanted {
+            ColorValues::Heap(Arc::from(components))
         } else {
             let mut fitted = components.to_vec();
             fitted.resize(wanted, 0.0);
-            fitted.into()
+            ColorValues::Heap(fitted.into())
         };
     }
 }
@@ -904,6 +1053,9 @@ impl TextState {
 
     pub(super) fn set_font(&mut self, font: &Object, size: f32, loader: &Loader) {
         self.size = size;
+        if self.font.is_some() && self.font_object == *font {
+            return;
+        }
         self.font_object = font.clone();
         self.font = loader
             .font(font)
@@ -974,7 +1126,7 @@ impl TextState {
             return;
         };
         let mode = font.writing_mode();
-        for code in font.decode(bytes) {
+        font.for_each_code(bytes, |code| {
             let mut matrix = Matrix::scale(code.scale_x, 1.0).concat(self.glyph_matrix());
             let mut advance = code.width;
             if let (WritingMode::Vertical, Some(vertical)) = (mode, &code.vertical) {
@@ -985,14 +1137,14 @@ impl TextState {
                 advance = vertical.advance;
             }
             if matrix.is_finite() {
-                visit(&code, matrix);
+                visit(code, matrix);
             }
             let mut distance = advance * self.size + self.char_spacing;
             if code.is_space {
                 distance += self.word_spacing;
             }
             self.advance(distance, mode);
-        }
+        });
     }
 }
 

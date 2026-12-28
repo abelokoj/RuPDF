@@ -1,10 +1,13 @@
 //! PDF objects: names, dictionaries, numbers, streams, and references.
 
 use std::borrow::{Borrow, Cow};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::mem;
 use std::ops::Range;
+use std::str;
 use std::sync::Arc;
 
 use super::crypt::StreamCrypt;
@@ -64,33 +67,84 @@ impl fmt::Display for ObjRef {
     }
 }
 
+/// Maximum byte length stored inline inside [`Name`] without heap allocation.
+const INLINE_NAME_CAP: usize = 22;
+
+#[derive(Clone)]
+enum NameInner {
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_NAME_CAP],
+    },
+    Shared(Arc<[u8]>),
+}
+
 /// A name, without its leading slash and with `#xx` escapes decoded.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Name(Arc<[u8]>);
+#[derive(Clone)]
+pub struct Name(NameInner);
 
 impl Name {
     /// Creates a name from its bytes.
     #[must_use]
     pub fn new(bytes: impl AsRef<[u8]>) -> Self {
-        Self(Arc::from(bytes.as_ref()))
+        let bytes = bytes.as_ref();
+        if bytes.len() <= INLINE_NAME_CAP {
+            let mut buf = [0_u8; INLINE_NAME_CAP];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self(NameInner::Inline {
+                len: bytes.len() as u8,
+                bytes: buf,
+            })
+        } else {
+            Self(NameInner::Shared(Arc::from(bytes)))
+        }
     }
 
     /// Returns the bytes of the name.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        match &self.0 {
+            NameInner::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            NameInner::Shared(shared) => shared,
+        }
     }
 
     /// Returns the name as text, replacing bytes that are not UTF-8.
     #[must_use]
     pub fn to_text(&self) -> Cow<'_, str> {
-        String::from_utf8_lossy(&self.0)
+        String::from_utf8_lossy(self.as_bytes())
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for Name {}
+
+impl PartialOrd for Name {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Name {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl Hash for Name {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
     }
 }
 
 impl Borrow<[u8]> for Name {
     fn borrow(&self) -> &[u8] {
-        &self.0
+        self.as_bytes()
     }
 }
 
@@ -280,24 +334,51 @@ impl IntoIterator for Dict {
     }
 }
 
+/// Maximum byte length stored inline inside [`Real`] without heap allocation.
+const INLINE_REAL_CAP: usize = 14;
+
+#[derive(Clone)]
+enum RealText {
+    None,
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_REAL_CAP],
+    },
+    Heap(Box<String>),
+}
+
 /// A real number that remembers how the file wrote it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Real {
     value: f64,
-    text: Option<Box<str>>,
+    text: RealText,
 }
 
 impl Real {
     /// Creates a number that will print in its shortest form.
     #[must_use]
     pub const fn new(value: f64) -> Self {
-        Self { value, text: None }
+        Self {
+            value,
+            text: RealText::None,
+        }
     }
 
     pub(crate) fn with_text(value: f64, text: &str) -> Self {
+        let raw = text.as_bytes();
+        let stored = if raw.len() <= INLINE_REAL_CAP {
+            let mut bytes = [0_u8; INLINE_REAL_CAP];
+            bytes[..raw.len()].copy_from_slice(raw);
+            RealText::Inline {
+                len: raw.len() as u8,
+                bytes,
+            }
+        } else {
+            RealText::Heap(Box::new(text.to_owned()))
+        };
         Self {
             value,
-            text: Some(text.into()),
+            text: stored,
         }
     }
 
@@ -310,7 +391,20 @@ impl Real {
     /// Returns the text the number was read from, if it was read from a file.
     #[must_use]
     pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
+        match &self.text {
+            RealText::None => None,
+            RealText::Inline { len, bytes } => str::from_utf8(&bytes[..usize::from(*len)]).ok(),
+            RealText::Heap(text) => Some(text.as_str()),
+        }
+    }
+}
+
+impl fmt::Debug for Real {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Real")
+            .field("value", &self.value)
+            .field("text", &self.text())
+            .finish()
     }
 }
 

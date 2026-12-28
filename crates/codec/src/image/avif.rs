@@ -1482,7 +1482,10 @@ mod tests {
         make_obu(OBU_FRAME, &payload)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "synthetic AVIF test builder exposes every box field explicitly"
+    )]
     fn build_synthetic_avif(
         width: u32,
         height: u32,

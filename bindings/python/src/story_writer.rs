@@ -1,4 +1,4 @@
-//! HTML/CSS Story pagination, streaming DocumentWriter, Barcode, and OCR classes:
+//! HTML/CSS Story pagination, streaming `DocumentWriter`, Barcode, and OCR classes:
 //! `Story`, `Placement`, `DocumentWriter`, `Barcode`, `BarcodeResult`, `OcrEngine`, and `OcrResult`.
 
 use std::path::PathBuf;
@@ -38,7 +38,7 @@ use crate::graphics::{PyDisplayList, PyPixmap};
 /// Result of one `Story.place(...)` layout call.
 #[pyclass(name = "Placement")]
 #[derive(Debug, Clone, Copy)]
-pub struct PyPlacement {
+pub(crate) struct PyPlacement {
     inner: Placement,
 }
 
@@ -74,7 +74,7 @@ impl PyPlacement {
 
 /// HTML/CSS reflowable Story engine with DOM editing and multi-page pagination.
 #[pyclass(name = "Story")]
-pub struct PyStory {
+pub(crate) struct PyStory {
     inner: Story,
 }
 
@@ -265,7 +265,7 @@ impl PyStory {
 /// Streaming multi-format document writer (`PDF`, `PNG`, `SVG`, `DOCX`, `EPUB`, `Markdown`,
 /// `Text`, `CBZ`, `PCL`, `PWG`, etc.) with context-manager support.
 #[pyclass(name = "DocumentWriter")]
-pub struct PyDocumentWriter {
+pub(crate) struct PyDocumentWriter {
     inner: Mutex<Option<Box<dyn DocumentWriter>>>,
     memory: Option<SharedBuffer>,
 }
@@ -393,7 +393,7 @@ impl PyDocumentWriter {
 /// One decoded barcode found in a pixmap or page.
 #[pyclass(name = "BarcodeResult")]
 #[derive(Debug, Clone)]
-pub struct PyBarcodeResult {
+pub(crate) struct PyBarcodeResult {
     inner: DecodedBarcode,
 }
 
@@ -431,7 +431,7 @@ impl PyBarcodeResult {
 /// 1D & 2D barcode encoder and decoder supporting all 20 symbologies.
 #[pyclass(name = "Barcode")]
 #[derive(Debug, Clone)]
-pub struct PyBarcode {
+pub(crate) struct PyBarcode {
     symbol: BarcodeSymbol,
 }
 
@@ -518,7 +518,7 @@ impl PyBarcode {
 /// Structured optical character recognition result.
 #[pyclass(name = "OcrResult")]
 #[derive(Debug, Clone)]
-pub struct PyOcrResult {
+pub(crate) struct PyOcrResult {
     inner: OcrResult,
 }
 
@@ -577,7 +577,7 @@ fn resolve_ocr_model_dir(model_dir: Option<PathBuf>) -> Result<PathBuf, OcrError
 /// `TemplateOcrEngine`).
 #[pyclass(name = "OcrEngine")]
 #[derive(Clone)]
-pub struct PyOcrEngine {
+pub(crate) struct PyOcrEngine {
     inner: Arc<dyn OcrEngine>,
 }
 

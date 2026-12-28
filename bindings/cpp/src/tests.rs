@@ -1114,7 +1114,7 @@ fn checked_raw_slice_rejects_unaligned_and_overflow() {
         // Construct a pointer misaligned for `usize` (`align_of::<usize>() >= 4`).
         let buf = [0_u8; 32];
         let base_ptr = buf.as_ptr();
-        let unaligned_ptr = if (base_ptr as usize).is_multiple_of(std::mem::align_of::<usize>()) {
+        let unaligned_ptr = if (base_ptr as usize).is_multiple_of(align_of::<usize>()) {
             base_ptr.add(1)
         } else {
             base_ptr

@@ -380,7 +380,6 @@ impl FontStore {
 
     /// Records a glyph from a [`GlyphProgram`] (PDF Type 3 font) using `render_drawing` to turn
     /// its [`GlyphDrawing`] display list into PDF content bytes + bucket resources.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_program_glyph<T: Target + ?Sized>(
         &mut self,
         target: &mut T,
@@ -473,7 +472,10 @@ impl FontStore {
         Ok((font_ref, code))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal Type 3 glyph recorder threads target, bucket key, glyph identity/metrics, text, and builder closure"
+    )]
     fn record_type3_glyph<T: Target + ?Sized>(
         &mut self,
         target: &mut T,

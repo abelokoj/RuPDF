@@ -3075,7 +3075,10 @@ impl RenderCtx<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive OOXML graphicData rendering state"
+    )]
     fn render_graphic_data(
         &mut self,
         gd: Node<'_>,
@@ -3130,7 +3133,10 @@ impl RenderCtx<'_> {
         self.render_drawing_subtree(gd, top_extent, float_side, top_alt, path, out, depth + 1);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive OOXML drawing subtree rendering state"
+    )]
     fn render_drawing_subtree(
         &mut self,
         node: Node<'_>,

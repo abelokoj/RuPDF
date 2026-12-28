@@ -343,7 +343,7 @@ fn descriptions(file: &File, dict: &Dict) -> Vec<(MetatextKind, Arc<str>)> {
     .collect()
 }
 
-impl Interpreter<'_> {
+impl Interpreter<'_, '_> {
     /// `BMC` and `BDC`
     pub(super) fn begin_marked(&mut self, tag: &Name, properties: Option<&Properties>) {
         if self.tags.depth() >= MAX_MARKS {

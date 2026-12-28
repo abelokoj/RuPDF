@@ -17,7 +17,7 @@ use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::OcrOutputFormat;
 use rupdf_output::OutputFormat;
 use rupdf_pdf::resource::LoaderOptions;
-use rupdf_render::{AlphaChannel, Pixmap, Samples};
+use rupdf_render::{AlphaChannel, Depth, Pixmap, Samples};
 
 use crate::args::ParsedArgs;
 use crate::error::{CliError, CliResult};
@@ -555,12 +555,9 @@ pub(crate) fn build_open_options(flags: &OpenOptionFlags<'_>) -> CliResult<rupdf
     apply_resource_dirs(opts, flags.font_dirs, flags.cmap_dirs)
 }
 
-/// Converts an 8-bit or 16-bit [`Pixmap`] into [`ImageData`] for image encoders.
-///
-/// # Errors
-///
-/// Returns [`CliError::Runtime`] if the pixmap color space cannot be represented directly.
-pub(crate) fn pixmap_to_image_data(pixmap: &Pixmap) -> CliResult<ImageData> {
+/// Builds an [`ImageData`] header describing `pixmap` without copying pixel data.
+#[must_use]
+pub(crate) fn pixmap_image_header(pixmap: &Pixmap) -> ImageData {
     let model = match pixmap.color_space().kind() {
         ColorSpaceKind::Gray | ColorSpaceKind::CalGray => SampleModel::Gray,
         ColorSpaceKind::Rgb | ColorSpaceKind::CalRgb => SampleModel::Rgb,
@@ -576,21 +573,55 @@ pub(crate) fn pixmap_to_image_data(pixmap: &Pixmap) -> CliResult<ImageData> {
     let width = pixmap.width();
     let height = pixmap.height();
     let channels = pixmap.channels();
+    let depth = pixmap.format().depth;
+    let bits_per_component = match depth {
+        Depth::Eight => 8_u8,
+        Depth::Sixteen => 16_u8,
+    };
+    let stride = (width as usize)
+        .saturating_mul(channels)
+        .saturating_mul(depth.bytes());
+    ImageData {
+        width,
+        height,
+        bits_per_component,
+        model,
+        alpha,
+        stride,
+        data: Vec::new(),
+        icc: None,
+        dpi: Some(pixmap.resolution()),
+        orientation: 1,
+    }
+}
+
+/// Converts an 8-bit or 16-bit [`Pixmap`] into [`ImageData`] for image encoders.
+///
+/// # Errors
+///
+/// Returns [`CliError::Runtime`] if the pixmap color space cannot be represented directly.
+pub(crate) fn pixmap_to_image_data(pixmap: &Pixmap) -> CliResult<ImageData> {
+    let mut header = pixmap_image_header(pixmap);
+    let height = pixmap.height() as usize;
+    let stride = header.stride;
     let area = pixmap.area();
-    let (bits_per_component, stride, data) = match pixmap.samples() {
-        Samples::Eight(_) => {
-            let stride = (width as usize).saturating_mul(channels);
-            let mut buf = Vec::with_capacity(stride.saturating_mul(height as usize));
-            for y in area.y0..area.y1 {
-                if let Some(row) = pixmap.row_8(y) {
-                    buf.extend_from_slice(row);
+    header.data = match pixmap.samples() {
+        Samples::Eight(samples) => {
+            let total = stride.saturating_mul(height);
+            if pixmap.stride() == stride && samples.len() >= total {
+                samples[..total].to_vec()
+            } else {
+                let mut buf = Vec::with_capacity(total);
+                for y in area.y0..area.y1 {
+                    if let Some(row) = pixmap.row_8(y) {
+                        buf.extend_from_slice(row);
+                    }
                 }
+                buf
             }
-            (8_u8, stride, buf)
         }
         Samples::Sixteen(_) => {
-            let stride = (width as usize).saturating_mul(channels).saturating_mul(2);
-            let mut buf = Vec::with_capacity(stride.saturating_mul(height as usize));
+            let mut buf = Vec::with_capacity(stride.saturating_mul(height));
             for y in area.y0..area.y1 {
                 if let Some(row) = pixmap.row_16(y) {
                     for &sample in row {
@@ -598,22 +629,33 @@ pub(crate) fn pixmap_to_image_data(pixmap: &Pixmap) -> CliResult<ImageData> {
                     }
                 }
             }
-            (16_u8, stride, buf)
+            buf
         }
     };
+    Ok(header)
+}
 
-    Ok(ImageData {
-        width,
-        height,
-        bits_per_component,
-        model,
-        alpha,
-        stride,
-        data,
-        icc: None,
-        dpi: Some(pixmap.resolution()),
-        orientation: 1,
-    })
+/// Consumes a [`Pixmap`] into [`ImageData`], moving contiguous 8-bit sample storage zero-copy.
+///
+/// # Errors
+///
+/// Returns [`CliError::Runtime`] if the pixmap color space cannot be represented directly.
+pub(crate) fn pixmap_into_image_data(pixmap: Pixmap) -> CliResult<ImageData> {
+    let mut header = pixmap_image_header(&pixmap);
+    let height = pixmap.height() as usize;
+    let stride = header.stride;
+    if pixmap.format().depth == Depth::Eight && pixmap.stride() == stride {
+        let total = stride.saturating_mul(height);
+        if let Samples::Eight(mut buf) = pixmap.into_samples()
+            && buf.len() >= total
+        {
+            buf.truncate(total);
+            header.data = buf;
+            return Ok(header);
+        }
+        return Err(CliError::runtime("unexpected pixmap sample storage"));
+    }
+    pixmap_to_image_data(&pixmap)
 }
 
 /// Writes `bytes` to `path` (or to `io.stdout` when `path == "-"`).

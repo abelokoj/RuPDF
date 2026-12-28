@@ -155,6 +155,24 @@ impl Converter {
     pub fn convert_pixels_8(&self, input: &[u8], output: &mut [u8], extra: ExtraChannels) {
         let link = &*self.0;
         let rows = Rows::new(link, extra);
+        if matches!(link.plan, Plan::Copy) {
+            if extra.source == extra.destination {
+                let stride = rows.source;
+                let pixels = (input.len() / stride).min(output.len() / stride);
+                let count = pixels * stride;
+                output[..count].copy_from_slice(&input[..count]);
+                return;
+            }
+            if extra.source == 0 && extra.destination == 1 && rows.source_colors == 3 {
+                for (from, to) in input.chunks_exact(3).zip(output.chunks_exact_mut(4)) {
+                    to[0] = from[0];
+                    to[1] = from[1];
+                    to[2] = from[2];
+                    to[3] = u8::MAX;
+                }
+                return;
+            }
+        }
         if link.is_plain() {
             rows.each(input, output, |color, out| link.move_samples(color, out));
         } else if link.from.components() == 1 {
@@ -186,6 +204,13 @@ impl Converter {
     pub fn convert_pixels_16(&self, input: &[u16], output: &mut [u16], extra: ExtraChannels) {
         let link = &*self.0;
         let rows = Rows::new(link, extra);
+        if matches!(link.plan, Plan::Copy) && extra.source == extra.destination {
+            let stride = rows.source;
+            let pixels = (input.len() / stride).min(output.len() / stride);
+            let count = pixels * stride;
+            output[..count].copy_from_slice(&input[..count]);
+            return;
+        }
         if link.is_plain() {
             rows.each(input, output, |color, out| link.move_samples(color, out));
         } else {

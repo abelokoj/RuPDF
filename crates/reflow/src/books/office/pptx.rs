@@ -181,72 +181,124 @@ pub fn open_with(
         visible_nums: &visible_nums,
     };
 
+    struct CachedMaster {
+        doc: Option<Document>,
+        rels: Relationships,
+        theme: PptTheme,
+        cmap: ColorMap,
+        text_styles: MasterTextStyles,
+    }
+
+    let mut master_cache: HashMap<String, CachedMaster> = HashMap::new();
+    let mut layout_parts_cache: HashMap<String, (Option<Document>, Relationships)> = HashMap::new();
+    let mut layout_derived_cache: HashMap<
+        (String, String),
+        (ColorMap, HashMap<PhKey, PlaceholderInfo>),
+    > = HashMap::new();
+    let empty_rels = Relationships::default();
+
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut toc: Vec<TocEntry> = Vec::new();
     let mut collected_notes: Vec<(usize, String, String)> = Vec::new();
 
-    for (vis_idx, entry) in entries.iter().enumerate() {
+    for (vis_idx, entry) in entries.into_iter().enumerate() {
         let Some(slide_root) = entry.doc.root() else {
             continue;
         };
         let slide_num = entry.slide_num;
         let slide_rels = package.relationships(&entry.target);
 
-        // Resolve layout -> master -> theme inheritance chain.
-        let layout_path = related(&slide_rels, "slideLayout").map(str::to_owned);
-        let layout_doc = layout_path.as_deref().and_then(|p| package.xml(p));
-        let layout_rels = layout_path
-            .as_deref()
-            .map(|p| package.relationships(p))
-            .unwrap_or_default();
-
-        let master_path = related(&layout_rels, "slideMaster")
+        // Resolve layout -> master -> theme inheritance chain with per-deck memoization.
+        let layout_key = related(&slide_rels, "slideLayout")
+            .unwrap_or_default()
+            .to_owned();
+        if !layout_key.is_empty() && !layout_parts_cache.contains_key(&layout_key) {
+            let doc = package.xml(&layout_key);
+            let rels = package.relationships(&layout_key);
+            layout_parts_cache.insert(layout_key.clone(), (doc, rels));
+        }
+        let master_key = layout_parts_cache
+            .get(&layout_key)
+            .and_then(|(_, rels)| related(rels, "slideMaster"))
             .or_else(|| related(&slide_rels, "slideMaster"))
-            .map(str::to_owned);
-        let master_doc = master_path.as_deref().and_then(|p| package.xml(p));
-        let master_rels = master_path
-            .as_deref()
-            .map(|p| package.relationships(p))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
 
-        let theme = related(&master_rels, "theme")
-            .map(|p| PptTheme::read(&package, p))
-            .unwrap_or_else(|| default_theme.clone());
+        if !master_cache.contains_key(&master_key) {
+            let (master_doc, master_rels) = if master_key.is_empty() {
+                (None, Relationships::default())
+            } else {
+                (package.xml(&master_key), package.relationships(&master_key))
+            };
+            let theme = related(&master_rels, "theme")
+                .map(|p| PptTheme::read(&package, p))
+                .unwrap_or_else(|| default_theme.clone());
+            let cmap = master_doc
+                .as_ref()
+                .and_then(Document::root)
+                .and_then(|r| r.child("clrMap"))
+                .map_or_else(ColorMap::default, ColorMap::from_node);
+            let text_styles = read_master_text_styles(
+                master_doc.as_ref(),
+                &theme.base,
+                &cmap,
+                &pres_default_text,
+            );
+            master_cache.insert(
+                master_key.clone(),
+                CachedMaster {
+                    doc: master_doc,
+                    rels: master_rels,
+                    theme,
+                    cmap,
+                    text_styles,
+                },
+            );
+        }
 
-        let master_cmap = master_doc
-            .as_ref()
-            .and_then(Document::root)
-            .and_then(|r| r.child("clrMap"))
-            .map_or_else(ColorMap::default, ColorMap::from_node);
-        let layout_cmap =
-            apply_clr_map_ovr(&master_cmap, layout_doc.as_ref().and_then(Document::root));
-        let slide_cmap = apply_clr_map_ovr(&layout_cmap, Some(slide_root));
+        let derived_key = (layout_key.clone(), master_key.clone());
+        if !layout_derived_cache.contains_key(&derived_key) {
+            let master = &master_cache[&master_key];
+            let layout_doc_ref = layout_parts_cache
+                .get(&layout_key)
+                .and_then(|(doc, _)| doc.as_ref());
+            let layout_cmap =
+                apply_clr_map_ovr(&master.cmap, layout_doc_ref.and_then(Document::root));
+            let placeholders = collect_placeholders(
+                master.doc.as_ref(),
+                &master.cmap,
+                layout_doc_ref,
+                &layout_cmap,
+                &master.theme.base,
+            );
+            layout_derived_cache.insert(derived_key.clone(), (layout_cmap, placeholders));
+        }
 
-        let placeholders = collect_placeholders(
-            master_doc.as_ref(),
-            &master_cmap,
-            layout_doc.as_ref(),
-            &layout_cmap,
-            &theme.base,
-        );
-        let text_styles = read_master_text_styles(
-            master_doc.as_ref(),
-            &theme.base,
-            &master_cmap,
-            &pres_default_text,
-        );
+        let master = &master_cache[&master_key];
+        let (layout_doc, layout_rels) = match layout_parts_cache.get(&layout_key) {
+            Some((doc, rels)) => (doc.as_ref(), rels),
+            None => (None, &empty_rels),
+        };
+        let (layout_cmap, placeholders) = &layout_derived_cache[&derived_key];
+        let master_doc = master.doc.as_ref();
+        let master_rels = &master.rels;
+        let master_cmap = &master.cmap;
+        let theme = &master.theme;
+        let text_styles = &master.text_styles;
+
+        let slide_cmap = apply_clr_map_ovr(layout_cmap, Some(slide_root));
 
         let bg_css = resolve_background(
             slide_root,
             &slide_rels,
             &slide_cmap,
-            layout_doc.as_ref(),
-            &layout_rels,
-            &layout_cmap,
-            master_doc.as_ref(),
-            &master_rels,
-            &master_cmap,
-            &theme,
+            layout_doc,
+            layout_rels,
+            layout_cmap,
+            master_doc,
+            master_rels,
+            master_cmap,
+            theme,
         );
 
         let mut slide_css = Css::default();
@@ -261,7 +313,6 @@ pub fn open_with(
         let mut inner = String::new();
         let show_master = !is_false_attr(attr_local(slide_root, "showMasterSp"));
         let show_layout_master = layout_doc
-            .as_ref()
             .and_then(Document::root)
             .is_none_or(|r| !is_false_attr(attr_local(r, "showMasterSp")));
 
@@ -269,7 +320,6 @@ pub fn open_with(
         if show_master
             && show_layout_master
             && let Some(tree) = master_doc
-                .as_ref()
                 .and_then(Document::root)
                 .and_then(|r| r.child("cSld"))
                 .and_then(|c| c.child("spTree"))
@@ -278,11 +328,11 @@ pub fn open_with(
                 tree,
                 &ShapeCtx {
                     package: &package,
-                    rels: &master_rels,
-                    theme: &theme,
-                    cmap: &master_cmap,
-                    placeholders: &placeholders,
-                    text_styles: &text_styles,
+                    rels: master_rels,
+                    theme,
+                    cmap: master_cmap,
+                    placeholders,
+                    text_styles,
                     links: &link_targets,
                     slide_num,
                     vis_idx,
@@ -296,7 +346,6 @@ pub fn open_with(
         }
         if show_master
             && let Some(tree) = layout_doc
-                .as_ref()
                 .and_then(Document::root)
                 .and_then(|r| r.child("cSld"))
                 .and_then(|c| c.child("spTree"))
@@ -305,11 +354,11 @@ pub fn open_with(
                 tree,
                 &ShapeCtx {
                     package: &package,
-                    rels: &layout_rels,
-                    theme: &theme,
-                    cmap: &layout_cmap,
-                    placeholders: &placeholders,
-                    text_styles: &text_styles,
+                    rels: layout_rels,
+                    theme,
+                    cmap: layout_cmap,
+                    placeholders,
+                    text_styles,
                     links: &link_targets,
                     slide_num,
                     vis_idx,
@@ -329,10 +378,10 @@ pub fn open_with(
                 &ShapeCtx {
                     package: &package,
                     rels: &slide_rels,
-                    theme: &theme,
+                    theme,
                     cmap: &slide_cmap,
-                    placeholders: &placeholders,
-                    text_styles: &text_styles,
+                    placeholders,
+                    text_styles,
                     links: &link_targets,
                     slide_num,
                     vis_idx,
@@ -1456,7 +1505,10 @@ fn read_master_text_styles(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slide, layout, and master inheritance layers for background resolution"
+)]
 fn resolve_background(
     slide: Node<'_>,
     slide_rels: &Relationships,
@@ -3304,7 +3356,6 @@ fn render_diagram_fallback(frame: Node<'_>, rect: RectPt, ctx: &ShapeCtx<'_>, ou
 // Text Body, Cascaded List Styles, Bullets & Auto-Numbering (`REF-01`, `REF-02`)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn render_text_body(
     tx_body: Node<'_>,
     ctx: &ShapeCtx<'_>,

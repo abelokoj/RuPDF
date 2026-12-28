@@ -1,6 +1,7 @@
 //! Streaming [`PdfWriter`] and [`convert_document`] for turning any [`PagedDocument`] into a PDF.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::io::Write;
 
 use rupdf_color::IccSpace;
@@ -73,6 +74,18 @@ pub struct PdfWriter<W: Write> {
     page_labels: Vec<LabelRange>,
     named_destinations: BTreeMap<String, Destination>,
     attachments: Vec<(FileSpec, Vec<u8>)>,
+}
+
+impl<W: Write> fmt::Debug for PdfWriter<W> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PdfWriter")
+            .field("version", &self.version)
+            .field("written_pages", &self.written_pages)
+            .field("has_open_page", &self.open.is_some())
+            .field("deferred_links", &self.deferred_links.len())
+            .field("attachments", &self.attachments.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PdfWriter<Vec<u8>> {

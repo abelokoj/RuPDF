@@ -157,7 +157,7 @@ impl SoftMask {
     }
 }
 
-impl Interpreter<'_> {
+impl Interpreter<'_, '_> {
     /// Paints a path or text: filled, stroked, or both.
     pub(super) fn paint_shapes(
         &mut self,
@@ -263,9 +263,12 @@ impl Interpreter<'_> {
         transform: Matrix,
         blending: Blending,
     ) {
-        let color = self.state().color(target).clone();
-        let params = self.state().color_params(target);
-        if color.is_inherited {
+        let state = self.state();
+        let color = state.color(target);
+        let params = state.color_params(target);
+        let is_inherited = color.is_inherited;
+        let has_pattern = color.pattern.is_some();
+        if is_inherited {
             match target {
                 PaintTarget::Fill => self.glyph_colors.inherited_fill = true,
                 PaintTarget::Stroke => self.glyph_colors.inherited_stroke = true,
@@ -277,38 +280,48 @@ impl Interpreter<'_> {
             alpha: 1.0,
             ..blending
         };
-        let clip = shape.clip(transform);
-        if let Some(pattern) = &color.pattern {
-            let area = clip.bounds();
-            self.blend(area, mode_only, |this| {
-                this.emit(clip);
-                this.fill_pattern(pattern, &color, target, area, blending.alpha);
-                this.emit(Event::PopClip);
-            });
-        } else if let PaintSpace::Color(space) = &color.space {
-            if blending.alpha < 1.0 {
-                self.uses_transparency = true;
+        if has_pattern {
+            let color = self.state().color(target).clone();
+            if let Some(pattern) = &color.pattern {
+                let clip = shape.clip(transform);
+                let area = clip.bounds();
+                self.blend(area, mode_only, |this| {
+                    this.emit(clip);
+                    this.fill_pattern(pattern, &color, target, area, blending.alpha);
+                    this.emit(Event::PopClip);
+                });
             }
-            let (paint_space, paint_components) = match &self.state().transfer_fn {
-                Some(tf) => apply_transfer_to_color(space, &color.components, params, tf),
-                None => (space.clone(), Arc::clone(&color.components)),
+            return;
+        }
+        let paint = {
+            let state = self.state();
+            let color = state.color(target);
+            let PaintSpace::Color(space) = &color.space else {
+                // A pattern space without a pattern paints nothing.
+                return;
             };
-            let paint = Paint {
+            let (paint_space, paint_components) = match &state.transfer_fn {
+                Some(tf) => apply_transfer_to_color(space, &color.components, params, tf),
+                None => (space.clone(), color.components.to_arc()),
+            };
+            Paint {
                 space: paint_space,
                 components: paint_components,
                 alpha: blending.alpha,
                 params,
-            };
-            let area = if blending.mode == BlendMode::Normal {
-                Rect::INVALID
-            } else {
-                clip.bounds()
-            };
-            self.blend(area, mode_only, |this| {
-                this.emit(shape.paint(transform, paint));
-            });
+            }
+        };
+        if blending.alpha < 1.0 {
+            self.uses_transparency = true;
         }
-        // A pattern space without a pattern paints nothing.
+        let area = if blending.mode == BlendMode::Normal {
+            Rect::INVALID
+        } else {
+            shape.clip(transform).bounds()
+        };
+        self.blend(area, mode_only, |this| {
+            this.emit(shape.paint(transform, paint));
+        });
     }
 
     /// Fills the current clip, which lies in `area`, with a pattern.
@@ -456,7 +469,7 @@ impl Interpreter<'_> {
         is_colored: bool,
     ) -> (Arc<[Event]>, u64) {
         let color = (!is_colored).then(|| match color.color_space() {
-            Some(space) => CurrentColor::new(space.clone(), Arc::clone(&color.components)),
+            Some(space) => CurrentColor::new(space.clone(), color.components.clone()),
             None => CurrentColor::default(),
         });
         let key = stream_key(stream);

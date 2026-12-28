@@ -6,7 +6,7 @@ use std::sync::Arc;
 use jni::EnvUnowned;
 use jni::objects::{JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jfloat, jint, jlong};
-use rupdf_core::{CancelToken, Point};
+use rupdf_core::Point;
 use rupdf_stext::{
     Block, BlockContent, OutputFormat as StextOutputFormat, OutputOptions, SearchOptions, Searcher,
     SelectionMode, StextOptions, TextPage,
@@ -373,12 +373,6 @@ fn parse_stext_options(raw: Option<&str>) -> BindingResult<StextOptions> {
         }
         _ => Ok(StextOptions::default()),
     }
-}
-
-/// Ensures cancellation works consistently in structured-text helpers.
-#[allow(dead_code)]
-fn _default_cancel() -> CancelToken {
-    CancelToken::new()
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rupdf_color::{ColorSpace, DefaultColorSpaces};
 use rupdf_core::{CancelToken, Matrix, Path, Point, Rect};
-use rupdf_display::{BlendMode, Event, FillRule, Group};
+use rupdf_display::{BlendMode, Device, DeviceError, Event, FillRule, Group};
 
 use super::layers::ActiveLayers;
 use super::marked::Tags;
@@ -39,6 +39,81 @@ const CANCEL_INTERVAL: usize = 64;
 pub(super) enum Stop {
     Cancelled,
     LimitExceeded,
+    Device,
+}
+
+/// Destination for emitted events: either an in-memory buffer or a live streaming [`Device`].
+enum EventSink<'a> {
+    Buffer(Vec<Event>),
+    Direct {
+        device: &'a mut dyn Device,
+        scratch: Vec<Event>,
+        /// Non-zero while inside a recorded mask/pattern cell or a knockout text group.
+        buffering: usize,
+        error: Option<DeviceError>,
+    },
+}
+
+impl EventSink<'_> {
+    fn push(&mut self, event: Event) -> Option<Stop> {
+        match self {
+            Self::Buffer(events) => {
+                events.push(event);
+                None
+            }
+            Self::Direct {
+                device,
+                scratch,
+                buffering,
+                error,
+            } => {
+                if *buffering > 0 {
+                    scratch.push(event);
+                    return None;
+                }
+                if error.is_some() {
+                    return Some(Stop::Device);
+                }
+                match device.event(&event) {
+                    Ok(()) => None,
+                    Err(DeviceError::Cancelled) => Some(Stop::Cancelled),
+                    Err(err) => {
+                        *error = Some(err);
+                        Some(Stop::Device)
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_direct(&mut self) -> Option<Stop> {
+        let Self::Direct {
+            device,
+            scratch,
+            buffering,
+            error,
+        } = self
+        else {
+            return None;
+        };
+        if *buffering > 0 {
+            return None;
+        }
+        for event in scratch.drain(..) {
+            if error.is_some() {
+                return Some(Stop::Device);
+            }
+            match device.event(&event) {
+                Ok(()) => {}
+                Err(DeviceError::Cancelled) => return Some(Stop::Cancelled),
+                Err(err) => {
+                    *error = Some(err);
+                    return Some(Stop::Device);
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Identifies the data of a stream while the file it belongs to is open.
@@ -88,14 +163,14 @@ impl Frame {
 }
 
 /// Draws the content of one page.
-pub(super) struct Interpreter<'a> {
+pub(super) struct Interpreter<'a, 'd> {
     pub(super) loader: &'a Loader,
     pub(super) programs: &'a Programs,
     cancel: &'a CancelToken,
     pub(super) layers: ActiveLayers,
     /// Area that is seen, in page space.
     pub(super) visible: Rect,
-    pub(super) events: Vec<Event>,
+    sink: EventSink<'d>,
     pub(super) frame: Frame,
     /// Open marked content that belongs to hidden layers.
     pub(super) hidden: usize,
@@ -118,7 +193,7 @@ pub(super) struct Interpreter<'a> {
     recorded: usize,
 }
 
-impl<'a> Interpreter<'a> {
+impl<'a> Interpreter<'a, 'static> {
     pub(super) fn new(
         loader: &'a Loader,
         programs: &'a Programs,
@@ -126,13 +201,56 @@ impl<'a> Interpreter<'a> {
         cancel: &'a CancelToken,
         visible: Rect,
     ) -> Self {
+        Self::with_sink(
+            loader,
+            programs,
+            layers,
+            cancel,
+            visible,
+            EventSink::Buffer(Vec::new()),
+        )
+    }
+}
+
+impl<'a, 'd> Interpreter<'a, 'd> {
+    pub(super) fn new_direct(
+        loader: &'a Loader,
+        programs: &'a Programs,
+        layers: ActiveLayers,
+        cancel: &'a CancelToken,
+        visible: Rect,
+        device: &'d mut dyn Device,
+    ) -> Self {
+        Self::with_sink(
+            loader,
+            programs,
+            layers,
+            cancel,
+            visible,
+            EventSink::Direct {
+                device,
+                scratch: Vec::new(),
+                buffering: 0,
+                error: None,
+            },
+        )
+    }
+
+    fn with_sink(
+        loader: &'a Loader,
+        programs: &'a Programs,
+        layers: ActiveLayers,
+        cancel: &'a CancelToken,
+        visible: Rect,
+        sink: EventSink<'d>,
+    ) -> Self {
         Self {
             loader,
             programs,
             cancel,
             layers,
             visible,
-            events: Vec::new(),
+            sink,
             frame: Frame::default(),
             hidden: 0,
             tags: Tags::new(loader.file()),
@@ -149,6 +267,64 @@ impl<'a> Interpreter<'a> {
             unknown: HashSet::new(),
             steps: 0,
             recorded: 0,
+        }
+    }
+
+    pub(super) fn buffered_len(&self) -> usize {
+        match &self.sink {
+            EventSink::Buffer(events) => events.len(),
+            EventSink::Direct { scratch, .. } => scratch.len(),
+        }
+    }
+
+    pub(super) fn begin_group_buffer(&mut self) -> usize {
+        match &mut self.sink {
+            EventSink::Buffer(events) => events.len(),
+            EventSink::Direct {
+                scratch, buffering, ..
+            } => {
+                *buffering += 1;
+                scratch.len()
+            }
+        }
+    }
+
+    pub(super) fn buffered_events_from(&self, start: usize) -> &[Event] {
+        let slice = match &self.sink {
+            EventSink::Buffer(events) => events.as_slice(),
+            EventSink::Direct { scratch, .. } => scratch.as_slice(),
+        };
+        slice.get(start..).unwrap_or_default()
+    }
+
+    pub(super) fn insert_buffered_event(&mut self, index: usize, event: Event) {
+        let buf = match &mut self.sink {
+            EventSink::Buffer(events) => events,
+            EventSink::Direct { scratch, .. } => scratch,
+        };
+        buf.insert(index.min(buf.len()), event);
+    }
+
+    pub(super) fn end_group_buffer(&mut self) {
+        if let EventSink::Direct { buffering, .. } = &mut self.sink {
+            *buffering = buffering.saturating_sub(1);
+        }
+        if let Some(reason) = self.sink.flush_direct() {
+            self.stop(reason);
+        }
+    }
+
+    pub(super) fn into_events(self) -> Vec<Event> {
+        match self.sink {
+            EventSink::Buffer(events) => events,
+            EventSink::Direct { scratch, .. } => scratch,
+        }
+    }
+
+    pub(super) fn take_device_error(&mut self) -> Option<DeviceError> {
+        match &mut self.sink {
+            EventSink::Buffer(_) => None,
+            EventSink::Direct { error, .. } => error.take(),
         }
     }
 
@@ -173,7 +349,9 @@ impl<'a> Interpreter<'a> {
         if self.recorded > MAX_EVENTS {
             self.stop(Stop::LimitExceeded);
         }
-        self.events.push(event);
+        if let Some(reason) = self.sink.push(event) {
+            self.stop(reason);
+        }
     }
 
     /// Repeats recorded events.
@@ -298,7 +476,15 @@ impl<'a> Interpreter<'a> {
         bbox: Option<Rect>,
         visible: Rect,
     ) -> Arc<[Event]> {
-        let events = mem::take(&mut self.events);
+        let saved = match &mut self.sink {
+            EventSink::Buffer(events) => mem::take(events),
+            EventSink::Direct {
+                scratch, buffering, ..
+            } => {
+                *buffering += 1;
+                mem::take(scratch)
+            }
+        };
         let outer_visible = mem::replace(&mut self.visible, visible);
         let hidden = mem::take(&mut self.hidden);
         self.tags.muted += 1;
@@ -306,7 +492,15 @@ impl<'a> Interpreter<'a> {
         self.tags.muted -= 1;
         self.hidden = hidden;
         self.visible = outer_visible;
-        mem::replace(&mut self.events, events).into()
+        match &mut self.sink {
+            EventSink::Buffer(events) => mem::replace(events, saved).into(),
+            EventSink::Direct {
+                scratch, buffering, ..
+            } => {
+                *buffering = buffering.saturating_sub(1);
+                mem::replace(scratch, saved).into()
+            }
+        }
     }
 
     pub(super) fn push_clip(&mut self, clip: Event) {

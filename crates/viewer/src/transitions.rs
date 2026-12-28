@@ -406,7 +406,10 @@ pub fn composite_transition(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fly transition per-pixel compositor coordinates and source samplers"
+)]
 fn composite_fly_pixel(
     x: i32,
     y: i32,

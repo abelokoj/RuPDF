@@ -9,6 +9,8 @@
 mod codestream;
 mod tier1;
 
+use std::fmt;
+
 use hayro_jpeg2000::{DecodeSettings, Image};
 
 use super::bytes::Endian;
@@ -127,6 +129,17 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     }
 }
 
+fn classify_fallback_error(err: &impl fmt::Display, phase: &'static str) -> CodecError {
+    let text = err.to_string().to_ascii_lowercase();
+    if text.contains("limit") || text.contains("too large") || text.contains("overflow") {
+        CodecError::LimitExceeded
+    } else if text.contains("unsupported") || text.contains("not supported") {
+        CodecError::Unsupported(phase)
+    } else {
+        CodecError::Corrupt(phase)
+    }
+}
+
 fn decode_fallback_8bit(
     file: &File<'_>,
     colors: &Colors<'_>,
@@ -145,8 +158,8 @@ fn decode_fallback_8bit(
             .then(|| (target(file.size.width), target(file.size.height))),
     };
     let wrapped = [WRAPPER, file.stream].concat();
-    let reader =
-        Image::new(&wrapped, &settings).map_err(|_| CodecError::Corrupt("JPEG 2000 codestream"))?;
+    let reader = Image::new(&wrapped, &settings)
+        .map_err(|err| classify_fallback_error(&err, "JPEG 2000 header decode"))?;
     let (width, height) = (reader.width(), reader.height());
     let done = (0..=reduce)
         .rev()
@@ -168,7 +181,7 @@ fn decode_fallback_8bit(
     let mut image = ImageData::new(width, height, 8, colors.model.clone(), colors.alpha, limit)?;
     let planes = reader
         .decode()
-        .map_err(|_| CodecError::Corrupt("JPEG 2000 codestream"))?;
+        .map_err(|err| classify_fallback_error(&err, "JPEG 2000 codestream decode"))?;
     let samples = image.samples_per_pixel();
     for (to, from) in image
         .data

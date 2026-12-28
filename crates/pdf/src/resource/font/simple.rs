@@ -241,7 +241,8 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
                 let resolved = best_text([
                     stated,
                     encoding.unicode(code),
-                    name.and_then(glyph_name_to_unicode_lenient),
+                    name.and_then(glyph_name_to_unicode_lenient)
+                        .map(std::borrow::Cow::into_owned),
                     BaseEncoding::WinAnsi.unicode(code).filter(|_| {
                         name.is_none()
                             && (0x20..0x7f).contains(&code)
@@ -446,10 +447,15 @@ fn glyph_by_other_name(font: &Font, name: &str) -> Option<GlyphId> {
 }
 
 fn glyph_by_meaning(font: &Font, name: &str) -> Option<GlyphId> {
-    let text = glyph_name_to_unicode_lenient(name);
-    let glyph = |text: String| font.glyph_for_char(single_char(&text)?);
-    text.and_then(glyph)
-        .or_else(|| zapf_dingbats_name_to_unicode(name).and_then(glyph))
+    let glyph = |text: &str| font.glyph_for_char(single_char(text)?);
+    glyph_name_to_unicode_lenient(name)
+        .as_deref()
+        .and_then(glyph)
+        .or_else(|| {
+            zapf_dingbats_name_to_unicode(name)
+                .as_deref()
+                .and_then(glyph)
+        })
 }
 
 /// Returns the only character of a text.

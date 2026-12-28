@@ -58,7 +58,7 @@ fn collect_blocks_text(page: &TextPage, blocks: &[Block], out: &mut Vec<String>)
 /// One search match on a page, with its highlighted quadrilaterals.
 #[pyclass(name = "SearchHit")]
 #[derive(Debug, Clone)]
-pub struct PySearchHit {
+pub(crate) struct PySearchHit {
     pub(crate) inner: SearchHit,
 }
 
@@ -115,7 +115,7 @@ impl PySearchHit {
 /// A detected structured table on a [`PyTextPage`].
 #[pyclass(name = "Table")]
 #[derive(Debug, Clone)]
-pub struct PyTable {
+pub(crate) struct PyTable {
     page: TextPage,
     table: Table,
 }
@@ -233,7 +233,7 @@ impl PyTable {
 /// Structured reading-order text, blocks, lines, tables, selection, and search for one page.
 #[pyclass(name = "TextPage")]
 #[derive(Debug, Clone)]
-pub struct PyTextPage {
+pub(crate) struct PyTextPage {
     pub(crate) inner: TextPage,
     pub(crate) page_index: usize,
 }

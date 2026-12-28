@@ -2481,10 +2481,9 @@ impl JsWorker {
             .recv()
             .map_err(|_| ViewerError::InvalidState("JS worker disconnected".to_owned()))
     }
-}
 
-impl Drop for JsWorker {
-    fn drop(&mut self) {
+    /// Signals the background JS thread to exit and waits synchronously for it to stop.
+    pub(crate) fn shutdown(self) {
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(JsRequest::Shutdown);
         }
@@ -2492,6 +2491,18 @@ impl Drop for JsWorker {
             && let Some(handle) = guard.take()
         {
             let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for JsWorker {
+    fn drop(&mut self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(JsRequest::Shutdown);
+        }
+        // Detach without blocking the UI thread if `shutdown()` was not called explicitly.
+        if let Ok(mut guard) = self.handle.lock() {
+            let _ = guard.take();
         }
     }
 }
@@ -2583,7 +2594,9 @@ impl JsConsolePanel {
 
     /// Disables `JavaScript` and shuts down any running worker thread cleanly.
     pub fn disable(&mut self) {
-        self.worker = None;
+        if let Some(worker) = self.worker.take() {
+            worker.shutdown();
+        }
         if self.consent != JsConsentState::DisabledByCli {
             self.consent = JsConsentState::DisabledDefault;
         }

@@ -65,6 +65,45 @@ pub const TOOLBAR_HEIGHT: f32 = 34.0;
 /// Status bar height in logical pixels.
 pub const STATUS_BAR_HEIGHT: f32 = 26.0;
 
+/// Maximum number of extracted [`TextPage`]s retained per tab to bound RSS on long documents.
+const MAX_CACHED_TEXT_PAGES: usize = 64;
+
+/// Bounded LRU cache for per-page [`TextPage`] extractions.
+#[derive(Debug, Default)]
+struct BoundedTextCache {
+    entries: HashMap<usize, (Arc<TextPage>, u64)>,
+    clock: u64,
+}
+
+impl BoundedTextCache {
+    fn get(&mut self, page: usize) -> Option<Arc<TextPage>> {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        let (text, last_used) = self.entries.get_mut(&page)?;
+        *last_used = stamp;
+        Some(Arc::clone(text))
+    }
+
+    fn insert(&mut self, page: usize, text: Arc<TextPage>) {
+        if !self.entries.contains_key(&page) && self.entries.len() >= MAX_CACHED_TEXT_PAGES {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(&k, _)| k);
+            if let Some(victim) = oldest {
+                self.entries.remove(&victim);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(page, (text, self.clock));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Unique identifier for an open document tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TabId(pub u64);
@@ -353,10 +392,14 @@ pub struct DocumentTab {
     pub warnings_dismissed: bool,
     /// Per-panel vertical list scroll offsets (in rows/items).
     panel_scroll: [usize; 13],
-    /// Lazily extracted structured text pages (cleared on edit/reload/reflow).
-    cached_text: HashMap<usize, Arc<TextPage>>,
+    /// Lazily extracted structured text pages bounded by LRU (cleared on edit/reload/reflow).
+    cached_text: BoundedTextCache,
     /// Lazily cached page links (cleared on edit/reload/reflow).
     cached_links: HashMap<usize, Vec<Link>>,
+    /// Lazily cached per-page links for read-only compositor overlays (keyed by doc generation).
+    overlay_links: Mutex<(u64, HashMap<usize, Arc<[Link]>>)>,
+    /// Lazily cached per-page `AcroForm` widget rectangles for compositor overlays (keyed by doc generation).
+    overlay_form_widgets: Mutex<Option<(u64, HashMap<usize, Arc<[(Option<ObjRef>, Rect)]>>)>>,
 }
 
 impl DocumentTab {
@@ -473,8 +516,10 @@ impl DocumentTab {
             warnings: Vec::new(),
             warnings_dismissed: false,
             panel_scroll: [0; 13],
-            cached_text: HashMap::new(),
+            cached_text: BoundedTextCache::default(),
             cached_links: HashMap::new(),
+            overlay_links: Mutex::new((0, HashMap::new())),
+            overlay_form_widgets: Mutex::new(None),
         };
         tab.sync_from_document(&CancelToken::new());
         if config.start_presentation {
@@ -483,10 +528,24 @@ impl DocumentTab {
         tab
     }
 
-    /// Synchronizes all panels, history, warnings, and viewport page sizes with `self.document`.
-    pub fn sync_from_document(&mut self, cancel: &CancelToken) {
+    /// Clears per-page text, link, and overlay widget caches.
+    fn clear_page_caches(&mut self) {
         self.cached_text.clear();
         self.cached_links.clear();
+        self.overlay_links
+            .lock()
+            .expect("overlay links cache lock poisoned")
+            .1
+            .clear();
+        *self
+            .overlay_form_widgets
+            .lock()
+            .expect("overlay form widgets cache lock poisoned") = None;
+    }
+
+    /// Synchronizes all panels, history, warnings, and viewport page sizes with `self.document`.
+    pub fn sync_from_document(&mut self, cancel: &CancelToken) {
+        self.clear_page_caches();
         self.outline.load(self.document.outline());
         self.layers.load_from_document(&self.document);
         let _ = self.sync_layer_audience_at(self.viewport.scale());
@@ -609,8 +668,7 @@ impl DocumentTab {
         let changed = self.layers.set_zoom(self.document.pdf_file(), zoom);
         if changed {
             self.cache.bump_generation();
-            self.cached_text.clear();
-            self.cached_links.clear();
+            self.clear_page_caches();
         }
         changed
     }
@@ -833,8 +891,7 @@ impl DocumentTab {
         );
         self.viewport
             .set_page_sizes(collect_page_sizes(&self.document));
-        self.cached_text.clear();
-        self.cached_links.clear();
+        self.clear_page_caches();
         let _ = self.sync_layer_audience_at(self.viewport.scale());
         self.drain_document_warnings();
         self.js_console.sync_file(new_file);
@@ -890,8 +947,8 @@ impl DocumentTab {
     ///
     /// Returns [`ViewerError`] if text extraction fails.
     pub fn text_page(&mut self, page_index: usize) -> Result<Arc<TextPage>, ViewerError> {
-        if let Some(cached) = self.cached_text.get(&page_index) {
-            return Ok(Arc::clone(cached));
+        if let Some(cached) = self.cached_text.get(page_index) {
+            return Ok(cached);
         }
         let text = if self.document.as_pdf().is_some() && self.active_layers().is_some() {
             let cancel = CancelToken::new();
@@ -910,6 +967,75 @@ impl DocumentTab {
         };
         self.cached_text.insert(page_index, Arc::clone(&text));
         Ok(text)
+    }
+
+    /// Returns lazily cached links on `page_index` for read-only canvas overlays, avoiding
+    /// per-frame PDF link parsing.
+    pub(crate) fn overlay_links(&self, page_index: usize) -> Arc<[Link]> {
+        let doc_gen = self.cache.generation();
+        let mut guard = self
+            .overlay_links
+            .lock()
+            .expect("overlay links cache lock poisoned");
+        if guard.0 != doc_gen {
+            guard.0 = doc_gen;
+            guard.1.clear();
+        }
+        if let Some(links) = guard.1.get(&page_index) {
+            return Arc::clone(links);
+        }
+        let links: Arc<[Link]> = if let Some(cached) = self.cached_links.get(&page_index) {
+            Arc::from(cached.as_slice())
+        } else {
+            Arc::from(
+                self.document
+                    .page(page_index)
+                    .and_then(|p| p.links())
+                    .unwrap_or_default(),
+            )
+        };
+        guard.1.insert(page_index, Arc::clone(&links));
+        links
+    }
+
+    /// Returns lazily cached `(widget_id, page_rect)` entries for `page_index`, keyed by document
+    /// generation so canvas form overlays avoid re-walking `Form::new` every frame.
+    pub(crate) fn overlay_form_widgets(&self, page_index: usize) -> Arc<[(Option<ObjRef>, Rect)]> {
+        let Some(file) = self.document.pdf_file() else {
+            return Arc::from([]);
+        };
+        let doc_gen = self.cache.generation();
+        let mut guard = self
+            .overlay_form_widgets
+            .lock()
+            .expect("overlay form widgets cache lock poisoned");
+        let map = match guard.as_ref() {
+            Some((cached_gen, map)) if *cached_gen == doc_gen => map,
+            _ => {
+                let mut by_page: HashMap<usize, Vec<(Option<ObjRef>, Rect)>> = HashMap::new();
+                let form = Form::new(file);
+                for field in form.fields() {
+                    for widget in field.widgets() {
+                        if let Some(page) = widget.page() {
+                            let pr = pdf_rect_to_page_rect(file, page, widget.rect());
+                            by_page.entry(page).or_default().push((widget.id(), pr));
+                        }
+                    }
+                }
+                let frozen: HashMap<usize, Arc<[(Option<ObjRef>, Rect)]>> = by_page
+                    .into_iter()
+                    .map(|(p, items)| (p, Arc::from(items)))
+                    .collect();
+                *guard = Some((doc_gen, frozen));
+                &guard
+                    .as_ref()
+                    .expect("overlay form widgets cache just populated")
+                    .1
+            }
+        };
+        map.get(&page_index)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]))
     }
 
     /// Returns lazily cached links on `page_index`.
@@ -961,8 +1087,7 @@ impl DocumentTab {
         }
         self.cache.clear();
         self.cache.bump_generation();
-        self.cached_text.clear();
-        self.cached_links.clear();
+        self.clear_page_caches();
         Ok(true)
     }
 
@@ -997,8 +1122,7 @@ impl DocumentTab {
         }
         self.cache.clear();
         self.cache.bump_generation();
-        self.cached_text.clear();
-        self.cached_links.clear();
+        self.clear_page_caches();
         Ok(true)
     }
 
@@ -1364,7 +1488,9 @@ impl ViewerApp {
     /// Attaches an [`AsyncTileWorker`] so visible tiles, previews, and thumbnails render off the UI
     /// thread.
     pub fn attach_tile_worker(&mut self, worker: AsyncTileWorker) {
-        self.tile_worker = Some(worker);
+        if let Some(prev) = self.tile_worker.replace(worker) {
+            prev.shutdown();
+        }
     }
 
     /// Attaches an event-loop wakeup callback invoked whenever a background HTTP worker emits

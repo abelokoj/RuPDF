@@ -419,18 +419,6 @@ pub(crate) fn parse_page_script(source: &str) -> CliResult<PageScript> {
     })
 }
 
-/// Inserts a page described by `spec` into `edit`, returning `(fonts_added, images_added)`.
-#[allow(dead_code)]
-pub(crate) fn add_scripted_page(
-    edit: &mut Edit,
-    base_dir: &Path,
-    spec: &PageScript,
-    compress: bool,
-) -> CliResult<(usize, usize)> {
-    let mut cache = CreateResourceCache::default();
-    add_scripted_page_cached(edit, base_dir, spec, compress, &mut cache)
-}
-
 pub(crate) fn add_scripted_page_cached(
     edit: &mut Edit,
     base_dir: &Path,

@@ -1,17 +1,18 @@
 //! `rupdf draw` -- full `MuPDF`-compatible multi-format renderer, text extractor, and OCR runner.
 
+use std::collections::HashMap;
 use std::fs::{self, File as FsFile};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
 use rupdf::Document;
 use rupdf_codec::crypto::md5;
 use rupdf_codec::image::encode::{
-    BandFormat, Jpeg2000Quality, band_encoder, jpeg, jpeg2000, png, tiff,
+    BandEncoder, BandFormat, Jpeg2000Quality, band_encoder, jpeg, jpeg2000, tiff,
 };
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile, SeparationBehavior, Separations};
@@ -41,7 +42,7 @@ use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options, hex_lower,
     is_null_output, merged_resource_dirs, parse_byte_size, parse_colorspace, parse_hex_rgb,
-    pixmap_to_image_data,
+    pixmap_image_header, pixmap_into_image_data,
 };
 use crate::pages::parse_page_ranges;
 
@@ -527,6 +528,34 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             let discard_output = output_path.is_some_and(is_null_output)
                 || (output_path.is_none() && (show_md5 || show_timing || json_mode));
 
+            let indexed_pages: Vec<(usize, usize)> =
+                selected_pages.iter().copied().enumerate().collect();
+            let use_parallel = indexed_pages.len() > 1 && threads != Some(1) && !parallel_interpret;
+            let force_whole = low_memory || threads == Some(1) || use_parallel;
+
+            let mut base_render_opts = RenderOptions::default();
+            base_render_opts.space = effective_cs.space.clone();
+            base_render_opts.proof_space = proof_space.clone();
+            base_render_opts.overprint = overprint_mode;
+            base_render_opts.alpha = eff_alpha;
+            base_render_opts.depth = direct_opts.depth;
+            base_render_opts.dithering = direct_opts.dithering;
+            base_render_opts.background = if eff_alpha == AlphaChannel::Premultiplied {
+                Background::Transparent
+            } else {
+                Background::Paper
+            };
+            base_render_opts.anti_aliasing = direct_opts.aa_graphics.unwrap_or(aa_graphics);
+            base_render_opts.text_anti_aliasing = direct_opts.aa_text.unwrap_or(aa_text);
+            if force_whole {
+                base_render_opts.splitting = Splitting::Whole;
+            }
+            base_render_opts.resolution = (eff_dpi_x, eff_dpi_y);
+            base_render_opts.limits = doc.limits();
+
+            let renderer_cache: Mutex<HashMap<([u32; 6], Vec<String>), Renderer>> =
+                Mutex::new(HashMap::new());
+
             let render_with_list = |(seq, page_idx): (usize, usize),
                                     list: Arc<DisplayList>,
                                     t0: Instant|
@@ -545,31 +574,44 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     Matrix::scale(s, s)
                 });
 
-                let mut render_opts = RenderOptions::default();
-                render_opts.transform = transform;
-                render_opts.space = effective_cs.space.clone();
-                render_opts.proof_space = proof_space.clone();
-                render_opts.overprint = overprint_mode;
-                render_opts.alpha = eff_alpha;
-                render_opts.depth = direct_opts.depth;
-                render_opts.dithering = direct_opts.dithering;
-                render_opts.background = if eff_alpha == AlphaChannel::Premultiplied {
-                    Background::Transparent
+                let (separations, spot_names) = if eff_spots {
+                    let seps = collect_spot_separations(&list);
+                    let names: Vec<String> = seps.spots().map(|s| s.name().to_owned()).collect();
+                    (Some(seps), names)
                 } else {
-                    Background::Paper
+                    (None, Vec::new())
                 };
-                render_opts.anti_aliasing = direct_opts.aa_graphics.unwrap_or(aa_graphics);
-                render_opts.text_anti_aliasing = direct_opts.aa_text.unwrap_or(aa_text);
-                if low_memory {
-                    render_opts.splitting = Splitting::Whole;
-                }
-                render_opts.resolution = (eff_dpi_x, eff_dpi_y);
-                render_opts.limits = doc.limits();
-                if eff_spots {
-                    render_opts.separations = collect_spot_separations(&list);
-                }
 
-                let renderer = Renderer::new(render_opts.clone());
+                let cache_key = (
+                    [
+                        transform.a,
+                        transform.b,
+                        transform.c,
+                        transform.d,
+                        transform.e,
+                        transform.f,
+                    ]
+                    .map(f32::to_bits),
+                    spot_names,
+                );
+                let renderer = {
+                    let mut cache = renderer_cache.lock().expect("renderer cache lock poisoned");
+                    if let Some(existing) = cache.get(&cache_key) {
+                        existing.clone()
+                    } else {
+                        if cache.len() >= 16 {
+                            cache.clear();
+                        }
+                        let mut render_opts = base_render_opts.clone();
+                        render_opts.transform = transform;
+                        if let Some(seps) = separations {
+                            render_opts.separations = seps;
+                        }
+                        let created = Renderer::new(render_opts);
+                        cache.insert(cache_key, created.clone());
+                        created
+                    }
+                };
 
                 // Stream bands directly into band encoders when -B is requested without MD5 or
                 // full-page photo/spot post-processing.
@@ -621,6 +663,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             &mut stdout_bytes,
                         )?
                     };
+                    drop(list);
 
                     return Ok((
                         page_idx,
@@ -639,17 +682,18 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 }
 
                 let mut pixmap = if no_display_list {
-                    render_direct_to_device(&render_opts, &list)?
+                    render_direct_to_device(renderer.options(), &list)?
                 } else if let Some(bh) = eff_band {
                     render_banded_into_pixmap(&renderer, &list, bh)?
                 } else {
                     renderer.render(&list)?
                 };
+                drop(list);
                 if eff_spots
                     && !pixmap.format().spots.is_empty()
                     && !can_stream_spots(fmt, &effective_cs)
                 {
-                    pixmap = pixmap.flatten_spots(&render_opts.separations)?;
+                    pixmap = pixmap.flatten_spots(&renderer.options().separations)?;
                 }
                 if direct_opts.deskew {
                     pixmap = deskew(&pixmap)?;
@@ -673,30 +717,22 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     pixmap.color_space().kind(),
                     ColorSpaceKind::Gray | ColorSpaceKind::CalGray
                 );
-                let pixel_bytes = pixmap_raw_bytes(&pixmap);
-                let bytes_len = pixel_bytes.len();
-                let digest = if show_md5 || json_mode {
-                    Some(hex_lower(&md5(&pixel_bytes)))
-                } else {
-                    None
-                };
-                drop(pixel_bytes);
-
                 let width = pixmap.width();
                 let height = pixmap.height();
                 let channels = pixmap.channels();
+                let bytes_len = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(channels)
+                    .saturating_mul(pixmap.format().depth.bytes());
+                let digest = if show_md5 || json_mode {
+                    Some(hex_lower(&pixmap_md5(&pixmap)))
+                } else {
+                    None
+                };
 
                 let mut written_path: Option<String> = None;
                 let mut stdout_bytes: Vec<u8> = Vec::new();
                 if !discard_output {
-                    let encoded = encode_pixmap_format(
-                        &pixmap,
-                        fmt,
-                        effective_cs.mono,
-                        &direct_opts,
-                        eff_dpi_x,
-                    )?;
-                    drop(pixmap);
                     if let Some(ref pat) = pattern {
                         let dest = pat.page(seq + 1);
                         if let Some(parent) = dest.parent()
@@ -704,10 +740,35 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         {
                             fs::create_dir_all(parent)?;
                         }
-                        fs::write(&dest, &encoded)?;
+                        let mut file_out = BufWriter::new(FsFile::create(&dest)?);
+                        write_pixmap_format(
+                            pixmap,
+                            fmt,
+                            effective_cs.mono,
+                            &direct_opts,
+                            eff_dpi_x,
+                            &mut file_out,
+                        )?;
+                        file_out.flush()?;
                         written_path = Some(dest.display().to_string());
                     } else if output_path == Some("-") || output_path.is_none() {
-                        stdout_bytes = encoded;
+                        if matches!(
+                            fmt,
+                            OutputFormat::Pnm
+                                | OutputFormat::Pgm
+                                | OutputFormat::Ppm
+                                | OutputFormat::Pam
+                        ) {
+                            stdout_bytes.reserve(bytes_len.saturating_add(64));
+                        }
+                        write_pixmap_format(
+                            pixmap,
+                            fmt,
+                            effective_cs.mono,
+                            &direct_opts,
+                            eff_dpi_x,
+                            &mut stdout_bytes,
+                        )?;
                     }
                 }
 
@@ -742,10 +803,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     )?;
                     render_with_list((seq, page_idx), list, t0)
                 };
-
-            let indexed_pages: Vec<(usize, usize)> =
-                selected_pages.iter().copied().enumerate().collect();
-            let use_parallel = indexed_pages.len() > 1 && threads != Some(1) && !parallel_interpret;
 
             let mut handle_outcome =
                 |page_idx: usize, res: Result<PageRenderOutcome, CliError>| -> CliResult<()> {
@@ -986,7 +1043,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     Err(err) => return Err(err),
                 };
                 let mut extras = PageExtras::default();
-                if !is_direct_raster_format(fmt) {
+                if format_uses_links(fmt) {
                     extras.links = doc
                         .page(page_idx)
                         .and_then(|p| p.links())
@@ -1981,34 +2038,211 @@ fn render_banded_into_pixmap(
     assembled.ok_or_else(|| CliError::runtime("banded render produced no pixels"))
 }
 
-fn pixmap_raw_bytes(pixmap: &Pixmap) -> Vec<u8> {
+/// Incremental RFC 1321 MD5 hasher for streaming pixmap rows without full-page allocation.
+struct Md5Hasher {
+    state: [u32; 4],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Md5Hasher {
+    const fn new() -> Self {
+        Self {
+            state: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476],
+            buf: [0; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(input.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let mut block = [0_u8; 64];
+            block.copy_from_slice(&input[..64]);
+            self.compress(&block);
+            input = &input[64..];
+        }
+        if !input.is_empty() {
+            self.buf[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 16] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_le_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0_u8; 16];
+        for (chunk, word) in out.chunks_exact_mut(4).zip(self.state) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20,
+            5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+            6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        const K: [u32; 64] = [
+            0xd76a_a478,
+            0xe8c7_b756,
+            0x2420_70db,
+            0xc1bd_ceee,
+            0xf57c_0faf,
+            0x4787_c62a,
+            0xa830_4613,
+            0xfd46_9501,
+            0x6980_98d8,
+            0x8b44_f7af,
+            0xffff_5bb1,
+            0x895c_d7be,
+            0x6b90_1122,
+            0xfd98_7193,
+            0xa679_438e,
+            0x49b4_0821,
+            0xf61e_2562,
+            0xc040_b340,
+            0x265e_5a51,
+            0xe9b6_c7aa,
+            0xd62f_105d,
+            0x0244_1453,
+            0xd8a1_e681,
+            0xe7d3_fbc8,
+            0x21e1_cde6,
+            0xc337_07d6,
+            0xf4d5_0d87,
+            0x455a_14ed,
+            0xa9e3_e905,
+            0xfcef_a3f8,
+            0x676f_02d9,
+            0x8d2a_4c8a,
+            0xfffa_3942,
+            0x8771_f681,
+            0x6d9d_6122,
+            0xfde5_380c,
+            0xa4be_ea44,
+            0x4bde_cfa9,
+            0xf6bb_4b60,
+            0xbebf_bc70,
+            0x289b_7ec6,
+            0xeaa1_27fa,
+            0xd4ef_3085,
+            0x0488_1d05,
+            0xd9d4_d039,
+            0xe6db_99e5,
+            0x1fa2_7cf8,
+            0xc4ac_5665,
+            0xf429_2244,
+            0x432a_ff97,
+            0xab94_23a7,
+            0xfc93_a039,
+            0x655b_59c3,
+            0x8f0c_cc92,
+            0xffef_f47d,
+            0x8584_5dd1,
+            0x6fa8_7e4f,
+            0xfe2c_e6e0,
+            0xa301_4314,
+            0x4e08_11a1,
+            0xf753_7e82,
+            0xbd3a_f235,
+            0x2ad7_d2bb,
+            0xeb86_d391,
+        ];
+        let mut m = [0_u32; 16];
+        for (dst, chunk) in m.iter_mut().zip(block.chunks_exact(4)) {
+            *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let [mut a, mut b, mut c, mut d] = self.state;
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+    }
+}
+
+fn pixmap_md5(pixmap: &Pixmap) -> [u8; 16] {
+    let row_samples = (pixmap.width() as usize).saturating_mul(pixmap.channels());
+    if let Samples::Eight(samples) = pixmap.samples()
+        && pixmap.stride() == row_samples
+    {
+        let total = row_samples.saturating_mul(pixmap.height() as usize);
+        if samples.len() >= total {
+            return md5(&samples[..total]);
+        }
+    }
     let area = pixmap.area();
+    let mut hasher = Md5Hasher::new();
     match pixmap.samples() {
         Samples::Eight(_) => {
-            let mut out = Vec::with_capacity(
-                (pixmap.width() as usize) * (pixmap.height() as usize) * pixmap.channels(),
-            );
             for y in area.y0..area.y1 {
                 if let Some(row) = pixmap.row_8(y) {
-                    out.extend_from_slice(row);
+                    hasher.update(row);
                 }
             }
-            out
         }
         Samples::Sixteen(_) => {
-            let mut out = Vec::with_capacity(
-                (pixmap.width() as usize) * (pixmap.height() as usize) * pixmap.channels() * 2,
-            );
+            let mut chunk = [0_u8; 64];
+            let mut pos = 0_usize;
             for y in area.y0..area.y1 {
                 if let Some(row) = pixmap.row_16(y) {
                     for &v in row {
-                        out.extend_from_slice(&v.to_be_bytes());
+                        let be = v.to_be_bytes();
+                        chunk[pos] = be[0];
+                        chunk[pos + 1] = be[1];
+                        pos += 2;
+                        if pos == chunk.len() {
+                            hasher.update(&chunk);
+                            pos = 0;
+                        }
                     }
                 }
             }
-            out
+            if pos > 0 {
+                hasher.update(&chunk[..pos]);
+            }
         }
     }
+    hasher.finalize()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2207,18 +2441,19 @@ fn halftone_bitmap(
     }
 }
 
-fn encode_pixmap_format(
-    pixmap: &Pixmap,
+fn write_pixmap_format<W: Write>(
+    pixmap: Pixmap,
     fmt: OutputFormat,
     mono: bool,
     opts: &DirectRasterExtraOpts,
     dpi: f32,
-) -> CliResult<Vec<u8>> {
+    out: &mut W,
+) -> CliResult<()> {
     if fmt == OutputFormat::Pkm {
         let mut cmyk_pm = if pixmap.has_alpha() {
             pixmap.to_opaque()?
         } else {
-            pixmap.clone()
+            pixmap
         };
         if cmyk_pm.color_space().kind() != ColorSpaceKind::Cmyk {
             cmyk_pm = cmyk_pm.convert(
@@ -2247,18 +2482,18 @@ fn encode_pixmap_format(
             stride: 0,
             data,
             icc: None,
-            dpi: Some(pixmap.resolution()),
+            dpi: Some(cmyk_pm.resolution()),
             orientation: 1,
         };
         header.stride = header.row_bytes();
-        return encode_band_image(&header, BandFormat::Pkm);
+        return write_image_to_band_encoder(&header, BandFormat::Pkm, out);
     }
 
     if mono || fmt == OutputFormat::Pbm {
         let mut gray_pm = if pixmap.has_alpha() {
             pixmap.to_opaque()?
         } else {
-            pixmap.clone()
+            pixmap
         };
         if !matches!(
             gray_pm.color_space().kind(),
@@ -2279,15 +2514,18 @@ fn encode_pixmap_format(
             stride: bitmap.stride(),
             data: bitmap.data().to_vec(),
             icc: None,
-            dpi: Some(pixmap.resolution()),
+            dpi: Some(gray_pm.resolution()),
             orientation: 1,
         };
         img.stride = img.row_bytes();
         return match fmt {
-            OutputFormat::Png => Ok(png(&img)?),
-            OutputFormat::Tiff => Ok(tiff(&img)?),
+            OutputFormat::Png => write_image_to_band_encoder(&img, BandFormat::Png, out),
+            OutputFormat::Tiff => {
+                out.write_all(&tiff(&img)?)?;
+                Ok(())
+            }
             OutputFormat::Pbm | OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => {
-                encode_band_image(&img, BandFormat::Pnm)
+                write_image_to_band_encoder(&img, BandFormat::Pnm, out)
             }
             _ => Err(CliError::usage(format!(
                 "monochrome (-c mono) is not supported for {} output",
@@ -2296,57 +2534,171 @@ fn encode_pixmap_format(
         };
     }
 
-    let converted;
     let src_pm = if fmt == OutputFormat::Pgm
         && !matches!(
             pixmap.color_space().kind(),
             ColorSpaceKind::Gray | ColorSpaceKind::CalGray
         ) {
-        converted = pixmap.convert(
+        pixmap.convert(
             &ColorSpace::device_gray(),
             rupdf_color::ColorParams::default(),
-        )?;
-        &converted
+        )?
     } else {
         pixmap
     };
 
-    let img = pixmap_to_image_data(src_pm)?;
+    // Fast path for opaque 8-bit PPM (P6) and PGM (P5): zero extra copies or buffers.
+    if matches!(
+        fmt,
+        OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm
+    ) && !src_pm.has_alpha()
+        && src_pm.format().depth == Depth::Eight
+    {
+        let magic = match (src_pm.color_space().kind(), src_pm.channels()) {
+            (ColorSpaceKind::Rgb | ColorSpaceKind::CalRgb, 3) => Some("P6"),
+            (ColorSpaceKind::Gray | ColorSpaceKind::CalGray, 1) => Some("P5"),
+            _ => None,
+        };
+        if let Some(magic) = magic {
+            write!(
+                out,
+                "{magic}\n{} {}\n255\n",
+                src_pm.width(),
+                src_pm.height()
+            )?;
+            let row_bytes = (src_pm.width() as usize).saturating_mul(src_pm.channels());
+            let total = row_bytes.saturating_mul(src_pm.height() as usize);
+            if let Samples::Eight(samples) = src_pm.samples()
+                && src_pm.stride() == row_bytes
+                && samples.len() >= total
+            {
+                out.write_all(&samples[..total])?;
+            } else {
+                let area = src_pm.area();
+                for y in area.y0..area.y1 {
+                    if let Some(row) = src_pm.row_8(y) {
+                        out.write_all(row)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let band_fmt = match fmt {
+        OutputFormat::Png => Some(BandFormat::Png),
+        OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => Some(BandFormat::Pnm),
+        OutputFormat::Pam => Some(BandFormat::Pam),
+        OutputFormat::Psd => Some(BandFormat::Psd),
+        _ => None,
+    };
+    if let Some(bf) = band_fmt {
+        let header = pixmap_image_header(&src_pm);
+        let mut encoder = band_encoder(out, bf, &header)?;
+        let mut scratch = Vec::new();
+        write_pixmap_rows_to_band_encoder(&src_pm, encoder.as_mut(), &mut scratch)?;
+        encoder.finish()?;
+        return Ok(());
+    }
+
+    let img = pixmap_into_image_data(src_pm)?;
     let quality = opts.quality.unwrap_or(90);
-    match fmt {
-        OutputFormat::Png => Ok(png(&img)?),
-        OutputFormat::Jpeg => Ok(jpeg(&img, quality)?),
-        OutputFormat::Jpeg2000 => Ok(jpeg2000(
+    let encoded = match fmt {
+        OutputFormat::Jpeg => jpeg(&img, quality)?,
+        OutputFormat::Jpeg2000 => jpeg2000(
             &img,
             if opts.lossless {
                 Jpeg2000Quality::Lossless
             } else {
                 Jpeg2000Quality::Lossy(quality)
             },
-        )?),
-        OutputFormat::Tiff => Ok(tiff(&img)?),
-        OutputFormat::Pnm | OutputFormat::Pgm | OutputFormat::Ppm => {
-            encode_band_image(&img, BandFormat::Pnm)
+        )?,
+        OutputFormat::Tiff => tiff(&img)?,
+        _ => {
+            return Err(CliError::runtime(format!(
+                "format {} is not a direct raster format",
+                fmt.name()
+            )));
         }
-        OutputFormat::Pam => encode_band_image(&img, BandFormat::Pam),
-        OutputFormat::Psd => encode_band_image(&img, BandFormat::Psd),
-        _ => Err(CliError::runtime(format!(
-            "format {} is not a direct raster format",
-            fmt.name()
-        ))),
-    }
+    };
+    out.write_all(&encoded)?;
+    Ok(())
 }
 
-fn encode_band_image(img: &ImageData, fmt: BandFormat) -> CliResult<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut encoder = band_encoder(&mut out, fmt, img)?;
-    for y in 0..img.height {
-        if let Some(row) = img.row(y) {
-            encoder.write_rows(row)?;
+fn write_image_to_band_encoder<W: Write>(
+    img: &ImageData,
+    fmt: BandFormat,
+    out: &mut W,
+) -> CliResult<()> {
+    let mut encoder = band_encoder(out, fmt, img)?;
+    let total = img.stride.saturating_mul(img.height as usize);
+    if img.stride == img.row_bytes() && img.data.len() == total {
+        encoder.write_rows(&img.data)?;
+    } else {
+        for y in 0..img.height {
+            if let Some(row) = img.row(y) {
+                encoder.write_rows(row)?;
+            }
         }
     }
     encoder.finish()?;
-    Ok(out)
+    Ok(())
+}
+
+fn write_pixmap_rows_to_band_encoder<E: BandEncoder + ?Sized>(
+    pixmap: &Pixmap,
+    encoder: &mut E,
+    scratch: &mut Vec<u8>,
+) -> CliResult<usize> {
+    let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
+    let channels = pixmap.channels();
+    let area = pixmap.area();
+    match pixmap.samples() {
+        Samples::Eight(samples) => {
+            let row_bytes = width.saturating_mul(channels);
+            let total = row_bytes.saturating_mul(height);
+            if pixmap.stride() == row_bytes && samples.len() >= total {
+                encoder.write_rows(&samples[..total])?;
+            } else {
+                for y in area.y0..area.y1 {
+                    if let Some(row) = pixmap.row_8(y) {
+                        encoder.write_rows(row)?;
+                    }
+                }
+            }
+            Ok(total)
+        }
+        Samples::Sixteen(_) => {
+            let row_bytes = width.saturating_mul(channels).saturating_mul(2);
+            let total = row_bytes.saturating_mul(height);
+            for y in area.y0..area.y1 {
+                if let Some(row) = pixmap.row_16(y) {
+                    scratch.clear();
+                    scratch.reserve(row_bytes);
+                    for &sample in row {
+                        scratch.extend_from_slice(&sample.to_be_bytes());
+                    }
+                    encoder.write_rows(scratch)?;
+                }
+            }
+            Ok(total)
+        }
+    }
+}
+
+const fn format_uses_links(fmt: OutputFormat) -> bool {
+    matches!(
+        fmt,
+        OutputFormat::Pdf
+            | OutputFormat::Svg
+            | OutputFormat::Html
+            | OutputFormat::Xhtml
+            | OutputFormat::Docx
+            | OutputFormat::Odt
+            | OutputFormat::Epub
+            | OutputFormat::Pptx
+    )
 }
 
 const fn is_direct_raster_format(fmt: OutputFormat) -> bool {
@@ -2448,6 +2800,7 @@ fn stream_bands_to_writer<W: Write>(
 
     let mut total_bytes = 0_usize;
     let mut enc_err: Option<CliError> = None;
+    let mut scratch_row: Vec<u8> = Vec::new();
     {
         let mut encoder = band_encoder(&mut sink, band_fmt, &header)?;
         renderer.render_bands(list, band_height.max(1), |mut band| {
@@ -2463,23 +2816,16 @@ fn stream_bands_to_writer<W: Write>(
                 enc_err = Some(err.into());
                 return Err(rupdf_render::RenderError::Cancelled);
             }
-            let img = match pixmap_to_image_data(&band) {
-                Ok(i) => i,
+            match write_pixmap_rows_to_band_encoder(&band, encoder.as_mut(), &mut scratch_row) {
+                Ok(n) => {
+                    total_bytes = total_bytes.saturating_add(n);
+                    Ok(())
+                }
                 Err(err) => {
                     enc_err = Some(err);
-                    return Err(rupdf_render::RenderError::Cancelled);
-                }
-            };
-            total_bytes = total_bytes.saturating_add(img.data.len());
-            for y in 0..img.height {
-                if let Some(row) = img.row(y)
-                    && let Err(err) = encoder.write_rows(row)
-                {
-                    enc_err = Some(err.into());
-                    return Err(rupdf_render::RenderError::Cancelled);
+                    Err(rupdf_render::RenderError::Cancelled)
                 }
             }
-            Ok(())
         })?;
         if let Some(err) = enc_err {
             return Err(err);
@@ -2858,5 +3204,19 @@ mod tests {
         let events_kk: Vec<&Event> = filtered_kk.events().collect();
         assert_eq!(events_kk.len(), 1);
         assert!(matches!(events_kk[0], Event::FillPath { .. }));
+    }
+
+    #[test]
+    fn streaming_md5_matches_one_shot_across_block_boundaries() {
+        for len in [0_usize, 1, 55, 56, 63, 64, 65, 128, 1029] {
+            let data: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(37) ^ 0x5A) as u8)
+                .collect();
+            let mut hasher = Md5Hasher::new();
+            for chunk in data.chunks(13) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finalize(), md5(&data), "mismatch at len={len}");
+        }
     }
 }

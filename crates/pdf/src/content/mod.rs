@@ -57,13 +57,15 @@ pub use rewrite::{ContentFilter, FilterContext, ResourceKind, Step, StreamKind, 
 pub(crate) use rewrite::{inspect_page, rewrite_pages_tracking};
 pub use sanitize::Sanitizer;
 pub use state::{
-    CurrentColor, DeviceSettings, GraphicsState, PatternSource, SoftMask, SoftMaskKind, TextState,
+    ColorValues, CurrentColor, DeviceSettings, GraphicsState, PatternSource, SoftMask,
+    SoftMaskKind, TextState,
 };
 pub use usage::{FontUsage, ImageUsage, PageUsage, page_usage};
 
 const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}
     assert_shared::<Action>();
+    assert_shared::<ColorValues>();
     assert_shared::<ContentError>();
     assert_shared::<CurrentColor>();
     assert_shared::<DeviceSettings>();

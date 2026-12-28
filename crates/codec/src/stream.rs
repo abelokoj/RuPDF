@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{self, Read};
 
 use crate::ascii::{Ascii85Decoder, AsciiHexDecoder};
-use crate::flate::{BrotliDecoder, FlateDecoder};
+use crate::flate::{BrotliDecoder, FlateDecoder, decode_flate_slice};
 use crate::lzw::LzwDecoder;
 use crate::predictor::RowPredictor;
 use crate::run_length::{EndMarker, RunLengthDecoder};
@@ -112,6 +112,11 @@ impl Pipeline {
 
 /// Decodes a whole buffer with any filter that works in steps.
 pub(crate) fn decode(data: &[u8], filter: &Filter, limit: usize) -> Decoded {
+    if let Filter::Flate(predictor) = filter
+        && predictor.kind == 1
+    {
+        return decode_flate_slice(data, limit);
+    }
     let mut pipeline = match Pipeline::new(filter, limit) {
         Some(Ok(pipeline)) => pipeline,
         Some(Err(error)) => return Decoded::failed(error),

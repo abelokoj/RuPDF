@@ -1,6 +1,7 @@
 //! Hand-building PDF pages, fonts, and images -- either as a new document or edited into an
 //! existing [`File`] through [`Edit`].
 
+use std::fmt;
 use std::sync::Arc;
 
 use rupdf_codec::crypto::sha256;
@@ -91,6 +92,16 @@ pub struct PdfBuilder {
     image_table: Vec<RegisteredImage>,
     has_metadata_update: bool,
     explicit_xmp: Option<XmpPacket>,
+}
+
+impl fmt::Debug for PdfBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PdfBuilder")
+            .field("version", &self.version)
+            .field("fonts", &self.font_table.len())
+            .field("images", &self.image_table.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PdfBuilder {
@@ -816,6 +827,17 @@ pub struct PageBuilder<'a> {
     steps: Vec<PageStep>,
     ocr_layers: Vec<(OcrPage, OcrLayerOptions)>,
     links: Vec<Link>,
+}
+
+impl fmt::Debug for PageBuilder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PageBuilder")
+            .field("bounds", &self.bounds)
+            .field("steps", &self.steps.len())
+            .field("ocr_layers", &self.ocr_layers.len())
+            .field("links", &self.links.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PageBuilder<'_> {

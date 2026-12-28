@@ -1,5 +1,5 @@
 //! PDF-specific editing, low-level objects, grafting, annotations, interactive form widgets,
-//! XFDF/FDF, optional-content layers, attachments, Factur-X / ZUGFeRD invoices, outlines,
+//! XFDF/FDF, optional-content layers, attachments, Factur-X / `ZUGFeRD` invoices, outlines,
 //! invisible OCR layers, protection transforms, and digital signatures:
 //! `PdfDocument`, `PdfPage`, `PdfObject`, `PdfGraftMap`, `Annotation`, `Widget`, and
 //! `SignatureReport`.
@@ -158,7 +158,7 @@ fn parse_border_style(name: &str) -> PyResult<BorderStyle> {
 /// `array`, `dict`, `stream`, or `reference`).
 #[pyclass(name = "PdfObject", eq)]
 #[derive(Debug, Clone, PartialEq)]
-pub struct PyPdfObject {
+pub(crate) struct PyPdfObject {
     pub(crate) inner: Object,
 }
 
@@ -400,7 +400,7 @@ fn pdf_object_to_py<'py>(
 
 /// Deduplicating cross-document object and page copier (mirrors `rupdf_pdf::syntax::Graft`).
 #[pyclass(name = "PdfGraftMap")]
-pub struct PyPdfGraftMap {
+pub(crate) struct PyPdfGraftMap {
     inner: Graft,
 }
 
@@ -458,7 +458,7 @@ impl PyPdfGraftMap {
 /// supporting direct read-write mutations backed by its owning [`PyPdfDocument`].
 #[pyclass(name = "Annotation")]
 #[derive(Debug, Clone)]
-pub struct PyAnnotation {
+pub(crate) struct PyAnnotation {
     pub(crate) inner: Annotation,
     pub(crate) history: Option<Arc<Mutex<SnapshotHistory>>>,
 }
@@ -839,10 +839,10 @@ impl PyAnnotation {
 // Widget
 // =========================================================================
 
-/// An interactive PDF AcroForm field / widget (text, checkbox, radio, combo, list, button, sig).
+/// An interactive PDF `AcroForm` field / widget (text, checkbox, radio, combo, list, button, sig).
 #[pyclass(name = "Widget")]
 #[derive(Debug, Clone)]
-pub struct PyWidget {
+pub(crate) struct PyWidget {
     pub(crate) field: Field,
     pub(crate) widget_index: usize,
 }
@@ -914,7 +914,7 @@ impl PyWidget {
 /// Verification result for one PDF digital signature.
 #[pyclass(name = "SignatureReport")]
 #[derive(Debug, Clone)]
-pub struct PySignatureReport {
+pub(crate) struct PySignatureReport {
     pub(crate) inner: SignatureReport,
 }
 
@@ -1021,7 +1021,7 @@ impl PySignatureReport {
 /// redaction, and invisible OCR layer insertion.
 #[pyclass(name = "PdfPage")]
 #[derive(Clone)]
-pub struct PyPdfPage {
+pub(crate) struct PyPdfPage {
     pub(crate) history: Arc<Mutex<SnapshotHistory>>,
     pub(crate) page_index: usize,
 }
@@ -1422,12 +1422,12 @@ fn parse_py_outline_items(items: &Bound<'_, PyAny>) -> PyResult<Vec<OutlineItem>
 
 /// Mutable PDF document with snapshot undo/redo history, page editing, object inspection,
 /// full read-write annotations, interactive forms, XFDF/FDF round-trip, optional-content layers,
-/// embedded attachments & portfolios, Factur-X / ZUGFeRD invoices, outlines, OCR layers,
+/// embedded attachments & portfolios, Factur-X / `ZUGFeRD` invoices, outlines, OCR layers,
 /// whole-document transforms (`bake`, `redact`, `rewrite_images`, `subset_fonts`, `deduplicate`,
 /// `recolor`, `trim`, `poster`, `audit`), and PKCS#12 signing & verification.
 #[pyclass(name = "PdfDocument")]
 #[derive(Clone)]
-pub struct PyPdfDocument {
+pub(crate) struct PyPdfDocument {
     pub(crate) history: Arc<Mutex<SnapshotHistory>>,
 }
 
@@ -1913,7 +1913,10 @@ impl PyPdfDocument {
     /// Signs this PDF using a PKCS#12 / PFX bundle (`pkcs12` bytes) and `password` (releases the
     /// GIL).
     #[pyo3(signature = (pkcs12, password, *, field_name = None, reason = None, location = None, contact = None))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python PdfDocument.sign_pkcs12() mirrors flat keyword-argument signing API"
+    )]
     fn sign_pkcs12(
         &self,
         py: Python<'_>,
@@ -2575,7 +2578,10 @@ impl PyPdfDocument {
         permissions = None,
         decrypt = false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python PdfDocument.save() mirrors flat keyword-argument PDF save API"
+    )]
     fn save(
         &self,
         py: Python<'_>,
@@ -2616,7 +2622,10 @@ impl PyPdfDocument {
         permissions = None,
         decrypt = false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python PdfDocument.tobytes() mirrors flat keyword-argument PDF save API"
+    )]
     fn tobytes<'py>(
         &self,
         py: Python<'py>,

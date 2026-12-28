@@ -1,4 +1,4 @@
-//! DocumentWriter, multi-format conversion, document comparison, and PDF validation C ABI.
+//! `DocumentWriter`, multi-format conversion, document comparison, and PDF validation C ABI.
 
 use std::ffi::c_char;
 

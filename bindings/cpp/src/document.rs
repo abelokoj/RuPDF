@@ -1,4 +1,4 @@
-//! Document, Page, DisplayList, Outline, Link, and OfficeDocument C ABI.
+//! `Document`, `Page`, `DisplayList`, `Outline`, `Link`, and `OfficeDocument` C ABI.
 
 use std::ffi::c_char;
 use std::ptr;

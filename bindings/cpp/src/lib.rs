@@ -112,13 +112,13 @@ pub enum RupdfFormat {
     Html = 4,
     /// XHTML document.
     Xhtml = 5,
-    /// XPS / OpenXPS fixed-layout document.
+    /// XPS / `OpenXPS` fixed-layout document.
     Xps = 6,
     /// Comic book archive (CBZ, CBT, CBR, CB7).
     Cbz = 7,
     /// Single or multi-frame raster image.
     Image = 8,
-    /// FictionBook 2 e-book.
+    /// `FictionBook` 2 e-book.
     Fb2 = 9,
     /// Markdown document.
     Markdown = 10,
@@ -130,15 +130,15 @@ pub enum RupdfFormat {
     Docx = 13,
     /// Microsoft Excel XLSX.
     Xlsx = 14,
-    /// Microsoft PowerPoint PPTX.
+    /// Microsoft `PowerPoint` PPTX.
     Pptx = 15,
     /// Hancom Office HWPX.
     Hwpx = 16,
-    /// OpenDocument Text ODT.
+    /// `OpenDocument` Text ODT.
     Odt = 17,
-    /// OpenDocument Spreadsheet ODS.
+    /// `OpenDocument` Spreadsheet ODS.
     Ods = 18,
-    /// OpenDocument Presentation ODP.
+    /// `OpenDocument` Presentation ODP.
     Odp = 19,
     /// Gzip wrapper around another document.
     Gzip = 20,

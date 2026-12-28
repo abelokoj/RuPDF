@@ -17,7 +17,7 @@ use crate::geom::{Affine, Vec2};
 use crate::inks::{Inks, Link};
 use crate::layer::{RowBuffer, RowSource};
 use crate::options::{ImageFilter, RenderOptions};
-use crate::sample::{Sample, Samples, premultiply, unpremultiply, with_samples};
+use crate::sample::{Sample, Samples, premultiply, unpremultiply};
 
 /// The area every image covers before its transform.
 pub(crate) const UNIT_SQUARE: Rect = Rect {
@@ -267,6 +267,7 @@ impl Loader<'_> {
             colors,
             mask,
             alpha,
+            opacity: Vec::new(),
         }))
     }
 
@@ -286,7 +287,7 @@ impl Loader<'_> {
         let mut builder = CoverageBuilder::new(window.y0);
         let mut row = vec![0_u8; window.width() as usize];
         for y in window.y0..window.y1 {
-            sampler.row(y, window.x0, 1, &mut row);
+            sampler.row_8(y, window.x0, 1, &mut row);
             builder.dense(window.x0, &row);
             builder.end_row();
         }
@@ -412,7 +413,7 @@ impl Loader<'_> {
             }
             (width, height) = target;
         }
-        let mut converted = vec![S::MAX; width * height * (colorants + 1)];
+        let mut converted = vec![S::default(); width * height * (colorants + 1)];
         if raster.has_alpha {
             conversion
                 .link
@@ -421,14 +422,9 @@ impl Loader<'_> {
                 premultiply(pixel, colorants);
             }
         } else {
-            let mut colors = vec![S::default(); width * height * colorants];
             conversion
                 .link
-                .convert_samples(source, &samples, &mut colors, colorants, false);
-            let pixels = converted.chunks_exact_mut(colorants + 1);
-            for (pixel, color) in pixels.zip(colors.chunks_exact(colorants)) {
-                pixel[..colorants].copy_from_slice(color);
-            }
+                .convert_samples_opaque(source, &samples, &mut converted, colorants);
         }
         let converted = shrink(
             Cow::Owned(converted),
@@ -647,6 +643,192 @@ struct Sampler {
 }
 
 impl Sampler {
+    /// Writes 8-bit pixels from `x0` on, with specialized axis-aligned and 2x2 bilinear paths.
+    fn row_8(&self, y: i32, x0: i32, channels: usize, out: &mut [u8]) {
+        const SHIFT: u32 = 11;
+        const ONE: u32 = 1 << SHIFT;
+        const HALF: u32 = 1 << (2 * SHIFT - 1);
+
+        let samples = u8::of(&self.image.samples);
+        let img_w = self.image.width;
+        let img_h = self.image.height;
+        let img_ch = self.image.channels;
+        let row_stride = img_w.saturating_mul(img_ch);
+        if samples.is_empty()
+            || img_w == 0
+            || img_h == 0
+            || row_stride == 0
+            || samples.len() < img_h.saturating_mul(row_stride)
+        {
+            return;
+        }
+        let center = |x: i32| {
+            self.matrix
+                .apply(Vec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5))
+        };
+        let is_copy = self.filter == ImageFilter::Nearest
+            && self.matrix.a == 1.0
+            && self.matrix.b == 0.0
+            && channels == img_ch;
+        if is_copy {
+            let start = center(x0);
+            if start.x >= 0.0 && start.y >= 0.0 && start.y < img_h as f64 {
+                let first = start.y as usize * img_w + start.x as usize;
+                let source = samples.get(first * channels..first * channels + out.len());
+                let fits = start.x as usize + out.len() / channels <= img_w;
+                if let (Some(source), true) = (source, fits) {
+                    out.copy_from_slice(source);
+                    return;
+                }
+            }
+        }
+        let axis_aligned = self.matrix.b == 0.0 && self.matrix.c == 0.0;
+        let max_x = img_w - 1;
+        let max_y = img_h - 1;
+
+        if axis_aligned {
+            let at_y = (f64::from(y) + 0.5) * self.matrix.d + self.matrix.f;
+            let a = self.matrix.a;
+            let e = self.matrix.e;
+            match self.filter {
+                ImageFilter::Nearest => {
+                    let sy = (at_y.floor() as usize).min(max_y);
+                    let src_row = &samples[sy * row_stride..(sy + 1) * row_stride];
+                    if channels == 4 && img_ch == 4 {
+                        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+                            let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
+                            let base = sx * 4;
+                            pixel.copy_from_slice(&src_row[base..base + 4]);
+                        }
+                    } else if channels == 1 && img_ch == 1 {
+                        for (x, pixel) in (x0..).zip(out.iter_mut()) {
+                            let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
+                            *pixel = src_row[sx];
+                        }
+                    } else {
+                        let copy_ch = channels.min(img_ch);
+                        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
+                            let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
+                            let base = sx * img_ch;
+                            pixel[..copy_ch].copy_from_slice(&src_row[base..base + copy_ch]);
+                        }
+                    }
+                    return;
+                }
+                ImageFilter::Linear => {
+                    let py = at_y - 0.5;
+                    let top = py.floor();
+                    let ty = (py - top) as f32;
+                    let wy = ((ty * ONE as f32 + 0.5) as u32).min(ONE);
+                    let iy = ONE - wy;
+                    let y0 = (top as usize).min(max_y);
+                    let y1 = ((top + 1.0) as usize).min(max_y);
+                    let row0 = &samples[y0 * row_stride..(y0 + 1) * row_stride];
+                    let row1 = &samples[y1 * row_stride..(y1 + 1) * row_stride];
+                    if channels == 4 && img_ch == 4 {
+                        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+                            let px = (f64::from(x) + 0.5) * a + e - 0.5;
+                            let left = px.floor();
+                            let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
+                            let ix = ONE - wx;
+                            let x0_idx = (left as usize).min(max_x) * 4;
+                            let x1_idx = ((left + 1.0) as usize).min(max_x) * 4;
+                            let w00 = ix * iy;
+                            let w10 = wx * iy;
+                            let w01 = ix * wy;
+                            let w11 = wx * wy;
+                            let p00 = &row0[x0_idx..x0_idx + 4];
+                            let p10 = &row0[x1_idx..x1_idx + 4];
+                            let p01 = &row1[x0_idx..x0_idx + 4];
+                            let p11 = &row1[x1_idx..x1_idx + 4];
+                            for c in 0..4 {
+                                let sum = w00 * u32::from(p00[c])
+                                    + w10 * u32::from(p10[c])
+                                    + w01 * u32::from(p01[c])
+                                    + w11 * u32::from(p11[c]);
+                                pixel[c] = ((sum + HALF) >> (2 * SHIFT)) as u8;
+                            }
+                        }
+                        return;
+                    }
+                    if channels == 1 && img_ch == 1 {
+                        for (x, pixel) in (x0..).zip(out.iter_mut()) {
+                            let px = (f64::from(x) + 0.5) * a + e - 0.5;
+                            let left = px.floor();
+                            let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
+                            let ix = ONE - wx;
+                            let x0_idx = (left as usize).min(max_x);
+                            let x1_idx = ((left + 1.0) as usize).min(max_x);
+                            let sum = (ix * iy) * u32::from(row0[x0_idx])
+                                + (wx * iy) * u32::from(row0[x1_idx])
+                                + (ix * wy) * u32::from(row1[x0_idx])
+                                + (wx * wy) * u32::from(row1[x1_idx]);
+                            *pixel = ((sum + HALF) >> (2 * SHIFT)) as u8;
+                        }
+                        return;
+                    }
+                    for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
+                        let px = (f64::from(x) + 0.5) * a + e - 0.5;
+                        let left = px.floor();
+                        let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
+                        let ix = ONE - wx;
+                        let x0_idx = (left as usize).min(max_x) * img_ch;
+                        let x1_idx = ((left + 1.0) as usize).min(max_x) * img_ch;
+                        let w00 = ix * iy;
+                        let w10 = wx * iy;
+                        let w01 = ix * wy;
+                        let w11 = wx * wy;
+                        let p00 = &row0[x0_idx..x0_idx + img_ch];
+                        let p10 = &row0[x1_idx..x1_idx + img_ch];
+                        let p01 = &row1[x0_idx..x0_idx + img_ch];
+                        let p11 = &row1[x1_idx..x1_idx + img_ch];
+                        for (c, sample) in pixel.iter_mut().take(img_ch).enumerate() {
+                            let sum = w00 * u32::from(p00[c])
+                                + w10 * u32::from(p10[c])
+                                + w01 * u32::from(p01[c])
+                                + w11 * u32::from(p11[c]);
+                            *sample = ((sum + HALF) >> (2 * SHIFT)) as u8;
+                        }
+                    }
+                    return;
+                }
+                ImageFilter::Cubic => {}
+            }
+        }
+
+        if self.filter == ImageFilter::Linear && channels == 4 && img_ch == 4 {
+            for (x, pixel) in (x0..).zip(out.chunks_exact_mut(4)) {
+                let at = center(x);
+                let (px, py) = (at.x - 0.5, at.y - 0.5);
+                let (left, top) = (px.floor(), py.floor());
+                let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
+                let wy = ((((py - top) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
+                let (ix, iy) = (ONE - wx, ONE - wy);
+                let x0_idx = (left as usize).min(max_x) * 4;
+                let x1_idx = ((left + 1.0) as usize).min(max_x) * 4;
+                let y0_off = (top as usize).min(max_y) * row_stride;
+                let y1_off = ((top + 1.0) as usize).min(max_y) * row_stride;
+                let w00 = ix * iy;
+                let w10 = wx * iy;
+                let w01 = ix * wy;
+                let w11 = wx * wy;
+                let p00 = &samples[y0_off + x0_idx..y0_off + x0_idx + 4];
+                let p10 = &samples[y0_off + x1_idx..y0_off + x1_idx + 4];
+                let p01 = &samples[y1_off + x0_idx..y1_off + x0_idx + 4];
+                let p11 = &samples[y1_off + x1_idx..y1_off + x1_idx + 4];
+                for c in 0..4 {
+                    let sum = w00 * u32::from(p00[c])
+                        + w10 * u32::from(p10[c])
+                        + w01 * u32::from(p01[c])
+                        + w11 * u32::from(p11[c]);
+                    pixel[c] = ((sum + HALF) >> (2 * SHIFT)) as u8;
+                }
+            }
+            return;
+        }
+        self.row(y, x0, channels, out);
+    }
+
     /// Writes the pixels from `x0` on; only the first `channels` samples of each are written.
     fn row<S: Sample>(&self, y: i32, x0: i32, channels: usize, out: &mut [S]) {
         let samples = S::of(&self.image.samples);
@@ -670,6 +852,29 @@ impl Sampler {
                 }
             }
         }
+        if self.filter == ImageFilter::Nearest
+            && self.matrix.b == 0.0
+            && self.matrix.c == 0.0
+            && !samples.is_empty()
+            && self.image.width > 0
+            && self.image.height > 0
+            && samples.len() >= self.image.width * self.image.height * self.image.channels
+        {
+            let at_y = (f64::from(y) + 0.5) * self.matrix.d + self.matrix.f;
+            let sy = (at_y.floor() as usize).min(self.image.height - 1);
+            let img_ch = self.image.channels;
+            let row_stride = self.image.width * img_ch;
+            let src_row = &samples[sy * row_stride..(sy + 1) * row_stride];
+            let max_x = self.image.width - 1;
+            let copy_ch = channels.min(img_ch);
+            for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
+                let sx = (((f64::from(x) + 0.5) * self.matrix.a + self.matrix.e).floor() as usize)
+                    .min(max_x);
+                let base = sx * img_ch;
+                pixel[..copy_ch].copy_from_slice(&src_row[base..base + copy_ch]);
+            }
+            return;
+        }
         for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
             let at = center(x);
             match self.filter {
@@ -679,10 +884,39 @@ impl Sampler {
                         *o = *i;
                     }
                 }
-                ImageFilter::Linear => {
-                    self.mix(samples, at, pixel, 0.0, |t| [1.0 - t, t, 0.0, 0.0]);
-                }
+                ImageFilter::Linear => self.mix_linear(samples, at, pixel),
                 ImageFilter::Cubic => self.mix(samples, at, pixel, -1.0, cubic_weights),
+            }
+        }
+    }
+
+    /// 2x2 bilinear interpolation for arbitrary depth and channel count.
+    fn mix_linear<S: Sample>(&self, samples: &[S], at: Vec2, out: &mut [S]) {
+        let (x, y) = (at.x - 0.5, at.y - 0.5);
+        let (left, top) = (x.floor(), y.floor());
+        let tx = (x - left) as f32;
+        let ty = (y - top) as f32;
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        let p00 = self.pixel(samples, left, top);
+        let p10 = self.pixel(samples, left + 1.0, top);
+        let p01 = self.pixel(samples, left, top + 1.0);
+        let p11 = self.pixel(samples, left + 1.0, top + 1.0);
+        let count = p00.len().min(p10.len()).min(p01.len()).min(p11.len());
+        for (channel, sample) in out.iter_mut().take(count).enumerate() {
+            let sum = p00[channel].to_unit() * w00
+                + p10[channel].to_unit() * w10
+                + p01[channel].to_unit() * w01
+                + p11[channel].to_unit() * w11;
+            *sample = S::from_unit(sum);
+        }
+        if let Some((alpha, colors)) = out.split_last_mut() {
+            for color in colors {
+                if color.to_u16() > alpha.to_u16() {
+                    *color = *alpha;
+                }
             }
         }
     }
@@ -762,23 +996,37 @@ pub(crate) struct ImageRows {
     colors: Sampler,
     mask: Option<Sampler>,
     alpha: f32,
+    opacity: Vec<u8>,
 }
 
 impl RowSource for ImageRows {
     fn fill(&mut self, y: i32, x0: i32, _x1: i32, out: &mut RowBuffer) {
-        with_samples!(&mut out.samples, samples => self.fill_in(y, x0, samples));
+        match &mut out.samples {
+            Samples::Eight(samples) => self.fill_in_8(y, x0, samples),
+            Samples::Sixteen(samples) => self.fill_in_16(y, x0, samples),
+        }
     }
 }
 
 impl ImageRows {
-    fn fill_in<S: Sample>(&self, y: i32, x0: i32, out: &mut [S]) {
+    fn fill_in_8(&mut self, y: i32, x0: i32, out: &mut [u8]) {
+        let channels = self.colors.image.channels;
+        self.colors.row_8(y, x0, channels, out);
+        self.apply_mask_and_alpha(y, x0, channels, out);
+    }
+
+    fn fill_in_16(&mut self, y: i32, x0: i32, out: &mut [u16]) {
         let channels = self.colors.image.channels;
         self.colors.row(y, x0, channels, out);
+        self.apply_mask_and_alpha(y, x0, channels, out);
+    }
+
+    fn apply_mask_and_alpha<S: Sample>(&mut self, y: i32, x0: i32, channels: usize, out: &mut [S]) {
         let alpha = S::from_unit(self.alpha);
         if let Some(mask) = &self.mask {
-            let mut opacity = vec![0_u8; out.len() / channels];
-            mask.row(y, x0, 1, &mut opacity);
-            for (pixel, opacity) in out.chunks_exact_mut(channels).zip(opacity) {
+            self.opacity.resize(out.len() / channels, 0);
+            mask.row_8(y, x0, 1, &mut self.opacity);
+            for (pixel, &opacity) in out.chunks_exact_mut(channels).zip(&self.opacity) {
                 let opacity = S::from_u8(opacity).mul(alpha);
                 for sample in pixel {
                     *sample = sample.mul(opacity);

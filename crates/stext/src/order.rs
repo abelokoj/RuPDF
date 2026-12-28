@@ -287,22 +287,42 @@ fn find_footnotes(slots: &mut [Slot], blocks: &[RawBlock], page: &Page<'_>, body
         .copied()
         .collect();
     candidates.sort_by(|a, b| a.area.y0.total_cmp(&b.area.y0));
+
+    // Bottom-up sweep: track X-intervals covered by non-small body blocks strictly below each candidate.
+    let mut large_body: Vec<(f32, f32, f32)> = slots
+        .iter()
+        .filter(|other| other.part == Part::Body && !is_small(other))
+        .map(|other| (other.area.y0, other.area.x0, other.area.x1))
+        .collect();
+    large_body.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut has_below = vec![false; candidates.len()];
+    let mut below_cover = Cover::default();
+    let mut large_idx = 0_usize;
+    for (cand_idx, slot) in candidates.iter().enumerate().rev() {
+        while large_idx < large_body.len() && large_body[large_idx].0 > slot.area.y0 {
+            let (_, x0, x1) = large_body[large_idx];
+            if x0 < x1 {
+                below_cover.add(Span::new(x0, x1), 0.0);
+            }
+            large_idx += 1;
+        }
+        has_below[cand_idx] = cover_overlaps(&below_cover, slot.area.x0, slot.area.x1);
+    }
+
     let mut found: Vec<Slot> = Vec::new();
-    for slot in candidates {
-        let has_content_below = slots.iter().any(|other| {
-            other.part == Part::Body
-                && other.area.y0 > slot.area.y0
-                && !is_small(other)
-                && shared(sides(other), sides(&slot)) > 0.0
-        });
-        let continues = found
-            .iter()
-            .any(|note| shared(sides(note), sides(&slot)) > 0.0);
+    let mut found_cover = Cover::default();
+    for (cand_idx, slot) in candidates.into_iter().enumerate() {
+        let has_content_below = has_below[cand_idx];
+        let continues = cover_overlaps(&found_cover, slot.area.x0, slot.area.x1);
         let has_mark = blocks
             .get(slot.index)
             .and_then(RawBlock::as_text)
             .is_some_and(starts_with_mark);
         if !has_content_below && (continues || has_mark || is_below_rule(&slot)) {
+            if slot.area.x0 < slot.area.x1 {
+                found_cover.add(Span::new(slot.area.x0, slot.area.x1), 0.0);
+            }
             found.push(slot);
         }
     }
@@ -311,6 +331,16 @@ fn find_footnotes(slots: &mut [Slot], blocks: &[RawBlock], page: &Page<'_>, body
             slot.part = Part::Footnotes;
         }
     }
+}
+
+/// Returns `true` when `cover` shares positive horizontal overlap with `(x0, x1)`.
+fn cover_overlaps(cover: &Cover, x0: f32, x1: f32) -> bool {
+    if x0 >= x1 {
+        return false;
+    }
+    let spans = cover.spans();
+    let idx = spans.partition_point(|span| span.end <= x0);
+    spans.get(idx).is_some_and(|span| span.start < x1)
 }
 
 /// Returns `true` for text that starts with a raised number or a symbol used for footnotes.

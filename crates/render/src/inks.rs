@@ -9,7 +9,7 @@ use rupdf_color::{
 
 use crate::blend::Polarity;
 use crate::pixmap::MAX_COLORANTS;
-use crate::sample::{Sample, Samples};
+use crate::sample::Sample;
 use crate::{AlphaChannel, Depth, PixelFormat, PixmapError};
 
 /// The colorants of a layer: process components and spot colors.
@@ -138,7 +138,75 @@ impl Inks {
         }
     }
 
+    /// Fast lock-free conversion for common device spaces without spot colors.
+    pub(crate) fn solid_fast(
+        &self,
+        source: &ColorSpace,
+        color: &[f32],
+        alpha: f32,
+        overprint: Overprint,
+        depth: Depth,
+    ) -> Option<Solid> {
+        if !self.separations.is_empty() {
+            return None;
+        }
+        let at = |i: usize| clean_unit(color.get(i).copied().unwrap_or(0.0));
+        match (source.kind(), self.space.kind()) {
+            (ColorSpaceKind::Rgb, ColorSpaceKind::Rgb) => {
+                let unit = [at(0), at(1), at(2)];
+                Some(Solid::new(&unit, alpha, ComponentMask::first(3), depth))
+            }
+            (ColorSpaceKind::Gray, ColorSpaceKind::Rgb) => {
+                let g = at(0);
+                let unit = [g, g, g];
+                Some(Solid::new(&unit, alpha, ComponentMask::first(3), depth))
+            }
+            (ColorSpaceKind::Gray, ColorSpaceKind::Gray) => {
+                let unit = [at(0)];
+                Some(Solid::new(&unit, alpha, ComponentMask::first(1), depth))
+            }
+            (ColorSpaceKind::Cmyk, ColorSpaceKind::Cmyk) => {
+                let unit = [at(0), at(1), at(2), at(3)];
+                let written = if overprint == Overprint::OnPreserveZero {
+                    let mut mask = ComponentMask::NONE;
+                    for (i, &ink) in unit.iter().enumerate() {
+                        if ink > 0.0 {
+                            mask |= ComponentMask::single(i);
+                        }
+                    }
+                    mask
+                } else {
+                    ComponentMask::first(4)
+                };
+                Some(Solid::new(&unit, alpha, written, depth))
+            }
+            (ColorSpaceKind::Gray, ColorSpaceKind::Cmyk) => {
+                let unit = [0.0, 0.0, 0.0, 1.0 - at(0)];
+                Some(Solid::new(&unit, alpha, ComponentMask::first(4), depth))
+            }
+            _ => None,
+        }
+    }
+
+    /// Converts a color using an already-prepared conversion link.
+    pub(crate) fn solid_with_link(
+        &self,
+        link: &Link,
+        source: &ColorSpace,
+        color: &[f32],
+        alpha: f32,
+        overprint: Overprint,
+        depth: Depth,
+    ) -> Solid {
+        let colorants = self.colorants();
+        let mut unit = [0.0_f32; MAX_COLORANTS];
+        link.convert(color, &mut unit[..colorants]);
+        let written = self.written(link, source, color, overprint);
+        Solid::new(&unit[..colorants], alpha, written, depth)
+    }
+
     /// Converts a color for painting.
+    #[cfg(test)]
     pub(crate) fn solid(
         &self,
         source: &ColorSpace,
@@ -147,11 +215,19 @@ impl Inks {
         params: ColorParams,
         depth: Depth,
     ) -> Result<Solid, ColorError> {
+        if let Some(solid) = self.solid_fast(source, color, alpha, params.overprint, depth) {
+            return Ok(solid);
+        }
         let link = self.link(source, params)?;
-        let mut unit = vec![0.0; self.colorants()];
-        link.convert(color, &mut unit);
-        let written = self.written(&link, source, color, params.overprint);
-        Ok(Solid::new(unit, alpha, written, depth))
+        Ok(self.solid_with_link(&link, source, color, alpha, params.overprint, depth))
+    }
+}
+
+fn clean_unit(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
     }
 }
 
@@ -229,44 +305,187 @@ impl Link {
             }
         }
     }
+
+    /// Converts straight opaque pixels of `source` into straight pixels with `colorants`
+    /// colorants followed by full alpha (`S::MAX`).
+    pub(crate) fn convert_samples_opaque<S: Sample>(
+        &self,
+        source: &ColorSpace,
+        input: &[S],
+        output: &mut [S],
+        colorants: usize,
+    ) {
+        match self {
+            Self::Process(converter) => {
+                let extra = ExtraChannels {
+                    source: 0,
+                    destination: 1,
+                };
+                S::convert(converter, input, output, extra);
+            }
+            Self::Inks(converter) => {
+                let components = source.components();
+                let is_index = source.kind() == ColorSpaceKind::Indexed;
+                let ranges: Vec<(f32, f32)> = (0..components)
+                    .map(|c| {
+                        if is_index {
+                            (0.0, S::SCALE)
+                        } else {
+                            source.component_range(c)
+                        }
+                    })
+                    .collect();
+                let mut color = vec![0.0; components];
+                let mut result = vec![0.0; colorants];
+                let mut last: Option<&[S]> = None;
+                let pixels = input
+                    .chunks_exact(components)
+                    .zip(output.chunks_exact_mut(colorants + 1));
+                for (from, to) in pixels {
+                    if last != Some(from) {
+                        for ((value, sample), (low, high)) in
+                            color.iter_mut().zip(from).zip(&ranges)
+                        {
+                            *value = low + (high - low) * sample.to_unit();
+                        }
+                        converter.convert(&color, &mut result);
+                        last = Some(from);
+                    }
+                    let (new, alpha) = to.split_at_mut(colorants);
+                    for (sample, value) in new.iter_mut().zip(&result) {
+                        *sample = S::from_unit(*value);
+                    }
+                    alpha[0] = S::MAX;
+                }
+            }
+        }
+    }
+}
+
+/// Inline storage for small straight colorant vectors, avoiding heap allocations on common spaces.
+#[derive(Debug, Clone)]
+enum SolidUnit {
+    Inline([f32; 4], u8),
+    Heap(Box<[f32]>),
+}
+
+impl SolidUnit {
+    fn from_slice(values: &[f32]) -> Self {
+        if values.len() <= 4 {
+            let mut arr = [0.0_f32; 4];
+            arr[..values.len()].copy_from_slice(values);
+            Self::Inline(arr, values.len() as u8)
+        } else {
+            Self::Heap(values.into())
+        }
+    }
+
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Inline(arr, len) => &arr[..usize::from(*len)],
+            Self::Heap(slice) => slice,
+        }
+    }
+}
+
+/// Inline storage for one premultiplied solid pixel (colorants plus alpha).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SolidPixel {
+    EightInline([u8; 8], u8),
+    EightHeap(Box<[u8]>),
+    SixteenInline([u16; 8], u8),
+    SixteenHeap(Box<[u16]>),
 }
 
 /// One color, ready to paint.
 #[derive(Debug, Clone)]
 pub(crate) struct Solid {
     /// Straight colorants from 0 to 1.
-    pub(crate) unit: Vec<f32>,
+    unit: SolidUnit,
     pub(crate) alpha: f32,
     /// One premultiplied pixel, with alpha last.
-    pub(crate) pixel: Samples,
+    pixel: SolidPixel,
     /// The colorants that change.
     pub(crate) written: ComponentMask,
 }
 
 impl Solid {
-    pub(crate) fn new(unit: Vec<f32>, alpha: f32, written: ComponentMask, depth: Depth) -> Self {
-        fn premultiplied<S: Sample>(unit: &[f32], alpha: f32) -> Vec<S> {
-            let alpha_sample = S::from_unit(alpha);
-            unit.iter()
-                .map(|value| S::from_unit(*value).mul(alpha_sample))
-                .chain([alpha_sample])
-                .collect()
-        }
+    pub(crate) fn new(unit: &[f32], alpha: f32, written: ComponentMask, depth: Depth) -> Self {
         // NaN counts as opaque, like a missing value.
         let alpha = if alpha.is_nan() {
             1.0
         } else {
             alpha.clamp(0.0, 1.0)
         };
+        let len = unit.len() + 1;
         let pixel = match depth {
-            Depth::Eight => Samples::Eight(premultiplied(&unit, alpha)),
-            Depth::Sixteen => Samples::Sixteen(premultiplied(&unit, alpha)),
+            Depth::Eight => {
+                let alpha_sample = u8::from_unit(alpha);
+                if len <= 8 {
+                    let mut buf = [0_u8; 8];
+                    for (dst, &value) in buf[..unit.len()].iter_mut().zip(unit) {
+                        *dst = u8::from_unit(value).mul(alpha_sample);
+                    }
+                    buf[unit.len()] = alpha_sample;
+                    SolidPixel::EightInline(buf, len as u8)
+                } else {
+                    let mut buf = Vec::with_capacity(len);
+                    buf.extend(
+                        unit.iter()
+                            .map(|&value| u8::from_unit(value).mul(alpha_sample)),
+                    );
+                    buf.push(alpha_sample);
+                    SolidPixel::EightHeap(buf.into_boxed_slice())
+                }
+            }
+            Depth::Sixteen => {
+                let alpha_sample = u16::from_unit(alpha);
+                if len <= 8 {
+                    let mut buf = [0_u16; 8];
+                    for (dst, &value) in buf[..unit.len()].iter_mut().zip(unit) {
+                        *dst = u16::from_unit(value).mul(alpha_sample);
+                    }
+                    buf[unit.len()] = alpha_sample;
+                    SolidPixel::SixteenInline(buf, len as u8)
+                } else {
+                    let mut buf = Vec::with_capacity(len);
+                    buf.extend(
+                        unit.iter()
+                            .map(|&value| u16::from_unit(value).mul(alpha_sample)),
+                    );
+                    buf.push(alpha_sample);
+                    SolidPixel::SixteenHeap(buf.into_boxed_slice())
+                }
+            }
         };
         Self {
-            unit,
+            unit: SolidUnit::from_slice(unit),
             alpha,
             pixel,
             written,
+        }
+    }
+
+    /// Straight colorants from 0 to 1.
+    pub(crate) fn unit(&self) -> &[f32] {
+        self.unit.as_slice()
+    }
+
+    /// Premultiplied 8-bit pixel samples (empty for 16-bit solids).
+    pub(crate) fn pixel_8(&self) -> &[u8] {
+        match &self.pixel {
+            SolidPixel::EightInline(buf, len) => &buf[..usize::from(*len)],
+            SolidPixel::EightHeap(buf) => buf,
+            SolidPixel::SixteenInline(..) | SolidPixel::SixteenHeap(_) => &[],
+        }
+    }
+
+    /// Premultiplied 16-bit pixel samples (empty for 8-bit solids).
+    pub(crate) fn pixel_16(&self) -> &[u16] {
+        match &self.pixel {
+            SolidPixel::SixteenInline(buf, len) => &buf[..usize::from(*len)],
+            SolidPixel::SixteenHeap(buf) => buf,
+            SolidPixel::EightInline(..) | SolidPixel::EightHeap(_) => &[],
         }
     }
 
@@ -314,7 +533,7 @@ mod tests {
         let solid = inks
             .solid(&gold(), &[0.5], 1.0, params, Depth::Eight)
             .expect("known spaces");
-        assert_eq!(solid.pixel, Samples::Eight(vec![0, 0, 0, 0, 128, 255]));
+        assert_eq!(solid.pixel_8(), &[0, 0, 0, 0, 128, 255]);
         assert_eq!(solid.written, ComponentMask::single(4));
         let link = inks.link(&gold(), params).expect("known spaces");
         let mut out = [9_u8; 12];
@@ -332,9 +551,9 @@ mod tests {
 
     #[test]
     fn alpha_is_cleaned() {
-        let solid = |alpha| Solid::new(vec![1.0], alpha, ComponentMask::first(1), Depth::Eight);
+        let solid = |alpha| Solid::new(&[1.0], alpha, ComponentMask::first(1), Depth::Eight);
         assert!(solid(-3.0).is_invisible());
-        assert_eq!(solid(f32::NAN).pixel, Samples::Eight(vec![255, 255]));
-        assert_eq!(solid(0.5).pixel, Samples::Eight(vec![128, 128]));
+        assert_eq!(solid(f32::NAN).pixel_8(), &[255, 255]);
+        assert_eq!(solid(0.5).pixel_8(), &[128, 128]);
     }
 }

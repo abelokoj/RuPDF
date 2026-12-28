@@ -3,6 +3,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
 
 use rupdf::Document;
 use rupdf_color::{ColorSpace, SeparationBehavior, Separations};
@@ -167,10 +168,16 @@ pub fn apply_night_light_rgba8(rgba: &mut [u8], night_light: NightLight) {
     if (mr - 1.0).abs() < 1e-4 && (mg - 1.0).abs() < 1e-4 && (mb - 1.0).abs() < 1e-4 {
         return;
     }
+    let lut_r: [u8; 256] =
+        std::array::from_fn(|i| (f32::from(i as u8) * mr + 0.5).clamp(0.0, 255.0) as u8);
+    let lut_g: [u8; 256] =
+        std::array::from_fn(|i| (f32::from(i as u8) * mg + 0.5).clamp(0.0, 255.0) as u8);
+    let lut_b: [u8; 256] =
+        std::array::from_fn(|i| (f32::from(i as u8) * mb + 0.5).clamp(0.0, 255.0) as u8);
     for px in rgba.as_chunks_mut::<4>().0 {
-        px[0] = (f32::from(px[0]) * mr + 0.5).clamp(0.0, 255.0) as u8;
-        px[1] = (f32::from(px[1]) * mg + 0.5).clamp(0.0, 255.0) as u8;
-        px[2] = (f32::from(px[2]) * mb + 0.5).clamp(0.0, 255.0) as u8;
+        px[0] = lut_r[usize::from(px[0])];
+        px[1] = lut_g[usize::from(px[1])];
+        px[2] = lut_b[usize::from(px[2])];
     }
 }
 
@@ -457,6 +464,98 @@ pub fn detect_photo_regions(list: &DisplayList) -> Vec<Rect> {
     regions
 }
 
+/// Precomputed 256-entry gray fast-path LUT for photo-preserving dark mode (`r == g == b`).
+static DARK_GRAY_LUT: LazyLock<[[u8; 3]; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let v = i as f32 / 255.0;
+        let mapped = dark_mode_invert_luminance([v, v, v]);
+        [
+            (mapped[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (mapped[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            (mapped[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        ]
+    })
+});
+
+/// Precomputed 92% highlight-glare cap table matching `((u16::from(c) * 235) / 255) as u8`.
+const PHOTO_GLARE_LUT: [u8; 256] = {
+    let mut lut = [0_u8; 256];
+    let mut i = 0_usize;
+    while i < 256 {
+        lut[i] = ((i * 235) / 255) as u8;
+        i += 1;
+    }
+    lut
+};
+
+/// Fuses optional gamma, per-channel filter (`Normal`/`Invert`/`Tint`), and `NightLight` into
+/// three 256-entry channel LUTs, or returns `None` when the combined transform is identity.
+fn build_fused_channel_luts(
+    settings: &DisplayColorSettings,
+    include_filter_and_night: bool,
+) -> Option<[[u8; 256]; 3]> {
+    let has_gamma =
+        settings.gamma.is_finite() && settings.gamma > 0.0 && (settings.gamma - 1.0).abs() > 1e-4;
+    let has_filter = include_filter_and_night
+        && matches!(
+            settings.filter_mode,
+            ColorFilterMode::Invert | ColorFilterMode::Tint
+        );
+    let night_m = if include_filter_and_night && settings.night_light.enabled {
+        let m = settings.night_light.rgb_multipliers();
+        if (m[0] - 1.0).abs() < 1e-4 && (m[1] - 1.0).abs() < 1e-4 && (m[2] - 1.0).abs() < 1e-4 {
+            None
+        } else {
+            Some(m)
+        }
+    } else {
+        None
+    };
+    if !has_gamma && !has_filter && night_m.is_none() {
+        return None;
+    }
+
+    let b_tint = [
+        f32::from(settings.black_tint.r),
+        f32::from(settings.black_tint.g),
+        f32::from(settings.black_tint.b),
+    ];
+    let w_tint = [
+        f32::from(settings.white_tint.r),
+        f32::from(settings.white_tint.g),
+        f32::from(settings.white_tint.b),
+    ];
+    let mut luts = [[0_u8; 256]; 3];
+    for i in 0..256 {
+        let g_val = if has_gamma {
+            let v = (i as f32 / 255.0).powf(settings.gamma);
+            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        } else {
+            i as u8
+        };
+        for ch in 0..3 {
+            let after_filter = if include_filter_and_night {
+                match settings.filter_mode {
+                    ColorFilterMode::Normal | ColorFilterMode::DarkPhotoPreserving => g_val,
+                    ColorFilterMode::Invert => 255 - g_val,
+                    ColorFilterMode::Tint => {
+                        let t = f32::from(g_val) / 255.0;
+                        (b_tint[ch] + (w_tint[ch] - b_tint[ch]) * t).clamp(0.0, 255.0) as u8
+                    }
+                }
+            } else {
+                g_val
+            };
+            luts[ch][i] = if let Some(m) = night_m {
+                (f32::from(after_filter) * m[ch] + 0.5).clamp(0.0, 255.0) as u8
+            } else {
+                after_filter
+            };
+        }
+    }
+    Some(luts)
+}
+
 /// Converts a rendered 8-bit RGB/RGBA/Gray [`Pixmap`] into a tightly packed RGBA8 buffer (`w * h * 4`)
 /// and applies the active [`DisplayColorSettings`] (gamma, invert, tint, or photo-preserving dark
 /// mode).
@@ -470,68 +569,149 @@ pub fn postprocess_pixmap_to_rgba8(
     photo_regions_page_space: &[Rect],
     page_to_pixel: Matrix,
 ) -> Vec<u8> {
-    let width = pixmap.width() as usize;
-    let height = pixmap.height() as usize;
-    let area = pixmap.area();
+    postprocess_pixmap_subrect_to_rgba8(
+        pixmap,
+        pixmap.area(),
+        settings,
+        photo_regions_page_space,
+        page_to_pixel,
+    )
+}
+
+/// Extracts and post-processes pixel sub-rectangle `sub_area` (which must lie inside
+/// `pixmap.area()`) into a tightly packed RGBA8 buffer in a single fused unpack + LUT pass.
+#[must_use]
+pub(crate) fn postprocess_pixmap_subrect_to_rgba8(
+    pixmap: &Pixmap,
+    sub_area: IntRect,
+    settings: &DisplayColorSettings,
+    photo_regions_page_space: &[Rect],
+    page_to_pixel: Matrix,
+) -> Vec<u8> {
+    let pm_area = pixmap.area();
+    let area = sub_area.intersect(pm_area);
+    let width = area.width() as usize;
+    let height = area.height() as usize;
     let channels = pixmap.channels();
     let has_alpha = pixmap.has_alpha();
     let mut rgba = vec![255_u8; width.saturating_mul(height).saturating_mul(4)];
+    if width == 0 || height == 0 {
+        return rgba;
+    }
 
     let Samples::Eight(_) = pixmap.samples() else {
         return rgba;
     };
 
+    let is_dark = settings.filter_mode == ColorFilterMode::DarkPhotoPreserving;
+    let fused_luts = build_fused_channel_luts(settings, !is_dark);
+    let x_off = (area.x0 - pm_area.x0) as usize;
+
     for row_idx in 0..height {
         let y = area.y0 + row_idx as i32;
-        let Some(src_row) = pixmap.row_8(y) else {
+        let Some(full_row) = pixmap.row_8(y) else {
             continue;
         };
+        let src_start = x_off * channels;
+        let src_end = (src_start + width * channels).min(full_row.len());
+        let src_row = &full_row[src_start..src_end];
         let dst_row = &mut rgba[row_idx * width * 4..(row_idx + 1) * width * 4];
-        for (x, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let base = x * channels;
-            let (r, g, b, a) = match (channels, has_alpha) {
-                (1, false) => {
-                    let g = src_row.get(base).copied().unwrap_or(255);
-                    (g, g, g, 255)
+        let dst_pixels = dst_row.as_chunks_mut::<4>().0;
+
+        match (channels, has_alpha, &fused_luts) {
+            (3, false, None) => {
+                for (src_px, dst_px) in src_row.as_chunks::<3>().0.iter().zip(dst_pixels) {
+                    *dst_px = [src_px[0], src_px[1], src_px[2], 255];
                 }
-                (2, true) => {
-                    let g = src_row.get(base).copied().unwrap_or(255);
-                    let a = src_row.get(base + 1).copied().unwrap_or(255);
-                    (g, g, g, a)
+            }
+            (3, false, Some([lr, lg, lb])) => {
+                for (src_px, dst_px) in src_row.as_chunks::<3>().0.iter().zip(dst_pixels) {
+                    *dst_px = [
+                        lr[usize::from(src_px[0])],
+                        lg[usize::from(src_px[1])],
+                        lb[usize::from(src_px[2])],
+                        255,
+                    ];
                 }
-                (3, false) => (
-                    src_row.get(base).copied().unwrap_or(255),
-                    src_row.get(base + 1).copied().unwrap_or(255),
-                    src_row.get(base + 2).copied().unwrap_or(255),
-                    255,
-                ),
-                (c, true) if c >= 4 => (
-                    src_row.get(base).copied().unwrap_or(255),
-                    src_row.get(base + 1).copied().unwrap_or(255),
-                    src_row.get(base + 2).copied().unwrap_or(255),
-                    src_row.get(base + c - 1).copied().unwrap_or(255),
-                ),
-                _ => (
-                    src_row.get(base).copied().unwrap_or(255),
-                    src_row.get(base + 1).copied().unwrap_or(255),
-                    src_row.get(base + 2).copied().unwrap_or(255),
-                    255,
-                ),
-            };
-            dst_px[0] = r;
-            dst_px[1] = g;
-            dst_px[2] = b;
-            dst_px[3] = a;
+            }
+            (1, false, None) => {
+                for (&g, dst_px) in src_row.iter().zip(dst_pixels) {
+                    *dst_px = [g, g, g, 255];
+                }
+            }
+            (1, false, Some([lr, lg, lb])) => {
+                for (&g, dst_px) in src_row.iter().zip(dst_pixels) {
+                    let i = usize::from(g);
+                    *dst_px = [lr[i], lg[i], lb[i], 255];
+                }
+            }
+            (2, true, None) => {
+                for (src_px, dst_px) in src_row.as_chunks::<2>().0.iter().zip(dst_pixels) {
+                    *dst_px = [src_px[0], src_px[0], src_px[0], src_px[1]];
+                }
+            }
+            (2, true, Some([lr, lg, lb])) => {
+                for (src_px, dst_px) in src_row.as_chunks::<2>().0.iter().zip(dst_pixels) {
+                    let i = usize::from(src_px[0]);
+                    *dst_px = [lr[i], lg[i], lb[i], src_px[1]];
+                }
+            }
+            (4, true, None) => {
+                for (src_px, dst_px) in src_row.as_chunks::<4>().0.iter().zip(dst_pixels) {
+                    *dst_px = *src_px;
+                }
+            }
+            (4, true, Some([lr, lg, lb])) => {
+                for (src_px, dst_px) in src_row.as_chunks::<4>().0.iter().zip(dst_pixels) {
+                    *dst_px = [
+                        lr[usize::from(src_px[0])],
+                        lg[usize::from(src_px[1])],
+                        lb[usize::from(src_px[2])],
+                        src_px[3],
+                    ];
+                }
+            }
+            _ => {
+                for (x, dst_px) in dst_pixels.iter_mut().enumerate() {
+                    let base = x * channels;
+                    let r = src_row.get(base).copied().unwrap_or(255);
+                    let g = src_row.get(base + 1).copied().unwrap_or(255);
+                    let b = src_row.get(base + 2).copied().unwrap_or(255);
+                    let a = if has_alpha && channels >= 4 {
+                        src_row.get(base + channels - 1).copied().unwrap_or(255)
+                    } else {
+                        255
+                    };
+                    if let Some([lr, lg, lb]) = &fused_luts {
+                        *dst_px = [
+                            lr[usize::from(r)],
+                            lg[usize::from(g)],
+                            lb[usize::from(b)],
+                            a,
+                        ];
+                    } else {
+                        *dst_px = [r, g, b, a];
+                    }
+                }
+            }
         }
     }
 
-    let photo_pixel_rects: Vec<IntRect> = photo_regions_page_space
-        .iter()
-        .map(|rect| page_to_pixel.transform_rect(*rect).round_out())
-        .filter(|rect| !rect.is_empty())
-        .collect();
+    if is_dark {
+        let photo_pixel_rects: Vec<IntRect> = photo_regions_page_space
+            .iter()
+            .map(|rect| {
+                page_to_pixel
+                    .transform_rect(*rect)
+                    .round_out()
+                    .intersect(area)
+            })
+            .filter(|rect| !rect.is_empty())
+            .collect();
+        apply_photo_preserving_dark_mode(&mut rgba, area, &photo_pixel_rects);
+        apply_night_light_rgba8(&mut rgba, settings.night_light);
+    }
 
-    apply_color_settings_rgba8(&mut rgba, area, settings, &photo_pixel_rects);
     rgba
 }
 
@@ -549,55 +729,45 @@ pub fn apply_color_settings_rgba8(
         return;
     }
 
-    // 1. Optional display gamma LUT (`-G`).
-    if settings.gamma.is_finite() && settings.gamma > 0.0 && (settings.gamma - 1.0).abs() > 1e-4 {
-        let mut lut = [0_u8; 256];
-        for (i, slot) in lut.iter_mut().enumerate() {
-            let v = (i as f32 / 255.0).powf(settings.gamma);
-            *slot = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
+    let is_dark = settings.filter_mode == ColorFilterMode::DarkPhotoPreserving;
+    if let Some([lr, lg, lb]) = build_fused_channel_luts(settings, !is_dark) {
         for px in rgba.as_chunks_mut::<4>().0 {
-            px[0] = lut[usize::from(px[0])];
-            px[1] = lut[usize::from(px[1])];
-            px[2] = lut[usize::from(px[2])];
+            px[0] = lr[usize::from(px[0])];
+            px[1] = lg[usize::from(px[1])];
+            px[2] = lb[usize::from(px[2])];
         }
     }
+    if is_dark {
+        apply_photo_preserving_dark_mode(rgba, area, photo_pixel_rects);
+        apply_night_light_rgba8(rgba, settings.night_light);
+    }
+}
 
-    // 2. Color filter mode (`Normal`, `Invert`, `Tint`, `DarkPhotoPreserving`).
-    match settings.filter_mode {
-        ColorFilterMode::Normal => {}
-        ColorFilterMode::Invert => {
-            for px in rgba.as_chunks_mut::<4>().0 {
-                px[0] = 255 - px[0];
-                px[1] = 255 - px[1];
-                px[2] = 255 - px[2];
-            }
-        }
-        ColorFilterMode::Tint => {
-            let b = [
-                f32::from(settings.black_tint.r),
-                f32::from(settings.black_tint.g),
-                f32::from(settings.black_tint.b),
+/// Transforms a contiguous slice of non-photo RGBA8 pixels using the `DARK_GRAY_LUT` fast path
+/// for neutral pixels (`r == g == b`) and full luminance inversion for chromatic pixels.
+#[inline]
+fn apply_dark_non_photo_slice(pixels: &mut [[u8; 4]], gray_lut: &[[u8; 3]; 256]) {
+    for px in pixels {
+        let r = px[0];
+        let g = px[1];
+        let b = px[2];
+        if r == g && g == b {
+            let mapped = gray_lut[usize::from(r)];
+            px[0] = mapped[0];
+            px[1] = mapped[1];
+            px[2] = mapped[2];
+        } else {
+            let rgb = [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
             ];
-            let w = [
-                f32::from(settings.white_tint.r),
-                f32::from(settings.white_tint.g),
-                f32::from(settings.white_tint.b),
-            ];
-            for px in rgba.as_chunks_mut::<4>().0 {
-                for ch in 0..3 {
-                    let t = f32::from(px[ch]) / 255.0;
-                    px[ch] = (b[ch] + (w[ch] - b[ch]) * t).clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        ColorFilterMode::DarkPhotoPreserving => {
-            apply_photo_preserving_dark_mode(rgba, area, photo_pixel_rects);
+            let mapped = dark_mode_invert_luminance(rgb);
+            px[0] = (mapped[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            px[1] = (mapped[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            px[2] = (mapped[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
         }
     }
-
-    // 3. Optional warm `NightLight` color-temperature filter (`2700K..=6500K`).
-    apply_night_light_rgba8(rgba, settings.night_light);
 }
 
 /// Applies photo-preserving dark mode: transforms paper, text, and line art via hue-preserving
@@ -610,28 +780,62 @@ pub fn apply_photo_preserving_dark_mode(
 ) {
     let width = area.width() as usize;
     let height = area.height() as usize;
+    if width == 0 || height == 0 || rgba.len() < width.saturating_mul(height).saturating_mul(4) {
+        return;
+    }
+
+    let gray_lut = &*DARK_GRAY_LUT;
+    let clipped: Vec<IntRect> = photo_pixel_rects
+        .iter()
+        .map(|rect| rect.intersect(area))
+        .filter(|rect| !rect.is_empty())
+        .collect();
+
+    if clipped.is_empty() {
+        let total_px = width * height;
+        apply_dark_non_photo_slice(&mut rgba.as_chunks_mut::<4>().0[..total_px], gray_lut);
+        return;
+    }
+
+    let mut row_intervals: Vec<(usize, usize)> = Vec::with_capacity(clipped.len());
     for row in 0..height {
         let py = area.y0 + row as i32;
-        let row_slice = &mut rgba[row * width * 4..(row + 1) * width * 4];
-        for (col, px) in row_slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let px_x = area.x0 + col as i32;
-            let in_photo = photo_pixel_rects.iter().any(|rect| rect.contains(px_x, py));
-            if in_photo {
-                // Keep natural photographic colors & hues intact, mildly softening peak glare.
-                px[0] = ((u16::from(px[0]) * 235) / 255) as u8;
-                px[1] = ((u16::from(px[1]) * 235) / 255) as u8;
-                px[2] = ((u16::from(px[2]) * 235) / 255) as u8;
-            } else {
-                let rgb = [
-                    f32::from(px[0]) / 255.0,
-                    f32::from(px[1]) / 255.0,
-                    f32::from(px[2]) / 255.0,
-                ];
-                let mapped = dark_mode_invert_luminance(rgb);
-                px[0] = (mapped[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                px[1] = (mapped[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                px[2] = (mapped[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        row_intervals.clear();
+        for rect in &clipped {
+            if py >= rect.y0 && py < rect.y1 {
+                let x0 = (rect.x0 - area.x0) as usize;
+                let x1 = (rect.x1 - area.x0) as usize;
+                if x0 < x1 {
+                    row_intervals.push((x0, x1));
+                }
             }
+        }
+        let row_pixels = rgba[row * width * 4..(row + 1) * width * 4]
+            .as_chunks_mut::<4>()
+            .0;
+        if row_intervals.is_empty() {
+            apply_dark_non_photo_slice(row_pixels, gray_lut);
+            continue;
+        }
+        if row_intervals.len() > 1 {
+            row_intervals.sort_unstable_by_key(|&(s, _)| s);
+        }
+        let mut cursor = 0_usize;
+        for &(raw_s, raw_e) in &row_intervals {
+            let s = raw_s.max(cursor).min(width);
+            let e = raw_e.max(s).min(width);
+            if s > cursor {
+                apply_dark_non_photo_slice(&mut row_pixels[cursor..s], gray_lut);
+            }
+            for px in &mut row_pixels[s..e] {
+                px[0] = PHOTO_GLARE_LUT[usize::from(px[0])];
+                px[1] = PHOTO_GLARE_LUT[usize::from(px[1])];
+                px[2] = PHOTO_GLARE_LUT[usize::from(px[2])];
+            }
+            cursor = e;
+        }
+        if cursor < width {
+            apply_dark_non_photo_slice(&mut row_pixels[cursor..width], gray_lut);
         }
     }
 }

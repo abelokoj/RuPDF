@@ -76,7 +76,7 @@ pub(crate) fn stroke_path(
     } else {
         settings.tolerance / largest
     };
-    let stroker = Stroker {
+    let mut stroker = Stroker {
         style,
         to_pixels,
         half,
@@ -84,8 +84,11 @@ pub(crate) fn stroke_path(
         // The angle at which a chord of the outer border is off by the tolerance.
         arc_step: 2.0 * (1.0 - (tolerance / half).min(1.0)).acos(),
         dashes: Dashes::new(style, dash_scale),
+        pieces: Vec::new(),
+        outline: Vec::new(),
     };
-    for mut line in subpaths(path, &pre, &stroker) {
+    let lines = subpaths(path, &pre, &stroker);
+    for mut line in lines {
         if adjusted {
             snap(&mut line, half);
         }
@@ -301,6 +304,8 @@ struct Stroker<'a> {
     tolerance: f64,
     arc_step: f64,
     dashes: Option<Dashes>,
+    pieces: Vec<Piece>,
+    outline: Vec<Vec2>,
 }
 
 impl Stroker<'_> {
@@ -321,7 +326,7 @@ impl Stroker<'_> {
             .max((turns / self.arc_step.clamp(0.01, MAX_TURN)).ceil())
     }
 
-    fn subpath(&self, out: &mut Rasterizer, line: Line) {
+    fn subpath(&mut self, out: &mut Rasterizer, line: Line) {
         let start = line.corners.first().map_or(Vec2::default(), |c| c.point);
         if line.corners.len() < 2 {
             self.dot(
@@ -333,7 +338,7 @@ impl Stroker<'_> {
             );
             return;
         }
-        let Some(dashes) = &self.dashes else {
+        let Some(dashes) = self.dashes.clone() else {
             self.line(out, &line, self.style.start_cap, self.style.end_cap);
             return;
         };
@@ -344,11 +349,11 @@ impl Stroker<'_> {
         if length / dashes.total * dashes.lengths.len() as f64 > MAX_DASHES {
             self.line(out, &line, self.style.start_cap, self.style.end_cap);
         } else {
-            self.dashed(out, &line, dashes.clone());
+            self.dashed(out, &line, dashes);
         }
     }
 
-    fn dashed(&self, out: &mut Rasterizer, line: &Line, mut dashes: Dashes) {
+    fn dashed(&mut self, out: &mut Rasterizer, line: &Line, mut dashes: Dashes) {
         let (start_cap, end_cap) = if line.closed {
             (self.style.dash_cap, self.style.dash_cap)
         } else {
@@ -418,7 +423,7 @@ impl Stroker<'_> {
     }
 
     fn dash(
-        &self,
+        &mut self,
         out: &mut Rasterizer,
         dash: &Line,
         direction: Vec2,
@@ -434,7 +439,7 @@ impl Stroker<'_> {
 
     /// Draws a subpath without length: only its caps.
     fn dot(
-        &self,
+        &mut self,
         out: &mut Rasterizer,
         point: Vec2,
         direction: Vec2,
@@ -446,7 +451,7 @@ impl Stroker<'_> {
     }
 
     /// Draws a line with at least two corners.
-    fn line(&self, out: &mut Rasterizer, line: &Line, start_cap: LineCap, end_cap: LineCap) {
+    fn line(&mut self, out: &mut Rasterizer, line: &Line, start_cap: LineCap, end_cap: LineCap) {
         let corners = &line.corners;
         let count = corners.len();
         let sides = if line.closed && count > 2 {
@@ -454,9 +459,12 @@ impl Stroker<'_> {
         } else {
             count - 1
         };
-        let mut pieces: Vec<Piece> = (0..sides)
-            .map(|i| Piece::new(corners[i].point, corners[(i + 1) % count].point, self.half))
-            .collect();
+        let mut pieces = mem::take(&mut self.pieces);
+        pieces.clear();
+        pieces.extend(
+            (0..sides)
+                .map(|i| Piece::new(corners[i].point, corners[(i + 1) % count].point, self.half)),
+        );
         for next in 1..=sides {
             let corner = corners[next % count];
             if next < sides {
@@ -480,7 +488,8 @@ impl Stroker<'_> {
             }
         }
         for piece in &pieces {
-            self.emit(
+            emit_polygon(
+                &self.to_pixels,
                 out,
                 &[
                     piece.start,
@@ -492,10 +501,11 @@ impl Stroker<'_> {
                 ],
             );
         }
+        self.pieces = pieces;
     }
 
     /// Draws the two turning points of a line that runs back over itself.
-    fn join_back(&self, out: &mut Rasterizer, piece: &Piece) {
+    fn join_back(&mut self, out: &mut Rasterizer, piece: &Piece) {
         let mut there = *piece;
         let mut back = Piece::new(piece.end, piece.start, self.half);
         self.join(out, &mut there, &mut back, false);
@@ -504,7 +514,7 @@ impl Stroker<'_> {
     }
 
     /// Draws the join after `before` and cuts both pieces where their inner borders cross.
-    fn join(&self, out: &mut Rasterizer, before: &mut Piece, after: &mut Piece, smooth: bool) {
+    fn join(&mut self, out: &mut Rasterizer, before: &mut Piece, after: &mut Piece, smooth: bool) {
         let (cross, dot) = (
             before.direction.cross(after.direction),
             before.direction.dot(after.direction),
@@ -533,79 +543,121 @@ impl Stroker<'_> {
             after.direction.turned() * side,
         ];
         let ends = normals.map(|normal| center + normal * self.half);
-        let mut outline = vec![center, ends[0]];
         let join = if smooth {
             LineJoin::Round
         } else {
             self.style.join
         };
+        if join == LineJoin::Round {
+            let turn = cross.abs().atan2(dot) * -side;
+            let steps = self.arc_steps(turn);
+            if steps <= 1 {
+                let mut stack = [center, ends[0], ends[1]];
+                if turns_left {
+                    stack.reverse();
+                }
+                emit_polygon(&self.to_pixels, out, &stack);
+                return;
+            }
+            self.outline.clear();
+            self.outline.push(center);
+            self.outline.push(ends[0]);
+            self.push_arc(center, normals[0], turn, steps);
+            self.outline.push(ends[1]);
+            if turns_left {
+                self.outline.reverse();
+            }
+            emit_polygon(&self.to_pixels, out, &self.outline);
+            return;
+        }
         let limit = f64::from(self.style.miter_limit).max(1.0);
         // Cosine and sine of half the turn.
         let half_cos = ((1.0 + dot) / 2.0).max(0.0).sqrt();
         let half_sin = ((1.0 - dot) / 2.0).max(0.0).sqrt();
         let within_limit = half_cos * limit >= 1.0;
+        let mut stack = [Vec2::default(); 6];
+        stack[0] = center;
+        stack[1] = ends[0];
+        let mut len = 2;
         match join {
-            LineJoin::Round => {
-                let turn = cross.abs().atan2(dot) * -side;
-                self.arc(&mut outline, center, normals[0], turn);
-            }
             LineJoin::Miter | LineJoin::MiterClip if within_limit => {
-                outline.push(center + (normals[0] + normals[1]) * (self.half / (1.0 + dot)));
+                stack[len] = center + (normals[0] + normals[1]) * (self.half / (1.0 + dot));
+                len += 1;
             }
             LineJoin::MiterClip => {
                 let reach = limit * self.half - self.half * half_cos;
                 if reach > 0.0 {
                     let along = reach / half_sin;
-                    outline.push(ends[0] + before.direction * along);
-                    outline.push(ends[1] - after.direction * along);
+                    stack[len] = ends[0] + before.direction * along;
+                    stack[len + 1] = ends[1] - after.direction * along;
+                    len += 2;
                 }
             }
-            LineJoin::Miter | LineJoin::Bevel => {}
+            LineJoin::Miter | LineJoin::Bevel | LineJoin::Round => {}
         }
-        outline.push(ends[1]);
+        stack[len] = ends[1];
+        len += 1;
         if turns_left {
-            outline.reverse();
+            stack[..len].reverse();
         }
-        self.emit(out, &outline);
+        emit_polygon(&self.to_pixels, out, &stack[..len]);
+    }
+
+    fn arc_steps(&self, turn: f64) -> u32 {
+        (turn.abs() / self.arc_step.max(1e-6))
+            .ceil()
+            .clamp(1.0, MAX_ARC_STEPS) as u32
     }
 
     /// Adds the points between the ends of an arc that starts at `normal` and turns by `turn`.
-    fn arc(&self, outline: &mut Vec<Vec2>, center: Vec2, normal: Vec2, turn: f64) {
-        let steps = (turn.abs() / self.arc_step.max(1e-6))
-            .ceil()
-            .clamp(1.0, MAX_ARC_STEPS) as u32;
+    fn push_arc(&mut self, center: Vec2, normal: Vec2, turn: f64, steps: u32) {
         for i in 1..steps {
             let angle = turn * f64::from(i) / f64::from(steps);
-            outline.push(center + normal.rotated(angle.sin_cos()) * self.half);
+            self.outline
+                .push(center + normal.rotated(angle.sin_cos()) * self.half);
         }
     }
 
     /// Draws a cap at `point`, facing `direction`.
-    fn cap(&self, out: &mut Rasterizer, point: Vec2, direction: Vec2, cap: LineCap) {
+    fn cap(&mut self, out: &mut Rasterizer, point: Vec2, direction: Vec2, cap: LineCap) {
+        if cap == LineCap::Butt {
+            return;
+        }
         let normal = direction.turned();
         let (left, right) = (point + normal * self.half, point - normal * self.half);
         let forward = direction * self.half;
-        let mut outline = vec![point, left];
         match cap {
-            LineCap::Butt => return,
-            LineCap::Round => self.arc(&mut outline, point, normal, -PI),
-            LineCap::Square => outline.extend([left + forward, right + forward]),
-            LineCap::Triangle => outline.push(point + forward),
+            LineCap::Butt => {}
+            LineCap::Square => {
+                let stack = [point, left, left + forward, right + forward, right];
+                emit_polygon(&self.to_pixels, out, &stack);
+            }
+            LineCap::Triangle => {
+                let stack = [point, left, point + forward, right];
+                emit_polygon(&self.to_pixels, out, &stack);
+            }
+            LineCap::Round => {
+                let steps = self.arc_steps(-PI);
+                self.outline.clear();
+                self.outline.push(point);
+                self.outline.push(left);
+                self.push_arc(point, normal, -PI, steps);
+                self.outline.push(right);
+                emit_polygon(&self.to_pixels, out, &self.outline);
+            }
         }
-        outline.push(right);
-        self.emit(out, &outline);
     }
+}
 
-    fn emit(&self, out: &mut Rasterizer, points: &[Vec2]) {
-        let Some(last) = points.last() else {
-            return;
-        };
-        let mut from = self.to_pixels.apply(*last);
-        for point in points {
-            let to = self.to_pixels.apply(*point);
-            out.line(from, to);
-            from = to;
-        }
+fn emit_polygon(to_pixels: &Affine, out: &mut Rasterizer, points: &[Vec2]) {
+    let Some(last) = points.last() else {
+        return;
+    };
+    let mut from = to_pixels.apply(*last);
+    for point in points {
+        let to = to_pixels.apply(*point);
+        out.line(from, to);
+        from = to;
     }
 }
 

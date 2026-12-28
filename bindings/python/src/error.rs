@@ -24,7 +24,7 @@ create_exception!(
     _rupdf,
     RuPdfError,
     PyException,
-    "Base exception raised by RuPDF operations."
+    "Base exception raised by `RuPDF` operations."
 );
 create_exception!(
     _rupdf,
@@ -42,7 +42,7 @@ create_exception!(
     _rupdf,
     CancelledError,
     RuPdfError,
-    "Raised when an operation is cancelled via a CancelToken."
+    "Raised when an operation is cancelled via a `CancelToken`."
 );
 create_exception!(
     _rupdf,
@@ -57,8 +57,8 @@ create_exception!(
     "Raised when a document or media format is unrecognized or unsupported."
 );
 
-/// Registers all RuPDF exception classes onto `m`.
-pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+/// Registers all `RuPDF` exception classes onto `m`.
+pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     m.add("RuPdfError", py.get_type::<RuPdfError>())?;
     m.add(
@@ -76,7 +76,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 }
 
 /// Converts a high-level [`rupdf::Error`] into the most specific Python exception.
-pub fn map_rupdf_err(err: rupdf::Error) -> PyErr {
+pub(crate) fn map_rupdf_err(err: rupdf::Error) -> PyErr {
     match err {
         rupdf::Error::Io(io_err) => PyIOError::new_err(io_err.to_string()),
         rupdf::Error::UnrecognizedFormat => UnsupportedFormatError::new_err(err.to_string()),
@@ -93,37 +93,37 @@ pub fn map_rupdf_err(err: rupdf::Error) -> PyErr {
 }
 
 /// Converts a [`SyntaxError`] into a Python exception.
-pub fn map_syntax_err(err: SyntaxError) -> PyErr {
+pub(crate) fn map_syntax_err(err: SyntaxError) -> PyErr {
     map_rupdf_err(rupdf::Error::from(err))
 }
 
 /// Converts an [`InteractiveError`] into a Python exception.
-pub fn map_interactive_err(err: InteractiveError) -> PyErr {
+pub(crate) fn map_interactive_err(err: InteractiveError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts a [`ProtectError`] into a Python exception.
-pub fn map_protect_err(err: ProtectError) -> PyErr {
+pub(crate) fn map_protect_err(err: ProtectError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts a [`StoryError`] into a Python exception.
-pub fn map_story_err(err: StoryError) -> PyErr {
+pub(crate) fn map_story_err(err: StoryError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts a [`BarcodeError`] into a Python exception.
-pub fn map_barcode_err(err: BarcodeError) -> PyErr {
+pub(crate) fn map_barcode_err(err: BarcodeError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts an [`OcrError`] into a Python exception.
-pub fn map_ocr_err(err: OcrError) -> PyErr {
+pub(crate) fn map_ocr_err(err: OcrError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts a [`PixmapError`] into a Python exception.
-pub fn map_pixmap_err(err: PixmapError) -> PyErr {
+pub(crate) fn map_pixmap_err(err: PixmapError) -> PyErr {
     match err {
         PixmapError::LimitExceeded => LimitExceededError::new_err(err.to_string()),
         other => RuPdfError::new_err(other.to_string()),
@@ -131,22 +131,22 @@ pub fn map_pixmap_err(err: PixmapError) -> PyErr {
 }
 
 /// Converts a [`RenderError`] into a Python exception.
-pub fn map_render_err(err: RenderError) -> PyErr {
+pub(crate) fn map_render_err(err: RenderError) -> PyErr {
     map_rupdf_err(rupdf::Error::from(err))
 }
 
 /// Converts a [`ColorError`] into a Python exception.
-pub fn map_color_err(err: ColorError) -> PyErr {
+pub(crate) fn map_color_err(err: ColorError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts a [`CodecError`] into a Python exception.
-pub fn map_codec_err(err: CodecError) -> PyErr {
+pub(crate) fn map_codec_err(err: CodecError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts an [`ArchiveError`] into a Python exception.
-pub fn map_archive_err(err: ArchiveError) -> PyErr {
+pub(crate) fn map_archive_err(err: ArchiveError) -> PyErr {
     match err {
         ArchiveError::UnknownFormat | ArchiveError::Unsupported { .. } => {
             UnsupportedFormatError::new_err(err.to_string())
@@ -158,26 +158,26 @@ pub fn map_archive_err(err: ArchiveError) -> PyErr {
 }
 
 /// Converts a [`FontError`] into a Python exception.
-pub fn map_font_err(err: FontError) -> PyErr {
+pub(crate) fn map_font_err(err: FontError) -> PyErr {
     RuPdfError::new_err(err.to_string())
 }
 
 /// Converts an [`OutputError`] into a Python exception.
-pub fn map_output_err(err: OutputError) -> PyErr {
+pub(crate) fn map_output_err(err: OutputError) -> PyErr {
     map_rupdf_err(rupdf::Error::from(err))
 }
 
 /// Converts a [`WritePdfError`] into a Python exception.
-pub fn map_write_pdf_err(err: WritePdfError) -> PyErr {
+pub(crate) fn map_write_pdf_err(err: WritePdfError) -> PyErr {
     map_rupdf_err(rupdf::Error::from(err))
 }
 
 /// Converts a [`DeviceError`] into a Python exception.
-pub fn map_device_err(err: DeviceError) -> PyErr {
+pub(crate) fn map_device_err(err: DeviceError) -> PyErr {
     map_rupdf_err(rupdf::Error::from(err))
 }
 
 /// Converts a [`std::io::Error`] into a Python `OSError`.
-pub fn map_io_err(err: io::Error) -> PyErr {
+pub(crate) fn map_io_err(err: io::Error) -> PyErr {
     PyIOError::new_err(err.to_string())
 }

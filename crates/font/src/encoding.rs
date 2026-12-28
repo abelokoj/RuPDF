@@ -7,9 +7,10 @@
 
 mod tables;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::str;
 use std::sync::LazyLock;
-use std::{iter, str};
 
 /// Adobe's own file, unchanged, with its license notice at the top.
 const GLYPH_LIST: &str = include_str!("encoding/glyphlist.txt");
@@ -142,7 +143,7 @@ impl BaseEncoding {
         {
             return Some(text);
         }
-        glyph_name_to_unicode_lenient(name)
+        glyph_name_to_unicode_lenient(name).map(Cow::into_owned)
     }
 }
 
@@ -206,7 +207,7 @@ impl Encoding {
         let name = self.name(code)?;
         match self.base {
             Some(base) => base.name_to_unicode(name),
-            None => glyph_name_to_unicode_lenient(name),
+            None => glyph_name_to_unicode_lenient(name).map(Cow::into_owned),
         }
     }
 
@@ -258,11 +259,18 @@ static DINGBAT_TO_TEXT: LazyLock<HashMap<&'static str, String>> =
     LazyLock::new(|| parse_list(ZAPF_DINGBATS_LIST).collect());
 
 static CHAR_TO_DINGBAT: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
-    let mut names = HashMap::new();
-    for (name, text) in parse_list(ZAPF_DINGBATS_LIST) {
+    let mut names: HashMap<char, &'static str> = HashMap::new();
+    for (&name, text) in &*DINGBAT_TO_TEXT {
         let mut chars = text.chars();
         if let (Some(character), None) = (chars.next(), chars.next()) {
-            names.entry(character).or_insert(name);
+            names
+                .entry(character)
+                .and_modify(|existing| {
+                    if name < *existing {
+                        *existing = name;
+                    }
+                })
+                .or_insert(name);
         }
     }
     names
@@ -275,7 +283,8 @@ pub(crate) fn zapf_dingbats_char_to_name(character: char) -> Option<&'static str
 
 /// Several names can share a character. Names used by the encodings win, since fonts use those.
 static CHAR_TO_NAME: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
-    let encoded = [
+    let mut names: HashMap<char, &'static str> = HashMap::new();
+    for encoding in [
         BaseEncoding::Standard,
         BaseEncoding::WinAnsi,
         BaseEncoding::PdfDoc,
@@ -286,18 +295,36 @@ static CHAR_TO_NAME: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
         BaseEncoding::Koi8U,
         BaseEncoding::Dos437,
         BaseEncoding::Symbol,
-    ]
-    .into_iter()
-    .flat_map(|encoding| (0..=u8::MAX).filter_map(move |code| encoding.name(code)))
-    .filter_map(|name| Some((name, NAME_TO_TEXT.get(name)?.clone())));
-
-    let mut names = HashMap::new();
-    let lists = parse_list(GLYPH_LIST).chain(parse_list(ZAPF_DINGBATS_LIST));
-    for (name, text) in encoded.chain(lists) {
-        let mut chars = text.chars();
-        if let (Some(character), None) = (chars.next(), chars.next()) {
-            names.entry(character).or_insert(name);
+    ] {
+        for code in 0..=u8::MAX {
+            if let Some(name) = encoding.name(code)
+                && let Some(text) = NAME_TO_TEXT.get(name)
+            {
+                let mut chars = text.chars();
+                if let (Some(character), None) = (chars.next(), chars.next()) {
+                    names.entry(character).or_insert(name);
+                }
+            }
         }
+    }
+    for list in [&*NAME_TO_TEXT, &*DINGBAT_TO_TEXT] {
+        let mut extra: HashMap<char, &'static str> = HashMap::new();
+        for (&name, text) in list {
+            let mut chars = text.chars();
+            if let (Some(character), None) = (chars.next(), chars.next())
+                && !names.contains_key(&character)
+            {
+                extra
+                    .entry(character)
+                    .and_modify(|existing| {
+                        if name < *existing {
+                            *existing = name;
+                        }
+                    })
+                    .or_insert(name);
+            }
+        }
+        names.extend(extra);
     }
     names
 });
@@ -311,7 +338,7 @@ static CHAR_TO_NAME: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
 /// [`zapf_dingbats_name_to_unicode`].
 #[must_use]
 pub fn glyph_name_to_unicode(name: &str) -> Option<String> {
-    translate_name(name, strict_component)
+    translate_name_cow(name, strict_component_cow).map(Cow::into_owned)
 }
 
 /// Translates a glyph name to text, also accepting what real fonts get wrong.
@@ -320,16 +347,16 @@ pub fn glyph_name_to_unicode(name: &str) -> Option<String> {
 /// surrogate pairs. It also replaces the private-use characters of the glyph list with ordinary
 /// ones, so `Asmall` becomes `A` and text stays searchable.
 #[must_use]
-pub fn glyph_name_to_unicode_lenient(name: &str) -> Option<String> {
-    translate_name(name, |part| {
-        let strict = strict_component(part);
+pub fn glyph_name_to_unicode_lenient(name: &str) -> Option<Cow<'static, str>> {
+    translate_name_cow(name, |part| {
+        let strict = strict_component_cow(part);
         match strict
             .as_deref()
             .map(|text| text.chars().any(is_private_use))
         {
             Some(false) => strict,
             Some(true) => public_equivalent(part).or(strict),
-            None => lenient_hex(part),
+            None => lenient_hex(part).map(Cow::Owned),
         }
     })
 }
@@ -348,15 +375,27 @@ pub fn unicode_to_glyph_name(character: char) -> Option<&'static str> {
     CHAR_TO_NAME.get(&character).copied()
 }
 
-fn translate_name(name: &str, component: impl Fn(&str) -> Option<String>) -> Option<String> {
+fn translate_name_cow(
+    name: &str,
+    component: impl Fn(&str) -> Option<Cow<'static, str>>,
+) -> Option<Cow<'static, str>> {
     let stem = name.split('.').next().unwrap_or_default();
-    let text: String = stem.split('_').filter_map(component).collect();
-    (!text.is_empty()).then_some(text)
+    if !stem.contains('_') {
+        let text = component(stem)?;
+        return (!text.is_empty()).then_some(text);
+    }
+    let mut text = String::new();
+    for part in stem.split('_') {
+        if let Some(piece) = component(part) {
+            text.push_str(&piece);
+        }
+    }
+    (!text.is_empty()).then_some(Cow::Owned(text))
 }
 
-fn strict_component(part: &str) -> Option<String> {
+fn strict_component_cow(part: &str) -> Option<Cow<'static, str>> {
     if let Some(text) = NAME_TO_TEXT.get(part) {
-        return Some(text.clone());
+        return Some(Cow::Borrowed(text.as_str()));
     }
     let is_hex = |digits: &str| {
         digits
@@ -371,12 +410,13 @@ fn strict_component(part: &str) -> Option<String> {
         // `from_u32` refuses surrogates, as the specification requires.
         return utf16_units(digits)
             .map(|unit| char::from_u32(unit?.into()))
-            .collect();
+            .collect::<Option<String>>()
+            .map(Cow::Owned);
     }
     let digits = part.strip_prefix('u')?;
     if (4..=6).contains(&digits.len()) && is_hex(digits) {
         let value = u32::from_str_radix(digits, 16).ok()?;
-        return char::from_u32(value).map(String::from);
+        return char::from_u32(value).map(|c| Cow::Owned(String::from(c)));
     }
     None
 }
@@ -417,7 +457,7 @@ fn is_private_use(character: char) -> bool {
 }
 
 /// Finds an ordinary character for a name that the glyph list sends to the private use area.
-fn public_equivalent(part: &str) -> Option<String> {
+fn public_equivalent(part: &str) -> Option<Cow<'static, str>> {
     /// Characters that Unicode added after the glyph list was made.
     const NEWER: [(&str, &str); 27] = [
         ("arrowhorizex", "\u{23AF}"),
@@ -452,16 +492,18 @@ fn public_equivalent(part: &str) -> Option<String> {
         "small", "oldstyle", "superior", "inferior", "serif", "sans", "fitted",
     ];
     if let Ok(index) = NEWER.binary_search_by_key(&part, |(name, _)| *name) {
-        return NEWER.get(index).map(|(_, text)| (*text).to_owned());
+        return NEWER.get(index).map(|(_, text)| Cow::Borrowed(*text));
     }
     let stem = STYLES.into_iter().find_map(|s| part.strip_suffix(s))?;
     // `Acutesmall` is a small `acute`: accents by themselves are listed in lowercase.
-    iter::once(stem.to_owned())
-        .chain(iter::once(stem.to_ascii_lowercase()))
-        .find_map(|stem| {
-            let text = NAME_TO_TEXT.get(stem.as_str())?;
-            (!text.chars().any(is_private_use)).then(|| text.clone())
-        })
+    if let Some(text) = NAME_TO_TEXT.get(stem)
+        && !text.chars().any(is_private_use)
+    {
+        return Some(Cow::Borrowed(text.as_str()));
+    }
+    let lower = stem.to_ascii_lowercase();
+    let text = NAME_TO_TEXT.get(lower.as_str())?;
+    (!text.chars().any(is_private_use)).then(|| Cow::Borrowed(text.as_str()))
 }
 
 #[cfg(test)]

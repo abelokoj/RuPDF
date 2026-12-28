@@ -190,8 +190,6 @@ fn decode_nested(
     depth: usize,
 ) -> PartlyDecoded {
     let filters = stream_filters(&stream.dict, resolver);
-    let (stored, mut error) = decrypt(stream, &filters, resolver);
-    let mut data = stored.into_owned();
     if filters.len() > MAX_FILTERS {
         return PartlyDecoded {
             decoded: Decoded {
@@ -201,6 +199,7 @@ fn decode_nested(
             image: None,
         };
     }
+    let (mut data, mut error) = decrypt(stream, &filters, resolver);
     let mut image = None;
     for filter in filters {
         if filter.name == "Crypt" {
@@ -213,15 +212,18 @@ fn decode_nested(
         }
         let Some(codec) = codec_filter(&filter, resolver, limit, depth) else {
             error = error.or(Some(CodecError::Unsupported("unknown stream filter")));
-            data = Vec::new();
+            data = Cow::Owned(Vec::new());
             break;
         };
         let step = decode(&data, &codec, limit);
-        data = step.data;
+        data = Cow::Owned(step.data);
         error = error.or(step.error);
     }
     PartlyDecoded {
-        decoded: Decoded { data, error },
+        decoded: Decoded {
+            data: data.into_owned(),
+            error,
+        },
         image,
     }
 }

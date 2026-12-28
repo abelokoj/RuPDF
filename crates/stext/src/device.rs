@@ -1,6 +1,7 @@
 //! Collects the text of a page from its drawing events.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::mem;
 use std::num::NonZeroU16;
 use std::sync::{Arc, OnceLock};
@@ -101,6 +102,45 @@ enum FontKey {
 /// Where a character was painted, in steps that depend on its size.
 type Place = (char, i32, i64, i64);
 
+/// Fast non-cryptographic hasher for internal integer/char [`Place`] grid keys.
+#[derive(Default)]
+struct PlaceHasher(u64);
+
+impl Hasher for PlaceHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(5) ^ u64::from(b);
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    fn write_i64(&mut self, i: i64) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+/// Sentinel terminating an intrusive copy-chain linked list.
+const COPY_NONE: u32 = u32::MAX;
+
+/// Node in a per-cell intrusive linked list of character indices.
+#[derive(Debug, Clone, Copy)]
+struct CopyNode {
+    char_idx: u32,
+    next: u32,
+}
+
 /// Metatext that has not ended yet.
 #[derive(Debug)]
 struct OpenMetatext {
@@ -143,7 +183,8 @@ pub struct TextDevice {
     metatext: Vec<Metatext>,
     /// Characters painted inside replacement text.
     replaced: Option<Vec<RawChar>>,
-    copies: HashMap<Place, Vec<usize>>,
+    copy_heads: HashMap<Place, u32, BuildHasherDefault<PlaceHasher>>,
+    copy_nodes: Vec<CopyNode>,
     /// Characters found for glyphs without a Unicode value.
     recovered: HashMap<(FontId, u32), Option<char>>,
     last_paint: Option<(Paint, ColorRgba8)>,
@@ -197,7 +238,8 @@ impl TextDevice {
             open_metatext: Vec::new(),
             metatext: Vec::new(),
             replaced: None,
-            copies: HashMap::new(),
+            copy_heads: HashMap::default(),
+            copy_nodes: Vec::new(),
             recovered: HashMap::new(),
             last_paint: None,
             letters: Vec::new(),
@@ -305,6 +347,15 @@ impl TextDevice {
         let color = ColorRgba8::rgba(r, g, b, a);
         self.last_paint = Some((paint.clone(), color));
         color
+    }
+
+    fn path_color(&mut self, paint: &Paint) -> ColorRgba8 {
+        if self.options.vectors || self.options.collect_styles {
+            self.color(paint)
+        } else {
+            let a = (paint.alpha * 255.0).round() as u8;
+            ColorRgba8::rgba(0, 0, 0, a)
+        }
     }
 
     fn font(&mut self, font: &TextFont) -> FontId {
@@ -619,31 +670,62 @@ impl TextDevice {
         let place = |x: i64, y: i64| (new.ch.c, exponent as i32, x, y);
         let size = new.ch.size;
         let mut found = None;
-        'search: for x in column.saturating_sub(1)..=column.saturating_add(1) {
-            for y in row.saturating_sub(1)..=row.saturating_add(1) {
-                let Some(known) = self.copies.get(&place(x, y)) else {
-                    continue;
-                };
-                for &index in known.iter().rev().take(MAX_COPIES_CHECKED) {
-                    let Some(old) = self.chars.get(index) else {
+        if let Some(old) = self.chars.last()
+            && old.starts
+            && old.ch.c == new.ch.c
+        {
+            let distance = (old.pen.x - new.pen.x).hypot(old.pen.y - new.pen.y) / size;
+            if distance <= tuning.duplicate_distance
+                && (old.ch.size - size).abs() <= 0.1 * size
+                && old.frame.is_parallel(new.frame, 0.1)
+            {
+                found = Some((self.chars.len() - 1, distance));
+            }
+        }
+        if found.is_none() {
+            'search: for x in column.saturating_sub(1)..=column.saturating_add(1) {
+                for y in row.saturating_sub(1)..=row.saturating_add(1) {
+                    let Some(&head) = self.copy_heads.get(&place(x, y)) else {
                         continue;
                     };
-                    let distance = (old.pen.x - new.pen.x).hypot(old.pen.y - new.pen.y) / size;
-                    if distance <= tuning.duplicate_distance
-                        && (old.ch.size - size).abs() <= 0.1 * size
-                        && old.frame.is_parallel(new.frame, 0.1)
-                    {
-                        found = Some((index, distance));
-                        break 'search;
+                    let mut node_idx = head;
+                    for _ in 0..MAX_COPIES_CHECKED {
+                        if node_idx == COPY_NONE {
+                            break;
+                        }
+                        let Some(&node) = self.copy_nodes.get(node_idx as usize) else {
+                            break;
+                        };
+                        let index = node.char_idx as usize;
+                        if let Some(old) = self.chars.get(index) {
+                            let distance =
+                                (old.pen.x - new.pen.x).hypot(old.pen.y - new.pen.y) / size;
+                            if distance <= tuning.duplicate_distance
+                                && (old.ch.size - size).abs() <= 0.1 * size
+                                && old.frame.is_parallel(new.frame, 0.1)
+                            {
+                                found = Some((index, distance));
+                                break 'search;
+                            }
+                        }
+                        node_idx = node.next;
                     }
                 }
             }
         }
         let Some((index, distance)) = found else {
-            self.copies
-                .entry(place(column, row))
-                .or_default()
-                .push(self.chars.len());
+            if let (Ok(char_idx), Ok(node_idx)) = (
+                u32::try_from(self.chars.len()),
+                u32::try_from(self.copy_nodes.len()),
+            ) && node_idx != COPY_NONE
+            {
+                let key = place(column, row);
+                let prev = self.copy_heads.insert(key, node_idx).unwrap_or(COPY_NONE);
+                self.copy_nodes.push(CopyNode {
+                    char_idx,
+                    next: prev,
+                });
+            }
             return false;
         };
         let detects_bold = self.options.collect_styles && distance <= tuning.fake_bold_distance;
@@ -806,7 +888,10 @@ impl TextDevice {
             clip: self.scope.area,
             seq: self.seq,
         };
-        if !self.shapes.add(&painted, &self.options.tuning) {
+        if !self
+            .shapes
+            .add_with(&painted, &self.options.tuning, self.options.collect_styles)
+        {
             self.has_dropped_shapes = true;
         }
     }
@@ -905,7 +990,7 @@ impl Device for TextDevice {
                 paint,
                 ..
             } => {
-                let painting = Painting::Fill(self.color(paint));
+                let painting = Painting::Fill(self.path_color(paint));
                 self.add_path(event.bounds(), path, *transform, painting);
             }
             Event::StrokePath {
@@ -915,7 +1000,7 @@ impl Device for TextDevice {
                 paint,
             } => {
                 let width = style.width.abs() * transform.expansion();
-                let painting = Painting::Stroke(self.color(paint), width);
+                let painting = Painting::Stroke(self.path_color(paint), width);
                 self.add_path(event.bounds(), path, *transform, painting);
             }
             Event::FillImage {

@@ -7,7 +7,7 @@ use rupdf_core::{IntRect, Matrix, Point, Quad, Rect};
 /// A 2D point `(x, y)` in points or pixels.
 #[pyclass(name = "Point", eq)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PyPoint {
+pub(crate) struct PyPoint {
     pub(crate) inner: Point,
 }
 
@@ -107,7 +107,7 @@ impl PyPoint {
 /// An axis-aligned floating-point bounding rectangle `(x0, y0, x1, y1)`.
 #[pyclass(name = "Rect", eq)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PyRect {
+pub(crate) struct PyRect {
     pub(crate) inner: Rect,
 }
 
@@ -324,7 +324,7 @@ impl PyRect {
 /// An integer pixel bounding rectangle `(x0, y0, x1, y1)`.
 #[pyclass(name = "IRect", eq)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PyIRect {
+pub(crate) struct PyIRect {
     pub(crate) inner: IntRect,
 }
 
@@ -460,7 +460,7 @@ impl PyIRect {
 /// An oriented four-corner quadrilateral `(ul, ur, ll, lr)`.
 #[pyclass(name = "Quad", eq)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PyQuad {
+pub(crate) struct PyQuad {
     pub(crate) inner: Quad,
 }
 
@@ -579,7 +579,7 @@ impl PyQuad {
 /// A 2D affine transformation matrix `[a b 0; c d 0; e f 1]`.
 #[pyclass(name = "Matrix", eq)]
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PyMatrix {
+pub(crate) struct PyMatrix {
     pub(crate) inner: Matrix,
 }
 

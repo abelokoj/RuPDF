@@ -12,7 +12,7 @@ use rupdf_display::{
 };
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::content::PageChange;
-use rupdf_pdf::resource::LoaderOptions;
+use rupdf_pdf::resource::{JxlFilterPolicy, LoaderOptions};
 use rupdf_pdf::syntax::write::{WriteOptions, save as save_pdf_file, write as write_pdf_file};
 use rupdf_pdf::syntax::{
     Available, File as PdfFile, OpenOptions as PdfOpenOptions, Permissions, SyntaxError,
@@ -31,7 +31,7 @@ pub(crate) struct LockedPdf {
     pub(crate) cancel: CancelToken,
     pub(crate) available: Option<Available>,
     pub(crate) loader_options: LoaderOptions,
-    pub(crate) jxl_filter: bool,
+    pub(crate) jxl_filter: JxlFilterPolicy,
 }
 
 impl fmt::Debug for LockedPdf {
@@ -48,7 +48,7 @@ pub(crate) struct PdfBackend {
     pub(crate) doc: PdfDocument,
     pub(crate) loader_options: LoaderOptions,
     pub(crate) available: Option<Available>,
-    pub(crate) jxl_filter: bool,
+    pub(crate) jxl_filter: JxlFilterPolicy,
 }
 
 /// Internal document implementation selected when opening a file.

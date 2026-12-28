@@ -107,7 +107,7 @@ impl GlyphProgram for NoGlyphs {
     }
 }
 
-impl Interpreter<'_> {
+impl Interpreter<'_, '_> {
     /// Returns the glyph program of a Type 3 font.
     pub(super) fn program(&self, font: &Arc<PdfFont>) -> Arc<Type3Program> {
         let own = font.type3().and_then(|type3| type3.resources.as_ref());

@@ -2,6 +2,7 @@
 //!
 //! Loading only reads headers. [`PdfImage`] decodes the samples when something draws them.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -422,7 +423,7 @@ fn open_picture(
     space: Option<ColorSpace>,
     role: Role,
 ) -> Result<Opened, ResourceError> {
-    let data = picture_bytes(scope.file(), stream);
+    let data = picture_bytes_cow(scope.file(), stream);
     let is_jxl_filter = filter.name == "JXLDecode";
     if is_jxl_filter {
         let policy = scope.loader().jxl_filter();
@@ -503,8 +504,22 @@ fn open_picture(
     })
 }
 
-/// Returns the JPEG or JPEG 2000 file inside a stream, without junk in front of it.
-fn picture_bytes(file: &File, stream: &Stream) -> Vec<u8> {
+/// Returns the JPEG, JPEG 2000, or JPEG XL bytes inside a stream without junk in front, borrowing
+/// directly from the file buffer when unencrypted with a single image filter.
+fn picture_bytes_cow<'a>(file: &File, stream: &'a Stream) -> Cow<'a, [u8]> {
+    if stream.data.crypt().is_none() {
+        let filters = file.stream_filters(stream);
+        if filters.len() == 1 && filters[0].is_image() {
+            let raw = stream.data.stored();
+            if image::detect(raw).is_none() {
+                let head = &raw[..raw.len().min(MAX_JUNK)];
+                if let Some(start) = head.windows(3).position(|bytes| bytes == b"\xff\xd8\xff") {
+                    return Cow::Borrowed(&raw[start..]);
+                }
+            }
+            return Cow::Borrowed(raw);
+        }
+    }
     let mut data = file.stream_bytes(stream).data;
     if image::detect(&data).is_none() {
         let head = &data[..data.len().min(MAX_JUNK)];
@@ -513,7 +528,7 @@ fn picture_bytes(file: &File, stream: &Stream) -> Vec<u8> {
             data.drain(..start);
         }
     }
-    data
+    Cow::Owned(data)
 }
 
 fn decode_picture(
@@ -741,7 +756,7 @@ impl PdfImage {
                 color_transform: *color_transform,
                 ..DecodeOptions::default()
             };
-            let data = picture_bytes(&self.file, &self.stream);
+            let data = picture_bytes_cow(&self.file, &self.stream);
             let image = if *format == ImageFormat::JpegXl {
                 decode_jxl_pdf_stream_with_options(&data, JxlFilterPolicy::Enabled, &options)
                     .map_err(|err| match err {
@@ -911,6 +926,127 @@ impl PdfImage {
         if is_ready {
             samples.data.truncate(count);
             return Ok(raster(RasterSamples::Eight(samples.data)));
+        }
+
+        // Fast path for 1-bit gray/stencil images at full resolution: 256-entry 8-pixel LUT.
+        if factor == 1
+            && samples.bits == 1
+            && !has_alpha
+            && colors == 1
+            && samples.per_pixel == 1
+            && !is_wide
+        {
+            let map = self.maps[0];
+            let map_bit = |sample: f32| -> u8 {
+                let value = map[0] + (map[1] - map[0]) * sample;
+                if self.is_indexed {
+                    value.round().min(255.0) as u8
+                } else {
+                    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+                }
+            };
+            let vals = [map_bit(0.0), map_bit(1.0)];
+            let mut lut = [[0_u8; 8]; 256];
+            for (byte, entry) in lut.iter_mut().enumerate() {
+                for bit in 0..8 {
+                    entry[bit] = vals[(byte >> (7 - bit)) & 1];
+                }
+            }
+            let blank_byte = (self.fill.first().copied().unwrap_or(0.0) * 255.0).round() as u8;
+            let row_pixels = samples.width as usize;
+            let mut out = Vec::with_capacity(count);
+            for y in 0..samples.height {
+                cancel.check()?;
+                let src = samples.row(y);
+                let full_bytes = (row_pixels / 8).min(src.len());
+                for &byte in &src[..full_bytes] {
+                    out.extend_from_slice(&lut[usize::from(byte)]);
+                }
+                let mut written = full_bytes * 8;
+                if written < row_pixels && full_bytes < src.len() {
+                    let rem = row_pixels - written;
+                    out.extend_from_slice(&lut[usize::from(src[full_bytes])][..rem]);
+                    written = row_pixels;
+                }
+                if written < row_pixels {
+                    out.resize(out.len() + (row_pixels - written), blank_byte);
+                }
+            }
+            return Ok(raster(RasterSamples::Eight(out)));
+        }
+
+        // Fast path for downsampled 8-bit plain opaque images: direct u32 box accumulation.
+        if factor > 1
+            && samples.bits == 8
+            && !has_alpha
+            && colors > 0
+            && samples.per_pixel == colors
+            && self.is_plain(8)
+        {
+            let factor_usize = factor as usize;
+            let src_width = samples.width as usize;
+            let dst_width = width as usize;
+            let blank_bytes: Vec<u8> = self
+                .fill
+                .iter()
+                .map(|part| (part * 255.0).round() as u8)
+                .collect();
+            let mut sums = vec![0_u32; dst_width * colors];
+            let mut out = Vec::with_capacity(count);
+            let mut rows = 0_u32;
+            let full_block_pixels = factor * factor;
+            let full_block_shift = full_block_pixels
+                .is_power_of_two()
+                .then(|| (full_block_pixels / 2, full_block_pixels.trailing_zeros()));
+            for y in 0..samples.height {
+                cancel.check()?;
+                rows += 1;
+                let src = samples.row(y);
+                let avail_pixels = (src.len() / colors).min(src_width);
+                let avail_bytes = avail_pixels * colors;
+                let block_bytes = factor_usize * colors;
+                for (cell_sums, block) in sums
+                    .chunks_exact_mut(colors)
+                    .zip(src[..avail_bytes].chunks(block_bytes))
+                {
+                    for pixel in block.chunks_exact(colors) {
+                        for (sum, &sample) in cell_sums.iter_mut().zip(pixel) {
+                            *sum += u32::from(sample);
+                        }
+                    }
+                }
+                if avail_pixels < src_width {
+                    for x in avail_pixels..src_width {
+                        let cell = x / factor_usize;
+                        let cell_sums = &mut sums[cell * colors..(cell + 1) * colors];
+                        for (sum, &fill_sample) in cell_sums.iter_mut().zip(&blank_bytes) {
+                            *sum += u32::from(fill_sample);
+                        }
+                    }
+                }
+                if (y + 1) % factor == 0 || y + 1 == samples.height {
+                    for (cell, cell_sums) in sums.chunks_exact_mut(colors).enumerate() {
+                        let columns = factor_usize.min(src_width - cell * factor_usize) as u32;
+                        let pixels = rows * columns;
+                        if let Some((half, shift)) = full_block_shift
+                            && pixels == full_block_pixels
+                        {
+                            for sum in cell_sums.iter_mut() {
+                                out.push(((*sum + half) >> shift) as u8);
+                                *sum = 0;
+                            }
+                        } else {
+                            let half = pixels / 2;
+                            for sum in cell_sums.iter_mut() {
+                                out.push(((*sum + half) / pixels) as u8);
+                                *sum = 0;
+                            }
+                        }
+                    }
+                    rows = 0;
+                }
+            }
+            return Ok(raster(RasterSamples::Eight(out)));
         }
 
         let full = if is_wide { u16::MAX } else { 255 };

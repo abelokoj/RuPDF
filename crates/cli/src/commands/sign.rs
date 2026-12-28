@@ -938,7 +938,10 @@ fn run_clear(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "signing inputs, CLI flags, and output channels"
+)]
 fn run_sign_with_signer(
     file: &File,
     input_path: &str,

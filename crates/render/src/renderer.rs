@@ -1,7 +1,7 @@
 //! Draws display lists into pixmaps: whole, in bands, or in tiles on several threads.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rupdf_color::ColorParams;
@@ -70,6 +70,15 @@ impl Renderer {
     pub fn new(options: RenderOptions) -> Self {
         Self {
             shared: Arc::new(Shared::new(options)),
+        }
+    }
+
+    /// Creates a renderer with new options that shares this renderer's cache of glyphs, images,
+    /// and patterns.
+    #[must_use]
+    pub fn with_options_sharing_cache(&self, options: RenderOptions) -> Self {
+        Self {
+            shared: Arc::new(Shared::with_cache(options, Arc::clone(&self.shared.cache))),
         }
     }
 
@@ -160,7 +169,13 @@ impl Renderer {
         match self.options().splitting {
             Splitting::Whole => None,
             Splitting::Tiles(side) => Some(side.max(MIN_TILE_SIDE)),
-            Splitting::Automatic => Some(TILE_SIDE),
+            Splitting::Automatic => {
+                if rayon::current_num_threads() <= 1 {
+                    None
+                } else {
+                    Some(TILE_SIDE)
+                }
+            }
         }
     }
 
@@ -191,12 +206,14 @@ impl Renderer {
         tiles.par_iter().try_for_each(|tile| {
             let part = self.draw_tile(page, *tile, &inks)?;
             out.lock()
-                .unwrap_or_else(PoisonError::into_inner)
+                .expect("rendered output pixmap lock poisoned")
                 .copy_from(&part)?;
             self.advance(counter);
             Ok::<(), RenderError>(())
         })?;
-        Ok(out.into_inner().unwrap_or_else(PoisonError::into_inner))
+        Ok(out
+            .into_inner()
+            .expect("rendered output pixmap lock poisoned"))
     }
 
     fn advance(&self, counter: &Counter) {
@@ -234,8 +251,8 @@ impl Renderer {
     ) -> Result<Pixmap, RenderError> {
         let options = self.options();
         let format = inks.format(options.alpha, options.depth);
-        let mut pixmap = Pixmap::new(area, format, options.limits.max_bitmap)?;
-        pixmap.clear(options.background);
+        let pixmap =
+            Pixmap::new_cleared(area, format, options.background, options.limits.max_bitmap)?;
         let layer = Layer::page(pixmap, Arc::clone(inks));
         let mut device = RasterDevice::with_layer(Arc::clone(&self.shared), layer);
         // Thin lines and images can reach a little past the bounds of their events.

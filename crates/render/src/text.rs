@@ -13,14 +13,14 @@ use rupdf_font::{BitmapPixels, ColorGlyph, Font, GlyphBitmap, GlyphId, PaintNode
 
 use crate::Depth;
 use crate::cache::{FontKey, GlyphKey, GlyphMask};
-use crate::clip::Placed;
+use crate::clip::{Placed, Source as ClipSource};
 use crate::color_glyph::{GlyphPainter, bitmap_image, paint_bounds};
 use crate::coverage::Coverage;
 use crate::device::{RasterDevice, Shared};
 use crate::error::device_error;
 use crate::geom::{Affine, pixel_bounds};
 use crate::inks::Solid;
-use crate::layer::{Layer, MaskSource};
+use crate::layer::{Layer, MaskSource, Mixing};
 use crate::sample::Sample;
 use crate::stroke::stroke_path;
 
@@ -74,9 +74,9 @@ impl Source<'_> {
         }
     }
 
-    fn look(&self, shared: &Shared, glyphs: Glyphs) -> Look {
+    fn look(&self, shared: &Shared, glyphs: Glyphs, has_color: bool) -> Look {
         match self.font {
-            TextFont::Font(font) if glyphs == Glyphs::All || !may_have_color(font) => Look::Outline,
+            TextFont::Font(_) if glyphs == Glyphs::All || !has_color => Look::Outline,
             TextFont::Font(font) => match font.color_glyph(self.id) {
                 None => Look::Outline,
                 Some(ColorGlyph::Paint(nodes)) => Look::Layers(nodes),
@@ -182,28 +182,169 @@ impl RasterDevice {
         paint: &Paint,
         solid: Option<&Solid>,
     ) -> Result<(), DeviceError> {
+        let (ta, tb, tc, td, te, tf) = (
+            f64::from(transform.a),
+            f64::from(transform.b),
+            f64::from(transform.c),
+            f64::from(transform.d),
+            f64::from(transform.e),
+            f64::from(transform.f),
+        );
+        let mode = self.shared.options.text_anti_aliasing;
+        let nesting = self.programs.len();
         for span in &text.spans {
-            if solid.is_none()
-                && matches!(&span.font, TextFont::Font(font) if !may_have_color(font))
-            {
+            let has_color = match &span.font {
+                TextFont::Font(font) => may_have_color(font),
+                TextFont::Program(_) => true,
+            };
+            if solid.is_none() && !has_color {
                 continue;
             }
+            let linear = span.matrix.concat(transform);
+            let matrix_bits = [linear.a, linear.b, linear.c, linear.d].map(f32::to_bits);
+            let font_key = match &span.font {
+                TextFont::Font(font) => FontKey::Font(font.id()),
+                TextFont::Program(program) => FontKey::Program(Source::address(program)),
+            };
+            let font_bbox_px = match &span.font {
+                TextFont::Font(font) if !has_color => {
+                    let linear_only = Matrix {
+                        e: 0.0,
+                        f: 0.0,
+                        ..linear
+                    };
+                    // Union stated bbox with a generous [-1, -1, 2, 2] em envelope so tight or
+                    // inaccurate font bboxes and synthetic bold/slant overhangs never clip.
+                    let safe = font.bbox().enclose(Rect::new(-1.0, -1.0, 2.0, 2.0));
+                    let rel = linear_only.transform_rect(safe).inset(-2.0, -2.0);
+                    (rel.is_valid()
+                        && rel.x0.is_finite()
+                        && rel.y0.is_finite()
+                        && rel.x1.is_finite()
+                        && rel.y1.is_finite())
+                    .then_some(rel)
+                }
+                _ => None,
+            };
+            let clip = self.clip.area;
+            let (clip_x0, clip_y0, clip_x1, clip_y1) = (
+                clip.x0 as f32,
+                clip.y0 as f32,
+                clip.x1 as f32,
+                clip.y1 as f32,
+            );
+            let is_plain_outline = matches!(&span.font, TextFont::Font(_)) && !has_color;
+
             for glyph in &span.glyphs {
                 let Some(id) = glyph.id else {
                     continue;
                 };
+                let (ox, oy) = (f64::from(glyph.origin.x), f64::from(glyph.origin.y));
+                let e = (ox * ta + oy * tc + te) as f32;
+                let f = (ox * tb + oy * td + tf) as f32;
+                if let Some(bbox) = font_bbox_px
+                    && (e + bbox.x1 <= clip_x0
+                        || e + bbox.x0 >= clip_x1
+                        || f + bbox.y1 <= clip_y0
+                        || f + bbox.y0 >= clip_y1)
+                {
+                    continue;
+                }
+                let matrix = Matrix { e, f, ..linear };
                 let source = Source {
                     font: &span.font,
                     id,
                 };
-                let matrix = span.glyph_matrix(glyph).concat(transform);
-                match source.look(&self.shared, Glyphs::Plain) {
+                if is_plain_outline {
+                    let Some(solid) = solid else {
+                        continue;
+                    };
+                    let Some((near, phase, (dx, dy))) = split_position(matrix) else {
+                        continue;
+                    };
+                    let key = GlyphKey {
+                        font: font_key,
+                        glyph: id.0,
+                        matrix: matrix_bits,
+                        phase,
+                        mode,
+                        nesting,
+                    };
+                    if let Some(mask) = self.glyph_l1.get(&key) {
+                        let placed = Placed {
+                            coverage: &mask.coverage,
+                            dx,
+                            dy,
+                        };
+                        let area = mask.coverage.area().translate(dx, dy);
+                        let mixing = Mixing {
+                            mode: BlendMode::Normal,
+                            written: solid.written,
+                        };
+                        self.brush.paint(
+                            &mut self.layer,
+                            &self.clip,
+                            Some(placed),
+                            area,
+                            &mut ClipSource::Solid(solid),
+                            mixing,
+                        );
+                        continue;
+                    }
+                    if let Some((mask, dx, dy)) =
+                        self.glyph_mask_miss(source, &Look::Outline, matrix, near, key, (dx, dy))?
+                    {
+                        let placed = Placed {
+                            coverage: &mask.coverage,
+                            dx,
+                            dy,
+                        };
+                        let area = mask.coverage.area().translate(dx, dy);
+                        self.paint_solid(solid, Some(placed), area);
+                    }
+                    continue;
+                }
+                match source.look(&self.shared, Glyphs::Plain, has_color) {
                     Look::Nothing => {}
                     look @ (Look::Outline | Look::Shape(_)) => {
                         let Some(solid) = solid else {
                             continue;
                         };
-                        if let Some((mask, dx, dy)) = self.glyph_mask(source, &look, matrix)? {
+                        let Some((near, phase, (dx, dy))) = split_position(matrix) else {
+                            continue;
+                        };
+                        let key = GlyphKey {
+                            font: font_key,
+                            glyph: id.0,
+                            matrix: matrix_bits,
+                            phase,
+                            mode,
+                            nesting,
+                        };
+                        if let Some(mask) = self.glyph_l1.get(&key) {
+                            let placed = Placed {
+                                coverage: &mask.coverage,
+                                dx,
+                                dy,
+                            };
+                            let area = mask.coverage.area().translate(dx, dy);
+                            let mixing = Mixing {
+                                mode: BlendMode::Normal,
+                                written: solid.written,
+                            };
+                            self.brush.paint(
+                                &mut self.layer,
+                                &self.clip,
+                                Some(placed),
+                                area,
+                                &mut ClipSource::Solid(solid),
+                                mixing,
+                            );
+                            continue;
+                        }
+                        if let Some((mask, dx, dy)) =
+                            self.glyph_mask_miss(source, &look, matrix, near, key, (dx, dy))?
+                        {
                             let placed = Placed {
                                 coverage: &mask.coverage,
                                 dx,
@@ -214,7 +355,7 @@ impl RasterDevice {
                         }
                     }
                     Look::Colored(list) => {
-                        let key = (source.key(), id.0);
+                        let key = (font_key, id.0);
                         if self.enter_program(key) {
                             let result = self.draw_list(&list, matrix, paint.alpha);
                             self.programs.pop();
@@ -223,7 +364,7 @@ impl RasterDevice {
                     }
                     Look::Layers(nodes) => self.layered_glyph(&nodes, matrix, paint)?,
                     Look::Bitmap(bitmap) => {
-                        let FontKey::Font(font) = source.key() else {
+                        let FontKey::Font(font) = font_key else {
                             continue;
                         };
                         let bounds = bitmap.bounds;
@@ -270,39 +411,23 @@ impl RasterDevice {
         true
     }
 
-    /// The coverage of one glyph, and how far to move it.
-    fn glyph_mask(
-        &self,
+    /// Resolves an L1 glyph cache miss via the shared L2 cache or fresh rasterization.
+    fn glyph_mask_miss(
+        &mut self,
         source: Source<'_>,
         look: &Look,
         matrix: Matrix,
+        near: Matrix,
+        key: GlyphKey,
+        (dx, dy): (i32, i32),
     ) -> Result<Option<(Arc<GlyphMask>, i32, i32)>, DeviceError> {
-        let Some((near, phase, (dx, dy))) = split_position(matrix) else {
-            return Ok(None);
-        };
-        let mode = self.shared.options.text_anti_aliasing;
-        let key = GlyphKey {
-            font: source.key(),
-            glyph: source.id.0,
-            matrix: [near.a, near.b, near.c, near.d].map(f32::to_bits),
-            phase,
-            mode,
-            nesting: self.programs.len(),
-        };
         if let Some(mask) = self.shared.cache.glyphs.get(&key) {
+            self.glyph_l1.insert(key, Arc::clone(&mask));
             return Ok(Some((mask, dx, dy)));
         }
         let owner = match source.font {
             TextFont::Font(_) => None,
             TextFont::Program(program) => Some(Arc::clone(program)),
-        };
-        let keep = |coverage: Coverage| {
-            let cost = coverage.bytes() + size_of::<GlyphKey>();
-            let mask = Arc::new(GlyphMask {
-                coverage,
-                _owner: owner.clone(),
-            });
-            self.shared.cache.glyphs.insert(key.clone(), mask, cost)
         };
         let once = |coverage: Coverage| {
             let mask = GlyphMask {
@@ -318,7 +443,14 @@ impl RasterDevice {
                 };
                 if let Some(area) = cached_area(outline.control_bounds(), near) {
                     let coverage = self.outline_mask(&outline, near, area)?;
-                    return Ok(Some((keep(coverage), dx, dy)));
+                    let cost = coverage.bytes() + size_of::<GlyphKey>();
+                    let mask = Arc::new(GlyphMask {
+                        coverage,
+                        _owner: owner,
+                    });
+                    let mask = self.shared.cache.glyphs.insert(key, mask, cost);
+                    self.glyph_l1.insert(key, Arc::clone(&mask));
+                    return Ok(Some((mask, dx, dy)));
                 }
                 self.outline_mask(&outline, matrix, self.clip.area)
                     .map(once)
@@ -334,7 +466,14 @@ impl RasterDevice {
                             _owner: None,
                         })
                     } else {
-                        keep(coverage)
+                        let cost = coverage.bytes() + size_of::<GlyphKey>();
+                        let mask = Arc::new(GlyphMask {
+                            coverage,
+                            _owner: owner,
+                        });
+                        let mask = self.shared.cache.glyphs.insert(key, mask, cost);
+                        self.glyph_l1.insert(key, Arc::clone(&mask));
+                        mask
                     };
                     return Ok(Some((mask, dx, dy)));
                 }
@@ -346,14 +485,15 @@ impl RasterDevice {
     }
 
     fn outline_mask(
-        &self,
+        &mut self,
         outline: &Path,
         matrix: Matrix,
         area: IntRect,
     ) -> Result<Coverage, DeviceError> {
-        let mut rasterizer = self.rasterizer(area, self.shared.options.text_anti_aliasing);
+        let mode = self.shared.options.text_anti_aliasing;
+        let mut rasterizer = self.rasterizer_reusing(area, mode);
         rasterizer.path(outline, &Affine::from(matrix));
-        rasterizer.finish(FillRule::NonZero)
+        self.finish_rasterizer(rasterizer, FillRule::NonZero)
     }
 
     /// Draws a glyph program and keeps only where it paints.
@@ -387,7 +527,7 @@ impl RasterDevice {
 
     /// The union of all glyphs, or of their strokes.
     pub(crate) fn text_shape(
-        &self,
+        &mut self,
         text: &Text,
         transform: Matrix,
         style: Option<&StrokeStyle>,
@@ -395,6 +535,7 @@ impl RasterDevice {
     ) -> Result<Coverage, DeviceError> {
         let matrix = Affine::from(transform);
         let mode = self.shared.options.text_anti_aliasing;
+        let settings = self.stroke_settings();
         let mut union: Option<Coverage> = None;
         let mut add = |coverage: Coverage| {
             if !coverage.area().is_empty() {
@@ -405,8 +546,12 @@ impl RasterDevice {
             }
         };
         for span in &text.spans {
+            let has_color = match &span.font {
+                TextFont::Font(font) => glyphs != Glyphs::All && may_have_color(font),
+                TextFont::Program(_) => true,
+            };
             // Outlines of one font turn the same way, so they can share a rasterizer.
-            let mut outlines = self.rasterizer(self.clip.area, mode);
+            let mut outlines = self.rasterizer_reusing(self.clip.area, mode);
             for glyph in &span.glyphs {
                 let Some(id) = glyph.id else {
                     continue;
@@ -416,7 +561,7 @@ impl RasterDevice {
                     id,
                 };
                 let own = span.glyph_matrix(glyph);
-                match (source.look(&self.shared, glyphs), source.font) {
+                match (source.look(&self.shared, glyphs, has_color), source.font) {
                     (Look::Outline, TextFont::Font(font)) => {
                         let Some(outline) = font.outline(id) else {
                             continue;
@@ -427,7 +572,7 @@ impl RasterDevice {
                                 &outline.transformed(own),
                                 style,
                                 &matrix,
-                                self.stroke_settings(),
+                                settings,
                             ),
                             None => outlines.path(&outline, &Affine::from(own).then(&matrix)),
                         }
@@ -440,7 +585,8 @@ impl RasterDevice {
                     _ => {}
                 }
             }
-            add(outlines.finish(FillRule::NonZero)?);
+            let span_coverage = self.finish_rasterizer(outlines, FillRule::NonZero)?;
+            add(span_coverage);
         }
         Ok(union.unwrap_or_default())
     }

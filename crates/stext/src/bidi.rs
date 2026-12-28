@@ -26,6 +26,9 @@ pub(crate) struct Levels {
 ///
 /// Returns `None` when everything reads from left to right.
 pub(crate) fn levels(visual: &[char]) -> Option<Levels> {
+    if !visual.iter().any(|&c| is_rtl(c)) {
+        return None;
+    }
     let mut directions: Vec<Direction> = visual.iter().map(|c| direction(*c)).collect();
     let right = directions
         .iter()

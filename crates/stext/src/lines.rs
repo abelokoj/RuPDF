@@ -55,6 +55,15 @@ impl Cluster {
     }
 }
 
+/// Reusable scratch buffers for line tracking and measurement.
+#[derive(Default)]
+struct LineScratch {
+    gaps: Vec<f32>,
+    sizes: Vec<f32>,
+    baselines: Vec<f32>,
+    cluster_spans: Vec<Range<usize>>,
+}
+
 /// Groups characters, given in painting order, into lines.
 pub(crate) fn build(
     chars: &[RawChar],
@@ -62,12 +71,20 @@ pub(crate) fn build(
     cancel: &CancelToken,
 ) -> Result<Vec<RawLine>, Cancelled> {
     let mut lines = Vec::new();
+    let mut scratch = LineScratch::default();
     for direction in split_directions(chars, rules) {
         cancel.check()?;
         for row in split_rows(direction.runs, direction.is_vertical, &rules.options.tuning) {
             cancel.check()?;
             for layer in split_layers(row, &rules.options.tuning) {
-                add_lines(chars, &layer, &direction.frame, rules, &mut lines);
+                add_lines(
+                    chars,
+                    &layer,
+                    &direction.frame,
+                    rules,
+                    &mut scratch,
+                    &mut lines,
+                );
             }
         }
     }
@@ -296,6 +313,7 @@ fn add_lines(
     layer: &[Run],
     frame: &Frame,
     rules: LineRules<'_>,
+    scratch: &mut LineScratch,
     lines: &mut Vec<RawLine>,
 ) {
     let tuning = &rules.options.tuning;
@@ -325,7 +343,7 @@ fn add_lines(
     // End of the last cluster that is not a space.
     let mut end: Option<(f32, f32)> = None;
     let mut finish = |piece: &mut Vec<Cluster>| {
-        lines.extend(make_line(chars, piece, *frame, node, rules));
+        lines.extend(make_line(chars, piece, *frame, node, rules, scratch));
         piece.clear();
     };
     for cluster in clusters {
@@ -370,21 +388,22 @@ fn add_lines(
 }
 
 /// Returns the letter spacing of a line, in em: the gap that most neighboring letters have.
-fn tracking(clusters: &[Cluster], tuning: &Tuning) -> f32 {
-    let mut gaps: Vec<f32> = clusters
-        .windows(2)
-        .filter_map(|pair| match pair {
-            [a, b] if !a.is_space() && !b.is_space() => Some((b.u0 - a.u1) / a.size.min(b.size)),
-            _ => None,
-        })
-        .collect();
+fn tracking(clusters: &[Cluster], tuning: &Tuning, gaps: &mut Vec<f32>) -> f32 {
+    gaps.clear();
+    for pair in clusters.windows(2) {
+        if let [a, b] = pair
+            && !a.is_space()
+            && !b.is_space()
+        {
+            gaps.push((b.u0 - a.u1) / a.size.min(b.size));
+        }
+    }
     if gaps.len() < tuning.tracking_samples {
         return 0.0;
     }
-    gaps.sort_by(f32::total_cmp);
-    // The lower quartile, because the gaps between words are larger.
-    gaps.get(gaps.len() / 4)
-        .map_or(0.0, |gap| gap.clamp(0.0, tuning.max_tracking))
+    let kth = gaps.len() / 4;
+    let (_, quartile, _) = gaps.select_nth_unstable_by(kth, f32::total_cmp);
+    quartile.clamp(0.0, tuning.max_tracking)
 }
 
 /// Makes a line of clusters sorted by position, or `None` if there are none.
@@ -394,48 +413,69 @@ fn make_line(
     frame: Frame,
     node: u32,
     rules: LineRules<'_>,
+    scratch: &mut LineScratch,
 ) -> Option<RawLine> {
     let tuning = &rules.options.tuning;
     let first = chars.get(clusters.first()?.chars.start)?;
     let is_vertical = first.is_vertical;
-    let spacing = tracking(clusters, tuning);
-    // Characters of each cluster in visual order, with the added spaces.
-    let mut visual: Vec<Vec<RawChar>> = Vec::with_capacity(clusters.len());
+    let spacing = tracking(clusters, tuning, &mut scratch.gaps);
+    let needs_bidi = !is_vertical
+        && clusters.iter().any(|c| {
+            is_rtl(c.first)
+                || chars
+                    .get(c.chars.start)
+                    .is_some_and(|raw| raw.ch.bidi_level > 0)
+        });
+    let mut line_chars: Vec<RawChar> = Vec::with_capacity(clusters.len());
+    scratch.cluster_spans.clear();
     let mut previous: Option<&Cluster> = None;
+    let mut u0 = f32::INFINITY;
+    let mut u1 = f32::NEG_INFINITY;
     for cluster in clusters {
+        u0 = u0.min(cluster.u0);
+        u1 = u1.max(cluster.u1);
         if let Some(before) = previous.filter(|_| !rules.options.inhibit_spaces)
             && is_gap(before, cluster, spacing, tuning)
+            && let Some(raw) = chars.get(before.chars.end - 1)
         {
-            visual.extend(
-                chars
-                    .get(before.chars.end - 1)
-                    .map(|raw| vec![space_after(raw, before.u1, cluster.u0, frame)]),
-            );
+            let start = line_chars.len();
+            line_chars.push(space_after(raw, before.u1, cluster.u0, frame));
+            if needs_bidi {
+                scratch.cluster_spans.push(start..start + 1);
+            }
         }
-        visual.push(chars.get(cluster.chars.clone())?.to_vec());
+        let slice = chars.get(cluster.chars.clone())?;
+        let start = line_chars.len();
+        line_chars.extend_from_slice(slice);
+        if needs_bidi {
+            scratch.cluster_spans.push(start..line_chars.len());
+        }
         previous = Some(cluster);
     }
-    let mut is_line_rtl = false;
-    if !is_vertical {
-        is_line_rtl = put_in_reading_order(&mut visual);
-    }
+    let is_line_rtl = if needs_bidi {
+        put_in_reading_order(&mut line_chars, &scratch.cluster_spans)
+    } else {
+        false
+    };
     let mut line = RawLine {
         frame,
         is_vertical,
-        u0: clusters.iter().map(|c| c.u0).fold(f32::INFINITY, f32::min),
-        u1: clusters
-            .iter()
-            .map(|c| c.u1)
-            .fold(f32::NEG_INFINITY, f32::max),
+        u0,
+        u1,
         v: 0.0,
         size: 0.0,
         bbox: Rect::INVALID,
         is_rtl: is_line_rtl,
         node,
         seq: 0,
-        chars: visual.into_iter().flatten().collect(),
+        chars: line_chars,
     };
-    measure(&mut line, tuning);
+    measure_with_scratch(
+        &mut line,
+        tuning,
+        &mut scratch.sizes,
+        &mut scratch.baselines,
+    );
     Some(line)
 }
 
@@ -478,23 +518,27 @@ pub(crate) fn space_between(left: &RawLine, right: &RawLine) -> Option<RawChar> 
 }
 
 /// Sorts clusters from visual to reading order; returns `true` for a right-to-left line.
-fn put_in_reading_order(visual: &mut Vec<Vec<RawChar>>) -> bool {
-    let firsts: Vec<char> = visual
+fn put_in_reading_order(line_chars: &mut Vec<RawChar>, spans: &[Range<usize>]) -> bool {
+    let firsts: Vec<char> = spans
         .iter()
-        .map(|cluster| cluster.first().map_or(' ', |raw| raw.ch.c))
+        .map(|span| line_chars.get(span.start).map_or(' ', |raw| raw.ch.c))
         .collect();
-    let given: Vec<u8> = visual
+    let given: Vec<u8> = spans
         .iter()
-        .map(|cluster| cluster.first().map_or(0, |raw| raw.ch.bidi_level))
+        .map(|span| {
+            line_chars
+                .get(span.start)
+                .map_or(0, |raw| raw.ch.bidi_level)
+        })
         .collect();
     let (levels, is_rtl) = if given.iter().any(|level| *level > 0) {
         // The document says how the text was laid out. Spaces added in between take the lower
         // level of their neighbors.
         let mut levels = given;
         for index in 1..levels.len().saturating_sub(1) {
-            let is_added = visual
+            let is_added = spans
                 .get(index)
-                .and_then(|cluster| cluster.first())
+                .and_then(|span| line_chars.get(span.start))
                 .is_some_and(|raw| raw.ch.style.contains(Style::SYNTHETIC));
             if is_added {
                 levels[index] = levels[index - 1].min(levels[index + 1]);
@@ -509,17 +553,20 @@ fn put_in_reading_order(visual: &mut Vec<Vec<RawChar>>) -> bool {
         }
     };
     // Reversing nested sequences twice restores them, so the reordering is its own inverse.
-    let mut sorted = Vec::with_capacity(visual.len());
+    let mut sorted = Vec::with_capacity(line_chars.len());
     for index in visual_order(&levels) {
-        let Some(cluster) = visual.get_mut(index) else {
+        let Some(span) = spans.get(index) else {
             continue;
         };
-        for raw in cluster.iter_mut() {
-            raw.ch.bidi_level = levels[index];
+        let level = levels[index];
+        if let Some(slice) = line_chars.get(span.clone()) {
+            for &(mut raw) in slice {
+                raw.ch.bidi_level = level;
+                sorted.push(raw);
+            }
         }
-        sorted.push(std::mem::take(cluster));
     }
-    *visual = sorted;
+    *line_chars = sorted;
     is_rtl
 }
 
@@ -542,26 +589,44 @@ pub(crate) fn part_of(line: &RawLine, chars: &[RawChar], tuning: &Tuning) -> Opt
 
 /// Fills in the size, baseline, box, and order of a line, and marks superscripts and subscripts.
 pub(crate) fn measure(line: &mut RawLine, tuning: &Tuning) {
-    let mut sizes: Vec<f32> = line
-        .chars
-        .iter()
-        .filter(|raw| !raw.ch.c.is_whitespace())
-        .map(|raw| raw.ch.size)
-        .collect();
-    sizes.sort_by(f32::total_cmp);
-    line.size = sizes.get(sizes.len() / 2).copied().unwrap_or_default();
+    let mut sizes = Vec::new();
+    let mut baselines = Vec::new();
+    measure_with_scratch(line, tuning, &mut sizes, &mut baselines);
+}
+
+fn measure_with_scratch(
+    line: &mut RawLine,
+    tuning: &Tuning,
+    sizes: &mut Vec<f32>,
+    baselines: &mut Vec<f32>,
+) {
+    sizes.clear();
+    sizes.extend(
+        line.chars
+            .iter()
+            .filter(|raw| !raw.ch.c.is_whitespace())
+            .map(|raw| raw.ch.size),
+    );
+    line.size = if sizes.is_empty() {
+        0.0
+    } else {
+        let kth = sizes.len() / 2;
+        *sizes.select_nth_unstable_by(kth, f32::total_cmp).1
+    };
     let frame = line.frame;
-    let mut baselines: Vec<f32> = line
-        .chars
-        .iter()
-        .filter(|raw| raw.ch.size >= 0.9 * line.size)
-        .map(|raw| frame.v(raw.pen))
-        .collect();
-    baselines.sort_by(f32::total_cmp);
-    line.v = baselines
-        .get(baselines.len() / 2)
-        .copied()
-        .unwrap_or_default();
+    baselines.clear();
+    baselines.extend(
+        line.chars
+            .iter()
+            .filter(|raw| raw.ch.size >= 0.9 * line.size)
+            .map(|raw| frame.v(raw.pen)),
+    );
+    line.v = if baselines.is_empty() {
+        0.0
+    } else {
+        let kth = baselines.len() / 2;
+        *baselines.select_nth_unstable_by(kth, f32::total_cmp).1
+    };
     line.seq = line.chars.iter().map(|raw| raw.seq).min().unwrap_or(0);
     line.bbox = line.chars.iter().fold(Rect::INVALID, |area, raw| {
         area.enclose(raw.ch.quad.bounds())

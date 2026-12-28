@@ -4584,7 +4584,10 @@ fn resolve_sheet_size_for_grid(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal layout helper computes placement matrix from source size, target rect, scale, anchor, and offsets"
+)]
 fn place_in_rect(
     src_w: f32,
     src_h: f32,
@@ -4619,7 +4622,10 @@ fn place_in_rect(
     Matrix::scale(sx, sy).concat(Matrix::translate(ax + offset_x, ay + offset_y))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal layout helper computes rotated placement matrix from form/page dimensions, scale, rotation, anchor, and offsets"
+)]
 fn place_rotated_in_page(
     form_w: f32,
     form_h: f32,

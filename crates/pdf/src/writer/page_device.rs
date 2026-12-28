@@ -2153,7 +2153,10 @@ enum TjItem {
     Adjust(f32),
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Type 3 glyph renderer threads target, shared stores, page/local resources, drawing, and glyph metrics"
+)]
 fn render_type3_drawing<T: Target + ?Sized>(
     target: &mut T,
     resources: &mut ResourceStore,

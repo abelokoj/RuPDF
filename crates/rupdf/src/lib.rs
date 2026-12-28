@@ -67,6 +67,7 @@ pub use rupdf_output::{
 pub use rupdf_pdf::PdfDocument;
 pub use rupdf_pdf::content::{PageChange, Presentation, Transition as PdfTransition};
 pub use rupdf_pdf::interactive::Annotation;
+pub use rupdf_pdf::resource::JxlFilterPolicy;
 pub use rupdf_pdf::syntax::{
     Access, CheckReport, Edit, File as PdfFile, History, ObjRef, Object as PdfObject, PdfVersion,
     Permissions, WriteOptions,

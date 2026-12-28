@@ -1,9 +1,11 @@
 //! Prints objects in PDF syntax.
 
+use std::collections::HashMap;
+
 use rupdf_core::number::format_real;
 
 use super::lexer::is_regular;
-use super::object::{Dict, Name, Object};
+use super::object::{Dict, Name, ObjRef, Object};
 use super::string::PdfString;
 
 /// Objects nested deeper than this print as null. Files cannot hold such objects anyway, because
@@ -31,29 +33,86 @@ impl Style {
     }
 }
 
+/// Appends a base-10 unsigned integer directly to `out` without heap allocation.
+pub(crate) fn push_u64(out: &mut Vec<u8>, mut value: u64) {
+    let mut buf = [0_u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[pos..]);
+}
+
+/// Appends a base-10 signed integer directly to `out` without heap allocation.
+pub(crate) fn push_i64(out: &mut Vec<u8>, value: i64) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    push_u64(out, value.unsigned_abs());
+}
+
 /// Appends `object` to `out`. A stream prints as its dictionary.
 pub(crate) fn write_object(out: &mut Vec<u8>, object: &Object, style: &Style) {
-    Printer::new(out, style).object(object, 0);
+    Printer::new(out, style, None).object(object, 0);
+}
+
+/// Appends `object` to `out`, remapping indirect references through `remap` without cloning.
+pub(crate) fn write_object_mapped(
+    out: &mut Vec<u8>,
+    object: &Object,
+    style: &Style,
+    remap: &HashMap<u32, ObjRef>,
+) {
+    Printer::new(out, style, Some(remap)).object(object, 0);
 }
 
 /// Appends `dict` to `out`.
 pub(crate) fn write_dict(out: &mut Vec<u8>, dict: &Dict, style: &Style) {
-    Printer::new(out, style).dict(dict, 0);
+    Printer::new(out, style, None).dict(dict, 0, None);
+}
+
+/// Appends `dict` to `out`, remapping references through `remap` and optionally overriding
+/// `/Length` with `override_length` without cloning the dictionary.
+pub(crate) fn write_dict_mapped(
+    out: &mut Vec<u8>,
+    dict: &Dict,
+    style: &Style,
+    remap: &HashMap<u32, ObjRef>,
+    override_length: Option<usize>,
+) {
+    Printer::new(out, style, Some(remap)).dict(dict, 0, override_length);
 }
 
 struct Printer<'a> {
     out: &'a mut Vec<u8>,
     style: &'a Style,
+    remap: Option<&'a HashMap<u32, ObjRef>>,
     line_start: usize,
 }
 
 impl<'a> Printer<'a> {
-    fn new(out: &'a mut Vec<u8>, style: &'a Style) -> Self {
+    fn new(
+        out: &'a mut Vec<u8>,
+        style: &'a Style,
+        remap: Option<&'a HashMap<u32, ObjRef>>,
+    ) -> Self {
         let line_start = out.len();
         Self {
             out,
             style,
+            remap,
             line_start,
+        }
+    }
+
+    fn separate_regular(&mut self) {
+        if self.out.last().copied().is_some_and(is_regular) {
+            self.out.push(b' ');
         }
     }
 
@@ -65,7 +124,10 @@ impl<'a> Printer<'a> {
             Object::Null => self.word("null"),
             Object::Bool(true) => self.word("true"),
             Object::Bool(false) => self.word("false"),
-            Object::Int(value) => self.word(&value.to_string()),
+            Object::Int(value) => {
+                self.separate_regular();
+                push_i64(self.out, *value);
+            }
             Object::Real(real) => match real.text() {
                 Some(text) => self.word(text),
                 None => {
@@ -79,19 +141,38 @@ impl<'a> Printer<'a> {
             Object::String(string) => self.string(string),
             Object::Name(name) => self.name(name),
             Object::Array(items) => self.array(items, depth + 1),
-            Object::Dict(dict) => self.dict(dict, depth + 1),
-            Object::Stream(stream) => self.dict(&stream.dict, depth + 1),
+            Object::Dict(dict) => self.dict(dict, depth + 1, None),
+            Object::Stream(stream) => {
+                if self.remap.is_some() {
+                    // Only top-level indirect objects are streams.
+                    self.word("null");
+                } else {
+                    self.dict(&stream.dict, depth + 1, None);
+                }
+            }
             Object::Reference(id) => {
-                self.word(&id.to_string());
+                let target = match self.remap {
+                    Some(map) => match map.get(&id.number) {
+                        Some(&mapped) => mapped,
+                        None => {
+                            self.word("null");
+                            return;
+                        }
+                    },
+                    None => *id,
+                };
+                self.separate_regular();
+                push_u64(self.out, u64::from(target.number));
+                self.out.push(b' ');
+                push_u64(self.out, u64::from(target.generation));
+                self.out.extend_from_slice(b" R");
             }
         }
     }
 
     /// Writes a token of regular characters, apart from the one before it.
     fn word(&mut self, word: &str) {
-        if self.out.last().copied().is_some_and(is_regular) {
-            self.out.push(b' ');
-        }
+        self.separate_regular();
         self.out.extend_from_slice(word.as_bytes());
     }
 
@@ -116,8 +197,9 @@ impl<'a> Printer<'a> {
         self.out.push(b']');
     }
 
-    fn dict(&mut self, dict: &Dict, depth: usize) {
+    fn dict(&mut self, dict: &Dict, depth: usize, override_length: Option<usize>) {
         self.out.extend_from_slice(b"<<");
+        let mut wrote_length = false;
         for (key, value) in dict.iter() {
             if self.style.pretty {
                 self.new_line(depth.max(1));
@@ -126,9 +208,26 @@ impl<'a> Printer<'a> {
             if self.style.pretty {
                 self.out.push(b' ');
             }
-            self.object(value, depth);
+            if let Some(len) = override_length
+                && *key == "Length"
+            {
+                self.separate_regular();
+                push_u64(self.out, len as u64);
+                wrote_length = true;
+            } else {
+                self.object(value, depth);
+            }
         }
-        if self.style.pretty && !dict.is_empty() {
+        if let Some(len) = override_length
+            && !wrote_length
+        {
+            if self.style.pretty {
+                self.new_line(depth.max(1));
+            }
+            self.out.extend_from_slice(b"/Length ");
+            push_u64(self.out, len as u64);
+        }
+        if self.style.pretty && (!dict.is_empty() || override_length.is_some()) {
             self.new_line(depth.max(1) - 1);
         }
         self.out.extend_from_slice(b">>");

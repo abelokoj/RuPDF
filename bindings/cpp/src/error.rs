@@ -474,7 +474,7 @@ pub(crate) unsafe fn raw_slice<'a, T>(
             "unaligned pointer argument: {param}"
         )));
     }
-    let Some(byte_len) = len.checked_mul(std::mem::size_of::<T>()) else {
+    let Some(byte_len) = len.checked_mul(size_of::<T>()) else {
         return Err(FfiError::invalid_arg(format!(
             "slice length overflow for argument: {param}"
         )));

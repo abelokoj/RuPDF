@@ -2300,7 +2300,10 @@ fn parse_biff_workbook(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "BIFF worksheet stream decoding state and resource limits"
+)]
 fn parse_biff_worksheet(
     stream: &[u8],
     start: usize,

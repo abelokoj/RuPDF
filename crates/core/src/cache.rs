@@ -1,6 +1,6 @@
 //! A shared cache of decoded resources with a byte limit.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Independent parts of the cache. More parts make it rarer that two threads want the same lock.
 const SHARDS: usize = 16;
+/// Sentinel index for the ends of a shard's intrusive LRU list.
+const NONE: usize = usize::MAX;
 
 /// Keeps recently used values, up to a total cost in bytes.
 ///
@@ -35,22 +37,34 @@ pub struct Cache<K, V> {
 }
 
 struct Shard<K, V> {
-    entries: HashMap<K, Entry<V>>,
-    /// Keys by last use, oldest first. Always holds exactly the keys of `entries`.
-    by_age: BTreeMap<u64, K>,
+    /// Maps each cached key to its slot index in `nodes`.
+    index: HashMap<K, usize>,
+    /// Slot storage for entries; vacant slots are tracked in `free`.
+    nodes: Vec<Option<Node<K, V>>>,
+    free: Vec<usize>,
+    /// Oldest (least recently used) slot index, or `NONE`.
+    head: usize,
+    /// Newest (most recently used) slot index, or `NONE`.
+    tail: usize,
 }
 
-struct Entry<V> {
+struct Node<K, V> {
+    key: K,
     value: Arc<V>,
     cost: usize,
     last_use: u64,
+    prev: usize,
+    next: usize,
 }
 
 impl<K, V> Default for Shard<K, V> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            by_age: BTreeMap::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NONE,
+            tail: NONE,
         }
     }
 }
@@ -78,8 +92,8 @@ impl<K, V> Cache<K, V> {
     pub fn clear(&self) {
         for shard in &self.shards {
             let removed = std::mem::take(&mut *lock(shard));
-            for entry in removed.entries.values() {
-                self.bytes.fetch_sub(entry.cost, Ordering::Relaxed);
+            for node in removed.nodes.into_iter().flatten() {
+                self.bytes.fetch_sub(node.cost, Ordering::Relaxed);
             }
         }
     }
@@ -93,7 +107,10 @@ impl<K: Hash + Eq + Clone, V> Cache<K, V> {
     /// Returns the value stored under `key` and marks it as recently used.
     #[must_use]
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
-        lock(self.shard(key)).touch(key, self.tick())
+        let mut shard = lock(self.shard(key));
+        let slot = *shard.index.get(key)?;
+        let now = self.tick();
+        shard.touch_slot(slot, now)
     }
 
     /// Stores `value` and returns the value to use from now on.
@@ -107,19 +124,24 @@ impl<K: Hash + Eq + Clone, V> Cache<K, V> {
         {
             let mut shard = lock(self.shard(&key));
             let now = self.tick();
-            if let Some(existing) = shard.touch(&key, now) {
+            if let Some(&slot) = shard.index.get(&key)
+                && let Some(existing) = shard.touch_slot(slot, now)
+            {
                 return existing;
             }
             if cost > self.max_bytes {
                 return value;
             }
-            shard.by_age.insert(now, key.clone());
-            let entry = Entry {
+            let node = Node {
+                key: key.clone(),
                 value: Arc::clone(&value),
                 cost,
                 last_use: now,
+                prev: NONE,
+                next: NONE,
             };
-            shard.entries.insert(key, entry);
+            let slot = shard.push_node(node);
+            shard.index.insert(key, slot);
             // Counted under the lock, so nobody can subtract the cost before it was added.
             self.bytes.fetch_add(cost, Ordering::Relaxed);
         }
@@ -130,10 +152,10 @@ impl<K: Hash + Eq + Clone, V> Cache<K, V> {
     /// Removes and returns the value stored under `key`.
     pub fn remove(&self, key: &K) -> Option<Arc<V>> {
         let mut shard = lock(self.shard(key));
-        let entry = shard.entries.remove(key)?;
-        shard.by_age.remove(&entry.last_use);
-        self.bytes.fetch_sub(entry.cost, Ordering::Relaxed);
-        Some(entry.value)
+        let slot = shard.index.remove(key)?;
+        let node = shard.remove_slot(slot)?;
+        self.bytes.fetch_sub(node.cost, Ordering::Relaxed);
+        Some(node.value)
     }
 
     /// Drops the least recently used value; `false` when there was none.
@@ -142,7 +164,7 @@ impl<K: Hash + Eq + Clone, V> Cache<K, V> {
             .shards
             .iter()
             .filter_map(|shard| {
-                let last_use = *lock(shard).by_age.first_key_value()?.0;
+                let last_use = lock(shard).oldest_use()?;
                 Some((last_use, shard))
             })
             .min_by_key(|(last_use, _)| *last_use);
@@ -152,12 +174,9 @@ impl<K: Hash + Eq + Clone, V> Cache<K, V> {
         // Another thread may have emptied the shard meanwhile; the caller then looks again.
         let removed = {
             let mut shard = lock(shard);
-            let removed = shard
-                .by_age
-                .pop_first()
-                .and_then(|(_, key)| shard.entries.remove(&key));
-            if let Some(entry) = &removed {
-                self.bytes.fetch_sub(entry.cost, Ordering::Relaxed);
+            let removed = shard.pop_oldest();
+            if let Some(node) = &removed {
+                self.bytes.fetch_sub(node.cost, Ordering::Relaxed);
             }
             removed
         };
@@ -173,13 +192,95 @@ impl<K: Hash + Eq + Clone, V> Cache<K, V> {
 }
 
 impl<K: Hash + Eq + Clone, V> Shard<K, V> {
-    fn touch(&mut self, key: &K, now: u64) -> Option<Arc<V>> {
-        let entry = self.entries.get_mut(key)?;
-        if let Some(key) = self.by_age.remove(&entry.last_use) {
-            self.by_age.insert(now, key);
+    fn oldest_use(&self) -> Option<u64> {
+        if self.head == NONE {
+            return None;
         }
-        entry.last_use = now;
-        Some(Arc::clone(&entry.value))
+        self.nodes[self.head].as_ref().map(|node| node.last_use)
+    }
+
+    fn push_node(&mut self, node: Node<K, V>) -> usize {
+        let slot = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.link_tail(slot);
+        slot
+    }
+
+    fn link_tail(&mut self, slot: usize) {
+        let prev = self.tail;
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = prev;
+            node.next = NONE;
+        }
+        if prev != NONE {
+            if let Some(tail) = self.nodes[prev].as_mut() {
+                tail.next = slot;
+            }
+        } else {
+            self.head = slot;
+        }
+        self.tail = slot;
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = match self.nodes[slot].as_ref() {
+            Some(node) => (node.prev, node.next),
+            None => return,
+        };
+        if prev != NONE {
+            if let Some(prev_node) = self.nodes[prev].as_mut() {
+                prev_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if next != NONE {
+            if let Some(next_node) = self.nodes[next].as_mut() {
+                next_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = NONE;
+            node.next = NONE;
+        }
+    }
+
+    fn touch_slot(&mut self, slot: usize, now: u64) -> Option<Arc<V>> {
+        let value = {
+            let node = self.nodes[slot].as_mut()?;
+            node.last_use = now;
+            Arc::clone(&node.value)
+        };
+        if self.tail != slot {
+            self.unlink(slot);
+            self.link_tail(slot);
+        }
+        Some(value)
+    }
+
+    fn remove_slot(&mut self, slot: usize) -> Option<Node<K, V>> {
+        self.unlink(slot);
+        let node = self.nodes[slot].take()?;
+        self.free.push(slot);
+        Some(node)
+    }
+
+    fn pop_oldest(&mut self) -> Option<Node<K, V>> {
+        if self.head == NONE {
+            return None;
+        }
+        let slot = self.head;
+        let node = self.remove_slot(slot)?;
+        self.index.remove(&node.key);
+        Some(node)
     }
 }
 

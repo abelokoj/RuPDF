@@ -15,7 +15,8 @@ use rupdf_pdf::content::{LayerState, PageChange};
 use rupdf_render::{AlphaChannel, Background, Depth, RenderOptions, Renderer, Splitting};
 
 use crate::color_mode::{
-    DisplayColorSettings, compute_page_crop_rect, detect_photo_regions, postprocess_pixmap_to_rgba8,
+    DisplayColorSettings, compute_page_crop_rect, detect_photo_regions,
+    postprocess_pixmap_subrect_to_rgba8, postprocess_pixmap_to_rgba8,
 };
 use crate::error::ViewerError;
 use crate::transitions::RgbaFrame;
@@ -111,18 +112,18 @@ pub struct TileBitmap {
     /// Height in pixels.
     pub height: u32,
     /// Tightly packed RGBA8 samples (`width * height * 4` bytes).
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 impl TileBitmap {
-    /// Creates a new [`TileBitmap`] from RGBA8 bytes.
+    /// Creates a new [`TileBitmap`] from RGBA8 bytes without copying the underlying buffer.
     #[must_use]
     pub fn new(area: IntRect, width: u32, height: u32, pixels: Vec<u8>) -> Self {
         Self {
             area,
             width,
             height,
-            pixels: Arc::from(pixels),
+            pixels: Arc::new(pixels),
         }
     }
 
@@ -134,90 +135,152 @@ impl TileBitmap {
 }
 
 #[derive(Debug, Clone)]
-struct LruEntry {
+struct LruNode<K> {
+    key: K,
     bitmap: TileBitmap,
-    last_used: u64,
+    prev: Option<usize>,
+    next: Option<usize>,
 }
 
-/// Generic byte-bounded LRU bitmap store.
+/// Generic byte-bounded O(1) indexed-list LRU bitmap store.
 #[derive(Debug, Clone)]
 struct BoundedBitmapLru<K: Eq + Hash + Copy> {
-    entries: HashMap<K, LruEntry>,
+    index: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K>>>,
+    free: Vec<usize>,
+    /// Most-recently-used node slot.
+    head: Option<usize>,
+    /// Least-recently-used node slot.
+    tail: Option<usize>,
     total_bytes: usize,
     max_bytes: usize,
-    clock: u64,
 }
 
 impl<K: Eq + Hash + Copy> BoundedBitmapLru<K> {
     fn new(max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
             total_bytes: 0,
             max_bytes: max_bytes.max(1),
-            clock: 0,
+        }
+    }
+
+    fn unlink(&mut self, slot: usize) {
+        let Some(node) = self.nodes[slot].as_mut() else {
+            return;
+        };
+        let prev = node.prev.take();
+        let next = node.next.take();
+        if let Some(p) = prev {
+            if let Some(p_node) = self.nodes[p].as_mut() {
+                p_node.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(n_node) = self.nodes[n].as_mut() {
+                n_node.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(node) = self.nodes[slot].as_mut() {
+            node.prev = None;
+            node.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(h_node) = self.nodes[h].as_mut() {
+                h_node.prev = Some(slot);
+            }
+        } else {
+            self.tail = Some(slot);
+        }
+        self.head = Some(slot);
+    }
+
+    fn remove_slot(&mut self, slot: usize) {
+        self.unlink(slot);
+        if let Some(node) = self.nodes[slot].take() {
+            self.index.remove(&node.key);
+            self.total_bytes = self.total_bytes.saturating_sub(node.bitmap.byte_len());
+            self.free.push(slot);
         }
     }
 
     fn get(&mut self, key: K) -> Option<&TileBitmap> {
-        self.clock = self.clock.wrapping_add(1);
-        let stamp = self.clock;
-        let entry = self.entries.get_mut(&key)?;
-        entry.last_used = stamp;
-        Some(&entry.bitmap)
+        let slot = *self.index.get(&key)?;
+        if self.head != Some(slot) {
+            self.unlink(slot);
+            self.push_front(slot);
+        }
+        self.nodes[slot].as_ref().map(|entry| &entry.bitmap)
     }
 
     fn peek(&self, key: K) -> Option<&TileBitmap> {
-        self.entries.get(&key).map(|entry| &entry.bitmap)
+        let slot = *self.index.get(&key)?;
+        self.nodes[slot].as_ref().map(|entry| &entry.bitmap)
     }
 
     fn insert(&mut self, key: K, bitmap: TileBitmap) {
         let new_bytes = bitmap.byte_len();
-        if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bitmap.byte_len());
+        if let Some(&old_slot) = self.index.get(&key) {
+            self.remove_slot(old_slot);
         }
-        // Evict least-recently-used entries until the budget can accommodate `new_bytes`.
-        while self.total_bytes.saturating_add(new_bytes) > self.max_bytes
-            && !self.entries.is_empty()
-        {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| *k);
-            let Some(victim) = oldest else {
+        // Evict least-recently-used entries in O(1) until the budget fits `new_bytes`.
+        while self.total_bytes.saturating_add(new_bytes) > self.max_bytes {
+            let Some(victim) = self.tail else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bitmap.byte_len());
-            }
+            self.remove_slot(victim);
         }
-        // If a single oversized tile exceeds `max_bytes`, keep it only if it fits or the cache is
-        // completely empty so callers can always display at least the active tile.
-        self.clock = self.clock.wrapping_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
-        self.entries.insert(
+        let node = LruNode {
             key,
-            LruEntry {
-                bitmap,
-                last_used: self.clock,
-            },
-        );
+            bitmap,
+            prev: None,
+            next: None,
+        };
+        let slot = if let Some(reused) = self.free.pop() {
+            self.nodes[reused] = Some(node);
+            reused
+        } else {
+            let next_slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            next_slot
+        };
+        self.index.insert(key, slot);
+        self.push_front(slot);
+        self.total_bytes = self.total_bytes.saturating_add(new_bytes);
     }
 
     fn retain(&mut self, mut predicate: impl FnMut(&K, &TileBitmap) -> bool) {
-        let mut removed_bytes = 0_usize;
-        self.entries.retain(|k, entry| {
-            let keep = predicate(k, &entry.bitmap);
+        let mut cur = self.head;
+        while let Some(slot) = cur {
+            let (next, keep) = match self.nodes[slot].as_ref() {
+                Some(node) => (node.next, predicate(&node.key, &node.bitmap)),
+                None => break,
+            };
             if !keep {
-                removed_bytes = removed_bytes.saturating_add(entry.bitmap.byte_len());
+                self.remove_slot(slot);
             }
-            keep
-        });
-        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            cur = next;
+        }
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
         self.total_bytes = 0;
     }
 
@@ -230,11 +293,11 @@ impl<K: Eq + Hash + Copy> BoundedBitmapLru<K> {
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.index.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.index.is_empty()
     }
 }
 
@@ -650,7 +713,10 @@ pub fn build_page_display_list(
 /// # Errors
 ///
 /// Returns [`ViewerError`] if rasterization fails or `cancel` is triggered.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public area rasterizer taking document, display list, geometry, color settings, and cancel token"
+)]
 pub fn render_display_list_area(
     document: &Document,
     list: &DisplayList,
@@ -693,6 +759,103 @@ pub fn render_display_list_area(
         pixmap.height(),
         rgba,
     ))
+}
+
+/// Shared context for rendering a batch of tiles on one page with one [`Renderer`] cache.
+struct PageTileBatch<'a> {
+    document: &'a Document,
+    list: &'a DisplayList,
+    page_bounds: Rect,
+    dpi: f32,
+    rotation: Rotation,
+    color: &'a DisplayColorSettings,
+    photo_regions: &'a [Rect],
+    cancel: &'a CancelToken,
+}
+
+fn render_page_tiles_batch(
+    batch: &PageTileBatch<'_>,
+    tiles: &[(TileKey, IntRect)],
+) -> Result<Vec<(TileKey, TileBitmap)>, ViewerError> {
+    if tiles.is_empty() {
+        return Ok(Vec::new());
+    }
+    if tiles.len() > 1 {
+        let mut union = tiles[0].1;
+        let mut sum_px = 0_u64;
+        for &(_, area) in tiles {
+            union = union.union(area);
+            sum_px = sum_px.saturating_add(u64::from(area.width()) * u64::from(area.height()));
+        }
+        let union_px = u64::from(union.width()) * u64::from(union.height());
+        let est_bytes = union_px.saturating_mul(4);
+        if !union.is_empty()
+            && union_px <= sum_px.saturating_mul(2)
+            && est_bytes <= batch.document.limits().max_bitmap as u64
+        {
+            batch.cancel.check()?;
+            let scale = batch.dpi / 72.0;
+            let transform = batch
+                .rotation
+                .page_to_pixel_matrix(batch.page_bounds, scale);
+            let mut opts = RenderOptions::default();
+            opts.transform = transform;
+            opts.area = Some(union);
+            opts.space = batch.color.target_color_space();
+            opts.proof_space = batch.color.proof_space();
+            opts.separations = batch.color.separations.clone();
+            opts.overprint = batch.color.overprint_mode();
+            opts.depth = Depth::Eight;
+            opts.alpha = AlphaChannel::None;
+            opts.background = Background::Paper;
+            opts.anti_aliasing = batch.color.anti_aliasing;
+            opts.text_anti_aliasing = batch.color.anti_aliasing;
+            opts.splitting = Splitting::Tiles(TILE_SIZE as u32);
+            opts.resolution = (batch.dpi, batch.dpi);
+            opts.limits = batch.document.limits();
+            opts.cancel = batch.cancel.clone();
+            opts.diagnostics = batch.document.diagnostics().clone();
+
+            if let Ok(pixmap) = Renderer::new(opts).render(batch.list) {
+                let out: Vec<(TileKey, TileBitmap)> = tiles
+                    .par_iter()
+                    .map(|&(key, area)| {
+                        let clipped = area.intersect(pixmap.area());
+                        let rgba = postprocess_pixmap_subrect_to_rgba8(
+                            &pixmap,
+                            clipped,
+                            batch.color,
+                            batch.photo_regions,
+                            transform,
+                        );
+                        (
+                            key,
+                            TileBitmap::new(clipped, clipped.width(), clipped.height(), rgba),
+                        )
+                    })
+                    .collect();
+                return Ok(out);
+            }
+        }
+    }
+
+    tiles
+        .par_iter()
+        .map(|&(key, area)| {
+            let bmp = render_display_list_area(
+                batch.document,
+                batch.list,
+                batch.page_bounds,
+                batch.dpi,
+                batch.rotation,
+                area,
+                batch.color,
+                batch.photo_regions,
+                batch.cancel,
+            )?;
+            Ok((key, bmp))
+        })
+        .collect()
 }
 
 /// Renders all missing visible high-resolution tiles for `viewport` in parallel using `rayon`,
@@ -739,18 +902,17 @@ pub fn render_visible_tiles_sync(
             Vec::new()
         };
 
-        let results: Vec<Result<(TileKey, TileBitmap), ViewerError>> = missing
-            .into_par_iter()
-            .map(|(key, area)| {
-                let bmp = render_display_list_area(
-                    document, &list, bounds, dpi, rotation, area, color, &photos, cancel,
-                )?;
-                Ok((key, bmp))
-            })
-            .collect();
-
-        for item in results {
-            let (key, bmp) = item?;
+        let batch = PageTileBatch {
+            document,
+            list: &list,
+            page_bounds: bounds,
+            dpi,
+            rotation,
+            color,
+            photo_regions: &photos,
+            cancel,
+        };
+        for (key, bmp) in render_page_tiles_batch(&batch, &missing)? {
             cache.insert_tile(key, bmp);
             rendered += 1;
         }
@@ -763,7 +925,10 @@ pub fn render_visible_tiles_sync(
 /// # Errors
 ///
 /// Returns [`ViewerError`] if rendering fails or is cancelled.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public transition frame rasterizer taking document, viewport geometry, color settings, and layers"
+)]
 pub fn render_page_transition_frame(
     document: &Document,
     page_index: usize,
@@ -989,19 +1154,7 @@ impl AsyncTileWorker {
                     match msg {
                         WorkerMessage::Shutdown => break,
                         WorkerMessage::RenderBatch(job) => {
-                            execute_worker_batch(
-                                job.tab_id,
-                                &job.document,
-                                &job.color,
-                                job.layers.as_ref(),
-                                job.dpi,
-                                job.rotation,
-                                &job.tiles,
-                                &job.previews,
-                                &job.thumbnails,
-                                &job.cancel,
-                                &out_tx,
-                            );
+                            execute_worker_batch(&job, &out_tx);
                             if let Some(notify) = &on_ready {
                                 notify();
                             }
@@ -1026,7 +1179,10 @@ impl AsyncTileWorker {
     }
 
     /// Cancels any stale batch and submits a new set of tiles, previews, and thumbnails to render.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "public async batch submission mirroring tab render parameters"
+    )]
     pub fn submit(
         &self,
         tab_id: u64,
@@ -1078,10 +1234,10 @@ impl AsyncTileWorker {
         }
         results
     }
-}
 
-impl Drop for AsyncTileWorker {
-    fn drop(&mut self) {
+    /// Cancels in-flight work, signals the dispatcher thread to stop, and waits synchronously for
+    /// it to exit.
+    pub(crate) fn shutdown(self) {
         self.cancel_inflight();
         if let Ok(tx) = self.tx.lock() {
             let _ = tx.send(WorkerMessage::Shutdown);
@@ -1094,20 +1250,31 @@ impl Drop for AsyncTileWorker {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_worker_batch(
-    tab_id: u64,
-    document: &Document,
-    color: &DisplayColorSettings,
-    layers: Option<&LayerState>,
-    dpi: f32,
-    rotation: Rotation,
-    tiles: &[(TileKey, IntRect)],
-    previews: &[PreviewKey],
-    thumbnails: &[ThumbnailKey],
-    cancel: &CancelToken,
-    out_tx: &mpsc::Sender<RenderOutput>,
-) {
+impl Drop for AsyncTileWorker {
+    fn drop(&mut self) {
+        self.cancel_inflight();
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(WorkerMessage::Shutdown);
+        }
+        // Detach without blocking the UI thread if `shutdown()` was not called explicitly.
+        if let Ok(mut guard) = self.handle.lock() {
+            let _ = guard.take();
+        }
+    }
+}
+
+fn execute_worker_batch(job: &RenderBatchJob, out_tx: &mpsc::Sender<RenderOutput>) {
+    let tab_id = job.tab_id;
+    let document = &job.document;
+    let color = &job.color;
+    let layers = job.layers.as_ref();
+    let dpi = job.dpi;
+    let rotation = job.rotation;
+    let tiles = job.tiles.as_slice();
+    let previews = job.previews.as_slice();
+    let thumbnails = job.thumbnails.as_slice();
+    let cancel = &job.cancel;
+
     // 1. Progressive previews first so fast scrolling always displays readable pages quickly.
     for &key in previews {
         if cancel.is_cancelled() {
@@ -1128,7 +1295,8 @@ fn execute_worker_batch(
         }
     }
 
-    // 2. Group high-resolution tiles by page so each page's DisplayList is interpreted once.
+    // 2. Group high-resolution tiles by page so each page's DisplayList and Renderer cache are
+    // reused across all tiles of that page.
     let mut by_page: HashMap<usize, Vec<(TileKey, IntRect)>> = HashMap::new();
     for &(key, area) in tiles {
         by_page.entry(key.page).or_default().push((key, area));
@@ -1162,16 +1330,24 @@ fn execute_worker_batch(
             Vec::new()
         };
 
-        page_tiles.into_par_iter().for_each(|(key, area)| {
-            if cancel.is_cancelled() {
-                return;
-            }
-            if let Ok(bitmap) = render_display_list_area(
-                document, &list, bounds, dpi, rotation, area, color, &photos, cancel,
-            ) {
+        let batch = PageTileBatch {
+            document,
+            list: &list,
+            page_bounds: bounds,
+            dpi,
+            rotation,
+            color,
+            photo_regions: &photos,
+            cancel,
+        };
+        if let Ok(rendered) = render_page_tiles_batch(&batch, &page_tiles) {
+            for (key, bitmap) in rendered {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let _ = out_tx.send(RenderOutput::Tile { key, bitmap });
             }
-        });
+        }
     }
 
     // 3. Sidebar thumbnails in parallel.

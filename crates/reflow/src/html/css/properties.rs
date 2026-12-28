@@ -6,7 +6,17 @@ use rupdf_display::BlendMode;
 
 use super::color::{CssColor, parse_color};
 use super::sheet::family_name;
-use super::style::*;
+use super::style::{
+    Alignment, BackgroundBox, BackgroundSize, BorderCollapse, BorderStyle, BoxSizing, Break,
+    BreakInside, CaptionSide, Clear, ColumnFill, ColumnSpan, Content, ContentItem, CssGradient,
+    CssImage, DecorationLines, DecorationStyle, Direction, Display, EmptyCells, Feature,
+    FlexDirection, FlexWrap, Float, FontCaps, FontFamily, FontStyle, GradientExtent, GradientShape,
+    GridFlow, GridLine, GridRepeat, GridTrack, Hyphens, ImageRendering, Leading, LineHeight,
+    ListPosition, ListStyle, MEDIUM_BORDER, ObjectFit, Overflow, OverflowWrap, Position, Quotes,
+    Repeat, RubyPosition, Shadow, Style, TabSize, TableLayout, TextAlign, TextAlignLast,
+    TextIndent, TextOrientation, TextTransform, TrackSize, TransformStep, UnicodeBidi,
+    VerticalAlign, Visibility, WhiteSpace, WordBreak, WritingMode,
+};
 use super::token::{
     Token, as_function, matching_close, split_at_top, split_commas, split_spaces, trim,
 };
@@ -2394,6 +2404,7 @@ fn grid_line(tokens: &[Token], units: &Units) -> Option<GridLine> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::style::Sides;
     use super::super::token::tokenize;
     use super::*;
 

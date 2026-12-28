@@ -9,7 +9,7 @@ use rupdf_core::{IntRect, Matrix, Rect};
 use rupdf_display::{DisplayList, Event};
 use rupdf_render::{
     AlphaChannel, AntiAliasing, Background, Bitmap, Depth, Dithering, Halftone, OverprintMode,
-    Pixmap, PixmapError, RenderError, RenderOptions, Renderer, Screen, autowarp,
+    Pixmap, PixmapError, RenderError, RenderOptions, Renderer, Samples, Screen, autowarp,
 };
 
 use crate::OutputError;
@@ -238,7 +238,7 @@ impl Drawing {
             Some((old, old_names, renderer, dots)) if *old == placement && *old_names == names => {
                 (renderer.clone(), dots.clone())
             }
-            _ => {
+            prev => {
                 let mut options = self.base.clone();
                 options.transform = placement.transform;
                 options.area = Some(IntRect::new(
@@ -249,7 +249,13 @@ impl Drawing {
                 ));
                 options.resolution = placement.resolution;
                 options.separations = separations;
-                let made = (Renderer::new(options), self.dots(placement.resolution.0));
+                let renderer = match prev {
+                    Some((_, _, prev_renderer, _)) => {
+                        prev_renderer.with_options_sharing_cache(options)
+                    }
+                    None => Renderer::new(options),
+                };
+                let made = (renderer, self.dots(placement.resolution.0));
                 self.last = Some((placement, names, made.0.clone(), made.1.clone()));
                 made
             }
@@ -399,6 +405,9 @@ impl Job {
     ) -> Result<(), OutputError> {
         let mut rows = Vec::new();
         if let Some(pixmap) = &self.prerendered {
+            if let Some(slice) = self.contiguous_8(pixmap) {
+                return receive(slice);
+            }
             self.pack(pixmap, &mut rows)?;
             return receive(&rows);
         }
@@ -406,6 +415,12 @@ impl Job {
         let result = self.renderer.render_bands(page, self.band, |mut pixmap| {
             if let Some(power) = self.gamma_power {
                 pixmap.gamma(power);
+            }
+            if let Some(slice) = self.contiguous_8(&pixmap) {
+                return receive(slice).map_err(|error| {
+                    failure = Some(error);
+                    RenderError::Cancelled
+                });
             }
             rows.clear();
             self.pack(&pixmap, &mut rows)?;
@@ -418,6 +433,20 @@ impl Job {
             Some(error) => Err(error),
             None => Ok(result?),
         }
+    }
+
+    fn contiguous_8<'a>(&self, pixmap: &'a Pixmap) -> Option<&'a [u8]> {
+        if self.colors.is_bilevel() {
+            return None;
+        }
+        let Samples::Eight(buf) = pixmap.samples() else {
+            return None;
+        };
+        let row_bytes = pixmap.width() as usize * pixmap.channels();
+        if pixmap.stride() != row_bytes {
+            return None;
+        }
+        buf.get(..row_bytes.checked_mul(pixmap.height() as usize)?)
     }
 
     /// Draws the whole page into memory.
@@ -460,6 +489,12 @@ impl Job {
             return Ok(());
         }
         let area = pixmap.area();
+        rows.reserve(
+            (pixmap.width() as usize)
+                .saturating_mul(pixmap.height() as usize)
+                .saturating_mul(pixmap.channels())
+                .saturating_mul(pixmap.format().depth.bytes()),
+        );
         for y in area.y0..area.y1 {
             if let Some(row) = pixmap.row_8(y) {
                 rows.extend_from_slice(row);

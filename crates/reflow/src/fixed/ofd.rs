@@ -416,7 +416,10 @@ impl OfdDocument {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive OFD page-block rendering state"
+    )]
     fn render_objects(
         &self,
         part_path: &str,

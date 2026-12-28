@@ -39,11 +39,11 @@ use crate::text::PyTextPage;
 // ColorSpace
 // =========================================================================
 
-/// A color space definition (DeviceGray, DeviceRGB, DeviceBGR, DeviceCMYK, CIE Lab, CalGray,
-/// CalRGB, or ICC profile).
+/// A color space definition (`DeviceGray`, `DeviceRGB`, `DeviceBGR`, `DeviceCMYK`, CIE Lab,
+/// `CalGray`, `CalRGB`, or ICC profile).
 #[pyclass(name = "ColorSpace", eq)]
 #[derive(Debug, Clone, PartialEq)]
-pub struct PyColorSpace {
+pub(crate) struct PyColorSpace {
     pub(crate) inner: ColorSpace,
 }
 
@@ -96,7 +96,7 @@ impl PyColorSpace {
         }
     }
 
-    /// CIE CalGray color space.
+    /// CIE `CalGray` color space.
     #[staticmethod]
     #[pyo3(signature = (white = [0.9642, 1.0, 0.8249], black = [0.0, 0.0, 0.0], gamma = 1.0))]
     fn cal_gray(white: [f32; 3], black: [f32; 3], gamma: f32) -> Self {
@@ -105,7 +105,7 @@ impl PyColorSpace {
         }
     }
 
-    /// CIE CalRGB color space.
+    /// CIE `CalRGB` color space.
     #[staticmethod]
     #[pyo3(signature = (white = [0.9642, 1.0, 0.8249], black = [0.0, 0.0, 0.0], gamma = [1.0, 1.0, 1.0], matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]))]
     fn cal_rgb(white: [f32; 3], black: [f32; 3], gamma: [f32; 3], matrix: [f32; 9]) -> Self {
@@ -191,7 +191,7 @@ fn color_space_kind_name(kind: ColorSpaceKind) -> &'static str {
 /// A 2D vector path composed of lines and cubic Bezier curves.
 #[pyclass(name = "Path", eq)]
 #[derive(Debug, Clone, PartialEq)]
-pub struct PyPath {
+pub(crate) struct PyPath {
     pub(crate) inner: Path,
 }
 
@@ -353,7 +353,7 @@ fn parse_fill_rule(name: &str) -> PyResult<FillRule> {
 /// Stroke style parameters for vector paths and text outlines.
 #[pyclass(name = "StrokeState", eq)]
 #[derive(Debug, Clone, PartialEq)]
-pub struct PyStrokeState {
+pub(crate) struct PyStrokeState {
     pub(crate) inner: StrokeStyle,
 }
 
@@ -371,7 +371,10 @@ impl PyStrokeState {
         dashes = None,
         adjust = false,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python StrokeState.__new__() mirrors flat keyword-argument stroke API"
+    )]
     fn new(
         width: f32,
         start_cap: &str,
@@ -462,10 +465,10 @@ impl PyStrokeState {
 // Font
 // =========================================================================
 
-/// A loaded TrueType, OpenType, WOFF/WOFF2, CFF, or Type 1 font face.
+/// A loaded `TrueType`, `OpenType`, WOFF/WOFF2, CFF, or Type 1 font face.
 #[pyclass(name = "Font")]
 #[derive(Clone)]
-pub struct PyFont {
+pub(crate) struct PyFont {
     pub(crate) inner: Font,
 }
 
@@ -581,12 +584,12 @@ impl PyFont {
             .map(|c| c.to_string())
     }
 
-    /// Looks up a glyph ID by its PostScript name.
+    /// Looks up a glyph ID by its `PostScript` name.
     fn glyph_for_name(&self, name: &str) -> Option<u32> {
         self.inner.glyph_for_name(name).map(|g| g.0)
     }
 
-    /// Returns the PostScript name of `glyph_id`, if present.
+    /// Returns the `PostScript` name of `glyph_id`, if present.
     fn glyph_name(&self, glyph_id: u32) -> Option<String> {
         self.inner.glyph_name(GlyphId(glyph_id))
     }
@@ -790,7 +793,7 @@ fn tight_8bit_samples(img: &ImageData, components: usize, has_alpha: bool) -> Ve
 /// A decoded or page-referenced raster image.
 #[pyclass(name = "Image")]
 #[derive(Clone)]
-pub struct PyImage {
+pub(crate) struct PyImage {
     pub(crate) inner: Image,
 }
 
@@ -910,7 +913,7 @@ impl ColorFunction for LinearColorFn {
 /// A smooth shading (axial, radial, function, or mesh gradient).
 #[pyclass(name = "Shade")]
 #[derive(Clone)]
-pub struct PyShade {
+pub(crate) struct PyShade {
     pub(crate) inner: Shading,
 }
 
@@ -929,7 +932,10 @@ impl PyShade {
         bbox = None,
         matrix = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python Shade.axial() mirrors flat keyword-argument gradient API"
+    )]
     fn axial(
         start: PyPoint,
         end: PyPoint,
@@ -986,7 +992,10 @@ impl PyShade {
         bbox = None,
         matrix = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python Shade.radial() mirrors flat keyword-argument gradient API"
+    )]
     fn radial(
         start: PyPoint,
         start_radius: f32,
@@ -1076,7 +1085,7 @@ impl PyShade {
 /// Positioned vector text runs drawn onto a [`PyDevice`] or [`PyDrawDevice`].
 #[pyclass(name = "Text")]
 #[derive(Clone)]
-pub struct PyText {
+pub(crate) struct PyText {
     pub(crate) inner: Text,
 }
 
@@ -1161,7 +1170,7 @@ impl PyText {
 /// Immutable recorded drawing events of one page (`Send + Sync`, thread-safe replay).
 #[pyclass(name = "DisplayList")]
 #[derive(Clone)]
-pub struct PyDisplayList {
+pub(crate) struct PyDisplayList {
     pub(crate) inner: Arc<DisplayList>,
 }
 
@@ -1187,7 +1196,10 @@ impl PyDisplayList {
         clip = None,
         cancel = None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Python DisplayList.render() mirrors flat keyword-argument render API"
+    )]
     fn render(
         &self,
         py: Python<'_>,
@@ -1361,7 +1373,7 @@ fn build_paint(color: Vec<f32>, colorspace: Option<&PyColorSpace>, alpha: f32) -
 /// Drawing event consumer: records into a [`PyDisplayList`], traces to XML, or computes painted
 /// bounds.
 #[pyclass(name = "Device")]
-pub struct PyDevice {
+pub(crate) struct PyDevice {
     inner: DeviceInner,
 }
 
@@ -1586,7 +1598,7 @@ impl PyDevice {
 
 /// Rasterizing drawing device backed by `rupdf_render::RasterDevice`.
 #[pyclass(name = "DrawDevice")]
-pub struct PyDrawDevice {
+pub(crate) struct PyDrawDevice {
     inner: Option<RasterDevice>,
 }
 
@@ -1794,7 +1806,7 @@ pub(crate) fn pixmap_to_image_data(pixmap: &Pixmap, drop_alpha: bool) -> PyResul
 /// Rendered pixel image with safe `bytes` / `memoryview` sample access and PNG/JPEG encoding.
 #[pyclass(name = "Pixmap")]
 #[derive(Clone)]
-pub struct PyPixmap {
+pub(crate) struct PyPixmap {
     pub(crate) inner: Pixmap,
 }
 
