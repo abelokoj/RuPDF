@@ -2754,8 +2754,10 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfCalculate<'local>(
     unowned_env
         .with_env(|_env| -> BindingResult<()> {
             let file = pdf_file_of(doc_handle)?;
-            let mut config = ScriptConfig::default();
-            config.mode = ScriptMode::Enabled;
+            let config = ScriptConfig {
+                mode: ScriptMode::Enabled,
+                ..Default::default()
+            };
             let mut engine = ScriptEngine::new(
                 &file,
                 Appearances::new(LoaderOptions::default()),
@@ -3317,9 +3319,11 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddOcrLayer<'local>(
             )?;
             pix.fill(&[1.0, 1.0, 1.0]);
             let mut dev = RasterDevice::new(pix, RenderOptions::default())?;
-            let mut replay = ReplayOptions::default();
-            replay.transform =
-                Matrix::translate(-bounds.x0, -bounds.y0).concat(Matrix::scale(scale, scale));
+            let replay = ReplayOptions {
+                transform: Matrix::translate(-bounds.x0, -bounds.y0)
+                    .concat(Matrix::scale(scale, scale)),
+                ..Default::default()
+            };
             list.replay(&mut dev, &replay)?;
             dev.finish()?;
             let rendered = dev.into_pixmap();

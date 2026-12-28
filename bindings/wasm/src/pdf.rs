@@ -6493,11 +6493,8 @@ mod tests {
         let font_obj = font_file.object(embedded.effective_ref().expect("font ref"));
         let font_dict = font_obj.as_dict().expect("Type0 dict");
         assert!(font_dict.contains_key("ToUnicode"));
-        let desc_arr = font_file
-            .get(font_dict, "DescendantFonts")
-            .as_array()
-            .expect("DescendantFonts")
-            .clone();
+        let desc_obj = font_file.get(font_dict, "DescendantFonts");
+        let desc_arr = desc_obj.as_array().expect("DescendantFonts").clone();
         let cid_obj = font_file.resolve(&desc_arr[0]);
         let cid_dict = cid_obj.as_dict().expect("CIDFont dict");
         assert!(cid_dict.contains_key("FontDescriptor"));

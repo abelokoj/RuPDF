@@ -497,11 +497,11 @@ pub enum NativeDeviceKind {
     /// Rasterizes events into an owned [`Pixmap`], optionally copying back to a target handle.
     Draw {
         /// Active raster device.
-        device: Option<RasterDevice>,
+        device: Option<Box<RasterDevice>>,
         /// Optional pixmap handle to update on `flush()` / `close()`.
         target_pixmap: Option<i64>,
         /// Render options preserved across non-destructive `deviceFlush` calls.
-        options: RenderOptions,
+        options: Box<RenderOptions>,
     },
     /// Records events into a [`DisplayListBuilder`] and produces a [`DisplayList`] on `finish()`.
     DisplayList {

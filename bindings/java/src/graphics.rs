@@ -1953,9 +1953,9 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_drawDeviceNew<'local>(
             opts.text_anti_aliasing = aa;
             let raster = RasterDevice::new(target, opts.clone())?;
             let dev = NativeDeviceKind::Draw {
-                device: Some(raster),
+                device: Some(Box::new(raster)),
                 target_pixmap: Some(pixmap_handle),
-                options: opts,
+                options: Box::new(opts),
             };
             Ok(global_handles().insert(HandleEntry::Device(Arc::new(Mutex::new(dev)))))
         })
@@ -2085,13 +2085,16 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_deviceFlush<'local>(
                 && let Some(mut raster) = device.take()
             {
                 raster.finish()?;
-                let pixmap = raster.into_pixmap();
+                let pixmap = (*raster).into_pixmap();
                 if let Some(pix_h) = *target_pixmap
                     && let Ok(pix_arc) = global_handles().pixmap(pix_h)
                 {
                     *pix_arc.lock().expect("pixmap lock poisoned") = pixmap.clone();
                 }
-                *device = Some(RasterDevice::new(pixmap, options.clone())?);
+                *device = Some(Box::new(RasterDevice::new(
+                    pixmap,
+                    options.as_ref().clone(),
+                )?));
             }
             Ok(())
         })
@@ -2117,7 +2120,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_deviceClose<'local>(
                 } => {
                     if let Some(mut raster) = device.take() {
                         raster.finish()?;
-                        let pixmap = raster.into_pixmap();
+                        let pixmap = (*raster).into_pixmap();
                         if let Some(pix_h) = *target_pixmap
                             && let Ok(pix_arc) = global_handles().pixmap(pix_h)
                         {
@@ -2788,7 +2791,7 @@ pub fn pixmap_to_rgba8(pixmap: &Pixmap) -> BindingResult<Vec<u8>> {
 pub fn pixmap_to_argb_i32(pixmap: &Pixmap) -> BindingResult<Vec<i32>> {
     let rgba = pixmap_to_rgba8(pixmap)?;
     let mut pixels = Vec::with_capacity(rgba.len() / 4);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         let argb = ((u32::from(px[3])) << 24)
             | ((u32::from(px[0])) << 16)
             | ((u32::from(px[1])) << 8)
@@ -2854,8 +2857,10 @@ fn image_from_image_data(data: &ImageData) -> BindingResult<Image> {
     }
     let (bits_per_component, samples) = if data.bits_per_component == 16 {
         let samples16: Vec<u16> = packed
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair))
             .collect();
         (16_u8, RasterSamples::Sixteen(samples16))
     } else {

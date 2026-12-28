@@ -289,7 +289,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_docOpenProgressive<'local>(
             if !ranges.is_null() {
                 let raw = crate::convert::read_ints(env, &ranges, "ranges")?;
                 let mut parsed = Vec::with_capacity(raw.len() / 2);
-                for pair in raw.chunks_exact(2) {
+                for pair in raw.as_chunks::<2>().0 {
                     let start = index_from_jint(pair[0], "range start")?;
                     let end = index_from_jint(pair[1], "range end")?;
                     if start < end {
@@ -688,9 +688,11 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_docSearchAllJson<'local>(
                 .expect("document session lock poisoned")
                 .document
                 .clone();
-            let mut opts = SearchOptions::default();
-            opts.ignore_case = ignore_case;
-            opts.whole_words = whole_words;
+            let opts = SearchOptions {
+                ignore_case,
+                whole_words,
+                ..Default::default()
+            };
             let hits = snapshot.search_all_with(
                 [query.as_str()],
                 &opts,
@@ -1351,7 +1353,7 @@ pub fn replay_list_to_device(
     };
     match &mut *guard {
         NativeDeviceKind::Draw { device, .. } => {
-            let raster = device.as_mut().ok_or_else(|| {
+            let raster = device.as_deref_mut().ok_or_else(|| {
                 JniBindingError::InvalidArgument("DrawDevice already closed".into())
             })?;
             list.replay(raster, &replay_opts)?;

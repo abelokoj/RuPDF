@@ -584,5 +584,5 @@ pub extern "C" fn rupdf_last_error_message() -> *const c_char {
 /// Clears the current thread's last-error slot.
 #[unsafe(no_mangle)]
 pub extern "C" fn rupdf_clear_error() {
-    let _ = ffi_catch((), clear_last_error);
+    ffi_catch((), clear_last_error);
 }

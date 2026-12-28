@@ -1126,10 +1126,6 @@ impl Font {
             .ok_or_else(|| WasmError::InvalidArgument(format!("font not found: {name}")))?;
         Ok(Self { inner: font })
     }
-
-    pub(crate) fn core_font(&self) -> CoreFont {
-        self.inner.clone()
-    }
 }
 
 // ---------------------------------------------------------------------------

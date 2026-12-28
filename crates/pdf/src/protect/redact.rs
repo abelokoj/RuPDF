@@ -5758,7 +5758,7 @@ mod tests {
             hex_payload.len(),
             String::from_utf8_lossy(&hex_payload)
         );
-        let terms = vec!["leakedsecrethex".to_owned()];
+        let terms = ["leakedsecrethex".to_owned()];
         let check = |place: &str, text: &str| -> Result<(), ProtectError> {
             let folded = fold_for_search(text);
             if folded.as_str().contains(&terms[0]) {

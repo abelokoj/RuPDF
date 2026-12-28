@@ -219,7 +219,7 @@ pub unsafe extern "C" fn rupdf_pixmap_resolution(
     out_x_dpi: *mut f32,
     out_y_dpi: *mut f32,
 ) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_ref`.
         if let Some(p) = unsafe { pixmap.as_ref() } {
             let (rx, ry) = p.inner.resolution();
@@ -242,7 +242,7 @@ pub unsafe extern "C" fn rupdf_pixmap_resolution(
 /// `pixmap` must be `NULL` or a valid mutable [`RupdfPixmap`] pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_pixmap_clear(pixmap: *mut RupdfPixmap, transparent: bool) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_mut`.
         if let Some(p) = unsafe { pixmap.as_mut() } {
             p.inner.clear(if transparent {
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn rupdf_pixmap_clear(pixmap: *mut RupdfPixmap, transparen
 /// `pixmap` must be `NULL` or a valid mutable [`RupdfPixmap`] pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_pixmap_invert(pixmap: *mut RupdfPixmap) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_mut`.
         if let Some(p) = unsafe { pixmap.as_mut() } {
             p.inner.invert();
@@ -296,7 +296,7 @@ pub unsafe extern "C" fn rupdf_pixmap_invert_luminance(
 /// `pixmap` must be `NULL` or a valid mutable pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_pixmap_gamma(pixmap: *mut RupdfPixmap, power: f32) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_mut`.
         if let Some(p) = unsafe { pixmap.as_mut() } {
             p.inner.gamma(power);

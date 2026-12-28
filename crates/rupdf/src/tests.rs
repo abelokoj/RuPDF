@@ -971,7 +971,7 @@ fn facade_reexports_barcode_and_ocr_and_wires_jxl_filter_option() {
     use rupdf_pdf::resource::JxlFilterPolicy;
 
     // Verify top-level facade re-exports for barcode and ocr crates (API-19).
-    let _ = crate::barcode::BarcodeFormat::Qr;
+    let _ = crate::barcode::BarcodeFormat::QrCode;
     let _ = crate::ocr::OcrOptions::default();
 
     // Verify OpenOptions::jxl_filter defaults to false and propagates to PdfDocument's Loader (API-18).

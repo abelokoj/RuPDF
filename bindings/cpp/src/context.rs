@@ -140,7 +140,7 @@ pub extern "C" fn rupdf_context_new() -> *mut RupdfContext {
 /// `ctx` must be a valid pointer returned by [`rupdf_context_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_context_set_max_bitmap(ctx: *mut RupdfContext, max_bytes: usize) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked for null via `as_ref`.
         if let Some(ctx) = unsafe { ctx.as_ref() } {
             ctx.limits
@@ -161,7 +161,7 @@ pub unsafe extern "C" fn rupdf_context_set_max_decoded_stream(
     ctx: *mut RupdfContext,
     max_bytes: usize,
 ) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked for null via `as_ref`.
         if let Some(ctx) = unsafe { ctx.as_ref() } {
             ctx.limits
@@ -265,7 +265,7 @@ pub unsafe extern "C" fn rupdf_cancel_token_clone(
 /// `token` must be `NULL` or a valid [`RupdfCancelToken`] pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_cancel_token_cancel(token: *const RupdfCancelToken) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_ref`.
         if let Some(tok) = unsafe { token.as_ref() } {
             tok.inner.cancel();

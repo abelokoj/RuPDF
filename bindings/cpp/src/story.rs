@@ -246,7 +246,7 @@ pub unsafe extern "C" fn rupdf_story_draw_to_writer(
 /// `story` must be `NULL` or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_story_advance(story: *mut RupdfStory) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_mut`.
         if let Some(st) = unsafe { story.as_mut() } {
             st.inner.advance();
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn rupdf_story_advance(story: *mut RupdfStory) {
 /// `story` must be `NULL` or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rupdf_story_restart(story: *mut RupdfStory) {
-    let _ = ffi_catch((), || {
+    ffi_catch((), || {
         // SAFETY: checked via `as_mut`.
         if let Some(st) = unsafe { story.as_mut() } {
             st.inner.restart();

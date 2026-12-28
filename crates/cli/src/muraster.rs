@@ -506,7 +506,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         layout.document_css = false;
     }
     open_opts = open_opts.with_layout(layout);
-    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
+    open_opts = apply_parsed_resource_dirs(open_opts, io, &parsed)?;
 
     let doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {

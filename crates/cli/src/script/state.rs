@@ -1001,7 +1001,7 @@ mod tests {
 
     #[test]
     fn val_to_bytes_rejects_huge_sparse_object_with_sandbox_limit_error() {
-        let mut runtime = Runtime::new(Limits::default(), Box::new(RefusingHost));
+        let mut runtime = Runtime::new(&Limits::default(), RefusingHost).expect("runtime");
         let err = runtime
             .enter(|scope| {
                 let val = scope.evaluate("test.js", "({ length: 67108864 })")?;

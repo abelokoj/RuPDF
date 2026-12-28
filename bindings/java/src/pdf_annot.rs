@@ -656,7 +656,9 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotSetFloatsProp<'local>
                     }
                     5 => {
                         let pts: Vec<Point> = vals
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|c| Point::new(c[0], c[1]))
                             .collect();
                         ae.set_vertices(&pts);
@@ -967,11 +969,13 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotTriggerEvent<'local>(
             let mut edit = Edit::new(&file);
             let id = ensure_editable_id(&handle_arc, &info, &mut edit)?;
             let base = edit.commit();
-            let mut config = ScriptConfig::default();
-            config.mode = if js_enabled {
-                ScriptMode::Enabled
-            } else {
-                ScriptMode::Disabled
+            let config = ScriptConfig {
+                mode: if js_enabled {
+                    ScriptMode::Enabled
+                } else {
+                    ScriptMode::Disabled
+                },
+                ..Default::default()
             };
             let mut engine = ScriptEngine::new(
                 &base,
@@ -1129,8 +1133,10 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotToDisplayList<'local>
                 .display_list(page_idx, &page_opts)
                 .map_err(|e| JniBindingError::InvalidArgument(e.to_string()))?;
             let mut builder = DisplayList::builder(local_bounds);
-            let mut replay = ReplayOptions::default();
-            replay.transform = Matrix::translate(-page_rect.x0, -page_rect.y0);
+            let replay = ReplayOptions {
+                transform: Matrix::translate(-page_rect.x0, -page_rect.y0),
+                ..Default::default()
+            };
             struct Rec<'a>(&'a mut DisplayListBuilder);
             impl Device for Rec<'_> {
                 fn event(&mut self, ev: &Event) -> Result<(), rupdf_display::DeviceError> {
@@ -1540,8 +1546,10 @@ fn commit_widget_value(
     }
     if js_enabled {
         let base = edit.commit();
-        let mut config = ScriptConfig::default();
-        config.mode = ScriptMode::Enabled;
+        let config = ScriptConfig {
+            mode: ScriptMode::Enabled,
+            ..Default::default()
+        };
         let mut engine = ScriptEngine::new(
             &base,
             Appearances::new(LoaderOptions::default()),

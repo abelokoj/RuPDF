@@ -1415,7 +1415,7 @@ mod tests {
         // Give checkbox a non-"Yes" /AP /N on-state ("On").
         let mut cb_dict = edit
             .file()
-            .resolve(&Object::Ref(cb_id))
+            .resolve(&Object::Reference(cb_id))
             .as_dict()
             .expect("cb dict")
             .clone();

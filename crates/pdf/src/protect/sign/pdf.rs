@@ -964,7 +964,7 @@ fn compute_trusted_doc_timestamps(
 
     // Validate outermost/latest DocTimeStamps first so each trusted outer timestamp can anchor
     // earlier covered timestamps.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
     let mut base_pool = dss.all_certificates();
     for extra in &options.extra_certificates {

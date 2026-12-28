@@ -2622,7 +2622,7 @@ fn try_encode_type0_pdf_font(
                 .and_then(|code| try_code(code, Some(2), c))
                 .or_else(|| {
                     let gid = pdf_font.font()?.glyph_for_char(c)?;
-                    let cid = u32::from(gid.0);
+                    let cid = gid.0;
                     encoding_cmap
                         .as_ref()
                         .and_then(|ec| ec.code_for_cid(cid))

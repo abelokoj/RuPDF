@@ -477,7 +477,8 @@ fn strip_crypt_filter_from_dict(dict: &mut Dict) {
             let kept: Vec<Object> = items
                 .iter()
                 .zip(&keep_mask)
-                .filter_map(|(o, &keep)| keep.then(|| o.clone()))
+                .filter(|&(_, &keep)| keep)
+                .map(|(o, _)| o.clone())
                 .collect();
             if kept.is_empty() {
                 dict.remove("Filter");
@@ -494,13 +495,8 @@ fn strip_crypt_filter_from_dict(dict: &mut Dict) {
                         let kept_parms: Vec<Object> = parms
                             .iter()
                             .enumerate()
-                            .filter_map(|(idx, p)| {
-                                keep_mask
-                                    .get(idx)
-                                    .copied()
-                                    .unwrap_or(true)
-                                    .then(|| p.clone())
-                            })
+                            .filter(|&(idx, _)| keep_mask.get(idx).copied().unwrap_or(true))
+                            .map(|(_, p)| p.clone())
                             .collect();
                         if kept_parms.is_empty() || kept_parms.iter().all(Object::is_null) {
                             dict.remove(dp_key);

@@ -2071,7 +2071,7 @@ mod tests {
             }
         });
 
-        let id_bytes = PdfString::new_hex(&[0xAB; 16]);
+        let id_bytes = PdfString::new_hex([0xAB; 16]);
         edit.set_trailer_entry(
             "ID",
             Some(vec![Object::from(id_bytes.clone()), Object::from(id_bytes)].into()),
