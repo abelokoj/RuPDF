@@ -2059,10 +2059,6 @@ impl Device {
 
     /// Begins recording a repeating tiling pattern cell.
     #[wasm_bindgen(js_name = beginTile)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "matches WASM Device.beginTile JS signature"
-    )]
     pub fn begin_tile(
         &self,
         view: &[f32],

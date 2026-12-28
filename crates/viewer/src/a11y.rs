@@ -1456,12 +1456,11 @@ mod tests {
                 &mut looks,
             )
             .expect("combo");
-        FormEdit::new(&mut edit)
+        let mut combo_edit = FormEdit::new(&mut edit)
             .field(combo_id)
-            .expect("combo edit")
-            .set_options(&[ChoiceOption::new("Alpha"), ChoiceOption::new("Beta")])
-            .finish(&mut looks)
-            .expect("combo options");
+            .expect("combo edit");
+        combo_edit.set_options(&[ChoiceOption::new("Alpha"), ChoiceOption::new("Beta")]);
+        combo_edit.finish(&mut looks).expect("combo options");
 
         looks.finish(&mut edit).expect("looks");
         let pdf_bytes: Arc<[u8]> =

@@ -1730,6 +1730,76 @@ const _: () = {
     assert_shared::<McpServer>();
 };
 
+/// Resolves a writable output path `joined` within canonical `root_canonical`, walking upward to
+/// the deepest existing ancestor, rejecting non-normal trailing components, and rejecting any live
+/// or dangling symlink at the destination.
+fn resolve_output_within_root(joined: &Path, root_canonical: &Path) -> Option<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(joined)
+        && meta.file_type().is_symlink()
+    {
+        return None;
+    }
+
+    let mut cur = joined.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canon_ancestor = loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let canon = fs::canonicalize(&cur).ok()?;
+                break canon;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                match cur.components().next_back()? {
+                    Component::Normal(seg) => suffix.push(seg.to_os_string()),
+                    _ => return None,
+                }
+                cur = cur.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    };
+
+    if !canon_ancestor.starts_with(root_canonical) {
+        return None;
+    }
+
+    let mut final_path = canon_ancestor;
+    for seg in suffix.into_iter().rev() {
+        final_path.push(seg);
+    }
+
+    if !final_path.starts_with(root_canonical) {
+        return None;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let canon_final = fs::canonicalize(&final_path).ok()?;
+        if !canon_final.starts_with(root_canonical) {
+            return None;
+        }
+    }
+    Some(final_path)
+}
+
+/// Creates missing parent directories for a sandbox-validated output path and re-checks that the
+/// destination itself is not a symbolic link immediately before writing.
+fn prepare_output_parent(path: &Path) -> Result<(), McpError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(McpError::AccessDenied(format!(
+            "refusing to write through symbolic link {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::env;
@@ -2162,74 +2232,4 @@ mod tests {
             );
         }
     }
-}
-
-/// Resolves a writable output path `joined` within canonical `root_canonical`, walking upward to
-/// the deepest existing ancestor, rejecting non-normal trailing components, and rejecting any live
-/// or dangling symlink at the destination.
-fn resolve_output_within_root(joined: &Path, root_canonical: &Path) -> Option<PathBuf> {
-    if let Ok(meta) = fs::symlink_metadata(joined)
-        && meta.file_type().is_symlink()
-    {
-        return None;
-    }
-
-    let mut cur = joined.to_path_buf();
-    let mut suffix: Vec<OsString> = Vec::new();
-    let canon_ancestor = loop {
-        match fs::symlink_metadata(&cur) {
-            Ok(_) => {
-                let canon = fs::canonicalize(&cur).ok()?;
-                break canon;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                match cur.components().next_back()? {
-                    Component::Normal(seg) => suffix.push(seg.to_os_string()),
-                    _ => return None,
-                }
-                cur = cur.parent()?.to_path_buf();
-            }
-            Err(_) => return None,
-        }
-    };
-
-    if !canon_ancestor.starts_with(root_canonical) {
-        return None;
-    }
-
-    let mut final_path = canon_ancestor;
-    for seg in suffix.into_iter().rev() {
-        final_path.push(seg);
-    }
-
-    if !final_path.starts_with(root_canonical) {
-        return None;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&final_path) {
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-        let canon_final = fs::canonicalize(&final_path).ok()?;
-        if !canon_final.starts_with(root_canonical) {
-            return None;
-        }
-    }
-    Some(final_path)
-}
-
-/// Creates missing parent directories for a sandbox-validated output path and re-checks that the
-/// destination itself is not a symbolic link immediately before writing.
-fn prepare_output_parent(path: &Path) -> Result<(), McpError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err(McpError::AccessDenied(format!(
-            "refusing to write through symbolic link {}",
-            path.display()
-        )));
-    }
-    Ok(())
 }

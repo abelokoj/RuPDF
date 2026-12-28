@@ -203,7 +203,8 @@ class RuPdfTest {
                      Pixmap gray = pix.convertToColorSpace(ColorSpace.DeviceGray)) {
                     assertEquals(612, pix.getWidth());
                     assertEquals(792, pix.getHeight());
-                    assertEquals(1, gray.getNumberOfComponents());
+                    assertEquals(2, gray.getNumberOfComponents());
+                    assertTrue(gray.getAlpha());
                     assertTrue(pix.asPNG().length > 8);
                     assertEquals(612, bmp.getWidth());
 

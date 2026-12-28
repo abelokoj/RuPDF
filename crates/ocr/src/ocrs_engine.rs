@@ -1216,8 +1216,10 @@ mod tests {
                 }],
             }],
         };
-        let mut opts = OcrOptions::default();
-        opts.language = LanguageSpec::parse("eng+deu").expect("parse eng+deu");
+        let opts = OcrOptions {
+            language: LanguageSpec::parse("eng+deu").expect("parse eng+deu"),
+            ..Default::default()
+        };
         let res = assemble_ocr_result(
             vec![line_en, line_de],
             PageGeometry {
@@ -1242,8 +1244,10 @@ mod tests {
     #[test]
     fn assemble_result_sorts_rtl_words_in_upright_space_across_rotations() {
         let ara = LanguageCode::parse("ara").expect("parse ara");
-        let mut opts = OcrOptions::default();
-        opts.language = LanguageSpec::parse("ara").expect("parse ara");
+        let opts = OcrOptions {
+            language: LanguageSpec::parse("ara").expect("parse ara"),
+            ..Default::default()
+        };
 
         // In upright space, "FIRST" sits on the right (x=60..90) and "SECOND" sits on the left
         // (x=10..40). RTL reading order must always place the rightmost upright word first,

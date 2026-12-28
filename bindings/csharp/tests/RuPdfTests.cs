@@ -367,7 +367,7 @@ public sealed class RuPdfTests
         {
             while (!cts.IsCancellationRequested)
             {
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: false);
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true);
                 GC.WaitForPendingFinalizers();
             }
         });

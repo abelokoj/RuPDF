@@ -3485,7 +3485,7 @@ impl PDFPage {
             })?;
         let mut edit = Edit::new(&file);
         edit.update_dict(page_id, |d| {
-            d.set("Rotate", CorePdfObject::Int(i64::from(norm)))
+            d.set("Rotate", CorePdfObject::Int(i64::from(norm)));
         })
         .map_err(|e| to_js_error(e.into()))?;
         self.commit_and_reload(edit.commit(), "set page rotation")
@@ -4249,10 +4249,6 @@ impl PDFAnnotation {
 
     /// Sets line leader and caption geometry.
     #[wasm_bindgen(js_name = setLineDetails)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "matches WASM PDFAnnotation.setLineDetails JS bridge"
-    )]
     pub fn set_line_details(
         &mut self,
         leader: f32,
@@ -6494,7 +6490,7 @@ mod tests {
         let font_dict = font_obj.as_dict().expect("Type0 dict");
         assert!(font_dict.contains_key("ToUnicode"));
         let desc_obj = font_file.get(font_dict, "DescendantFonts");
-        let desc_arr = desc_obj.as_array().expect("DescendantFonts").clone();
+        let desc_arr = desc_obj.as_array().expect("DescendantFonts");
         let cid_obj = font_file.resolve(&desc_arr[0]);
         let cid_dict = cid_obj.as_dict().expect("CIDFont dict");
         assert!(cid_dict.contains_key("FontDescriptor"));
