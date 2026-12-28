@@ -1335,8 +1335,7 @@ fn split_content_streams_separate_strings_and_preserve_inline_images() {
             Event::FillText { text, .. } => Some(
                 text.spans
                     .iter()
-                    .flat_map(|s| s.glyphs.iter())
-                    .map(rupdf_display::TextGlyph::text)
+                    .map(rupdf_display::TextSpan::text)
                     .collect::<String>(),
             ),
             _ => None,

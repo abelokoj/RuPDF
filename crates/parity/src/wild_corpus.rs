@@ -56,6 +56,7 @@ struct WildOptions {
     max_files: usize,
     timeout_secs: u64,
     jobs: usize,
+    max_bugs: Option<usize>,
 }
 
 /// One discovered PDF input under `--dir`.
@@ -268,6 +269,17 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             summary_path.display()
         ));
     }
+    let total_bugs = panics + timeouts + open_diffs + page_diffs + visual_bugs + text_bugs;
+    if let Some(limit) = options.max_bugs
+        && total_bugs > limit
+    {
+        return Err(format!(
+            "wild-corpus detected {total_bugs} bug(s) (TIMEOUT={timeouts}, OPEN_DIFF={open_diffs}, \
+             PAGE_COUNT_DIFF={page_diffs}, VISUAL_BUG={visual_bugs}, TEXT_BUG={text_bugs}), \
+             exceeding --max-bugs {limit}; see {}",
+            summary_path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -279,6 +291,7 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<WildOptions, String> {
     let mut max_files = DEFAULT_MAX_FILES;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut jobs = DEFAULT_JOBS;
+    let mut max_bugs: Option<usize> = None;
 
     let mut idx = 0_usize;
     while let Some(&word) = args.get(idx) {
@@ -337,6 +350,16 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<WildOptions, String> {
                 jobs = parse_positive_usize(raw, "--jobs")?;
                 idx += 2;
             }
+            "--max-bugs" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "expected a non-negative count after --max-bugs".to_owned())?;
+                let limit = raw
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-bugs value '{raw}'"))?;
+                max_bugs = Some(limit);
+                idx += 2;
+            }
             other => return Err(format!("unknown wild-corpus option '{other}'")),
         }
     }
@@ -350,6 +373,7 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<WildOptions, String> {
         max_files,
         timeout_secs,
         jobs,
+        max_bugs,
     })
 }
 
@@ -1634,6 +1658,7 @@ mod tests {
         assert_eq!(defaults.max_files, 1200);
         assert_eq!(defaults.timeout_secs, 15);
         assert_eq!(defaults.jobs, 4);
+        assert_eq!(defaults.max_bugs, None);
 
         let custom = parse_args(
             root,
@@ -1652,9 +1677,12 @@ mod tests {
                 "20",
                 "--jobs",
                 "8",
+                "--max-bugs",
+                "0",
             ],
         )
         .expect("custom options");
+        assert_eq!(custom.max_bugs, Some(0));
         assert_eq!(custom.dir, root.join("corpus"));
         assert_eq!(custom.out_dir, root.join("out/wild"));
         assert_eq!(custom.dpi, 150);

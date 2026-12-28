@@ -377,7 +377,8 @@ jobs:
             --sample-pages 1 \
             --max-files "${{ inputs.max_files || '1200' }}" \
             --timeout-secs 15 \
-            --jobs 4
+            --jobs 4 \
+            --max-bugs 0
       - name: Publish wild-corpus summary
         if: always()
         run: |
