@@ -57,7 +57,7 @@ impl Cell {
 
     /// Packed `(row, x)` order-preserving key for single-integer sorting.
     const fn sort_key(&self) -> u64 {
-        (u64::from(self.row()) << 32) | u64::from((self.x as u32) ^ 0x8000_0000)
+        ((self.row() as u64) << 32) | (((self.x as u32) ^ 0x8000_0000) as u64)
     }
 }
 

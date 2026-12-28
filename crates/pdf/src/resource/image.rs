@@ -709,7 +709,7 @@ impl ImageSource for PdfImage {
             _ => return None,
         };
         let data = match self.coding {
-            Coding::Picture { .. } => picture_bytes(&self.file, &self.stream),
+            Coding::Picture { .. } => picture_bytes_cow(&self.file, &self.stream).into_owned(),
             _ => self.file.stream_bytes(&self.stream).data,
         };
         Some(EncodedImage {

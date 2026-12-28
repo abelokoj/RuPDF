@@ -503,7 +503,7 @@ fn public_equivalent(part: &str) -> Option<Cow<'static, str>> {
     }
     let lower = stem.to_ascii_lowercase();
     let text = NAME_TO_TEXT.get(lower.as_str())?;
-    (!text.chars().any(is_private_use)).then(|| Cow::Borrowed(text.as_str()))
+    (!text.chars().any(is_private_use)).then_some(Cow::Borrowed(text.as_str()))
 }
 
 #[cfg(test)]

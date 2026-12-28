@@ -235,13 +235,14 @@ impl Pixmap {
                 }
             }
         }
+        let depth = format.depth;
         let mut pixmap = Self {
             area,
             format,
             stride,
             resolution: (72.0, 72.0),
             limit,
-            samples: Samples::zeroed(format.depth, total),
+            samples: Samples::zeroed(depth, total),
         };
         pixmap.fill(&pixel[..channels]);
         Ok(pixmap)

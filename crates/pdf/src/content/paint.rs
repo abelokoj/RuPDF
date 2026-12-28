@@ -301,7 +301,7 @@ impl Interpreter<'_, '_> {
                 return;
             };
             let (paint_space, paint_components) = match &state.transfer_fn {
-                Some(tf) => apply_transfer_to_color(space, &color.components, params, tf),
+                Some(tf) => apply_transfer_to_color(space, &color.components.to_arc(), params, tf),
                 None => (space.clone(), color.components.to_arc()),
             };
             Paint {
