@@ -95,7 +95,7 @@ impl DocClass {
         Self::Ok,
     ];
 
-    fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Panic => "PANIC",
             Self::Timeout => "TIMEOUT",
@@ -106,6 +106,20 @@ impl DocClass {
             Self::EngineVariance => "ENGINE_VARIANCE",
             Self::AllReject => "ALL_REJECT",
             Self::Ok => "OK",
+        }
+    }
+
+    const fn description(self) -> &'static str {
+        match self {
+            Self::Panic => "RuPDF crashed or panicked",
+            Self::Timeout => "RuPDF exceeded the per-file timeout",
+            Self::OpenDiff => "MuPDF and PDFium both opened pages, but RuPDF did not",
+            Self::PageCountDiff => "MuPDF and PDFium agreed on page count, but RuPDF disagreed",
+            Self::VisualBug => "MuPDF and PDFium visually agreed, but RuPDF diverged",
+            Self::TextBug => "MuPDF and PDFium agreed on extracted text, but RuPDF diverged",
+            Self::EngineVariance => "MuPDF and PDFium also disagreed (expected engine variance)",
+            Self::AllReject => "All 3 engines rejected or returned 0 pages (not a bug)",
+            Self::Ok => "RuPDF agreed with both oracles on open, pages, render, and text",
         }
     }
 }
@@ -1279,15 +1293,16 @@ fn write_wild_summary(
 
     let _ = writeln!(md, "### Executive Classification Summary");
     let _ = writeln!(md);
-    let _ = writeln!(md, "| Classification | Count | Share |");
-    let _ = writeln!(md, "| --- | ---: | ---: |");
+    let _ = writeln!(md, "| Classification | Count | Share | Meaning |");
+    let _ = writeln!(md, "| --- | ---: | ---: | --- |");
     for cls in DocClass::ALL {
         let count = by_class.get(&cls).copied().unwrap_or(0);
         let _ = writeln!(
             md,
-            "| `{}` | {count} | {} |",
+            "| `{}` | {count} | {} | {} |",
             cls.label(),
-            pct(count, total)
+            pct(count, total),
+            cls.description()
         );
     }
     let _ = writeln!(md);
@@ -1320,6 +1335,18 @@ fn write_wild_summary(
                 get(DocClass::Panic),
             );
         }
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "> **Note on `Reject` (`ALL_REJECT`) and `Variance` (`ENGINE_VARIANCE`):** \
+             `ALL_REJECT` is **not** a RuPDF failure — it means RuPDF, MuPDF, and PDFium all \
+             unanimously rejected the file or returned 0 pages without crashing (typically \
+             password-protected PDFs run without a password, intentionally 0-page documents, or \
+             deliberately corrupted negative test fixtures). If MuPDF and PDFium open a file that \
+             RuPDF fails to open, it is counted under `Open Diff` as a bug. Likewise, \
+             `ENGINE_VARIANCE` marks files where MuPDF and PDFium also disagree with each other \
+             (e.g. missing-font substitution, hinting, or damaged-file recovery differences)."
+        );
         let _ = writeln!(md);
     }
 
@@ -1739,6 +1766,11 @@ mod tests {
         variance.psnr_ru_pf = Some(Some(19.0));
         variance.psnr_mu_pf = Some(Some(20.0));
         assert_eq!(classify_file(variance), DocClass::EngineVariance);
+
+        for cls in DocClass::ALL {
+            assert!(!cls.label().is_empty());
+            assert!(!cls.description().is_empty());
+        }
     }
 
     #[test]
