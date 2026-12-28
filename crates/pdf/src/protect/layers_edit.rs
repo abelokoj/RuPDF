@@ -6,6 +6,7 @@
 //! - Font embedding & replacement: [`embed_missing_fonts`] and [`replace_font`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use rupdf_codec::encode_flate;
 use rupdf_core::Rect;

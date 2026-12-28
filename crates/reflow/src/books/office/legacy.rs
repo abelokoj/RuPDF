@@ -1175,7 +1175,7 @@ fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
         if idx + 1 < hits.len() {
             if end >= start + 2 && &body[end - 2..end] == b"\r\n" {
                 end -= 2;
-            } else if end >= start + 1 && body[end - 1] == b'\n' {
+            } else if end > start && body[end - 1] == b'\n' {
                 end -= 1;
             }
         }

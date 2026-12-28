@@ -870,7 +870,7 @@ const fn default_page_info() -> DjVuPageInfo {
 // ===========================================================================
 
 /// Authentic `DjVu` v3 `ZP`-coder 4-tier adaptation state table (`126` base probability levels =
-/// `252` polarity-paired states covering `0..=251`, with 251-state DjVu v3 progression).
+/// `252` polarity-paired states covering `0..=251`, with 251-state `DjVu` v3 progression).
 ///
 /// Each tuple is `(p, m, up_state, dn_state, flip_mps)`:
 /// - `p`: sub-interval step size (`0x0001..=0x5a7f`).

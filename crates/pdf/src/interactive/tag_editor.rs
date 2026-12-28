@@ -1446,7 +1446,6 @@ fn tag_text_block(
                     saw_preserved_marked = true;
                     if !cur.ops.is_empty() {
                         pending_chunks.push(cur);
-                        cur = TextChunk::new(*artifact_depth > 0);
                     }
                     flush_pending_chunks(&mut pending_chunks, &mut parts, body_size, options);
                     let is_artifact = *tag == "Artifact";
@@ -1468,7 +1467,6 @@ fn tag_text_block(
                     saw_preserved_marked = true;
                     if !cur.ops.is_empty() {
                         pending_chunks.push(cur);
-                        cur = TextChunk::new(*artifact_depth > 0);
                     }
                     flush_pending_chunks(&mut pending_chunks, &mut parts, body_size, options);
                     if frame.is_artifact {
