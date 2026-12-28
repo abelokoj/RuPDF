@@ -38,6 +38,7 @@ getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 
 [lints.rust]
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "forbid"
 missing_docs = "warn"
 unreachable_pub = "warn"
@@ -52,3 +53,10 @@ undocumented_unsafe_blocks = "deny"
 semicolon_if_nothing_returned = "warn"
 use_self = "warn"
 doc_markdown = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

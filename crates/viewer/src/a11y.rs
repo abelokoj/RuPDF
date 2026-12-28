@@ -1456,9 +1456,8 @@ mod tests {
                 &mut looks,
             )
             .expect("combo");
-        let mut combo_edit = FormEdit::new(&mut edit)
-            .field(combo_id)
-            .expect("combo edit");
+        let mut form_edit = FormEdit::new(&mut edit);
+        let mut combo_edit = form_edit.field(combo_id).expect("combo edit");
         combo_edit.set_options(&[ChoiceOption::new("Alpha"), ChoiceOption::new("Beta")]);
         combo_edit.finish(&mut looks).expect("combo options");
 

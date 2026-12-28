@@ -2806,7 +2806,7 @@ Document	java binding	14	done	bindings/java/java/org/rupdf/Document.java::Docume
 DocumentWriter	java binding	14	done	bindings/java/java/org/rupdf/DocumentWriter.java::DocumentWriter	
 DrawDevice	java binding	14	done	bindings/java/java/org/rupdf/DrawDevice.java::DrawDevice	
 FileStream	java binding	14	done	bindings/java/java/org/rupdf/FileStream.java::FileStream	
-FitzInputStream	java binding	14	done	bindings/java/java/org/rupdf/FitzInputStream.java::FitzInputStream	
+RuPdfInputStream	java binding	14	done	bindings/java/java/org/rupdf/RuPdfInputStream.java::RuPdfInputStream	
 Font	java binding	14	done	bindings/java/java/org/rupdf/Font.java::Font	
 Image	java binding	14	done	bindings/java/java/org/rupdf/Image.java::Image	
 Link	java binding	14	done	bindings/java/java/org/rupdf/Link.java::Link	
