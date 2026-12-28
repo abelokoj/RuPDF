@@ -35,6 +35,7 @@ const EOC: u16 = 0xffd9;
 const MAX_DECOMP_LEVELS: u8 = 32;
 const MAX_LAYERS: u16 = 64;
 const MAX_BITPLANES: u8 = 31;
+const MAX_POC_ENTRIES: usize = 256;
 
 /// Geometry of a decoded codestream canvas before tile rows are streamed into the output image.
 #[derive(Debug, Clone, Copy)]
@@ -502,7 +503,13 @@ pub(super) fn decode_codestream_into<O>(
                 let (c, shift) = parse_rgn(body, num_comps)?;
                 main_roi[c] = shift;
             }
-            POC => main_poc.extend(parse_poc(body, num_comps)?),
+            POC => {
+                let entries = parse_poc(body, num_comps)?;
+                if main_poc.len().saturating_add(entries.len()) > MAX_POC_ENTRIES {
+                    return Err(CodecError::LimitExceeded);
+                }
+                main_poc.extend(entries);
+            }
             PPM => {
                 if let Some((z, rest)) = body.split_first() {
                     ppm_chunks.push((*z, rest));
@@ -671,7 +678,13 @@ pub(super) fn decode_codestream_into<O>(
                     let (c, shift) = parse_rgn(body, num_comps)?;
                     tile.components[c].roi_shift = shift;
                 }
-                POC => tile.poc.extend(parse_poc(body, num_comps)?),
+                POC => {
+                    let entries = parse_poc(body, num_comps)?;
+                    if tile.poc.len().saturating_add(entries.len()) > MAX_POC_ENTRIES {
+                        return Err(CodecError::LimitExceeded);
+                    }
+                    tile.poc.extend(entries);
+                }
                 PPT => {
                     if let Some((z, rest)) = body.split_first() {
                         ppt_chunks.push((*z, rest));
@@ -944,6 +957,8 @@ struct CompEmitMeta {
     ch: usize,
     dx: usize,
     dy: usize,
+    comp_x0: usize,
+    comp_y0: usize,
     x_off: usize,
     y_off: usize,
     shift: i64,
@@ -1161,6 +1176,8 @@ fn decode_tile_into<'a>(
     let out_y0 = tile_out_rect.y0 - global_rect.y0;
     row_buf.resize(area_w * num_comps, 0);
 
+    let tile_x0 = tile_out_rect.x0 as usize;
+    let tile_y0 = tile_out_rect.y0 as usize;
     let comp_meta: Vec<CompEmitMeta> = tile
         .components
         .iter()
@@ -1178,6 +1195,8 @@ fn decode_tile_into<'a>(
             } else {
                 1
             },
+            comp_x0: rect.x0 as usize,
+            comp_y0: rect.y0 as usize,
             x_off: tile_out_rect.x0.saturating_sub(rect.x0) as usize,
             y_off: tile_out_rect.y0.saturating_sub(rect.y0) as usize,
             shift: 1_i64 << (comp.siz.precision - 1),
@@ -1193,12 +1212,16 @@ fn decode_tile_into<'a>(
         let sx = if meta.dx == 1 {
             (meta.x_off + lx).min(meta.cw - 1)
         } else {
-            (lx / meta.dx).min(meta.cw - 1)
+            ((tile_x0 + lx) / meta.dx)
+                .saturating_sub(meta.comp_x0)
+                .min(meta.cw - 1)
         };
         let sy = if meta.dy == 1 {
             (meta.y_off + ly).min(meta.ch - 1)
         } else {
-            (ly / meta.dy).min(meta.ch - 1)
+            ((tile_y0 + ly) / meta.dy)
+                .saturating_sub(meta.comp_y0)
+                .min(meta.ch - 1)
         };
         Some(sy * meta.cw + sx)
     };
@@ -1339,10 +1362,10 @@ fn build_precincts<'a>(
             for (yi, cby) in (cby0..cby1).enumerate() {
                 for (xi, cbx) in (cbx0..cbx1).enumerate() {
                     let cb_rect = Rect32 {
-                        x0: cbx * cb_w,
-                        y0: cby * cb_h,
-                        x1: (cbx + 1) * cb_w,
-                        y1: (cby + 1) * cb_h,
+                        x0: cbx.saturating_mul(cb_w),
+                        y0: cby.saturating_mul(cb_h),
+                        x1: cbx.saturating_add(1).saturating_mul(cb_w),
+                        y1: cby.saturating_add(1).saturating_mul(cb_h),
                     }
                     .intersect(area);
                     blocks.push(CodeBlockState {
@@ -1597,7 +1620,7 @@ fn build_progression_packets(
     out
 }
 
-fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
         let r = a % b;
         a = b;
@@ -1611,9 +1634,11 @@ fn min_grid_steps(
     comp_res: &[Vec<ResolutionGeom>],
     comps: Range<usize>,
     res_range: Range<u8>,
-) -> (u32, u32) {
-    let mut step_x_gcd = 0_u32;
-    let mut step_y_gcd = 0_u32;
+) -> (u64, u64) {
+    let mut step_x_gcd = 0_u64;
+    let mut step_y_gcd = 0_u64;
+    let fallback_x = u64::from(tile.rect.width()).max(1);
+    let fallback_y = u64::from(tile.rect.height()).max(1);
     for c in comps {
         let comp = &tile.components[c];
         let nl = comp.coding.decomp_levels;
@@ -1626,40 +1651,50 @@ fn min_grid_steps(
             }
             let shift_x = u32::from(rg.ppx) + u32::from(nl - r);
             let shift_y = u32::from(rg.ppy) + u32::from(nl - r);
-            if let Some(step_x) = 1_u32
+            let step_x = 1_u64
                 .checked_shl(shift_x)
-                .and_then(|s| s.checked_mul(comp.siz.dx))
-            {
-                step_x_gcd = if step_x_gcd == 0 {
-                    step_x
-                } else {
-                    gcd_u32(step_x_gcd, step_x)
-                };
-            }
-            if let Some(step_y) = 1_u32
+                .and_then(|s| s.checked_mul(u64::from(comp.siz.dx)))
+                .unwrap_or(fallback_x);
+            step_x_gcd = if step_x_gcd == 0 {
+                step_x
+            } else {
+                gcd_u64(step_x_gcd, step_x)
+            };
+            let step_y = 1_u64
                 .checked_shl(shift_y)
-                .and_then(|s| s.checked_mul(comp.siz.dy))
-            {
-                step_y_gcd = if step_y_gcd == 0 {
-                    step_y
-                } else {
-                    gcd_u32(step_y_gcd, step_y)
-                };
-            }
+                .and_then(|s| s.checked_mul(u64::from(comp.siz.dy)))
+                .unwrap_or(fallback_y);
+            step_y_gcd = if step_y_gcd == 0 {
+                step_y
+            } else {
+                gcd_u64(step_y_gcd, step_y)
+            };
         }
     }
-    (step_x_gcd.max(1), step_y_gcd.max(1))
+    let step_x = if step_x_gcd == 0 {
+        fallback_x
+    } else {
+        step_x_gcd
+    };
+    let step_y = if step_y_gcd == 0 {
+        fallback_y
+    } else {
+        step_y_gcd
+    };
+    (step_x.max(1), step_y.max(1))
 }
 
-fn for_grid_positions(rect: Rect32, (step_x, step_y): (u32, u32), mut f: impl FnMut(u32, u32)) {
+fn for_grid_positions(rect: Rect32, (step_x, step_y): (u64, u64), mut f: impl FnMut(u32, u32)) {
     if rect.is_empty() {
         return;
     }
-    let mut y = rect.y0;
-    while y < rect.y1 {
-        let mut x = rect.x0;
-        while x < rect.x1 {
-            f(x, y);
+    let x1 = u64::from(rect.x1);
+    let y1 = u64::from(rect.y1);
+    let mut y = u64::from(rect.y0);
+    while y < y1 {
+        let mut x = u64::from(rect.x0);
+        while x < x1 {
+            f(x as u32, y as u32);
             let next_x = ((x / step_x) + 1).saturating_mul(step_x);
             x = if next_x > x { next_x } else { break };
         }
@@ -2317,7 +2352,11 @@ fn parse_rgn(body: &[u8], num_comps: usize) -> Result<(usize, u8), CodecError> {
     if body[off] != 0 {
         return Err(CodecError::Unsupported("JPEG 2000 ROI style"));
     }
-    Ok((comp, body[off + 1]))
+    let shift = body[off + 1];
+    if shift > MAX_BITPLANES {
+        return Err(CORRUPT);
+    }
+    Ok((comp, shift))
 }
 
 fn parse_poc(body: &[u8], num_comps: usize) -> Result<Vec<PocVolume>, CodecError> {
@@ -2357,4 +2396,71 @@ fn parse_poc(body: &[u8], num_comps: usize) -> Result<Vec<PocVolume>, CodecError
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn min_grid_steps_handles_shift_32_and_above_in_u64() {
+        let coding = CodingParams {
+            use_sop: false,
+            use_eph: false,
+            decomp_levels: 20,
+            cb_width_exp: 4,
+            cb_height_exp: 4,
+            cb_style: CodeBlockStyle::from_u8(0),
+            wavelet: Wavelet::Reversible53,
+            precincts: vec![(15, 15); 21],
+        };
+        let tile = TileState {
+            rect: Rect32 {
+                x0: 0,
+                y0: 0,
+                x1: 1_000_000,
+                y1: 1_000_000,
+            },
+            progression: Progression::Rpcl,
+            num_layers: 1,
+            mct: false,
+            poc: Vec::new(),
+            components: vec![TileComponentCfg {
+                siz: ComponentSiz {
+                    precision: 8,
+                    dx: 1,
+                    dy: 1,
+                },
+                coding,
+                quant: QuantParams {
+                    style: QuantStyle::None,
+                    guard_bits: 2,
+                    steps: vec![(8, 0); 61],
+                },
+                roi_shift: 0,
+            }],
+            parts: Vec::new(),
+        };
+        let comp_res = vec![vec![ResolutionGeom {
+            rect: Rect32 {
+                x0: 0,
+                y0: 0,
+                x1: 1,
+                y1: 1,
+            },
+            ppx: 15,
+            ppy: 15,
+            num_px: 1,
+            num_py: 1,
+            subbands: 0..1,
+        }]];
+
+        // shift = 15 + 20 = 35 >= 32: must compute 1_u64 << 35 instead of falling back to 1.
+        let steps = min_grid_steps(&tile, &comp_res, 0..1, 0..1);
+        assert_eq!(steps, (1_u64 << 35, 1_u64 << 35));
+
+        let mut visits = 0_usize;
+        for_grid_positions(tile.rect, steps, |_, _| visits += 1);
+        assert_eq!(visits, 1);
+    }
 }

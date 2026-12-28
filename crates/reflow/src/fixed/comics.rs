@@ -303,8 +303,8 @@ mod tests {
         .expect("a comic");
         assert_eq!(document.page_count(&CancelToken::new()).ok(), Some(3));
         assert_eq!(document.page_size(0).ok(), Some(BLANK_PAGE));
-        assert_eq!(document.page_size(1).ok(), Some((1.5, 1.5)));
-        assert_eq!(document.page_size(2).ok(), Some((7.5, 7.5)));
+        assert_eq!(document.page_size(1).ok(), Some((2.0, 2.0)));
+        assert_eq!(document.page_size(2).ok(), Some((10.0, 10.0)));
         assert!(document.display_list(0, &PageOptions::default()).is_err());
         assert!(!document.take_warnings().is_empty());
         assert!(matches!(document.links(3), Err(PageError::NoSuchPage(3))));

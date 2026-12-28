@@ -13,7 +13,7 @@
 //! - [`hit_test`], [`tab_order`], [`TextSession`], [`ChoiceSession`], and [`Interaction`] provide
 //!   UI-less hit testing, focus/tab navigation, text editing, and choice selection.
 //! - [`ScriptEngine`] and [`FormScriptHost`] run PDF form scripts (disabled by default) with
-//!   Acrobat `Doc`, `Field`, `Event`, `Annot`, `app`, `util`, `color`, `console`, and `AF*`
+//!   `Doc`, `Field`, `Event`, `Annot`, `app`, `util`, `color`, `console`, and `AF*`
 //!   functions in exact Keystroke -> Validate -> Calculate -> Format order.
 //!
 //! Every change goes through [`crate::syntax::Edit`] or [`crate::syntax::History`] and produces a
@@ -61,8 +61,8 @@ pub use interact::{
     hit_test_user_space, next_focusable, tab_order,
 };
 pub use multifill::{
-    FlattenMode, MultifillOptions, UnknownFieldPolicy, multifill_forms, parse_csv_records,
-    parse_json_records,
+    FillRecord, FillValue, FlattenMode, MultifillOptions, UnknownFieldPolicy, multifill_forms,
+    parse_csv_records, parse_json_records,
 };
 pub use rich::{RichParagraph, RichRun, RichStyle, RichText, TextDirection};
 pub use script::{
@@ -75,7 +75,8 @@ pub use style::{
     Highlight, LineEnding, TextAlign,
 };
 pub use tag_editor::{
-    AutoTagOptions, AutoTagReport, TagEditor, TagNode, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
+    AutoTagOptions, AutoTagReport, TagChild, TagEditor, TagNode, TagNodeId, TagOverwritePolicy,
+    auto_tag_pdf,
 };
 
 const _: () = {

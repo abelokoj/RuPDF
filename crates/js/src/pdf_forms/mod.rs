@@ -1,4 +1,4 @@
-//! Acrobat's objects and functions for form scripts, written from Adobe's public documentation.
+//! Standard PDF form `JavaScript` objects and functions.
 //!
 //! The `AF` functions read and change a global object named `event`. Whoever fires an event sets
 //! it first.
@@ -171,7 +171,7 @@ fn named(
 
 // ----- The event -----
 
-/// The global `event`, with the properties that Acrobat gives it.
+/// The global `event`, with standard PDF form event properties.
 struct Event(Object);
 
 impl Event {
@@ -204,7 +204,7 @@ impl Event {
         let mut place = |name: &str| -> Result<Option<usize>, ScriptError> {
             let place = scope.get(&self.0, name)?;
             let place = scope.to_number(&place)?;
-            // Acrobat gives -1 where nothing is selected.
+            // PDF form hosts give -1 where nothing is selected.
             Ok((place >= 0.0).then_some(place as usize))
         };
         let start = place("selStart")?.unwrap_or(0).min(value.len());

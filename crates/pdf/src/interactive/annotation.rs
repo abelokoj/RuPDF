@@ -816,7 +816,7 @@ impl Annotation {
 
 /// Finds the corners of a quadrilateral, whichever order the file has them in.
 ///
-/// The standard asks for counterclockwise points, but Acrobat and almost everyone else write the
+/// The standard asks for counterclockwise points, but many PDF writers emit the
 /// upper pair and then the lower pair.
 fn read_quad(numbers: [f32; 8]) -> Quad {
     let [a, b, c, d] = [0, 2, 4, 6].map(|at| Point::new(numbers[at], numbers[at + 1]));

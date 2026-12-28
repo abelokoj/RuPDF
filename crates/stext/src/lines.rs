@@ -347,9 +347,16 @@ fn add_lines(
                 spaces.clear();
             } else if rules.options.preserve_whitespace {
                 piece.append(&mut spaces);
-            } else {
-                let is_visible = gap >= tuning.spurious_space_gap * cluster.size;
-                piece.extend(spaces.drain(..).next().filter(|_| is_visible));
+            } else if let Some(space) = spaces.drain(..).next() {
+                let zero_width_space = space.u1 <= space.u0;
+                let is_visible = if zero_width_space {
+                    gap >= 0.0
+                } else {
+                    gap >= tuning.spurious_space_gap * cluster.size
+                };
+                if is_visible {
+                    piece.push(space);
+                }
             }
         }
         end = Some((
@@ -581,4 +588,74 @@ pub(crate) fn body(line: &RawLine) -> (f32, f32) {
         line.v - BODY_ABOVE * line.size,
         line.v + BODY_BELOW * line.size,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use rupdf_core::{ColorRgba8, Point, Quad};
+
+    use super::*;
+    use crate::{FontId, TextChar};
+
+    fn make_raw_char(c: char, x0: f32, x1: f32, seq: u32) -> RawChar {
+        let size = 10.0;
+        let y = 20.0;
+        RawChar {
+            ch: TextChar {
+                c,
+                origin: Point::new(x0, y),
+                quad: Quad {
+                    ul: Point::new(x0, y - 8.0),
+                    ur: Point::new(x1, y - 8.0),
+                    ll: Point::new(x0, y + 2.0),
+                    lr: Point::new(x1, y + 2.0),
+                },
+                size,
+                color: ColorRgba8::BLACK,
+                style: Style::default(),
+                bidi_level: 0,
+                font: FontId(0),
+                language: None,
+                structure: None,
+            },
+            pen: Point::new(x0, y),
+            end: Point::new(x1, y),
+            frame: Frame::HORIZONTAL,
+            is_vertical: false,
+            starts: true,
+            node: 0,
+            seq,
+        }
+    }
+
+    #[test]
+    fn zero_width_explicit_space_is_preserved_when_non_overlapping() {
+        let options = StextOptions::default();
+        let rules = LineRules {
+            options: &options,
+            tags: None,
+        };
+
+        // Non-overlapping (`gap == 0.0`) explicit zero-width space (e.g. Type 3 font with 0 Tw).
+        let chars = vec![
+            make_raw_char('a', 0.0, 10.0, 0),
+            make_raw_char(' ', 10.0, 10.0, 1),
+            make_raw_char('b', 10.0, 20.0, 2),
+        ];
+        let lines = build(&chars, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(lines.len(), 1);
+        let text: String = lines[0].letters().collect();
+        assert_eq!(text, "a b");
+
+        // Overlapping (`gap < 0.0`) zero-width space is still dropped as spurious.
+        let overlapping = vec![
+            make_raw_char('a', 0.0, 10.0, 0),
+            make_raw_char(' ', 9.0, 9.0, 1),
+            make_raw_char('b', 9.0, 19.0, 2),
+        ];
+        let lines_ov = build(&overlapping, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(lines_ov.len(), 1);
+        let text_ov: String = lines_ov[0].letters().collect();
+        assert_eq!(text_ov, "ab");
+    }
 }

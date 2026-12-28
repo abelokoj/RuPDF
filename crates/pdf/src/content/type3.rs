@@ -160,7 +160,7 @@ impl Interpreter<'_> {
         let outer = mem::take(&mut self.glyph_colors);
         let events = self.record(&procedure, frame, None, GLYPH_SPACE);
         let colors = mem::replace(&mut self.glyph_colors, outer);
-        if colors.inherited && colors.own {
+        if colors.inherited_stroke || (colors.inherited_fill && colors.own) {
             return Glyph {
                 drawing: None,
                 kind: GlyphKind::Mixed,
@@ -227,3 +227,55 @@ const _: () = {
     assert_shared::<Programs>();
     assert_shared::<Type3Program>();
 };
+
+#[cfg(test)]
+mod tests {
+    use rupdf_display::Event;
+
+    use super::super::testing::{events, page_file, stream_object};
+
+    #[test]
+    fn stroked_type3_glyphs_use_live_page_stroke_and_fill_colors() {
+        let square = stream_object("", "100 0 0 0 80 80 d1 0 0 80 80 re S");
+        let triangle = stream_object("", "100 0 0 0 80 80 d1 0 0 m 80 0 l 40 80 l b*");
+        let font = "<< /Type /Font /Subtype /Type3 \
+                    /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] \
+                    /CharProcs << /square 11 0 R /triangle 12 0 R >> \
+                    /Encoding << /Differences [97 /square /triangle] >> \
+                    /FirstChar 97 /LastChar 98 /Widths [100 100] >>";
+        let file = page_file(
+            "0 0 1 rg 1 0 0 RG BT /F1 20 Tf 10 20 Td (ab) Tj ET",
+            "/Resources << /Font << /F1 10 0 R >> >>",
+            &[(10, font), (11, &square), (12, &triangle)],
+        );
+
+        let mut stroke_colors: Vec<Vec<f32>> = Vec::new();
+        let mut fill_colors: Vec<Vec<f32>> = Vec::new();
+        for event in events(&file) {
+            match event {
+                Event::StrokePath { paint, .. } => stroke_colors.push(paint.components.to_vec()),
+                Event::FillPath { paint, .. } => fill_colors.push(paint.components.to_vec()),
+                _ => {}
+            }
+        }
+        // Both /square (S) and /triangle (b*) must emit StrokePath with live RED stroke [1, 0, 0].
+        assert_eq!(
+            stroke_colors.len(),
+            2,
+            "expected 2 red strokes: {stroke_colors:?}"
+        );
+        assert!(
+            stroke_colors
+                .iter()
+                .all(|c| c.as_slice() == [1.0, 0.0, 0.0]),
+            "strokes must use live page red stroke color, got {stroke_colors:?}"
+        );
+        // /triangle (b*) must also emit FillPath with live BLUE fill [0, 0, 1].
+        assert_eq!(
+            fill_colors.len(),
+            1,
+            "expected 1 blue fill: {fill_colors:?}"
+        );
+        assert_eq!(fill_colors[0].as_slice(), [0.0, 0.0, 1.0]);
+    }
+}

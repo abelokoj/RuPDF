@@ -116,6 +116,7 @@ pub(super) struct SvgBuilder {
     pub(super) page_bounds: Rect,
     defs: Vec<String>,
     body: String,
+    id_prefix: String,
     next_id: usize,
     image_ids: HashMap<[u8; 32], String>,
     pattern_ids: HashMap<PatternKey, String>,
@@ -139,6 +140,7 @@ impl SvgBuilder {
             page_bounds: Rect::default(),
             defs: Vec::new(),
             body: String::new(),
+            id_prefix: String::new(),
             next_id: 0,
             image_ids: HashMap::new(),
             pattern_ids: HashMap::new(),
@@ -170,9 +172,13 @@ impl SvgBuilder {
         }
     }
 
+    fn set_id_prefix(&mut self, prefix: impl Into<String>) {
+        self.id_prefix = prefix.into();
+    }
+
     pub(super) fn alloc_id(&mut self, prefix: &str) -> String {
         self.next_id += 1;
-        format!("{prefix}{}", self.next_id)
+        format!("{}{prefix}{}", self.id_prefix, self.next_id)
     }
 
     pub(super) fn push_def(&mut self, def: String) {
@@ -1051,6 +1057,7 @@ pub(crate) fn render_background_layer(
     list: &DisplayList,
     bounds: Rect,
     scale: f32,
+    id_prefix: &str,
 ) -> Result<Option<String>, OutputError> {
     if bounds.is_empty() || bounds.is_infinite() {
         return Ok(None);
@@ -1075,6 +1082,7 @@ pub(crate) fn render_background_layer(
         mask_or_tile_depth: 0,
         has_graphics: false,
     };
+    filter.inner.set_id_prefix(id_prefix);
     filter.inner.start_page(bounds, false);
     list.replay(&mut filter, &ReplayOptions::default())?;
     filter.inner.close_all_scopes();
@@ -1105,6 +1113,7 @@ pub(crate) fn render_text_page_background(
     page: &rupdf_stext::TextPage,
     bounds: Rect,
     scale: f32,
+    id_prefix: &str,
 ) -> Option<String> {
     if bounds.is_empty() || bounds.is_infinite() {
         return None;
@@ -1125,6 +1134,7 @@ pub(crate) fn render_text_page_background(
         page_gap: 0.0,
     };
     let mut builder = SvgBuilder::new(options, context);
+    builder.set_id_prefix(id_prefix);
     builder.start_page(bounds, false);
     let mut has_graphics = false;
     collect_text_page_block_graphics(page.blocks(), &mut builder, &mut has_graphics);

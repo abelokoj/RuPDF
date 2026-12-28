@@ -18,6 +18,7 @@ use rupdf::{
     insert_text,
 };
 use rupdf_core::{CancelToken, Matrix, Point, Rect};
+use rupdf_display::{Destination, DestinationView};
 use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::{LayoutClassifier, extract_charts_from_display_list, extract_key_value_pairs};
 use rupdf_pdf::content::{
@@ -27,11 +28,12 @@ use rupdf_pdf::content::{
 use rupdf_pdf::interactive::Form;
 use rupdf_pdf::protect::{
     DeleteLayerMode, LayerDefaultVisibility, LayerLockPolicy, LayerSpec,
-    assign_page_content_to_layer, create_layer, delete_layer, embed_missing_fonts, rename_layer,
-    replace_font, set_layer_default_visibility,
+    assign_page_content_to_layer, create_layer, delete_layer, embed_missing_fonts,
+    named_destinations, page_labels, remove_named_destination, rename_layer, replace_font,
+    set_layer_default_visibility, set_named_destination, set_page_labels,
 };
 use rupdf_pdf::syntax::write::{WriteOptions, save, write as write_pdf_bytes};
-use rupdf_pdf::syntax::{File, ObjRef, OpenOptions as PdfOpenOptions};
+use rupdf_pdf::syntax::{File, LabelRange, LabelStyle, ObjRef, OpenOptions as PdfOpenOptions};
 use rupdf_pdf::writer::{
     PdfBuilder, PdfWriteOptions, PdfXLevel, PdfXOptions, StandardFont, Trapped, convert_document,
     prepare_pdfx,
@@ -44,9 +46,10 @@ use rupdf_stext::{StextOptions, TextPage, extract_mathml_from_page};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
+use crate::commands::assemble_cmds::extract_subaction;
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    RunIo, apply_parsed_resource_dirs, build_font_library, write_output_bytes,
+    RunIo, apply_parsed_resource_dirs, build_font_library, merged_resource_dirs, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -60,7 +63,8 @@ use crate::pages::parse_page_ranges;
 ///
 /// Returns [`CliError`] on invalid flags, unreadable input, or PDF editing failures.
 pub(crate) fn run_edit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
-    let Some((subcmd, rest)) = args.split_first() else {
+    let (action_opt, forwarded) = extract_subaction(args);
+    let Some(subcmd) = action_opt else {
         write_edit_help(io)?;
         return Ok(());
     };
@@ -70,16 +74,18 @@ pub(crate) fn run_edit(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     match subcmd.as_str() {
-        "objects" => run_edit_objects(rest, io),
-        "replace-text" => run_edit_replace_text(rest, io),
-        "insert-text" => run_edit_insert_text(rest, io),
-        "insert-html" => run_edit_insert_html(rest, io),
-        "insert-image" => run_edit_insert_image(rest, io),
-        "autolink" => run_edit_autolink(rest, io),
-        "layers" => run_edit_layers(rest, io),
-        "embed-fonts" => run_edit_embed_fonts(rest, io),
+        "objects" => run_edit_objects(&forwarded, io),
+        "replace-text" => run_edit_replace_text(&forwarded, io),
+        "insert-text" => run_edit_insert_text(&forwarded, io),
+        "insert-html" => run_edit_insert_html(&forwarded, io),
+        "insert-image" => run_edit_insert_image(&forwarded, io),
+        "autolink" => run_edit_autolink(&forwarded, io),
+        "layers" => run_edit_layers(&forwarded, io),
+        "embed-fonts" => run_edit_embed_fonts(&forwarded, io),
+        "page-labels" => run_edit_page_labels(&forwarded, io),
+        "named-dest" => run_edit_named_dest(&forwarded, io),
         other => Err(CliError::usage(format!(
-            "unknown edit subcommand {other:?}; expected objects, replace-text, insert-text, insert-html, insert-image, autolink, layers, or embed-fonts"
+            "unknown edit subcommand {other:?}; expected objects, replace-text, insert-text, insert-html, insert-image, autolink, layers, embed-fonts, page-labels, or named-dest"
         ))),
     }
 }
@@ -924,11 +930,11 @@ fn run_edit_embed_fonts(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         let font = Font::from_bytes(raw_font, 0)?;
         replace_font(&file, font_name, &font)?
     } else {
-        let font_dirs: Vec<PathBuf> = parsed
-            .long_values("font-dir")
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let font_dirs: Vec<PathBuf> =
+            merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"))
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
         let fonts = if font_dirs.is_empty() {
             Arc::new(FontLibrary::bundled().with_system_fonts())
         } else {
@@ -960,6 +966,276 @@ fn run_edit_embed_fonts(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     Ok(())
 }
 
+fn run_edit_page_labels(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+    let spec = FlagSpec {
+        short: "p:o:",
+        long: &[
+            LongFlag::value("password"),
+            LongFlag::value("output"),
+            LongFlag::switch("list"),
+            LongFlag::switch("clear"),
+            LongFlag::value("range"),
+        ],
+        stop_at_first_positional: false,
+    };
+    let parsed = ParsedArgs::parse(args, &spec)?;
+    let json_mode = parsed.json || io.global_json;
+    if parsed.help || parsed.positionals().is_empty() {
+        writeln!(
+            io.stdout,
+            "Usage: {} edit page-labels [--list] [--clear] [--range <page:style[:prefix[:start]]>] [-o <out.pdf>] <input.pdf>\n\
+             \n\
+             Styles: decimal (D), upper-roman (R), lower-roman (r), upper-alpha (A), lower-alpha (a), none",
+            io.program
+        )?;
+        return Ok(());
+    }
+
+    let input = &parsed.positionals()[0];
+    let file = open_pdf_file(
+        input,
+        parsed.value('p').or_else(|| parsed.long_value("password")),
+    )?;
+    let raw_ranges = parsed.long_values("range");
+    let do_clear = parsed.has_long("clear");
+
+    if do_clear && !raw_ranges.is_empty() {
+        return Err(CliError::usage(
+            "cannot combine --clear with --range in edit page-labels",
+        ));
+    }
+
+    let mut modified = false;
+    let updated = if do_clear {
+        modified = true;
+        set_page_labels(&file, &[])
+    } else if !raw_ranges.is_empty() {
+        let mut ranges = Vec::with_capacity(raw_ranges.len());
+        for spec_str in raw_ranges {
+            ranges.push(parse_label_range_spec(spec_str)?);
+        }
+        modified = true;
+        set_page_labels(&file, &ranges)
+    } else {
+        file
+    };
+
+    let output_path = if modified {
+        let dest = parsed
+            .value('o')
+            .or_else(|| parsed.long_value("output"))
+            .unwrap_or("edited.pdf");
+        save(&updated, dest, &WriteOptions::default())?;
+        Some(dest.to_owned())
+    } else {
+        None
+    };
+
+    let labels = page_labels(&updated);
+    if json_mode {
+        let items: Vec<Value> = labels
+            .iter()
+            .map(|r| {
+                json!({
+                    "first_page": r.first_page + 1,
+                    "style": r.style.map(|s| format!("{s:?}")),
+                    "prefix": r.prefix,
+                    "start": r.start,
+                })
+            })
+            .collect();
+        io.write_json(&json!({
+            "command": "edit",
+            "subcommand": "page-labels",
+            "input": input,
+            "modified": modified,
+            "output": output_path,
+            "ranges": items,
+        }))?;
+    } else {
+        writeln!(io.stdout, "Page label ranges ({}):", labels.len())?;
+        for r in &labels {
+            writeln!(
+                io.stdout,
+                "  page {}: style={:?} prefix={:?} start={}",
+                r.first_page + 1,
+                r.style,
+                r.prefix,
+                r.start
+            )?;
+        }
+        if let Some(dest) = output_path {
+            writeln!(io.stdout, "Saved -> {dest}")?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_label_range_spec(spec: &str) -> CliResult<LabelRange> {
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    if parts.len() < 2 {
+        return Err(CliError::usage(format!(
+            "invalid --range {spec:?}; expected <1-based-page:style[:prefix[:start]]>"
+        )));
+    }
+    let page_1: usize = parts[0]
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| CliError::usage(format!("invalid page in --range {spec:?}")))?;
+    let style = match parts[1].trim() {
+        "D" | "decimal" | "arabic" => Some(LabelStyle::Decimal),
+        "R" | "upper-roman" | "roman-upper" => Some(LabelStyle::UpperRoman),
+        "r" | "lower-roman" | "roman-lower" | "roman" => Some(LabelStyle::LowerRoman),
+        "A" | "upper-alpha" | "upper-letters" => Some(LabelStyle::UpperLetters),
+        "a" | "lower-alpha" | "lower-letters" | "alpha" => Some(LabelStyle::LowerLetters),
+        "" | "none" => None,
+        other => {
+            return Err(CliError::usage(format!(
+                "unknown page label style {other:?}; expected decimal, upper-roman, lower-roman, upper-alpha, lower-alpha, or none"
+            )));
+        }
+    };
+    let prefix = parts.get(2).copied().unwrap_or("").to_owned();
+    let start: u32 =
+        match parts.get(3).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            Some(raw) => raw.parse().ok().filter(|&n| n >= 1).ok_or_else(|| {
+                CliError::usage(format!("invalid start number in --range {spec:?}"))
+            })?,
+            None => 1,
+        };
+    Ok(LabelRange {
+        first_page: page_1 - 1,
+        style,
+        prefix,
+        start,
+    })
+}
+
+fn run_edit_named_dest(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+    let spec = FlagSpec {
+        short: "p:o:",
+        long: &[
+            LongFlag::value("password"),
+            LongFlag::value("output"),
+            LongFlag::switch("list"),
+            LongFlag::value("set"),
+            LongFlag::value("remove"),
+        ],
+        stop_at_first_positional: false,
+    };
+    let parsed = ParsedArgs::parse(args, &spec)?;
+    let json_mode = parsed.json || io.global_json;
+    if parsed.help || parsed.positionals().is_empty() {
+        writeln!(
+            io.stdout,
+            "Usage: {} edit named-dest [--list] [--set <name=page[:y[:zoom]]>] [--remove <name>] [-o <out.pdf>] <input.pdf>",
+            io.program
+        )?;
+        return Ok(());
+    }
+
+    let input = &parsed.positionals()[0];
+    let mut file = open_pdf_file(
+        input,
+        parsed.value('p').or_else(|| parsed.long_value("password")),
+    )?;
+    let mut modified = false;
+
+    for rem in parsed.long_values("remove") {
+        let (next, removed) = remove_named_destination(&file, rem);
+        file = next;
+        modified |= removed;
+    }
+
+    for set_spec in parsed.long_values("set") {
+        let Some((name, target_spec)) = set_spec.split_once('=') else {
+            return Err(CliError::usage(format!(
+                "invalid --set {set_spec:?}; expected <name=1-based-page[:y[:zoom]]>"
+            )));
+        };
+        let parts: Vec<&str> = target_spec.split(':').collect();
+        let page_1: usize = parts[0]
+            .trim()
+            .parse()
+            .ok()
+            .filter(|&p| p >= 1)
+            .ok_or_else(|| CliError::usage(format!("invalid page in --set {set_spec:?}")))?;
+        let y = parts
+            .get(1)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| CliError::usage(format!("invalid y in --set {set_spec:?}")))
+            })
+            .transpose()?;
+        let zoom = parts
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<f32>()
+                    .map_err(|_| CliError::usage(format!("invalid zoom in --set {set_spec:?}")))
+            })
+            .transpose()?;
+        let view = if y.is_some() || zoom.is_some() {
+            DestinationView::Position { x: None, y, zoom }
+        } else {
+            DestinationView::Fit
+        };
+        let dest = Destination {
+            page: page_1 - 1,
+            view,
+        };
+        file = set_named_destination(&file, name.trim(), dest)?;
+        modified = true;
+    }
+
+    let output_path = if modified {
+        let dest = parsed
+            .value('o')
+            .or_else(|| parsed.long_value("output"))
+            .unwrap_or("edited.pdf");
+        save(&file, dest, &WriteOptions::default())?;
+        Some(dest.to_owned())
+    } else {
+        None
+    };
+
+    let dests = named_destinations(&file);
+    if json_mode {
+        let items: Vec<Value> = dests
+            .iter()
+            .map(|(name, d)| {
+                json!({
+                    "name": name,
+                    "page": d.page + 1,
+                    "view": format!("{:?}", d.view),
+                })
+            })
+            .collect();
+        io.write_json(&json!({
+            "command": "edit",
+            "subcommand": "named-dest",
+            "input": input,
+            "modified": modified,
+            "output": output_path,
+            "destinations": items,
+        }))?;
+    } else {
+        writeln!(io.stdout, "Named destinations ({}):", dests.len())?;
+        for (name, d) in &dests {
+            writeln!(io.stdout, "  {name} -> page {} ({:?})", d.page + 1, d.view)?;
+        }
+        if let Some(dest) = output_path {
+            writeln!(io.stdout, "Saved -> {dest}")?;
+        }
+    }
+    Ok(())
+}
+
 fn write_edit_help(io: &mut RunIo<'_>) -> CliResult<()> {
     writeln!(
         io.stdout,
@@ -973,7 +1249,9 @@ fn write_edit_help(io: &mut RunIo<'_>) -> CliResult<()> {
            insert-image  Place an encoded raster image onto a PDF page\n\
            autolink      Detect URLs and email addresses and add /Link URI annotations\n\
            layers        List, create, rename, toggle, assign, or delete OCG layers\n\
-           embed-fonts   Embed missing fonts or replace an existing font face",
+           embed-fonts   Embed missing fonts or replace an existing font face\n\
+           page-labels   List, clear, or set /PageLabels number tree ranges\n\
+           named-dest    List, set, or remove /Names /Dests named destinations",
         io.program
     )?;
     Ok(())
@@ -1020,6 +1298,12 @@ pub(crate) fn run_template(args: &[String], io: &mut RunIo<'_>) -> CliResult<()>
             io.program
         )?;
         return Ok(());
+    }
+
+    if parsed.long_value("html").is_some() && parsed.long_value("docx").is_some() {
+        return Err(CliError::usage(
+            "cannot specify both --html and --docx; choose one template format",
+        ));
     }
 
     let data_json = if let Some(inline) = parsed.long_value("data-json") {
@@ -1095,20 +1379,41 @@ pub(crate) fn run_template(args: &[String], io: &mut RunIo<'_>) -> CliResult<()>
         let rendered = render_docx_template_value(&src_bytes, &data)
             .map_err(|err| CliError::runtime(format!("DOCX template render error: {err}")))?;
         let dest = output_path.unwrap_or("out.docx");
-        fs::write(dest, &rendered)?;
+        let is_pdf_out = Path::new(dest)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        let out_bytes = if is_pdf_out {
+            let doc = Document::from_bytes(
+                Arc::from(rendered.as_slice()),
+                Some("template.docx"),
+                &OpenOptions::default(),
+            )?;
+            let mut builder = PdfBuilder::new();
+            for idx in 0..doc.page_count() {
+                let page = doc.page(idx)?;
+                let list = page.display_list()?;
+                builder.add_display_list_page(idx, &list, &[])?;
+            }
+            let pdf_file = builder.commit()?;
+            write_pdf_bytes(&pdf_file, &WriteOptions::default())?
+        } else {
+            rendered
+        };
+        fs::write(dest, &out_bytes)?;
         if json_mode {
             io.write_json(&json!({
                 "command": "template",
                 "mode": "docx",
                 "template": docx_path,
                 "output": dest,
-                "bytes": rendered.len(),
+                "format": if is_pdf_out { "pdf" } else { "docx" },
+                "bytes": out_bytes.len(),
             }))?;
         } else {
             writeln!(
                 io.stdout,
                 "Rendered DOCX template ({} bytes) -> {dest}",
-                rendered.len()
+                out_bytes.len()
             )?;
         }
     }
@@ -1299,7 +1604,7 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
-    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
+    open_opts = apply_parsed_resource_dirs(open_opts, io, &parsed)?;
     let doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
         return Err(CliError::runtime(format!(
@@ -1477,7 +1782,8 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 ///
 /// Returns [`CliError`] if the PDF has no `XFA` packets, XML parsing fails, or I/O fails.
 pub(crate) fn run_xfa(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
-    let Some((subcmd, rest)) = args.split_first() else {
+    let (action_opt, forwarded) = extract_subaction(args);
+    let Some(subcmd) = action_opt else {
         write_xfa_help(io)?;
         return Ok(());
     };
@@ -1495,7 +1801,7 @@ pub(crate) fn run_xfa(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ],
         stop_at_first_positional: false,
     };
-    let parsed = ParsedArgs::parse(rest, &spec)?;
+    let parsed = ParsedArgs::parse(&forwarded, &spec)?;
     let json_mode = parsed.json || io.global_json;
     if parsed.help || parsed.positionals().is_empty() {
         write_xfa_help(io)?;
@@ -1585,7 +1891,28 @@ pub(crate) fn run_xfa(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }
         "export" => {
             let xml = xfa.export_datasets_xml();
-            write_output_bytes(io, output_path, xml.as_bytes())?;
+            if json_mode {
+                if let Some(dest) = output_path {
+                    write_output_bytes(io, Some(dest), xml.as_bytes())?;
+                    io.write_json(&json!({
+                        "command": "xfa",
+                        "subcommand": "export",
+                        "input": input,
+                        "output": dest,
+                        "bytes": xml.len(),
+                    }))?;
+                } else {
+                    io.write_json(&json!({
+                        "command": "xfa",
+                        "subcommand": "export",
+                        "input": input,
+                        "bytes": xml.len(),
+                        "xml": xml,
+                    }))?;
+                }
+            } else {
+                write_output_bytes(io, output_path, xml.as_bytes())?;
+            }
             Ok(())
         }
         "render" => {
@@ -1598,9 +1925,42 @@ pub(crate) fn run_xfa(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 let book = xfa.to_book(&ReflowOpenOptions::default());
                 let pdf_bytes = convert_document(&book, Vec::new(), PdfWriteOptions::default())?;
                 write_output_bytes(io, output_path, &pdf_bytes)?;
+                if json_mode {
+                    io.write_json(&json!({
+                        "command": "xfa",
+                        "subcommand": "render",
+                        "format": "pdf",
+                        "input": input,
+                        "output": output_path,
+                        "bytes": pdf_bytes.len(),
+                    }))?;
+                }
             } else {
                 let html = xfa.to_html();
-                write_output_bytes(io, output_path, html.as_bytes())?;
+                if json_mode {
+                    if let Some(dest) = output_path {
+                        write_output_bytes(io, Some(dest), html.as_bytes())?;
+                        io.write_json(&json!({
+                            "command": "xfa",
+                            "subcommand": "render",
+                            "format": "html",
+                            "input": input,
+                            "output": dest,
+                            "bytes": html.len(),
+                        }))?;
+                    } else {
+                        io.write_json(&json!({
+                            "command": "xfa",
+                            "subcommand": "render",
+                            "format": "html",
+                            "input": input,
+                            "bytes": html.len(),
+                            "html": html,
+                        }))?;
+                    }
+                } else {
+                    write_output_bytes(io, output_path, html.as_bytes())?;
+                }
             }
             Ok(())
         }

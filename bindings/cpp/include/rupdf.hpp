@@ -965,7 +965,7 @@ private:
 };
 
 /* =========================================================================
- * OfficeDocument (`mu-office-lib` parity)
+ * OfficeDocument
  * ========================================================================= */
 
 class OfficeDocument {
@@ -1540,6 +1540,40 @@ public:
     [[nodiscard]] SignatureReport verify_signatures() const {
         rupdf_error *err = nullptr;
         return SignatureReport(detail::check_ptr(rupdf_pdf_verify_signatures(raw_, &err), err));
+    }
+    [[nodiscard]] SignatureReport verify_signatures(
+        std::span<const std::span<const std::uint8_t>> trusted_roots) const {
+        std::vector<const uint8_t *> ptrs;
+        std::vector<size_t> lens;
+        ptrs.reserve(trusted_roots.size());
+        lens.reserve(trusted_roots.size());
+        for (const auto &cert : trusted_roots) {
+            ptrs.push_back(cert.data());
+            lens.push_back(cert.size());
+        }
+        rupdf_error *err = nullptr;
+        return SignatureReport(detail::check_ptr(
+            rupdf_pdf_verify_signatures_with_roots(
+                raw_, ptrs.empty() ? nullptr : ptrs.data(), lens.empty() ? nullptr : lens.data(),
+                ptrs.size(), &err),
+            err));
+    }
+    [[nodiscard]] SignatureReport verify_signatures(
+        const std::vector<std::vector<std::uint8_t>> &trusted_roots) const {
+        std::vector<const uint8_t *> ptrs;
+        std::vector<size_t> lens;
+        ptrs.reserve(trusted_roots.size());
+        lens.reserve(trusted_roots.size());
+        for (const auto &cert : trusted_roots) {
+            ptrs.push_back(cert.data());
+            lens.push_back(cert.size());
+        }
+        rupdf_error *err = nullptr;
+        return SignatureReport(detail::check_ptr(
+            rupdf_pdf_verify_signatures_with_roots(
+                raw_, ptrs.empty() ? nullptr : ptrs.data(), lens.empty() ? nullptr : lens.data(),
+                ptrs.size(), &err),
+            err));
     }
     [[nodiscard]] std::string verify_signatures_json() const {
         rupdf_error *err = nullptr;

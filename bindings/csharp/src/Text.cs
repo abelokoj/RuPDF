@@ -28,17 +28,17 @@ public sealed record SearchHit(int PageIndex, Rect Bounds, IReadOnlyList<Quad> Q
 {
     internal static IReadOnlyList<SearchHit> ReadAll(SafeSearchHitHandle handle)
     {
-        int count = (int)NativeMethods.rupdf_search_hit_count(handle.Raw);
+        int count = (int)NativeMethods.rupdf_search_hit_count(handle);
         var list = new List<SearchHit>(count);
         for (int i = 0; i < count; i++)
         {
-            int page = (int)NativeMethods.rupdf_search_hit_page(handle.Raw, (nuint)i);
-            var rect = Rect.FromNative(NativeMethods.rupdf_search_hit_rect(handle.Raw, (nuint)i));
-            int qCount = (int)NativeMethods.rupdf_search_hit_quad_count(handle.Raw, (nuint)i);
+            int page = (int)NativeMethods.rupdf_search_hit_page(handle, (nuint)i);
+            var rect = Rect.FromNative(NativeMethods.rupdf_search_hit_rect(handle, (nuint)i));
+            int qCount = (int)NativeMethods.rupdf_search_hit_quad_count(handle, (nuint)i);
             var quads = new Quad[qCount];
             for (int q = 0; q < qCount; q++)
             {
-                quads[q] = Quad.FromNative(NativeMethods.rupdf_search_hit_quad(handle.Raw, (nuint)i, (nuint)q));
+                quads[q] = Quad.FromNative(NativeMethods.rupdf_search_hit_quad(handle, (nuint)i, (nuint)q));
             }
             list.Add(new SearchHit(page, rect, quads));
         }
@@ -54,22 +54,22 @@ public sealed class TextPage : IDisposable
     internal TextPage(nint raw) => _handle = new SafeTextPageHandle(raw);
 
     /// <summary>Bounding box of the text page in page points.</summary>
-    public Rect Bounds => Rect.FromNative(NativeMethods.rupdf_text_page_bounds(_handle.Raw));
+    public Rect Bounds => Rect.FromNative(NativeMethods.rupdf_text_page_bounds(_handle));
 
     /// <summary>Number of top-level blocks.</summary>
-    public int BlockCount => (int)NativeMethods.rupdf_text_page_block_count(_handle.Raw);
+    public int BlockCount => (int)NativeMethods.rupdf_text_page_block_count(_handle);
 
     /// <summary>Number of reading-order lines.</summary>
-    public int LineCount => (int)NativeMethods.rupdf_text_page_line_count(_handle.Raw);
+    public int LineCount => (int)NativeMethods.rupdf_text_page_line_count(_handle);
 
     /// <summary>Number of detected tables.</summary>
-    public int TableCount => (int)NativeMethods.rupdf_text_page_table_count(_handle.Raw);
+    public int TableCount => (int)NativeMethods.rupdf_text_page_table_count(_handle);
 
     /// <summary>Formats the extracted page as <c>"text"</c>, <c>"flat"</c>, <c>"html"</c>,
     /// <c>"xhtml"</c>, <c>"xml"</c>, <c>"json"</c>, <c>"markdown"</c>, or <c>"csv"</c>.</summary>
     public string ToFormat(string format = "text")
     {
-        nint raw = NativeMethods.rupdf_text_page_to_string(_handle.Raw, format, out nint err);
+        nint raw = NativeMethods.rupdf_text_page_to_string(_handle, format, out nint err);
         return NativeMarshaling.TakeString(raw, err);
     }
 
@@ -83,8 +83,8 @@ public sealed class TextPage : IDisposable
         var blocks = new List<TextBlock>(count);
         for (int i = 0; i < count; i++)
         {
-            var bounds = Rect.FromNative(NativeMethods.rupdf_text_page_block_bounds(_handle.Raw, (nuint)i));
-            var kind = (TextBlockKind)NativeMethods.rupdf_text_page_block_kind(_handle.Raw, (nuint)i);
+            var bounds = Rect.FromNative(NativeMethods.rupdf_text_page_block_bounds(_handle, (nuint)i));
+            var kind = (TextBlockKind)NativeMethods.rupdf_text_page_block_kind(_handle, (nuint)i);
             blocks.Add(new TextBlock(i, kind, bounds));
         }
         return blocks;
@@ -97,9 +97,9 @@ public sealed class TextPage : IDisposable
         var lines = new List<TextLine>(count);
         for (int i = 0; i < count; i++)
         {
-            var bounds = Rect.FromNative(NativeMethods.rupdf_text_page_line_bounds(_handle.Raw, (nuint)i));
-            float size = NativeMethods.rupdf_text_page_line_font_size(_handle.Raw, (nuint)i);
-            nint raw = NativeMethods.rupdf_text_page_line_text(_handle.Raw, (nuint)i, out nint err);
+            var bounds = Rect.FromNative(NativeMethods.rupdf_text_page_line_bounds(_handle, (nuint)i));
+            float size = NativeMethods.rupdf_text_page_line_font_size(_handle, (nuint)i);
+            nint raw = NativeMethods.rupdf_text_page_line_text(_handle, (nuint)i, out nint err);
             string text = NativeMarshaling.TakeString(raw, err);
             lines.Add(new TextLine(i, bounds, size, text));
         }
@@ -109,21 +109,21 @@ public sealed class TextPage : IDisposable
     /// <summary>Exports table <paramref name="index"/> as CSV.</summary>
     public string GetTableCsv(int index)
     {
-        nint raw = NativeMethods.rupdf_text_page_table_csv(_handle.Raw, (nuint)index, out nint err);
+        nint raw = NativeMethods.rupdf_text_page_table_csv(_handle, (nuint)index, out nint err);
         return NativeMarshaling.TakeString(raw, err);
     }
 
     /// <summary>Copies text between two page-space points.</summary>
     public string CopySelection(Point start, Point end, int mode = 0)
     {
-        nint raw = NativeMethods.rupdf_text_page_copy_selection(_handle.Raw, start.ToNative(), end.ToNative(), mode, out nint err);
+        nint raw = NativeMethods.rupdf_text_page_copy_selection(_handle, start.ToNative(), end.ToNative(), mode, out nint err);
         return NativeMarshaling.TakeString(raw, err);
     }
 
     /// <summary>Searches this extracted text page for <paramref name="needle"/>.</summary>
     public IReadOnlyList<SearchHit> Search(string needle, string? options = null)
     {
-        nint raw = NativeMethods.rupdf_text_page_search(_handle.Raw, needle, options, out nint err);
+        nint raw = NativeMethods.rupdf_text_page_search(_handle, needle, options, out nint err);
         using var hits = new SafeSearchHitHandle(NativeMarshaling.CheckPtr(raw, err));
         return SearchHit.ReadAll(hits);
     }

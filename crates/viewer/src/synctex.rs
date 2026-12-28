@@ -514,6 +514,7 @@ impl SyncTeXIndex {
         if needle.is_empty() {
             return Vec::new();
         }
+        // Tier 1: exact normalized path match.
         let exact: Vec<u32> = self
             .inputs
             .iter()
@@ -523,15 +524,26 @@ impl SyncTeXIndex {
         if !exact.is_empty() {
             return exact;
         }
-        // Fallback: suffix match (e.g. "main.tex" matches "/work/paper/main.tex").
-        self.inputs
+        // Tier 2: path-suffix match (e.g. "ch1/intro.tex" matches "/work/book/ch1/intro.tex"
+        // without pulling in "/work/book/ch2/intro.tex").
+        let suffix_needle = format!("/{needle}");
+        let suffix: Vec<u32> = self
+            .inputs
             .iter()
             .filter(|(_, path)| {
                 let norm = normalize_source_path(path);
-                norm.ends_with(&format!("/{needle}"))
-                    || needle.ends_with(&format!("/{norm}"))
-                    || file_basename(&norm) == file_basename(&needle)
+                norm.ends_with(&suffix_needle) || needle.ends_with(&format!("/{norm}"))
             })
+            .map(|(&tag, _)| tag)
+            .collect();
+        if !suffix.is_empty() {
+            return suffix;
+        }
+        // Tier 3: basename fallback only when no exact or path-suffix match exists.
+        let needle_base = file_basename(&needle);
+        self.inputs
+            .iter()
+            .filter(|(_, path)| file_basename(&normalize_source_path(path)) == needle_base)
             .map(|(&tag, _)| tag)
             .collect()
     }
@@ -594,14 +606,14 @@ fn parse_record(
     let x_pt = (h.saturating_add(x_offset) as f64 * scale) as f32;
     let y_pt = (v.saturating_add(y_offset) as f64 * scale) as f32;
 
-    let (width_pt, height_pt, depth_pt) = if let Some(sizes) = size_part {
+    let (width_pt, signed_width_pt, height_pt, depth_pt) = if let Some(sizes) = size_part {
         let mut nums = sizes.split(',');
-        let w = nums
+        let raw_w = nums
             .next()
             .and_then(|s| s.trim().parse::<i64>().ok())
-            .map_or(DEFAULT_POINT_WIDTH_PT, |raw| {
-                (raw as f64 * scale).abs() as f32
-            });
+            .map(|raw| (raw as f64 * scale) as f32);
+        let signed_w = raw_w.unwrap_or(DEFAULT_POINT_WIDTH_PT);
+        let w = raw_w.map_or(DEFAULT_POINT_WIDTH_PT, f32::abs);
         let h_above = nums
             .next()
             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -611,20 +623,28 @@ fn parse_record(
             .and_then(|s| s.trim().parse::<i64>().ok())
             .map(|raw| (raw as f64 * scale).abs() as f32);
         match (h_above, d_below) {
-            (Some(ha), Some(db)) => (w.max(1.0), ha, db),
+            (Some(ha), Some(db)) => (w.max(1.0), signed_w, ha, db),
             _ => {
                 let (eh, ed) = enclosing_vertical_extents(enclosing, y_pt);
-                (w.max(1.0), eh, ed)
+                (w.max(1.0), signed_w, eh, ed)
             }
         }
     } else {
         let (eh, ed) = enclosing_vertical_extents(enclosing, y_pt);
-        (DEFAULT_POINT_WIDTH_PT, eh, ed)
+        (DEFAULT_POINT_WIDTH_PT, DEFAULT_POINT_WIDTH_PT, eh, ed)
     };
 
     let y0 = y_pt - height_pt;
     let y1 = (y_pt + depth_pt).max(y0 + 1.0);
-    let rect = Rect::new(x_pt, y0, x_pt + width_pt.max(1.0), y1);
+    let rect = if kind == SyncTeXNodeKind::Kern {
+        // In SyncTeX, a kern's `(h, v)` records the right edge of the kern.
+        let left = x_pt - signed_width_pt;
+        let x0 = left.min(x_pt);
+        let x1 = left.max(x_pt).max(x0 + 1.0);
+        Rect::new(x0, y0, x1, y1)
+    } else {
+        Rect::new(x_pt, y0, x_pt + width_pt.max(1.0), y1)
+    };
 
     Some(SyncTeXRecord {
         kind,
@@ -821,5 +841,48 @@ SyncTeX Version:1
             .expect("page 2 inverse");
         assert_eq!(loc2.file, "./paper/intro.tex");
         assert_eq!(loc2.line, 40);
+    }
+
+    #[test]
+    fn synctex_prefers_suffix_over_basename_and_uses_right_edge_for_kerns() {
+        let raw = "\
+SyncTeX Version:1
+Input:1:/work/book/ch1/intro.tex
+Input:2:/work/book/ch2/intro.tex
+Output:book.pdf
+Magnification:1000
+Unit:1
+X Offset:0
+Y Offset:0
+Content:
+{1
+k1,5:6553600,6553600:655360
+}1
+{2
+h2,5:6553600,6553600:655360,655360,131072
+}2
+Postamble:
+Count:2
+SyncTeX Version:1
+";
+        let idx = SyncTeXIndex::parse(raw.as_bytes()).expect("parse multi-chapter synctex");
+
+        // Path suffix "ch1/intro.tex" must match ONLY tag 1 (page 0), NOT ch2/intro.tex (page 1).
+        let ch1_hits = idx.forward_search("ch1/intro.tex", 5, None);
+        assert_eq!(ch1_hits.len(), 1);
+        assert_eq!(ch1_hits[0].page, 0);
+
+        // Kern record at h=6553600 (~100 pt) with W=655360 (~10 pt) spans [x - W, x] = [90, 100].
+        let kern_rect = ch1_hits[0].rect;
+        assert!(
+            (kern_rect.x1 - 100.0).abs() < 0.5,
+            "kern right edge should be ~100 pt, got {:?}",
+            kern_rect
+        );
+        assert!(
+            (kern_rect.x0 - 90.0).abs() < 0.5,
+            "kern left edge should be ~90 pt, got {:?}",
+            kern_rect
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! Pure-Rust software RGBA8 framebuffer compositor for viewer chrome, panels, overlays, and modals.
+//! Pure-Rust software RGBA8 framebuffer compositor for viewer UI frame, panels, overlays, and modals.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -21,13 +21,13 @@ use crate::tabs::{
 };
 use crate::tiles::{PreviewKey, ThumbnailKey, TileBitmap, visible_tile_specs};
 
-/// Color palette for the viewer chrome (supports dark slate default and high-contrast mode).
+/// Color palette for the viewer UI frame (supports dark slate default and high-contrast mode).
 #[derive(Debug, Clone, Copy)]
 pub struct UiTheme {
     /// Background behind document pages.
     pub canvas_bg: [u8; 4],
-    /// Chrome surface (tab bar, toolbar, sidebar, status bar).
-    pub chrome_bg: [u8; 4],
+    /// UI frame surface (tab bar, toolbar, sidebar, status bar).
+    pub ui_frame_bg: [u8; 4],
     /// Elevated card / active tab background.
     pub surface_bg: [u8; 4],
     /// Hover / selected item highlight.
@@ -45,12 +45,12 @@ pub struct UiTheme {
 }
 
 impl UiTheme {
-    /// Default modern dark-slate desktop chrome theme.
+    /// Default modern dark-slate desktop UI frame theme.
     #[must_use]
     pub const fn dark_slate() -> Self {
         Self {
             canvas_bg: [34, 38, 46, 255],
-            chrome_bg: [24, 27, 33, 255],
+            ui_frame_bg: [24, 27, 33, 255],
             surface_bg: [42, 47, 58, 255],
             accent_bg: [58, 118, 210, 255],
             border: [62, 68, 82, 255],
@@ -66,7 +66,7 @@ impl UiTheme {
     pub const fn high_contrast() -> Self {
         Self {
             canvas_bg: [0, 0, 0, 255],
-            chrome_bg: [0, 0, 0, 255],
+            ui_frame_bg: [0, 0, 0, 255],
             surface_bg: [16, 16, 16, 255],
             accent_bg: [255, 212, 0, 255],
             border: [255, 255, 255, 255],
@@ -577,7 +577,7 @@ struct CachedUiGlyph {
 }
 
 /// Thread-safe [`FontLibrary`] wrapper and bounded glyph alpha cache used for rendering Unicode
-/// chrome strings (bookmarks, search results, filenames, and metadata).
+/// UI frame strings (bookmarks, search results, filenames, and metadata).
 pub struct UiFontCache {
     library: FontLibrary,
     primary: Mutex<Option<Option<Font>>>,
@@ -927,7 +927,7 @@ fn flatten_cubic_bezier(
     flatten_cubic_bezier(mid, p123, p23, p3, depth + 1, edges);
 }
 
-/// Interactive chrome hit target produced by [`UiCompositor::compose`].
+/// Interactive UI frame hit target produced by [`UiCompositor::compose`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiHitTarget {
     /// Switch to open tab `usize`.
@@ -1044,16 +1044,17 @@ pub struct UiHitRegion {
 /// Layout & hit-test map emitted by each UI frame composition.
 #[derive(Debug, Clone, Default)]
 pub struct UiLayout {
-    /// Interactive chrome regions in front-to-back or back-to-front order (tested reverse).
+    /// Interactive UI frame regions in front-to-back or back-to-front order (tested reverse).
     pub regions: Vec<UiHitRegion>,
     /// Document canvas bounds in window pixels.
     pub canvas_rect: Rect,
 }
 
 impl UiLayout {
-    /// Returns the topmost chrome target containing `point`, or `None` if `point` is not on chrome.
+    /// Returns the topmost UI frame target containing `point`, or `None` if `point` is not on the
+    /// UI frame.
     #[must_use]
-    pub fn hit_test_chrome(&self, point: Point) -> Option<&UiHitTarget> {
+    pub fn hit_test_ui_frame(&self, point: Point) -> Option<&UiHitTarget> {
         self.regions
             .iter()
             .rev()
@@ -1670,7 +1671,7 @@ impl UiCompositor {
     ) {
         let w = fb.width() as i32;
         let h = tab_h as i32;
-        fb.fill_rect(0, 0, w, h, theme.chrome_bg);
+        fb.fill_rect(0, 0, w, h, theme.ui_frame_bg);
         fb.fill_rect(0, h - 1, w, h, theme.border);
 
         let mut x = 6_i32;
@@ -1681,7 +1682,7 @@ impl UiCompositor {
             let bg = if active {
                 theme.surface_bg
             } else {
-                theme.chrome_bg
+                theme.ui_frame_bg
             };
             let rect = Rect::new(x as f32, 2.0, (x + tab_w) as f32, (h - 2) as f32);
             fb.fill_rect(x, 2, x + tab_w, h - 2, bg);
@@ -1780,7 +1781,7 @@ impl UiCompositor {
             if x + pill_w > w - 40 {
                 break;
             }
-            fb.fill_rect(x, 3, x + pill_w, h - 3, theme.chrome_bg);
+            fb.fill_rect(x, 3, x + pill_w, h - 3, theme.ui_frame_bg);
             fb.stroke_rect(x, 3, x + pill_w, h - 3, 1, theme.accent_bg);
             let label = format!("... {}", load.title);
             self.draw_str(
@@ -1849,7 +1850,7 @@ impl UiCompositor {
         let w = fb.width() as i32;
         let y0 = tab_h as i32;
         let y1 = (tab_h + tool_h) as i32;
-        fb.fill_rect(0, y0, w, y1, theme.chrome_bg);
+        fb.fill_rect(0, y0, w, y1, theme.ui_frame_bg);
         fb.fill_rect(0, y1 - 1, w, y1, theme.border);
 
         let buttons: &[(&str, UiHitTarget)] = &[
@@ -1941,7 +1942,7 @@ impl UiCompositor {
             rect.x1 as i32,
             rect.y1 as i32,
         );
-        fb.fill_rect(x0, y0, x1, y1, theme.chrome_bg);
+        fb.fill_rect(x0, y0, x1, y1, theme.ui_frame_bg);
         fb.fill_rect(x1 - 1, y0, x1, y1, theme.border);
 
         let header_h = 26 * font_scale;
@@ -1967,7 +1968,7 @@ impl UiCompositor {
                     y0 + 3,
                     bx + scroll_btn_w,
                     y0 + header_h - 3,
-                    theme.chrome_bg,
+                    theme.ui_frame_bg,
                 );
                 fb.stroke_rect(
                     bx,
@@ -3164,7 +3165,7 @@ impl UiCompositor {
         let w = fb.width() as i32;
         let h = fb.height() as i32;
         let y0 = (h - status_h as i32).max(0);
-        fb.fill_rect(0, y0, w, h, theme.chrome_bg);
+        fb.fill_rect(0, y0, w, h, theme.ui_frame_bg);
         fb.fill_rect(0, y0, w, y0 + 1, theme.border);
 
         let left = if let Some(tab) = app.active_tab() {
@@ -3395,7 +3396,7 @@ impl UiCompositor {
             footer_y,
             cancel_x + btn_w,
             footer_y + btn_h,
-            theme.chrome_bg,
+            theme.ui_frame_bg,
         );
         fb.stroke_rect(
             cancel_x,
@@ -3426,14 +3427,15 @@ impl UiCompositor {
     }
 }
 
-/// Dispatches a mouse click at `pos` against chrome regions in `layout`, returning `Some(cmds)` if
-/// the click was consumed by chrome/sidebar/modal, or `None` if it belongs to the document canvas.
-pub fn dispatch_chrome_click(
+/// Dispatches a mouse click at `pos` against UI frame regions in `layout`, returning `Some(cmds)`
+/// if the click was consumed by the UI frame, sidebar, or modal, or `None` if it belongs to the
+/// document canvas.
+pub fn dispatch_ui_frame_click(
     app: &mut ViewerApp,
     layout: &UiLayout,
     pos: Point,
 ) -> Option<Vec<PlatformCommand>> {
-    let target = layout.hit_test_chrome(pos)?.clone();
+    let target = layout.hit_test_ui_frame(pos)?.clone();
     let cancel = app.cancel.clone();
     let cmds = match target {
         UiHitTarget::SelectTab(idx) => {
@@ -4110,12 +4112,12 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|r| &r.target == wanted)
-                .unwrap_or_else(|| panic!("missing chrome target {wanted:?}"));
+                .unwrap_or_else(|| panic!("missing UI frame target {wanted:?}"));
             let center = Point::new(
                 (region.rect.x0 + region.rect.x1) * 0.5,
                 (region.rect.y0 + region.rect.y1) * 0.5,
             );
-            dispatch_chrome_click(app, &layout, center).expect("chrome click consumed")
+            dispatch_ui_frame_click(app, &layout, center).expect("UI frame click consumed")
         };
 
         // 1. Sidebar vertical scrolling on long Outline list (40 rows in a 520px-tall window).

@@ -249,6 +249,14 @@ public sealed class RuPdfTests
     private const string SelfSignedTestP12Base64 =
         "MIIEPgIBAzCCA+gGCSqGSIb3DQEHAaCCA9kEggPVMIID0TCCASgGCSqGSIb3DQEHAaCCARkEggEVMIIBETCCAQ0GCyqGSIb3DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQcUrVD8SjqmvjX7/lDX4SaSxskqgICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPpwnV+pG6C7JySXjLMOBwYEUKBwqoxQj4JTazfh0SbPHqmjSpG8xJMppScM6lfP+LYaHasqWZZXS4rEqv1nZwgZ2dxOd55SmMzqbv1Cj+osWjlodvYqMa4BoSHKllyGCWGwMT4wGQYJKoZIhvcNAQkUMQweCgByAHUAcABkAGYwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5ODMzNzI5ODU1MDCCAqEGCSqGSIb3DQEHBqCCApIwggKOAgEAMIIChwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSdkfUW7N5qW3SEMjUqP534PUVq6gICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEIpqANpda77MY5Pfcx7A5ZqAggIQ+wjDVBYHQqiqH32h9peUcGTo/v6NATa7/NnnsFbfS6MDf/NMTBivnFkH7Id+0BrPQSmgcvTZVSfkftndO2KQawotJEjS35wSOH+odBJ4onnuySHEaPVwGSB0FhczD/Yn2snVkWKTw8BqEp9UctA8I2iTBmgQLXlLBc6+WGKhNngLYBoBBl0LnPU7R0noLUhRvMQxRBePvgw3ybd5Hr/xx16MKfmUztxSW0zYJ7gglpdApWCc/zbd4bcgW9kWaUXPD6atMclvB3ywneUSGTF8CiE2Xhx7y9z7Xl5fj0oEU0rtTLmBsuokw8L8Cpw3Sm+sbw8H+1TWZg212ek1fhV38YJmIcUDwe0HbwCojKEuMjfd5NGkvY2Qlj9knXKxc/WPRKfUUyIElfKgGALdLgkSrluGUW/OblfuH+YGnE6iEGCnIH+mRPhlAHOQBRwUDTq+7I8IyE1B8pNXAkXscJodsN1GESZzjUSVl9M1yJyiJUP6qpTLZbbizRB92rONvNXwkCnNJB+Khegs7MhE5Gqh7T0GYa2ATTcK0yyG5mbbMpQa4efJ0REDWrUcH8Vi3CtgIqWOcHXapA2ZxRNAYmoIta5ouIgCIbkhcPCoo7fwIRr9SDY1+H4nTNwH3DgSZ46dr+tAZ27slE6Y4d6L/GsPdlYR+M9N+KH66fcqK/szZpM4HGQAP3s94gpJXF12PU+lME0wMTANBglghkgBZQMEAgEFAAQgpFi+m0UUdJFag66AkRtU6o4EOMFu0xD8P3vq2AhjExYEFBk1Bx7nXiHgbPsOEHwiefhV8zd5AgInEA==";
 
+    private const string SelfSignedTestCertBase64 =
+        "MIIBjTCCATKgAwIBAgIIGkGnxvKhCKswCgYIKoZIzj0EAwIwLDEOMAwGA1UEChMFUnVQREYxGjAYBgNVBAMTEVJ1UERGIFRl" +
+        "c3QgU2lnbmVyMCAXDTIwMDEwMTA1MDAwMFoYDzIxMTkxMjA4MDUwMDAwWjAsMQ4wDAYDVQQKEwVSdVBERjEaMBgGA1UEAxMR" +
+        "UnVQREYgVGVzdCBTaWduZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARyU4eVuPe/UnPe49/DsrR+p0coUFjFxnKzXPYO" +
+        "KTRG0gJlpfkhBRTu2VRK28mf7qRXb+7AeIc4cqWyK6gkezS0ozwwOjAdBgNVHQ4EFgQUZAafamrWYkEEBs906efTKSvvrDcw" +
+        "CwYDVR0PBAQDAgKEMAwGA1UdEwQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIw56uoXN2t2RRJ75pe4cxIQ+1uabbb0f3DJ" +
+        "iNpgyO/bAiEA2SQFARsUdBb0gztljDc9qlsbgThvNCRPD1U0otRqN8Y=";
+
     [Fact]
     public void EncryptedSaveUnknownOptionRejectionRearrangePagesAndHonestSignatures()
     {
@@ -294,6 +302,10 @@ public sealed class RuPdfTests
 
         // Self-signed signature must report CryptoValid=true, ChainTrusted=false, IsValid=false.
         byte[] p12 = Convert.FromBase64String(SelfSignedTestP12Base64);
+        byte[] rootDer = Convert.FromBase64String(SelfSignedTestCertBase64);
+        byte[] rootPem = Encoding.ASCII.GetBytes(
+            "-----BEGIN CERTIFICATE-----\n" + SelfSignedTestCertBase64 + "\n-----END CERTIFICATE-----\n");
+
         using var signPdf = new PdfDocument();
         signPdf.InsertBlankPage(0, 200f, 100f);
         signPdf.SignPkcs12(p12, "testpw", "Sig1", "Testing", "Lab");
@@ -309,6 +321,24 @@ public sealed class RuPdfTests
             Assert.False(entry.IsValid);
         }
 
+        // Passing the matching DER or PEM root certificate establishes trust.
+        using (var trustedDer = signPdf.VerifySignatures(new[] { rootDer }))
+        {
+            Assert.Equal(1, trustedDer.Count);
+            var entry = trustedDer.Entries()[0];
+            Assert.True(entry.CryptoValid);
+            Assert.True(entry.Intact);
+            Assert.True(entry.ChainTrusted);
+            Assert.True(entry.IsValid);
+        }
+        using (var trustedPem = signPdf.VerifySignatures(new[] { rootPem }))
+        {
+            Assert.Equal(1, trustedPem.Count);
+            var entry = trustedPem.Entries()[0];
+            Assert.True(entry.ChainTrusted);
+            Assert.True(entry.IsValid);
+        }
+
         string sigJson = signPdf.VerifySignaturesJson();
         Assert.Contains("\"crypto_valid\":true", sigJson);
         Assert.Contains("\"chain_trusted\":false", sigJson);
@@ -320,10 +350,57 @@ public sealed class RuPdfTests
         byte[] tamperedBytes = signPdf.SaveToBytesWithOptions("incremental");
         using var tamperedDoc = Document.OpenBytes(tamperedBytes, "tampered.pdf");
         using var tamperedPdf = PdfDocument.FromDocument(tamperedDoc);
-        using var tamperedReport = tamperedPdf.VerifySignatures();
+        using var tamperedReport = tamperedPdf.VerifySignatures(new[] { rootDer });
         Assert.Equal(1, tamperedReport.Count);
         var tamperedEntry = tamperedReport.Entries()[0];
         Assert.False(tamperedEntry.IsValid);
         Assert.False(tamperedEntry.Intact);
+    }
+
+    [Fact]
+    public async Task SafeHandleLifetimeSurvivesAggressiveGcPressure()
+    {
+        // Exercise non-disposed transient wrappers across P/Invoke calls while triggering
+        // concurrent GC collections and finalizers so any raw-handle UAF would immediately fault.
+        using var cts = new CancellationTokenSource();
+        var gcTask = Task.Run(() =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: false);
+                GC.WaitForPendingFinalizers();
+            }
+        });
+
+        try
+        {
+            for (int i = 0; i < 40; i++)
+            {
+                var doc = Document.OpenBytes(SamplePdf, "gc.pdf");
+                var cloned = doc.Clone();
+                Assert.Equal(1, cloned.PageCount);
+
+                var page = cloned.LoadPage(0);
+                var pix = page.Render(new RenderConfig
+                {
+                    Dpi = 72f,
+                    ColorSpace = ColorSpace.DeviceRgb(),
+                    Cancel = new CancelToken(),
+                });
+                byte[] samples = pix.ToArray();
+                Assert.True(samples.Length >= 200 * 100 * 3);
+
+                byte[] png = pix.ToPng();
+                Assert.True(png.Length > 8);
+
+                var text = page.ExtractText();
+                Assert.Contains("Hello", text.ToString());
+            }
+        }
+        finally
+        {
+            cts.Cancel();
+            await gcTask;
+        }
     }
 }

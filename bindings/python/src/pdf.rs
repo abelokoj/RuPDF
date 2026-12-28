@@ -512,7 +512,7 @@ impl PyAnnotation {
         self.inner.author()
     }
 
-    /// PyMuPDF-compatible alias for [`Self::author`] (`/T`).
+    /// Alias for [`Self::author`] (`/T`).
     #[getter]
     fn title(&self) -> Option<String> {
         self.inner.author()

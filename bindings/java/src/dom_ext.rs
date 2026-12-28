@@ -74,8 +74,8 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_storyGetDom<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Navigates from `node_id` (`0`=rootElement, `1`=body, `2`=firstChild, `3`=lastChild,
-/// `4`=nextSibling, `5`=prevSibling, `6`=parent) and returns the target node ID, or `-1` if none.
+/// Navigates from `node_id` (`0`=`rootElement`, `1`=body, `2`=`firstChild`, `3`=`lastChild`,
+/// `4`=`nextSibling`, `5`=`prevSibling`, `6`=parent) and returns the target node ID, or `-1` if none.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_domNavigate<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -403,7 +403,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_domCreateNode<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Mutates tree structure (`0`=appendChild, `1`=insertBefore, `2`=insertAfter, `3`=remove, `4`=cloneNode).
+/// Mutates tree structure (`0`=`appendChild`, `1`=`insertBefore`, `2`=`insertAfter`, `3`=remove, `4`=`cloneNode`).
 /// Returns the affected or newly cloned node ID.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_domMutate<'local>(
@@ -714,7 +714,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_barcodeEncodeInfoJson<'local>
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Encodes `payload_bytes` as a barcode in `format_name` and returns a crisp sRGB `Pixmap` handle.
+/// Encodes `payload_bytes` as a barcode in `format_name` and returns a crisp `sRGB` `Pixmap` handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_barcodeEncodeBytesToPixmap<'local>(
     mut unowned_env: EnvUnowned<'local>,

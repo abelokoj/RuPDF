@@ -23,9 +23,6 @@ pkg-config --exists libarchive || {
     echo "libarchive is missing: sudo apt install libarchive-dev" >&2
     exit 1
 }
-if ! python3 -c "import pypdfium2" 2>/dev/null; then
-    echo "note: PDFium will not be used until the Python package pypdfium2 is installed" >&2
-fi
 
 mkdir -p "$oracle"
 if [ ! -d "$mupdf" ]; then

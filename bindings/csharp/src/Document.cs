@@ -16,26 +16,27 @@ public sealed class DisplayList : IDisposable
     private readonly SafeDisplayListHandle _handle;
 
     internal DisplayList(nint raw) => _handle = new SafeDisplayListHandle(raw);
-    internal nint RawHandle => _handle.Raw;
+    internal SafeDisplayListHandle Handle => _handle;
 
     /// <summary>Page bounds in points.</summary>
-    public Rect Bounds => Rect.FromNative(NativeMethods.rupdf_display_list_bounds(_handle.Raw));
+    public Rect Bounds => Rect.FromNative(NativeMethods.rupdf_display_list_bounds(_handle));
 
     /// <summary>Number of recorded drawing events.</summary>
-    public int EventCount => (int)NativeMethods.rupdf_display_list_len(_handle.Raw);
+    public int EventCount => (int)NativeMethods.rupdf_display_list_len(_handle);
 
     /// <summary>Rasterizes this display list into a <see cref="Pixmap"/>.</summary>
     public unsafe Pixmap Render(RenderConfig? config = null)
     {
-        var nativeCfg = (config ?? new RenderConfig()).ToNative();
-        nint raw = NativeMethods.rupdf_display_list_render(_handle.Raw, &nativeCfg, out nint err);
+        using var cfgLease = new NativeRenderConfigLease(config ?? new RenderConfig());
+        var nativeCfg = cfgLease.Config;
+        nint raw = NativeMethods.rupdf_display_list_render(_handle, &nativeCfg, out nint err);
         return new Pixmap(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Extracts structured text from this display list.</summary>
     public TextPage ExtractText(string? options = null)
     {
-        nint raw = NativeMethods.rupdf_display_list_text(_handle.Raw, options, out nint err);
+        nint raw = NativeMethods.rupdf_display_list_text(_handle, options, out nint err);
         return new TextPage(NativeMarshaling.CheckPtr(raw, err));
     }
 
@@ -49,19 +50,20 @@ public sealed class Page : IDisposable
     private readonly SafePageHandle _handle;
 
     internal Page(nint raw) => _handle = new SafePageHandle(raw);
-    internal nint RawHandle => _handle.Raw;
+    internal SafePageHandle Handle => _handle;
 
     /// <summary>0-based page index.</summary>
-    public int Index => (int)NativeMethods.rupdf_page_index(_handle.Raw);
+    public int Index => (int)NativeMethods.rupdf_page_index(_handle);
 
     /// <summary>Page bounds in points (origin at top-left, y down).</summary>
-    public Rect Bounds => Rect.FromNative(NativeMethods.rupdf_page_bounds(_handle.Raw));
+    public Rect Bounds => Rect.FromNative(NativeMethods.rupdf_page_bounds(_handle));
 
     /// <summary>Rasterizes this page into a <see cref="Pixmap"/>.</summary>
     public unsafe Pixmap Render(RenderConfig? config = null)
     {
-        var nativeCfg = (config ?? new RenderConfig()).ToNative();
-        nint raw = NativeMethods.rupdf_page_render(_handle.Raw, &nativeCfg, out nint err);
+        using var cfgLease = new NativeRenderConfigLease(config ?? new RenderConfig());
+        var nativeCfg = cfgLease.Config;
+        nint raw = NativeMethods.rupdf_page_render(_handle, &nativeCfg, out nint err);
         return new Pixmap(NativeMarshaling.CheckPtr(raw, err));
     }
 
@@ -71,21 +73,21 @@ public sealed class Page : IDisposable
     /// <summary>Builds a reusable <see cref="DisplayList"/> for this page.</summary>
     public DisplayList GetDisplayList()
     {
-        nint raw = NativeMethods.rupdf_page_display_list(_handle.Raw, out nint err);
+        nint raw = NativeMethods.rupdf_page_display_list(_handle, out nint err);
         return new DisplayList(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Extracts structured text, lines, blocks, and tables from this page.</summary>
     public TextPage ExtractText(string? options = null)
     {
-        nint raw = NativeMethods.rupdf_page_text(_handle.Raw, options, out nint err);
+        nint raw = NativeMethods.rupdf_page_text(_handle, options, out nint err);
         return new TextPage(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Searches this page for <paramref name="needle"/>.</summary>
     public IReadOnlyList<SearchHit> Search(string needle, string? options = null)
     {
-        nint raw = NativeMethods.rupdf_page_search(_handle.Raw, needle, options, out nint err);
+        nint raw = NativeMethods.rupdf_page_search(_handle, needle, options, out nint err);
         using var hits = new SafeSearchHitHandle(NativeMarshaling.CheckPtr(raw, err));
         return SearchHit.ReadAll(hits);
     }
@@ -93,16 +95,16 @@ public sealed class Page : IDisposable
     /// <summary>Extracts all interactive links on this page.</summary>
     public IReadOnlyList<Link> GetLinks()
     {
-        nint raw = NativeMethods.rupdf_page_links(_handle.Raw, out nint err);
+        nint raw = NativeMethods.rupdf_page_links(_handle, out nint err);
         using var links = new SafeLinkHandle(NativeMarshaling.CheckPtr(raw, err));
-        int count = (int)NativeMethods.rupdf_link_count(links.Raw);
+        int count = (int)NativeMethods.rupdf_link_count(links);
         var list = new List<Link>(count);
         for (int i = 0; i < count; i++)
         {
-            var rect = Rect.FromNative(NativeMethods.rupdf_link_rect(links.Raw, (nuint)i));
-            var quad = Quad.FromNative(NativeMethods.rupdf_link_quad(links.Raw, (nuint)i));
-            int dest = NativeMethods.rupdf_link_dest_page(links.Raw, (nuint)i);
-            nint uriRaw = NativeMethods.rupdf_link_uri(links.Raw, (nuint)i, out nint uriErr);
+            var rect = Rect.FromNative(NativeMethods.rupdf_link_rect(links, (nuint)i));
+            var quad = Quad.FromNative(NativeMethods.rupdf_link_quad(links, (nuint)i));
+            int dest = NativeMethods.rupdf_link_dest_page(links, (nuint)i);
+            nint uriRaw = NativeMethods.rupdf_link_uri(links, (nuint)i, out nint uriErr);
             string? uri = NativeMarshaling.TakeOptionalString(uriRaw, uriErr);
             list.Add(new Link(rect, quad, dest, uri));
         }
@@ -119,18 +121,20 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     private readonly SafeDocumentHandle _handle;
 
     internal Document(nint raw) => _handle = new SafeDocumentHandle(raw);
-    internal nint RawHandle => _handle.Raw;
+    internal SafeDocumentHandle Handle => _handle;
 
     /// <summary>Opens a document from a filesystem path.</summary>
     public static unsafe Document Open(string path, OpenOptions? options = null, Context? context = null)
     {
-        nint ctxRaw = context?.RawHandle ?? 0;
+        using var ctxLease = new SafeHandleLease(context?.Handle);
         if (options is null)
         {
-            nint raw = NativeMethods.rupdf_document_open(ctxRaw, path, null, out nint err);
+            nint raw = NativeMethods.rupdf_document_open(ctxLease.Pointer, path, null, out nint err);
             return new Document(NativeMarshaling.CheckPtr(raw, err));
         }
 
+        using var cancelLease = new SafeHandleLease(options.Cancel?.Handle);
+        using var resLease = new SafeHandleLease(options.Resources?.Handle);
         nint pwPtr = options.Password is not null ? Marshal.StringToCoTaskMemUTF8(options.Password) : 0;
         nint cssPtr = options.Layout.UserCss is not null ? Marshal.StringToCoTaskMemUTF8(options.Layout.UserCss) : 0;
         try
@@ -144,9 +148,9 @@ public sealed class Document : IDisposable, IEnumerable<Page>
             nativeOpts.Layout.DocumentCss = (byte)(options.Layout.DocumentCss ? 1 : 0);
             nativeOpts.MaxBitmapBytes = options.MaxBitmapBytes;
             nativeOpts.MaxDecodedStreamBytes = options.MaxDecodedStreamBytes;
-            nativeOpts.Cancel = options.Cancel?.RawHandle ?? 0;
-            nativeOpts.Resources = options.Resources?.RawHandle ?? 0;
-            nint raw = NativeMethods.rupdf_document_open(ctxRaw, path, &nativeOpts, out nint err);
+            nativeOpts.Cancel = cancelLease.Pointer;
+            nativeOpts.Resources = resLease.Pointer;
+            nint raw = NativeMethods.rupdf_document_open(ctxLease.Pointer, path, &nativeOpts, out nint err);
             return new Document(NativeMarshaling.CheckPtr(raw, err));
         }
         finally
@@ -159,7 +163,9 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     /// <summary>Opens a document from in-memory bytes with an optional filename/extension/MIME hint.</summary>
     public static unsafe Document OpenBytes(ReadOnlySpan<byte> data, string? hint = null, OpenOptions? options = null, Context? context = null)
     {
-        nint ctxRaw = context?.RawHandle ?? 0;
+        using var ctxLease = new SafeHandleLease(context?.Handle);
+        using var cancelLease = new SafeHandleLease(options?.Cancel?.Handle);
+        using var resLease = new SafeHandleLease(options?.Resources?.Handle);
         nint pwPtr = options?.Password is not null ? Marshal.StringToCoTaskMemUTF8(options.Password) : 0;
         nint cssPtr = options?.Layout.UserCss is not null ? Marshal.StringToCoTaskMemUTF8(options.Layout.UserCss) : 0;
         try
@@ -168,7 +174,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
             {
                 if (options is null)
                 {
-                    nint rawDefault = NativeMethods.rupdf_document_open_bytes(ctxRaw, ptr, (nuint)data.Length, hint, null, out nint errDefault);
+                    nint rawDefault = NativeMethods.rupdf_document_open_bytes(ctxLease.Pointer, ptr, (nuint)data.Length, hint, null, out nint errDefault);
                     return new Document(NativeMarshaling.CheckPtr(rawDefault, errDefault));
                 }
 
@@ -181,9 +187,9 @@ public sealed class Document : IDisposable, IEnumerable<Page>
                 nativeOpts.Layout.DocumentCss = (byte)(options.Layout.DocumentCss ? 1 : 0);
                 nativeOpts.MaxBitmapBytes = options.MaxBitmapBytes;
                 nativeOpts.MaxDecodedStreamBytes = options.MaxDecodedStreamBytes;
-                nativeOpts.Cancel = options.Cancel?.RawHandle ?? 0;
-                nativeOpts.Resources = options.Resources?.RawHandle ?? 0;
-                nint raw = NativeMethods.rupdf_document_open_bytes(ctxRaw, ptr, (nuint)data.Length, hint, &nativeOpts, out nint err);
+                nativeOpts.Cancel = cancelLease.Pointer;
+                nativeOpts.Resources = resLease.Pointer;
+                nint raw = NativeMethods.rupdf_document_open_bytes(ctxLease.Pointer, ptr, (nuint)data.Length, hint, &nativeOpts, out nint err);
                 return new Document(NativeMarshaling.CheckPtr(raw, err));
             }
         }
@@ -195,32 +201,32 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     }
 
     /// <summary>Returns a thread-safe reference-counted clone of this document handle.</summary>
-    public Document Clone() => new(NativeMethods.rupdf_document_clone(_handle.Raw));
+    public Document Clone() => new(NativeMarshaling.CheckPtr(NativeMethods.rupdf_document_clone(_handle), 0));
 
     /// <summary>Detected document format.</summary>
-    public DocumentFormat Format => (DocumentFormat)NativeMethods.rupdf_document_format(_handle.Raw);
+    public DocumentFormat Format => (DocumentFormat)NativeMethods.rupdf_document_format(_handle);
 
     /// <summary>Number of pages in this document.</summary>
     public int PageCount
     {
         get
         {
-            nuint count = NativeMethods.rupdf_document_page_count(_handle.Raw, out nint err);
+            nuint count = NativeMethods.rupdf_document_page_count(_handle, out nint err);
             NativeMarshaling.ThrowIfError(0, err);
             return checked((int)count);
         }
     }
 
     /// <summary>Whether this document is a password-locked PDF.</summary>
-    public bool NeedsPassword => NativeMethods.rupdf_document_needs_password(_handle.Raw);
+    public bool NeedsPassword => NativeMethods.rupdf_document_needs_password(_handle);
 
     /// <summary>Whether this document supports reflow pagination.</summary>
-    public bool IsReflowable => NativeMethods.rupdf_document_is_reflowable(_handle.Raw);
+    public bool IsReflowable => NativeMethods.rupdf_document_is_reflowable(_handle);
 
     /// <summary>Authenticates a locked PDF with <paramref name="password"/>.</summary>
     public bool Authenticate(string password)
     {
-        bool ok = NativeMethods.rupdf_document_authenticate(_handle.Raw, password, out nint err);
+        bool ok = NativeMethods.rupdf_document_authenticate(_handle, password, out nint err);
         NativeMarshaling.ThrowIfError(0, err);
         return ok;
     }
@@ -239,7 +245,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
                 UserCss = cssPtr,
                 DocumentCss = (byte)(layout.DocumentCss ? 1 : 0),
             };
-            bool changed = NativeMethods.rupdf_document_layout(_handle.Raw, &native, out nint err);
+            bool changed = NativeMethods.rupdf_document_layout(_handle, &native, out nint err);
             NativeMarshaling.ThrowIfError(0, err);
             return changed;
         }
@@ -252,7 +258,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     /// <summary>Reads a metadata value by key name (e.g. <c>"title"</c>, <c>"author"</c>).</summary>
     public string? GetMetadata(string key)
     {
-        nint raw = NativeMethods.rupdf_document_metadata(_handle.Raw, key, out nint err);
+        nint raw = NativeMethods.rupdf_document_metadata(_handle, key, out nint err);
         return NativeMarshaling.TakeOptionalString(raw, err);
     }
 
@@ -260,7 +266,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     public Page LoadPage(int index)
     {
         if (index < 0) throw new ArgumentOutOfRangeException(nameof(index));
-        nint raw = NativeMethods.rupdf_document_load_page(_handle.Raw, (nuint)index, out nint err);
+        nint raw = NativeMethods.rupdf_document_load_page(_handle, (nuint)index, out nint err);
         return new Page(NativeMarshaling.CheckPtr(raw, err));
     }
 
@@ -270,17 +276,17 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     /// <summary>Returns the flattened document outline (table of contents).</summary>
     public IReadOnlyList<OutlineItem> GetOutline()
     {
-        nint raw = NativeMethods.rupdf_document_outline(_handle.Raw, out nint err);
+        nint raw = NativeMethods.rupdf_document_outline(_handle, out nint err);
         using var outline = new SafeOutlineHandle(NativeMarshaling.CheckPtr(raw, err));
-        int count = (int)NativeMethods.rupdf_outline_count(outline.Raw);
+        int count = (int)NativeMethods.rupdf_outline_count(outline);
         var list = new List<OutlineItem>(count);
         for (int i = 0; i < count; i++)
         {
-            uint level = NativeMethods.rupdf_outline_level(outline.Raw, (nuint)i);
-            int page = NativeMethods.rupdf_outline_page(outline.Raw, (nuint)i);
-            bool open = NativeMethods.rupdf_outline_is_open(outline.Raw, (nuint)i);
-            string title = NativeMarshaling.TakeString(NativeMethods.rupdf_outline_title(outline.Raw, (nuint)i, out nint tErr), tErr);
-            string? uri = NativeMarshaling.TakeOptionalString(NativeMethods.rupdf_outline_uri(outline.Raw, (nuint)i, out nint uErr), uErr);
+            uint level = NativeMethods.rupdf_outline_level(outline, (nuint)i);
+            int page = NativeMethods.rupdf_outline_page(outline, (nuint)i);
+            bool open = NativeMethods.rupdf_outline_is_open(outline, (nuint)i);
+            string title = NativeMarshaling.TakeString(NativeMethods.rupdf_outline_title(outline, (nuint)i, out nint tErr), tErr);
+            string? uri = NativeMarshaling.TakeOptionalString(NativeMethods.rupdf_outline_uri(outline, (nuint)i, out nint uErr), uErr);
             list.Add(new OutlineItem(level, title, page, uri, open));
         }
         return list;
@@ -289,7 +295,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     /// <summary>Searches all pages in parallel for <paramref name="needle"/>.</summary>
     public IReadOnlyList<SearchHit> SearchAll(string needle, string? options = null)
     {
-        nint raw = NativeMethods.rupdf_document_search(_handle.Raw, needle, options, out nint err);
+        nint raw = NativeMethods.rupdf_document_search(_handle, needle, options, out nint err);
         using var hits = new SafeSearchHitHandle(NativeMarshaling.CheckPtr(raw, err));
         return SearchHit.ReadAll(hits);
     }
@@ -305,7 +311,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
         fixed (nuint* pPtr = nativePages)
         {
             int code = NativeMethods.rupdf_document_convert_to_path(
-                _handle.Raw, outPath, format, options, pPtr, (nuint)(nativePages?.Length ?? 0), out nint err);
+                _handle, outPath, format, options, pPtr, (nuint)(nativePages?.Length ?? 0), out nint err);
             NativeMarshaling.ThrowIfError(code, err);
         }
     }
@@ -317,7 +323,7 @@ public sealed class Document : IDisposable, IEnumerable<Page>
         fixed (nuint* pPtr = nativePages)
         {
             int code = NativeMethods.rupdf_document_convert_to_bytes(
-                _handle.Raw, format, options, pPtr, (nuint)(nativePages?.Length ?? 0), out nint data, out nuint len, out nint err);
+                _handle, format, options, pPtr, (nuint)(nativePages?.Length ?? 0), out nint data, out nuint len, out nint err);
             NativeMarshaling.ThrowIfError(code, err);
             return NativeMarshaling.TakeBytes(data, len);
         }
@@ -326,14 +332,14 @@ public sealed class Document : IDisposable, IEnumerable<Page>
     /// <summary>Compares this document against <paramref name="other"/> in parallel.</summary>
     public ComparisonReport Compare(Document other, int mode = 2, float dpi = 150f)
     {
-        nint raw = NativeMethods.rupdf_document_compare(_handle.Raw, other.RawHandle, mode, dpi, out nint err);
+        nint raw = NativeMethods.rupdf_document_compare(_handle, other.Handle, mode, dpi, out nint err);
         return new ComparisonReport(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Validates PDF structure plus optional PDF/A and PDF/UA profiles.</summary>
     public ValidationReport ValidatePdf(string? pdfaLevel = null, string? pdfuaLevel = null)
     {
-        nint raw = NativeMethods.rupdf_document_validate_pdf(_handle.Raw, pdfaLevel, pdfuaLevel, out nint err);
+        nint raw = NativeMethods.rupdf_document_validate_pdf(_handle, pdfaLevel, pdfuaLevel, out nint err);
         return new ValidationReport(NativeMarshaling.CheckPtr(raw, err));
     }
 
@@ -363,29 +369,31 @@ public sealed class OfficeDocument : IDisposable
     /// <summary>Opens an Office file from disk.</summary>
     public static unsafe OfficeDocument Open(string path, Context? context = null)
     {
-        nint raw = NativeMethods.rupdf_office_document_open(context?.RawHandle ?? 0, path, null, out nint err);
+        using var ctxLease = new SafeHandleLease(context?.Handle);
+        nint raw = NativeMethods.rupdf_office_document_open(ctxLease.Pointer, path, null, out nint err);
         return new OfficeDocument(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Opens an Office file from memory.</summary>
     public static unsafe OfficeDocument OpenBytes(ReadOnlySpan<byte> data, string? hint = null, Context? context = null)
     {
+        using var ctxLease = new SafeHandleLease(context?.Handle);
         fixed (byte* ptr = data)
         {
-            nint raw = NativeMethods.rupdf_office_document_open_bytes(context?.RawHandle ?? 0, ptr, (nuint)data.Length, hint, null, out nint err);
+            nint raw = NativeMethods.rupdf_office_document_open_bytes(ctxLease.Pointer, ptr, (nuint)data.Length, hint, null, out nint err);
             return new OfficeDocument(NativeMarshaling.CheckPtr(raw, err));
         }
     }
 
     /// <summary>Office document format.</summary>
-    public DocumentFormat Format => (DocumentFormat)NativeMethods.rupdf_office_document_format(_handle.Raw);
+    public DocumentFormat Format => (DocumentFormat)NativeMethods.rupdf_office_document_format(_handle);
 
     /// <summary>Number of paginated pages.</summary>
     public int PageCount
     {
         get
         {
-            nuint n = NativeMethods.rupdf_office_document_page_count(_handle.Raw, out nint err);
+            nuint n = NativeMethods.rupdf_office_document_page_count(_handle, out nint err);
             NativeMarshaling.ThrowIfError(0, err);
             return checked((int)n);
         }
@@ -394,22 +402,23 @@ public sealed class OfficeDocument : IDisposable
     /// <summary>Re-paginates the Office document to new page dimensions.</summary>
     public void Relayout(float width, float height, float fontSize = 12f)
     {
-        int code = NativeMethods.rupdf_office_document_layout(_handle.Raw, width, height, fontSize, out nint err);
+        int code = NativeMethods.rupdf_office_document_layout(_handle, width, height, fontSize, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Renders 0-based page <paramref name="pageIndex"/>.</summary>
     public unsafe Pixmap RenderPage(int pageIndex, RenderConfig? config = null)
     {
-        var nativeCfg = (config ?? new RenderConfig()).ToNative();
-        nint raw = NativeMethods.rupdf_office_document_render_page(_handle.Raw, (nuint)pageIndex, &nativeCfg, out nint err);
+        using var cfgLease = new NativeRenderConfigLease(config ?? new RenderConfig());
+        var nativeCfg = cfgLease.Config;
+        nint raw = NativeMethods.rupdf_office_document_render_page(_handle, (nuint)pageIndex, &nativeCfg, out nint err);
         return new Pixmap(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Exports the Office document to PDF bytes.</summary>
     public byte[] ToPdfBytes()
     {
-        int code = NativeMethods.rupdf_office_document_to_pdf_bytes(_handle.Raw, out nint data, out nuint len, out nint err);
+        int code = NativeMethods.rupdf_office_document_to_pdf_bytes(_handle, out nint data, out nuint len, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
         return NativeMarshaling.TakeBytes(data, len);
     }
@@ -417,7 +426,7 @@ public sealed class OfficeDocument : IDisposable
     /// <summary>Returns a unified <see cref="Document"/> view backed by this Office document.</summary>
     public Document AsDocument()
     {
-        nint raw = NativeMethods.rupdf_office_document_as_document(_handle.Raw, out nint err);
+        nint raw = NativeMethods.rupdf_office_document_as_document(_handle, out nint err);
         return new Document(NativeMarshaling.CheckPtr(raw, err));
     }
 

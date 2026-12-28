@@ -18,15 +18,16 @@ use rupdf_pdf::interactive::{
     annotations as list_annotations, delete_annotation,
 };
 use rupdf_pdf::protect::{
-    AuditReport, BakeOptions, ByteRangeCoverage, Collection, CollectionView, DeduplicateOptions,
-    EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions,
-    ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory,
-    PageBox, PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea,
-    ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck, SignatureReport, TrimOptions,
-    VerifyOptions, apply_redact_annotations, attach_file, audit, bake, clear_signature,
-    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
-    poster, read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
-    rewrite_images, set_collection, set_outline, sign_document, trim, verify,
+    AuditReport, BakeOptions, ByteRangeCoverage, Certificate, Collection, CollectionView,
+    DeduplicateOptions, EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression,
+    ImageRewriteOptions, ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard,
+    KeySigner, ObjectCategory, PageBox, PosterOptions, RecolorOptions, RedactOptions,
+    RedactOverlay, RedactionArea, ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck,
+    SignatureReport, TrimOptions, VerifyOptions, apply_redact_annotations, attach_file, audit,
+    bake, clear_signature, deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf,
+    import_xfdf, list_attachments, poster, read_invoice, recolor, redact, remove_attachment,
+    remove_collection, resubset_fonts, rewrite_images, set_collection, set_outline, sign_document,
+    trim, verify,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::write::{
@@ -42,7 +43,7 @@ use rupdf_pdf::writer::{OcrLayerOptions, OcrLine, OcrPage, OcrWord, add_ocr_laye
 use crate::document::RupdfDocument;
 use crate::error::{
     FfiError, RupdfError, cstr_to_str, ffi_catch, ffi_try_code, ffi_try_ptr, ffi_try_string,
-    free_box, opt_cstr_to_str, require_mut, require_ref,
+    free_box, opt_cstr_to_str, raw_slice, require_mut, require_ref,
 };
 use crate::{RupdfErrorCode, RupdfPoint, RupdfQuad, RupdfRect, bytes_into_raw};
 
@@ -137,20 +138,16 @@ fn default_loader(file: &PdfFile) -> Loader {
     Loader::new(file.clone(), default_loader_options())
 }
 
-/// Safely constructs a borrowed slice from a raw FFI pointer and element count.
-///
-/// # Safety
-///
-/// When `len > 0`, `ptr` must be non-null, aligned, and valid for `len` contiguous elements.
-unsafe fn raw_slice<'a, T>(ptr: *const T, len: usize, param: &str) -> Result<&'a [T], FfiError> {
-    if len == 0 {
-        return Ok(&[]);
+fn parse_root_certificates(raw: &[u8]) -> Result<Vec<Certificate>, FfiError> {
+    if raw.trim_ascii_start().starts_with(b"-----") {
+        let certs = Certificate::all_from_pem(raw);
+        if certs.is_empty() {
+            let _ = Certificate::from_bytes(raw)?;
+        }
+        Ok(certs)
+    } else {
+        Ok(vec![Certificate::from_bytes(raw)?])
     }
-    if ptr.is_null() {
-        return Err(FfiError::null_ptr(param));
-    }
-    // SAFETY: caller guarantees `ptr` is valid and aligned for `len` elements when `len > 0`.
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 fn parse_field_kind(name: &str) -> Option<FieldKind> {
@@ -386,15 +383,7 @@ pub unsafe extern "C" fn rupdf_pdf_rearrange_pages(
     unsafe {
         ffi_try_code(out_err, || {
             let p = require_mut(pdf, "pdf")?;
-            let indices = if order_len == 0 {
-                &[][..]
-            } else {
-                if order.is_null() {
-                    return Err(FfiError::null_ptr("order"));
-                }
-                // SAFETY: caller guarantees `order` points to `order_len` valid `usize` values.
-                std::slice::from_raw_parts(order, order_len)
-            };
+            let indices = raw_slice(order, order_len, "order")?;
             let mut edit = p.history.begin();
             edit.rearrange_pages(indices)?;
             p.history.push("rearrange pages", edit.commit());
@@ -417,8 +406,13 @@ pub unsafe extern "C" fn rupdf_pdf_merge_from(
     // SAFETY: contracts validated below.
     unsafe {
         ffi_try_code(out_err, || {
+            // Clone the source snapshot and drop the shared borrow before taking `&mut dst` so
+            // self-merge (`dst == src`) never creates simultaneous `&mut` and `&` aliasing.
+            let src_file = {
+                let src_ref = require_ref(src, "src")?;
+                src_ref.history.current().clone()
+            };
             let dst_ref = require_mut(dst, "dst")?;
-            let src_file = require_ref(src, "src")?.history.current().clone();
             let src_count = src_file.page_count();
             if src_count == 0 {
                 return Ok(());
@@ -451,14 +445,18 @@ pub unsafe extern "C" fn rupdf_pdf_graft_pages(
     // SAFETY: contracts validated below.
     unsafe {
         ffi_try_code(out_err, || {
-            let dst = require_mut(dst, "dst")?;
-            let src = require_ref(src, "src")?;
             let pages = raw_slice(src_pages, src_count, "src_pages")?;
-            let src_file = src.history.current().clone();
-            let mut edit = dst.history.begin();
+            // Clone the source snapshot and drop the shared borrow before taking `&mut dst` so
+            // self-graft (`dst == src`) never creates simultaneous `&mut` and `&` aliasing.
+            let src_file = {
+                let src_ref = require_ref(src, "src")?;
+                src_ref.history.current().clone()
+            };
+            let dst_ref = require_mut(dst, "dst")?;
+            let mut edit = dst_ref.history.begin();
             let mut graft = Graft::new(&src_file);
             graft.pages(&mut edit, pages, at)?;
-            dst.history.push("graft pages", edit.commit());
+            dst_ref.history.push("graft pages", edit.commit());
             Ok(())
         })
     }
@@ -2054,6 +2052,9 @@ pub unsafe extern "C" fn rupdf_widget_free(widget: *mut RupdfWidget) {
 
 /// Verifies all digital signatures in `pdf`, returning a [`RupdfSignatureReport`] list.
 ///
+/// Without trusted root certificates, `chain_trusted` and `is_valid` remain `false`; use
+/// [`rupdf_pdf_verify_signatures_with_roots`] to supply trusted PEM or DER root certificates.
+///
 /// # Safety
 ///
 /// `pdf` must be valid; `out_err` may be `NULL`.
@@ -2063,10 +2064,44 @@ pub unsafe extern "C" fn rupdf_pdf_verify_signatures(
     out_err: *mut *mut RupdfError,
 ) -> *mut RupdfSignatureReport {
     // SAFETY: contracts validated below.
+    unsafe { rupdf_pdf_verify_signatures_with_roots(pdf, ptr::null(), ptr::null(), 0, out_err) }
+}
+
+/// Verifies all digital signatures in `pdf` against `root_count` trusted PEM- or DER-encoded root
+/// certificates (`root_certs[i]` of length `root_lens[i]`), returning a [`RupdfSignatureReport`].
+///
+/// # Safety
+///
+/// `pdf` must be valid; when `root_count > 0`, `root_certs` and `root_lens` must point to
+/// `root_count` entries and each `root_certs[i]` must point to `root_lens[i]` readable bytes;
+/// `out_err` may be `NULL`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rupdf_pdf_verify_signatures_with_roots(
+    pdf: *const RupdfPdf,
+    root_certs: *const *const u8,
+    root_lens: *const usize,
+    root_count: usize,
+    out_err: *mut *mut RupdfError,
+) -> *mut RupdfSignatureReport {
+    // SAFETY: contracts validated below.
     unsafe {
         ffi_try_ptr(out_err, || {
             let p = require_ref(pdf, "pdf")?;
-            let reports = verify(p.history.current(), &VerifyOptions::default())?;
+            let mut opts = VerifyOptions::default();
+            if root_count > 0 {
+                let ptrs = raw_slice(root_certs, root_count, "root_certs")?;
+                let lens = raw_slice(root_lens, root_count, "root_lens")?;
+                for (idx, (&cert_ptr, &cert_len)) in ptrs.iter().zip(lens.iter()).enumerate() {
+                    if cert_len == 0 {
+                        return Err(FfiError::invalid_arg(format!(
+                            "root_certs[{idx}] must not be empty"
+                        )));
+                    }
+                    let bytes = raw_slice(cert_ptr, cert_len, "root_certs[i]")?;
+                    opts.roots.extend(parse_root_certificates(bytes)?);
+                }
+            }
+            let reports = verify(p.history.current(), &opts)?;
             Ok(RupdfSignatureReport { reports })
         })
     }

@@ -150,7 +150,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let cancel = CancelToken::new();
 
     if parsed_write.sanitize {
-        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
         let all_pages: Vec<usize> = (0..file.page_count()).collect();
         let mut clean_edit = Edit::new(&file);
         let mut sanitizer = Sanitizer::new();
@@ -164,7 +164,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         file = clean_edit.commit();
     }
     if parsed_write.subset_fonts {
-        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
         let (resub, _) = resubset_fonts(&file, &loader, &ResubsetOptions::default(), &cancel)?;
         file = resub;
     }
@@ -184,6 +184,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     write_opts.garbage = write_opts.garbage.max(flag_garbage);
     if parsed.has('z') {
         write_opts.streams = StreamMode::Compress;
+    }
+    if parsed_write.zopfli && write_opts.streams != StreamMode::Decompress {
+        let (opt_file, _) = crate::commands::clean::zopfli_recompress_streams(&file, 15);
+        file = opt_file;
+        write_opts.streams = StreamMode::Keep;
     }
     if parsed.has('l') {
         write_opts.linearize = true;
@@ -237,20 +242,57 @@ fn group_input_specs(args: &[String]) -> Vec<(String, Option<String>)> {
 }
 
 fn looks_like_page_spec(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    if matches!(lower.as_str(), "all" | "odd" | "even" | "n" | "end") {
-        return true;
-    }
-    if lower.ends_with(".pdf") {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    token.chars().all(|c| {
-        c.is_ascii_digit()
-            || matches!(
-                c,
-                ',' | '-' | 'n' | 'N' | 'r' | 'R' | ':' | 'o' | 'd' | 'e' | 'v' | 'a' | 'l'
-            )
-    })
+    let mut saw_part = false;
+    for raw_part in trimmed.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        saw_part = true;
+        if !is_valid_page_spec_term(part) {
+            return false;
+        }
+    }
+    saw_part
+}
+
+fn is_valid_page_spec_term(term: &str) -> bool {
+    let lower = term.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "all" | "*" | "odd" | "even" | "rev" | "reverse"
+    ) {
+        return true;
+    }
+    let body = lower
+        .strip_prefix("odd:")
+        .or_else(|| lower.strip_prefix("even:"))
+        .unwrap_or(&lower);
+    if let Some((start, end)) = body.split_once('-') {
+        let start = start.trim();
+        let end = end.trim();
+        if start.is_empty() && end.is_empty() {
+            return false;
+        }
+        (start.is_empty() || is_valid_page_endpoint(start))
+            && (end.is_empty() || is_valid_page_endpoint(end))
+    } else {
+        is_valid_page_endpoint(body.trim())
+    }
+}
+
+fn is_valid_page_endpoint(ep: &str) -> bool {
+    if matches!(ep, "n" | "end") {
+        return true;
+    }
+    if let Some(rest) = ep.strip_prefix('r') {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    !ep.is_empty() && ep.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {

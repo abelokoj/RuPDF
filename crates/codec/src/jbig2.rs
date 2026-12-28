@@ -113,7 +113,7 @@ impl Decoder {
     fn new(limit: usize) -> Self {
         Self {
             limit,
-            budget: Budget::new(),
+            budget: Budget::new(limit),
             page: None,
             stored: HashMap::new(),
             error: None,

@@ -1,5 +1,7 @@
 //! Extended Channel Interpretation (AIM ECI) character-set decoding and Shift-JIS Kanji tables.
 
+use rupdf_core::text::{Encoding, decode as decode_text};
+
 /// Decodes raw payload bytes according to an optional AIM ECI designator.
 ///
 /// When `eci` is `None`, valid UTF-8 is preserved directly and non-UTF-8 byte sequences
@@ -34,6 +36,9 @@ pub(crate) fn decode_bytes(bytes: &[u8], eci: Option<u32>) -> String {
         Some(25) => decode_utf16(bytes, true),
         Some(26) => String::from_utf8_lossy(bytes).into_owned(),
         Some(27 | 170) => decode_ascii(bytes),
+        Some(28) => decode_text(bytes, Encoding::Big5),
+        Some(29 | 31 | 32) => decode_text(bytes, Encoding::Gb18030),
+        Some(30) => decode_text(bytes, Encoding::EucKr),
         Some(33) => decode_utf16(bytes, false),
         Some(34) => decode_utf32(bytes, true),
         Some(35) => decode_utf32(bytes, false),
@@ -1196,3 +1201,17 @@ static SJIS_DOUBLE_BYTE: [u16; 8836] = [
     0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
     0x0000, 0x0000, 0x0000, 0x0000,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_cjk_eci_28_through_32_payloads() {
+        assert_eq!(decode_bytes(b"TW:\xA4\xA4", Some(28)), "TW:中");
+        assert_eq!(decode_bytes(b"CN:\xD6\xD0", Some(29)), "CN:中");
+        assert_eq!(decode_bytes(b"KR:\xC7\xD1", Some(30)), "KR:한");
+        assert_eq!(decode_bytes(b"GBK:\xD6\xD0", Some(31)), "GBK:中");
+        assert_eq!(decode_bytes(b"GB18030:\xD6\xD0", Some(32)), "GB18030:中");
+    }
+}

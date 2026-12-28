@@ -24,7 +24,7 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     DirCMapSource, OpenOptionFlags, RunIo, apply_parsed_resource_dirs, build_open_options,
-    hex_lower, write_output_bytes,
+    hex_lower, merged_resource_dirs, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -211,6 +211,8 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let password = parsed.value('p').or_else(|| parsed.long_value("password"));
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
 
+    let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
     let open_opts = build_open_options(&OpenOptionFlags {
         password,
         width: parsed.parse_f32('W')?,
@@ -220,8 +222,8 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         disable_doc_css: parsed.has('X'),
         low_memory: false,
         memory_limit: None,
-        font_dirs: parsed.long_values("font-dir"),
-        cmap_dirs: parsed.long_values("cmap-dir"),
+        font_dirs: &font_dirs,
+        cmap_dirs: &cmap_dirs,
         ..OpenOptionFlags::default()
     })?;
 
@@ -549,7 +551,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if let Some(ref pw) = password {
         base_open_opts = base_open_opts.with_password(pw.as_str());
     }
-    base_open_opts = apply_parsed_resource_dirs(base_open_opts, &parsed)?;
+    base_open_opts = apply_parsed_resource_dirs(base_open_opts, io, &parsed)?;
 
     let search_one = |file_path: &String| -> CliResult<FileGrepResult> {
         let doc = Document::open_with(file_path, &base_open_opts)?;

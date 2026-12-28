@@ -727,22 +727,46 @@ fn tight_8bit_samples(img: &ImageData, components: usize, has_alpha: bool) -> Ve
     let spp = components + usize::from(has_alpha);
     let width = img.width as usize;
     let height = img.height as usize;
-    let mut out = Vec::with_capacity(width * height * spp);
+    let total_row_samples = width * spp;
+    let mut out = Vec::with_capacity(height * total_row_samples);
     match img.bits_per_component {
         8 => {
-            let row_bytes = width * spp;
             for y in 0..img.height {
                 if let Some(row) = img.row(y) {
-                    out.extend_from_slice(&row[..row.len().min(row_bytes)]);
+                    out.extend_from_slice(&row[..row.len().min(total_row_samples)]);
                 }
             }
         }
         16 => {
             for y in 0..img.height {
                 if let Some(row) = img.row(y) {
-                    for pair in row.as_chunks::<2>().0.iter().take(width * spp) {
+                    for pair in row.as_chunks::<2>().0.iter().take(total_row_samples) {
                         // ImageData 16-bit samples are big-endian; take high byte.
                         out.push(pair[0]);
+                    }
+                }
+            }
+        }
+        4 => {
+            for y in 0..img.height {
+                if let Some(row) = img.row(y) {
+                    for i in 0..total_row_samples {
+                        let byte = row.get(i / 2).copied().unwrap_or(0);
+                        let shift = 4 - 4 * (i % 2);
+                        let sample = (byte >> shift) & 0x0F;
+                        out.push(sample * 17);
+                    }
+                }
+            }
+        }
+        2 => {
+            for y in 0..img.height {
+                if let Some(row) = img.row(y) {
+                    for i in 0..total_row_samples {
+                        let byte = row.get(i / 4).copied().unwrap_or(0);
+                        let shift = 6 - 2 * (i % 4);
+                        let sample = (byte >> shift) & 0x03;
+                        out.push(sample * 85);
                     }
                 }
             }
@@ -750,9 +774,9 @@ fn tight_8bit_samples(img: &ImageData, components: usize, has_alpha: bool) -> Ve
         1 => {
             for y in 0..img.height {
                 if let Some(row) = img.row(y) {
-                    for x in 0..width {
-                        let byte = row.get(x / 8).copied().unwrap_or(0);
-                        let bit = (byte >> (7 - (x % 8))) & 1;
+                    for i in 0..total_row_samples {
+                        let byte = row.get(i / 8).copied().unwrap_or(0);
+                        let bit = (byte >> (7 - (i % 8))) & 1;
                         out.push(if bit != 0 { 255 } else { 0 });
                     }
                 }
@@ -1850,7 +1874,7 @@ impl PyPixmap {
         self.inner.channels()
     }
 
-    /// PyMuPDF-compatible alias for `channels`.
+    /// Short alias for `channels`.
     #[getter]
     fn n(&self) -> usize {
         self.inner.channels()
@@ -2036,7 +2060,7 @@ impl PyPixmap {
         Ok(PyBytes::new(py, &encoded))
     }
 
-    /// PyMuPDF-compatible helper encoding to `"png"` or `"jpeg"`/`"jpg"` bytes.
+    /// Convenience helper encoding to `"png"` or `"jpeg"`/`"jpg"` bytes.
     #[pyo3(signature = (output = "png", quality = 85))]
     fn tobytes<'py>(
         &self,
@@ -2089,5 +2113,53 @@ impl PyPixmap {
             self.channels(),
             self.has_alpha()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gray_image(width: u32, height: u32, bpc: u8, stride: usize, data: Vec<u8>) -> ImageData {
+        ImageData {
+            width,
+            height,
+            bits_per_component: bpc,
+            model: SampleModel::Gray,
+            alpha: AlphaMode::None,
+            stride,
+            data,
+            icc: None,
+            dpi: None,
+            orientation: 1,
+        }
+    }
+
+    #[test]
+    fn tight_8bit_samples_unpacks_1_2_4_8_and_16_bpc() {
+        // 1-bit: 0b1010_0000 -> [255, 0, 255, 0]
+        let img1 = gray_image(4, 1, 1, 1, vec![0b1010_0000]);
+        assert_eq!(tight_8bit_samples(&img1, 1, false), vec![255, 0, 255, 0]);
+
+        // 2-bit: 0b00_01_10_11 = 0x1B -> [0, 85, 170, 255] across 2 rows with stride padding
+        let img2 = gray_image(4, 2, 2, 2, vec![0x1B, 0xFF, 0xE4, 0xFF]);
+        assert_eq!(
+            tight_8bit_samples(&img2, 1, false),
+            vec![0, 85, 170, 255, 255, 170, 85, 0]
+        );
+
+        // 4-bit: 0x05, 0xAF -> [0, 85, 170, 255] with odd width (3 pixels) per row
+        let img4 = gray_image(3, 2, 4, 2, vec![0x05, 0xA0, 0xFA, 0x50]);
+        assert_eq!(
+            tight_8bit_samples(&img4, 1, false),
+            vec![0, 85, 170, 255, 170, 85]
+        );
+
+        // 8-bit and 16-bit (big-endian high byte)
+        let img8 = gray_image(2, 1, 8, 4, vec![12, 34, 99, 99]);
+        assert_eq!(tight_8bit_samples(&img8, 1, false), vec![12, 34]);
+
+        let img16 = gray_image(2, 1, 16, 4, vec![0x12, 0x34, 0xFE, 0x01]);
+        assert_eq!(tight_8bit_samples(&img16, 1, false), vec![0x12, 0xFE]);
     }
 }

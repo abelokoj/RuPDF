@@ -12,7 +12,7 @@ use rupdf_font::FontLibrary;
 
 use crate::error::{
     FfiError, RupdfError, cstr_to_str, ffi_catch, ffi_try_code, ffi_try_ptr, ffi_try_string,
-    free_box, require_ref,
+    free_box, raw_slice, require_ref,
 };
 use crate::{RupdfErrorCode, RupdfOpenOptions, bytes_into_raw};
 
@@ -65,8 +65,10 @@ impl RupdfContext {
             }
             if raw.layout.width > 0.0 {
                 open.layout.width = raw.layout.width;
-            }
-            if raw.layout.height >= 0.0 && raw.layout.width > 0.0 {
+                if raw.layout.height >= 0.0 {
+                    open.layout.height = raw.layout.height;
+                }
+            } else if raw.layout.height > 0.0 {
                 open.layout.height = raw.layout.height;
             }
             if raw.layout.font_size > 0.0 {
@@ -358,8 +360,7 @@ pub unsafe extern "C" fn rupdf_color_space_from_icc(
             if data.is_null() {
                 return Err(FfiError::null_ptr("data"));
             }
-            // SAFETY: caller guarantees `data` has `len` readable bytes.
-            let slice = std::slice::from_raw_parts(data, len);
+            let slice = raw_slice(data, len, "data")?;
             let space = ColorSpace::from_icc(slice, components)?;
             Ok(RupdfColorSpace { inner: space })
         })
@@ -445,8 +446,7 @@ pub unsafe extern "C" fn rupdf_archive_open_bytes(
             if data.is_null() {
                 return Err(FfiError::null_ptr("data"));
             }
-            // SAFETY: caller guarantees `data` has `len` readable bytes.
-            let bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(data, len));
+            let bytes: Arc<[u8]> = Arc::from(raw_slice(data, len, "data")?);
             let archive = open_archive_bytes(bytes)?;
             Ok(RupdfArchive {
                 inner: Arc::from(archive),

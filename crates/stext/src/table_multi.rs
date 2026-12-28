@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rupdf_core::{Point, Rect};
+use rupdf_core::Rect;
 use rupdf_display::{MetatextKind, StructureRole};
 
 use crate::frame::touches;
@@ -61,6 +61,34 @@ pub struct ScoredTable {
     pub score: TableQualityScore,
 }
 
+impl ScoredTable {
+    /// Extracts the text of `cell` from `page`, clipping characters to those whose bounding-box
+    /// centers fall inside `cell.bbox` so multi-column lines do not duplicate across cells.
+    #[must_use]
+    pub fn cell_text(&self, page: &TextPage, cell: &Cell) -> String {
+        let outer = table_bbox(&self.table);
+        extract_clipped_cell_text(page, cell, outer)
+    }
+
+    /// Extracts all table rows as a 2D grid of cell strings clipped to each cell's bounding box.
+    #[must_use]
+    pub fn rows_text(&self, page: &TextPage) -> Vec<Vec<String>> {
+        let outer = table_bbox(&self.table);
+        let rows = self.table.rows();
+        let cols = self.table.columns();
+        let mut grid = vec![vec![String::new(); cols]; rows];
+        for cell in &self.table.cells {
+            if let Some(slot) = grid
+                .get_mut(cell.row as usize)
+                .and_then(|row| row.get_mut(cell.column as usize))
+            {
+                *slot = extract_clipped_cell_text(page, cell, outer);
+            }
+        }
+        grid
+    }
+}
+
 /// Evaluates the structural quality of `table` against `page`, returning scores clamped to
 /// `[0.0, 1.0]`.
 #[must_use]
@@ -77,10 +105,11 @@ pub fn score_table(table: &Table, page: &TextPage) -> TableQualityScore {
         };
     }
 
+    let outer = table_bbox(table);
     // 1. Completeness: share of logical (row, col) grid slots backed by non-empty text.
     let mut populated = vec![false; rows * cols];
     for cell in &table.cells {
-        let has_content = cell_has_text(cell, page);
+        let has_content = cell_has_text(cell, page, outer);
         if !has_content {
             continue;
         }
@@ -105,7 +134,7 @@ pub fn score_table(table: &Table, page: &TextPage) -> TableQualityScore {
         for cell in &table.cells {
             if cell.column as usize == col
                 && cell.column_span == 1
-                && let Some(tb) = cell_text_bbox(cell, page)
+                && let Some(tb) = cell_text_bbox(cell, page, outer)
             {
                 lefts.push(tb.x0);
                 rights.push(tb.x1);
@@ -628,6 +657,12 @@ fn build_table_from_edges(
 ) -> Table {
     let rows = row_edges.len().saturating_sub(1);
     let cols = column_edges.len().saturating_sub(1);
+    let outer = Rect::new(
+        column_edges.first().copied().unwrap_or(0.0),
+        row_edges.first().copied().unwrap_or(0.0),
+        column_edges.last().copied().unwrap_or(0.0),
+        row_edges.last().copied().unwrap_or(0.0),
+    );
     let mut cells = Vec::with_capacity(rows * cols);
 
     for r in 0..rows {
@@ -640,18 +675,13 @@ fn build_table_from_edges(
 
             let mut matched_lines: Vec<u32> = Vec::new();
             for (line_idx, line) in page.lines().iter().enumerate() {
-                // Match lines whose vertical center lies in the row and horizontal span overlaps
-                // the cell (for lines spanning multiple cells, any char inside this cell counts).
-                let lmid_y = f32::midpoint(line.bbox.y0, line.bbox.y1);
-                if lmid_y >= y0 - 1.0 && lmid_y <= y1 + 1.0 {
+                // Match lines overlapping this row whose non-whitespace character centers fall
+                // strictly within this cell's non-overlapping bounds. Callers reading cell text
+                // via `ScoredTable::cell_text` / `ScoredTable::rows_text` clip multi-column lines
+                // to the same cell bounds.
+                if line.bbox.y1 >= y0 - 1.0 && line.bbox.y0 <= y1 + 1.0 {
                     let has_char_in_cell = page.line_chars(line).iter().any(|ch| {
-                        if ch.c.is_whitespace() {
-                            return false;
-                        }
-                        let cb = ch.quad.bounds();
-                        let cx = f32::midpoint(cb.x0, cb.x1);
-                        let cy = f32::midpoint(cb.y0, cb.y1);
-                        cx >= x0 - 1.0 && cx <= x1 + 1.0 && cy >= y0 - 1.0 && cy <= y1 + 1.0
+                        !ch.c.is_whitespace() && char_center_in_cell(ch, cell_box, outer)
                     });
                     if has_char_in_cell {
                         matched_lines.push(line_idx as u32);
@@ -692,6 +722,74 @@ fn build_table_from_edges(
         header_rows: u32::from(rows > 1),
         cells,
     }
+}
+
+/// Returns `true` when `ch`'s bounding-box center belongs to `cell_box` inside `table_box`.
+///
+/// Interior edges use half-open `[start, end)` semantics so every character belongs to at most
+/// one cell, while outer table boundaries allow a small `1.0 pt` tolerance.
+fn char_center_in_cell(ch: &TextChar, cell_box: Rect, table_box: Rect) -> bool {
+    let cb = ch.quad.bounds();
+    let cx = f32::midpoint(cb.x0, cb.x1);
+    let cy = f32::midpoint(cb.y0, cb.y1);
+    let left_ok = if (cell_box.x0 - table_box.x0).abs() <= 0.5 {
+        cx >= cell_box.x0 - 1.0
+    } else {
+        cx >= cell_box.x0
+    };
+    let right_ok = if (cell_box.x1 - table_box.x1).abs() <= 0.5 {
+        cx <= cell_box.x1 + 1.0
+    } else {
+        cx < cell_box.x1
+    };
+    let top_ok = if (cell_box.y0 - table_box.y0).abs() <= 0.5 {
+        cy >= cell_box.y0 - 1.0
+    } else {
+        cy >= cell_box.y0
+    };
+    let bottom_ok = if (cell_box.y1 - table_box.y1).abs() <= 0.5 {
+        cy <= cell_box.y1 + 1.0
+    } else {
+        cy < cell_box.y1
+    };
+    left_ok && right_ok && top_ok && bottom_ok
+}
+
+fn collect_clipped_block_lines(
+    page: &TextPage,
+    blocks: &[Block],
+    cell_box: Rect,
+    table_box: Rect,
+    parts: &mut Vec<String>,
+) {
+    for block in blocks {
+        match &block.content {
+            BlockContent::Text(tb) => {
+                for line in page.block_lines(tb) {
+                    let mut text = String::new();
+                    for ch in page.line_chars(line) {
+                        if char_center_in_cell(ch, cell_box, table_box) {
+                            text.push(ch.c);
+                        }
+                    }
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            BlockContent::Structure(sb) => {
+                collect_clipped_block_lines(page, &sb.children, cell_box, table_box, parts);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_clipped_cell_text(page: &TextPage, cell: &Cell, table_box: Rect) -> String {
+    let mut parts = Vec::new();
+    collect_clipped_block_lines(page, &cell.blocks, cell.bbox, table_box, &mut parts);
+    parts.join(" ")
 }
 
 fn contiguous_u32_runs(indices: &[u32]) -> Vec<std::ops::Range<u32>> {
@@ -743,11 +841,11 @@ fn already_covered(existing: &[ScoredTable], cand: &Table) -> bool {
     })
 }
 
-fn cell_has_text(cell: &Cell, page: &TextPage) -> bool {
-    cell_text_bbox(cell, page).is_some()
+fn cell_has_text(cell: &Cell, page: &TextPage, table_box: Rect) -> bool {
+    cell_text_bbox(cell, page, table_box).is_some()
 }
 
-fn cell_text_bbox(cell: &Cell, page: &TextPage) -> Option<Rect> {
+fn cell_text_bbox(cell: &Cell, page: &TextPage, table_box: Rect) -> Option<Rect> {
     let mut area = Rect::INVALID;
     for block in &cell.blocks {
         if let BlockContent::Text(tb) = &block.content {
@@ -756,15 +854,8 @@ fn cell_text_bbox(cell: &Cell, page: &TextPage) -> Option<Rect> {
                     if ch.c.is_whitespace() {
                         continue;
                     }
-                    let cb = ch.quad.bounds();
-                    let mid_x = f32::midpoint(cb.x0, cb.x1);
-                    let mid_y = f32::midpoint(cb.y0, cb.y1);
-                    if cell
-                        .bbox
-                        .inset(-2.0, -2.0)
-                        .contains(Point::new(mid_x, mid_y))
-                    {
-                        area = area.enclose(cb);
+                    if char_center_in_cell(ch, cell.bbox, table_box) {
+                        area = area.enclose(ch.quad.bounds());
                     }
                 }
             }
@@ -774,10 +865,11 @@ fn cell_text_bbox(cell: &Cell, page: &TextPage) -> Option<Rect> {
 }
 
 fn table_nonempty_cells(table: &Table, page: &TextPage) -> usize {
+    let outer = table_bbox(table);
     table
         .cells
         .iter()
-        .filter(|cell| cell_has_text(cell, page))
+        .filter(|cell| cell_has_text(cell, page, outer))
         .count()
 }
 
@@ -1364,7 +1456,7 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::Arc;
 
-    use rupdf_core::{ColorRgba8, Quad};
+    use rupdf_core::{ColorRgba8, Point, Quad};
     use rupdf_font::WritingMode;
 
     use super::*;
@@ -1467,6 +1559,62 @@ mod tests {
         assert!(best.score.completeness >= 0.99);
         assert!(best.score.ruling_support >= 0.85);
         assert!(best.score.alignment >= 0.9);
+        assert_eq!(
+            best.rows_text(&page),
+            vec![
+                vec!["Item".to_owned(), "Price".to_owned()],
+                vec!["Apple".to_owned(), "1.50".to_owned()],
+                vec!["Pear".to_owned(), "2.00".to_owned()],
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_column_single_line_table_clips_cell_text_without_duplication() {
+        let mut page = TextPage {
+            bounds: Rect::new(0.0, 0.0, 400.0, 300.0),
+            ..TextPage::default()
+        };
+        // Borderless table where each row is stored as a single wide Line with wide spacing.
+        add_line(
+            &mut page,
+            "Item            Price",
+            20.0,
+            34.0,
+            10.0,
+            Style::BOLD,
+            None,
+        );
+        add_line(
+            &mut page,
+            "Apple           $1.50",
+            20.0,
+            54.0,
+            10.0,
+            Style::default(),
+            None,
+        );
+        add_line(
+            &mut page,
+            "Pear            $2.00",
+            20.0,
+            74.0,
+            10.0,
+            Style::default(),
+            None,
+        );
+
+        let stream = detect_tables_with_strategy(&page, TableStrategy::Stream);
+        assert_eq!(stream.len(), 1);
+        let rows = stream[0].rows_text(&page);
+        assert_eq!(
+            rows,
+            vec![
+                vec!["Item".to_owned(), "Price".to_owned()],
+                vec!["Apple".to_owned(), "$1.50".to_owned()],
+                vec!["Pear".to_owned(), "$2.00".to_owned()],
+            ]
+        );
     }
 
     #[test]

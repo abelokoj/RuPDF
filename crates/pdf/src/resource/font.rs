@@ -9,6 +9,7 @@ use std::fmt;
 use std::iter;
 use std::sync::Arc;
 
+use rupdf_core::text::{self as core_text, Encoding as TextEncoding};
 use rupdf_core::{Matrix, Point, Rect};
 use rupdf_font::cmap::CMap;
 use rupdf_font::{Font, GlyphId, WritingMode};
@@ -39,6 +40,15 @@ enum FontKind {
         font: Option<Font>,
         codes: Vec<CharCode>,
     },
+    /// A non-embedded legacy CJK simple font (`/TrueType` or `/Type1`) whose strings carry
+    /// 1-byte ASCII (`< 0x80`) and multi-byte legacy CJK codes (`GB18030`/`GBK`, `Big5`,
+    /// `Shift-JIS`, or `EUC-KR`).
+    LegacyCjkSimple {
+        font: Option<Font>,
+        encoding: TextEncoding,
+        ascii: Vec<CharCode>,
+        cjk_width: f32,
+    },
     Composite(CompositeFont),
     Type3 {
         font: Type3Font,
@@ -65,7 +75,7 @@ impl PdfFont {
     #[must_use]
     pub fn font(&self) -> Option<&Font> {
         match &self.kind {
-            FontKind::Simple { font, .. } => font.as_ref(),
+            FontKind::Simple { font, .. } | FontKind::LegacyCjkSimple { font, .. } => font.as_ref(),
             FontKind::Composite(font) => font.font(),
             FontKind::Type3 { .. } => None,
         }
@@ -95,6 +105,12 @@ impl PdfFont {
                 FontKind::Simple { codes, .. } | FontKind::Type3 { codes, .. } => {
                     codes.get(usize::from(first))?.clone()
                 }
+                FontKind::LegacyCjkSimple {
+                    font,
+                    encoding,
+                    ascii,
+                    cjk_width,
+                } => decode_legacy_cjk_next(rest, font.as_ref(), *encoding, ascii, *cjk_width)?,
                 FontKind::Composite(font) => font.next(rest),
             };
             rest = rest.get(character.len.max(1)..).unwrap_or_default();
@@ -260,6 +276,392 @@ fn base_font(scope: &Scope<'_>, dict: &Dict) -> String {
     name.as_name()
         .map(|name| name.to_text().into_owned())
         .unwrap_or_default()
+}
+
+/// Returns the raw (un-lossy) bytes of `/BaseFont`, falling back to `/FontDescriptor /FontName`.
+fn raw_base_font(scope: &Scope<'_>, dict: &Dict) -> Vec<u8> {
+    if let Some(name) = scope.get(dict, "BaseFont").as_name() {
+        return name.as_bytes().to_vec();
+    }
+    if let Some(desc) = scope.get(dict, "FontDescriptor").as_dict()
+        && let Some(name) = scope.get(desc, "FontName").as_name()
+    {
+        return name.as_bytes().to_vec();
+    }
+    Vec::new()
+}
+
+/// Classification of a non-embedded legacy CJK simple font.
+struct LegacyCjkInfo {
+    encoding: TextEncoding,
+    language: &'static str,
+    sample: char,
+    decoded_name: String,
+}
+
+/// Detects non-embedded legacy CJK `/TrueType` or `/Type1` simple fonts whose `/BaseFont` uses
+/// raw GBK/Big5/Shift-JIS/EUC-KR bytes or known CJK family names.
+fn detect_legacy_cjk_simple_font(raw_base_font: &[u8]) -> Option<LegacyCjkInfo> {
+    if raw_base_font.is_empty() {
+        return None;
+    }
+    let stripped = strip_subset_tag(raw_base_font);
+    if stripped.is_empty() {
+        return None;
+    }
+
+    if let Ok(utf8) = std::str::from_utf8(stripped) {
+        return detect_cjk_from_utf8_name(utf8);
+    }
+
+    // Raw non-UTF-8 bytes in `/BaseFont` (e.g. `/#CB#CE#CC#E5` = GBK "宋体" or
+    // `/#B7#C2#CB#CE_GB2312` = GBK "仿宋_GB2312").
+    let ascii_lower: String = stripped
+        .iter()
+        .filter(|b| b.is_ascii())
+        .map(|&b| (b as char).to_ascii_lowercase())
+        .collect();
+
+    if ascii_lower.contains("gb2312")
+        || ascii_lower.contains("gbk")
+        || ascii_lower.contains("gb18030")
+    {
+        let decoded = try_decode_cjk_name(stripped, TextEncoding::Gb18030)?;
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Gb18030,
+            language: "zh-CN",
+            sample: '\u{7684}',
+            decoded_name: decoded,
+        });
+    }
+    if ascii_lower.contains("big5") || ascii_lower.contains("cns") {
+        let decoded = try_decode_cjk_name(stripped, TextEncoding::Big5)?;
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Big5,
+            language: "zh-TW",
+            sample: '\u{7684}',
+            decoded_name: decoded,
+        });
+    }
+    if ascii_lower.contains("sjis")
+        || ascii_lower.contains("jis")
+        || ascii_lower.contains("gothic")
+        || ascii_lower.contains("mincho")
+    {
+        let decoded = try_decode_cjk_name(stripped, TextEncoding::ShiftJis)?;
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::ShiftJis,
+            language: "ja",
+            sample: '\u{3042}',
+            decoded_name: decoded,
+        });
+    }
+    if ascii_lower.contains("batang")
+        || ascii_lower.contains("gulim")
+        || ascii_lower.contains("dotum")
+        || ascii_lower.contains("euckr")
+    {
+        let decoded = try_decode_cjk_name(stripped, TextEncoding::EucKr)?;
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::EucKr,
+            language: "ko",
+            sample: '\u{ac00}',
+            decoded_name: decoded,
+        });
+    }
+
+    let sjis = try_decode_cjk_name(stripped, TextEncoding::ShiftJis);
+    if let Some(decoded) = &sjis
+        && (decoded
+            .chars()
+            .any(|c| matches!(c, '\u{3040}'..='\u{30FF}'))
+            || decoded.contains("明朝")
+            || decoded.contains("ゴシック"))
+    {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::ShiftJis,
+            language: "ja",
+            sample: '\u{3042}',
+            decoded_name: decoded.clone(),
+        });
+    }
+
+    let euckr = try_decode_cjk_name(stripped, TextEncoding::EucKr);
+    if let Some(decoded) = &euckr
+        && decoded
+            .chars()
+            .any(|c| matches!(c, '\u{AC00}'..='\u{D7AF}'))
+    {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::EucKr,
+            language: "ko",
+            sample: '\u{ac00}',
+            decoded_name: decoded.clone(),
+        });
+    }
+
+    let big5 = try_decode_cjk_name(stripped, TextEncoding::Big5);
+    if let Some(decoded) = &big5
+        && (decoded.contains("細明") || decoded.contains("標楷") || decoded.contains("正黑"))
+    {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Big5,
+            language: "zh-TW",
+            sample: '\u{7684}',
+            decoded_name: decoded.clone(),
+        });
+    }
+
+    if let Some(decoded) = try_decode_cjk_name(stripped, TextEncoding::Gb18030) {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Gb18030,
+            language: "zh-CN",
+            sample: '\u{7684}',
+            decoded_name: decoded,
+        });
+    }
+    if let Some(decoded) = big5 {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Big5,
+            language: "zh-TW",
+            sample: '\u{7684}',
+            decoded_name: decoded,
+        });
+    }
+    if let Some(decoded) = sjis {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::ShiftJis,
+            language: "ja",
+            sample: '\u{3042}',
+            decoded_name: decoded,
+        });
+    }
+    if let Some(decoded) = euckr {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::EucKr,
+            language: "ko",
+            sample: '\u{ac00}',
+            decoded_name: decoded,
+        });
+    }
+    None
+}
+
+fn strip_subset_tag(bytes: &[u8]) -> &[u8] {
+    if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(u8::is_ascii_uppercase) {
+        &bytes[7..]
+    } else {
+        bytes
+    }
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3000}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
+fn try_decode_cjk_name(raw: &[u8], encoding: TextEncoding) -> Option<String> {
+    let decoded = core_text::decode(raw, encoding);
+    if decoded.contains('\u{FFFD}') {
+        return None;
+    }
+    let mut has_cjk = false;
+    for ch in decoded.chars() {
+        if !ch.is_ascii() {
+            if !is_cjk_char(ch) {
+                return None;
+            }
+            has_cjk = true;
+        }
+    }
+    has_cjk.then_some(decoded)
+}
+
+fn detect_cjk_from_utf8_name(name: &str) -> Option<LegacyCjkInfo> {
+    let lower = name.to_ascii_lowercase();
+    let gb_markers = [
+        "_gb2312",
+        "gb2312",
+        "simsun",
+        "nsimsun",
+        "simhei",
+        "fangsong",
+        "kaiti",
+        "stsong",
+        "stfangsong",
+        "stkaiti",
+        "stheiti",
+        "stzhongsong",
+        "fzxbs",
+        "fzss",
+        "fzht",
+        "fzkt",
+        "fzfs",
+        "fzxiao",
+        "microsoftyahei",
+        "msyh",
+        "youyuan",
+        "lishu",
+        "dengxian",
+    ];
+    let gb_han = [
+        "宋体",
+        "新宋体",
+        "黑体",
+        "仿宋",
+        "楷体",
+        "微软雅黑",
+        "隶书",
+        "幼圆",
+        "华文",
+        "方正",
+        "小标宋",
+    ];
+    if gb_markers.iter().any(|m| lower.contains(m)) || gb_han.iter().any(|m| name.contains(m)) {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Gb18030,
+            language: "zh-CN",
+            sample: '\u{7684}',
+            decoded_name: name.to_owned(),
+        });
+    }
+
+    let big5_markers = [
+        "mingliu",
+        "pmingliu",
+        "dfkai",
+        "biaukai",
+        "microsoftjhenghei",
+        "msjh",
+        "big5",
+    ];
+    let big5_han = ["細明體", "新細明體", "標楷體", "微軟正黑體"];
+    if big5_markers.iter().any(|m| lower.contains(m)) || big5_han.iter().any(|m| name.contains(m)) {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::Big5,
+            language: "zh-TW",
+            sample: '\u{7684}',
+            decoded_name: name.to_owned(),
+        });
+    }
+
+    let jp_markers = [
+        "ms-gothic",
+        "ms-mincho",
+        "ms-pgothic",
+        "ms-pmincho",
+        "msgothic",
+        "msmincho",
+        "mspgothic",
+        "mspmincho",
+        "yugothic",
+        "yumincho",
+        "meiryo",
+        "hiragino",
+        "kozgopro",
+        "kozminpro",
+        "ryumin",
+        "gothicbbb",
+    ];
+    let jp_han = ["明朝", "ゴシック", "メイリオ"];
+    if jp_markers.iter().any(|m| lower.contains(m)) || jp_han.iter().any(|m| name.contains(m)) {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::ShiftJis,
+            language: "ja",
+            sample: '\u{3042}',
+            decoded_name: name.to_owned(),
+        });
+    }
+
+    let kr_markers = [
+        "batang",
+        "dotum",
+        "gulim",
+        "gungsuh",
+        "malgun",
+        "hymyeongjo",
+        "hygothic",
+    ];
+    let kr_hangul = ["바탕", "돋움", "굴림", "궁서", "맑은"];
+    if kr_markers.iter().any(|m| lower.contains(m)) || kr_hangul.iter().any(|m| name.contains(m)) {
+        return Some(LegacyCjkInfo {
+            encoding: TextEncoding::EucKr,
+            language: "ko",
+            sample: '\u{ac00}',
+            decoded_name: name.to_owned(),
+        });
+    }
+
+    None
+}
+
+fn legacy_cjk_char_len(bytes: &[u8], encoding: TextEncoding) -> usize {
+    let first = bytes.first().copied().unwrap_or(0);
+    let second = bytes.get(1).copied().unwrap_or(0);
+    let len = match encoding {
+        TextEncoding::ShiftJis if matches!(first, 0x81..=0x9f | 0xe0..=0xfc) => 2,
+        TextEncoding::Gb18030 if first >= 0x81 && second.is_ascii_digit() => 4,
+        TextEncoding::Gb18030 | TextEncoding::Big5 | TextEncoding::EucKr if first >= 0x81 => 2,
+        _ => 1,
+    };
+    len.min(bytes.len())
+}
+
+fn decode_legacy_cjk_next(
+    rest: &[u8],
+    font: Option<&Font>,
+    encoding: TextEncoding,
+    ascii: &[CharCode],
+    cjk_width: f32,
+) -> Option<CharCode> {
+    let first = *rest.first()?;
+    if first < 0x80 {
+        return ascii.get(usize::from(first)).cloned();
+    }
+    let len = legacy_cjk_char_len(rest, encoding);
+    let slice = rest.get(..len)?;
+    let code = slice
+        .iter()
+        .fold(0_u32, |acc, &byte| (acc << 8) | u32::from(byte));
+    let decoded = core_text::decode(slice, encoding);
+    let ch = decoded.chars().next().filter(|&c| c != '\u{fffd}');
+    let text = ch
+        .map(|c| {
+            let mut buf = [0_u8; 4];
+            CharText::from(c.encode_utf8(&mut buf) as &str)
+        })
+        .unwrap_or_default();
+    let is_blank = text.as_str().trim().is_empty();
+    let glyph = ch
+        .and_then(|c| font?.glyph_for_char(c).filter(|&g| g != GlyphId::NOTDEF))
+        .or((!is_blank && font.is_some()).then_some(GlyphId::NOTDEF));
+    let width = if len == 1 && encoding == TextEncoding::ShiftJis && (0xA1..=0xDF).contains(&first)
+    {
+        0.5
+    } else {
+        cjk_width
+    };
+    let scale_x = match font {
+        Some(font) => fit(font, glyph, width),
+        None => 1.0,
+    };
+    Some(CharCode {
+        code,
+        len,
+        glyph,
+        width,
+        vertical: None,
+        scale_x,
+        text,
+        is_space: false,
+    })
 }
 
 /// Loads the `ToUnicode` `CMap` of a font.

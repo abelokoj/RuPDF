@@ -365,7 +365,7 @@ RUPDF_API rupdf_quad rupdf_link_quad(const rupdf_link *links, size_t index);
 RUPDF_API void rupdf_link_free(rupdf_link *links);
 
 /* =========================================================================
- * OfficeDocument (`mu-office-lib` parity)
+ * OfficeDocument
  * ========================================================================= */
 
 RUPDF_API rupdf_office_document *rupdf_office_document_open(
@@ -667,6 +667,9 @@ RUPDF_API void rupdf_widget_free(rupdf_widget *widget);
 
 RUPDF_API rupdf_signature_report *rupdf_pdf_verify_signatures(
     const rupdf_pdf *pdf, rupdf_error **out_err);
+RUPDF_API rupdf_signature_report *rupdf_pdf_verify_signatures_with_roots(
+    const rupdf_pdf *pdf, const uint8_t *const *root_certs, const size_t *root_lens,
+    size_t root_count, rupdf_error **out_err);
 RUPDF_API size_t rupdf_signature_report_count(const rupdf_signature_report *report);
 RUPDF_API bool rupdf_signature_report_is_valid(
     const rupdf_signature_report *report, size_t index);

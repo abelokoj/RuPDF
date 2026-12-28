@@ -118,7 +118,7 @@ pub(super) fn build(
     let mut revocation = Vec::with_capacity(certificates.len());
 
     let suits = match usage {
-        Usage::Documents => holder.may_sign(),
+        Usage::Documents => holder.may_sign() && holder.allows_document_signing_eku(),
         Usage::Timestamps => holder.has_extended_usage(oid::USE_TIMESTAMPING),
     };
     if !suits {
@@ -150,7 +150,7 @@ pub(super) fn build(
             }
         }
         let status = match certificates.get(index + 1) {
-            Some(issuer) => evidence.status(certificate, issuer),
+            Some(issuer) => evidence.status(certificate, issuer, time),
             None => RevocationStatus::Unknown,
         };
         if matches!(status, RevocationStatus::Revoked { since } if since <= time) {
@@ -286,5 +286,66 @@ mod tests {
             found.problems,
             [ChainProblem::WrongUsage, ChainProblem::Revoked { index: 0 }]
         );
+    }
+
+    #[test]
+    fn document_usage_enforces_extended_key_usage_when_present() {
+        use super::super::asn1;
+
+        let root = read(&testing::authority());
+        let roots = [root];
+        let evidence = Evidence::default();
+
+        let make_with_eku = |name: &str, secret: u8, eku: &[u8]| {
+            let ext =
+                testing::extension(oid::EXTENDED_KEY_USAGE, &asn1::sequence([asn1::oid(eku)]));
+            read(&testing::issue(
+                (name, secret),
+                testing::ROOT,
+                testing::VALIDITY,
+                vec![ext],
+            ))
+        };
+
+        // serverAuth-only and codeSigning-only must be rejected for document signing.
+        let tls = make_with_eku("TLS Server", 30, oid::USE_SERVER_AUTH);
+        let tls_chain = build(&tls, &[], &roots, &evidence, testing::NOW, Usage::Documents);
+        assert!(tls_chain.problems.contains(&ChainProblem::WrongUsage));
+        assert!(!tls_chain.leads_to_supplied_root());
+
+        let code = make_with_eku("Code Signer", 31, oid::USE_CODE_SIGNING);
+        let code_chain = build(
+            &code,
+            &[],
+            &roots,
+            &evidence,
+            testing::NOW,
+            Usage::Documents,
+        );
+        assert!(code_chain.problems.contains(&ChainProblem::WrongUsage));
+
+        // emailProtection, documentSigning, and anyExtendedKeyUsage must be accepted.
+        for (idx, eku) in [
+            oid::USE_EMAIL_PROTECTION,
+            oid::USE_DOCUMENT_SIGNING,
+            oid::USE_ANY,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cert = make_with_eku("Doc Signer", 32 + idx as u8, eku);
+            let ch = build(
+                &cert,
+                &[],
+                &roots,
+                &evidence,
+                testing::NOW,
+                Usage::Documents,
+            );
+            assert!(
+                ch.leads_to_supplied_root(),
+                "EKU index {idx} failed: {ch:?}"
+            );
+        }
     }
 }

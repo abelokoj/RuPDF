@@ -137,7 +137,8 @@ impl Painter<'_> {
             "ImageBrush" => {
                 if let Some(picture) = self.image_source(node, place) {
                     self.tiled(node, place, state, |painter, state| {
-                        let ((width, height), (across, down)) = (picture.size(), picture.dpi());
+                        let ((width, height), (across, down)) =
+                            (picture.size(), picture.dpi_or(96.0));
                         let size = Rect::new(0.0, 0.0, width * 96.0 / across, height * 96.0 / down);
                         painter.out.push(picture.event(
                             size,

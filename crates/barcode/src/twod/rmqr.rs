@@ -5,7 +5,9 @@ use rupdf_core::{Point, Quad};
 
 use crate::eci::decode_bytes;
 use crate::gf::Gf2m;
-use crate::image::{BitMatrix, PerspectiveTransform, region_outer_quad_corners};
+use crate::image::{
+    BitMatrix, PerspectiveTransform, orientation_from_top_edge, region_outer_quad_corners,
+};
 use crate::rs::{gf256_decode, gf256_encode};
 use crate::twod::qr::{ALNUM_TABLE, find_qr_finders, push_bits, quad_from_homography};
 use crate::{
@@ -1365,7 +1367,8 @@ pub(crate) fn detect_and_decode(
                     else {
                         continue;
                     };
-                    if let Some(decoded) = decode_rmqr_grid(&grid, quad, SymbolOrientation::Deg0) {
+                    let orient = orientation_from_top_edge(dst[0], dst[1]);
+                    if let Some(decoded) = decode_rmqr_grid(&grid, quad, orient) {
                         results.push(decoded);
                         break 'skew;
                     }

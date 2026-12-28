@@ -1,4 +1,4 @@
-//! Runs `RuPDF` and the reference programs: `MuPDF`, `qpdf`, `PDFium`, Poppler, and hayro.
+//! Runs `RuPDF` and the reference programs: `MuPDF`, `qpdf`, Poppler, and hayro.
 //!
 //! Programs start in the repository root and get relative paths with forward slashes. Windows and
 //! the Linux system inside it (WSL) read those alike, so no path needs translating.
@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 /// Baseline `MuPDF` version enforced only when `RUPDF_REQUIRE_MUPDF_1_28_7=1` is set.
 const MUPDF_VERSION: &str = "1.28.7";
-const PDFIUM_SCRIPT: &str = "crates/parity/scripts/pdfium.py";
 /// Exit code of a Rust program that panicked.
 const PANIC_CODE: i32 = 101;
 /// Exit code of `timeout` when the time ran out.
@@ -294,7 +293,7 @@ impl Program for Poppler {
     }
 }
 
-/// A program that takes `INPUT PAGE DPI OUTPUT`: the `PDFium` script, or a hayro wrapper.
+/// A program that takes `INPUT PAGE DPI OUTPUT`, such as a hayro wrapper.
 #[derive(Debug)]
 struct Script {
     name: &'static str,
@@ -459,17 +458,6 @@ impl Oracle {
     /// The other programs that are installed; they only help to judge a difference.
     pub(crate) fn others(&self, root: &Path) -> Vec<Box<dyn Program>> {
         let mut programs: Vec<Box<dyn Program>> = Vec::new();
-        let python = self.launcher("python3");
-        let pdfium = Launcher {
-            system: python.system,
-            words: vec!["python3".to_owned(), PDFIUM_SCRIPT.to_owned()],
-        };
-        if python.ask(root, &[PDFIUM_SCRIPT, "--check"]).is_ok() {
-            programs.push(Box::new(Script {
-                name: "PDFium",
-                launcher: pdfium,
-            }));
-        }
         let poppler = self.launcher("pdftoppm");
         if poppler.ask(root, &["-v"]).is_ok() {
             programs.push(Box::new(Poppler { launcher: poppler }));

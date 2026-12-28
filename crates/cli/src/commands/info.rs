@@ -11,7 +11,7 @@ use rupdf_pdf::syntax::{Dict, File};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::commands::phase19_20_cmds::{compute_ink_report, write_ink_report};
+use crate::commands::phase19_20_cmds::{PageInkCoverage, compute_ink_report, write_ink_report};
 use crate::commands::protect_cmds::{
     apply_embed_invoice, apply_portfolio_layout, collection_view_name,
 };
@@ -62,7 +62,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
-    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
+    open_opts = apply_parsed_resource_dirs(open_opts, io, &parsed)?;
     let mut doc = Document::open_with(input_path, &open_opts)?;
 
     let embed_invoice_arg = parsed.long_value("embed-invoice");
@@ -139,6 +139,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         parse_page_ranges(page_specs, page_count)?
     };
 
+    let mut ink_coverages: Option<Vec<PageInkCoverage>> = None;
     if parsed.has_long("ink") {
         let Some(pdf) = doc.as_pdf() else {
             return Err(CliError::usage("--ink requires a PDF document"));
@@ -159,6 +160,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         if !json_mode {
             write_ink_report(io, &coverages, false)?;
         }
+        ink_coverages = Some(coverages);
     }
 
     let mut media_boxes: Vec<Value> = Vec::new();
@@ -287,7 +289,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     });
 
     if json_mode {
-        io.write_json(&json!({
+        let mut payload = json!({
             "command": "info",
             "input": input_path,
             "format": format!("{:?}", doc.format()),
@@ -302,7 +304,27 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "patterns": patterns_list,
             "shadings": shadings_list,
             "xobjects": xobjects_list,
-        }))?;
+        });
+        if let Some(coverages) = &ink_coverages
+            && let Some(obj) = payload.as_object_mut()
+        {
+            let items: Vec<Value> = coverages
+                .iter()
+                .map(|c| {
+                    json!({
+                        "page": c.page + 1,
+                        "cyan_pct": c.cyan_pct,
+                        "magenta_pct": c.magenta_pct,
+                        "yellow_pct": c.yellow_pct,
+                        "black_pct": c.black_pct,
+                        "total_ink_pct": c.total_ink_pct,
+                        "max_pixel_tac_pct": c.max_pixel_tac_pct,
+                    })
+                })
+                .collect();
+            obj.insert("ink_coverage".to_owned(), Value::Array(items));
+        }
+        io.write_json(&payload)?;
         return Ok(());
     }
 
@@ -325,11 +347,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         for f in &fonts_list {
             writeln!(
                 io.stdout,
-                "  page {}: {} (embedded={}, glyphs={})",
+                "  page {}: {} (embedded={})",
                 f["page"],
                 f["name"].as_str().unwrap_or(""),
-                f["embedded"],
-                f["glyphs_used"]
+                f["embedded"]
             )?;
         }
     }
@@ -501,7 +522,7 @@ impl RecursiveResourceCollector<'_> {
                             "page": self.page_num,
                             "name": font_name,
                             "embedded": embedded,
-                            "glyphs_used": 0,
+                            "glyphs_used": Value::Null,
                             "object": obj_num,
                         }));
                     }
@@ -531,9 +552,9 @@ impl RecursiveResourceCollector<'_> {
                     let resolved = self.file.resolve(val);
                     let subtype = resolved.as_dict().and_then(|d| {
                         self.file
-                            .get(d, "Subtype")
-                            .as_name()
-                            .map(|n| n.to_text().into_owned())
+                            .get(d, "ShadingType")
+                            .as_int()
+                            .and_then(shading_type_name)
                     });
                     self.shadings_list.push(json!({
                         "page": self.page_num,
@@ -565,9 +586,9 @@ impl RecursiveResourceCollector<'_> {
                         if self.seen_patterns.insert(key) {
                             let subtype = resolved.as_dict().and_then(|d| {
                                 self.file
-                                    .get(d, "Subtype")
-                                    .as_name()
-                                    .map(|n| n.to_text().into_owned())
+                                    .get(d, "PatternType")
+                                    .as_int()
+                                    .and_then(pattern_type_name)
                             });
                             self.patterns_list.push(json!({
                                 "page": self.page_num,
@@ -708,6 +729,27 @@ fn is_font_dict_embedded(file: &File, font_dict: &Dict) -> bool {
     false
 }
 
+fn shading_type_name(kind: i64) -> Option<&'static str> {
+    match kind {
+        1 => Some("FunctionBased"),
+        2 => Some("Axial"),
+        3 => Some("Radial"),
+        4 => Some("FreeFormGouraud"),
+        5 => Some("LatticeFormGouraud"),
+        6 => Some("CoonsPatch"),
+        7 => Some("TensorProductPatch"),
+        _ => None,
+    }
+}
+
+fn pattern_type_name(kind: i64) -> Option<&'static str> {
+    match kind {
+        1 => Some("Tiling"),
+        2 => Some("Shading"),
+        _ => None,
+    }
+}
+
 fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
     writeln!(
         io.stdout,
@@ -724,6 +766,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -S             List shadings\n\
            -X             List XObjects\n\
            -Z             Inspect embedded ZUGFeRD / Factur-X / XRechnung / Order-X invoice\n\
+           --ink          Compute per-page CMYK ink coverage and peak TAC\n\
+           --ink-dpi <N>  Rasterization DPI for --ink coverage (default 72)\n\
            --embed-invoice <xml>  Embed a Factur-X / ZUGFeRD XML invoice and save to -o <out.pdf>\n\
            --portfolio <layout>   Set PDF portfolio view (details, tile, hidden, custom, none)\n\
            -o <out.pdf>   Output PDF path when --embed-invoice or --portfolio is used\n\

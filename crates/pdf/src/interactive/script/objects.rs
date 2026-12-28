@@ -1,4 +1,4 @@
-//! Acrobat `JavaScript` host classes: `Doc`, `Field`, `Event`, and `Annot`, plus `app` document
+//! PDF form `JavaScript` host classes: `Doc`, `Field`, `Event`, and `Annot`, plus `app` document
 //! hooks.
 
 use std::cell::RefCell;
@@ -26,7 +26,7 @@ use crate::interactive::style::{
 };
 use crate::syntax::{Dict, File, ObjRef, Object};
 
-/// Installs `execMenuItem` on the global `app` object installed by `Runtime::install_acrobat`.
+/// Installs `execMenuItem` on the global `app` object installed by `Runtime::install_pdf_form_api`.
 pub(super) fn extend_app(
     scope: &mut Scope<'_>,
     state: Rc<RefCell<EngineState>>,
@@ -345,7 +345,7 @@ pub(super) fn doc_class() -> Class<JsDoc> {
                         }
                     })
             };
-            // Acrobat returns [ulx, uly, lrx, lry].
+            // PDF form JS returns [ulx, uly, lrx, lry].
             Ok(Value::Array(vec![
                 Value::Number(f64::from(rect.x0)),
                 Value::Number(f64::from(rect.y1)),
@@ -496,7 +496,7 @@ pub(super) fn doc_class() -> Class<JsDoc> {
         .method("syncAnnotScan", 0, |_, _, _| Ok(Value::Undefined))
 }
 
-/// Builds the Acrobat `Field` class.
+/// Builds the PDF form `Field` class.
 pub(super) fn field_class() -> Class<JsField> {
     Class::<JsField>::new("Field")
         .property("name", |field, _| Ok(Value::String(field.name.clone())))
@@ -1574,7 +1574,7 @@ pub(super) fn field_class() -> Class<JsField> {
         })
 }
 
-/// Builds the Acrobat `Event` class (exposed as the global `event`).
+/// Builds the PDF form `Event` class (exposed as the global `event`).
 pub(super) fn event_class() -> Class<JsEvent> {
     Class::<JsEvent>::new("Event")
         .property("name", |ev, _| {
@@ -1678,7 +1678,7 @@ pub(super) fn event_class() -> Class<JsEvent> {
         })
 }
 
-/// Builds the Acrobat `Annot` class.
+/// Builds the PDF form `Annot` class.
 pub(super) fn annot_class() -> Class<JsAnnot> {
     Class::<JsAnnot>::new("Annot")
         .property("type", |annot, _| {

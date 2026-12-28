@@ -27,6 +27,9 @@ const MAX_VARIANTS: usize = 16;
 /// Arrays inside color space arrays that are searched for names.
 const MAX_SPACE_DEPTH: usize = 4;
 
+/// Maximum tiling pattern tile placements evaluated per pattern stream during positional rewrite.
+const MAX_PATTERN_TILES: usize = 256;
+
 const FLATE_LEVEL: u8 = 6;
 
 /// The kind of content stream that an operation is in.
@@ -720,6 +723,7 @@ struct Rewriter<'a> {
     filter: &'a mut dyn ContentFilter,
     mode: Mode,
     needs_position: bool,
+    page_bounds: Rect,
     /// The streams being rewritten, outermost first.
     active: Vec<StreamKey>,
     known: HashMap<StreamKey, Vec<Known>>,
@@ -740,6 +744,7 @@ impl<'a> Rewriter<'a> {
     ) -> Self {
         Self {
             needs_position: filter.needs_position(),
+            page_bounds: Rect::INVALID,
             work: Work {
                 loader,
                 edit,
@@ -768,7 +773,9 @@ impl<'a> Rewriter<'a> {
         self.work.cancel.check()?;
         let file = self.file();
         let page = file.page(index)?;
-        let to_page = page.geometry(file).to_page();
+        let geom = page.geometry(file);
+        self.page_bounds = geom.bounds();
+        let to_page = geom.to_page();
         let resources = page_resources(file, &page)?;
         let defaults = self.work.loader.page_color_spaces(page.dict(), &resources);
         let mut frame = Frame::new(
@@ -980,7 +987,8 @@ impl<'a> Rewriter<'a> {
             return unchanged;
         }
         let matrix = read::matrix(file, &cell.dict, "Matrix").unwrap_or_default();
-        let mut state = GraphicsState::new(matrix.concat(frame.base));
+        let pat_to_page = matrix.concat(frame.base);
+        let mut state = GraphicsState::new(pat_to_page);
         let mut colors = ColorAccess::Free;
         if matches!(file.get(&cell.dict, "PaintType"), Object::Int(2)) {
             colors = ColorAccess::Locked;
@@ -990,6 +998,13 @@ impl<'a> Rewriter<'a> {
                 state.stroke = color;
             }
         }
+        let tile_offsets = if self.needs_position
+            && matches!(file.get(&cell.dict, "PatternType"), Object::Int(1))
+        {
+            pattern_tile_offsets(file, &cell.dict, pat_to_page, self.page_bounds)
+        } else {
+            vec![(0.0, 0.0)]
+        };
         let source = Source {
             listed: &listed,
             stream: &cell,
@@ -999,7 +1014,7 @@ impl<'a> Rewriter<'a> {
             resources: &names.resources,
             defaults: &frame.defaults,
         };
-        let object = self.stream(source)?;
+        let object = self.stream_with_tiles(source, &tile_offsets)?;
         Ok(object.map(|object| names.assign(file, KIND, name, object)))
     }
 
@@ -1181,6 +1196,14 @@ impl<'a> Rewriter<'a> {
     /// Rewrites a stream. Returns the object that takes its place, or `None` if the stream would
     /// contain itself.
     fn stream(&mut self, source: Source<'_>) -> Result<Option<Object>, ContentError> {
+        self.stream_with_tiles(source, &[(0.0, 0.0)])
+    }
+
+    fn stream_with_tiles(
+        &mut self,
+        source: Source<'_>,
+        tile_offsets: &[(f32, f32)],
+    ) -> Result<Option<Object>, ContentError> {
         let file = self.file();
         let stream = source.stream;
         let own = match file.get(&stream.dict, "Resources") {
@@ -1221,17 +1244,71 @@ impl<'a> Rewriter<'a> {
         let resources = own.unwrap_or_else(|| Arc::clone(source.resources));
         let mut names = Names::new(Arc::clone(&resources));
         let operations = self.parse_stream(stream);
-        let mut frame = Frame::new(
-            source.kind,
-            source.state.clone(),
-            source.colors,
-            defaults.clone(),
-            self.active.len() + 1,
-        );
         self.active.push(key);
-        let written = self.content(&operations, &mut frame, &mut names);
+        let written_result = if tile_offsets.len() <= 1 {
+            let (tx, ty) = tile_offsets.first().copied().unwrap_or((0.0, 0.0));
+            let mut tile_state = source.state.clone();
+            if tx != 0.0 || ty != 0.0 {
+                tile_state.ctm = Matrix::translate(tx, ty).concat(tile_state.ctm);
+            }
+            let mut frame = Frame::new(
+                source.kind,
+                tile_state,
+                source.colors,
+                defaults.clone(),
+                self.active.len(),
+            );
+            self.content(&operations, &mut frame, &mut names)
+                .map(|ops| (ops, frame))
+        } else {
+            let mut cur_ops = operations.clone();
+            let mut last_frame = Frame::new(
+                source.kind,
+                source.state.clone(),
+                source.colors,
+                defaults.clone(),
+                self.active.len(),
+            );
+            let mut err = None;
+            for &(tx, ty) in tile_offsets {
+                let mut tile_state = source.state.clone();
+                if tx != 0.0 || ty != 0.0 {
+                    tile_state.ctm = Matrix::translate(tx, ty).concat(tile_state.ctm);
+                }
+                let mut frame = Frame::new(
+                    source.kind,
+                    tile_state,
+                    source.colors,
+                    defaults.clone(),
+                    self.active.len(),
+                );
+                match self.content(&cur_ops, &mut frame, &mut names) {
+                    Ok(next_ops) => {
+                        cur_ops = next_ops;
+                        last_frame = frame;
+                        if cur_ops.is_empty() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match err {
+                Some(e) => Err(e),
+                None => {
+                    names.used.clear();
+                    for op in &cur_ops {
+                        names.note(file, op);
+                    }
+                    Ok((cur_ops, last_frame))
+                }
+            }
+        };
         self.active.pop();
-        let written = written?;
+        let (written, frame) = written_result?;
 
         let mut dict = stream.dict.clone();
         let mut new = None;
@@ -1372,6 +1449,84 @@ impl<'a> Rewriter<'a> {
             defaults: &frame.defaults,
         })?;
         Ok(object.unwrap_or_else(|| listed.clone()))
+    }
+}
+
+/// Computes pattern-space tile translation offsets `(kx * XStep, ky * YStep)` whose cell `BBox`
+/// intersects `page_bounds`, bounded to [`MAX_PATTERN_TILES`].
+fn pattern_tile_offsets(
+    file: &File,
+    dict: &Dict,
+    pat_to_page: Matrix,
+    page_bounds: Rect,
+) -> Vec<(f32, f32)> {
+    let fallback = || vec![(0.0, 0.0)];
+    if !page_bounds.is_valid() || page_bounds.is_empty() {
+        return fallback();
+    }
+    let Some(inv) = pat_to_page.invert() else {
+        return fallback();
+    };
+    let Some(x_step) = read::number(file, dict, "XStep").map(f32::abs) else {
+        return fallback();
+    };
+    let Some(y_step) = read::number(file, dict, "YStep").map(f32::abs) else {
+        return fallback();
+    };
+    if !x_step.is_finite() || !y_step.is_finite() || x_step <= 1e-4 || y_step <= 1e-4 {
+        return fallback();
+    }
+    let bbox =
+        read::rect(file, dict, "BBox").unwrap_or_else(|| Rect::new(0.0, 0.0, x_step, y_step));
+    if !bbox.is_valid() {
+        return fallback();
+    }
+    let pat_bounds = inv.transform_rect(page_bounds);
+    if !pat_bounds.is_valid() {
+        return fallback();
+    }
+
+    let kx_min = ((pat_bounds.x0 - bbox.x1) / x_step).floor();
+    let kx_max = ((pat_bounds.x1 - bbox.x0) / x_step).ceil();
+    let ky_min = ((pat_bounds.y0 - bbox.y1) / y_step).floor();
+    let ky_max = ((pat_bounds.y1 - bbox.y0) / y_step).ceil();
+    if !kx_min.is_finite()
+        || !kx_max.is_finite()
+        || !ky_min.is_finite()
+        || !ky_max.is_finite()
+        || kx_min > kx_max
+        || ky_min > ky_max
+    {
+        return fallback();
+    }
+    let kx0 = (kx_min as i64).clamp(-100_000, 100_000);
+    let kx1 = (kx_max as i64).clamp(-100_000, 100_000);
+    let ky0 = (ky_min as i64).clamp(-100_000, 100_000);
+    let ky1 = (ky_max as i64).clamp(-100_000, 100_000);
+    let nx = (kx1 - kx0 + 1) as u64;
+    let ny = (ky1 - ky0 + 1) as u64;
+    let (step_x, step_y) = if nx.saturating_mul(ny) <= MAX_PATTERN_TILES as u64 {
+        (1_i64, 1_i64)
+    } else {
+        (
+            i64::try_from(nx.div_ceil(16).max(1)).unwrap_or(1),
+            i64::try_from(ny.div_ceil(16).max(1)).unwrap_or(1),
+        )
+    };
+    let mut offsets = Vec::new();
+    let mut ky = ky0;
+    while ky <= ky1 && offsets.len() < MAX_PATTERN_TILES {
+        let mut kx = kx0;
+        while kx <= kx1 && offsets.len() < MAX_PATTERN_TILES {
+            offsets.push((kx as f32 * x_step, ky as f32 * y_step));
+            kx = kx.saturating_add(step_x);
+        }
+        ky = ky.saturating_add(step_y);
+    }
+    if offsets.is_empty() {
+        fallback()
+    } else {
+        offsets
     }
 }
 

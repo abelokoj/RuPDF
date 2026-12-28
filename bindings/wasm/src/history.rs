@@ -210,7 +210,7 @@ pub const fn quad_to_array(q: Quad) -> [f32; 8] {
     ]
 }
 
-/// Parses MuPDF/RuPDF metadata key strings into [`MetadataKey`].
+/// Parses metadata key strings into [`MetadataKey`].
 #[must_use]
 pub fn parse_metadata_key(key: &str) -> Option<MetadataKey> {
     match key.trim().to_ascii_lowercase().as_str() {

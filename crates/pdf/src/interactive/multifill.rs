@@ -6,12 +6,13 @@
 //! [`crate::protect::bake`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use rupdf_core::CancelToken;
 
 use crate::interactive::appearance::Appearances;
 use crate::interactive::error::InteractiveError;
-use crate::interactive::form::{Field, FieldKind, FieldValue, Form, FormEdit, WritePolicy};
+use crate::interactive::form::{Field, FieldKind, FieldValue, Form, FormEdit, Widget, WritePolicy};
 use crate::protect::{BakeOptions, ProtectError, bake};
 use crate::resource::LoaderOptions;
 use crate::syntax::{Edit, File};
@@ -57,6 +58,84 @@ pub struct MultifillOptions {
     pub loader: LoaderOptions,
 }
 
+/// One field value parsed from a `CSV` cell or `JSON` property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FillValue {
+    /// A single string value (from a `CSV` cell or `JSON` scalar).
+    Single(String),
+    /// Multiple ordered values (from a `JSON` array), preserved verbatim even when entries contain
+    /// commas or semicolons.
+    Multi(Vec<String>),
+}
+
+impl FillValue {
+    /// Returns the inner string if this is [`Self::Single`].
+    #[must_use]
+    pub fn as_single(&self) -> Option<&str> {
+        match self {
+            Self::Single(s) => Some(s),
+            Self::Multi(_) => None,
+        }
+    }
+
+    /// Returns the inner slice if this is [`Self::Multi`].
+    #[must_use]
+    pub fn as_multi(&self) -> Option<&[String]> {
+        match self {
+            Self::Single(_) => None,
+            Self::Multi(items) => Some(items),
+        }
+    }
+}
+
+impl From<String> for FillValue {
+    fn from(value: String) -> Self {
+        Self::Single(value)
+    }
+}
+
+impl From<&str> for FillValue {
+    fn from(value: &str) -> Self {
+        Self::Single(value.to_owned())
+    }
+}
+
+impl From<Vec<String>> for FillValue {
+    fn from(values: Vec<String>) -> Self {
+        Self::Multi(values)
+    }
+}
+
+impl PartialEq<str> for FillValue {
+    fn eq(&self, other: &str) -> bool {
+        matches!(self, Self::Single(s) if s == other)
+    }
+}
+
+impl PartialEq<&str> for FillValue {
+    fn eq(&self, other: &&str) -> bool {
+        matches!(self, Self::Single(s) if s == other)
+    }
+}
+
+impl PartialEq<String> for FillValue {
+    fn eq(&self, other: &String) -> bool {
+        matches!(self, Self::Single(s) if s == other)
+    }
+}
+
+impl fmt::Display for FillValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Single(s) => f.write_str(s),
+            Self::Multi(items) => f.write_str(&items.join("; ")),
+        }
+    }
+}
+
+/// One record mapping form field names to values for [`multifill_forms`].
+pub type FillRecord = BTreeMap<String, FillValue>;
+
 /// Parses an `RFC 4180` comma-separated values (`CSV`) table whose first row names the form fields.
 ///
 /// Supports UTF-8 BOM stripping, `\r\n` / `\n` / `\r` line endings, quoted fields containing
@@ -67,7 +146,7 @@ pub struct MultifillOptions {
 ///
 /// Returns [`InteractiveError::InvalidData`] if the header row is missing/empty or a quoted field
 /// is unterminated.
-pub fn parse_csv_records(csv: &str) -> Result<Vec<BTreeMap<String, String>>, InteractiveError> {
+pub fn parse_csv_records(csv: &str) -> Result<Vec<FillRecord>, InteractiveError> {
     let input = csv.strip_prefix('\u{FEFF}').unwrap_or(csv);
     let rows = parse_csv_rows(input)?;
     let Some((header, body)) = rows.split_first() else {
@@ -91,7 +170,7 @@ pub fn parse_csv_records(csv: &str) -> Result<Vec<BTreeMap<String, String>>, Int
                 continue;
             }
             let val = row.get(idx).cloned().unwrap_or_default();
-            map.insert(key.to_owned(), val);
+            map.insert(key.to_owned(), FillValue::Single(val));
         }
         records.push(map);
     }
@@ -167,14 +246,15 @@ fn parse_csv_rows(input: &str) -> Result<Vec<Vec<String>>, InteractiveError> {
 
 /// Parses a `JSON` array of flat field-value objects (or a single `JSON` object) into fill records.
 ///
-/// String, boolean, integer, floating-point, and null values are converted into form strings;
-/// arrays of primitive values are joined with `"; "` so multi-select list boxes can consume them.
+/// String, boolean, integer, floating-point, and null values are converted into [`FillValue::Single`];
+/// arrays of primitive values are preserved as [`FillValue::Multi`] so multi-select list boxes can
+/// consume entries containing commas or semicolons without loss.
 ///
 /// # Errors
 ///
 /// Returns [`InteractiveError::InvalidData`] if `json` is malformed or contains unsupported nested
 /// structures.
-pub fn parse_json_records(json: &str) -> Result<Vec<BTreeMap<String, String>>, InteractiveError> {
+pub fn parse_json_records(json: &str) -> Result<Vec<FillRecord>, InteractiveError> {
     let mut parser = SimpleJsonParser {
         src: json.strip_prefix('\u{FEFF}').unwrap_or(json).as_bytes(),
         pos: 0,
@@ -202,7 +282,7 @@ pub fn parse_json_records(json: &str) -> Result<Vec<BTreeMap<String, String>>, I
     }
 }
 
-fn json_object_to_record(val: SimpleJson) -> Result<BTreeMap<String, String>, InteractiveError> {
+fn json_object_to_record(val: SimpleJson) -> Result<FillRecord, InteractiveError> {
     let SimpleJson::Object(entries) = val else {
         return Err(InteractiveError::InvalidData(
             "each JSON record must be a JSON object",
@@ -210,11 +290,11 @@ fn json_object_to_record(val: SimpleJson) -> Result<BTreeMap<String, String>, In
     };
     let mut record = BTreeMap::new();
     for (k, v) in entries {
-        let text = match v {
-            SimpleJson::Null => String::new(),
-            SimpleJson::Bool(b) => if b { "true" } else { "false" }.to_owned(),
-            SimpleJson::Number(n) => n,
-            SimpleJson::Str(s) => s,
+        let value = match v {
+            SimpleJson::Null => FillValue::Single(String::new()),
+            SimpleJson::Bool(b) => FillValue::Single(if b { "true" } else { "false" }.to_owned()),
+            SimpleJson::Number(n) => FillValue::Single(n),
+            SimpleJson::Str(s) => FillValue::Single(s),
             SimpleJson::Array(items) => {
                 let mut parts = Vec::with_capacity(items.len());
                 for item in items {
@@ -232,7 +312,7 @@ fn json_object_to_record(val: SimpleJson) -> Result<BTreeMap<String, String>, In
                         }
                     }
                 }
-                parts.join("; ")
+                FillValue::Multi(parts)
             }
             SimpleJson::Object(_) => {
                 return Err(InteractiveError::InvalidData(
@@ -240,7 +320,7 @@ fn json_object_to_record(val: SimpleJson) -> Result<BTreeMap<String, String>, In
                 ));
             }
         };
-        record.insert(k, text);
+        record.insert(k, value);
     }
     Ok(record)
 }
@@ -257,7 +337,7 @@ fn json_object_to_record(val: SimpleJson) -> Result<BTreeMap<String, String>, In
 /// under [`UnknownFieldPolicy::Error`], appearance generation fails, or flattening fails.
 pub fn multifill_forms(
     template: &File,
-    records: &[BTreeMap<String, String>],
+    records: &[FillRecord],
     options: &MultifillOptions,
 ) -> Result<Vec<File>, InteractiveError> {
     let template_form = Form::new(template);
@@ -319,10 +399,48 @@ pub fn multifill_forms(
     Ok(results)
 }
 
-fn coerce_field_value(field: &Field, kind: FieldKind, raw: &str) -> FieldValue {
+fn coerce_field_value(field: &Field, kind: FieldKind, value: &FillValue) -> FieldValue {
+    let single_text = || match value {
+        FillValue::Single(s) => s.as_str(),
+        FillValue::Multi(items) => items.first().map_or("", String::as_str),
+    };
+
     match kind {
-        FieldKind::CheckBox | FieldKind::RadioGroup => {
-            let trimmed = raw.trim();
+        FieldKind::RadioGroup => {
+            let trimmed = single_text().trim();
+            if trimmed.is_empty() {
+                return FieldValue::Button("Off".to_owned());
+            }
+            let on_states: Vec<String> = field.widgets().iter().map(Widget::on_state).collect();
+            let exports = field.export_values();
+
+            // Exact match against actual widget on-states or /Opt export values first.
+            if let Some(exact) = on_states.iter().find(|s| s.as_str() == trimmed) {
+                return FieldValue::Button(exact.clone());
+            }
+            if let Some(exact) = exports.iter().find(|s| s.as_str() == trimmed) {
+                return FieldValue::Button(exact.clone());
+            }
+            // Case-insensitive fallback against actual widget on-states or export values.
+            if let Some(ci) = on_states.iter().find(|s| s.eq_ignore_ascii_case(trimmed)) {
+                return FieldValue::Button(ci.clone());
+            }
+            if let Some(ci) = exports.iter().find(|s| s.eq_ignore_ascii_case(trimmed)) {
+                return FieldValue::Button(ci.clone());
+            }
+            // Only coerce to "Off" when no radio widget has a matching on-state/export.
+            if trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("no")
+                || trimmed == "0"
+            {
+                FieldValue::Button("Off".to_owned())
+            } else {
+                FieldValue::Button(trimmed.to_owned())
+            }
+        }
+        FieldKind::CheckBox => {
+            let trimmed = single_text().trim();
             if trimmed.is_empty()
                 || trimmed.eq_ignore_ascii_case("off")
                 || trimmed.eq_ignore_ascii_case("false")
@@ -339,29 +457,48 @@ fn coerce_field_value(field: &Field, kind: FieldKind, raw: &str) -> FieldValue {
                 let on_state = field
                     .widgets()
                     .first()
-                    .map_or_else(|| "Yes".to_owned(), |w| w.on_state());
+                    .map_or_else(|| "Yes".to_owned(), Widget::on_state);
                 FieldValue::Button(on_state)
             } else {
                 FieldValue::Button(trimmed.to_owned())
             }
         }
-        FieldKind::ListBox if field.is_multi_select() => {
-            let sep = if raw.contains(';') { ';' } else { ',' };
-            let items: Vec<String> = raw
-                .split(sep)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
-            if items.is_empty() {
-                FieldValue::None
-            } else {
-                FieldValue::Choices(items)
+        FieldKind::ListBox if field.is_multi_select() => match value {
+            FillValue::Multi(items) => {
+                let chosen: Vec<String> = items.iter().filter(|s| !s.is_empty()).cloned().collect();
+                if chosen.is_empty() {
+                    FieldValue::None
+                } else {
+                    FieldValue::Choices(chosen)
+                }
             }
-        }
-        FieldKind::Text | FieldKind::ComboBox | FieldKind::ListBox => {
-            FieldValue::Text(raw.to_owned())
-        }
+            FillValue::Single(raw) => {
+                if !raw.is_empty()
+                    && field
+                        .options()
+                        .iter()
+                        .any(|opt| opt.export == *raw || opt.label == *raw)
+                {
+                    return FieldValue::Choices(vec![raw.clone()]);
+                }
+                let sep = if raw.contains(';') { ';' } else { ',' };
+                let items: Vec<String> = raw
+                    .split(sep)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if items.is_empty() {
+                    FieldValue::None
+                } else {
+                    FieldValue::Choices(items)
+                }
+            }
+        },
+        FieldKind::Text | FieldKind::ComboBox | FieldKind::ListBox => match value {
+            FillValue::Single(raw) => FieldValue::Text(raw.clone()),
+            FillValue::Multi(items) => FieldValue::Text(items.join("; ")),
+        },
         FieldKind::PushButton | FieldKind::Signature => FieldValue::None,
     }
 }
@@ -628,6 +765,7 @@ impl<'a> SimpleJsonParser<'a> {
 
 const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}
+    assert_shared::<FillValue>();
     assert_shared::<FlattenMode>();
     assert_shared::<UnknownFieldPolicy>();
     assert_shared::<MultifillOptions>();
@@ -732,5 +870,108 @@ mod tests {
         let flattened = multifill_forms(&template, &records, &flat_opts).expect("flattens");
         assert_eq!(flattened.len(), 2);
         assert!(!Form::new(&flattened[0]).has_form());
+    }
+
+    #[test]
+    fn radio_group_matches_widget_on_states_and_json_multiselect_preserves_commas() {
+        use crate::interactive::form::ChoiceOption;
+        use crate::interactive::style::FieldFlags;
+
+        let mut edit = Edit::new(&one_page());
+        let mut looks = appearances();
+        let radio = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "choice",
+                FieldKind::RadioGroup,
+                Rect::new(10.0, 10.0, 30.0, 30.0),
+                &mut looks,
+            )
+            .expect("radio");
+        // Set first widget on-state to "No" and add a second widget with on-state "Yes".
+        let first_widget = Form::new(edit.file())
+            .find("choice")
+            .expect("choice")
+            .widgets()[0]
+            .id()
+            .expect("first widget");
+        edit.update_dict(first_widget, |dict| {
+            let mut ap_n = crate::syntax::Dict::new();
+            ap_n.set("No", crate::syntax::Object::Null);
+            let mut ap = crate::syntax::Dict::new();
+            ap.set("N", ap_n);
+            dict.set("AP", ap);
+        })
+        .expect("sets No on-state");
+        FormEdit::new(&mut edit)
+            .add_widget(
+                radio,
+                0,
+                Rect::new(40.0, 10.0, 60.0, 30.0),
+                Some("Yes"),
+                &mut looks,
+            )
+            .expect("adds Yes widget");
+
+        let list = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "people",
+                FieldKind::ListBox,
+                Rect::new(10.0, 50.0, 150.0, 120.0),
+                &mut looks,
+            )
+            .expect("listbox");
+        let mut form_edit = FormEdit::new(&mut edit);
+        let mut field_edit = form_edit.field(list).expect("field edit");
+        field_edit.set_flags(FieldFlags::MULTI_SELECT);
+        field_edit.set_options(&[
+            ChoiceOption::new("Smith, John"),
+            ChoiceOption::new("Doe, Jane"),
+            ChoiceOption::new("Ada"),
+        ]);
+        field_edit.finish(&mut looks).expect("sets options");
+        looks.finish(&mut edit).expect("fonts");
+        let template = edit.commit();
+
+        let json = r#"[
+            {"choice": "no", "people": ["Smith, John", "Doe, Jane"]},
+            {"choice": "yes", "people": ["Smith, John"]}
+        ]"#;
+        let records = parse_json_records(json).expect("parses json");
+        let filled = multifill_forms(&template, &records, &MultifillOptions::default())
+            .expect("multifill succeeds");
+
+        // Record 0: "no" selects widget "No" (NOT "Off"), and comma-containing choices survive intact.
+        assert_eq!(
+            Form::new(&filled[0])
+                .find("choice")
+                .expect("choice")
+                .value(),
+            FieldValue::Button("No".to_owned())
+        );
+        assert_eq!(
+            Form::new(&filled[0])
+                .find("people")
+                .expect("people")
+                .value(),
+            FieldValue::Choices(vec!["Smith, John".to_owned(), "Doe, Jane".to_owned()])
+        );
+
+        // Record 1: "yes" selects widget "Yes" (NOT widget 0 "No"), and single comma item survives.
+        assert_eq!(
+            Form::new(&filled[1])
+                .find("choice")
+                .expect("choice")
+                .value(),
+            FieldValue::Button("Yes".to_owned())
+        );
+        assert_eq!(
+            Form::new(&filled[1])
+                .find("people")
+                .expect("people")
+                .value(),
+            FieldValue::Choices(vec!["Smith, John".to_owned()])
+        );
     }
 }

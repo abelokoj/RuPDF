@@ -176,7 +176,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 }));
             }
             "outline" => {
-                let doc_opts = apply_parsed_resource_dirs(DocOpenOptions::default(), &parsed)?;
+                let doc_opts = apply_parsed_resource_dirs(DocOpenOptions::default(), io, &parsed)?;
                 let doc = Document::from_pdf_file(file.clone(), &doc_opts);
                 let outline = doc.outline();
                 write_outline_text(&mut out_bytes, &outline, 0)?;

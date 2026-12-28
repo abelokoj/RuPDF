@@ -404,7 +404,7 @@ impl TextSession {
         self.preferred_x = None;
     }
 
-    /// Returns UTF-16 code unit offsets `(sel_start, sel_end)` for Acrobat keystroke scripts.
+    /// Returns UTF-16 code unit offsets `(sel_start, sel_end)` for PDF form keystroke scripts.
     #[must_use]
     pub fn selection_utf16(&self) -> (i32, i32) {
         let range = self.selection();

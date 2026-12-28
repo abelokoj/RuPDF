@@ -1,7 +1,8 @@
 //! WebAssembly bindings for `Link`, `PDFDocument`, `PDFObject`, `PDFGraftMap`, `PDFPage`,
 //! `PDFAnnotation`, `PDFWidget`, and `HTML` `Story`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use rupdf::{
@@ -10,7 +11,8 @@ use rupdf::{
 };
 use rupdf_core::{CancelToken, Matrix, Point, Quad, Rect};
 use rupdf_display::{BlendMode, Destination, DestinationView, LinkTarget, OutlineItem};
-use rupdf_font::{FontLibrary, WritingMode};
+use rupdf_font::encoding::BaseEncoding;
+use rupdf_font::{Font as CoreFont, FontFormat, FontLibrary, GlyphId, WritingMode};
 use rupdf_pdf::content::{
     LayerState, LayerVisibility, Layers, Recolorer, Sanitizer, TargetColors, TextOutliner,
     rewrite_pages,
@@ -23,15 +25,16 @@ use rupdf_pdf::interactive::{
     WritePolicy, annotations, delete_annotation, make_editable, set_popup,
 };
 use rupdf_pdf::protect::{
-    AuditReport, BakeOptions, ByteRangeCoverage, Collection, CollectionView, DeduplicateOptions,
-    EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression, ImageRewriteOptions,
-    ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard, KeySigner, ObjectCategory,
-    PageBox, PosterOptions, RecolorOptions, RedactOptions, RedactOverlay, RedactionArea,
-    ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck, SignatureReport, TrimOptions,
-    VerifyOptions, apply_redact_annotations, attach_file, audit, bake, clear_signature,
-    deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf, import_xfdf, list_attachments,
-    poster, read_invoice, recolor, redact, remove_attachment, remove_collection, resubset_fonts,
-    rewrite_images, set_collection, set_outline, sign_document, trim, verify,
+    AuditReport, BakeOptions, ByteRangeCoverage, Certificate, Collection, CollectionView,
+    DeduplicateOptions, EmbedInvoiceOptions, ExportOptions, ImageClassSettings, ImageCompression,
+    ImageRewriteOptions, ImageSubSettings, ImportOptions, InvoiceProfile, InvoiceStandard,
+    KeySigner, ObjectCategory, PageBox, PosterOptions, RecolorOptions, RedactOptions,
+    RedactOverlay, RedactionArea, ResubsetOptions, RevocationStatus, SignOptions, SignatureCheck,
+    SignatureReport, TrimOptions, VerifyOptions, apply_redact_annotations, attach_file, audit,
+    bake, clear_signature, deduplicate, embed_invoice, export_fdf, export_xfdf, import_fdf,
+    import_xfdf, list_attachments, poster, read_invoice, recolor, redact, remove_attachment,
+    remove_collection, resubset_fonts, rewrite_images, set_collection, set_outline, sign_document,
+    trim, verify,
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::write::write as write_pdf_file;
@@ -70,6 +73,217 @@ fn default_appearances() -> Appearances {
 
 fn default_loader(file: &PdfFile) -> Loader {
     Loader::new(file.clone(), default_loader_options())
+}
+
+fn sanitize_ps_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "EmbeddedFont".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn embed_font_descriptor(
+    edit: &mut Edit,
+    core_font: &CoreFont,
+    symbolic: bool,
+) -> (String, ObjRef) {
+    let base_name = sanitize_ps_name(core_font.name());
+    let metrics = core_font.metrics();
+    let bbox = core_font.bbox();
+    let mut flags = if symbolic { 4_i64 } else { 32_i64 };
+    if core_font.is_monospace() {
+        flags |= 1;
+    }
+    if core_font.is_serif() {
+        flags |= 2;
+    }
+    if core_font.is_italic() {
+        flags |= 64;
+    }
+    let cap_height = metrics.cap_height.unwrap_or(metrics.ascent * 0.72) * 1000.0;
+
+    let mut desc = Dict::new();
+    desc.set("Type", CorePdfObject::name("FontDescriptor"));
+    desc.set("FontName", CorePdfObject::name(&base_name));
+    desc.set("Flags", CorePdfObject::Int(flags));
+    desc.set(
+        "FontBBox",
+        vec![
+            CorePdfObject::from(f64::from(bbox.x0 * 1000.0)),
+            CorePdfObject::from(f64::from(bbox.y0 * 1000.0)),
+            CorePdfObject::from(f64::from(bbox.x1 * 1000.0)),
+            CorePdfObject::from(f64::from(bbox.y1 * 1000.0)),
+        ],
+    );
+    desc.set(
+        "ItalicAngle",
+        CorePdfObject::from(f64::from(metrics.italic_angle)),
+    );
+    desc.set(
+        "Ascent",
+        CorePdfObject::Int((metrics.ascent * 1000.0).round() as i64),
+    );
+    desc.set(
+        "Descent",
+        CorePdfObject::Int((metrics.descent * 1000.0).round() as i64),
+    );
+    desc.set("CapHeight", CorePdfObject::Int(cap_height.round() as i64));
+    desc.set(
+        "StemV",
+        CorePdfObject::Int(if core_font.is_bold() { 120 } else { 80 }),
+    );
+
+    if let Some(program) = core_font.to_bytes() {
+        let mut stream_dict = Dict::new();
+        match core_font.format() {
+            FontFormat::TrueType => {
+                stream_dict.set(
+                    "Length1",
+                    CorePdfObject::Int(i64::try_from(program.len()).unwrap_or(i64::MAX)),
+                );
+                let ff_ref = edit.add(Stream::new(stream_dict, program));
+                desc.set("FontFile2", ff_ref);
+            }
+            FontFormat::OpenTypeCff => {
+                stream_dict.set("Subtype", CorePdfObject::name("OpenType"));
+                let ff_ref = edit.add(Stream::new(stream_dict, program));
+                desc.set("FontFile3", ff_ref);
+            }
+            FontFormat::Cff => {
+                stream_dict.set("Subtype", CorePdfObject::name("Type1C"));
+                let ff_ref = edit.add(Stream::new(stream_dict, program));
+                desc.set("FontFile3", ff_ref);
+            }
+            _ => {
+                stream_dict.set(
+                    "Length1",
+                    CorePdfObject::Int(i64::try_from(program.len()).unwrap_or(i64::MAX)),
+                );
+                let ff_ref = edit.add(Stream::new(stream_dict, program));
+                desc.set("FontFile", ff_ref);
+            }
+        }
+    }
+    let desc_ref = edit.add(desc);
+    (base_name, desc_ref)
+}
+
+fn build_cid_widths(core_font: &CoreFont) -> Vec<CorePdfObject> {
+    let count = core_font.glyph_count().min(4096);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut run = Vec::with_capacity(count as usize);
+    for gid in 0..count {
+        let adv =
+            (core_font.advance(GlyphId(gid), WritingMode::Horizontal) * 1000.0).round() as i64;
+        run.push(CorePdfObject::Int(adv));
+    }
+    vec![CorePdfObject::Int(0), CorePdfObject::from(run)]
+}
+
+fn build_to_unicode_cmap(core_font: &CoreFont) -> Vec<u8> {
+    let mut map: BTreeMap<u16, char> = BTreeMap::new();
+    let mut scan_range = |start: u32, end: u32| {
+        for cp in start..=end {
+            if map.len() >= 8192 {
+                break;
+            }
+            if let Some(ch) = char::from_u32(cp)
+                && let Some(gid) = core_font.glyph_for_char(ch)
+                && let Ok(cid) = u16::try_from(gid.0)
+            {
+                map.entry(cid).or_insert(ch);
+            }
+        }
+    };
+    scan_range(0x0020, 0x007E);
+    scan_range(0x00A0, 0x04FF);
+    scan_range(0x2000, 0x20CF);
+    if core_font.glyph_count() > 512 {
+        scan_range(0x3000, 0x30FF);
+        scan_range(0x4E00, 0x9FFF);
+    }
+
+    let mut out = String::from(
+        "/CIDInit /ProcSet findresource begin\n\
+         12 dict begin\n\
+         begincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n\
+         /CMapType 2 def\n\
+         1 begincodespacerange\n\
+         <0000> <FFFF>\n\
+         endcodespacerange\n",
+    );
+    let entries: Vec<(u16, char)> = map.into_iter().collect();
+    for chunk in entries.chunks(100) {
+        let _ = writeln!(out, "{} beginbfchar", chunk.len());
+        for &(cid, ch) in chunk {
+            let mut utf16 = [0_u16; 2];
+            let units = ch.encode_utf16(&mut utf16);
+            let _ = write!(out, "<{cid:04X}> <");
+            for u in units {
+                let _ = write!(out, "{u:04X}");
+            }
+            out.push_str(">\n");
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str(
+        "endcmap\n\
+         CMapName currentdict /CMap defineresource pop\n\
+         end\n\
+         end\n",
+    );
+    out.into_bytes()
+}
+
+fn parse_framed_root_certs(framed: &[u8]) -> WasmResult<Vec<Certificate>> {
+    let mut roots = Vec::new();
+    let mut pos = 0_usize;
+    while pos < framed.len() {
+        if pos + 4 > framed.len() {
+            return Err(WasmError::InvalidArgument(
+                "truncated length prefix in trusted root certificates".into(),
+            ));
+        }
+        let len = u32::from_le_bytes([
+            framed[pos],
+            framed[pos + 1],
+            framed[pos + 2],
+            framed[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if len == 0 || pos + len > framed.len() {
+            return Err(WasmError::InvalidArgument(
+                "invalid certificate length in trusted root certificates".into(),
+            ));
+        }
+        let raw = &framed[pos..pos + len];
+        pos += len;
+        if raw.trim_ascii_start().starts_with(b"-----") {
+            let certs = Certificate::all_from_pem(raw);
+            if certs.is_empty() {
+                let _ = Certificate::from_bytes(raw)?;
+            }
+            roots.extend(certs);
+        } else {
+            roots.push(Certificate::from_bytes(raw)?);
+        }
+    }
+    Ok(roots)
 }
 
 fn parse_field_kind(name: &str) -> Option<FieldKind> {
@@ -806,78 +1020,29 @@ impl PDFDocument {
         self.add_image_inner(image).map_err(to_js_error)
     }
 
-    /// Adds a simple `Type1` font dictionary resource for `font` with optional `encoding`
-    /// (`"WinAnsi"`, `"MacRoman"`, `"MacExpert"`, or `"Standard"`).
+    /// Embeds a simple font (`TrueType` or `Type1`) with `/FontDescriptor`, embedded font stream,
+    /// and `/Widths` for `font` with optional `encoding` (`"WinAnsi"`, `"MacRoman"`, `"MacExpert"`,
+    /// or `"Standard"`).
     #[wasm_bindgen(js_name = addSimpleFont)]
     pub fn add_simple_font(
         &self,
         font: &Font,
         encoding: Option<String>,
     ) -> Result<PDFObject, JsError> {
-        let file = self.pdf_file().map_err(to_js_error)?;
-        let mut dict = Dict::new();
-        dict.set("Type", CorePdfObject::name("Font"));
-        dict.set("Subtype", CorePdfObject::name("Type1"));
-        dict.set("BaseFont", CorePdfObject::name(&font.name()));
-        let enc_name = match encoding.as_deref().map(str::to_ascii_lowercase).as_deref() {
-            Some("macroman" | "mac") => Some("MacRomanEncoding"),
-            Some("macexpert") => Some("MacExpertEncoding"),
-            Some("standard" | "std") => None,
-            _ => Some("WinAnsiEncoding"),
-        };
-        if let Some(enc) = enc_name {
-            dict.set("Encoding", CorePdfObject::name(enc));
-        }
-        let mut edit = Edit::new(&file);
-        let id = edit.add(dict.clone());
-        self.commit(edit.commit(), "add simple font")
-            .map_err(to_js_error)?;
-        Ok(PDFObject::new(
-            Some(Arc::clone(&self.state)),
-            Some(id),
-            CorePdfObject::from(dict),
-        ))
+        self.add_simple_font_inner(font, encoding.as_deref())
+            .map_err(to_js_error)
     }
 
-    /// Adds a `Type0` `Identity-H` font resource dictionary for `font`.
+    /// Embeds a `Type0` `Identity-H` composite font resource with `/FontDescriptor`, embedded font
+    /// stream, `/CIDToGIDMap`, `/W` widths, and `/ToUnicode` `CMap` for `font`.
     #[wasm_bindgen(js_name = addFont)]
     pub fn add_font(&self, font: &Font) -> Result<PDFObject, JsError> {
-        let file = self.pdf_file().map_err(to_js_error)?;
-        let mut cid = Dict::new();
-        cid.set("Type", CorePdfObject::name("Font"));
-        cid.set("Subtype", CorePdfObject::name("CIDFontType2"));
-        cid.set("BaseFont", CorePdfObject::name(&font.name()));
-        let mut sys = Dict::new();
-        sys.set(
-            "Registry",
-            CorePdfObject::String(PdfString::from_text("Adobe")),
-        );
-        sys.set(
-            "Ordering",
-            CorePdfObject::String(PdfString::from_text("Identity")),
-        );
-        sys.set("Supplement", CorePdfObject::Int(0));
-        cid.set("CIDSystemInfo", sys);
-
-        let mut edit = Edit::new(&file);
-        let cid_ref = edit.add(cid);
-        let mut type0 = Dict::new();
-        type0.set("Type", CorePdfObject::name("Font"));
-        type0.set("Subtype", CorePdfObject::name("Type0"));
-        type0.set("BaseFont", CorePdfObject::name(&font.name()));
-        type0.set("Encoding", CorePdfObject::name("Identity-H"));
-        type0.set("DescendantFonts", vec![CorePdfObject::Reference(cid_ref)]);
-        let id = edit.add(type0.clone());
-        self.commit(edit.commit(), "add font")
-            .map_err(to_js_error)?;
-        Ok(PDFObject::new(
-            Some(Arc::clone(&self.state)),
-            Some(id),
-            CorePdfObject::from(type0),
-        ))
+        self.add_composite_font_inner(font, "Identity", 0, "add font")
+            .map_err(to_js_error)
     }
 
-    /// Adds a `CJK` `Type0` composite font resource dictionary for `font` (`ordering`: `"CNS1"`,
+    /// Embeds a `CJK` `Type0` composite font resource with `/FontDescriptor`, embedded font stream,
+    /// `/CIDToGIDMap`, `/W` widths, and `/ToUnicode` `CMap` for `font` (`ordering`: `"CNS1"`,
     /// `"GB1"`, `"Japan1"`, `"Korea1"`).
     #[wasm_bindgen(js_name = addCJKFont)]
     pub fn add_cjk_font(
@@ -886,46 +1051,8 @@ impl PDFDocument {
         ordering: &str,
         wmode: i32,
     ) -> Result<PDFObject, JsError> {
-        let file = self.pdf_file().map_err(to_js_error)?;
-        let enc = if wmode == 1 {
-            "Identity-V"
-        } else {
-            "Identity-H"
-        };
-        let ord = if ordering.trim().is_empty() {
-            "Identity"
-        } else {
-            ordering.trim()
-        };
-        let mut cid = Dict::new();
-        cid.set("Type", CorePdfObject::name("Font"));
-        cid.set("Subtype", CorePdfObject::name("CIDFontType0"));
-        cid.set("BaseFont", CorePdfObject::name(&font.name()));
-        let mut sys = Dict::new();
-        sys.set(
-            "Registry",
-            CorePdfObject::String(PdfString::from_text("Adobe")),
-        );
-        sys.set("Ordering", CorePdfObject::String(PdfString::from_text(ord)));
-        sys.set("Supplement", CorePdfObject::Int(0));
-        cid.set("CIDSystemInfo", sys);
-
-        let mut edit = Edit::new(&file);
-        let cid_ref = edit.add(cid);
-        let mut type0 = Dict::new();
-        type0.set("Type", CorePdfObject::name("Font"));
-        type0.set("Subtype", CorePdfObject::name("Type0"));
-        type0.set("BaseFont", CorePdfObject::name(&font.name()));
-        type0.set("Encoding", CorePdfObject::name(enc));
-        type0.set("DescendantFonts", vec![CorePdfObject::Reference(cid_ref)]);
-        let id = edit.add(type0.clone());
-        self.commit(edit.commit(), "add CJK font")
-            .map_err(to_js_error)?;
-        Ok(PDFObject::new(
-            Some(Arc::clone(&self.state)),
-            Some(id),
-            CorePdfObject::from(type0),
-        ))
+        self.add_composite_font_inner(font, ordering, wmode, "add CJK font")
+            .map_err(to_js_error)
     }
 
     /// Creates a [`PDFGraftMap`] for copying pages or objects out of this PDF into another PDF.
@@ -1245,7 +1372,7 @@ impl PDFDocument {
             .map_err(to_js_error)
     }
 
-    /// Runs a page content processor (`0`=sanitize, `1`=outlineText, `2`=gray, `3`=rgb, `4`=cmyk).
+    /// Runs a page content processor (`0`=sanitize, `1`=`outlineText`, `2`=gray, `3`=rgb, `4`=cmyk).
     #[wasm_bindgen(js_name = processContents)]
     pub fn process_contents(&self, mode: i32) -> Result<(), JsError> {
         let pdf_doc = self
@@ -1551,6 +1678,17 @@ impl PDFDocument {
     #[wasm_bindgen(js_name = verifySignaturesJson)]
     pub fn verify_signatures_json(&self) -> Result<String, JsError> {
         self.verify_signatures_json_inner().map_err(to_js_error)
+    }
+
+    /// Verifies all digital signatures in this PDF against length-prefixed (`u32` LE + PEM/DER
+    /// bytes) trusted root certificates and returns JSON reports.
+    #[wasm_bindgen(js_name = verifySignaturesWithRootsJson)]
+    pub fn verify_signatures_with_roots_json(
+        &self,
+        roots_framed: &[u8],
+    ) -> Result<String, JsError> {
+        self.verify_signatures_with_roots_json_inner(roots_framed)
+            .map_err(to_js_error)
     }
 
     /// Clears signature field `field_name` (or all signed signature fields when `None`/empty).
@@ -2388,12 +2526,162 @@ impl PDFDocument {
         self.commit(signed, "sign document")
     }
 
+    /// Pure-Rust simple font embedding helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if the document is not an unlocked PDF.
+    pub fn add_simple_font_inner(
+        &self,
+        font: &Font,
+        encoding: Option<&str>,
+    ) -> WasmResult<PDFObject> {
+        let file = self.pdf_file()?;
+        let core_font = font.core_font();
+        let (enc_name, base_enc) = match encoding.map(str::to_ascii_lowercase).as_deref() {
+            Some("macroman" | "mac") => (Some("MacRomanEncoding"), BaseEncoding::MacRoman),
+            Some("macexpert") => (Some("MacExpertEncoding"), BaseEncoding::MacExpert),
+            Some("standard" | "std") => (None, BaseEncoding::Standard),
+            _ => (Some("WinAnsiEncoding"), BaseEncoding::WinAnsi),
+        };
+        let mut edit = Edit::new(&file);
+        let (base_name, desc_ref) = embed_font_descriptor(&mut edit, core_font, false);
+        let subtype = match core_font.format() {
+            FontFormat::TrueType => "TrueType",
+            _ => "Type1",
+        };
+        let first_char = 32_u8;
+        let last_char = 255_u8;
+        let mut widths = Vec::with_capacity(usize::from(last_char - first_char) + 1);
+        for code in first_char..=last_char {
+            let w = base_enc
+                .unicode(code)
+                .and_then(|s| s.chars().next())
+                .and_then(|ch| core_font.glyph_for_char(ch))
+                .map_or(500_i64, |gid| {
+                    (core_font.advance(gid, WritingMode::Horizontal) * 1000.0).round() as i64
+                });
+            widths.push(CorePdfObject::Int(w));
+        }
+
+        let mut dict = Dict::new();
+        dict.set("Type", CorePdfObject::name("Font"));
+        dict.set("Subtype", CorePdfObject::name(subtype));
+        dict.set("BaseFont", CorePdfObject::name(&base_name));
+        dict.set("FontDescriptor", desc_ref);
+        dict.set("FirstChar", i64::from(first_char));
+        dict.set("LastChar", i64::from(last_char));
+        dict.set("Widths", widths);
+        if let Some(enc) = enc_name {
+            dict.set("Encoding", CorePdfObject::name(enc));
+        }
+        let id = edit.add(dict.clone());
+        self.commit(edit.commit(), "add simple font")?;
+        Ok(PDFObject::new(
+            Some(Arc::clone(&self.state)),
+            Some(id),
+            CorePdfObject::from(dict),
+        ))
+    }
+
+    /// Pure-Rust composite `Type0` font embedding helper (for `addFont` and `addCJKFont`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if the document is not an unlocked PDF.
+    pub fn add_composite_font_inner(
+        &self,
+        font: &Font,
+        ordering: &str,
+        wmode: i32,
+        op_name: &str,
+    ) -> WasmResult<PDFObject> {
+        let file = self.pdf_file()?;
+        let core_font = font.core_font();
+        let enc = if wmode == 1 {
+            "Identity-V"
+        } else {
+            "Identity-H"
+        };
+        let ord = if ordering.trim().is_empty() {
+            "Identity"
+        } else {
+            ordering.trim()
+        };
+        let mut edit = Edit::new(&file);
+        let (base_name, desc_ref) = embed_font_descriptor(&mut edit, core_font, true);
+        let is_truetype = matches!(core_font.format(), FontFormat::TrueType);
+
+        let mut sys = Dict::new();
+        sys.set(
+            "Registry",
+            CorePdfObject::String(PdfString::from_text("Adobe")),
+        );
+        sys.set("Ordering", CorePdfObject::String(PdfString::from_text(ord)));
+        sys.set("Supplement", CorePdfObject::Int(0));
+
+        let mut cid = Dict::new();
+        cid.set("Type", CorePdfObject::name("Font"));
+        cid.set(
+            "Subtype",
+            CorePdfObject::name(if is_truetype {
+                "CIDFontType2"
+            } else {
+                "CIDFontType0"
+            }),
+        );
+        cid.set("BaseFont", CorePdfObject::name(&base_name));
+        cid.set("CIDSystemInfo", sys);
+        cid.set("FontDescriptor", desc_ref);
+        cid.set("DW", CorePdfObject::Int(1000));
+        let widths = build_cid_widths(core_font);
+        if !widths.is_empty() {
+            cid.set("W", widths);
+        }
+        if is_truetype {
+            cid.set("CIDToGIDMap", CorePdfObject::name("Identity"));
+        }
+        let cid_ref = edit.add(cid);
+
+        let to_unicode_bytes = build_to_unicode_cmap(core_font);
+        let to_unicode_ref = edit.add(Stream::new(Dict::new(), to_unicode_bytes));
+
+        let mut type0 = Dict::new();
+        type0.set("Type", CorePdfObject::name("Font"));
+        type0.set("Subtype", CorePdfObject::name("Type0"));
+        type0.set("BaseFont", CorePdfObject::name(&base_name));
+        type0.set("Encoding", CorePdfObject::name(enc));
+        type0.set("DescendantFonts", vec![CorePdfObject::Reference(cid_ref)]);
+        type0.set("ToUnicode", to_unicode_ref);
+
+        let id = edit.add(type0.clone());
+        self.commit(edit.commit(), op_name)?;
+        Ok(PDFObject::new(
+            Some(Arc::clone(&self.state)),
+            Some(id),
+            CorePdfObject::from(type0),
+        ))
+    }
+
     /// Pure-Rust signature verification JSON helper.
     ///
     /// # Errors
     ///
     /// Returns [`WasmError`] on verification or serialization failure.
     pub fn verify_signatures_json_inner(&self) -> WasmResult<String> {
+        self.verify_signatures_with_roots_json_inner(&[])
+    }
+
+    /// Pure-Rust signature verification JSON helper accepting length-prefixed (`u32` LE + PEM/DER
+    /// bytes) trusted root certificates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] on certificate parsing, verification, or serialization failure.
+    pub fn verify_signatures_with_roots_json_inner(
+        &self,
+        roots_framed: &[u8],
+    ) -> WasmResult<String> {
         #[derive(Serialize)]
         struct SigReportDto {
             field_name: String,
@@ -2412,7 +2700,9 @@ impl PDFDocument {
             warnings: Vec<String>,
         }
         let file = self.pdf_file()?;
-        let reports = verify(&file, &VerifyOptions::default())?;
+        let mut opts = VerifyOptions::default();
+        opts.roots = parse_framed_root_certs(roots_framed)?;
+        let reports = verify(&file, &opts)?;
         let dtos: Vec<SigReportDto> = reports
             .into_iter()
             .map(|rep| {
@@ -5275,6 +5565,14 @@ impl PDFWidget {
         self.verify_json_inner().map_err(to_js_error)
     }
 
+    /// Verifies the digital signature on this widget against length-prefixed (`u32` LE + PEM/DER
+    /// bytes) trusted root certificates.
+    #[wasm_bindgen(js_name = verifyWithRootsJson)]
+    pub fn verify_with_roots_json(&self, roots_framed: &[u8]) -> Result<String, JsError> {
+        self.verify_with_roots_json_inner(roots_framed)
+            .map_err(to_js_error)
+    }
+
     /// Computes text-widget line & character layout boxes as JSON `{rect, lines:[{rect, text, chars:[{c, rect}]}]}`.
     #[wasm_bindgen(js_name = layoutTextWidgetJson)]
     pub fn layout_text_widget_json(&self) -> Result<String, JsError> {
@@ -5490,6 +5788,16 @@ impl PDFWidget {
     ///
     /// Returns [`WasmError`] if signature verification fails.
     pub fn verify_json_inner(&self) -> WasmResult<String> {
+        self.verify_with_roots_json_inner(&[])
+    }
+
+    /// Pure-Rust per-field digital signature verification helper accepting length-prefixed
+    /// (`u32` LE + PEM/DER bytes) trusted root certificates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WasmError`] if certificate parsing or signature verification fails.
+    pub fn verify_with_roots_json_inner(&self, roots_framed: &[u8]) -> WasmResult<String> {
         #[derive(Serialize)]
         struct WidgetVerifyDto {
             is_signed: bool,
@@ -5526,7 +5834,9 @@ impl PDFWidget {
                 location: None,
             })?);
         }
-        let reports = verify(&file, &VerifyOptions::default())?;
+        let mut opts = VerifyOptions::default();
+        opts.roots = parse_framed_root_certs(roots_framed)?;
+        let reports = verify(&file, &opts)?;
         let found = reports
             .into_iter()
             .find(|r| r.field_name == field.full_name());
@@ -6153,6 +6463,52 @@ mod tests {
         assert_eq!(first["intact"], true);
         assert_eq!(first["chain_trusted"], false);
         assert_eq!(first["is_valid"], false);
+
+        // Passing the matching DER root establishes trust.
+        let cert_der = decode_test_b64(
+            "MIIBjTCCATKgAwIBAgIIGkGnxvKhCKswCgYIKoZIzj0EAwIwLDEOMAwGA1UEChMFUnVQREYxGjAYBgNVBAMTEVJ1UERGIFRl\
+             c3QgU2lnbmVyMCAXDTIwMDEwMTA1MDAwMFoYDzIxMTkxMjA4MDUwMDAwWjAsMQ4wDAYDVQQKEwVSdVBERjEaMBgGA1UEAxMR\
+             UnVQREYgVGVzdCBTaWduZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARyU4eVuPe/UnPe49/DsrR+p0coUFjFxnKzXPYO\
+             KTRG0gJlpfkhBRTu2VRK28mf7qRXb+7AeIc4cqWyK6gkezS0ozwwOjAdBgNVHQ4EFgQUZAafamrWYkEEBs906efTKSvvrDcw\
+             CwYDVR0PBAQDAgKEMAwGA1UdEwQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIw56uoXN2t2RRJ75pe4cxIQ+1uabbb0f3DJ\
+             iNpgyO/bAiEA2SQFARsUdBb0gztljDc9qlsbgThvNCRPD1U0otRqN8Y=",
+        );
+        let mut framed = Vec::with_capacity(4 + cert_der.len());
+        framed.extend_from_slice(&(cert_der.len() as u32).to_le_bytes());
+        framed.extend_from_slice(&cert_der);
+        let trusted_json = sign_pdf
+            .verify_signatures_with_roots_json_inner(&framed)
+            .expect("verify with roots");
+        let trusted_parsed: serde_json::Value =
+            serde_json::from_str(&trusted_json).expect("parse trusted");
+        assert_eq!(trusted_parsed[0]["chain_trusted"], true);
+        assert_eq!(trusted_parsed[0]["is_valid"], true);
+
+        // Verify real font embedding writes /FontDescriptor, embedded font stream, /W, and /ToUnicode.
+        let font = Font::from_name_inner("Helvetica").expect("bundled font");
+        let embedded = sign_pdf
+            .add_composite_font_inner(&font, "Identity", 0, "add font")
+            .expect("add font");
+        let font_file = sign_pdf.pdf_file().expect("pdf file");
+        let font_obj = font_file.object(embedded.effective_ref().expect("font ref"));
+        let font_dict = font_obj.as_dict().expect("Type0 dict");
+        assert!(font_dict.contains_key("ToUnicode"));
+        let desc_arr = font_file
+            .get(font_dict, "DescendantFonts")
+            .as_array()
+            .expect("DescendantFonts")
+            .clone();
+        let cid_obj = font_file.resolve(&desc_arr[0]);
+        let cid_dict = cid_obj.as_dict().expect("CIDFont dict");
+        assert!(cid_dict.contains_key("FontDescriptor"));
+        assert!(cid_dict.contains_key("W"));
+        let fd_obj = font_file.get(cid_dict, "FontDescriptor");
+        let fd_dict = fd_obj.as_dict().expect("FontDescriptor dict");
+        assert!(
+            fd_dict.contains_key("FontFile2")
+                || fd_dict.contains_key("FontFile3")
+                || fd_dict.contains_key("FontFile")
+        );
 
         // Appending a disallowed page incrementally marks intact=false and is_valid=false.
         sign_pdf

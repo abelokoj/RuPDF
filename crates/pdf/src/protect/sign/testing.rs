@@ -12,31 +12,31 @@ use crate::protect::error::ExternalError;
 /// 2026-01-02 03:04:05 UTC, when every test certificate is valid.
 pub(crate) const NOW: i64 = 1_767_323_045;
 
-const YEAR: i64 = 365 * 86_400;
+pub(super) const YEAR: i64 = 365 * 86_400;
 
 const ALGORITHM: SignatureAlgorithm = SignatureAlgorithm::Ecdsa(DigestAlgorithm::Sha256);
 
 pub(crate) struct Issued {
     pub(crate) certificate: Vec<u8>,
-    secret: u8,
+    pub(super) secret: u8,
 }
 
 fn key(secret: u8) -> SigningKey {
     SigningKey::from_slice(&[secret; 32]).expect("a key within range")
 }
 
-fn sign(secret: u8, data: &[u8]) -> Vec<u8> {
+pub(super) fn sign(secret: u8, data: &[u8]) -> Vec<u8> {
     let key = PrivateKey::P256(key(secret));
     let digest = DigestAlgorithm::Sha256.digest(&[data]);
     key.sign(ALGORITHM, &digest).expect("signs")
 }
 
-fn name(text: &str) -> Vec<u8> {
+pub(super) fn name(text: &str) -> Vec<u8> {
     let pair = asn1::sequence([asn1::oid(oid::COMMON_NAME), encode(0x0C, text.as_bytes())]);
     asn1::sequence([encode(SET, &pair)])
 }
 
-fn signed(secret: u8, body: Vec<u8>) -> Vec<u8> {
+pub(super) fn signed(secret: u8, body: Vec<u8>) -> Vec<u8> {
     let signature = [&[0], &sign(secret, &body)[..]].concat();
     asn1::sequence([
         body,
@@ -45,12 +45,20 @@ fn signed(secret: u8, body: Vec<u8>) -> Vec<u8> {
     ])
 }
 
-fn extension(kind: &[u8], value: &[u8]) -> Vec<u8> {
+pub(super) fn extension(kind: &[u8], value: &[u8]) -> Vec<u8> {
     asn1::sequence([asn1::oid(kind), asn1::octets(value)])
 }
 
+pub(super) fn critical_extension(kind: &[u8], value: &[u8]) -> Vec<u8> {
+    asn1::sequence([
+        asn1::oid(kind),
+        encode(BOOLEAN, &[0xFF]),
+        asn1::octets(value),
+    ])
+}
+
 /// Issues a certificate for `subject` with the key `secret`.
-fn issue(
+pub(super) fn issue(
     (subject, secret): (&str, u8),
     (issuer, issuer_secret): (&str, u8),
     validity: (i64, i64),
@@ -78,8 +86,8 @@ fn issue(
     }
 }
 
-const VALIDITY: (i64, i64) = (NOW - YEAR, NOW + YEAR);
-const ROOT: (&str, u8) = ("Test Root", 1);
+pub(super) const VALIDITY: (i64, i64) = (NOW - YEAR, NOW + YEAR);
+pub(super) const ROOT: (&str, u8) = ("Test Root", 1);
 
 /// A root that issues the other certificates.
 pub(crate) fn authority() -> Issued {
@@ -106,7 +114,7 @@ pub(crate) fn expired() -> Issued {
     issue(("Old Holder", 3), ROOT, validity, Vec::new())
 }
 
-fn signer_for(holder: &Issued) -> KeySigner {
+pub(super) fn signer_for(holder: &Issued) -> KeySigner {
     let key = asn1::sequence([
         asn1::integer(&[]),
         asn1::algorithm(oid::EC_PUBLIC_KEY, &asn1::oid(oid::P256)),
@@ -245,17 +253,140 @@ pub(crate) fn ocsp_response(
     ]))
 }
 
+pub(super) fn custom_timestamp_response(
+    request: &[u8],
+    server: &Issued,
+    gen_time: &[u8],
+) -> Result<Vec<u8>, ExternalError> {
+    let mut parts = asn1::Element::parse(request).ok_or("no request")?.reader();
+    parts.read(INTEGER);
+    let imprint = parts.read(SEQUENCE).ok_or("no digest")?;
+    let nonce = parts.read(INTEGER).ok_or("no nonce")?;
+    let time = encode(asn1::GENERALIZED_TIME, gen_time);
+    let info = asn1::sequence([
+        asn1::integer(&[1]),
+        asn1::oid(oid::DATA),
+        imprint.raw.to_vec(),
+        asn1::integer(&[7]),
+        time,
+        nonce.raw.to_vec(),
+    ]);
+    let attribute =
+        |kind: &[u8], value: Vec<u8>| asn1::sequence([asn1::oid(kind), encode(SET, &value)]);
+    let digest = DigestAlgorithm::Sha256.digest(&[&info]);
+    let attributes = asn1::set_of(
+        SET,
+        vec![
+            attribute(oid::CONTENT_TYPE, asn1::oid(oid::TIMESTAMP_INFO)),
+            attribute(oid::MESSAGE_DIGEST, asn1::octets(&digest)),
+        ],
+    );
+    let signature = sign(server.secret, &attributes);
+    let mut tagged = attributes;
+    tagged[0] = context(0);
+    let signer = asn1::sequence([
+        asn1::integer(&[1]),
+        asn1::sequence([name(ROOT.0), asn1::integer(&[server.secret])]),
+        DigestAlgorithm::Sha256.identifier(),
+        tagged,
+        ALGORITHM.identifier(),
+        asn1::octets(&signature),
+    ]);
+    let message = asn1::sequence([
+        asn1::integer(&[3]),
+        encode(SET, &DigestAlgorithm::Sha256.identifier()),
+        asn1::sequence([
+            asn1::oid(oid::TIMESTAMP_INFO),
+            encode(context(0), &asn1::octets(&info)),
+        ]),
+        encode(context(0), &server.certificate),
+        encode(SET, &signer),
+    ]);
+    let token = asn1::sequence([asn1::oid(oid::SIGNED_DATA), encode(context(0), &message)]);
+    Ok(asn1::sequence([
+        asn1::sequence([asn1::integer(&[])]),
+        token,
+    ]))
+}
+
 /// A revocation list of the test root that names the certificate with this serial number.
 pub(crate) fn revocation_list(serial: u8) -> Vec<u8> {
+    revocation_list_with_times(ROOT, serial, NOW - 60, Some(NOW + YEAR))
+}
+
+pub(super) fn revocation_list_with_times(
+    issuer: (&str, u8),
+    serial: u8,
+    this_update: i64,
+    next_update: Option<i64>,
+) -> Vec<u8> {
     let time = |seconds| asn1::time(seconds).expect("a year in range");
     let entry = asn1::sequence([asn1::integer(&[serial]), time(NOW - 3600)]);
-    let body = asn1::sequence([
+    let mut items = vec![
         asn1::integer(&[1]),
         ALGORITHM.identifier(),
-        name(ROOT.0),
-        time(NOW - 60),
-        time(NOW + YEAR),
-        asn1::sequence([entry]),
+        name(issuer.0),
+        time(this_update),
+    ];
+    if let Some(next) = next_update {
+        items.push(time(next));
+    }
+    items.push(asn1::sequence([entry]));
+    let body = asn1::join(SEQUENCE, items);
+    signed(issuer.1, body)
+}
+
+pub(super) fn delegated_ocsp_response(
+    request: &[u8],
+    responder: &Issued,
+    responder_name: &str,
+    revoked: Option<i64>,
+    this_update: i64,
+    next_update: Option<i64>,
+) -> Result<Vec<u8>, ExternalError> {
+    let id = asn1::Element::parse(request)
+        .and_then(|request| {
+            request
+                .reader()
+                .enter(SEQUENCE)?
+                .enter(SEQUENCE)?
+                .enter(SEQUENCE)
+        })
+        .and_then(|mut request| request.read(SEQUENCE))
+        .ok_or("no question")?;
+    let general = |seconds: i64| {
+        let date = crate::syntax::PdfDate::from_unix(seconds).expect("a year in range");
+        let text = format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            date.year, date.month, date.day, date.hour, date.minute, date.second
+        );
+        encode(asn1::GENERALIZED_TIME, text.as_bytes())
+    };
+    let status = match revoked {
+        None => encode(context_primitive(0), &[]),
+        Some(time) => encode(context(1), &general(time)),
+    };
+    let mut single_items = vec![id.raw.to_vec(), status, general(this_update)];
+    if let Some(next) = next_update {
+        single_items.push(encode(context(0), &general(next)));
+    }
+    let answer = asn1::join(SEQUENCE, single_items);
+    let body = asn1::sequence([
+        encode(context(1), &name(responder_name)),
+        general(this_update),
+        asn1::sequence([answer]),
     ]);
-    signed(ROOT.1, body)
+    let signature = [&[0], &sign(responder.secret, &body)[..]].concat();
+    let certs = encode(context(0), &asn1::sequence([responder.certificate.clone()]));
+    let basic = asn1::octets(&asn1::sequence([
+        body,
+        ALGORITHM.identifier(),
+        encode(asn1::BIT_STRING, &signature),
+        certs,
+    ]));
+    let content = asn1::sequence([asn1::oid(oid::OCSP_BASIC), basic]);
+    Ok(asn1::sequence([
+        encode(asn1::ENUMERATED, &[0]),
+        encode(context(0), &content),
+    ]))
 }

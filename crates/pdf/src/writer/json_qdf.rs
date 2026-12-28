@@ -98,17 +98,21 @@ pub fn pdf_to_json(file: &File, options: &PdfJsonOptions) -> Result<String, Writ
     ));
 
     let mut trailer_clean = file.trailer().clone();
+    strip_xref_section_keys(&mut trailer_clean);
     trailer_clean.remove("Encrypt");
     root_entries.push(("trailer".to_owned(), dict_to_json(&trailer_clean)));
 
     let mut obj_entries = Vec::new();
     for id in file.object_ids() {
+        let obj = file.object(id);
+        if is_layout_or_encrypt_object(file, id, &obj) {
+            continue;
+        }
         if let Some(allowed) = &filter_set
             && !allowed.contains(&id.number)
         {
             continue;
         }
-        let obj = file.object(id);
         let key = format!("{} {}", id.number, id.generation);
         let val = object_to_json(file, &obj, options.stream_mode);
         obj_entries.push((key, val));
@@ -421,20 +425,92 @@ fn extract_stream_payload(
     (dict, raw)
 }
 
+fn is_layout_or_encrypt_object(file: &File, id: ObjRef, obj: &Object) -> bool {
+    if file
+        .trailer()
+        .get("Encrypt")
+        .and_then(Object::as_reference)
+        .is_some_and(|r| r.number == id.number)
+    {
+        return true;
+    }
+    match obj {
+        Object::Stream(stream) => stream.dict.is_type("XRef") || stream.dict.is_type("ObjStm"),
+        Object::Dict(dict) => {
+            dict.contains_key("Linearized") || dict.is_type("XRef") || dict.is_type("ObjStm")
+        }
+        _ => false,
+    }
+}
+
+fn strip_xref_section_keys(dict: &mut Dict) {
+    for key in [
+        "Type",
+        "Size",
+        "Index",
+        "W",
+        "Prev",
+        "XRefStm",
+        "Filter",
+        "DecodeParms",
+        "DP",
+        "Length",
+        "F",
+        "FFilter",
+        "FDecodeParms",
+        "DL",
+    ] {
+        dict.remove(key);
+    }
+}
+
 fn strip_crypt_filter_from_dict(dict: &mut Dict) {
     let is_crypt = |obj: &Object| obj.as_name().is_some_and(|n| *n == "Crypt");
     match dict.get("Filter").cloned() {
         Some(obj) if is_crypt(&obj) => {
             dict.remove("Filter");
             dict.remove("DecodeParms");
+            dict.remove("DP");
         }
         Some(Object::Array(items)) if items.iter().any(is_crypt) => {
-            let kept: Vec<Object> = items.iter().filter(|o| !is_crypt(o)).cloned().collect();
+            let keep_mask: Vec<bool> = items.iter().map(|o| !is_crypt(o)).collect();
+            let kept: Vec<Object> = items
+                .iter()
+                .zip(&keep_mask)
+                .filter_map(|(o, &keep)| keep.then(|| o.clone()))
+                .collect();
             if kept.is_empty() {
                 dict.remove("Filter");
                 dict.remove("DecodeParms");
+                dict.remove("DP");
             } else {
-                dict.set("Filter", kept);
+                if kept.len() == 1 {
+                    dict.set("Filter", kept[0].clone());
+                } else {
+                    dict.set("Filter", kept);
+                }
+                for dp_key in ["DecodeParms", "DP"] {
+                    if let Some(Object::Array(parms)) = dict.get(dp_key).cloned() {
+                        let kept_parms: Vec<Object> = parms
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, p)| {
+                                keep_mask
+                                    .get(idx)
+                                    .copied()
+                                    .unwrap_or(true)
+                                    .then(|| p.clone())
+                            })
+                            .collect();
+                        if kept_parms.is_empty() || kept_parms.iter().all(Object::is_null) {
+                            dict.remove(dp_key);
+                        } else if kept_parms.len() == 1 {
+                            dict.set(dp_key, kept_parms[0].clone());
+                        } else {
+                            dict.set(dp_key, kept_parms);
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -652,6 +728,9 @@ pub fn write_qdf(file: &File) -> Result<Vec<u8>, WritePdfError> {
 
     for id in file.object_ids() {
         let obj = file.object(id);
+        if is_layout_or_encrypt_object(file, id, &obj) {
+            continue;
+        }
         max_num = max_num.max(id.number);
 
         if let Some(&page_no) = page_numbers.get(&id.number) {
@@ -697,6 +776,7 @@ pub fn write_qdf(file: &File) -> Result<Vec<u8>, WritePdfError> {
     }
 
     let mut trailer = file.trailer().clone();
+    strip_xref_section_keys(&mut trailer);
     trailer.remove("Encrypt");
     trailer.set("Size", i64::from(size));
     out.extend_from_slice(b"trailer\n");
@@ -716,6 +796,7 @@ pub fn write_qdf(file: &File) -> Result<Vec<u8>, WritePdfError> {
 /// Returns [`WritePdfError::InvalidInput`] if `edited_bytes` contains no valid indirect objects or
 /// has an unterminated stream.
 pub fn fix_qdf(edited_bytes: &[u8]) -> Result<Vec<u8>, WritePdfError> {
+    let indirect_int_table = prescan_indirect_int_objects(edited_bytes);
     let mut parsed_objects: Vec<QdfScannedObject<'_>> = Vec::new();
     let mut indirect_lengths: BTreeMap<u32, usize> = BTreeMap::new();
     let mut trailer_dict: Option<Dict> = None;
@@ -782,16 +863,35 @@ pub fn fix_qdf(edited_bytes: &[u8]) -> Result<Vec<u8>, WritePdfError> {
                         && kw.starts_with(b"stream")
                     {
                         let kw_start = post_lexer.position() - kw.len();
-                        let data_start = qdf_stream_data_start(edited_bytes, kw_start + 6);
-                        let declared_len = dict
-                            .get("Length")
-                            .and_then(Object::as_int)
-                            .and_then(|v| usize::try_from(v).ok());
+                        let (data_start, is_crlf) =
+                            qdf_stream_data_start(edited_bytes, kw_start + 6);
+                        let declared_len = match dict.get("Length") {
+                            Some(Object::Int(v)) => usize::try_from(*v).ok(),
+                            Some(Object::Reference(r)) => {
+                                indirect_int_table.get(&r.number).copied()
+                            }
+                            _ => None,
+                        };
                         let (data_end, after_endstream) =
-                            find_endstream_marker(edited_bytes, data_start, declared_len).ok_or(
-                                WritePdfError::InvalidInput("unterminated stream in QDF input"),
-                            )?;
+                            find_endstream_marker(edited_bytes, data_start, declared_len, is_crlf)
+                                .ok_or(WritePdfError::InvalidInput(
+                                    "unterminated stream in QDF input",
+                                ))?;
                         let stream_slice = &edited_bytes[data_start..data_end];
+
+                        // Advance past `endobj`.
+                        let mut end_lexer = Lexer::new(edited_bytes, after_endstream);
+                        let _ = end_lexer.next_token();
+                        pos = skip_line_break(edited_bytes, end_lexer.position());
+
+                        // Use `/Type /XRef` stream dictionary as trailer source (stripping xref
+                        // section keys) instead of re-emitting a stale xref stream.
+                        if dict.is_type("XRef") {
+                            let mut cleaned_trailer = (**dict).clone();
+                            strip_xref_section_keys(&mut cleaned_trailer);
+                            trailer_dict = Some(cleaned_trailer);
+                            continue;
+                        }
 
                         let mut new_dict = (**dict).clone();
                         if let Some(len_ref) = new_dict.get("Length").and_then(Object::as_reference)
@@ -800,11 +900,6 @@ pub fn fix_qdf(edited_bytes: &[u8]) -> Result<Vec<u8>, WritePdfError> {
                         } else {
                             new_dict.set("Length", int(stream_slice.len()));
                         }
-
-                        // Advance past `endobj`.
-                        let mut end_lexer = Lexer::new(edited_bytes, after_endstream);
-                        let _ = end_lexer.next_token();
-                        pos = skip_line_break(edited_bytes, end_lexer.position());
 
                         parsed_objects.push(QdfScannedObject {
                             id: ObjRef::new(num, generation),
@@ -952,21 +1047,47 @@ fn trim_leading_blank_lines(bytes: &[u8]) -> &[u8] {
     &bytes[start..]
 }
 
-fn qdf_stream_data_start(data: &[u8], after_keyword: usize) -> usize {
+fn prescan_indirect_int_objects(data: &[u8]) -> BTreeMap<u32, usize> {
+    let mut table = BTreeMap::new();
+    let mut pos = 0_usize;
+    while pos < data.len() {
+        let line_start = pos;
+        let line_end = data[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(data.len(), |rel| pos + rel + 1);
+        let mut lexer = Lexer::new(data, line_start);
+        if let Token::Int(num_i) = lexer.next_token()
+            && num_i > 0
+            && let Ok(num) = u32::try_from(num_i)
+            && matches!(lexer.next_token(), Token::Int(g) if g >= 0)
+            && matches!(lexer.next_token(), Token::Keyword(b"obj"))
+            && let Token::Int(val) = lexer.next_token()
+            && let Ok(len) = usize::try_from(val)
+            && matches!(lexer.next_token(), Token::Keyword(b"endobj"))
+        {
+            table.insert(num, len);
+        }
+        pos = line_end;
+    }
+    table
+}
+
+fn qdf_stream_data_start(data: &[u8], after_keyword: usize) -> (usize, bool) {
     let rest = data.get(after_keyword..).unwrap_or_default();
     let spaces = rest.iter().take_while(|&&b| b == b' ').count();
-    after_keyword
-        + match rest.get(spaces..).unwrap_or_default() {
-            [b'\r', b'\n', ..] => spaces + 2,
-            [b'\r' | b'\n', ..] => spaces + 1,
-            _ => 0,
-        }
+    match rest.get(spaces..).unwrap_or_default() {
+        [b'\r', b'\n', ..] => (after_keyword + spaces + 2, true),
+        [b'\r' | b'\n', ..] => (after_keyword + spaces + 1, false),
+        _ => (after_keyword, false),
+    }
 }
 
 fn find_endstream_marker(
     data: &[u8],
     start: usize,
     declared_len: Option<usize>,
+    is_crlf: bool,
 ) -> Option<(usize, usize)> {
     const MARKER: &[u8] = b"endstream";
     let is_endstream_at = |idx: usize| -> Option<usize> {
@@ -1006,10 +1127,14 @@ fn find_endstream_marker(
     let mut pos = start;
     while pos + MARKER.len() <= data.len() {
         if let Some(after) = is_endstream_at(pos) {
-            // Strip only the single `\n` written by `write_qdf` before `endstream` (never strip
-            // `\r\n` as two bytes, because binary streams ending in `\r` are written as `\r\n`).
             let mut content_end = pos;
-            if content_end > start && data[content_end - 1] == b'\n' {
+            if is_crlf
+                && content_end >= start + 2
+                && data[content_end - 2] == b'\r'
+                && data[content_end - 1] == b'\n'
+            {
+                content_end -= 2;
+            } else if content_end > start && data[content_end - 1] == b'\n' {
                 content_end -= 1;
             }
             return Some((content_end, after));
@@ -1430,30 +1555,36 @@ pub fn copy_encryption_settings(source: &File) -> Option<EncryptionSettings> {
     let resolved = source.resolve(encrypt_obj);
     let dict = resolved.as_dict()?;
 
-    let version = dict.get("V").and_then(Object::as_int).unwrap_or(0);
-    let revision = dict.get("R").and_then(Object::as_int).unwrap_or(0);
+    let version = source.get(dict, "V").as_int().unwrap_or(0);
+    let revision = source.get(dict, "R").as_int().unwrap_or(0);
     let method = match (version, revision) {
         (1, _) => EncryptionMethod::Rc4Bits40,
         (2, _) => EncryptionMethod::Rc4Bits128,
         (4, _) => {
-            if crypt_filter_uses(dict, b"AESV2") {
+            if crypt_filter_uses(source, dict, b"AESV2") {
                 EncryptionMethod::Aes128
             } else {
                 EncryptionMethod::Rc4Bits128
             }
         }
-        (5, _) => EncryptionMethod::Aes256,
+        (5, _) => {
+            if crypt_filter_uses(source, dict, b"AESV4") {
+                EncryptionMethod::Aes256Gcm
+            } else {
+                EncryptionMethod::Aes256
+            }
+        }
         (6, _) => EncryptionMethod::Aes256Gcm,
         _ => return None,
     };
 
-    let permissions = dict
-        .get("P")
-        .and_then(Object::as_int)
+    let permissions = source
+        .get(dict, "P")
+        .as_int()
         .map_or(Permissions::ALL, |p| Permissions::from_entry(p as i32));
-    let encrypt_metadata = dict
-        .get("EncryptMetadata")
-        .and_then(Object::as_bool)
+    let encrypt_metadata = source
+        .get(dict, "EncryptMetadata")
+        .as_bool()
         .unwrap_or(true);
     let supports_plain_metadata = !matches!(
         method,
@@ -1469,15 +1600,18 @@ pub fn copy_encryption_settings(source: &File) -> Option<EncryptionSettings> {
     })
 }
 
-fn crypt_filter_uses(encrypt_dict: &Dict, target_cfm: &[u8]) -> bool {
-    let Some(cf) = encrypt_dict.get("CF").and_then(Object::as_dict) else {
+fn crypt_filter_uses(file: &File, encrypt_dict: &Dict, target_cfm: &[u8]) -> bool {
+    let cf_obj = file.get(encrypt_dict, "CF");
+    let Some(cf) = cf_obj.as_dict() else {
         return false;
     };
     cf.iter().any(|(_, entry)| {
-        entry
-            .as_dict()
-            .and_then(|d| d.get("CFM"))
-            .and_then(Object::as_name)
+        let resolved = file.resolve(entry);
+        let Some(d) = resolved.as_dict() else {
+            return false;
+        };
+        file.get(d, "CFM")
+            .as_name()
             .is_some_and(|n| n.as_bytes() == target_cfm)
     })
 }
@@ -2766,5 +2900,104 @@ mod tests {
             binary_payload,
             "trailing \\r must be preserved when falling back to marker scan"
         );
+    }
+
+    #[test]
+    fn json_qdf_filters_layout_objects_aligns_decode_parms_handles_crlf_indirect_len_and_indirect_cf()
+     {
+        // 1. pdf_to_json and write_qdf must filter /ObjStm and /XRef from object-stream PDFs.
+        let base = sample_rich_file();
+        let objstm_bytes = write_pdf(
+            &base,
+            &WriteOptions {
+                object_streams: true,
+                ..WriteOptions::default()
+            },
+        )
+        .expect("writes object streams");
+        let objstm_file =
+            File::open(Arc::from(objstm_bytes), &OpenOptions::default()).expect("opens objstm");
+        let json = pdf_to_json(&objstm_file, &PdfJsonOptions::default()).expect("to json");
+        assert!(!json.contains("\"$name\": \"ObjStm\""));
+        assert!(!json.contains("\"$name\": \"XRef\""));
+        let qdf = String::from_utf8(write_qdf(&objstm_file).expect("qdf")).expect("utf8");
+        assert!(!qdf.contains("/Type /ObjStm"));
+        assert!(!qdf.contains("/Type /XRef"));
+
+        // 2. strip_crypt_filter_from_dict removes matching /DecodeParms slot alongside /Crypt.
+        let mut d = Dict::new();
+        d.set(
+            "Filter",
+            vec![Object::name("Crypt"), Object::name("FlateDecode")],
+        );
+        let mut crypt_dp = Dict::new();
+        crypt_dp.set("Name", Object::name("Identity"));
+        let mut flate_dp = Dict::new();
+        flate_dp.set("Predictor", 12_i64);
+        d.set(
+            "DecodeParms",
+            vec![Object::Dict(crypt_dp), Object::Dict(flate_dp)],
+        );
+        strip_crypt_filter_from_dict(&mut d);
+        assert_eq!(d.get("Filter"), Some(&Object::name("FlateDecode")));
+        assert_eq!(
+            d.get("DecodeParms")
+                .and_then(Object::as_dict)
+                .and_then(|p| p.get("Predictor")),
+            Some(&Object::Int(12))
+        );
+
+        // 3. fix_qdf handles CRLF edits, indirect /Length with embedded `endstream`, and /Type /XRef trailer.
+        let payload = b"ABendstreamCD";
+        let raw_pdf = format!(
+            "%PDF-1.7\r\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\r\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >> endobj\r\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\r\n\
+             4 0 obj << /Length 5 0 R >>\r\nstream\r\n{}\r\nendstream\r\nendobj\r\n\
+             5 0 obj {} endobj\r\n\
+             6 0 obj << /Type /XRef /Size 7 /W [1 2 1] /Root 1 0 R /Info 7 0 R /Length 0 >>\r\nstream\r\n\r\nendstream\r\nendobj\r\n\
+             7 0 obj << /Title (FromXRef) >> endobj\r\n\
+             startxref\r\n0\r\n%%EOF\r\n",
+            String::from_utf8_lossy(payload),
+            payload.len()
+        );
+        let fixed = fix_qdf(raw_pdf.as_bytes()).expect("fixes crlf+xref+indirect-len pdf");
+        let reopened = File::open(Arc::from(fixed), &OpenOptions::default()).expect("opens fixed");
+        let p0 = reopened.page(0).expect("page 0");
+        let Object::Stream(s) = reopened.get(p0.dict(), "Contents") else {
+            panic!("expected Contents stream");
+        };
+        assert_eq!(reopened.stream_bytes(&s).data, payload);
+        assert_eq!(
+            reopened
+                .get(reopened.trailer(), "Info")
+                .as_dict()
+                .and_then(|i| reopened.get(i, "Title").as_string().map(PdfString::to_text))
+                .as_deref(),
+            Some("FromXRef")
+        );
+
+        // 4. copy_encryption_settings resolves indirect /CF, StdCF, and /CFM.
+        let raw_enc = "\
+%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj
+10 0 obj << /Filter /Standard /V 4 /R 4 /P -4 /CF 11 0 R >> endobj
+11 0 obj << /StdCF 12 0 R >> endobj
+12 0 obj << /CFM 13 0 R >> endobj
+13 0 obj /AESV2 endobj
+trailer << /Root 1 0 R /Encrypt 10 0 R >>
+startxref
+0
+%%EOF
+";
+        let enc_stub = File::open(
+            Arc::from(raw_enc.as_bytes().to_vec()),
+            &OpenOptions::default(),
+        )
+        .expect("opens stub");
+        let copied = copy_encryption_settings(&enc_stub).expect("reads indirect CF");
+        assert_eq!(copied.method, EncryptionMethod::Aes128);
     }
 }

@@ -117,7 +117,7 @@ pub(super) fn draw_free_text(
 ) -> Look {
     let inner = annotation.inner_rect();
     let border = annotation.border();
-    // Acrobat draws the border in the color of the default appearance, and so do we.
+    // Standard PDF viewers draw the border in the color of the default appearance, and so do we.
     let line = annotation.default_appearance().color;
     let fill = annotation.color().unwrap_or(Color::Transparent);
     let half = border.width / 2.0;

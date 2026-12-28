@@ -8,6 +8,14 @@ package org.rupdf;
  */
 public class DrawDevice extends NativeDevice {
     public DrawDevice(Pixmap pixmap) {
-        super(NativeBridge.drawDeviceNew(pixmap.requireHandle()));
+        super(createNativeHandle(pixmap));
+    }
+
+    protected DrawDevice(long handle) {
+        super(handle);
+    }
+
+    protected static long createNativeHandle(Pixmap pixmap) {
+        return NativeBridge.drawDeviceNew(pixmap.requireHandle());
     }
 }

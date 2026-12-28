@@ -40,7 +40,7 @@ use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, write as write_pdf_file};
 use rupdf_pdf::syntax::{
     Dict, Edit, File as PdfFile, FileSpec, Graft, Name, ObjRef, Object as PdfObject,
-    OpenOptions as PdfOpenOptions, PdfString, PdfVersion, Permissions, Stream,
+    OpenOptions as PdfOpenOptions, PdfString, PdfVersion, Permissions, Stream, SyntaxError,
 };
 use rupdf_pdf::writer::{OcrLayerOptions, add_ocr_layer_to_page};
 use rupdf_render::{AlphaChannel, Background, Samples};
@@ -109,6 +109,7 @@ impl DocJournal {
 #[derive(Debug)]
 pub(crate) struct PdfDocState {
     pub(crate) edit: Edit,
+    pub(crate) locked_source: Option<Arc<[u8]>>,
     pub(crate) journal: Option<DocJournal>,
     pub(crate) unsaved_changes: bool,
     pub(crate) signed_verbatim: bool,
@@ -123,6 +124,22 @@ impl PdfDocState {
     pub(crate) fn new(file: PdfFile, file_state: SharedScriptState) -> SharedPdfDoc {
         Rc::new(RefCell::new(Self {
             edit: Edit::new(&file),
+            locked_source: None,
+            journal: None,
+            unsaved_changes: false,
+            signed_verbatim: false,
+            has_signed_base: false,
+            layer_state: None,
+            editing_widgets: HashSet::new(),
+            page_default_cs: HashMap::new(),
+            file_state,
+        }))
+    }
+
+    pub(crate) fn new_locked(bytes: Arc<[u8]>, file_state: SharedScriptState) -> SharedPdfDoc {
+        Rc::new(RefCell::new(Self {
+            edit: Edit::new(&PdfFile::empty()),
+            locked_source: Some(bytes),
             journal: None,
             unsaved_changes: false,
             signed_verbatim: false,
@@ -147,6 +164,8 @@ impl PdfDocState {
 
     pub(crate) fn replace_file(&mut self, file: PdfFile) {
         self.edit = Edit::new(&file);
+        self.locked_source = None;
+        self.layer_state = None;
         self.unsaved_changes = true;
         self.signed_verbatim = false;
         self.has_signed_base = false;
@@ -154,6 +173,8 @@ impl PdfDocState {
 
     pub(crate) fn replace_signed_file(&mut self, file: PdfFile) {
         self.edit = Edit::new(&file);
+        self.locked_source = None;
+        self.layer_state = None;
         self.unsaved_changes = true;
         self.signed_verbatim = true;
         self.has_signed_base = true;
@@ -344,7 +365,7 @@ impl JsPdfPage {
 #[derive(Debug, Clone)]
 pub(crate) struct JsPdfGraftMap {
     dst: SharedPdfDoc,
-    grafts: Rc<RefCell<Option<Graft>>>,
+    grafts: Rc<RefCell<HashMap<usize, Graft>>>,
 }
 
 /// Registers all document and PDF classes on `runtime`.
@@ -402,12 +423,29 @@ fn open_pdf_from_args(
     {
         return Ok(PdfDocState::new(PdfFile::empty(), Rc::clone(state)));
     }
-    let doc = open_document_from_args(scope, args, state)?;
-    let file = doc
-        .pdf_file()
-        .cloned()
-        .ok_or_else(|| ScriptError::error("document is not a PDF (or requires a password)"))?;
-    Ok(PdfDocState::new(file, Rc::clone(state)))
+    let first = arg(args, 0);
+    let raw_bytes: Arc<[u8]> = if let Value::Object(obj) = first
+        && let Some(buf) = scope.host_value::<JsBuffer>(obj)
+    {
+        Arc::from(buf.bytes())
+    } else {
+        let path = val_to_string(scope, first)?;
+        Arc::from(state.borrow().read_file(&path)?)
+    };
+    let limits = state.borrow().limits;
+    match PdfFile::open(
+        Arc::clone(&raw_bytes),
+        &PdfOpenOptions {
+            limits,
+            ..PdfOpenOptions::default()
+        },
+    ) {
+        Ok(file) => Ok(PdfDocState::new(file, Rc::clone(state))),
+        Err(SyntaxError::PasswordRequired) => {
+            Ok(PdfDocState::new_locked(raw_bytes, Rc::clone(state)))
+        }
+        Err(err) => Err(ScriptError::error(err.to_string())),
+    }
 }
 
 fn metadata_key_from_name(name: &str) -> Option<MetadataKey> {
@@ -1048,15 +1086,72 @@ fn register_pdf_document(
                 index: idx,
             })?))
         })
-        .method("needsPassword", 0, |_, _, _| Ok(Value::Bool(false)))
-        .method("authenticatePassword", 1, |_, _, _| Ok(Value::Bool(true)))
+        .method("needsPassword", 0, |this, _, _| {
+            Ok(Value::Bool(this.0.borrow().locked_source.is_some()))
+        })
+        .method("authenticatePassword", 1, |this, scope, args| {
+            let pw = val_to_string(scope, arg(args, 0))?;
+            let mut guard = this.0.borrow_mut();
+            let limits = guard.file_state.borrow().limits;
+            if let Some(bytes) = guard.locked_source.clone() {
+                match PdfFile::open(
+                    bytes,
+                    &PdfOpenOptions {
+                        password: Some(pw),
+                        limits,
+                        ..PdfOpenOptions::default()
+                    },
+                ) {
+                    Ok(file) => {
+                        guard.edit = Edit::new(&file);
+                        guard.locked_source = None;
+                        guard.layer_state = None;
+                        return Ok(Value::Bool(true));
+                    }
+                    Err(SyntaxError::WrongPassword | SyntaxError::PasswordRequired) => {
+                        return Ok(Value::Bool(false));
+                    }
+                    Err(err) => return Err(ScriptError::error(err.to_string())),
+                }
+            }
+            if guard.edit.file().access().is_none() {
+                return Ok(Value::Bool(true));
+            }
+            let src = Arc::clone(guard.edit.file().source());
+            match PdfFile::open(
+                src,
+                &PdfOpenOptions {
+                    password: Some(pw),
+                    limits,
+                    ..PdfOpenOptions::default()
+                },
+            ) {
+                Ok(file) => {
+                    guard.edit = Edit::new(&file);
+                    guard.layer_state = None;
+                    Ok(Value::Bool(true))
+                }
+                Err(SyntaxError::WrongPassword | SyntaxError::PasswordRequired) => {
+                    Ok(Value::Bool(false))
+                }
+                Err(err) => Err(ScriptError::error(err.to_string())),
+            }
+        })
         .method("hasPermission", 1, |this, scope, args| {
             let key = val_to_string(scope, arg(args, 0))?;
-            let perms = this.0.borrow().snapshot_doc().permissions();
+            let guard = this.0.borrow();
+            let perms = if guard.locked_source.is_some() {
+                Permissions::NONE
+            } else {
+                guard.snapshot_doc().permissions()
+            };
             Ok(Value::Bool(check_pdf_permission(perms, &key)))
         })
         .method("isEncrypted", 0, |this, _, _| {
-            Ok(Value::Bool(this.0.borrow().edit.file().access().is_some()))
+            let guard = this.0.borrow();
+            Ok(Value::Bool(
+                guard.locked_source.is_some() || guard.edit.file().access().is_some(),
+            ))
         })
         .method("wasRepaired", 0, |this, _, _| {
             Ok(Value::Bool(this.0.borrow().edit.file().was_repaired()))
@@ -1464,6 +1559,19 @@ fn register_pdf_document(
                 at_raw as usize
             };
             let page_val = arg(args, 1);
+            let existing_id = match page_val {
+                Value::Object(obj) => {
+                    scope
+                        .host_value::<JsPdfObject>(obj)
+                        .and_then(|pdf_obj| match &pdf_obj.0 {
+                            PdfObjectBacking::Indirect { doc, id } if Rc::ptr_eq(doc, &this.0) => {
+                                Some(*id)
+                            }
+                            _ => None,
+                        })
+                }
+                _ => None,
+            };
             let mut page_dict = match page_val {
                 Value::Object(obj) => {
                     if let Some(pdf_obj) = scope.host_value::<JsPdfObject>(obj) {
@@ -1492,10 +1600,58 @@ fn register_pdf_document(
                 );
             }
             let mut guard = this.0.borrow_mut();
-            guard
-                .edit
-                .insert_page(at, page_dict)
-                .map_err(|err| ScriptError::error(err.to_string()))?;
+            if let Some(target_id) = existing_id {
+                // Attach the caller's existing indirect page object into `/Pages /Kids` instead
+                // of allocating a second duplicate orphan object.
+                let temp_id = guard
+                    .edit
+                    .insert_page(at, page_dict)
+                    .map_err(|err| ScriptError::error(err.to_string()))?;
+                if temp_id != target_id
+                    && let Some(inserted_dict) =
+                        guard.edit.file().object(temp_id).as_dict().cloned()
+                {
+                    let parent_ref = inserted_dict
+                        .get("Parent")
+                        .and_then(PdfObject::as_reference);
+                    guard.edit.set(target_id, inserted_dict);
+                    if let Some(parent_id) = parent_ref {
+                        let resolved_kids =
+                            guard.edit.file().object(parent_id).as_dict().and_then(|p| {
+                                guard
+                                    .edit
+                                    .file()
+                                    .get(p, "Kids")
+                                    .as_array()
+                                    .map(<[PdfObject]>::to_vec)
+                            });
+                        if let Some(kids) = resolved_kids {
+                            let updated_kids: Vec<PdfObject> = kids
+                                .into_iter()
+                                .map(|kid| {
+                                    if kid.as_reference() == Some(temp_id) {
+                                        PdfObject::Reference(target_id)
+                                    } else {
+                                        kid
+                                    }
+                                })
+                                .collect();
+                            guard
+                                .edit
+                                .update_dict(parent_id, |parent_dict| {
+                                    parent_dict.set("Kids", updated_kids);
+                                })
+                                .map_err(|err| ScriptError::error(err.to_string()))?;
+                        }
+                    }
+                    guard.edit.delete(temp_id);
+                }
+            } else {
+                guard
+                    .edit
+                    .insert_page(at, page_dict)
+                    .map_err(|err| ScriptError::error(err.to_string()))?;
+            }
             guard.mark_modified();
             Ok(Value::Undefined)
         })
@@ -1637,7 +1793,7 @@ fn register_pdf_document(
                 name
             };
             let encoding = if wmode_vert {
-                "UniUTF8-UTF16-V"
+                "Identity-V"
             } else {
                 "Identity-H"
             };
@@ -1711,7 +1867,7 @@ fn register_pdf_document(
         .method("newGraftMap", 0, |this, scope, _| {
             Ok(Value::Object(scope.create(JsPdfGraftMap {
                 dst: Rc::clone(&this.0),
-                grafts: Rc::new(RefCell::new(None)),
+                grafts: Rc::new(RefCell::new(HashMap::new())),
             })?))
         })
         .method("graftObject", 1, |this, scope, args| {
@@ -1907,6 +2063,7 @@ fn register_pdf_document(
             });
             if let Some(file) = prev {
                 guard.edit = Edit::new(&file);
+                guard.layer_state = None;
                 guard.mark_modified();
                 Ok(Value::Bool(true))
             } else {
@@ -1925,6 +2082,7 @@ fn register_pdf_document(
             });
             if let Some(file) = next {
                 guard.edit = Edit::new(&file);
+                guard.layer_state = None;
                 guard.mark_modified();
                 Ok(Value::Bool(true))
             } else {
@@ -3662,7 +3820,7 @@ fn walk_resources_for_flag(
             };
             let subtype = file.get(xdict, "Subtype");
             if check_transparency && subtype.as_name().is_some_and(|n| *n == "Image") {
-                if !file.get(xdict, "SMask").is_null() || !file.get(xdict, "Mask").is_null() {
+                if !file.get(xdict, "SMask").is_null() {
                     return true;
                 }
             } else if subtype.as_name().is_some_and(|n| *n == "Form") {
@@ -3720,17 +3878,34 @@ fn walk_annots_for_flag(
         let Some(adict) = annot_resolved.as_dict() else {
             continue;
         };
-        if check_transparency
-            && (file
+        if check_transparency {
+            if file
                 .get(adict, "CA")
                 .as_f64()
                 .is_some_and(|v| v < 1.0 - 1e-6)
                 || file
                     .get(adict, "ca")
                     .as_f64()
-                    .is_some_and(|v| v < 1.0 - 1e-6))
-        {
-            return true;
+                    .is_some_and(|v| v < 1.0 - 1e-6)
+            {
+                return true;
+            }
+            let bm = file.get(adict, "BM");
+            if let Some(name) = bm.as_name()
+                && *name != "Normal"
+                && *name != "Compatible"
+            {
+                return true;
+            }
+            if let Some(arr) = bm.as_array()
+                && arr.iter().any(|item| {
+                    file.resolve(item)
+                        .as_name()
+                        .is_some_and(|n| *n != "Normal" && *n != "Compatible")
+                })
+            {
+                return true;
+            }
         }
         let ap_obj = file.get(adict, "AP");
         let Some(ap_dict) = ap_obj.as_dict() else {
@@ -3776,10 +3951,11 @@ fn page_has_transparency(
     }
     let usage = page_usage(loader, index, &CancelToken::new())
         .map_err(|err| ScriptError::error(err.to_string()))?;
-    if usage.images.iter().any(|img| {
-        !file.get(&img.stream.dict, "SMask").is_null()
-            || !file.get(&img.stream.dict, "Mask").is_null()
-    }) {
+    if usage
+        .images
+        .iter()
+        .any(|img| !file.get(&img.stream.dict, "SMask").is_null())
+    {
         return Ok(true);
     }
     let mut visited = HashSet::new();
@@ -4370,9 +4546,12 @@ fn register_pdf_graft_map(runtime: &mut Runtime) -> Result<(), ScriptError> {
             let Some(src_doc) = pdf_obj.doc_ref() else {
                 return Ok(Value::Object(scope.create((*pdf_obj).clone())?));
             };
+            let src_key = Rc::as_ptr(&src_doc) as usize;
             let src_file = src_doc.borrow().edit.file().clone();
-            let mut slot = this.grafts.borrow_mut();
-            let graft = slot.get_or_insert_with(|| Graft::new(&src_file));
+            let mut grafts = this.grafts.borrow_mut();
+            let graft = grafts
+                .entry(src_key)
+                .or_insert_with(|| Graft::new(&src_file));
             let entry = pdf_obj.as_entry_value();
             let mut guard = this.dst.borrow_mut();
             let copied = graft.object(&mut guard.edit, &entry);
@@ -4396,9 +4575,12 @@ fn register_pdf_graft_map(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 .host_value::<JsPdfDocument>(src_obj)
                 .ok_or_else(|| ScriptError::type_error("second argument must be a PDFDocument"))?;
             let from = val_to_usize(scope, arg(args, 2), 0)?;
+            let src_key = Rc::as_ptr(&src_doc.0) as usize;
             let src_file = src_doc.0.borrow().edit.file().clone();
-            let mut slot = this.grafts.borrow_mut();
-            let graft = slot.get_or_insert_with(|| Graft::new(&src_file));
+            let mut grafts = this.grafts.borrow_mut();
+            let graft = grafts
+                .entry(src_key)
+                .or_insert_with(|| Graft::new(&src_file));
             let mut guard = this.dst.borrow_mut();
             let count = guard.edit.file().page_count();
             let at = if to < 0 || (to as usize) > count {

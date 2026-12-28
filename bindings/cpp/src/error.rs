@@ -410,7 +410,8 @@ pub(crate) fn string_to_c(s: String) -> *mut c_char {
     }
 }
 
-/// Converts a const pointer into a shared reference, returning `NullPointer` when `NULL`.
+/// Converts a const pointer into a shared reference, returning `NullPointer` when `NULL` or
+/// `InvalidArgument` when misaligned.
 ///
 /// # Safety
 ///
@@ -419,11 +420,17 @@ pub(crate) unsafe fn require_ref<'a, T>(ptr: *const T, param: &str) -> Result<&'
     if ptr.is_null() {
         return Err(FfiError::null_ptr(param));
     }
-    // SAFETY: caller guarantees `ptr` is valid and properly aligned when non-null.
+    if !ptr.is_aligned() {
+        return Err(FfiError::invalid_arg(format!(
+            "unaligned pointer argument: {param}"
+        )));
+    }
+    // SAFETY: caller guarantees `ptr` is valid and initialized when non-null; alignment checked above.
     Ok(unsafe { &*ptr })
 }
 
-/// Converts a mut pointer into a unique reference, returning `NullPointer` when `NULL`.
+/// Converts a mut pointer into a unique reference, returning `NullPointer` when `NULL` or
+/// `InvalidArgument` when misaligned.
 ///
 /// # Safety
 ///
@@ -432,8 +439,54 @@ pub(crate) unsafe fn require_mut<'a, T>(ptr: *mut T, param: &str) -> Result<&'a 
     if ptr.is_null() {
         return Err(FfiError::null_ptr(param));
     }
-    // SAFETY: caller guarantees `ptr` is valid, aligned, and uniquely owned when non-null.
+    if !ptr.is_aligned() {
+        return Err(FfiError::invalid_arg(format!(
+            "unaligned pointer argument: {param}"
+        )));
+    }
+    // SAFETY: caller guarantees `ptr` is valid and uniquely owned when non-null; alignment checked above.
     Ok(unsafe { &mut *ptr })
+}
+
+/// Safely constructs a borrowed slice from a raw FFI pointer and element count.
+///
+/// Validates non-nullness when `len > 0`, pointer alignment (`ptr.is_aligned()`), and checked
+/// byte-length bounds (`len * size_of::<T>() <= isize::MAX as usize`), returning
+/// `RupdfErrorCode::InvalidArgument` on alignment or length violations.
+///
+/// # Safety
+///
+/// When `len > 0`, `ptr` must point to `len` initialized contiguous elements of `T` alive for
+/// lifetime `'a`.
+pub(crate) unsafe fn raw_slice<'a, T>(
+    ptr: *const T,
+    len: usize,
+    param: &str,
+) -> Result<&'a [T], FfiError> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(FfiError::null_ptr(param));
+    }
+    if !ptr.is_aligned() {
+        return Err(FfiError::invalid_arg(format!(
+            "unaligned pointer argument: {param}"
+        )));
+    }
+    let Some(byte_len) = len.checked_mul(std::mem::size_of::<T>()) else {
+        return Err(FfiError::invalid_arg(format!(
+            "slice length overflow for argument: {param}"
+        )));
+    };
+    if byte_len > isize::MAX as usize {
+        return Err(FfiError::invalid_arg(format!(
+            "slice length exceeds isize::MAX for argument: {param}"
+        )));
+    }
+    // SAFETY: `len > 0`, `ptr` is non-null and aligned, total byte size <= `isize::MAX`, and
+    // caller guarantees `ptr` points to `len` initialized readable elements of `T`.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
 /// Frees an opaque boxed handle previously created via `Box::into_raw`.

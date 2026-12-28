@@ -50,6 +50,8 @@ pub enum XfaFieldKind {
     CheckButton,
     /// Drop-down or list selection (`<choiceList>`).
     ChoiceList,
+    /// Mutually exclusive radio button group (`<exclGroup>`).
+    RadioGroup,
     /// Digital or hand-drawn signature field (`<signature>`).
     Signature,
     /// Structural container grouping child fields (`<subform>`).
@@ -154,6 +156,7 @@ impl XfaDocument {
                 collect_node(child, "", 0, &mut field_count, &mut title, &mut fields)?;
             }
         }
+        disambiguate_sibling_paths(&mut fields, "");
 
         let mut extra_data = BTreeMap::new();
         if let Some(ds_bytes) = datasets_xml {
@@ -249,10 +252,7 @@ impl XfaDocument {
         for field in &self.fields {
             write_dataset_node(field, &mut out);
         }
-        for (key, value) in &self.extra_data {
-            let tag = sanitize_xml_name(key.rsplit('.').next().unwrap_or(key));
-            let _ = write!(out, "<{tag}>{}</{tag}>", escape_text(value));
-        }
+        write_extra_data_tree(&self.extra_data, &mut out);
         out.push_str("</xfa:data></xfa:datasets>");
         out
     }
@@ -301,7 +301,14 @@ fn collect_node(
         return Err(ReflowError::LimitExceeded("XFA nesting depth"));
     }
     match node.local_name() {
-        "subform" | "subformSet" | "area" | "exclGroup" => {
+        "area" => {
+            // `<area>` is a transparent positional layout container in XFA 3.3; flatten children
+            // into the enclosing scope without introducing a data-binding path segment.
+            for child in node.elements() {
+                collect_node(child, parent_path, depth + 1, field_count, title, out)?;
+            }
+        }
+        "subform" | "subformSet" => {
             *field_count += 1;
             if *field_count > MAX_XFA_FIELDS {
                 return Err(ReflowError::LimitExceeded("XFA field count"));
@@ -336,6 +343,59 @@ fn collect_node(
                 width_pt: node.attr("w").and_then(parse_xfa_length),
                 height_pt: node.attr("h").and_then(parse_xfa_length),
                 children,
+            });
+        }
+        "exclGroup" => {
+            *field_count += 1;
+            if *field_count > MAX_XFA_FIELDS {
+                return Err(ReflowError::LimitExceeded("XFA field count"));
+            }
+            let name = node
+                .attr("name")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("exclGroup")
+                .to_owned();
+            let path = join_path(parent_path, &name);
+            let caption = extract_caption(node);
+            let mut choices = Vec::new();
+            let mut default_value = extract_value(node);
+            for child in node.elements().filter(|e| e.local_name() == "field") {
+                let item_choices = extract_choices(child);
+                let opt_val = item_choices.first().cloned().or_else(|| {
+                    child
+                        .attr("name")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                });
+                if let Some(opt) = opt_val {
+                    if default_value.is_none()
+                        && let Some(child_val) = extract_value(child)
+                        && child_val == opt
+                    {
+                        default_value = Some(child_val);
+                    }
+                    choices.push(opt);
+                }
+            }
+            let required = node
+                .child("validate")
+                .and_then(|v| v.attr("nullTest"))
+                .is_some_and(|nt| nt.eq_ignore_ascii_case("error"));
+            out.push(XfaField {
+                name,
+                path,
+                kind: XfaFieldKind::RadioGroup,
+                caption,
+                value: default_value.clone(),
+                default_value,
+                choices,
+                read_only: is_read_only(node),
+                required,
+                width_pt: node.attr("w").and_then(parse_xfa_length),
+                height_pt: node.attr("h").and_then(parse_xfa_length),
+                children: Vec::new(),
             });
         }
         "field" => {
@@ -386,6 +446,27 @@ fn collect_node(
         _ => {}
     }
     Ok(())
+}
+
+fn disambiguate_sibling_paths(fields: &mut [XfaField], parent_path: &str) {
+    let mut totals: BTreeMap<String, usize> = BTreeMap::new();
+    for field in fields.iter() {
+        *totals.entry(field.name.clone()).or_insert(0) += 1;
+    }
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for field in fields.iter_mut() {
+        let total = totals.get(&field.name).copied().unwrap_or(1);
+        let segment = if total > 1 {
+            let idx = seen.entry(field.name.clone()).or_insert(0);
+            let seg = format!("{}[{}]", field.name, *idx);
+            *idx += 1;
+            seg
+        } else {
+            field.name.clone()
+        };
+        field.path = join_path(parent_path, &segment);
+        disambiguate_sibling_paths(&mut field.children, &field.path);
+    }
 }
 
 fn join_path(parent: &str, name: &str) -> String {
@@ -449,12 +530,9 @@ fn extract_value(node: Node<'_>) -> Option<String> {
 }
 
 fn extract_choices(node: Node<'_>) -> Vec<String> {
-    let mut choices = Vec::new();
+    let mut display_choices = Vec::new();
+    let mut save_choices = Vec::new();
     for items in node.elements().filter(|e| e.local_name() == "items") {
-        // Prefer display items (`save` not "1") when multiple `<items>` blocks exist, or take first.
-        if items.attr("save") == Some("1") && !choices.is_empty() {
-            continue;
-        }
         let mut batch = Vec::new();
         for entry in items.elements() {
             let text = entry.text();
@@ -463,11 +541,22 @@ fn extract_choices(node: Node<'_>) -> Vec<String> {
                 batch.push(trimmed.to_owned());
             }
         }
-        if !batch.is_empty() && choices.is_empty() {
-            choices = batch;
+        if batch.is_empty() {
+            continue;
+        }
+        if items.attr("save") == Some("1") {
+            if save_choices.is_empty() {
+                save_choices = batch;
+            }
+        } else if display_choices.is_empty() {
+            display_choices = batch;
         }
     }
-    choices
+    if !display_choices.is_empty() {
+        display_choices
+    } else {
+        save_choices
+    }
 }
 
 fn is_read_only(node: Node<'_>) -> bool {
@@ -508,14 +597,12 @@ fn parse_datasets(bytes: &[u8]) -> BTreeMap<String, String> {
         .find("data")
         .or_else(|| (root.local_name() == "data").then_some(root))
         .unwrap_or(root);
-    for child in data_root.elements() {
-        collect_dataset_leaves(child, "", 0, &mut map);
-    }
+    collect_dataset_children(data_root, "", 0, &mut map);
     map
 }
 
-fn collect_dataset_leaves(
-    node: Node<'_>,
+fn collect_dataset_children(
+    parent: Node<'_>,
     prefix: &str,
     depth: usize,
     out: &mut BTreeMap<String, String>,
@@ -523,15 +610,30 @@ fn collect_dataset_leaves(
     if depth >= MAX_XFA_DEPTH {
         return;
     }
-    let path = join_path(prefix, node.local_name());
-    let mut has_child_elem = false;
-    for child in node.elements() {
-        has_child_elem = true;
-        collect_dataset_leaves(child, &path, depth + 1, out);
+    let children: Vec<Node<'_>> = parent.elements().collect();
+    let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+    for &child in &children {
+        *totals.entry(child.local_name()).or_insert(0) += 1;
     }
-    if !has_child_elem {
-        let text = node.text();
-        out.insert(path, text.trim().to_owned());
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for child in children {
+        let name = child.local_name();
+        let total = totals.get(name).copied().unwrap_or(1);
+        let segment = if total > 1 {
+            let idx = seen.entry(name).or_insert(0);
+            let seg = format!("{name}[{}]", *idx);
+            *idx += 1;
+            seg
+        } else {
+            name.to_owned()
+        };
+        let path = join_path(prefix, &segment);
+        if child.elements().next().is_some() {
+            collect_dataset_children(child, &path, depth + 1, out);
+        } else {
+            let text = child.text();
+            out.insert(path, text.trim().to_owned());
+        }
     }
 }
 
@@ -662,6 +764,71 @@ fn write_dataset_node(field: &XfaField, out: &mut String) {
     }
 }
 
+#[derive(Default)]
+struct ExtraXmlNode<'a> {
+    value: Option<&'a str>,
+    children: Vec<(String, Self)>,
+}
+
+impl<'a> ExtraXmlNode<'a> {
+    fn insert(&mut self, segments: &[&str], value: &'a str) {
+        let Some((&first, rest)) = segments.split_first() else {
+            self.value = Some(value);
+            return;
+        };
+        let child = if let Some(idx) = self.children.iter().position(|(k, _)| k == first) {
+            &mut self.children[idx].1
+        } else {
+            self.children.push((first.to_owned(), Self::default()));
+            let last = self.children.len() - 1;
+            &mut self.children[last].1
+        };
+        child.insert(rest, value);
+    }
+
+    fn write_xml(&self, out: &mut String) {
+        for (segment, child) in &self.children {
+            let tag = sanitize_xml_name(strip_index_suffix(segment));
+            let _ = write!(out, "<{tag}>");
+            if child.children.is_empty() {
+                if let Some(val) = child.value {
+                    out.push_str(&escape_text(val));
+                }
+            } else {
+                child.write_xml(out);
+            }
+            let _ = write!(out, "</{tag}>");
+        }
+    }
+}
+
+fn strip_index_suffix(segment: &str) -> &str {
+    if let Some(open) = segment.rfind('[')
+        && segment.ends_with(']')
+        && open + 1 < segment.len() - 1
+        && segment[open + 1..segment.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        return &segment[..open];
+    }
+    segment
+}
+
+fn write_extra_data_tree(extra: &BTreeMap<String, String>, out: &mut String) {
+    if extra.is_empty() {
+        return;
+    }
+    let mut root = ExtraXmlNode::default();
+    for (key, value) in extra {
+        let segments: Vec<&str> = key.split('.').filter(|s| !s.is_empty()).collect();
+        if !segments.is_empty() {
+            root.insert(&segments, value.as_str());
+        }
+    }
+    root.write_xml(out);
+}
+
 fn sanitize_xml_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len().max(1));
     for (idx, ch) in name.chars().enumerate() {
@@ -707,10 +874,14 @@ fn render_field_html(field: &XfaField, out: &mut String) {
 
     match field.kind {
         XfaFieldKind::CheckButton => {
-            let checked = matches!(
-                val.to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            );
+            let checked = if let Some(on_val) = field.choices.first() {
+                !val.is_empty() && val == on_val
+            } else {
+                matches!(
+                    val.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            };
             let mark = if checked { "[x]" } else { "[ ]" };
             let _ = write!(
                 out,
@@ -743,6 +914,29 @@ fn render_field_html(field: &XfaField, out: &mut String) {
                     out,
                     "<div class=\"xfa-choices\">Options: {}</div>",
                     options.join(", ")
+                );
+            }
+        }
+        XfaFieldKind::RadioGroup => {
+            write_caption(out, label, field.required);
+            let _ = write!(
+                out,
+                "<span class=\"xfa-value{ro_class}\">{}</span>",
+                escape_text(val)
+            );
+            if !field.choices.is_empty() {
+                let options: Vec<String> = field
+                    .choices
+                    .iter()
+                    .map(|c| {
+                        let mark = if c == val { "(x)" } else { "( )" };
+                        format!("{mark} {}", escape_text(c))
+                    })
+                    .collect();
+                let _ = write!(
+                    out,
+                    "<div class=\"xfa-choices\">{}</div>",
+                    options.join(" ")
                 );
             }
         }
@@ -901,5 +1095,95 @@ mod tests {
             .display_list(0, &PageOptions::default())
             .expect("first page renders");
         assert!(!list.is_empty());
+    }
+
+    #[test]
+    fn xfa_handles_area_excl_group_items_precedence_checkbutton_and_nested_extra_data() {
+        let tpl = br#"<?xml version="1.0" encoding="UTF-8"?>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+  <subform name="form1">
+    <area name="layoutBox">
+      <field name="agree">
+        <caption><value><text>Agree</text></value></caption>
+        <ui><checkButton/></ui>
+        <items><text>X</text><text>0</text></items>
+      </field>
+      <field name="tier">
+        <ui><choiceList/></ui>
+        <items save="1"><text>S1</text><text>S2</text></items>
+        <items><text>Standard</text><text>Priority</text></items>
+      </field>
+      <exclGroup name="payment">
+        <caption><value><text>Payment</text></value></caption>
+        <field name="optCard"><items><text>CARD</text></items></field>
+        <field name="optWire"><items><text>WIRE</text></items></field>
+      </exclGroup>
+    </area>
+    <subform name="row"><field name="item"><ui><textEdit/></ui></field></subform>
+    <subform name="row"><field name="item"><ui><textEdit/></ui></field></subform>
+  </subform>
+</template>"#;
+
+        let ds = br#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+  <xfa:data>
+    <form1>
+      <agree>X</agree>
+      <tier>Priority</tier>
+      <payment>CARD</payment>
+      <row><item>Alpha</item></row>
+      <row><item>Beta</item></row>
+    </form1>
+    <meta>
+      <audit><user>Alice</user><tag>t1</tag><tag>t2</tag></audit>
+    </meta>
+  </xfa:data>
+</xfa:datasets>"#;
+
+        let mut doc = XfaDocument::from_packets(tpl, Some(ds)).expect("parses XFA");
+        // `<area>` is transparent: `agree` sits directly at `form1.agree`.
+        assert_eq!(doc.value("form1.agree"), Some("X"));
+        // Display `<items>` wins even when `<items save="1">` appears first.
+        assert_eq!(
+            doc.field("form1.tier").expect("tier").choices,
+            ["Standard", "Priority"]
+        );
+        // `<exclGroup>` is editable `RadioGroup`.
+        let pay = doc.field("form1.payment").expect("payment");
+        assert_eq!(pay.kind, XfaFieldKind::RadioGroup);
+        assert_eq!(pay.choices, ["CARD", "WIRE"]);
+        assert_eq!(pay.value.as_deref(), Some("CARD"));
+        doc.set_value("form1.payment", "WIRE")
+            .expect("RadioGroup is editable");
+        assert_eq!(doc.value("form1.payment"), Some("WIRE"));
+
+        // Repeated siblings preserved without overwriting.
+        assert_eq!(doc.value("form1.row[0].item"), Some("Alpha"));
+        assert_eq!(doc.value("form1.row[1].item"), Some("Beta"));
+
+        // CheckButton matches custom `choices.first()` ("X").
+        let html = doc.to_html();
+        assert!(
+            html.contains("[x]"),
+            "custom CheckButton on-value 'X': {html}"
+        );
+        assert!(html.contains("(x) WIRE"), "selected radio option: {html}");
+
+        // Exported XML omits `<layoutBox>` and preserves nested `<meta><audit>...` + repeated tags.
+        let exported = doc.export_datasets_xml();
+        assert!(
+            !exported.contains("layoutBox"),
+            "area wrapper leaked: {exported}"
+        );
+        assert!(
+            exported.contains(
+                "<meta><audit><tag>t1</tag><tag>t2</tag><user>Alice</user></audit></meta>"
+            ),
+            "nested extra_data lost hierarchy: {exported}"
+        );
+        let roundtrip =
+            XfaDocument::from_packets(tpl, Some(exported.as_bytes())).expect("round-trip XFA");
+        assert_eq!(roundtrip.value("form1.payment"), Some("WIRE"));
+        assert_eq!(roundtrip.value("form1.row[0].item"), Some("Alpha"));
+        assert_eq!(roundtrip.value("form1.row[1].item"), Some("Beta"));
     }
 }

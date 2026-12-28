@@ -715,11 +715,11 @@ fn try_assemble_and_decode(
     }
 
     // Score every variant with matching column count by how many distinct rows match its RAP schedule.
-    let mut candidates: Vec<(usize, usize, MicroVariant)> = Vec::new();
+    let mut candidates: Vec<(usize, usize, usize, MicroVariant)> = Vec::new();
     for ver in MICRO_VARIANTS.into_iter().filter(|v| v.cols == cols) {
         let mut seen_rows = vec![false; ver.rows];
         let mut matched_hits = 0_usize;
-        let mut mismatch = false;
+        let mut mismatched_hits = 0_usize;
         for hit in &col_hits {
             let mut found_row = None;
             for r in 0..ver.rows {
@@ -733,26 +733,25 @@ fn try_assemble_and_decode(
                 seen_rows[r] = true;
                 matched_hits += 1;
             } else {
-                mismatch = true;
-                break;
+                mismatched_hits += 1;
             }
-        }
-        if mismatch {
-            continue;
         }
         let distinct_rows = seen_rows.iter().filter(|&&b| b).count();
         // Need enough rows for GF(929) RS error correction to recover any missed rows.
-        let missing_cw = (ver.rows - distinct_rows) * ver.cols;
+        let missing_rows = ver.rows.saturating_sub(distinct_rows);
+        let missing_cw = missing_rows * ver.cols;
         if missing_cw * 2 <= ver.ec_cw && matched_hits >= 2 {
-            candidates.push((distinct_rows, ver.rows.saturating_sub(distinct_rows), ver));
+            candidates.push((missing_rows, mismatched_hits, distinct_rows, ver));
         }
     }
 
-    // Prefer variants with 0 missing rows first, then more distinct rows matched.
-    candidates.sort_by_key(|&(distinct, missing, ver)| (missing, Reverse(distinct), ver.rows));
+    // Prefer variants with fewest missing rows, then fewest mismatched hits, then most distinct rows.
+    candidates.sort_by_key(|&(missing, mismatched, distinct, ver)| {
+        (missing, mismatched, Reverse(distinct), ver.rows)
+    });
 
     let gf = Gf929::new();
-    for (_, _, ver) in candidates {
+    for (_, _, _, ver) in candidates {
         let mut row_votes: Vec<Vec<[u16; 4]>> = vec![Vec::new(); ver.rows];
         let mut x0 = f32::INFINITY;
         let mut x1 = f32::NEG_INFINITY;
@@ -977,5 +976,44 @@ mod tests {
                 .fold(0_u16, |acc, &c| Gf929::add(Gf929::mul(acc, root), c));
             assert_eq!(eval, 0, "G(3^{i}) must be 0 mod 929");
         }
+    }
+
+    #[test]
+    fn micro_pdf417_recovers_with_corrupted_scanline_rap() {
+        let enc = EncodeOptions {
+            pdf417_columns: Some(1),
+            ..EncodeOptions::default()
+        };
+        let msg = "MicroPDF-1Col-RAP";
+        let sym = encode_barcode(BarcodeFormat::MicroPdf417, msg, &enc).expect("encode");
+        let pm = sym.to_pixmap(4).expect("pixmap");
+        let gray = crate::image::GrayImage::from_pixmap(&pm, &rupdf_core::Limits::default())
+            .expect("gray");
+        let mut bm = BitMatrix::new(gray.width, gray.height);
+        for y in 0..gray.height {
+            for x in 0..gray.width {
+                if gray.data[(y * gray.width + x) as usize] < 128 {
+                    bm.set(x, y, true);
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        for y in 0..bm.height {
+            let runs = extract_runs(&bm, y);
+            if runs.len() >= 21 {
+                hits.extend(scan_micro_row_dir(&runs, y as f32));
+            }
+        }
+        assert!(hits.len() >= 11, "expected scanline hits across rows");
+
+        // Inject one corrupted scanline RAP tuple that matches no row in any 1-column variant.
+        let mut corrupted = hits[0].clone();
+        corrupted.l_rap = 52;
+        corrupted.r_rap = 52;
+        hits.push(corrupted);
+
+        let decoded = try_assemble_and_decode(&hits, 1, false, bm.width, bm.height)
+            .expect("single corrupted scanline RAP must not abort decoding");
+        assert_eq!(decoded.text, msg);
     }
 }

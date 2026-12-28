@@ -17,7 +17,7 @@ use rupdf_ocr::{
 use crate::document::{RupdfDisplayList, RupdfPage};
 use crate::error::{
     FfiError, RupdfError, cstr_to_str, ffi_catch, ffi_try_ptr, ffi_try_string, free_box,
-    opt_cstr_to_str, require_ref,
+    opt_cstr_to_str, raw_slice, require_ref,
 };
 use crate::pixmap::RupdfPixmap;
 use crate::{RupdfQuad, RupdfRect};
@@ -389,10 +389,8 @@ pub unsafe extern "C" fn rupdf_ocr_engine_new_ocrs_from_bytes(
                     "recognition_data must be non-null and non-empty",
                 ));
             }
-            // SAFETY: caller guarantees valid slices of `detection_len` and `recognition_len` bytes.
-            let det = std::slice::from_raw_parts(detection_data, detection_len).to_vec();
-            // SAFETY: caller guarantees valid slice of `recognition_len` bytes.
-            let rec = std::slice::from_raw_parts(recognition_data, recognition_len).to_vec();
+            let det = raw_slice(detection_data, detection_len, "detection_data")?.to_vec();
+            let rec = raw_slice(recognition_data, recognition_len, "recognition_data")?.to_vec();
             let engine = OcrsEngine::from_bytes(det, rec)?;
             Ok(RupdfOcrEngine {
                 inner: Arc::new(engine),

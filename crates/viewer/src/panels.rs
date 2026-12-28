@@ -327,6 +327,27 @@ impl OutlinePanel {
         self.rebuild_rows();
     }
 
+    /// Explicitly expands (`expand == true`) or collapses (`expand == false`) row `index` when it
+    /// has children, returning `true` if the visible tree changed.
+    pub fn set_row_expanded(&mut self, index: usize, expand: bool) -> bool {
+        let Some(row) = self.rows.get(index) else {
+            return false;
+        };
+        if !row.has_children {
+            return false;
+        }
+        let path = row.path.clone();
+        let changed = if expand {
+            self.expanded.insert(path)
+        } else {
+            self.expanded.remove(&path)
+        };
+        if changed {
+            self.rebuild_rows();
+        }
+        changed
+    }
+
     /// Returns the [`LinkTarget`] of the currently selected row, if any.
     #[must_use]
     pub fn selected_target(&self) -> Option<&LinkTarget> {

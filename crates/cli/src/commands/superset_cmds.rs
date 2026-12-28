@@ -99,12 +99,12 @@ pub(crate) fn run_compare(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> 
     if let Some(pw) = left_pw {
         left_open = left_open.with_password(pw);
     }
-    left_open = apply_parsed_resource_dirs(left_open, &parsed)?;
+    left_open = apply_parsed_resource_dirs(left_open, io, &parsed)?;
     let mut right_open = OpenOptions::default();
     if let Some(pw) = right_pw {
         right_open = right_open.with_password(pw);
     }
-    right_open = apply_parsed_resource_dirs(right_open, &parsed)?;
+    right_open = apply_parsed_resource_dirs(right_open, io, &parsed)?;
 
     let left = Document::open_with(left_path, &left_open)?;
     let right = Document::open_with(right_path, &right_open)?;
@@ -412,7 +412,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
-    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
+    open_opts = apply_parsed_resource_dirs(open_opts, io, &parsed)?;
     let mut doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
         return Err(CliError::runtime(format!(

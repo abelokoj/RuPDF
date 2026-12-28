@@ -21,6 +21,7 @@ pub mod script;
 
 use std::env;
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 pub use error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
@@ -64,21 +65,29 @@ pub fn run_cli(args: &[String]) -> u8 {
 /// Runs the `rupdf` CLI against caller-provided stdout/stderr streams and returns the exit code.
 pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
     let mut slice = args;
-    let mut forwarded_global: Vec<String> = Vec::new();
     while let Some((first, rest)) = slice.split_first() {
         if first == "--json" {
             io.global_json = true;
             slice = rest;
-        } else if first == "--font-dir" || first == "--cmap-dir" {
+        } else if first == "--font-dir" {
             let Some((val, after)) = rest.split_first() else {
-                let _ = writeln!(io.stderr, "error: option '{first}' requires an argument");
+                let _ = writeln!(io.stderr, "error: option '--font-dir' requires an argument");
                 return EXIT_USAGE;
             };
-            forwarded_global.push(first.clone());
-            forwarded_global.push(val.clone());
+            io.font_dirs.push(PathBuf::from(val));
             slice = after;
-        } else if first.starts_with("--font-dir=") || first.starts_with("--cmap-dir=") {
-            forwarded_global.push(first.clone());
+        } else if let Some(val) = first.strip_prefix("--font-dir=") {
+            io.font_dirs.push(PathBuf::from(val));
+            slice = rest;
+        } else if first == "--cmap-dir" {
+            let Some((val, after)) = rest.split_first() else {
+                let _ = writeln!(io.stderr, "error: option '--cmap-dir' requires an argument");
+                return EXIT_USAGE;
+            };
+            io.cmap_dirs.push(PathBuf::from(val));
+            slice = after;
+        } else if let Some(val) = first.strip_prefix("--cmap-dir=") {
+            io.cmap_dirs.push(PathBuf::from(val));
             slice = rest;
         } else if first == "--job" {
             let Some((job_path, _)) = rest.split_first() else {
@@ -109,21 +118,7 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
         let _ = write!(io.stdout, "{}", commands::top_level_usage(&io.program));
         return EXIT_USAGE;
     };
-    let merged_args: Vec<String>;
-    let sub_args: &[String] = if forwarded_global.is_empty()
-        || matches!(
-            first.as_str(),
-            "version" | "-v" | "--version" | "help" | "-h" | "--help"
-        ) {
-        rest
-    } else {
-        merged_args = forwarded_global
-            .into_iter()
-            .chain(rest.iter().cloned())
-            .collect();
-        &merged_args
-    };
-    match commands::dispatch(first, sub_args, io) {
+    match commands::dispatch(first, rest, io) {
         Ok(code) => code,
         Err(err) => {
             let _ = writeln!(io.stderr, "error: {err}");
@@ -2709,5 +2704,438 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert_eq!(b, "page-1-06_spot_a.png");
         assert_eq!(c, "page-1-07_spot.png");
         assert_eq!(d, "page-1-08_spot.png");
+    }
+
+    #[test]
+    fn info_ink_with_section_flag_json_and_shading_pattern_types_and_null_glyphs() {
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, Object as PdfObj, Stream};
+
+        let tmp = TempDir::new("cor16_info");
+        let pdf_path = tmp.file("res.pdf");
+        let mut edit = Edit::new(&PdfFile::empty());
+
+        let mut font = Dict::new();
+        font.set("Type", PdfObj::name("Font"));
+        font.set("Subtype", PdfObj::name("Type1"));
+        font.set("BaseFont", PdfObj::name("Helvetica"));
+        let font_ref = edit.add(font);
+
+        let mut shading = Dict::new();
+        shading.set("ShadingType", 2_i64);
+        shading.set("ColorSpace", PdfObj::name("DeviceRGB"));
+        let sh_ref = edit.add(shading);
+
+        let mut pat = Dict::new();
+        pat.set("Type", PdfObj::name("Pattern"));
+        pat.set("PatternType", 1_i64);
+        pat.set("PaintType", 1_i64);
+        pat.set("TilingType", 1_i64);
+        pat.set(
+            "BBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(10),
+                PdfObj::Int(10),
+            ],
+        );
+        pat.set("XStep", 10_i64);
+        pat.set("YStep", 10_i64);
+        let pat_ref = edit.add(Stream::new(pat, b"0 0 5 5 re f".to_vec()));
+
+        let mut fonts_dict = Dict::new();
+        fonts_dict.set("F1", font_ref);
+        let mut shadings_dict = Dict::new();
+        shadings_dict.set("Sh1", sh_ref);
+        let mut patterns_dict = Dict::new();
+        patterns_dict.set("P1", pat_ref);
+        let mut resources = Dict::new();
+        resources.set("Font", fonts_dict);
+        resources.set("Shading", shadings_dict);
+        resources.set("Pattern", patterns_dict);
+
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 10 50 Td (Hello) Tj ET".to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(200),
+                PdfObj::Int(100),
+            ],
+        );
+        page.set("Resources", resources);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("insert page");
+        save(&edit.commit(), &pdf_path, &WriteOptions::default()).expect("save pdf");
+
+        let (code, out, err) = exec(&["info", "--ink", "-F", "-S", "-P", "--json", &pdf_path]);
+        assert_eq!(code, EXIT_OK, "info stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("info json");
+        assert!(j["ink_coverage"].is_array(), "missing ink_coverage: {out}");
+        assert_eq!(j["ink_coverage"].as_array().expect("arr").len(), 1);
+        assert_eq!(j["shadings"][0]["subtype"], "Axial");
+        assert_eq!(j["patterns"][0]["subtype"], "Tiling");
+        assert!(j["fonts"][0]["glyphs_used"].is_null());
+
+        let (hcode, hout, _) = exec(&["info", "-h"]);
+        assert_eq!(hcode, EXIT_OK);
+        assert!(hout.contains("--ink"));
+        assert!(hout.contains("--ink-dpi"));
+    }
+
+    #[test]
+    fn clean_zopfli_skips_xmp_metadata_and_sanitize_honors_m_and_structure() {
+        use std::sync::Arc;
+
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{
+            Dict, Edit, File as PdfFile, Object as PdfObj, OpenOptions, PdfString, Stream,
+        };
+
+        let tmp = TempDir::new("cor17_clean");
+        let src_path = tmp.file("src.pdf");
+        let zopfli_out = tmp.file("zopfli.pdf");
+        let san_strip_out = tmp.file("san_strip.pdf");
+        let san_keep_out = tmp.file("san_keep.pdf");
+
+        let mut edit = Edit::new(&PdfFile::empty());
+        let xmp_bytes = b"<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>\
+            <x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>\
+            </x:xmpmeta>                                                                        \
+            <?xpacket end='w'?>".to_vec();
+        let mut xmp_dict = Dict::new();
+        xmp_dict.set("Type", PdfObj::name("Metadata"));
+        xmp_dict.set("Subtype", PdfObj::name("XML"));
+        let xmp_ref = edit.add(Stream::new(xmp_dict, xmp_bytes));
+
+        let mut info = Dict::new();
+        info.set("Title", PdfString::from_text("Archive Doc"));
+        let info_ref = edit.add(info);
+        edit.set_trailer_entry("Info", Some(PdfObj::Reference(info_ref)));
+
+        let mut st_root = Dict::new();
+        st_root.set("Type", PdfObj::name("StructTreeRoot"));
+        let st_ref = edit.add(st_root);
+        edit.update_root(|r| {
+            r.set("Metadata", xmp_ref);
+            r.set("StructTreeRoot", st_ref);
+        });
+
+        let content_ref = edit.add(Stream::new(Dict::new(), b"q 1 0 0 1 0 0 cm Q".to_vec()));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(100),
+                PdfObj::Int(100),
+            ],
+        );
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("insert page");
+        save(&edit.commit(), &src_path, &WriteOptions::default()).expect("save src");
+
+        // Zopfli must never compress /Type /Metadata.
+        let (code, _, err) = exec(&["clean", "--zopfli", &src_path, &zopfli_out]);
+        assert_eq!(code, EXIT_OK, "clean --zopfli stderr: {err}");
+        let zfile = PdfFile::open(
+            Arc::from(fs::read(&zopfli_out).expect("read")),
+            &OpenOptions::default(),
+        )
+        .expect("open zopfli");
+        let meta_obj = zfile.get(&zfile.root(), "Metadata");
+        let PdfObj::Stream(meta_st) = meta_obj else {
+            panic!("expected Metadata stream");
+        };
+        assert!(
+            meta_st.dict.get("Filter").is_none(),
+            "XMP Metadata must remain uncompressed"
+        );
+
+        // Sanitize without -m / --structure strips /Info, /Metadata, /StructTreeRoot.
+        let (code, _, err) = exec(&["clean", "-s", &src_path, &san_strip_out]);
+        assert_eq!(code, EXIT_OK, "clean -s stderr: {err}");
+        let sfile = PdfFile::open(
+            Arc::from(fs::read(&san_strip_out).expect("read")),
+            &OpenOptions::default(),
+        )
+        .expect("open stripped");
+        assert!(sfile.get(sfile.trailer(), "Info").is_null());
+        assert!(sfile.get(&sfile.root(), "Metadata").is_null());
+        assert!(sfile.get(&sfile.root(), "StructTreeRoot").is_null());
+
+        // Sanitize with -m --structure preserves /Info, /Metadata, and /StructTreeRoot.
+        let (code, _, err) = exec(&["clean", "-s", "-m", "--structure", &src_path, &san_keep_out]);
+        assert_eq!(code, EXIT_OK, "clean -s -m --structure stderr: {err}");
+        let kfile = PdfFile::open(
+            Arc::from(fs::read(&san_keep_out).expect("read")),
+            &OpenOptions::default(),
+        )
+        .expect("open kept");
+        assert!(!kfile.get(kfile.trailer(), "Info").is_null());
+        assert!(!kfile.get(&kfile.root(), "Metadata").is_null());
+        assert!(!kfile.get(&kfile.root(), "StructTreeRoot").is_null());
+
+        // Unsupported subsample method must be rejected cleanly instead of silently ignored.
+        let (ucode, _, _) = exec(&[
+            "clean",
+            "--color-lossy-image-subsample-method",
+            "bicubic",
+            &src_path,
+            &san_keep_out,
+        ]);
+        assert_eq!(ucode, EXIT_USAGE);
+    }
+
+    #[test]
+    fn global_font_dir_and_subaction_extraction_and_cli_validation_guards() {
+        let tmp = TempDir::new("cor20_guards");
+        let font_dir = tmp.path.join("fonts");
+        fs::create_dir_all(&font_dir).expect("mkdir fonts");
+        let font_dir_s = font_dir.to_string_lossy().into_owned();
+
+        let markup = tmp.file("page.txt");
+        let pdf = tmp.file("page.pdf");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 200 100\n%%Font F1 Helvetica\nBT /F1 12 Tf 20 50 Td (Check) Tj ET\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // Global --font-dir works before edit / json / clean and `edit --json objects` works.
+        let (code, out, err) =
+            exec(&["--font-dir", &font_dir_s, "edit", "--json", "objects", &pdf]);
+        assert_eq!(code, EXIT_OK, "edit stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("edit json");
+        assert_eq!(j["command"], "edit");
+        assert_eq!(j["subcommand"], "objects");
+
+        // Conflicting `json` mode flags rejected (COR-32).
+        let (code, _, _) = exec(&["json", "--to-json", "--qdf", &pdf]);
+        assert_eq!(code, EXIT_USAGE);
+
+        // Mutually exclusive `template --html --docx` rejected (COR-19).
+        let (code, _, _) = exec(&["template", "--html", "a.html", "--docx", "b.docx"]);
+        assert_eq!(code, EXIT_USAGE);
+
+        // `completions` lists all 42 commands including assemble/split/stamp/redact/pdfa/tag (COR-32).
+        let (code, comp, err) = exec(&["completions", "bash"]);
+        assert_eq!(code, EXIT_OK, "completions stderr: {err}");
+        for cmd in ["assemble", "split", "stamp", "redact", "pdfa", "tag"] {
+            assert!(comp.contains(cmd), "bash completions missing {cmd}");
+        }
+
+        // `debug-layout --json` honors JSON output (COR-32).
+        let dbg_png = tmp.file("dbg.png");
+        let (code, out, err) = exec(&["debug-layout", "--json", "-o", &dbg_png, &pdf]);
+        assert_eq!(code, EXIT_OK, "debug-layout stderr: {err}");
+        let dj: Value = serde_json::from_str(&out).expect("debug-layout json");
+        assert_eq!(dj["command"], "debug-layout");
+        assert!(dj["bytes"].as_u64().unwrap_or(0) > 0);
+
+        // `draw -O quality=80,clip=10,10,100,100` parses both tokens cleanly (COR-30).
+        let clip_jpg = tmp.file("clip.jpg");
+        let (code, _, err) = exec(&[
+            "draw",
+            "-r",
+            "72",
+            "-O",
+            "quality=80,clip=10,10,100,100",
+            "-o",
+            &clip_jpg,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "draw -O clip stderr: {err}");
+        assert!(fs::metadata(&clip_jpg).expect("jpg").len() > 0);
+    }
+
+    #[test]
+    fn cli_wires_security_ext_mac_pubsec_eff_and_navigation_editors() {
+        use rupdf_pdf::syntax::RecipientKey;
+
+        let tmp = TempDir::new("api17_18_wiring");
+        let markup = tmp.file("doc.txt");
+        let pdf = tmp.file("doc.pdf");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 200 100\n%%Font F1 Helvetica\nBT /F1 12 Tf 20 50 Td (Secure) Tj ET\n",
+        )
+        .expect("write markup");
+        let (code, _, err) = exec(&["create", "-o", &pdf, &markup]);
+        assert_eq!(code, EXIT_OK, "create stderr: {err}");
+
+        // 1. ISO/TS 32004 /MAC embed + verify (API-17 E-59).
+        let mac_pdf = tmp.file("mac.pdf");
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (code, _, err) = exec(&[
+            "sign",
+            "--mac-embed",
+            "--mac-key",
+            key_hex,
+            "-o",
+            &mac_pdf,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "sign --mac-embed stderr: {err}");
+        let (code, out, err) = exec(&[
+            "sign",
+            "--mac-verify",
+            "--mac-key",
+            key_hex,
+            "--json",
+            &mac_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "sign --mac-verify stderr: {err}");
+        let mj: Value = serde_json::from_str(&out).expect("mac verify json");
+        assert_eq!(mj["valid"], true);
+
+        // 2. /EFF protected attachment round-trip (API-17 E-61).
+        let secret_src = tmp.file("secret.txt");
+        let eff_pdf = tmp.file("eff.pdf");
+        let eff_out = tmp.file("decrypted.txt");
+        fs::write(&secret_src, b"top-secret-payload").expect("write secret");
+        let (code, _, err) = exec(&[
+            "attach",
+            "-a",
+            &secret_src,
+            "--protect-password",
+            "att-pass",
+            "-o",
+            &eff_pdf,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "attach --protect-password stderr: {err}");
+        let (code, _, err) = exec(&[
+            "attach",
+            "--read-protected",
+            "secret.txt",
+            "--protect-password",
+            "att-pass",
+            "-o",
+            &eff_out,
+            &eff_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "attach --read-protected stderr: {err}");
+        assert_eq!(fs::read(&eff_out).expect("read eff"), b"top-secret-payload");
+
+        // 3. /PubSec certificate encryption round-trip (API-17 E-60).
+        let rkey = RecipientKey::generate();
+        let cert_der = rkey.self_signed_certificate_der("Test Recipient");
+        let cert_path = tmp.file("recip.der");
+        fs::write(&cert_path, &cert_der).expect("write cert");
+        let pubsec_pdf = tmp.file("pubsec.pdf");
+        let (code, _, err) = exec(&[
+            "clean",
+            "--pubsec-cert",
+            &cert_path,
+            "-o",
+            &pubsec_pdf,
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "clean --pubsec-cert stderr: {err}");
+        assert!(fs::metadata(&pubsec_pdf).expect("pubsec").len() > 0);
+
+        // 4. edit page-labels and edit named-dest (API-18).
+        let labeled_pdf = tmp.file("labeled.pdf");
+        let (code, out, err) = exec(&[
+            "edit",
+            "page-labels",
+            "--range",
+            "1:lower-roman:Intro-:1",
+            "-o",
+            &labeled_pdf,
+            "--json",
+            &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "edit page-labels stderr: {err}");
+        let lj: Value = serde_json::from_str(&out).expect("page-labels json");
+        assert_eq!(lj["ranges"][0]["prefix"], "Intro-");
+
+        let dest_pdf = tmp.file("dest.pdf");
+        let (code, out, err) = exec(&[
+            "edit",
+            "named-dest",
+            "--set",
+            "chapter1=1",
+            "-o",
+            &dest_pdf,
+            "--json",
+            &labeled_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "edit named-dest stderr: {err}");
+        let dj: Value = serde_json::from_str(&out).expect("named-dest json");
+        assert_eq!(dj["destinations"][0]["name"], "chapter1");
+    }
+
+    #[test]
+    fn js_graft_map_multi_source_insert_page_cjk_v_and_transparency_fixes() {
+        let script = r#"
+            var docA = new PDFDocument();
+            var pA = docA.addPage([0, 0, 100, 100], 0, {}, "q Q");
+            docA.insertPage(-1, pA);
+            if (docA.countPages() !== 1) throw new Error("expected 1 page in docA");
+            // Mutating pA after insertPage must mutate the live attached page (COR-33).
+            pA.put("CustomFlag", 42);
+            if (docA.findPage(0).get("CustomFlag").asNumber() !== 42) {
+                throw new Error("insertPage orphaned addPage object");
+            }
+
+            var docB = new PDFDocument();
+            var pB = docB.addPage([0, 0, 300, 400], 0, {}, "q Q");
+            docB.insertPage(-1, pB);
+
+            var dst = new PDFDocument();
+            var map = dst.newGraftMap();
+            map.graftPage(-1, docA, 0);
+            map.graftPage(-1, docB, 0);
+            if (dst.countPages() !== 2) throw new Error("expected 2 grafted pages");
+            var b0 = dst.loadPage(0).getBounds();
+            var b1 = dst.loadPage(1).getBounds();
+            if (Math.round(b0[2]) !== 100 || Math.round(b1[2]) !== 300) {
+                throw new Error("graft map reused wrong source doc: " + b0 + " vs " + b1);
+            }
+
+            // Vertical CJK font must use valid Identity-V encoding (COR-33).
+            var cjk = dst.addCJKFont("STSong-Light", "zh-hans", "v");
+            if (cjk.get("Encoding").asName() !== "Identity-V") {
+                throw new Error("unexpected vertical CJK encoding: " + cjk.get("Encoding").asName());
+            }
+
+            // DisplayList setAppearance produces real non-trivial Form XObject (COR-21).
+            var page0 = dst.loadPage(0);
+            var annot = page0.createAnnotation("Stamp");
+            annot.setRect([10, 10, 60, 40]);
+            var dl = new DisplayList([0, 0, 50, 30]);
+            var dev = dl.toDevice();
+            var path = new Path();
+            path.rect(0, 0, 50, 30);
+            dev.fillPath(path, false, Matrix.identity, ColorSpace.DeviceRGB, [1, 0, 0], 1.0);
+            dev.close();
+            annot.setAppearance(dl);
+            var ap = annot.getAppearance("N");
+            if (!ap || ap.readStream().asString().length <= 4) {
+                throw new Error("setAppearance(displayList) emitted stub stream");
+            }
+            print("ALL_JS_OK");
+        "#;
+        let cfg = ScriptConfig {
+            file_access: FileAccess::Denied,
+            ..ScriptConfig::default()
+        };
+        let outcome = run_script("fixes.js", script, cfg).expect("js fixes script");
+        assert!(
+            outcome.stdout.contains("ALL_JS_OK"),
+            "stdout: {}",
+            outcome.stdout
+        );
     }
 }

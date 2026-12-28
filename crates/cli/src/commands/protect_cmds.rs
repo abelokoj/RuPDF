@@ -21,7 +21,10 @@ use rupdf_pdf::protect::{
 };
 use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{WriteOptions, save};
-use rupdf_pdf::syntax::{File, FileSpec, OpenOptions};
+use rupdf_pdf::syntax::{
+    AttachmentAuthHandler, File, FileSpec, OpenOptions, ProtectedAttachmentOptions,
+    attach_protected_file, read_protected_attachment,
+};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -257,7 +260,7 @@ pub(crate) fn run_bake(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     opts.annotations = !parsed.has('A');
     opts.forms = !parsed.has('F');
     opts.appearance_builder = Some(Arc::new(InteractiveAppearances::new(build_loader_options(
-        &parsed,
+        io, &parsed,
     )?)));
     if !page_specs.is_empty() {
         opts.pages = Some(parse_page_ranges(page_specs, file.page_count())?);
@@ -363,7 +366,7 @@ pub(crate) fn run_recolor(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
             ..OpenOptions::default()
         },
     )?;
-    let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+    let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
     let pages_opt = if page_specs.is_empty() {
         None
     } else {
@@ -493,7 +496,7 @@ pub(crate) fn run_trim(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             ..OpenOptions::default()
         },
     )?;
-    let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+    let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
     let selected = if page_specs.is_empty() {
         (0..file.page_count()).collect()
     } else {
@@ -959,6 +962,9 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             LongFlag::value("mime"),
             LongFlag::value("desc"),
             LongFlag::value("af"),
+            LongFlag::value("protect-password"),
+            LongFlag::value("protect-filter"),
+            LongFlag::value("read-protected"),
             LongFlag::value("embed-invoice"),
             LongFlag::value("invoice-standard"),
             LongFlag::value("invoice-profile"),
@@ -989,6 +995,9 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                --mime <type>                 MIME type for --add (e.g. text/csv, application/xml)\n\
                --desc <text>                 Attachment description (/Desc) for --add\n\
                --af <rel>                    Also register in catalog /AF (Source, Data, Alternative, Supplement)\n\
+               --protect-password <pw>       Encrypt --add attachment with /EFF (/AuthEvent /EFOpen) AES-256-CBC\n\
+               --protect-filter <name>       Crypt filter name for --protect-password (default StdCF)\n\
+               --read-protected <name>       Decrypt and output a /EFF protected attachment (uses --protect-password or -p)\n\
                -d / --remove <name>          Remove an attachment by filename (repeatable)\n\
                -x / --extract <dir>          Extract all embedded attachments into <dir>\n\
                --embed-invoice <xml>         Embed Factur-X / ZUGFeRD / XRechnung / Order-X XML invoice\n\
@@ -1011,15 +1020,50 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .value('p')
         .or_else(|| parsed.long_value("password"))
         .map(str::to_owned);
+    let protect_password = parsed.long_value("protect-password");
+    let protect_filter = parsed.long_value("protect-filter");
+    let read_protected_name = parsed.long_value("read-protected");
 
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let mut file = File::open(
         raw,
         &OpenOptions {
-            password,
+            password: password.clone(),
             ..OpenOptions::default()
         },
     )?;
+
+    if let Some(target_name) = read_protected_name {
+        struct StaticAttachmentAuth(Option<String>);
+        impl AttachmentAuthHandler for StaticAttachmentAuth {
+            fn authenticate_attachment(
+                &self,
+                _filename: &str,
+                _filter_name: &str,
+            ) -> Option<String> {
+                self.0.clone()
+            }
+        }
+        let pw = protect_password.map(str::to_owned).or(password);
+        let auth = StaticAttachmentAuth(pw);
+        let decrypted = read_protected_attachment(&file, target_name, &auth)?;
+        if json_mode {
+            if let Some(dest) = output_opt {
+                write_output_bytes(io, Some(dest), &decrypted)?;
+            }
+            io.write_json(&json!({
+                "command": "attach",
+                "mode": "read-protected",
+                "input": input_path,
+                "name": target_name,
+                "output": output_opt,
+                "bytes": decrypted.len(),
+            }))?;
+        } else {
+            write_output_bytes(io, output_opt, &decrypted)?;
+        }
+        return Ok(());
+    }
 
     let add_files: Vec<&str> = parsed
         .values('a')
@@ -1081,11 +1125,19 @@ pub(crate) fn run_attach(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         spec.name = filename;
         spec.mime_type = parsed.long_value("mime").map(str::to_owned);
         spec.description = parsed.long_value("desc").map(str::to_owned);
-        file = if let Some(ref rel) = af_rel {
-            add_associated_file(&file, AssociatedTarget::Catalog, &spec, rel, &data)?
+        if let Some(prot_pw) = protect_password {
+            let mut prot_opts = ProtectedAttachmentOptions::default();
+            if let Some(filter) = protect_filter {
+                prot_opts.filter_name = filter.to_owned();
+            }
+            prot_opts.mime_type = spec.mime_type.clone();
+            prot_opts.description = spec.description.clone();
+            file = attach_protected_file(&file, &spec.name, &data, prot_pw, &prot_opts)?;
+        } else if let Some(ref rel) = af_rel {
+            file = add_associated_file(&file, AssociatedTarget::Catalog, &spec, rel, &data)?;
         } else {
-            attach_file(&file, &spec, &data, None)
-        };
+            file = attach_file(&file, &spec, &data, None);
+        }
         modified = true;
     }
 

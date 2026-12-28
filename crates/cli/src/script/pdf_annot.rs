@@ -24,8 +24,9 @@ use rupdf_pdf::protect::{
 };
 use rupdf_pdf::resource::{Loader, LoaderOptions};
 use rupdf_pdf::syntax::{
-    Dict, FileSpec, Name, ObjRef, Object as PdfObject, PdfDate, PdfString, Stream,
+    Dict, FileSpec, Graft, Name, ObjRef, Object as PdfObject, PdfDate, PdfString, Stream,
 };
+use rupdf_pdf::writer::PdfBuilder;
 use rupdf_render::{AlphaChannel, Background};
 
 use crate::output_fmt::pixmap_to_image_data;
@@ -473,9 +474,11 @@ pub(crate) fn render_single_annot_display_list(
     let page_space_rect = geom.to_page().transform_rect(annot_user_rect);
 
     if let Some(page_id) = page.id() {
-        let _ = isolated_edit.update_dict(page_id, |d| {
-            d.set("Annots", vec![PdfObject::Reference(id)]);
-        });
+        isolated_edit
+            .update_dict(page_id, |d| {
+                d.set("Annots", vec![PdfObject::Reference(id)]);
+            })
+            .map_err(|err| ScriptError::error(err.to_string()))?;
     }
     let isolated_file = isolated_edit.commit();
     let mut open_opts = OpenOptions::default();
@@ -1474,9 +1477,12 @@ fn register_pdf_annotation(
                 // Seed a pending empty stroke marker in `/_PendingInkStroke` because `Annotation::ink`
                 // filters empty PDF stroke arrays until the first vertex is added.
                 let mut guard = this.doc.borrow_mut();
-                let _ = guard.edit.update_dict(this.id, |d| {
-                    d.set("_PendingInkStroke", true);
-                });
+                guard
+                    .edit
+                    .update_dict(this.id, |d| {
+                        d.set("_PendingInkStroke", true);
+                    })
+                    .map_err(|err| ScriptError::error(err.to_string()))?;
                 guard.mark_modified();
                 return Ok(Value::Undefined);
             }
@@ -2094,14 +2100,70 @@ fn register_pdf_annotation(
                         this.doc.borrow_mut().edit.add(resolved)
                     }
                 }
-            } else {
-                let stream_bytes = if let Value::Object(obj) = payload
-                    && scope.host_value::<JsDisplayList>(obj).is_some()
-                {
-                    b"q Q".to_vec()
+            } else if let Value::Object(obj) = payload
+                && let Some(dl) = scope.host_value::<JsDisplayList>(obj)
+            {
+                let list = dl.snapshot();
+                let mut builder = PdfBuilder::new();
+                builder
+                    .add_display_list_page(0, &list, &[])
+                    .map_err(|err| ScriptError::error(err.to_string()))?;
+                let temp_file = builder
+                    .commit()
+                    .map_err(|err| ScriptError::error(err.to_string()))?;
+                let temp_page = temp_file
+                    .page(0)
+                    .map_err(|err| ScriptError::error(err.to_string()))?;
+                let mut content_bytes = Vec::new();
+                if let Some(contents) = temp_page.dict().get("Contents") {
+                    let resolved = temp_file.resolve(contents);
+                    let parts: &[PdfObject] = match &resolved {
+                        PdfObject::Array(arr) => arr.as_slice(),
+                        single => std::slice::from_ref(single),
+                    };
+                    for part in parts {
+                        if let PdfObject::Stream(st) = temp_file.resolve(part) {
+                            let decoded = temp_file.stream_bytes(&st).data;
+                            if !content_bytes.is_empty() {
+                                content_bytes.push(b'\n');
+                            }
+                            content_bytes.extend_from_slice(&decoded);
+                        }
+                    }
+                }
+                let list_bounds = list.bounds();
+                let bbox_w = if list_bounds.width() > 0.0 {
+                    list_bounds.width()
                 } else {
-                    val_to_bytes(scope, payload)?
+                    rect.width().max(1.0)
                 };
+                let bbox_h = if list_bounds.height() > 0.0 {
+                    list_bounds.height()
+                } else {
+                    rect.height().max(1.0)
+                };
+                let mut guard = this.doc.borrow_mut();
+                let mut fdict = Dict::new();
+                fdict.set("Type", PdfObject::name("XObject"));
+                fdict.set("Subtype", PdfObject::name("Form"));
+                fdict.set("FormType", 1_i64);
+                fdict.set(
+                    "BBox",
+                    vec![
+                        PdfObject::Int(0),
+                        PdfObject::Int(0),
+                        PdfObject::from(f64::from(bbox_w)),
+                        PdfObject::from(f64::from(bbox_h)),
+                    ],
+                );
+                if let Some(res_obj) = temp_page.dict().get("Resources") {
+                    let mut graft = Graft::new(&temp_file);
+                    let grafted_res = graft.object(&mut guard.edit, res_obj);
+                    fdict.set("Resources", grafted_res);
+                }
+                guard.edit.add(Stream::new(fdict, content_bytes))
+            } else {
+                let stream_bytes = val_to_bytes(scope, payload)?;
                 let mut fdict = Dict::new();
                 fdict.set("Type", PdfObject::name("XObject"));
                 fdict.set("Subtype", PdfObject::name("Form"));
@@ -2421,9 +2483,11 @@ fn register_pdf_annotation(
                                 && a.id() != Some(this.id)
                                 && let Ok(oid) = make_editable(&mut temp_edit, p, idx)
                             {
-                                let _ = temp_edit.update_dict(oid, |d| {
-                                    d.set("Subtype", PdfObject::name("_DeferredRedact"));
-                                });
+                                temp_edit
+                                    .update_dict(oid, |d| {
+                                        d.set("Subtype", PdfObject::name("_DeferredRedact"));
+                                    })
+                                    .map_err(|err| ScriptError::error(err.to_string()))?;
                                 preserved.push(oid);
                             }
                         }
@@ -2444,9 +2508,11 @@ fn register_pdf_annotation(
             if !preserved.is_empty() {
                 let mut restore_edit = rupdf_pdf::syntax::Edit::new(&redacted);
                 for oid in preserved {
-                    let _ = restore_edit.update_dict(oid, |d| {
-                        d.set("Subtype", PdfObject::name("Redact"));
-                    });
+                    restore_edit
+                        .update_dict(oid, |d| {
+                            d.set("Subtype", PdfObject::name("Redact"));
+                        })
+                        .map_err(|err| ScriptError::error(err.to_string()))?;
                 }
                 redacted = restore_edit.commit();
             }
@@ -2905,8 +2971,12 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     d.set("Q", i64::from(q));
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            let _ = appearances.update(&mut guard.edit, this.id);
-            let _ = appearances.finish(&mut guard.edit);
+            appearances
+                .update(&mut guard.edit, this.id)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            appearances
+                .finish(&mut guard.edit)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
             guard.mark_modified();
             Ok(Value::Undefined)
         })
@@ -2935,8 +3005,12 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     d.set("DA", PdfString::from_text(&da_str));
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            let _ = appearances.update(&mut guard.edit, this.id);
-            let _ = appearances.finish(&mut guard.edit);
+            appearances
+                .update(&mut guard.edit, this.id)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            appearances
+                .finish(&mut guard.edit)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
             guard.mark_modified();
             Ok(Value::Undefined)
         })
@@ -3044,24 +3118,30 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
         })
         .method("setValue", 1, |this, scope, args| {
             let first = arg(args, 0);
-            let field_kind = {
+            let (field_kind, on_state) = {
                 let file = this.doc.borrow().edit.file().clone();
-                Form::new(&file).find_by_id(this.id).and_then(|f| f.kind())
+                let form = Form::new(&file);
+                let kind = form.find_by_id(this.id).and_then(|f| f.kind());
+                let state = form
+                    .find_by_widget(this.id)
+                    .and_then(|(f, idx)| f.widgets().get(idx).map(|w| w.on_state()))
+                    .or_else(|| {
+                        form.find_by_id(this.id)
+                            .and_then(|f| f.widgets().first().map(|w| w.on_state()))
+                    })
+                    .unwrap_or_else(|| "Yes".to_owned());
+                (kind, state)
             };
             let new_val = match (field_kind, first) {
                 (Some(FieldKind::CheckBox | FieldKind::RadioGroup), Value::Bool(b)) => {
-                    FieldValue::Button(if *b {
-                        "Yes".to_owned()
-                    } else {
-                        "Off".to_owned()
-                    })
+                    FieldValue::Button(if *b { on_state } else { "Off".to_owned() })
                 }
                 (Some(FieldKind::CheckBox | FieldKind::RadioGroup), other) => {
                     let s = val_to_string(scope, other)?;
                     FieldValue::Button(if s.is_empty() || s.eq_ignore_ascii_case("false") {
                         "Off".to_owned()
                     } else if s.eq_ignore_ascii_case("true") {
-                        "Yes".to_owned()
+                        on_state
                     } else {
                         s
                     })
@@ -3282,8 +3362,12 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     }
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            let _ = appearances.update(&mut guard.edit, this.id);
-            let _ = appearances.finish(&mut guard.edit);
+            appearances
+                .update(&mut guard.edit, this.id)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            appearances
+                .finish(&mut guard.edit)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
             guard.mark_modified();
             Ok(Value::Undefined)
         })
@@ -3336,8 +3420,12 @@ fn register_pdf_widget(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     d.set("Opt", opt_objs);
                 })
                 .map_err(|err| ScriptError::error(err.to_string()))?;
-            let _ = appearances.update(&mut guard.edit, this.id);
-            let _ = appearances.finish(&mut guard.edit);
+            appearances
+                .update(&mut guard.edit, this.id)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
+            appearances
+                .finish(&mut guard.edit)
+                .map_err(|err| ScriptError::error(err.to_string()))?;
             guard.mark_modified();
             Ok(Value::Undefined)
         })

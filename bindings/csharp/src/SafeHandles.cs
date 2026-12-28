@@ -9,13 +9,42 @@ internal abstract class RuPdfSafeHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
         SetHandle(handle);
     }
+}
 
-    internal nint Raw
+/// <summary>
+/// Stack-only ref-counted lease for optional or struct-embedded native handles.
+/// Increments the <see cref="SafeHandle"/> reference count before an unmanaged call and
+/// releases it deterministically on dispose, preventing GC finalizer use-after-free.
+/// </summary>
+internal ref struct SafeHandleLease
+{
+    private readonly RuPdfSafeHandle? _handle;
+    private bool _addedRef;
+
+    internal nint Pointer { get; }
+
+    internal SafeHandleLease(RuPdfSafeHandle? handle)
     {
-        get
+        if (handle is null)
         {
-            ObjectDisposedException.ThrowIf(IsClosed || IsInvalid, this);
-            return handle;
+            _handle = null;
+            _addedRef = false;
+            Pointer = 0;
+            return;
+        }
+        ObjectDisposedException.ThrowIf(handle.IsClosed || handle.IsInvalid, handle);
+        _handle = handle;
+        _addedRef = false;
+        handle.DangerousAddRef(ref _addedRef);
+        Pointer = handle.DangerousGetHandle();
+    }
+
+    public void Dispose()
+    {
+        if (_addedRef && _handle is not null)
+        {
+            _addedRef = false;
+            _handle.DangerousRelease();
         }
     }
 }

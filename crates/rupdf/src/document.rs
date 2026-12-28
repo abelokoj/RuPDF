@@ -31,6 +31,7 @@ pub(crate) struct LockedPdf {
     pub(crate) cancel: CancelToken,
     pub(crate) available: Option<Available>,
     pub(crate) loader_options: LoaderOptions,
+    pub(crate) jxl_filter: bool,
 }
 
 impl fmt::Debug for LockedPdf {
@@ -47,6 +48,7 @@ pub(crate) struct PdfBackend {
     pub(crate) doc: PdfDocument,
     pub(crate) loader_options: LoaderOptions,
     pub(crate) available: Option<Available>,
+    pub(crate) jxl_filter: bool,
 }
 
 /// Internal document implementation selected when opening a file.
@@ -165,13 +167,14 @@ impl Document {
     pub fn from_pdf_file(file: PdfFile, options: &OpenOptions) -> Self {
         let loader_options = options.pdf_loader_options();
         let svg_glyphs = options.resolved_svg_glyphs();
-        let doc = build_pdf_document(file, loader_options.clone());
+        let doc = build_pdf_document(file, loader_options.clone(), options.jxl_filter);
         Self::from_backend(
             DocumentFormat::Pdf,
             Backend::Pdf(Box::new(PdfBackend {
                 doc,
                 loader_options,
                 available: options.available.clone(),
+                jxl_filter: options.jxl_filter,
             })),
             options,
             svg_glyphs,
@@ -280,12 +283,14 @@ impl Document {
                 for warning in self.diagnostics.take() {
                     file.diagnostics().warn(warning);
                 }
-                let doc = build_pdf_document(file, locked.loader_options.clone());
+                let doc =
+                    build_pdf_document(file, locked.loader_options.clone(), locked.jxl_filter);
                 Ok(Self {
                     backend: Backend::Pdf(Box::new(PdfBackend {
                         doc,
                         loader_options: locked.loader_options.clone(),
                         available: locked.available.clone(),
+                        jxl_filter: locked.jxl_filter,
                     })),
                     ..self.clone()
                 })
@@ -301,12 +306,13 @@ impl Document {
                     available: pdf.available.clone(),
                 };
                 let file = PdfFile::open(Arc::clone(pdf.doc.file().source()), &pdf_opts)?;
-                let new_doc = build_pdf_document(file, pdf.loader_options.clone());
+                let new_doc = build_pdf_document(file, pdf.loader_options.clone(), pdf.jxl_filter);
                 Ok(Self {
                     backend: Backend::Pdf(Box::new(PdfBackend {
                         doc: new_doc,
                         loader_options: pdf.loader_options.clone(),
                         available: pdf.available.clone(),
+                        jxl_filter: pdf.jxl_filter,
                     })),
                     ..self.clone()
                 })
@@ -591,16 +597,19 @@ impl Document {
                     doc: pdf.doc.with_file(file),
                     loader_options: pdf.loader_options.clone(),
                     available: pdf.available.clone(),
+                    jxl_filter: pdf.jxl_filter,
                 })),
                 ..self.clone()
             }),
             Backend::LockedPdf(locked) => {
-                let doc = build_pdf_document(file, locked.loader_options.clone());
+                let doc =
+                    build_pdf_document(file, locked.loader_options.clone(), locked.jxl_filter);
                 Ok(Self {
                     backend: Backend::Pdf(Box::new(PdfBackend {
                         doc,
                         loader_options: locked.loader_options.clone(),
                         available: locked.available.clone(),
+                        jxl_filter: locked.jxl_filter,
                     })),
                     ..self.clone()
                 })

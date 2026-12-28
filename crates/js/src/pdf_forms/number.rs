@@ -1,4 +1,4 @@
-//! Numbers as Acrobat's forms write and read them.
+//! Numbers as PDF forms write and read them.
 
 /// The signs between groups of digits and before the decimals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -167,16 +167,16 @@ internal static partial class NativeMethods
     internal static partial nint rupdf_context_new();
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_context_set_max_bitmap(nint ctx, nuint maxBytes);
+    internal static partial void rupdf_context_set_max_bitmap(SafeContextHandle ctx, nuint maxBytes);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_context_set_max_decoded_stream(nint ctx, nuint maxBytes);
+    internal static partial void rupdf_context_set_max_decoded_stream(SafeContextHandle ctx, nuint maxBytes);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_context_max_bitmap(nint ctx);
+    internal static partial nuint rupdf_context_max_bitmap(SafeContextHandle ctx);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_context_take_warnings(nint ctx, out nint outErr);
+    internal static partial nint rupdf_context_take_warnings(SafeContextHandle ctx, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_context_free(nint ctx);
@@ -185,14 +185,14 @@ internal static partial class NativeMethods
     internal static partial nint rupdf_cancel_token_new();
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_cancel_token_clone(nint token);
+    internal static partial nint rupdf_cancel_token_clone(SafeCancelTokenHandle token);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_cancel_token_cancel(nint token);
+    internal static partial void rupdf_cancel_token_cancel(SafeCancelTokenHandle token);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_cancel_token_is_cancelled(nint token);
+    internal static partial bool rupdf_cancel_token_is_cancelled(SafeCancelTokenHandle token);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_cancel_token_free(nint token);
@@ -214,10 +214,10 @@ internal static partial class NativeMethods
         byte* data, nuint len, nuint components, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_color_space_components(nint cs);
+    internal static partial nuint rupdf_color_space_components(SafeColorSpaceHandle cs);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_color_space_name(nint cs, out nint outErr);
+    internal static partial nint rupdf_color_space_name(SafeColorSpaceHandle cs, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_color_space_free(nint cs);
@@ -229,18 +229,18 @@ internal static partial class NativeMethods
     internal static partial nint rupdf_archive_open_folder(string path, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_archive_entry_count(nint archive);
+    internal static partial nuint rupdf_archive_entry_count(SafeArchiveHandle archive);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_archive_entry_name(nint archive, nuint index, out nint outErr);
+    internal static partial nint rupdf_archive_entry_name(SafeArchiveHandle archive, nuint index, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_archive_contains(nint archive, string name);
+    internal static partial bool rupdf_archive_contains(SafeArchiveHandle archive, string name);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_archive_read_entry(
-        nint archive, string name, nuint maxBytes, out nint outData, out nuint outLen, out nint outErr);
+        SafeArchiveHandle archive, string name, nuint maxBytes, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_archive_free(nint archive);
@@ -262,126 +262,126 @@ internal static partial class NativeMethods
         nint ctx, byte* data, nuint len, int format, NativeOpenOptions* opts, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_document_clone(nint doc);
+    internal static partial nint rupdf_document_clone(SafeDocumentHandle doc);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_document_format(nint doc);
+    internal static partial int rupdf_document_format(SafeDocumentHandle doc);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_document_page_count(nint doc, out nint outErr);
+    internal static partial nuint rupdf_document_page_count(SafeDocumentHandle doc, out nint outErr);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_document_needs_password(nint doc);
+    internal static partial bool rupdf_document_needs_password(SafeDocumentHandle doc);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_document_authenticate(nint doc, string password, out nint outErr);
+    internal static partial bool rupdf_document_authenticate(SafeDocumentHandle doc, string password, out nint outErr);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_document_is_reflowable(nint doc);
+    internal static partial bool rupdf_document_is_reflowable(SafeDocumentHandle doc);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static unsafe partial bool rupdf_document_layout(nint doc, NativeLayout* layout, out nint outErr);
+    internal static unsafe partial bool rupdf_document_layout(SafeDocumentHandle doc, NativeLayout* layout, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_document_metadata(nint doc, string key, out nint outErr);
+    internal static partial nint rupdf_document_metadata(SafeDocumentHandle doc, string key, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_document_page_label(nint doc, nuint pageIndex, out nint outErr);
+    internal static partial nint rupdf_document_page_label(SafeDocumentHandle doc, nuint pageIndex, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_document_outline(nint doc, out nint outErr);
+    internal static partial nint rupdf_document_outline(SafeDocumentHandle doc, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_document_load_page(nint doc, nuint index, out nint outErr);
+    internal static partial nint rupdf_document_load_page(SafeDocumentHandle doc, nuint index, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_document_search(nint doc, string needle, string? options, out nint outErr);
+    internal static partial nint rupdf_document_search(SafeDocumentHandle doc, string needle, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_document_take_warnings(nint doc, out nint outErr);
+    internal static partial nint rupdf_document_take_warnings(SafeDocumentHandle doc, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_document_free(nint doc);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_page_index(nint page);
+    internal static partial nuint rupdf_page_index(SafePageHandle page);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_page_bounds(nint page);
+    internal static partial NativeRect rupdf_page_bounds(SafePageHandle page);
 
     [LibraryImport(LibName)]
-    internal static unsafe partial nint rupdf_page_render(nint page, NativeRenderConfig* config, out nint outErr);
+    internal static unsafe partial nint rupdf_page_render(SafePageHandle page, NativeRenderConfig* config, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_page_display_list(nint page, out nint outErr);
+    internal static partial nint rupdf_page_display_list(SafePageHandle page, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_page_text(nint page, string? options, out nint outErr);
+    internal static partial nint rupdf_page_text(SafePageHandle page, string? options, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_page_search(nint page, string needle, string? options, out nint outErr);
+    internal static partial nint rupdf_page_search(SafePageHandle page, string needle, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_page_links(nint page, out nint outErr);
+    internal static partial nint rupdf_page_links(SafePageHandle page, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_page_free(nint page);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_display_list_bounds(nint list);
+    internal static partial NativeRect rupdf_display_list_bounds(SafeDisplayListHandle list);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_display_list_len(nint list);
+    internal static partial nuint rupdf_display_list_len(SafeDisplayListHandle list);
 
     [LibraryImport(LibName)]
-    internal static unsafe partial nint rupdf_display_list_render(nint list, NativeRenderConfig* config, out nint outErr);
+    internal static unsafe partial nint rupdf_display_list_render(SafeDisplayListHandle list, NativeRenderConfig* config, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_display_list_text(nint list, string? options, out nint outErr);
+    internal static partial nint rupdf_display_list_text(SafeDisplayListHandle list, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_display_list_free(nint list);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_outline_count(nint outline);
+    internal static partial nuint rupdf_outline_count(SafeOutlineHandle outline);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_outline_level(nint outline, nuint index);
+    internal static partial uint rupdf_outline_level(SafeOutlineHandle outline, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_outline_page(nint outline, nuint index);
+    internal static partial int rupdf_outline_page(SafeOutlineHandle outline, nuint index);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_outline_is_open(nint outline, nuint index);
+    internal static partial bool rupdf_outline_is_open(SafeOutlineHandle outline, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_outline_title(nint outline, nuint index, out nint outErr);
+    internal static partial nint rupdf_outline_title(SafeOutlineHandle outline, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_outline_uri(nint outline, nuint index, out nint outErr);
+    internal static partial nint rupdf_outline_uri(SafeOutlineHandle outline, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_outline_free(nint outline);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_link_count(nint links);
+    internal static partial nuint rupdf_link_count(SafeLinkHandle links);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_link_rect(nint links, nuint index);
+    internal static partial NativeRect rupdf_link_rect(SafeLinkHandle links, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_link_dest_page(nint links, nuint index);
+    internal static partial int rupdf_link_dest_page(SafeLinkHandle links, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_link_uri(nint links, nuint index, out nint outErr);
+    internal static partial nint rupdf_link_uri(SafeLinkHandle links, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial NativeQuad rupdf_link_quad(nint links, nuint index);
+    internal static partial NativeQuad rupdf_link_quad(SafeLinkHandle links, nuint index);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_link_free(nint links);
@@ -395,33 +395,33 @@ internal static partial class NativeMethods
         nint ctx, byte* data, nuint len, string? hint, NativeLayout* layout, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_office_document_format(nint office);
+    internal static partial int rupdf_office_document_format(SafeOfficeDocumentHandle office);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_office_document_layout(
-        nint office, float width, float height, float fontSize, out nint outErr);
+        SafeOfficeDocumentHandle office, float width, float height, float fontSize, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_office_document_page_count(nint office, out nint outErr);
+    internal static partial nuint rupdf_office_document_page_count(SafeOfficeDocumentHandle office, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial NativeRect rupdf_office_document_page_bounds(
-        nint office, nuint pageIndex, out nint outErr);
+        SafeOfficeDocumentHandle office, nuint pageIndex, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial nint rupdf_office_document_render_page(
-        nint office, nuint pageIndex, NativeRenderConfig* config, out nint outErr);
+        SafeOfficeDocumentHandle office, nuint pageIndex, NativeRenderConfig* config, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_office_document_to_pdf_bytes(
-        nint office, out nint outData, out nuint outLen, out nint outErr);
+        SafeOfficeDocumentHandle office, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_office_document_convert(
-        nint office, string outPath, string? formatName, string? options, out nint outErr);
+        SafeOfficeDocumentHandle office, string outPath, string? formatName, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_office_document_as_document(nint office, out nint outErr);
+    internal static partial nint rupdf_office_document_as_document(SafeOfficeDocumentHandle office, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_office_document_free(nint office);
@@ -431,81 +431,81 @@ internal static partial class NativeMethods
     // =========================================================================
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_pixmap_width(nint pixmap);
+    internal static partial uint rupdf_pixmap_width(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_pixmap_height(nint pixmap);
+    internal static partial uint rupdf_pixmap_height(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial NativeIRect rupdf_pixmap_area(nint pixmap);
+    internal static partial NativeIRect rupdf_pixmap_area(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pixmap_channels(nint pixmap);
+    internal static partial nuint rupdf_pixmap_channels(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pixmap_stride_bytes(nint pixmap);
+    internal static partial nuint rupdf_pixmap_stride_bytes(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_pixmap_has_alpha(nint pixmap);
+    internal static partial bool rupdf_pixmap_has_alpha(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial byte rupdf_pixmap_bits_per_sample(nint pixmap);
+    internal static partial byte rupdf_pixmap_bits_per_sample(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_samples(nint pixmap, out nuint outLen);
+    internal static partial nint rupdf_pixmap_samples(SafePixmapHandle pixmap, out nuint outLen);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_pixmap_resolution(
-        nint pixmap, out float outXDpi, out float outYDpi);
+        SafePixmapHandle pixmap, out float outXDpi, out float outYDpi);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_pixmap_clear(nint pixmap, [MarshalAs(UnmanagedType.U1)] bool transparent);
+    internal static partial void rupdf_pixmap_clear(SafePixmapHandle pixmap, [MarshalAs(UnmanagedType.U1)] bool transparent);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_pixmap_invert(nint pixmap);
+    internal static partial void rupdf_pixmap_invert(SafePixmapHandle pixmap);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pixmap_invert_luminance(nint pixmap, out nint outErr);
+    internal static partial int rupdf_pixmap_invert_luminance(SafePixmapHandle pixmap, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_pixmap_gamma(nint pixmap, float power);
+    internal static partial void rupdf_pixmap_gamma(SafePixmapHandle pixmap, float power);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pixmap_tint(
-        nint pixmap, byte br, byte bg, byte bb, byte wr, byte wg, byte wb, out nint outErr);
+        SafePixmapHandle pixmap, byte br, byte bg, byte bb, byte wr, byte wg, byte wb, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_convert(nint pixmap, nint cs, out nint outErr);
+    internal static partial nint rupdf_pixmap_convert(SafePixmapHandle pixmap, SafeColorSpaceHandle cs, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_to_opaque(nint pixmap, out nint outErr);
+    internal static partial nint rupdf_pixmap_to_opaque(SafePixmapHandle pixmap, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_crop(nint pixmap, NativeIRect area, out nint outErr);
+    internal static partial nint rupdf_pixmap_crop(SafePixmapHandle pixmap, NativeIRect area, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_subsample(nint pixmap, byte shift, out nint outErr);
+    internal static partial nint rupdf_pixmap_subsample(SafePixmapHandle pixmap, byte shift, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_deskew(nint pixmap, out nint outErr);
+    internal static partial nint rupdf_pixmap_deskew(SafePixmapHandle pixmap, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pixmap_autowarp(nint pixmap, out nint outErr);
+    internal static partial nint rupdf_pixmap_autowarp(SafePixmapHandle pixmap, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pixmap_encode_png(
-        nint pixmap, out nint outData, out nuint outLen, out nint outErr);
+        SafePixmapHandle pixmap, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pixmap_encode_jpeg(
-        nint pixmap, byte quality, out nint outData, out nuint outLen, out nint outErr);
+        SafePixmapHandle pixmap, byte quality, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int rupdf_pixmap_save_png(nint pixmap, string path, out nint outErr);
+    internal static partial int rupdf_pixmap_save_png(SafePixmapHandle pixmap, string path, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int rupdf_pixmap_save_jpeg(nint pixmap, string path, byte quality, out nint outErr);
+    internal static partial int rupdf_pixmap_save_jpeg(SafePixmapHandle pixmap, string path, byte quality, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_pixmap_free(nint pixmap);
@@ -515,63 +515,63 @@ internal static partial class NativeMethods
     // =========================================================================
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_text_page_to_string(nint textPage, string? formatName, out nint outErr);
+    internal static partial nint rupdf_text_page_to_string(SafeTextPageHandle textPage, string? formatName, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_text_page_bounds(nint textPage);
+    internal static partial NativeRect rupdf_text_page_bounds(SafeTextPageHandle textPage);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_text_page_block_count(nint textPage);
+    internal static partial nuint rupdf_text_page_block_count(SafeTextPageHandle textPage);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_text_page_block_bounds(nint textPage, nuint index);
+    internal static partial NativeRect rupdf_text_page_block_bounds(SafeTextPageHandle textPage, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_text_page_block_kind(nint textPage, nuint index);
+    internal static partial int rupdf_text_page_block_kind(SafeTextPageHandle textPage, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_text_page_line_count(nint textPage);
+    internal static partial nuint rupdf_text_page_line_count(SafeTextPageHandle textPage);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_text_page_line_bounds(nint textPage, nuint index);
+    internal static partial NativeRect rupdf_text_page_line_bounds(SafeTextPageHandle textPage, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial float rupdf_text_page_line_font_size(nint textPage, nuint index);
+    internal static partial float rupdf_text_page_line_font_size(SafeTextPageHandle textPage, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_text_page_line_text(nint textPage, nuint index, out nint outErr);
+    internal static partial nint rupdf_text_page_line_text(SafeTextPageHandle textPage, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_text_page_table_count(nint textPage);
+    internal static partial nuint rupdf_text_page_table_count(SafeTextPageHandle textPage);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_text_page_table_csv(nint textPage, nuint index, out nint outErr);
+    internal static partial nint rupdf_text_page_table_csv(SafeTextPageHandle textPage, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_text_page_copy_selection(
-        nint textPage, NativePoint a, NativePoint b, int mode, out nint outErr);
+        SafeTextPageHandle textPage, NativePoint a, NativePoint b, int mode, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_text_page_search(
-        nint textPage, string needle, string? options, out nint outErr);
+        SafeTextPageHandle textPage, string needle, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_text_page_free(nint textPage);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_search_hit_count(nint hits);
+    internal static partial nuint rupdf_search_hit_count(SafeSearchHitHandle hits);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_search_hit_page(nint hits, nuint index);
+    internal static partial nuint rupdf_search_hit_page(SafeSearchHitHandle hits, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_search_hit_quad_count(nint hits, nuint index);
+    internal static partial nuint rupdf_search_hit_quad_count(SafeSearchHitHandle hits, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial NativeQuad rupdf_search_hit_quad(nint hits, nuint index, nuint quadIndex);
+    internal static partial NativeQuad rupdf_search_hit_quad(SafeSearchHitHandle hits, nuint index, nuint quadIndex);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_search_hit_rect(nint hits, nuint index);
+    internal static partial NativeRect rupdf_search_hit_rect(SafeSearchHitHandle hits, nuint index);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_search_hit_free(nint hits);
@@ -586,41 +586,41 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_story_append_element(
-        nint story, string tag, string? text, string? styleProp, string? styleVal, out nint outErr);
+        SafeStoryHandle story, string tag, string? text, string? styleProp, string? styleVal, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_story_place(
-        nint story, NativeRect area, out NativePlacement outPlacement, out nint outErr);
+        SafeStoryHandle story, NativeRect area, out NativePlacement outPlacement, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_story_place_fitted(
-        nint story, NativeRect area, int fitMode, float minVal, float maxVal,
+        SafeStoryHandle story, NativeRect area, int fitMode, float minVal, float maxVal,
         out NativePlacement outPlacement, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_story_draw_to_display_list(
-        nint story, NativeRect bounds, NativeMatrix transform, out nint outErr);
+        SafeStoryHandle story, NativeRect bounds, NativeMatrix transform, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_story_draw_to_writer(
-        nint story, nint writer, NativeRect pageBounds, NativeMatrix transform, out nint outErr);
+        SafeStoryHandle story, SafeWriterHandle writer, NativeRect pageBounds, NativeMatrix transform, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_story_advance(nint story);
+    internal static partial void rupdf_story_advance(SafeStoryHandle story);
 
     [LibraryImport(LibName)]
-    internal static partial void rupdf_story_restart(nint story);
+    internal static partial void rupdf_story_restart(SafeStoryHandle story);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_story_is_finished(nint story);
+    internal static partial bool rupdf_story_is_finished(SafeStoryHandle story);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_story_cancel_token(nint story, out nint outErr);
+    internal static partial nint rupdf_story_cancel_token(SafeStoryHandle story, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_story_write_pdf_bytes(
-        nint story, NativeRect pageBounds, NativeRect contentRect,
+        SafeStoryHandle story, NativeRect pageBounds, NativeRect contentRect,
         out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName)]
@@ -636,62 +636,62 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_writer_set_info(
-        nint writer, string? title, string? author, string? subject, out nint outErr);
+        SafeWriterHandle writer, string? title, string? author, string? subject, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_writer_add_page(nint writer, nint displayList, out nint outErr);
+    internal static partial int rupdf_writer_add_page(SafeWriterHandle writer, SafeDisplayListHandle displayList, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_writer_finish(nint writer, out nint outErr);
+    internal static partial int rupdf_writer_finish(SafeWriterHandle writer, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_writer_finish_bytes(
-        nint writer, out nint outData, out nuint outLen, out nint outErr);
+        SafeWriterHandle writer, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_writer_free(nint writer);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int rupdf_document_convert_to_path(
-        nint doc, string outPath, string? formatName, string? options,
+        SafeDocumentHandle doc, string outPath, string? formatName, string? options,
         nuint* pages, nuint pageCount, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int rupdf_document_convert_to_bytes(
-        nint doc, string formatName, string? options,
+        SafeDocumentHandle doc, string formatName, string? options,
         nuint* pages, nuint pageCount, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_document_compare(
-        nint left, nint right, int mode, float dpi, out nint outErr);
+        SafeDocumentHandle left, SafeDocumentHandle right, int mode, float dpi, out nint outErr);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_comparison_report_is_equal(nint report);
+    internal static partial bool rupdf_comparison_report_is_equal(SafeComparisonReportHandle report);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_comparison_report_differing_page_count(nint report);
+    internal static partial nuint rupdf_comparison_report_differing_page_count(SafeComparisonReportHandle report);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_comparison_report_summary(nint report, out nint outErr);
+    internal static partial nint rupdf_comparison_report_summary(SafeComparisonReportHandle report, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_comparison_report_free(nint report);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_document_validate_pdf(
-        nint doc, string? pdfaLevel, string? pdfuaLevel, out nint outErr);
+        SafeDocumentHandle doc, string? pdfaLevel, string? pdfuaLevel, out nint outErr);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_validation_report_is_valid(nint report);
+    internal static partial bool rupdf_validation_report_is_valid(SafeValidationReportHandle report);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_validation_report_violation_count(nint report);
+    internal static partial nuint rupdf_validation_report_violation_count(SafeValidationReportHandle report);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_validation_report_violation(
-        nint report, nuint index, out nint outErr);
+        SafeValidationReportHandle report, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_validation_report_free(nint report);
@@ -704,398 +704,402 @@ internal static partial class NativeMethods
     internal static partial nint rupdf_pdf_new();
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_from_document(nint doc, out nint outErr);
+    internal static partial nint rupdf_pdf_from_document(SafeDocumentHandle doc, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_to_document(nint pdf, out nint outErr);
+    internal static partial nint rupdf_pdf_to_document(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_pdf_version(nint pdf);
+    internal static partial uint rupdf_pdf_version(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pdf_page_count(nint pdf);
+    internal static partial nuint rupdf_pdf_page_count(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_permissions(nint pdf);
+    internal static partial int rupdf_pdf_permissions(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_insert_blank_page(
-        nint pdf, nuint at, float width, float height, out nint outErr);
+        SafePdfHandle pdf, nuint at, float width, float height, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_delete_page(nint pdf, nuint at, out nint outErr);
+    internal static partial int rupdf_pdf_delete_page(SafePdfHandle pdf, nuint at, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_move_page(
-        nint pdf, nuint fromIndex, nuint toIndex, out nint outErr);
+        SafePdfHandle pdf, nuint fromIndex, nuint toIndex, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_rearrange_pages(
-        nint pdf, nuint* order, nuint orderLen, out nint outErr);
+        SafePdfHandle pdf, nuint* order, nuint orderLen, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_merge_from(nint dst, nint src, out nint outErr);
+    internal static partial int rupdf_pdf_merge_from(SafePdfHandle dst, SafePdfHandle src, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_graft_pages(
-        nint dst, nint src, nuint* srcPages, nuint srcCount, nuint at, out nint outErr);
+        SafePdfHandle dst, SafePdfHandle src, nuint* srcPages, nuint srcCount, nuint at, out nint outErr);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_pdf_undo(nint pdf);
+    internal static partial bool rupdf_pdf_undo(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_pdf_redo(nint pdf);
+    internal static partial bool rupdf_pdf_redo(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_pdf_can_undo(nint pdf);
+    internal static partial bool rupdf_pdf_can_undo(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_pdf_can_redo(nint pdf);
+    internal static partial bool rupdf_pdf_can_redo(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_save_to_bytes(
-        nint pdf, [MarshalAs(UnmanagedType.U1)] bool incremental, byte garbage,
+        SafePdfHandle pdf, [MarshalAs(UnmanagedType.U1)] bool incremental, byte garbage,
         [MarshalAs(UnmanagedType.U1)] bool compress, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_save_to_path(
-        nint pdf, string path, [MarshalAs(UnmanagedType.U1)] bool incremental, byte garbage,
+        SafePdfHandle pdf, string path, [MarshalAs(UnmanagedType.U1)] bool incremental, byte garbage,
         [MarshalAs(UnmanagedType.U1)] bool compress, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_save_to_bytes_with_options(
-        nint pdf, string? options, out nint outData, out nuint outLen, out nint outErr);
+        SafePdfHandle pdf, string? options, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_save_with_options(
-        nint pdf, string path, string? options, out nint outErr);
+        SafePdfHandle pdf, string path, string? options, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_export_xfdf(nint pdf, out nint outErr);
+    internal static partial nint rupdf_pdf_export_xfdf(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int rupdf_pdf_import_xfdf(nint pdf, string xfdfXml, out nint outErr);
+    internal static partial int rupdf_pdf_import_xfdf(SafePdfHandle pdf, string xfdfXml, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_export_fdf(
-        nint pdf, out nint outData, out nuint outLen, out nint outErr);
+        SafePdfHandle pdf, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_import_fdf(
-        nint pdf, byte* data, nuint len, out nint outErr);
+        SafePdfHandle pdf, byte* data, nuint len, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_pdf_free(nint pdf);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pdf_annot_count(nint pdf, nuint pageIndex, out nint outErr);
+    internal static partial nuint rupdf_pdf_annot_count(SafePdfHandle pdf, nuint pageIndex, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial nint rupdf_pdf_annot_get(
-        nint pdf, nuint pageIndex, nuint annotIndex, out nint outErr);
+        SafePdfHandle pdf, nuint pageIndex, nuint annotIndex, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_pdf_annot_create(
-        nint pdf, nuint pageIndex, string kindName, NativeRect rect,
+        SafePdfHandle pdf, nuint pageIndex, string kindName, NativeRect rect,
         string? contents, string? author, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_annot_set_contents(
-        nint pdf, nint annot, string contents, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, string contents, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_annot_set_author(
-        nint pdf, nint annot, string author, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, string author, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_annot_set_rect(
-        nint pdf, nint annot, NativeRect rect, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, NativeRect rect, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_annot_set_color(
-        nint pdf, nint annot, float* components, nuint count, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, float* components, nuint count, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_annot_set_interior_color(
-        nint pdf, nint annot, float* components, nuint count, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, float* components, nuint count, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_annot_set_opacity(
-        nint pdf, nint annot, float opacity, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, float opacity, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_annot_set_flags(
-        nint pdf, nint annot, uint flags, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, uint flags, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_annot_set_border_width(
-        nint pdf, nint annot, float width, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, float width, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_annot_set_quad_points(
-        nint pdf, nint annot, NativeQuad* quads, nuint count, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, NativeQuad* quads, nuint count, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static unsafe partial int rupdf_pdf_annot_set_vertices(
-        nint pdf, nint annot, NativePoint* points, nuint count, out nint outErr);
+        SafePdfHandle pdf, SafeAnnotHandle annot, NativePoint* points, nuint count, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_annot_update(nint pdf, nint annot, out nint outErr);
+    internal static partial int rupdf_pdf_annot_update(SafePdfHandle pdf, SafeAnnotHandle annot, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_annot_delete(nint pdf, nint annot, out nint outErr);
+    internal static partial int rupdf_pdf_annot_delete(SafePdfHandle pdf, SafeAnnotHandle annot, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_annot_subtype(nint annot, out nint outErr);
+    internal static partial nint rupdf_annot_subtype(SafeAnnotHandle annot, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_annot_rect(nint annot);
+    internal static partial NativeRect rupdf_annot_rect(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_annot_contents(nint annot, out nint outErr);
+    internal static partial nint rupdf_annot_contents(SafeAnnotHandle annot, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_annot_author(nint annot, out nint outErr);
+    internal static partial nint rupdf_annot_author(SafeAnnotHandle annot, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial float rupdf_annot_opacity(nint annot);
+    internal static partial float rupdf_annot_opacity(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_annot_page(nint annot);
+    internal static partial nuint rupdf_annot_page(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_annot_flags(nint annot);
+    internal static partial uint rupdf_annot_flags(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static partial float rupdf_annot_border_width(nint annot);
+    internal static partial float rupdf_annot_border_width(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static unsafe partial nuint rupdf_annot_color(nint annot, float* outComponents);
+    internal static unsafe partial nuint rupdf_annot_color(SafeAnnotHandle annot, float* outComponents);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_annot_quad_count(nint annot);
+    internal static partial nuint rupdf_annot_quad_count(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static partial NativeQuad rupdf_annot_quad(nint annot, nuint index);
+    internal static partial NativeQuad rupdf_annot_quad(SafeAnnotHandle annot, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_annot_vertex_count(nint annot);
+    internal static partial nuint rupdf_annot_vertex_count(SafeAnnotHandle annot);
 
     [LibraryImport(LibName)]
-    internal static partial NativePoint rupdf_annot_vertex(nint annot, nuint index);
+    internal static partial NativePoint rupdf_annot_vertex(SafeAnnotHandle annot, nuint index);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_annot_free(nint annot);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pdf_widget_count(nint pdf);
+    internal static partial nuint rupdf_pdf_widget_count(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_widget_get(nint pdf, nuint index, out nint outErr);
+    internal static partial nint rupdf_pdf_widget_get(SafePdfHandle pdf, nuint index, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial nint rupdf_pdf_widget_find(nint pdf, string name, out nint outErr);
+    internal static partial nint rupdf_pdf_widget_find(SafePdfHandle pdf, string name, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_pdf_widget_create(
-        nint pdf, nuint pageIndex, string name, string kindName, NativeRect rect, out nint outErr);
+        SafePdfHandle pdf, nuint pageIndex, string name, string kindName, NativeRect rect, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_widget_set_value(
-        nint pdf, nint widget, string value, out nint outErr);
+        SafePdfHandle pdf, SafeWidgetHandle widget, string value, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_widget_name(nint widget, out nint outErr);
+    internal static partial nint rupdf_widget_name(SafeWidgetHandle widget, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_widget_kind(nint widget, out nint outErr);
+    internal static partial nint rupdf_widget_kind(SafeWidgetHandle widget, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_widget_value(nint widget, out nint outErr);
+    internal static partial nint rupdf_widget_value(SafeWidgetHandle widget, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial NativeRect rupdf_widget_rect(nint widget);
-
-    [LibraryImport(LibName)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_widget_is_read_only(nint widget);
+    internal static partial NativeRect rupdf_widget_rect(SafeWidgetHandle widget);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_widget_is_checked(nint widget);
+    internal static partial bool rupdf_widget_is_read_only(SafeWidgetHandle widget);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_widget_object_number(nint widget);
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_widget_is_checked(SafeWidgetHandle widget);
+
+    [LibraryImport(LibName)]
+    internal static partial uint rupdf_widget_object_number(SafeWidgetHandle widget);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_widget_free(nint widget);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_verify_signatures(nint pdf, out nint outErr);
+    internal static partial nint rupdf_pdf_verify_signatures(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_signature_report_count(nint report);
+    internal static unsafe partial nint rupdf_pdf_verify_signatures_with_roots(
+        SafePdfHandle pdf, nint* rootCerts, nuint* rootLens, nuint rootCount, out nint outErr);
 
     [LibraryImport(LibName)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_signature_report_is_valid(nint report, nuint index);
-
-    [LibraryImport(LibName)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_signature_report_crypto_valid(nint report, nuint index);
+    internal static partial nuint rupdf_signature_report_count(SafeSignatureReportHandle report);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_signature_report_chain_trusted(nint report, nuint index);
+    internal static partial bool rupdf_signature_report_is_valid(SafeSignatureReportHandle report, nuint index);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_signature_report_intact(nint report, nuint index);
+    internal static partial bool rupdf_signature_report_crypto_valid(SafeSignatureReportHandle report, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_signature_report_field_name(nint report, nuint index, out nint outErr);
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_signature_report_chain_trusted(SafeSignatureReportHandle report, nuint index);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_signature_report_signer_name(nint report, nuint index, out nint outErr);
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool rupdf_signature_report_intact(SafeSignatureReportHandle report, nuint index);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_signature_report_field_name(SafeSignatureReportHandle report, nuint index, out nint outErr);
+
+    [LibraryImport(LibName)]
+    internal static partial nint rupdf_signature_report_signer_name(SafeSignatureReportHandle report, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_signature_report_free(nint report);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int rupdf_pdf_sign_pkcs12(
-        nint pdf, byte* pkcs12Data, nuint pkcs12Len, string password,
+        SafePdfHandle pdf, byte* pkcs12Data, nuint pkcs12Len, string password,
         string? fieldName, string? reason, string? location, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_verify_signatures_json(nint pdf, out nint outErr);
+    internal static partial nint rupdf_pdf_verify_signatures_json(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_clear_signatures(
-        nint pdf, string? fieldName, out nint outErr);
+        SafePdfHandle pdf, string? fieldName, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_bake(
-        nint pdf, [MarshalAs(UnmanagedType.U1)] bool annotations,
+        SafePdfHandle pdf, [MarshalAs(UnmanagedType.U1)] bool annotations,
         [MarshalAs(UnmanagedType.U1)] bool forms, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int rupdf_pdf_redact_rects(
-        nint pdf, nuint pageIndex, NativeRect* rects, nuint rectCount,
+        SafePdfHandle pdf, nuint pageIndex, NativeRect* rects, nuint rectCount,
         string? overlayText, out nint outErr);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_rewrite_images(
-        nint pdf, float targetDpi, byte jpegQuality, out nint outErr);
+        SafePdfHandle pdf, float targetDpi, byte jpegQuality, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_subset_fonts(nint pdf, out nint outErr);
+    internal static partial int rupdf_pdf_subset_fonts(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_deduplicate(nint pdf, out nint outErr);
+    internal static partial int rupdf_pdf_deduplicate(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int rupdf_pdf_recolor(nint pdf, string targetColors, out nint outErr);
+    internal static partial int rupdf_pdf_recolor(SafePdfHandle pdf, string targetColors, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
-    internal static partial int rupdf_pdf_trim(nint pdf, string? boxName, out nint outErr);
+    internal static partial int rupdf_pdf_trim(SafePdfHandle pdf, string? boxName, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial int rupdf_pdf_poster(nint pdf, uint cols, uint rows, out nint outErr);
+    internal static partial int rupdf_pdf_poster(SafePdfHandle pdf, uint cols, uint rows, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_audit_json(nint pdf, nuint topN, out nint outErr);
+    internal static partial nint rupdf_pdf_audit_json(SafePdfHandle pdf, nuint topN, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pdf_layer_count(nint pdf);
+    internal static partial nuint rupdf_pdf_layer_count(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_layer_name(nint pdf, nuint index, out nint outErr);
+    internal static partial nint rupdf_pdf_layer_name(SafePdfHandle pdf, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool rupdf_pdf_layer_is_visible(nint pdf, nuint index);
+    internal static partial bool rupdf_pdf_layer_is_visible(SafePdfHandle pdf, nuint index);
 
     [LibraryImport(LibName)]
     internal static partial int rupdf_pdf_layer_set_visible(
-        nint pdf, nuint index, [MarshalAs(UnmanagedType.U1)] bool visible, out nint outErr);
+        SafePdfHandle pdf, nuint index, [MarshalAs(UnmanagedType.U1)] bool visible, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_pdf_embedded_file_count(nint pdf);
+    internal static partial nuint rupdf_pdf_embedded_file_count(SafePdfHandle pdf);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_embedded_file_name(nint pdf, nuint index, out nint outErr);
+    internal static partial nint rupdf_pdf_embedded_file_name(SafePdfHandle pdf, nuint index, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_embedded_file_extract(
-        nint pdf, string name, out nint outData, out nuint outLen, out nint outErr);
+        SafePdfHandle pdf, string name, out nint outData, out nuint outLen, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int rupdf_pdf_embedded_file_add(
-        nint pdf, string name, byte* data, nuint len,
+        SafePdfHandle pdf, string name, byte* data, nuint len,
         string? mimeType, string? description, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_embedded_file_delete(
-        nint pdf, string name, out nint outErr);
+        SafePdfHandle pdf, string name, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_set_collection(
-        nint pdf, string? viewMode, string? initialDoc, out nint outErr);
+        SafePdfHandle pdf, string? viewMode, string? initialDoc, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_pdf_extract_invoice(nint pdf, out nint outErr);
+    internal static partial nint rupdf_pdf_extract_invoice(SafePdfHandle pdf, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static unsafe partial int rupdf_pdf_embed_invoice(
-        nint pdf, byte* xmlData, nuint xmlLen, string? standard, string? profile, out nint outErr);
+        SafePdfHandle pdf, byte* xmlData, nuint xmlLen, string? standard, string? profile, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_set_outline_json(
-        nint pdf, string outlineJson, out nint outErr);
+        SafePdfHandle pdf, string outlineJson, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial int rupdf_pdf_add_ocr_layer_json(
-        nint pdf, nuint pageIndex, string wordsJson, out nint outErr);
+        SafePdfHandle pdf, nuint pageIndex, string wordsJson, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_barcode_encode(string formatName, string payload, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_barcode_width(nint barcode);
+    internal static partial uint rupdf_barcode_width(SafeBarcodeHandle barcode);
 
     [LibraryImport(LibName)]
-    internal static partial uint rupdf_barcode_height(nint barcode);
+    internal static partial uint rupdf_barcode_height(SafeBarcodeHandle barcode);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_to_pixmap(nint barcode, uint scale, out nint outErr);
+    internal static partial nint rupdf_barcode_to_pixmap(SafeBarcodeHandle barcode, uint scale, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_to_svg(nint barcode, float modulePx, out nint outErr);
+    internal static partial nint rupdf_barcode_to_svg(SafeBarcodeHandle barcode, float modulePx, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_to_display_list(nint barcode, NativeRect rect, out nint outErr);
+    internal static partial nint rupdf_barcode_to_display_list(SafeBarcodeHandle barcode, NativeRect rect, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_decode_pixmap(nint pixmap, out nint outErr);
+    internal static partial nint rupdf_barcode_decode_pixmap(SafePixmapHandle pixmap, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_decode_page(nint page, out nint outErr);
+    internal static partial nint rupdf_barcode_decode_page(SafePageHandle page, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_barcode_result_count(nint result);
+    internal static partial nuint rupdf_barcode_result_count(SafeBarcodeResultHandle result);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_result_format(nint result, nuint index, out nint outErr);
+    internal static partial nint rupdf_barcode_result_format(SafeBarcodeResultHandle result, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_barcode_result_text(nint result, nuint index, out nint outErr);
+    internal static partial nint rupdf_barcode_result_text(SafeBarcodeResultHandle result, nuint index, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial NativeQuad rupdf_barcode_result_quad(nint result, nuint index);
+    internal static partial NativeQuad rupdf_barcode_result_quad(SafeBarcodeResultHandle result, nuint index);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_barcode_free(nint barcode);
@@ -1122,20 +1126,20 @@ internal static partial class NativeMethods
     internal static partial nint rupdf_ocr_engine_new_neural(string? modelDir, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_ocr_engine_name(nint engine, out nint outErr);
+    internal static partial nint rupdf_ocr_engine_name(SafeOcrEngineHandle engine, out nint outErr);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     internal static partial nint rupdf_ocr_recognize_pixmap(
-        nint engine, nint pixmap, string? language, out nint outErr);
+        SafeOcrEngineHandle engine, SafePixmapHandle pixmap, string? language, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial nint rupdf_ocr_result_text(nint result, out nint outErr);
+    internal static partial nint rupdf_ocr_result_text(SafeOcrResultHandle result, out nint outErr);
 
     [LibraryImport(LibName)]
-    internal static partial float rupdf_ocr_result_confidence(nint result);
+    internal static partial float rupdf_ocr_result_confidence(SafeOcrResultHandle result);
 
     [LibraryImport(LibName)]
-    internal static partial nuint rupdf_ocr_result_block_count(nint result);
+    internal static partial nuint rupdf_ocr_result_block_count(SafeOcrResultHandle result);
 
     [LibraryImport(LibName)]
     internal static partial void rupdf_ocr_engine_free(nint engine);

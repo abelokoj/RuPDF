@@ -1,4 +1,4 @@
-//! Document, Page, DisplayList, Outline, Link, and OfficeDocument (`mu-office-lib` parity) C ABI.
+//! Document, Page, DisplayList, Outline, Link, and OfficeDocument C ABI.
 
 use std::ffi::c_char;
 use std::ptr;
@@ -16,7 +16,7 @@ use rupdf_stext::{SearchOptions, StextOptions};
 use crate::context::RupdfContext;
 use crate::error::{
     FfiError, RupdfError, cstr_to_str, ffi_catch, ffi_try_code, ffi_try_ptr, ffi_try_string,
-    free_box, opt_cstr_to_str, require_mut, require_ref,
+    free_box, opt_cstr_to_str, raw_slice, require_mut, require_ref,
 };
 use crate::pixmap::RupdfPixmap;
 use crate::text::{RupdfSearchHit, RupdfTextPage};
@@ -65,7 +65,7 @@ pub struct RupdfLink {
 }
 
 /// Dedicated Office document handle (`DOCX`, `XLSX`, `PPTX`, `ODT`, `ODS`, `ODP`, `HWPX`)
-/// providing full `mu-office-lib` open, layout, render, text, search, and conversion parity.
+/// providing open, layout, render, text, search, and conversion support.
 #[derive(Debug, Clone)]
 pub struct RupdfOfficeDocument {
     pub(crate) doc: Document,
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn rupdf_document_open_bytes(
             if data.is_null() {
                 return Err(FfiError::null_ptr("data"));
             }
-            let bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(data, len));
+            let bytes: Arc<[u8]> = Arc::from(raw_slice(data, len, "data")?);
             let hint = opt_cstr_to_str(hint, "hint")?;
             let open_opts = if let Some(ctx) = ctx.as_ref() {
                 ctx.open_options(opts)?
@@ -300,7 +300,7 @@ pub unsafe extern "C" fn rupdf_document_open_bytes_as(
                 return Err(FfiError::null_ptr("data"));
             }
             let fmt = DocumentFormat::try_from(format).map_err(FfiError::invalid_arg)?;
-            let bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(data, len));
+            let bytes: Arc<[u8]> = Arc::from(raw_slice(data, len, "data")?);
             let open_opts = if let Some(ctx) = ctx.as_ref() {
                 ctx.open_options(opts)?
             } else {
@@ -326,8 +326,20 @@ unsafe fn open_options_without_ctx(
         open.password = Some(unsafe { cstr_to_str(raw.password, "password") }?.to_owned());
     }
     if raw.layout.width > 0.0 {
-        // SAFETY: caller guarantees `raw.layout.user_css` is valid or NULL.
-        open.layout = unsafe { layout_from_c(&raw.layout) }?;
+        open.layout.width = raw.layout.width;
+        if raw.layout.height >= 0.0 {
+            open.layout.height = raw.layout.height;
+        }
+    } else if raw.layout.height > 0.0 {
+        open.layout.height = raw.layout.height;
+    }
+    if raw.layout.font_size > 0.0 {
+        open.layout.font_size = raw.layout.font_size;
+    }
+    open.layout.document_css = raw.layout.document_css;
+    if !raw.layout.user_css.is_null() {
+        // SAFETY: caller guarantees `user_css` is valid NUL-terminated UTF-8.
+        open.layout.user_css = unsafe { cstr_to_str(raw.layout.user_css, "user_css") }?.to_owned();
     }
     if raw.max_bitmap_bytes > 0 {
         open.limits.max_bitmap = raw.max_bitmap_bytes;
@@ -704,7 +716,7 @@ pub unsafe extern "C" fn rupdf_page_display_list(
     }
 }
 
-/// Extracts structured text from `page` using optional `options_str` (MuPDF stext option syntax).
+/// Extracts structured text from `page` using optional `options_str` (stext option syntax).
 ///
 /// # Safety
 ///
@@ -1160,7 +1172,7 @@ pub unsafe extern "C" fn rupdf_link_free(links: *mut RupdfLink) {
 }
 
 // =========================================================================
-// OfficeDocument C ABI (`mu-office-lib` parity)
+// OfficeDocument C ABI
 // =========================================================================
 
 /// Opens an Office document (`DOCX`, `XLSX`, `PPTX`, `ODT`, `ODS`, `ODP`, `HWPX`) from `path`.
@@ -1219,7 +1231,7 @@ pub unsafe extern "C" fn rupdf_office_document_open_bytes(
             if data.is_null() {
                 return Err(FfiError::null_ptr("data"));
             }
-            let bytes: Arc<[u8]> = Arc::from(std::slice::from_raw_parts(data, len));
+            let bytes: Arc<[u8]> = Arc::from(raw_slice(data, len, "data")?);
             let hint = opt_cstr_to_str(hint, "hint")?;
             let mut open = if let Some(ctx) = ctx.as_ref() {
                 ctx.open_options(ptr::null())?

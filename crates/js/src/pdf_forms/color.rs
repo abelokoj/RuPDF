@@ -1,6 +1,6 @@
-//! Acrobat's colour arrays.
+//! PDF form colour arrays.
 
-/// A colour in one of the spaces that Acrobat scripts use. Parts run from 0 to 1.
+/// A colour in one of the spaces that PDF form scripts use. Parts run from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Color {
     Transparent,

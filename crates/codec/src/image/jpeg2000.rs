@@ -497,8 +497,8 @@ impl<'a> File<'a> {
             .unwrap_or(self.size.precisions[0]);
         let known = self.color.known(first_bits);
         let expected = known.as_ref().map_or(1, |(_, model, _)| model.components());
-        // Writers often leave the definition of an alpha channel out.
-        if self.definitions.is_empty() && order.len() == expected + 1 {
+        // Writers often leave the definition of an alpha channel out when a color space is given.
+        if self.definitions.is_empty() && known.is_some() && order.len() == expected + 1 {
             alpha = order.pop().map(|channel| (channel, AlphaMode::Straight));
         }
         let known = known.filter(|(_, model, _)| model.components() == order.len());
@@ -1131,24 +1131,22 @@ mod tests {
                     (y + 1.772 * cb_diff + 0.5).clamp(0.0, 255.0) as u8,
                 ]
             };
-            let quadrants = [
-                ((0, 0), expect_rgb(100.0, 0.0, 0.0)),
-                ((1, 0), expect_rgb(180.0, -30.0, 60.0)),
-                ((0, 1), expect_rgb(60.0, 50.0, -20.0)),
-                ((1, 1), expect_rgb(220.0, -40.0, -40.0)),
-            ];
-            for ((qx, qy), want) in quadrants {
-                for dy in 0..2_usize {
-                    for dx in 0..2_usize {
-                        let px = qx * 2 + dx;
-                        let py = qy * 2 + dy;
-                        let at = (py * 4 + px) * 3;
-                        assert_eq!(
-                            &img.data[at..at + 3],
-                            &want,
-                            "offset=({xosiz},{yosiz}) pixel=({px},{py})"
-                        );
-                    }
+            let comp_x0 = xosiz.div_ceil(2) as usize;
+            let comp_y0 = yosiz.div_ceil(2) as usize;
+            for py in 0..4_usize {
+                for px in 0..4_usize {
+                    let y_val = (y_plane[py * 4 + px] + 128) as f32;
+                    let sx = ((xosiz as usize + px) / 2).saturating_sub(comp_x0).min(1);
+                    let sy = ((yosiz as usize + py) / 2).saturating_sub(comp_y0).min(1);
+                    let cb_val = cb_plane[sy * 2 + sx] as f32;
+                    let cr_val = cr_plane[sy * 2 + sx] as f32;
+                    let want = expect_rgb(y_val, cb_val, cr_val);
+                    let at = (py * 4 + px) * 3;
+                    assert_eq!(
+                        &img.data[at..at + 3],
+                        &want,
+                        "offset=({xosiz},{yosiz}) pixel=({px},{py})"
+                    );
                 }
             }
         }
@@ -1315,5 +1313,109 @@ mod tests {
             assert!(img.data[6] > img.data[7] && img.data[7] > img.data[8]);
             assert_eq!(&img.data[6..9], &img.data[9..12]);
         }
+    }
+
+    #[test]
+    fn two_component_bare_j2k_is_other2_while_gray_jp2_keeps_alpha() {
+        let comp0: [i32; 8] = [
+            10 - 128,
+            20 - 128,
+            30 - 128,
+            40 - 128,
+            50 - 128,
+            60 - 128,
+            70 - 128,
+            80 - 128,
+        ];
+        let comp1: [i32; 4] = [100 - 128, 200 - 128, 150 - 128, 250 - 128];
+        let j2k = build_custom_j2k(
+            (0, 0, 4, 2),
+            &[((7, 1, 1), &comp0), ((7, 2, 1), &comp1)],
+            false,
+        );
+
+        let bare_info = info(&j2k).expect("2-comp bare J2K info");
+        assert_eq!(bare_info.model, SampleModel::Other(2));
+        let bare = decode(&j2k, &DecodeOptions::default())
+            .expect("2-comp bare J2K decode")
+            .image;
+        assert_eq!(bare.model, SampleModel::Other(2));
+        assert_eq!(bare.alpha, AlphaMode::None);
+        assert_eq!(&bare.data[0..4], &[10, 100, 20, 100]);
+        assert_eq!(&bare.data[4..8], &[30, 200, 40, 200]);
+
+        // Wrapping the same 2-comp codestream in JP2 with Gray color space keeps Straight alpha.
+        let gray_colr = wrap(b"colr", &[1, 0, 0, 0, 0, 0, 17]);
+        let jp2 = [
+            wrap(b"jP  ", b"\r\n\x87\n"),
+            wrap(b"ftyp", b"jp2 \0\0\0\0jp2 "),
+            wrap(b"jp2h", &gray_colr),
+            wrap(b"jp2c", &j2k),
+        ]
+        .concat();
+        let gray_alpha = decode(&jp2, &DecodeOptions::default())
+            .expect("2-comp Gray JP2 decode")
+            .image;
+        assert_eq!(gray_alpha.model, SampleModel::Gray);
+        assert_eq!(gray_alpha.alpha, AlphaMode::Straight);
+    }
+
+    #[test]
+    fn hostile_rgn_shift_excessive_poc_large_grid_step_and_u32_max_origin_are_safe() {
+        // 1. RGN shift > MAX_BITPLANES (32 and 255) must fail cleanly instead of panicking.
+        for bad_shift in [32_u8, 255] {
+            let mut j2k = stream(4, 4, 1);
+            j2k.extend([0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 0, 4, 4, 0, 1]); // COD
+            j2k.extend([0xff, 0x5c, 0, 4, 0x40, 0x40]); // QCD
+            j2k.extend([0xff, 0x5e, 0, 5, 0, 0, bad_shift]); // RGN: comp=0, style=0, shift
+            j2k.extend(b"\xff\x90\0\x0a\0\0\0\x0e\0\x01\xff\x93\xff\xd9");
+            let err = decode(&j2k, &DecodeOptions::default())
+                .expect_err("oversized RGN shift must be rejected");
+            assert!(matches!(err, CodecError::Corrupt(_)));
+        }
+
+        // 2. Main-header POC with > 256 entries must return LimitExceeded.
+        let mut many_poc = stream(4, 4, 1);
+        many_poc.extend([0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 0, 4, 4, 0, 1]); // COD
+        many_poc.extend([0xff, 0x5c, 0, 4, 0x40, 0x40]); // QCD
+        let poc_entries = 257_u16;
+        let lpoc = 2 + poc_entries * 7;
+        many_poc.extend([0xff, 0x5f]);
+        many_poc.extend(lpoc.to_be_bytes());
+        for _ in 0..poc_entries {
+            many_poc.extend([0, 0, 0, 1, 1, 1, 0]);
+        }
+        many_poc.extend(b"\xff\x90\0\x0a\0\0\0\x0e\0\x01\xff\x93\xff\xd9");
+        assert_eq!(
+            decode(&many_poc, &DecodeOptions::default()).expect_err("too many POC entries"),
+            CodecError::LimitExceeded
+        );
+
+        // 3. RPCL with decomp_levels = 20 and ppx = ppy = 15 (shift = 35 >= 32) must not hang.
+        let mut deep_rpcl = stream(4, 4, 1);
+        deep_rpcl.extend([0xff, 0x52, 0, 12, 0, 2, 0, 1, 0, 20, 4, 4, 0, 1]); // COD: RPCL, nl=20
+        let qcd_steps = 1 + 3 * 20;
+        deep_rpcl.extend([0xff, 0x5c]);
+        deep_rpcl.extend(((3 + qcd_steps) as u16).to_be_bytes());
+        deep_rpcl.push(0x40); // guard_bits=2, NoQuantization
+        deep_rpcl.resize(deep_rpcl.len() + qcd_steps, 0x40);
+        deep_rpcl.extend(b"\xff\x90\0\x0a\0\0\0\x0e\0\x01\xff\x93\xff\xd9");
+        let deep_img = decode(&deep_rpcl, &DecodeOptions::default())
+            .expect("deep RPCL with shift >= 32 should decode quickly")
+            .image;
+        assert_eq!((deep_img.width, deep_img.height), (4, 4));
+
+        // 4. Image origin near u32::MAX must not overflow (cbx + 1) * cb_w in build_precincts.
+        let samples = [10 - 128_i32; 16];
+        let high_origin = build_custom_j2k(
+            (u32::MAX - 4, u32::MAX - 4, u32::MAX, u32::MAX),
+            &[((7, 1, 1), &samples)],
+            false,
+        );
+        let high_img = decode(&high_origin, &DecodeOptions::default())
+            .expect("u32::MAX-shifted J2K should decode without overflow")
+            .image;
+        assert_eq!((high_img.width, high_img.height), (4, 4));
+        assert!(high_img.data.iter().all(|&v| v == 10));
     }
 }

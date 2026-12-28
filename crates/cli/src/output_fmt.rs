@@ -33,6 +33,10 @@ pub struct RunIo<'a> {
     pub program: String,
     /// Global `--json` mode enabled before the subcommand.
     pub global_json: bool,
+    /// Global `--font-dir` directories specified before the subcommand.
+    pub font_dirs: Vec<PathBuf>,
+    /// Global `--cmap-dir` directories specified before the subcommand.
+    pub cmap_dirs: Vec<PathBuf>,
 }
 
 impl<'a> RunIo<'a> {
@@ -48,6 +52,8 @@ impl<'a> RunIo<'a> {
             stderr,
             program: program.into(),
             global_json: false,
+            font_dirs: Vec::new(),
+            cmap_dirs: Vec::new(),
         }
     }
 
@@ -402,30 +408,46 @@ pub(crate) fn apply_resource_dirs(
     Ok(opts)
 }
 
-/// Applies `--font-dir` and `--cmap-dir` from `parsed` (plus env vars) to `opts`.
-pub(crate) fn apply_parsed_resource_dirs(
-    opts: rupdf::OpenOptions,
-    parsed: &ParsedArgs,
-) -> CliResult<rupdf::OpenOptions> {
-    apply_resource_dirs(
-        opts,
-        parsed.long_values("font-dir"),
-        parsed.long_values("cmap-dir"),
-    )
+/// Merges global resource directories stored on [`RunIo`] with command-local flag values.
+pub(crate) fn merged_resource_dirs(global: &[PathBuf], local: &[String]) -> Vec<String> {
+    let mut combined = Vec::with_capacity(global.len() + local.len());
+    for p in global {
+        combined.push(p.to_string_lossy().into_owned());
+    }
+    combined.extend(local.iter().cloned());
+    combined
 }
 
-/// Builds [`LoaderOptions`] configured with `--font-dir`, `--cmap-dir`, and environment variables.
-pub(crate) fn build_loader_options(parsed: &ParsedArgs) -> CliResult<LoaderOptions> {
+/// Applies `--font-dir` and `--cmap-dir` from global [`RunIo`] and command `parsed` (plus env vars)
+/// to `opts`.
+pub(crate) fn apply_parsed_resource_dirs(
+    opts: rupdf::OpenOptions,
+    io: &RunIo<'_>,
+    parsed: &ParsedArgs,
+) -> CliResult<rupdf::OpenOptions> {
+    let fonts = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let cmaps = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
+    apply_resource_dirs(opts, &fonts, &cmaps)
+}
+
+/// Builds [`LoaderOptions`] configured with global [`RunIo`] and command-local `--font-dir`,
+/// `--cmap-dir`, and environment variables.
+pub(crate) fn build_loader_options(
+    io: &RunIo<'_>,
+    parsed: &ParsedArgs,
+) -> CliResult<LoaderOptions> {
     static DEFAULT_FONTS: LazyLock<Arc<FontLibrary>> =
         LazyLock::new(|| Arc::new(FontLibrary::bundled().with_system_fonts()));
     let mut opts = LoaderOptions::default();
-    let resolved_fonts = resolve_search_dirs(parsed.long_values("font-dir"), ENV_FONT_DIR, "font")?;
+    let font_specs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let resolved_fonts = resolve_search_dirs(&font_specs, ENV_FONT_DIR, "font")?;
     if !resolved_fonts.is_empty() {
         opts.fonts = build_font_library(&resolved_fonts)?;
     } else {
         opts.fonts = Arc::clone(&DEFAULT_FONTS);
     }
-    let resolved_cmaps = resolve_search_dirs(parsed.long_values("cmap-dir"), ENV_CMAP_DIR, "CMap")?;
+    let cmap_specs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
+    let resolved_cmaps = resolve_search_dirs(&cmap_specs, ENV_CMAP_DIR, "CMap")?;
     if !resolved_cmaps.is_empty() {
         opts.cmaps = Arc::new(DirCMapSource::new(resolved_cmaps));
     }

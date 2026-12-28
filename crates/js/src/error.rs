@@ -43,7 +43,7 @@ pub enum ScriptError {
 }
 
 impl ScriptError {
-    /// An exception with any name, such as Acrobat's `NotAllowedError`.
+    /// An exception with any name, such as `NotAllowedError`.
     #[must_use]
     pub fn thrown(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self::Thrown {

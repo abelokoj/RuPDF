@@ -37,8 +37,8 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK};
 use crate::output_fmt::{
-    OpenOptionFlags, RunIo, build_loader_options, build_open_options, pixmap_to_image_data,
-    write_output_bytes,
+    OpenOptionFlags, RunIo, build_loader_options, build_open_options, merged_resource_dirs,
+    pixmap_to_image_data, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -110,6 +110,30 @@ const ALL_SUBCOMMANDS: &[(&str, &str)] = &[
     (
         "attach",
         "Manage embedded files, invoices, and PDF portfolios",
+    ),
+    (
+        "assemble",
+        "Impose N-up, booklets, overlays, resize, cut, ndown, image pages, flatten rotation",
+    ),
+    (
+        "split",
+        "Split a PDF every N pages, by bookmarks, or by maximum output byte size",
+    ),
+    (
+        "stamp",
+        "Apply, list, or remove stamps, watermarks, headers, footers, and Bates numbers",
+    ),
+    (
+        "redact",
+        "Preview or apply true redaction by text, regex, PII pattern, or coordinates",
+    ),
+    (
+        "pdfa",
+        "Convert an existing PDF to PDF/A with a conformance report",
+    ),
+    (
+        "tag",
+        "Inspect, edit, or auto-tag PDF structure trees and alt text",
     ),
     (
         "json",
@@ -250,6 +274,8 @@ pub(crate) fn run_job_json(job_path: &str, io: &mut RunIo<'_>) -> CliResult<u8> 
         let mut step_err = Vec::new();
         let code = {
             let mut step_io = RunIo::new(&mut step_out, &mut step_err, io.program.clone());
+            step_io.font_dirs = io.font_dirs.clone();
+            step_io.cmap_dirs = io.cmap_dirs.clone();
             crate::run_cli_with_io(&argv, &mut step_io)
         };
 
@@ -511,6 +537,20 @@ pub(crate) fn run_json_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
         return Ok(EXIT_OK);
     }
 
+    let modes_chosen = usize::from(parsed.has_long("to-json"))
+        + usize::from(parsed.has_long("from-json"))
+        + usize::from(parsed.long_value("update-from-json").is_some())
+        + usize::from(parsed.has_long("qdf"))
+        + usize::from(parsed.has_long("fix-qdf"))
+        + usize::from(parsed.has_long("check-linearization"))
+        + usize::from(parsed.has_long("externalize-inline-images"));
+    if modes_chosen > 1 {
+        return Err(CliError::usage(
+            "choose only one mode flag among --to-json, --from-json, --update-from-json, \
+             --qdf, --fix-qdf, --check-linearization, and --externalize-inline-images",
+        ));
+    }
+
     let input_path = &parsed.positionals()[0];
     let output_path = parsed
         .value('o')
@@ -755,7 +795,7 @@ pub(crate) fn run_multifill_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResul
     } else {
         UnknownFieldPolicy::Ignore
     };
-    options.loader = build_loader_options(&parsed)?;
+    options.loader = build_loader_options(io, &parsed)?;
 
     let filled_files = multifill_forms(&template, &records, &options)?;
     let mut written_paths = Vec::with_capacity(filled_files.len());
@@ -863,10 +903,12 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
     let input_path = &parsed.positionals()[0];
     let page_specs = &parsed.positionals()[1..];
 
+    let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
     let open_opts = build_open_options(&OpenOptionFlags {
         password: parsed.value('p'),
-        font_dirs: parsed.long_values("font-dir"),
-        cmap_dirs: parsed.long_values("cmap-dir"),
+        font_dirs: &font_dirs,
+        cmap_dirs: &cmap_dirs,
         ..OpenOptionFlags::default()
     })?;
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -1063,6 +1105,7 @@ pub(crate) fn run_debug_layout_cmd(args: &[String], io: &mut RunIo<'_>) -> CliRe
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
+    let json_mode = parsed.json || io.global_json;
     if parsed.help || parsed.positionals().is_empty() {
         writeln!(
             io.stdout,
@@ -1074,13 +1117,20 @@ pub(crate) fn run_debug_layout_cmd(args: &[String], io: &mut RunIo<'_>) -> CliRe
 
     let input_path = &parsed.positionals()[0];
     let dpi = parsed.parse_f32('r')?.unwrap_or(144.0);
+    let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
     let open_opts = build_open_options(&OpenOptionFlags {
         password: parsed.value('p'),
-        font_dirs: parsed.long_values("font-dir"),
-        cmap_dirs: parsed.long_values("cmap-dir"),
+        font_dirs: &font_dirs,
+        cmap_dirs: &cmap_dirs,
         ..OpenOptionFlags::default()
     })?;
     let doc = Document::open_with(input_path, &open_opts)?;
+    if doc.needs_password() {
+        return Err(CliError::runtime(
+            "document is encrypted; provide password with -p <password>",
+        ));
+    }
     let page_count = doc.try_page_count(doc.cancel_token())?;
     let page_index = match parsed.positionals().get(1) {
         Some(spec_str) => parse_page_ranges(std::slice::from_ref(spec_str), page_count)?
@@ -1094,9 +1144,28 @@ pub(crate) fn run_debug_layout_cmd(args: &[String], io: &mut RunIo<'_>) -> CliRe
     let list = page.display_list()?;
     let stext = TextPage::from_display_list(&list, &StextOptions::semantic(), &CancelToken::new())?;
     let overlaid = render_debug_layout_overlay(&list, &stext, dpi)?;
+    let width = overlaid.width();
+    let height = overlaid.height();
     let img = pixmap_to_image_data(&overlaid)?;
     let png_bytes = png(&img)?;
-    write_output_bytes(io, parsed.value('o'), &png_bytes)?;
+    let output_path = parsed.value('o');
+    if json_mode {
+        if let Some(dest) = output_path {
+            write_output_bytes(io, Some(dest), &png_bytes)?;
+        }
+        io.write_json(&json!({
+            "command": "debug-layout",
+            "input": input_path,
+            "page": page_index + 1,
+            "output": output_path,
+            "dpi": dpi,
+            "width": width,
+            "height": height,
+            "bytes": png_bytes.len(),
+        }))?;
+    } else {
+        write_output_bytes(io, output_path, &png_bytes)?;
+    }
     Ok(EXIT_OK)
 }
 

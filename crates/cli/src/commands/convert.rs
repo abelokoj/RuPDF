@@ -18,7 +18,9 @@ use crate::commands::draw::{
     CliOcrEngineRequest, build_ocr_engine, load_optional_ocr_font, resolve_ocr_model_dirs,
 };
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::{OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_null_output};
+use crate::output_fmt::{
+    OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_null_output, merged_resource_dirs,
+};
 use crate::pages::parse_page_ranges;
 
 const CONVERT_SHORT: &str = "o:F:O:W:H:S:U:XLp:l:d:";
@@ -63,6 +65,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let output_path = parsed.value('o');
     let target = TargetFormat::resolve(parsed.value('F'), output_path, OutputFormat::Pdf)?;
 
+    let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
     let open_opts = build_open_options(&OpenOptionFlags {
         password: parsed.value('p'),
         width: parsed.parse_f32('W')?,
@@ -72,8 +76,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         disable_doc_css: parsed.has('X'),
         low_memory: parsed.has('L'),
         memory_limit: None,
-        font_dirs: parsed.long_values("font-dir"),
-        cmap_dirs: parsed.long_values("cmap-dir"),
+        font_dirs: &font_dirs,
+        cmap_dirs: &cmap_dirs,
         notes: parsed.long_value("notes"),
         tracked_changes: parsed.long_value("tracked-changes"),
         include_comments: parsed.has_long("include-comments"),

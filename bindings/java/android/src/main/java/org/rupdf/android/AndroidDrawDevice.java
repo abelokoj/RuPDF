@@ -23,23 +23,42 @@ public class AndroidDrawDevice extends DrawDevice {
     private final Bitmap bitmap;
     private final Pixmap backingPixmap;
     private final boolean ownedPixmap;
+    private ByteBuffer transferBuffer;
+    private boolean flushed;
 
     public AndroidDrawDevice(Bitmap bitmap, int xOrigin, int yOrigin) {
-        this(bitmap, allocateBackingPixmap(bitmap, xOrigin, yOrigin), true);
+        this(createBackingState(bitmap, xOrigin, yOrigin));
     }
 
     public AndroidDrawDevice(Bitmap bitmap) {
         this(bitmap, 0, 0);
     }
 
-    private AndroidDrawDevice(Bitmap bitmap, Pixmap backingPixmap, boolean ownedPixmap) {
-        super(backingPixmap);
-        this.bitmap = bitmap;
-        this.backingPixmap = backingPixmap;
-        this.ownedPixmap = ownedPixmap;
+    /** Creates an {@link AndroidDrawDevice} backed by a new RGBA pixmap for {@code bitmap}. */
+    public static AndroidDrawDevice create(Bitmap bitmap, int xOrigin, int yOrigin) {
+        return new AndroidDrawDevice(bitmap, xOrigin, yOrigin);
     }
 
-    private static Pixmap allocateBackingPixmap(Bitmap bitmap, int xOrigin, int yOrigin) {
+    private static final class BackingState {
+        final Bitmap bitmap;
+        final Pixmap backingPixmap;
+        final long nativeHandle;
+
+        BackingState(Bitmap bitmap, Pixmap backingPixmap, long nativeHandle) {
+            this.bitmap = bitmap;
+            this.backingPixmap = backingPixmap;
+            this.nativeHandle = nativeHandle;
+        }
+    }
+
+    private AndroidDrawDevice(BackingState state) {
+        super(state.nativeHandle);
+        this.bitmap = state.bitmap;
+        this.backingPixmap = state.backingPixmap;
+        this.ownedPixmap = true;
+    }
+
+    private static BackingState createBackingState(Bitmap bitmap, int xOrigin, int yOrigin) {
         if (bitmap == null) {
             throw new IllegalArgumentException("bitmap must not be null");
         }
@@ -47,24 +66,34 @@ public class AndroidDrawDevice extends DrawDevice {
             throw new IllegalArgumentException("AndroidDrawDevice requires Bitmap.Config.ARGB_8888");
         }
         Pixmap pix = new Pixmap(ColorSpace.DeviceRGB, xOrigin, yOrigin, bitmap.getWidth(), bitmap.getHeight(), true);
-        pix.clear(255);
-        return pix;
+        try {
+            pix.clear(255);
+            long handle = DrawDevice.createNativeHandle(pix);
+            return new BackingState(bitmap, pix, handle);
+        } catch (RuntimeException | Error e) {
+            pix.close();
+            throw e;
+        }
     }
 
-    /** Flushes rasterized pixels into the target {@link Bitmap}. */
+    /** Flushes rasterized pixels into the target {@link Bitmap} without closing this device. */
     public void flushToBitmap() {
         flush();
         int byteCount = bitmap.getWidth() * bitmap.getHeight() * 4;
-        ByteBuffer direct = ByteBuffer.allocateDirect(byteCount);
-        backingPixmap.copyRgbaToDirectBuffer(direct);
-        direct.rewind();
-        bitmap.copyPixelsFromBuffer(direct);
+        if (transferBuffer == null || transferBuffer.capacity() < byteCount) {
+            transferBuffer = ByteBuffer.allocateDirect(byteCount);
+        }
+        transferBuffer.clear();
+        backingPixmap.copyRgbaToDirectBuffer(transferBuffer);
+        transferBuffer.rewind();
+        bitmap.copyPixelsFromBuffer(transferBuffer);
+        flushed = true;
     }
 
     @Override
     public void close() {
         try {
-            if (isOpen()) {
+            if (isOpen() && !flushed) {
                 flushToBitmap();
             }
         } finally {

@@ -4,7 +4,7 @@
 //! Each reader decodes its source format purely in Rust into clean `HTML`/`XHTML` chapters and
 //! builds a paginated [`Book`] implementing [`PagedDocument`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -613,6 +613,17 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                     _ => {}
                 }
             }
+            _ if b >= 0x80 => {
+                if skip_chars > 0 {
+                    skip_chars -= 1;
+                } else {
+                    pending_high_surrogate = None;
+                    if state.dest != RtfDest::Skip {
+                        pending_hex.push(b);
+                    }
+                }
+                i += 1;
+            }
             _ => {
                 flush_hex(
                     &mut pending_hex,
@@ -648,17 +659,6 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                         );
                     }
                 } else {
-                    if state.dest != RtfDest::Skip && b >= 0x20 {
-                        let ch = char::from(b);
-                        let mut buf = [0_u8; 4];
-                        emit_rtf_text(
-                            ch.encode_utf8(&mut buf),
-                            state,
-                            &mut current_para,
-                            &mut title_buf,
-                            &mut author_buf,
-                        );
-                    }
                     i += 1;
                 }
             }
@@ -837,7 +837,9 @@ pub fn open_eml(
         for att in &extracted.attachments {
             body_out.push_str("<li>");
             push_text(&mut body_out, &att.filename);
-            let _ = write!(body_out, " ({}, {} bytes)</li>", att.media_type, att.size);
+            body_out.push_str(" (");
+            push_text(&mut body_out, &att.media_type);
+            let _ = write!(body_out, ", {} bytes)</li>", att.size);
         }
         body_out.push_str("</ul></div>");
     }
@@ -1109,37 +1111,71 @@ fn extract_mime_part(
 }
 
 fn split_multipart<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    struct BoundaryHit {
+        line_start: usize,
+        next_part_start: usize,
+        is_close: bool,
+    }
+
     if boundary.is_empty() {
         return Vec::new();
     }
     let marker = format!("--{boundary}");
     let marker_bytes = marker.as_bytes();
-    let mut parts = Vec::new();
-    let mut positions = Vec::new();
-    let mut pos = 0;
-    while pos + marker_bytes.len() <= body.len() {
-        if &body[pos..pos + marker_bytes.len()] == marker_bytes {
-            positions.push(pos);
-            pos += marker_bytes.len();
-        } else {
-            pos += 1;
+    let mut hits = Vec::new();
+    let mut pos = 0_usize;
+
+    // RFC 2046 §5.1.1: delimiter lines must start at byte 0 or immediately after `\n` and end
+    // with `--` (closing) or optional `[ \t]*` followed by `\r\n`, `\n`, or EOF.
+    while pos < body.len() {
+        if body[pos..].starts_with(marker_bytes) {
+            let mut cur = pos + marker_bytes.len();
+            let is_close = body.get(cur..cur + 2) == Some(b"--");
+            if is_close {
+                cur += 2;
+            }
+            while matches!(body.get(cur), Some(b' ' | b'\t')) {
+                cur += 1;
+            }
+            let valid_eol = if body.get(cur..cur + 2) == Some(b"\r\n") {
+                cur += 2;
+                true
+            } else if body.get(cur) == Some(&b'\n') {
+                cur += 1;
+                true
+            } else {
+                cur == body.len()
+            };
+            if valid_eol {
+                hits.push(BoundaryHit {
+                    line_start: pos,
+                    next_part_start: cur,
+                    is_close,
+                });
+                if is_close {
+                    break;
+                }
+                pos = cur;
+                continue;
+            }
+        }
+        match body[pos..].iter().position(|&b| b == b'\n') {
+            Some(rel) => pos += rel + 1,
+            None => break,
         }
     }
-    for (idx, &start_marker) in positions.iter().enumerate() {
-        let mut start = start_marker + marker_bytes.len();
-        if body.get(start..start + 2) == Some(b"--") {
+
+    let mut parts = Vec::new();
+    for (idx, hit) in hits.iter().enumerate() {
+        if hit.is_close {
             break;
         }
-        if body.get(start..start + 2) == Some(b"\r\n") {
-            start += 2;
-        } else if body.get(start) == Some(&b'\n') {
-            start += 1;
-        }
-        let mut end = positions.get(idx + 1).copied().unwrap_or(body.len());
-        if idx + 1 < positions.len() {
-            if end >= 2 && &body[end - 2..end] == b"\r\n" {
+        let start = hit.next_part_start;
+        let mut end = hits.get(idx + 1).map_or(body.len(), |next| next.line_start);
+        if idx + 1 < hits.len() {
+            if end >= start + 2 && &body[end - 2..end] == b"\r\n" {
                 end -= 2;
-            } else if end >= 1 && body[end - 1] == b'\n' {
+            } else if end >= start + 1 && body[end - 1] == b'\n' {
                 end -= 1;
             }
         }
@@ -1666,23 +1702,51 @@ fn parse_word_clx(
                 let pcd_base = (n + 1) * 4;
                 let mut out = String::new();
                 let mut para_flags = Vec::new();
-                let mut chars_emitted = 0_usize;
+                let mut cp = 0_usize;
+                let mut utf16_buf: Vec<u8> = Vec::new();
+                let mut utf16_flags: Vec<WordParaFlags> = Vec::new();
+
+                let flush_utf16 =
+                    |utf16_buf: &mut Vec<u8>,
+                     utf16_flags: &mut Vec<WordParaFlags>,
+                     out: &mut String,
+                     para_flags: &mut Vec<WordParaFlags>| {
+                        if utf16_buf.is_empty() {
+                            return;
+                        }
+                        let decoded = decode(utf16_buf, Encoding::Utf16Le);
+                        if has_papx {
+                            let mut unit_idx = 0_usize;
+                            for ch in decoded.chars() {
+                                let pf = utf16_flags.get(unit_idx).copied().unwrap_or_default();
+                                para_flags.push(pf);
+                                unit_idx += ch.len_utf16();
+                            }
+                        }
+                        out.push_str(&decoded);
+                        utf16_buf.clear();
+                        utf16_flags.clear();
+                    };
+
                 for i in 0..n {
-                    if ccp_text > 0 && chars_emitted >= ccp_text {
+                    if ccp_text > 0 && cp >= ccp_text {
                         break;
                     }
                     let cp0 = u32_le(plc, i * 4).unwrap_or(0);
                     let cp1 = u32_le(plc, (i + 1) * 4).unwrap_or(cp0);
-                    let char_len = cp1.saturating_sub(cp0) as usize;
+                    let mut piece_cps = cp1.saturating_sub(cp0) as usize;
+                    if ccp_text > 0 {
+                        piece_cps = piece_cps.min(ccp_text.saturating_sub(cp));
+                    }
                     let fc_raw = u32_le(plc, pcd_base + i * 8 + 2).unwrap_or(0);
                     let compressed = (fc_raw & 0x4000_0000) != 0;
-                    if out.len().saturating_add(char_len) > limit {
+                    if out.len().saturating_add(piece_cps) > limit {
                         return Err(ReflowError::LimitExceeded("Word piece table text"));
                     }
                     if compressed {
                         let byte_off = ((fc_raw & !0x4000_0000) / 2) as usize;
                         if let Some(slice) =
-                            word_doc.get(byte_off..byte_off.saturating_add(char_len))
+                            word_doc.get(byte_off..byte_off.saturating_add(piece_cps))
                         {
                             for (k, &byte) in slice.iter().enumerate() {
                                 let fc = (byte_off + k) as u32;
@@ -1696,33 +1760,40 @@ fn parse_word_clx(
                                     if has_papx {
                                         para_flags.push(pf);
                                     }
-                                    chars_emitted += 1;
                                 }
                             }
                         }
                     } else {
                         let byte_off = fc_raw as usize;
-                        let byte_len = char_len.saturating_mul(2);
+                        let byte_len = piece_cps.saturating_mul(2);
                         if let Some(slice) =
                             word_doc.get(byte_off..byte_off.saturating_add(byte_len))
                         {
                             for (k, pair) in slice.as_chunks::<2>().0.iter().enumerate() {
                                 let fc = (byte_off + k * 2) as u32;
                                 if is_fc_skipped(chpx_skips, fc) {
+                                    flush_utf16(
+                                        &mut utf16_buf,
+                                        &mut utf16_flags,
+                                        &mut out,
+                                        &mut para_flags,
+                                    );
                                     continue;
                                 }
-                                let decoded = decode(pair, Encoding::Utf16Le);
-                                let pf = papx_flags_at(papx_ranges, fc);
-                                for ch in decoded.chars() {
-                                    out.push(ch);
-                                    if has_papx {
-                                        para_flags.push(pf);
-                                    }
-                                    chars_emitted += 1;
+                                utf16_buf.extend_from_slice(pair);
+                                if has_papx {
+                                    utf16_flags.push(papx_flags_at(papx_ranges, fc));
                                 }
                             }
+                            flush_utf16(
+                                &mut utf16_buf,
+                                &mut utf16_flags,
+                                &mut out,
+                                &mut para_flags,
+                            );
                         }
                     }
+                    cp = cp.saturating_add(piece_cps);
                 }
                 return Ok(WordExtracted {
                     text: out,
@@ -1898,6 +1969,7 @@ pub fn open_legacy_xls(
         &stream,
         is_book_stream,
         options.office.include_hidden,
+        limit,
         &options.diagnostics,
     )?;
     if sheets.is_empty() {
@@ -1988,7 +2060,7 @@ pub fn open_legacy_xls(
 
 struct XlsSheet {
     name: String,
-    cells: BTreeMap<(usize, usize), String>,
+    cells: BTreeMap<(usize, usize), Arc<str>>,
 }
 
 struct BoundSheetInfo {
@@ -2083,6 +2155,7 @@ fn parse_biff_workbook(
     stream: &[u8],
     is_book_stream: bool,
     include_hidden: bool,
+    limit: usize,
     diagnostics: &Diagnostics,
 ) -> Result<Vec<XlsSheet>, ReflowError> {
     const REC_BOF: u16 = 0x0809;
@@ -2097,7 +2170,8 @@ fn parse_biff_workbook(
 
     let records = iter_biff_records(stream, 0);
     let mut bound_sheets: Vec<BoundSheetInfo> = Vec::new();
-    let mut sst: Vec<String> = Vec::new();
+    let mut sst: Vec<Arc<str>> = Vec::new();
+    let mut total_bytes = 0_usize;
     let mut fmt_table = BiffFormatTable {
         is_biff8: !is_book_stream,
         ..BiffFormatTable::default()
@@ -2169,7 +2243,7 @@ fn parse_biff_workbook(
                     i += 1;
                     chunks.push(records[i].payload);
                 }
-                sst = parse_biff8_sst(&chunks);
+                sst = parse_biff8_sst(&chunks, limit, &mut total_bytes)?;
             }
             _ => {}
         }
@@ -2178,7 +2252,16 @@ fn parse_biff_workbook(
 
     let mut out = Vec::new();
     if bound_sheets.is_empty() {
-        let cells = parse_biff_worksheet(stream, 0, &sst, &fmt_table, "Sheet1", diagnostics);
+        let cells = parse_biff_worksheet(
+            stream,
+            0,
+            &sst,
+            &fmt_table,
+            "Sheet1",
+            limit,
+            &mut total_bytes,
+            diagnostics,
+        )?;
         out.push(XlsSheet {
             name: "Sheet1".to_owned(),
             cells,
@@ -2186,11 +2269,12 @@ fn parse_biff_workbook(
         return Ok(out);
     }
 
+    let mut seen_offsets: HashSet<usize> = HashSet::new();
     for info in bound_sheets {
         if info.sheet_type != 0 || (info.hidden && !include_hidden) {
             continue;
         }
-        if info.offset >= stream.len() {
+        if info.offset >= stream.len() || !seen_offsets.insert(info.offset) {
             continue;
         }
         let sheet_name = if info.name.is_empty() {
@@ -2204,8 +2288,10 @@ fn parse_biff_workbook(
             &sst,
             &fmt_table,
             &sheet_name,
+            limit,
+            &mut total_bytes,
             diagnostics,
-        );
+        )?;
         out.push(XlsSheet {
             name: sheet_name,
             cells,
@@ -2214,14 +2300,17 @@ fn parse_biff_workbook(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_biff_worksheet(
     stream: &[u8],
     start: usize,
-    sst: &[String],
+    sst: &[Arc<str>],
     fmt_table: &BiffFormatTable,
     sheet_name: &str,
+    limit: usize,
+    total_bytes: &mut usize,
     diagnostics: &Diagnostics,
-) -> BTreeMap<(usize, usize), String> {
+) -> Result<BTreeMap<(usize, usize), Arc<str>>, ReflowError> {
     const REC_BOF: u16 = 0x0809;
     const REC_EOF: u16 = 0x000A;
     const REC_FORMULA: u16 = 0x0006;
@@ -2232,14 +2321,23 @@ fn parse_biff_worksheet(
     const REC_LABEL: u16 = 0x0204;
     const REC_BOOLERR: u16 = 0x0205;
     const REC_RK: u16 = 0x027E;
+    const CELL_ENTRY_OVERHEAD: usize = 32;
 
     let records = iter_biff_records(stream, start);
-    let mut cells: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut cells: BTreeMap<(usize, usize), Arc<str>> = BTreeMap::new();
     let mut depth = 0_usize;
     let mut pending_formula_cell: Option<(usize, usize)> = None;
     let mut truncated_rows = 0_usize;
     let mut truncated_cols = false;
     let mut truncated_cells = false;
+
+    let mut charge = |bytes: usize| -> Result<(), ReflowError> {
+        *total_bytes = total_bytes.saturating_add(bytes);
+        if *total_bytes > limit {
+            return Err(ReflowError::LimitExceeded("XLS workbook cells"));
+        }
+        Ok(())
+    };
 
     for rec in records {
         if cells.len() >= MAX_CELLS {
@@ -2263,7 +2361,8 @@ fn parse_biff_worksheet(
                 } else if col >= MAX_COLS {
                     truncated_cols = true;
                 } else if let Some(val) = sst.get(idx) {
-                    cells.insert((row, col), val.clone());
+                    charge(CELL_ENTRY_OVERHEAD)?;
+                    cells.insert((row, col), Arc::clone(val));
                 }
             }
             REC_LABEL if rec.payload.len() >= 8 => {
@@ -2281,7 +2380,8 @@ fn parse_biff_worksheet(
                     } else {
                         decode_biff8_chars(&rec.payload[8..], cch, false)
                     };
-                    cells.insert((row, col), val);
+                    charge(CELL_ENTRY_OVERHEAD.saturating_add(val.len()))?;
+                    cells.insert((row, col), Arc::from(val));
                 }
             }
             REC_NUMBER if rec.payload.len() >= 14 => {
@@ -2297,7 +2397,9 @@ fn parse_biff_worksheet(
                         bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
                         bytes[7],
                     ]);
-                    cells.insert((row, col), fmt_table.format_number(num, xf));
+                    let val = fmt_table.format_number(num, xf);
+                    charge(CELL_ENTRY_OVERHEAD.saturating_add(val.len()))?;
+                    cells.insert((row, col), Arc::from(val));
                 }
             }
             REC_RK if rec.payload.len() >= 10 => {
@@ -2310,7 +2412,9 @@ fn parse_biff_worksheet(
                 } else if col >= MAX_COLS {
                     truncated_cols = true;
                 } else {
-                    cells.insert((row, col), fmt_table.format_number(decode_rk(rk), xf));
+                    let val = fmt_table.format_number(decode_rk(rk), xf);
+                    charge(CELL_ENTRY_OVERHEAD.saturating_add(val.len()))?;
+                    cells.insert((row, col), Arc::from(val));
                 }
             }
             REC_MULRK if rec.payload.len() >= 12 => {
@@ -2332,7 +2436,9 @@ fn parse_biff_worksheet(
                         }
                         let xf = usize::from(u16_le(rec.payload, 4 + k * 6).unwrap_or(0));
                         let rk = u32_le(rec.payload, 4 + k * 6 + 2).unwrap_or(0);
-                        cells.insert((row, col), fmt_table.format_number(decode_rk(rk), xf));
+                        let val = fmt_table.format_number(decode_rk(rk), xf);
+                        charge(CELL_ENTRY_OVERHEAD.saturating_add(val.len()))?;
+                        cells.insert((row, col), Arc::from(val));
                     }
                 }
             }
@@ -2346,14 +2452,15 @@ fn parse_biff_worksheet(
                 } else if col >= MAX_COLS {
                     truncated_cols = true;
                 } else {
-                    let text = if is_err {
-                        xls_error_name(val).to_owned()
+                    let text: &str = if is_err {
+                        xls_error_name(val)
                     } else if val != 0 {
-                        "TRUE".to_owned()
+                        "TRUE"
                     } else {
-                        "FALSE".to_owned()
+                        "FALSE"
                     };
-                    cells.insert((row, col), text);
+                    charge(CELL_ENTRY_OVERHEAD.saturating_add(text.len()))?;
+                    cells.insert((row, col), Arc::from(text));
                 }
             }
             REC_FORMULA if rec.payload.len() >= 14 => {
@@ -2371,13 +2478,14 @@ fn parse_biff_worksheet(
                         match res[0] {
                             0 => pending_formula_cell = Some((row, col)),
                             1 => {
-                                cells.insert(
-                                    (row, col),
-                                    if res[2] != 0 { "TRUE" } else { "FALSE" }.to_owned(),
-                                );
+                                let text = if res[2] != 0 { "TRUE" } else { "FALSE" };
+                                charge(CELL_ENTRY_OVERHEAD.saturating_add(text.len()))?;
+                                cells.insert((row, col), Arc::from(text));
                             }
                             2 => {
-                                cells.insert((row, col), xls_error_name(res[2]).to_owned());
+                                let text = xls_error_name(res[2]);
+                                charge(CELL_ENTRY_OVERHEAD.saturating_add(text.len()))?;
+                                cells.insert((row, col), Arc::from(text));
                             }
                             _ => {}
                         }
@@ -2385,7 +2493,9 @@ fn parse_biff_worksheet(
                         let num = f64::from_le_bytes([
                             res[0], res[1], res[2], res[3], res[4], res[5], res[6], res[7],
                         ]);
-                        cells.insert((row, col), fmt_table.format_number(num, xf));
+                        let val = fmt_table.format_number(num, xf);
+                        charge(CELL_ENTRY_OVERHEAD.saturating_add(val.len()))?;
+                        cells.insert((row, col), Arc::from(val));
                     }
                 }
             }
@@ -2398,7 +2508,8 @@ fn parse_biff_worksheet(
                     } else {
                         decode_biff8_chars(&rec.payload[2..], cch, false)
                     };
-                    cells.insert(pos, val);
+                    charge(CELL_ENTRY_OVERHEAD.saturating_add(val.len()))?;
+                    cells.insert(pos, Arc::from(val));
                 }
             }
             _ => {}
@@ -2419,7 +2530,7 @@ fn parse_biff_worksheet(
             "xls sheet '{sheet_name}': truncated cells exceeding limit {MAX_CELLS}"
         ));
     }
-    cells
+    Ok(cells)
 }
 
 struct SstCursor<'a> {
@@ -2540,11 +2651,15 @@ impl<'a> SstCursor<'a> {
     }
 }
 
-fn parse_biff8_sst(chunks: &[&[u8]]) -> Vec<String> {
+fn parse_biff8_sst(
+    chunks: &[&[u8]],
+    limit: usize,
+    total_bytes: &mut usize,
+) -> Result<Vec<Arc<str>>, ReflowError> {
     let mut cursor = SstCursor::new(chunks);
     let _total = cursor.read_u32();
     let Some(unique) = cursor.read_u32() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let count = (unique as usize).min(MAX_CELLS);
     let mut out = Vec::with_capacity(count.min(4096));
@@ -2552,9 +2667,13 @@ fn parse_biff8_sst(chunks: &[&[u8]]) -> Vec<String> {
         let Some(s) = cursor.read_biff8_string() else {
             break;
         };
-        out.push(s);
+        *total_bytes = total_bytes.saturating_add(s.len().saturating_add(16));
+        if *total_bytes > limit {
+            return Err(ReflowError::LimitExceeded("XLS shared string table"));
+        }
+        out.push(Arc::from(s));
     }
-    out
+    Ok(out)
 }
 
 fn decode_biff8_chars(bytes: &[u8], char_count: usize, utf16: bool) -> String {
@@ -2631,7 +2750,7 @@ pub fn open_legacy_ppt(
     }
     let current_user = archive.read("Current User", limit).ok();
 
-    let slides = extract_ppt_slides(&stream, current_user.as_deref());
+    let slides = extract_ppt_slides(&stream, current_user.as_deref(), limit)?;
     if slides.is_empty() {
         return Err(ReflowError::Corrupt(
             "PowerPoint Document contains no readable slides",
@@ -2674,7 +2793,11 @@ pub fn open_legacy_ppt(
 /// `SlideListWithText` (`0x0FF0`, instance 0) + `SlidePersistAtom` (`0x03F3`) so title/body
 /// placeholder text attaches to its real slide and deleted/replaced slides from older saves are
 /// skipped. Falls back to direct `Slide` container scanning for minimal streams lacking edit chains.
-fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<String>> {
+fn extract_ppt_slides(
+    stream: &[u8],
+    current_user: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<Vec<String>>, ReflowError> {
     const RT_DOCUMENT: u16 = 0x03E8;
     const RT_SLIDE: u16 = 0x03EE;
     const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3;
@@ -2685,24 +2808,33 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
     const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
     const RT_PERSIST_PTR_FULL: u16 = 0x1771;
     const RT_PERSIST_PTR_INC: u16 = 0x1772;
+    const ENCRYPTED_HEADER_TOKEN: u32 = 0xF3D1_C4DF;
 
     // 1. Locate the newest `UserEditAtom` offset via `Current User` or scanning top-level records.
-    let mut latest_edit_off: Option<usize> = current_user.and_then(|cu| {
+    let mut latest_edit_off: Option<usize> = None;
+    if let Some(cu) = current_user {
         let mut at = 0_usize;
         while at + 8 <= cu.len() {
-            let rec_type = u16_le(cu, at + 2)?;
-            let rec_len = u32_le(cu, at + 4)? as usize;
+            let Some(rec_type) = u16_le(cu, at + 2) else {
+                break;
+            };
+            let Some(rec_len) = u32_le(cu, at + 4).map(|v| v as usize) else {
+                break;
+            };
             let end = at.saturating_add(8).saturating_add(rec_len);
             if end > cu.len() {
                 break;
             }
             if rec_type == RT_CURRENT_USER_ATOM && rec_len >= 12 {
-                return u32_le(cu, at + 8 + 8).map(|v| v as usize);
+                if u32_le(cu, at + 8 + 4) == Some(ENCRYPTED_HEADER_TOKEN) {
+                    return Err(ReflowError::Encrypted);
+                }
+                latest_edit_off = u32_le(cu, at + 8 + 8).map(|v| v as usize);
+                break;
             }
             at = end;
         }
-        None
-    });
+    }
     if latest_edit_off.is_none() {
         let mut at = 0_usize;
         while at + 8 <= stream.len() {
@@ -2724,6 +2856,8 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
     }
 
     // 2. Walk `UserEditAtom` chain from newest to oldest to build the live persist directory.
+    // Per `[MS-PPT]` §2.3.3: `offsetLastEdit` at 8..12, `offsetPersistDirectory` at 12..16,
+    // `docPersistIdRef` at 16..20.
     let mut persist_dir: HashMap<u32, usize> = HashMap::new();
     let mut doc_persist_id: Option<u32> = None;
     let mut cur_edit = latest_edit_off;
@@ -2740,12 +2874,12 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
         else {
             break;
         };
-        if rec_type != RT_USER_EDIT_ATOM || body.len() < 24 {
+        if rec_type != RT_USER_EDIT_ATOM || body.len() < 20 {
             break;
         }
-        let offset_last_edit = u32_le(body, 12).unwrap_or(0) as usize;
-        let offset_persist_dir = u32_le(body, 16).unwrap_or(0) as usize;
-        let doc_id = u32_le(body, 20).unwrap_or(0);
+        let offset_last_edit = u32_le(body, 8).unwrap_or(0) as usize;
+        let offset_persist_dir = u32_le(body, 12).unwrap_or(0) as usize;
+        let doc_id = u32_le(body, 16).unwrap_or(0);
         if doc_persist_id.is_none() && doc_id != 0 {
             doc_persist_id = Some(doc_id);
         }
@@ -2781,6 +2915,8 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
         cur_edit =
             (offset_last_edit != 0 && offset_last_edit != edit_off).then_some(offset_last_edit);
     }
+
+    let mut total_text_bytes = 0_usize;
 
     // 3. Find the active `Document` (`0x03E8`) container and parse its `SlideListWithText` (`0x0FF0`).
     let doc_body: Option<&[u8]> = doc_persist_id
@@ -2818,6 +2954,8 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
 
     if let Some(doc_slice) = doc_body {
         let mut slwt_slides: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut seen_persist_ids: HashSet<u32> = HashSet::new();
+        let mut skip_duplicate_slide = false;
         let mut at = 0_usize;
         while at + 8 <= doc_slice.len() {
             let ver_inst = u16_le(doc_slice, at).unwrap_or(0);
@@ -2843,24 +2981,41 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
                     let s_body = &slwt[pos + 8..s_end];
                     match s_type {
                         RT_SLIDE_PERSIST_ATOM if s_body.len() >= 4 => {
-                            if slwt_slides.len() < MAX_SLIDES {
-                                let persist_id = u32_le(s_body, 0).unwrap_or(0);
+                            let persist_id = u32_le(s_body, 0).unwrap_or(0);
+                            if persist_id != 0 && !seen_persist_ids.insert(persist_id) {
+                                skip_duplicate_slide = true;
+                            } else if slwt_slides.len() < MAX_SLIDES {
+                                skip_duplicate_slide = false;
                                 slwt_slides.push((persist_id, Vec::new()));
+                            } else {
+                                skip_duplicate_slide = true;
                             }
                         }
-                        RT_TEXT_CHARS_ATOM => {
+                        RT_TEXT_CHARS_ATOM if !skip_duplicate_slide => {
                             let text = decode(s_body, Encoding::Utf16Le);
                             if !text.trim().is_empty()
                                 && let Some((_, texts)) = slwt_slides.last_mut()
                             {
+                                total_text_bytes = total_text_bytes.saturating_add(text.len());
+                                if total_text_bytes > limit {
+                                    return Err(ReflowError::LimitExceeded(
+                                        "PowerPoint slide text",
+                                    ));
+                                }
                                 texts.push(text);
                             }
                         }
-                        RT_TEXT_BYTES_ATOM => {
+                        RT_TEXT_BYTES_ATOM if !skip_duplicate_slide => {
                             let text = decode(s_body, Encoding::Windows1252);
                             if !text.trim().is_empty()
                                 && let Some((_, texts)) = slwt_slides.last_mut()
                             {
+                                total_text_bytes = total_text_bytes.saturating_add(text.len());
+                                if total_text_bytes > limit {
+                                    return Err(ReflowError::LimitExceeded(
+                                        "PowerPoint slide text",
+                                    ));
+                                }
                                 texts.push(text);
                             }
                         }
@@ -2874,9 +3029,11 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
 
         if !slwt_slides.is_empty() {
             let mut result: Vec<Vec<String>> = Vec::with_capacity(slwt_slides.len());
+            let mut seen_slide_offsets: HashSet<usize> = HashSet::new();
             for (persist_id, mut texts) in slwt_slides {
                 // Also pull any free-floating text boxes inside the corresponding live `Slide` container.
                 if let Some(&slide_off) = persist_dir.get(&persist_id)
+                    && seen_slide_offsets.insert(slide_off)
                     && slide_off + 8 <= stream.len()
                 {
                     let s_ver = u16_le(stream, slide_off).unwrap_or(0) & 0x000F;
@@ -2888,9 +3045,17 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
                             .get(slide_off + 8..slide_off.saturating_add(8).saturating_add(s_len))
                     {
                         let mut extra = Vec::new();
-                        collect_ppt_text_atoms(s_body, 0, &mut extra);
+                        let mut extra_bytes = total_text_bytes;
+                        collect_ppt_text_atoms(s_body, 0, limit, &mut extra_bytes, &mut extra)?;
+                        let mut seen_texts: HashSet<String> = texts.iter().cloned().collect();
                         for t in extra {
-                            if !texts.contains(&t) {
+                            if seen_texts.insert(t.clone()) {
+                                total_text_bytes = total_text_bytes.saturating_add(t.len());
+                                if total_text_bytes > limit {
+                                    return Err(ReflowError::LimitExceeded(
+                                        "PowerPoint slide text",
+                                    ));
+                                }
                                 texts.push(t);
                             }
                         }
@@ -2898,26 +3063,40 @@ fn extract_ppt_slides(stream: &[u8], current_user: Option<&[u8]>) -> Vec<Vec<Str
                 }
                 result.push(texts);
             }
-            return result;
+            return Ok(result);
         }
     }
 
     // 4. Fallback for minimal `.ppt` streams without `Document`/`SlideListWithText`.
     let mut slides: Vec<Vec<String>> = Vec::new();
     let mut loose_texts: Vec<String> = Vec::new();
-    walk_ppt_records(stream, 0, None, &mut slides, &mut loose_texts);
+    walk_ppt_records(
+        stream,
+        0,
+        None,
+        limit,
+        &mut total_text_bytes,
+        &mut slides,
+        &mut loose_texts,
+    )?;
     if slides.is_empty() && !loose_texts.is_empty() {
         slides.push(loose_texts);
     }
-    slides
+    Ok(slides)
 }
 
-fn collect_ppt_text_atoms(slice: &[u8], depth: usize, out: &mut Vec<String>) {
+fn collect_ppt_text_atoms(
+    slice: &[u8],
+    depth: usize,
+    limit: usize,
+    total_bytes: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<(), ReflowError> {
     const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0;
     const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
 
     if depth >= MAX_DEPTH {
-        return;
+        return Ok(());
     }
     let mut at = 0_usize;
     while at + 8 <= slice.len() {
@@ -2934,7 +3113,7 @@ fn collect_ppt_text_atoms(slice: &[u8], depth: usize, out: &mut Vec<String>) {
         }
         let body = &slice[at + 8..end];
         if rec_ver == 0x0F {
-            collect_ppt_text_atoms(body, depth + 1, out);
+            collect_ppt_text_atoms(body, depth + 1, limit, total_bytes, out)?;
         } else {
             let text = match rec_type {
                 RT_TEXT_CHARS_ATOM => Some(decode(body, Encoding::Utf16Le)),
@@ -2944,20 +3123,27 @@ fn collect_ppt_text_atoms(slice: &[u8], depth: usize, out: &mut Vec<String>) {
             if let Some(t) = text
                 && !t.trim().is_empty()
             {
+                *total_bytes = total_bytes.saturating_add(t.len());
+                if *total_bytes > limit {
+                    return Err(ReflowError::LimitExceeded("PowerPoint slide text"));
+                }
                 out.push(t);
             }
         }
         at = end;
     }
+    Ok(())
 }
 
 fn walk_ppt_records(
     slice: &[u8],
     depth: usize,
     active_slide: Option<usize>,
+    limit: usize,
+    total_bytes: &mut usize,
     slides: &mut Vec<Vec<String>>,
     loose: &mut Vec<String>,
-) {
+) -> Result<(), ReflowError> {
     const RT_SLIDE: u16 = 0x03EE;
     const RT_NOTES: u16 = 0x03F0;
     const RT_MAIN_MASTER: u16 = 0x03F8;
@@ -2965,7 +3151,7 @@ fn walk_ppt_records(
     const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
 
     if depth >= MAX_DEPTH {
-        return;
+        return Ok(());
     }
     let mut at = 0_usize;
     while at + 8 <= slice.len() {
@@ -2989,14 +3175,30 @@ fn walk_ppt_records(
                     if slides.len() < MAX_SLIDES {
                         let idx = slides.len();
                         slides.push(Vec::new());
-                        walk_ppt_records(body, depth + 1, Some(idx), slides, loose);
+                        walk_ppt_records(
+                            body,
+                            depth + 1,
+                            Some(idx),
+                            limit,
+                            total_bytes,
+                            slides,
+                            loose,
+                        )?;
                     }
                 }
                 RT_MAIN_MASTER | RT_NOTES => {
                     // Skip master/notes boilerplate when collecting slide text.
                 }
                 _ => {
-                    walk_ppt_records(body, depth + 1, active_slide, slides, loose);
+                    walk_ppt_records(
+                        body,
+                        depth + 1,
+                        active_slide,
+                        limit,
+                        total_bytes,
+                        slides,
+                        loose,
+                    )?;
                 }
             }
         } else {
@@ -3008,6 +3210,10 @@ fn walk_ppt_records(
             if let Some(t) = text
                 && !t.trim().is_empty()
             {
+                *total_bytes = total_bytes.saturating_add(t.len());
+                if *total_bytes > limit {
+                    return Err(ReflowError::LimitExceeded("PowerPoint slide text"));
+                }
                 if let Some(idx) = active_slide {
                     if let Some(slot) = slides.get_mut(idx) {
                         slot.push(t);
@@ -3019,6 +3225,7 @@ fn walk_ppt_records(
         }
         at = end;
     }
+    Ok(())
 }
 
 // ===========================================================================
@@ -3346,19 +3553,13 @@ mod tests {
         wb.extend(rec(0x0203, &num_payload));
         wb.extend(&eof_rec);
 
-        let sheets =
-            parse_biff_workbook(&wb, false, false, &Diagnostics::new()).expect("BIFF8 parses");
+        let sheets = parse_biff_workbook(&wb, false, false, 64 << 20, &Diagnostics::new())
+            .expect("BIFF8 parses");
         assert_eq!(sheets.len(), 1);
         assert_eq!(sheets[0].name, "Sales");
-        assert_eq!(
-            sheets[0].cells.get(&(0, 0)).map(String::as_str),
-            Some("Total")
-        );
-        assert_eq!(sheets[0].cells.get(&(0, 1)).map(String::as_str), Some("42"));
-        assert_eq!(
-            sheets[0].cells.get(&(1, 1)).map(String::as_str),
-            Some("99.5")
-        );
+        assert_eq!(sheets[0].cells.get(&(0, 0)).map(Arc::as_ref), Some("Total"));
+        assert_eq!(sheets[0].cells.get(&(0, 1)).map(Arc::as_ref), Some("42"));
+        assert_eq!(sheets[0].cells.get(&(1, 1)).map(Arc::as_ref), Some("99.5"));
 
         let cfb = build_synthetic_cfb(&[("Workbook", &wb)]);
         let doc =
@@ -3605,20 +3806,14 @@ mod tests {
         wb.extend(&eof_rec);
 
         let diag = Diagnostics::new();
-        let sheets = parse_biff_workbook(&wb, true, false, &diag).expect("BIFF5 parses");
+        let sheets = parse_biff_workbook(&wb, true, false, 64 << 20, &diag).expect("BIFF5 parses");
         assert_eq!(sheets[0].name, "Biff5");
+        assert_eq!(sheets[0].cells.get(&(0, 0)).map(Arc::as_ref), Some("Hello"));
         assert_eq!(
-            sheets[0].cells.get(&(0, 0)).map(String::as_str),
-            Some("Hello")
-        );
-        assert_eq!(
-            sheets[0].cells.get(&(0, 1)).map(String::as_str),
+            sheets[0].cells.get(&(0, 1)).map(Arc::as_ref),
             Some("2024-01-01")
         );
-        assert_eq!(
-            sheets[0].cells.get(&(0, 2)).map(String::as_str),
-            Some("25%")
-        );
+        assert_eq!(sheets[0].cells.get(&(0, 2)).map(Arc::as_ref), Some("25%"));
         let warnings = diag.take();
         assert!(
             warnings.iter().any(|w| w.contains("row limit")),
@@ -3663,11 +3858,12 @@ mod tests {
         persist_body.extend_from_slice(&live_slide_off.to_le_bytes());
         let persist_rec = ppt_rec(0, 0x1772, &persist_body);
 
-        // UserEditAtom pointing to persist_off and docPersistIdRef = 1.
-        let mut ue_body = vec![0_u8; 28];
-        ue_body[12..16].copy_from_slice(&0_u32.to_le_bytes()); // offsetLastEdit = 0
-        ue_body[16..20].copy_from_slice(&persist_off.to_le_bytes());
-        ue_body[20..24].copy_from_slice(&1_u32.to_le_bytes()); // docPersistIdRef = 1
+        // UserEditAtom per [MS-PPT] §2.3.3: offsetLastEdit at 8..12, offsetPersistDir at 12..16,
+        // docPersistIdRef at 16..20.
+        let mut ue_body = vec![0_u8; 24];
+        ue_body[8..12].copy_from_slice(&0_u32.to_le_bytes()); // offsetLastEdit = 0
+        ue_body[12..16].copy_from_slice(&persist_off.to_le_bytes());
+        ue_body[16..20].copy_from_slice(&1_u32.to_le_bytes()); // docPersistIdRef = 1
         let ue_rec = ppt_rec(0, 0x0FF5, &ue_body);
 
         let mut stream = Vec::new();
@@ -3677,7 +3873,7 @@ mod tests {
         stream.extend(persist_rec);
         stream.extend(ue_rec);
 
-        let slides = extract_ppt_slides(&stream, None);
+        let slides = extract_ppt_slides(&stream, None, 64 << 20).expect("extracts PPT slides");
         assert_eq!(slides.len(), 1, "deleted slide must be skipped: {slides:?}");
         assert!(
             slides[0].iter().any(|s| s == "RealSlideTitle"),
@@ -3692,5 +3888,206 @@ mod tests {
             !slides[0].iter().any(|s| s == "DeletedOldSlide"),
             "{slides:?}"
         );
+    }
+
+    #[test]
+    fn rtf_raw_high_bytes_use_ansicpg_and_eml_prefix_boundaries_and_escaping() {
+        // CP1251 raw high bytes 0xCF 0xF0 0xE8 0xE2 0xE5 0xF2 = "Привет"
+        let mut rtf = b"{\\rtf1\\ansi\\ansicpg1251 ".to_vec();
+        rtf.extend_from_slice(&[0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]);
+        rtf.push(b'}');
+        let parsed = parse_rtf(&rtf).expect("RTF parses");
+        assert!(
+            parsed.body_html.contains("Привет"),
+            "CP1251 high bytes failed: {}",
+            parsed.body_html
+        );
+
+        // Nested multipart where outer boundary `BOUND` is a prefix of inner `BOUND_alt`,
+        // plus an attachment whose media_type contains HTML metacharacters.
+        let eml = concat!(
+            "From: a@example.org\r\n",
+            "Subject: Nested\r\n",
+            "Content-Type: multipart/mixed; boundary=\"BOUND\"\r\n",
+            "\r\n",
+            "--BOUND\r\n",
+            "Content-Type: multipart/alternative; boundary=\"BOUND_alt\"\r\n",
+            "\r\n",
+            "--BOUND_alt\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "InnerPlain\r\n",
+            "--BOUND_alt\r\n",
+            "Content-Type: text/html\r\n",
+            "\r\n",
+            "<p>InnerHtmlPreserved</p>\r\n",
+            "--BOUND_alt--\r\n",
+            "--BOUND\r\n",
+            "Content-Type: application/x-<bad>&test; name=\"f.bin\"\r\n",
+            "Content-Disposition: attachment; filename=\"f.bin\"\r\n",
+            "\r\n",
+            "abc\r\n",
+            "--BOUND--\r\n"
+        );
+        let (raw_hdr, raw_body) = split_header_body(eml.as_bytes());
+        let hdrs = parse_rfc5322_headers(raw_hdr);
+        let mut ext = ExtractedEmail::default();
+        extract_mime_part(&hdrs, raw_body, 0, &mut ext);
+        let joined = ext.fragments.join("\n");
+        assert!(
+            joined.contains("InnerHtmlPreserved"),
+            "prefix boundary shredded inner multipart: {joined}"
+        );
+        assert_eq!(ext.attachments.len(), 1);
+        let doc = open_eml(Arc::from(eml.as_bytes()), &OpenOptions::default()).expect("opens EML");
+        assert!(doc.page_count(&CancelToken::new()).expect("pages") >= 1);
+    }
+
+    #[test]
+    fn doc_clx_preserves_surrogate_pairs_and_stops_at_ccp_text_with_skips() {
+        // Main body: "Hi" + deleted "DEL" (3 CPs) + "\u{1F600}" (2 UTF-16 CPs) => 7 CPs total.
+        // Footnote immediately after at CP 7..11: "FOOT".
+        let mut word_doc = vec![0_u8; 64];
+        let body_units: Vec<u16> = "HiDEL\u{1F600}FOOT".encode_utf16().collect();
+        let utf16_bytes: Vec<u8> = body_units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        word_doc[0..utf16_bytes.len()].copy_from_slice(&utf16_bytes);
+
+        // Single UTF-16LE piece covering all 11 CPs starting at fc = 0.
+        let mut clx = Vec::new();
+        let plc_len = (2 * 4 + 8) as u32;
+        clx.push(0x02);
+        clx.extend_from_slice(&plc_len.to_le_bytes());
+        clx.extend_from_slice(&0_u32.to_le_bytes());
+        clx.extend_from_slice(&(body_units.len() as u32).to_le_bytes());
+        clx.extend_from_slice(&0_u16.to_le_bytes());
+        clx.extend_from_slice(&0_u32.to_le_bytes()); // fc = 0 (UTF-16LE)
+        clx.extend_from_slice(&0_u16.to_le_bytes());
+
+        // Skip "DEL" at byte offsets 4..10 (3 UTF-16 code units).
+        let skips = [FcSkipRange { start: 4, end: 10 }];
+        let extracted =
+            parse_word_clx(&word_doc, &clx, 1 << 20, 7, &skips, &[]).expect("CLX parses");
+        assert_eq!(extracted.text, "Hi\u{1F600}");
+    }
+
+    #[test]
+    fn ppt_detects_encrypted_current_user_and_deduplicates_slide_persist_ids() {
+        fn ppt_rec(ver_inst: u16, rec_type: u16, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&ver_inst.to_le_bytes());
+            out.extend_from_slice(&rec_type.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        // CurrentUserAtom with encrypted headerToken = 0xF3D1C4DF.
+        let mut cu_body = vec![0_u8; 20];
+        cu_body[0..4].copy_from_slice(&20_u32.to_le_bytes());
+        cu_body[4..8].copy_from_slice(&0xF3D1_C4DF_u32.to_le_bytes());
+        let cu = ppt_rec(0, 0x0FF6, &cu_body);
+        assert!(matches!(
+            extract_ppt_slides(&[], Some(&cu), 1 << 20),
+            Err(ReflowError::Encrypted)
+        ));
+
+        // Duplicate SlidePersistAtom referencing persist_id = 2 twice must deduplicate.
+        let slide = ppt_rec(0x000F, 0x03EE, &ppt_rec(0, 0x0FA8, b"SharedSlideBody"));
+        let doc_off = slide.len() as u32;
+        let mut spa_body = vec![0_u8; 20];
+        spa_body[0..4].copy_from_slice(&2_u32.to_le_bytes());
+        let mut slwt_body = ppt_rec(0, 0x03F3, &spa_body);
+        slwt_body.extend(ppt_rec(0, 0x03F3, &spa_body));
+        let doc_rec = ppt_rec(0x000F, 0x03E8, &ppt_rec(0x000F, 0x0FF0, &slwt_body));
+        let persist_off = doc_off + doc_rec.len() as u32;
+        let mut persist_body = Vec::new();
+        persist_body.extend_from_slice(&(1_u32 | (2 << 20)).to_le_bytes());
+        persist_body.extend_from_slice(&doc_off.to_le_bytes());
+        persist_body.extend_from_slice(&0_u32.to_le_bytes());
+        let persist_rec = ppt_rec(0, 0x1772, &persist_body);
+        let mut ue_body = vec![0_u8; 20];
+        ue_body[12..16].copy_from_slice(&persist_off.to_le_bytes());
+        ue_body[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        let ue_rec = ppt_rec(0, 0x0FF5, &ue_body);
+        let mut stream = slide;
+        stream.extend(doc_rec);
+        stream.extend(persist_rec);
+        stream.extend(ue_rec);
+
+        let slides = extract_ppt_slides(&stream, None, 1 << 20).expect("extracts PPT");
+        assert_eq!(
+            slides.len(),
+            1,
+            "duplicate persist_id must collapse: {slides:?}"
+        );
+    }
+
+    #[test]
+    fn xls_shares_sst_arc_deduplicates_boundsheets_and_enforces_limit() {
+        fn rec(id: u16, payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + payload.len());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        }
+
+        let big_str = "A".repeat(4096);
+        let mut sst_payload = Vec::new();
+        sst_payload.extend_from_slice(&20_u32.to_le_bytes());
+        sst_payload.extend_from_slice(&1_u32.to_le_bytes());
+        sst_payload.extend_from_slice(&(big_str.len() as u16).to_le_bytes());
+        sst_payload.push(0);
+        sst_payload.extend_from_slice(big_str.as_bytes());
+
+        let bof_global = rec(0x0809, &[0; 16]);
+        let sst_rec = rec(0x00FC, &sst_payload);
+        let eof_rec = rec(0x000A, &[]);
+
+        // Two BOUNDSHEET entries pointing to the EXACT same worksheet offset must deduplicate to 1.
+        let bs_len = 4 + 4 + 1 + 1 + 1 + 1 + 2; // 14 bytes per record
+        let sheet_offset = (bof_global.len() + 2 * bs_len + sst_rec.len() + eof_rec.len()) as u32;
+        let make_bs = |name: &[u8]| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&sheet_offset.to_le_bytes());
+            p.push(0);
+            p.push(0);
+            p.push(name.len() as u8);
+            p.push(0);
+            p.extend_from_slice(name);
+            rec(0x0085, &p)
+        };
+
+        let mut wb = Vec::new();
+        wb.extend(bof_global);
+        wb.extend(make_bs(b"S1"));
+        wb.extend(make_bs(b"S2"));
+        wb.extend(sst_rec);
+        wb.extend(&eof_rec);
+        wb.extend(rec(0x0809, &[0; 16]));
+        for row in 0..20_u16 {
+            let mut ls = Vec::new();
+            ls.extend_from_slice(&row.to_le_bytes());
+            ls.extend_from_slice(&0_u16.to_le_bytes());
+            ls.extend_from_slice(&0_u16.to_le_bytes());
+            ls.extend_from_slice(&0_u32.to_le_bytes());
+            wb.extend(rec(0x00FD, &ls));
+        }
+        wb.extend(&eof_rec);
+
+        // Under a 16 KiB limit, 20 references to one 4 KiB SST string succeed because `Arc<str>`
+        // is shared (instead of allocating 80 KiB), and duplicate BOUNDSHEET offset collapses to 1.
+        let sheets =
+            parse_biff_workbook(&wb, false, false, 16_384, &Diagnostics::new()).expect("parses");
+        assert_eq!(sheets.len(), 1);
+        let a = sheets[0].cells.get(&(0, 0)).expect("row 0");
+        let b = sheets[0].cells.get(&(1, 0)).expect("row 1");
+        assert!(Arc::ptr_eq(a, b), "LABELSST cells must share Arc<str>");
+
+        // Under a tiny 2 KiB limit, SST exceeds limit cleanly.
+        assert!(matches!(
+            parse_biff_workbook(&wb, false, false, 2048, &Diagnostics::new()),
+            Err(ReflowError::LimitExceeded(_))
+        ));
     }
 }

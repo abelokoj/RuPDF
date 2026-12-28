@@ -1119,6 +1119,12 @@ struct NfaRegex {
     case_insensitive: bool,
 }
 
+/// Maximum parenthesis group nesting depth accepted by the redaction regex parser.
+const MAX_REGEX_DEPTH: usize = 64;
+
+/// Maximum compiled NFA states allowed for one redaction regex pattern.
+const MAX_NFA_STATES: usize = 65_536;
+
 impl NfaRegex {
     fn compile(pattern: &str) -> Result<Self, ProtectError> {
         let (case_insensitive, body) = if let Some(rest) = pattern.strip_prefix("(?i)") {
@@ -1130,6 +1136,7 @@ impl NfaRegex {
         let mut parser = RegexParser {
             chars: &chars,
             pos: 0,
+            depth: 0,
         };
         let ast = parser.parse_alt()?;
         if parser.pos != chars.len() {
@@ -1139,8 +1146,8 @@ impl NfaRegex {
         }
 
         let mut compiler = NfaCompiler { states: Vec::new() };
-        let (start, exits) = compiler.compile_ast(&ast);
-        let accept = compiler.push(NfaState::Match);
+        let (start, exits) = compiler.compile_ast(&ast)?;
+        let accept = compiler.push(NfaState::Match)?;
         compiler.patch(&exits, accept);
         Ok(Self {
             states: compiler.states,
@@ -1272,10 +1279,15 @@ struct NfaCompiler {
 }
 
 impl NfaCompiler {
-    fn push(&mut self, state: NfaState) -> usize {
+    fn push(&mut self, state: NfaState) -> Result<usize, ProtectError> {
+        if self.states.len() >= MAX_NFA_STATES {
+            return Err(ProtectError::LimitExceeded(
+                "compiled regex exceeds maximum NFA state count",
+            ));
+        }
         let id = self.states.len();
         self.states.push(state);
-        id
+        Ok(id)
     }
 
     fn patch(&mut self, exits: &[usize], target: usize) {
@@ -1292,84 +1304,98 @@ impl NfaCompiler {
         }
     }
 
-    fn compile_ast(&mut self, ast: &RegexAst) -> (usize, Vec<usize>) {
+    fn compile_ast(&mut self, ast: &RegexAst) -> Result<(usize, Vec<usize>), ProtectError> {
         match ast {
             RegexAst::Empty => {
-                let id = self.push(NfaState::Jump(0));
-                (id, vec![id])
+                let id = self.push(NfaState::Jump(0))?;
+                Ok((id, vec![id]))
             }
             RegexAst::Char(pred) => {
-                let id = self.push(NfaState::Char(pred.clone(), 0));
-                (id, vec![id])
+                let id = self.push(NfaState::Char(pred.clone(), 0))?;
+                Ok((id, vec![id]))
             }
             RegexAst::Anchor(anchor) => {
-                let id = self.push(NfaState::Anchor(*anchor, 0));
-                (id, vec![id])
+                let id = self.push(NfaState::Anchor(*anchor, 0))?;
+                Ok((id, vec![id]))
             }
             RegexAst::Concat(items) => {
                 if items.is_empty() {
                     return self.compile_ast(&RegexAst::Empty);
                 }
                 let mut iter = items.iter();
-                let first = iter.next().map(|a| self.compile_ast(a));
-                let Some((start, mut exits)) = first else {
+                let Some(first_ast) = iter.next() else {
                     return self.compile_ast(&RegexAst::Empty);
                 };
+                let (start, mut exits) = self.compile_ast(first_ast)?;
                 for item in iter {
-                    let (next_start, next_exits) = self.compile_ast(item);
+                    let (next_start, next_exits) = self.compile_ast(item)?;
                     self.patch(&exits, next_start);
                     exits = next_exits;
                 }
-                (start, exits)
+                Ok((start, exits))
             }
             RegexAst::Alt(branches) => {
                 if branches.is_empty() {
                     return self.compile_ast(&RegexAst::Empty);
                 }
-                let compiled: Vec<(usize, Vec<usize>)> =
-                    branches.iter().map(|b| self.compile_ast(b)).collect();
+                let mut compiled = Vec::with_capacity(branches.len());
+                for b in branches {
+                    compiled.push(self.compile_ast(b)?);
+                }
                 let mut cur_start = compiled[0].0;
                 let mut all_exits = compiled[0].1.clone();
                 for (b_start, b_exits) in compiled.into_iter().skip(1) {
-                    let split = self.push(NfaState::Split(cur_start, b_start));
+                    let split = self.push(NfaState::Split(cur_start, b_start))?;
                     cur_start = split;
                     all_exits.extend(b_exits);
                 }
-                (cur_start, all_exits)
+                Ok((cur_start, all_exits))
             }
             RegexAst::Repeat { inner, min, max } => {
-                let mut seq = Vec::new();
+                let mut start: Option<usize> = None;
+                let mut exits: Vec<usize> = Vec::new();
                 for _ in 0..*min {
-                    seq.push((**inner).clone());
+                    let (next_start, next_exits) = self.compile_ast(inner)?;
+                    if start.is_some() {
+                        self.patch(&exits, next_start);
+                    } else {
+                        start = Some(next_start);
+                    }
+                    exits = next_exits;
                 }
                 match max {
                     None => {
-                        // Zero or more repetitions of inner.
-                        let (prefix_start, prefix_exits) = if seq.is_empty() {
-                            (None, Vec::new())
-                        } else {
-                            let (s, e) = self.compile_ast(&RegexAst::Concat(seq));
-                            (Some(s), e)
-                        };
-                        let split = self.push(NfaState::Split(0, 0));
-                        let (body_start, body_exits) = self.compile_ast(inner);
+                        let split = self.push(NfaState::Split(0, 0))?;
+                        let (body_start, body_exits) = self.compile_ast(inner)?;
                         if let NfaState::Split(a, _) = &mut self.states[split] {
                             *a = body_start;
                         }
                         self.patch(&body_exits, split);
-                        if let Some(p_start) = prefix_start {
-                            self.patch(&prefix_exits, split);
-                            (p_start, vec![split])
+                        if let Some(p_start) = start {
+                            self.patch(&exits, split);
+                            Ok((p_start, vec![split]))
                         } else {
-                            (split, vec![split])
+                            Ok((split, vec![split]))
                         }
                     }
                     Some(max_val) => {
                         let extra = max_val.saturating_sub(*min);
                         for _ in 0..extra {
-                            seq.push(RegexAst::Alt(vec![(**inner).clone(), RegexAst::Empty]));
+                            let (b_start, mut b_exits) = self.compile_ast(inner)?;
+                            let empty = self.push(NfaState::Jump(0))?;
+                            let split = self.push(NfaState::Split(b_start, empty))?;
+                            b_exits.push(empty);
+                            if start.is_some() {
+                                self.patch(&exits, split);
+                            } else {
+                                start = Some(split);
+                            }
+                            exits = b_exits;
                         }
-                        self.compile_ast(&RegexAst::Concat(seq))
+                        match start {
+                            Some(s) => Ok((s, exits)),
+                            None => self.compile_ast(&RegexAst::Empty),
+                        }
                     }
                 }
             }
@@ -1380,6 +1406,7 @@ impl NfaCompiler {
 struct RegexParser<'a> {
     chars: &'a [char],
     pos: usize,
+    depth: usize,
 }
 
 impl RegexParser<'_> {
@@ -1434,11 +1461,19 @@ impl RegexParser<'_> {
             '^' => Ok(RegexAst::Anchor(Anchor::Start)),
             '$' => Ok(RegexAst::Anchor(Anchor::End)),
             '(' => {
+                if self.depth >= MAX_REGEX_DEPTH {
+                    return Err(ProtectError::LimitExceeded(
+                        "regex group nesting depth exceeds limit",
+                    ));
+                }
+                self.depth += 1;
                 // Support non-capturing (?:...) groups.
                 if self.chars.get(self.pos..self.pos + 2) == Some(&['?', ':']) {
                     self.pos += 2;
                 }
-                let inner = self.parse_alt()?;
+                let inner = self.parse_alt();
+                self.depth -= 1;
+                let inner = inner?;
                 if self.next() != Some(')') {
                     return Err(ProtectError::InvalidInput("unclosed regex group '('"));
                 }
@@ -2887,5 +2922,29 @@ mod tests {
             &iban_text[ibans[0].0..ibans[0].1],
             "DE89 3704 0044 0532 0130 00"
         );
+    }
+
+    #[test]
+    fn nfa_regex_enforces_nesting_depth_and_state_budget() {
+        // Exponential nested repetition bomb must fail fast with LimitExceeded.
+        let bomb = NfaRegex::compile("(((a{100}){100}){100})");
+        assert!(matches!(bomb, Err(ProtectError::LimitExceeded(_))));
+
+        // Excessive parenthesis nesting must fail cleanly with LimitExceeded.
+        let deep = format!(
+            "{}a{}",
+            "(".repeat(MAX_REGEX_DEPTH + 4),
+            ")".repeat(MAX_REGEX_DEPTH + 4)
+        );
+        assert!(matches!(
+            NfaRegex::compile(&deep),
+            Err(ProtectError::LimitExceeded(_))
+        ));
+
+        // Reasonable bounded repetition still matches accurately.
+        let re = NfaRegex::compile("(ab){2,3}").expect("compiles");
+        assert_eq!(re.find_all("xx ababab yy"), vec![(3, 9)]);
+        assert_eq!(re.find_all("xx abab yy"), vec![(3, 7)]);
+        assert!(re.find_all("xx ab yy").is_empty());
     }
 }

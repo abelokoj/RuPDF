@@ -20,7 +20,7 @@ use super::layers::{LayerAudience, LayerState, Layers};
 use super::read;
 use super::state::GraphicsState;
 use super::type3::Programs;
-use crate::resource::{Loader, LoaderOptions};
+use crate::resource::{JxlFilterPolicy, Loader, LoaderOptions};
 use crate::syntax::{
     Dict, File, LabelRange, Object, OpenOptions, Page, PdfVersion, SyntaxError, label_from,
 };
@@ -142,6 +142,15 @@ impl PdfDocument {
     pub fn with_appearance_builder(&self, builder: Arc<dyn AppearanceBuilder>) -> Self {
         Self {
             appearances: Some(builder),
+            ..self.clone()
+        }
+    }
+
+    /// Returns the document with the given opt-in `/JXLDecode` image filter policy.
+    #[must_use]
+    pub fn with_jxl_filter(&self, policy: JxlFilterPolicy) -> Self {
+        Self {
+            loader: self.loader.with_jxl_filter(policy),
             ..self.clone()
         }
     }

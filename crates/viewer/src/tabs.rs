@@ -824,12 +824,11 @@ impl DocumentTab {
             .into_iter()
             .map(|p| p.page)
             .collect();
-        self.cache.invalidate_diff(
+        self.cache.invalidate_diff_for_viewport(
             earlier,
             &self.document,
+            &self.viewport,
             &visible_pages,
-            self.viewport.dpi(),
-            self.viewport.rotation(),
             cancel,
         );
         self.viewport
@@ -1400,7 +1399,8 @@ impl ViewerApp {
         Ok(())
     }
 
-    /// Computes the current document canvas size `(width, height)` in pixels after subtracting chrome.
+    /// Computes the current document canvas size `(width, height)` in pixels after subtracting the
+    /// UI frame.
     #[must_use]
     pub fn canvas_size(&self) -> (f32, f32) {
         let (w, h) = self.window_size;
@@ -3222,18 +3222,18 @@ impl ViewerApp {
             Action::ShrinkwrapWindow => {
                 if let Some(tab) = self.active_tab() {
                     let presentation = tab.presentation_mode;
-                    let chrome_w = if presentation || self.active_panel.is_none() {
+                    let frame_w = if presentation || self.active_panel.is_none() {
                         0
                     } else {
                         (self.sidebar_width * self.ui_scale).round() as u32
                     };
-                    let chrome_h = if presentation {
+                    let frame_h = if presentation {
                         0
                     } else {
                         ((TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT) * self.ui_scale)
                             .round() as u32
                     };
-                    let (width, height) = tab.viewport.shrinkwrap_size(chrome_w, chrome_h);
+                    let (width, height) = tab.viewport.shrinkwrap_size(frame_w, frame_h);
                     cmds.push(PlatformCommand::ResizeWindow { width, height });
                 }
             }
@@ -4336,7 +4336,7 @@ impl ViewerApp {
         }
     }
 
-    fn apply_action_effect(&mut self, effect: ActionEffect) -> Vec<PlatformCommand> {
+    pub(crate) fn apply_action_effect(&mut self, effect: ActionEffect) -> Vec<PlatformCommand> {
         let mut cmds = Vec::new();
         match effect {
             ActionEffect::GoToPage(page) => {
@@ -6724,6 +6724,60 @@ mod tests {
         assert_eq!(
             fig_alts,
             vec![Some("Bar chart of quarterly revenue".to_owned())]
+        );
+    }
+
+    #[test]
+    fn measure_area_pointer_drag_computes_non_zero_rectangular_area() {
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_bytes("measure.pdf", make_pdf_bytes(1), None)
+            .expect("open pdf");
+        {
+            let tab = app.active_tab_mut().expect("tab");
+            tab.viewport.set_zoom_dpi(Some(72.0));
+            tab.viewport.settle_animation();
+            tab.canvas_tools.select_tool(CanvasTool::MeasureArea);
+        }
+        let origin = app.canvas_origin();
+        let to_win = |app: &ViewerApp, page_pt: Point| -> Point {
+            let vp = app
+                .active_tab()
+                .expect("tab")
+                .viewport
+                .page_to_viewport(0, page_pt)
+                .expect("page point in viewport");
+            Point::new(origin.x + vp.x, origin.y + vp.y)
+        };
+        let p0 = to_win(&app, Point::new(20.0, 20.0));
+        let p_mid1 = to_win(&app, Point::new(70.0, 45.0));
+        let p_mid2 = to_win(&app, Point::new(140.0, 80.0));
+        let p1 = to_win(&app, Point::new(220.0, 120.0));
+
+        let _ = app.handle_canvas_pointer(PointerEvent::Down {
+            button: PointerButton::Left,
+            pos: p0,
+            click_count: 1,
+        });
+        let _ = app.handle_canvas_pointer(PointerEvent::Move { pos: p_mid1 });
+        let _ = app.handle_canvas_pointer(PointerEvent::Move { pos: p_mid2 });
+        let _ = app.handle_canvas_pointer(PointerEvent::Up {
+            button: PointerButton::Left,
+            pos: p1,
+        });
+
+        let tab = app.active_tab().expect("tab");
+        let area_sq_pt = tab
+            .measure_tool
+            .history
+            .iter()
+            .find_map(|m| match *m {
+                crate::canvas_tools::MeasurementResult::Area { sq_points, .. } => Some(sq_points),
+                _ => None,
+            })
+            .expect("recorded area measurement");
+        assert!(
+            (area_sq_pt - 20_000.0).abs() < 250.0,
+            "expected ~20000 sq pt rectangular drag area, got {area_sq_pt}"
         );
     }
 }

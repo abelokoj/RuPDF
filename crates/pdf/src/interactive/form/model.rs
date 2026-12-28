@@ -80,7 +80,7 @@ impl FieldKind {
         }
     }
 
-    /// Returns the Acrobat `JavaScript` `field.type` string.
+    /// Returns the PDF form `JavaScript` `field.type` string.
     #[must_use]
     pub const fn js_name(self) -> &'static str {
         match self {

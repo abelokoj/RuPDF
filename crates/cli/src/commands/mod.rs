@@ -1,4 +1,4 @@
-//! Subcommand dispatch and top-level help text for `rupdf` / `mutool`.
+//! Subcommand dispatch and top-level help text for `rupdf`.
 
 pub(crate) mod assemble_cmds;
 pub(crate) mod automation;
@@ -35,7 +35,7 @@ pub(crate) fn top_level_usage(program_name: &str) -> String {
         "\
 usage: {program_name} <command> [options]
 
-MuPDF-compatible commands:
+Core document commands:
 \tdraw      -- render document pages to images, printer raster, SVG, text, PDF, or OCR formats
 \tconvert   -- convert document between supported formats
 \tclean     -- rewrite, repair, garbage-collect, compress, linearize, or encrypt PDF files
@@ -55,9 +55,9 @@ MuPDF-compatible commands:
 \tgrep      -- search text/regex across pages and multiple documents in parallel
 \tcmapdump  -- compile Adobe CMap files into Rust or binary lookup tables
 \tbarcode   -- decode and encode 21 1D/2D barcode symbologies
-\trun       -- run MuPDF-compatible JavaScript scripts with sandbox controls
+\trun       -- run JavaScript document scripts with sandbox controls
 
-RuPDF superset commands:
+Extended document commands:
 \tcompare   -- compare two documents by structured text and rendered pixels (exit 3 on diff)
 \tvalidate  -- check PDF structure plus PDF/A (1b/2b/2u/3b/4) and PDF/UA (1/2) (exit 3 on fail)
 \tocr       -- run selective or full parallel OCR with local models or built-in template engine
@@ -121,7 +121,7 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
         "split" => assemble_cmds::run_split(args, io).map(|()| EXIT_OK),
         "stamp" => assemble_cmds::run_stamp(args, io).map(|()| EXIT_OK),
         "redact" => phase19_20_cmds::run_redact(args, io).map(|()| EXIT_OK),
-        "pdfa-convert" | "pdfa" => phase19_20_cmds::run_pdfa_convert(args, io).map(|()| EXIT_OK),
+        "pdfa-convert" | "pdfa" => phase19_20_cmds::run_pdfa_convert(args, io),
         "tag" => phase19_20_cmds::run_tag(args, io).map(|()| EXIT_OK),
         "json" => automation::run_json_cmd(args, io),
         "multifill" => automation::run_multifill_cmd(args, io),

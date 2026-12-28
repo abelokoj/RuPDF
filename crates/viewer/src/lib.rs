@@ -92,7 +92,7 @@ pub use tiles::{
 pub use transitions::{RgbaFrame, TransitionSpec, TransitionState, composite_transition};
 pub use ui::{
     Framebuffer, UiCompositor, UiFontCache, UiHitRegion, UiHitTarget, UiLayout, UiTheme,
-    dispatch_chrome_click,
+    dispatch_ui_frame_click,
 };
 pub use viewport::{BookmarkPos, FitMode, NavHistory, PagePlacement, Rotation, ViewMode, Viewport};
 

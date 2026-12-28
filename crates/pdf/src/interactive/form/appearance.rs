@@ -107,7 +107,7 @@ fn draw_standalone_widget(
     let (place, bw, bh) = turned(bbox, mk.rotation as f32);
     let box_rect = Rect::new(0.0, 0.0, bw, bh);
     canvas.concat(place);
-    draw_chrome(&mut canvas, box_rect, &border, &mk, false);
+    draw_control_frame(&mut canvas, box_rect, &border, &mk, false);
     if kind == FieldKind::Text {
         let text = formatted_text
             .map(str::to_owned)
@@ -207,7 +207,7 @@ fn draw_field_widget(
             let mut canvas = Canvas::new();
             let (place, bw, bh) = turned(bbox, mk.rotation as f32);
             canvas.concat(place);
-            draw_chrome(
+            draw_control_frame(
                 &mut canvas,
                 Rect::new(0.0, 0.0, bw, bh),
                 &border,
@@ -315,7 +315,7 @@ fn draw_push_face(
     let (place, bw, bh) = turned(bbox, mk.rotation as f32);
     let box_rect = Rect::new(0.0, 0.0, bw, bh);
     canvas.concat(place);
-    draw_chrome(&mut canvas, box_rect, border, mk, pushed);
+    draw_control_frame(&mut canvas, box_rect, border, mk, pushed);
 
     let inner = if mk.icon_fit.fit_bounds {
         box_rect
@@ -485,12 +485,12 @@ fn draw_toggle_button(
         let box_rect = Rect::new(0.0, 0.0, bw, bh);
         canvas.concat(place);
         if is_radio_circle {
-            draw_radio_chrome(&mut canvas, box_rect, border, mk, pushed);
+            draw_radio_frame(&mut canvas, box_rect, border, mk, pushed);
             if checked {
                 draw_radio_dot(&mut canvas, box_rect, border, mark_color);
             }
         } else {
-            draw_chrome(&mut canvas, box_rect, border, mk, pushed);
+            draw_control_frame(&mut canvas, box_rect, border, mk, pushed);
             if checked {
                 let inner = inner_box(box_rect, border);
                 draw_check_mark(&mut canvas, inner, mk.normal_caption.as_deref(), mark_color);
@@ -549,7 +549,7 @@ fn has_valid_toggle_ap(file: &File, widget_dict: &Dict, target_state: &str) -> b
     has_stream("Off") && has_stream(target_state)
 }
 
-fn draw_radio_chrome(
+fn draw_radio_frame(
     canvas: &mut Canvas,
     box_rect: Rect,
     border: &Border,
@@ -690,7 +690,7 @@ fn draw_text_field(
     let (place, bw, bh) = turned(bbox, mk.rotation as f32);
     let box_rect = Rect::new(0.0, 0.0, bw, bh);
     canvas.concat(place);
-    draw_chrome(&mut canvas, box_rect, border, mk, false);
+    draw_control_frame(&mut canvas, box_rect, border, mk, false);
 
     let inner = inner_box(box_rect, border);
     if inner.is_empty() {
@@ -855,7 +855,7 @@ fn draw_combo_box(
     let (place, bw, bh) = turned(bbox, mk.rotation as f32);
     let box_rect = Rect::new(0.0, 0.0, bw, bh);
     canvas.concat(place);
-    draw_chrome(&mut canvas, box_rect, border, mk, false);
+    draw_control_frame(&mut canvas, box_rect, border, mk, false);
 
     let inner = inner_box(box_rect, border);
     if inner.is_empty() {
@@ -899,7 +899,7 @@ fn draw_list_box(
     let (place, bw, bh) = turned(bbox, mk.rotation as f32);
     let box_rect = Rect::new(0.0, 0.0, bw, bh);
     canvas.concat(place);
-    draw_chrome(&mut canvas, box_rect, border, mk, false);
+    draw_control_frame(&mut canvas, box_rect, border, mk, false);
 
     let inner = inner_box(box_rect, border);
     if inner.is_empty() {
@@ -961,7 +961,7 @@ fn draw_list_box(
 }
 
 /// Draws widget background and border (Solid, Dashed, Beveled, Inset, Underline).
-fn draw_chrome(
+fn draw_control_frame(
     canvas: &mut Canvas,
     box_rect: Rect,
     border: &Border,

@@ -2,6 +2,7 @@
 //! encrypt/decrypt, rewrite images, deduplicate, and subset fonts/pages of a PDF file.
 
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
 use rupdf_codec::encode_zlib_optimal;
@@ -15,11 +16,12 @@ use rupdf_pdf::protect::{
 };
 use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{
-    Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions, save,
+    Compression, EncryptionChange, Garbage, StreamMode, WriteMode, WriteOptions, replace_file, save,
 };
 use rupdf_pdf::syntax::{
-    Edit, EncryptionMethod, EncryptionSettings, File, Object, OpenOptions, Permissions, Stream,
-    check,
+    Edit, EncryptMetadataPolicy, EncryptionMethod, EncryptionSettings, File, Object, OpenOptions,
+    Permissions, PubSecOptions, PubSecRecipient, RecipientKey, Stream, check,
+    decrypt_with_recipient_key, encrypt_for_certificates,
 };
 use rupdf_pdf::writer::{copy_encryption_settings, remove_usage_restrictions};
 use serde_json::json;
@@ -47,6 +49,8 @@ const CLEAN_LONG: &[LongFlag] = &[
     LongFlag::switch("structure"),
     LongFlag::value("user-password"),
     LongFlag::value("owner-password"),
+    LongFlag::value("pubsec-cert"),
+    LongFlag::value("pubsec-key"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
     LongFlag::value("recompress-images-when"),
@@ -99,7 +103,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let input_path = &parsed.positionals()[0];
     let copy_enc_path = parsed.long_value("copy-encryption");
+    let pubsec_certs = parsed.long_values("pubsec-cert");
+    let pubsec_key_path = parsed.long_value("pubsec-key");
     let has_encrypt = parsed.value('E').is_some() || copy_enc_path.is_some();
+    let preserve_metadata = parsed.has('m');
+    let preserve_structure = parsed.has_long("structure");
+
+    if !pubsec_certs.is_empty() && (has_encrypt || parsed.has('D') || parsed.has_long("decrypt")) {
+        return Err(CliError::usage(
+            "--pubsec-cert cannot be combined with -E, --copy-encryption, or -D / --decrypt",
+        ));
+    }
 
     let raw_effort: u8 = match parsed.value('e') {
         None => 6,
@@ -133,11 +147,21 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let raw_bytes: Arc<[u8]> = fs::read(input_path)?.into();
     let input_len = raw_bytes.len();
-    let open_opts = OpenOptions {
-        password: parsed.value('p').map(str::to_owned),
-        ..OpenOptions::default()
+    let opened = if let Some(key_path) = pubsec_key_path {
+        let key_bytes = fs::read(key_path).map_err(|err| {
+            CliError::runtime(format!("cannot read --pubsec-key {key_path:?}: {err}"))
+        })?;
+        let key_der = decode_single_pem_or_der(&key_bytes, "RSA private key")?;
+        let recipient_key = RecipientKey::from_pkcs8_der(&key_der)
+            .or_else(|_| RecipientKey::from_pkcs1_der(&key_der))?;
+        decrypt_with_recipient_key(&raw_bytes, &recipient_key)?
+    } else {
+        let open_opts = OpenOptions {
+            password: parsed.value('p').map(str::to_owned),
+            ..OpenOptions::default()
+        };
+        File::open(raw_bytes, &open_opts)?
     };
-    let opened = File::open(raw_bytes, &open_opts)?;
     let checked = check(&opened)?;
     let problems_found = checked.problems.len();
     let mut file = checked.file;
@@ -157,7 +181,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let appearance_count = parsed.count('A');
     if appearance_count > 0 {
         let force_all = appearance_count >= 2;
-        let loader_opts = build_loader_options(&parsed)?;
+        let loader_opts = build_loader_options(io, &parsed)?;
         let mut appearances = Appearances::new(loader_opts);
         let mut edit = Edit::new(&file);
         let mut touched = false;
@@ -181,27 +205,41 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     // Optional content-stream cleaning / sanitization (-c or -s).
     if parsed.has('c') || parsed.has('s') {
-        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
         let all_pages: Vec<usize> = (0..file.page_count()).collect();
         let mut edit = Edit::new(&file);
         let mut sanitizer = Sanitizer::new();
         rewrite_pages(&mut edit, &loader, &all_pages, &mut sanitizer, &cancel)?;
+        if parsed.has('s') {
+            if !preserve_metadata {
+                edit.set_trailer_entry("Info", None);
+                edit.update_root(|root| {
+                    root.remove("Metadata");
+                });
+            }
+            if !preserve_structure {
+                edit.update_root(|root| {
+                    root.remove("StructTreeRoot");
+                    root.remove("MarkInfo");
+                });
+            }
+        }
         file = edit.commit();
     }
 
     // Optional image rewriting (`--recompress-images-when`, `--color-lossy-image-*`, etc.).
     let mut images_rewritten = 0_usize;
     if let Some(img_opts) = build_clean_image_rewrite_options(&parsed, effort_level)? {
-        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
         let (rewritten, rep) = rewrite_images(&file, &loader, &img_opts, &cancel)?;
         images_rewritten = rep.images_rewritten;
         file = rewritten;
     }
 
-    // Optional font resubsetting (`-S` or `--subset-fonts`, matching `mutool clean -S`).
+    // Optional font resubsetting (`-S` or `--subset-fonts`).
     let subset_fonts = parsed.has('S') || parsed.has_long("subset-fonts");
     if subset_fonts {
-        let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+        let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
         let (resub, _) = resubset_fonts(&file, &loader, &ResubsetOptions::default(), &cancel)?;
         file = resub;
     }
@@ -316,7 +354,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             user_password: user_pw,
             owner_password: owner_pw,
             permissions,
-            plain_metadata: false,
+            plain_metadata: preserve_metadata,
         })
     } else {
         EncryptionChange::Keep
@@ -348,7 +386,31 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ..WriteOptions::default()
     };
 
-    save(&file, &output_path, &write_opts)?;
+    if !pubsec_certs.is_empty() {
+        let permissions = match parsed.value('P') {
+            Some(p_str) => parse_permissions(p_str)?,
+            None => Permissions::ALL,
+        };
+        let mut recipients = Vec::new();
+        for cert_path in pubsec_certs {
+            let raw_cert = fs::read(cert_path).map_err(|err| {
+                CliError::runtime(format!("cannot read --pubsec-cert {cert_path:?}: {err}"))
+            })?;
+            for cert_der in decode_all_pem_or_der(&raw_cert, "X.509 certificate")? {
+                recipients.push(PubSecRecipient::new(cert_der, permissions));
+            }
+        }
+        let mut pubsec_opts = PubSecOptions::default();
+        pubsec_opts.metadata = if preserve_metadata {
+            EncryptMetadataPolicy::PlainMetadata
+        } else {
+            EncryptMetadataPolicy::EncryptMetadata
+        };
+        let encrypted = encrypt_for_certificates(&file, &recipients, &pubsec_opts)?;
+        replace_file(Path::new(&output_path), &encrypted)?;
+    } else {
+        save(&file, &output_path, &write_opts)?;
+    }
     let output_len = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
 
     if (parsed.has('v') || parsed.has_long("verbose")) && !json_mode {
@@ -377,14 +439,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "zopfli": use_zopfli,
             "zopfli_streams_optimized": zopfli_streams_optimized,
             "removed_restrictions": removed_restrictions,
-            "preserve_metadata": parsed.has('m'),
+            "preserve_metadata": preserve_metadata,
+            "preserve_structure": preserve_structure,
+            "pubsec_encrypted": !pubsec_certs.is_empty(),
+            "pubsec_decrypted": pubsec_key_path.is_some(),
         }))?;
     }
 
     Ok(())
 }
 
-fn zopfli_recompress_streams(file: &File, iterations: usize) -> (File, usize) {
+pub(crate) fn zopfli_recompress_streams(file: &File, iterations: usize) -> (File, usize) {
     let mut edit = Edit::new(file);
     let mut optimized = 0_usize;
     let iters = iterations.max(1);
@@ -392,6 +457,14 @@ fn zopfli_recompress_streams(file: &File, iterations: usize) -> (File, usize) {
         let Object::Stream(stream) = file.object(id) else {
             continue;
         };
+        // Never compress XMP `/Type /Metadata` streams (ISO 19005-1 6.7.2 / ISO 32000-1 14.3.2)
+        // or PDF layout streams (`/Type /ObjStm`, `/Type /XRef`).
+        if stream.dict.is_type("Metadata")
+            || stream.dict.is_type("ObjStm")
+            || stream.dict.is_type("XRef")
+        {
+            continue;
+        }
         if stream
             .dict
             .get("Subtype")
@@ -580,11 +653,80 @@ fn parse_quality_1_100(raw: &str, flag: &str) -> CliResult<u8> {
 
 fn validate_subsample_method(raw: &str, flag: &str) -> CliResult<()> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "average" | "bicubic" | "bilinear" | "subpixel" | "nearest" | "box" => Ok(()),
+        "average" | "box" => Ok(()),
         other => Err(CliError::usage(format!(
-            "invalid subsample method {other:?} for {flag}; expected average or bicubic"
+            "unsupported subsample method {other:?} for {flag}; only 'average' (area box filter) is supported"
         ))),
     }
+}
+
+fn decode_single_pem_or_der(raw: &[u8], label: &str) -> CliResult<Vec<u8>> {
+    let items = decode_all_pem_or_der(raw, label)?;
+    items
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliError::usage(format!("{label} file contains no DER/PEM data")))
+}
+
+fn decode_all_pem_or_der(raw: &[u8], label: &str) -> CliResult<Vec<Vec<u8>>> {
+    if raw.first() == Some(&0x30) {
+        return Ok(vec![raw.to_vec()]);
+    }
+    let text = str::from_utf8(raw)
+        .map_err(|_| CliError::usage(format!("{label} is neither valid DER nor UTF-8 PEM")))?;
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin..];
+        let Some(nl) = after_begin.find('\n') else {
+            break;
+        };
+        let body = &after_begin[nl + 1..];
+        let Some(end) = body.find("-----END ") else {
+            break;
+        };
+        if let Some(der) = decode_base64_pem(&body[..end])
+            && der.first() == Some(&0x30)
+        {
+            out.push(der);
+        }
+        rest = &body[end + 9..];
+    }
+    if out.is_empty() {
+        return Err(CliError::usage(format!(
+            "{label} is neither valid DER nor PEM"
+        )));
+    }
+    Ok(out)
+}
+
+fn decode_base64_pem(text: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(text.len() * 3 / 4);
+    let mut acc = 0_u32;
+    let mut bits = 0_u8;
+    for b in text.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(buf)
 }
 
 fn parse_image_compression(
@@ -670,8 +812,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
          \n\
          Repair, rewrite, garbage-collect, compress/decompress, sanitize, linearize,\n\
          encrypt/decrypt, rewrite images, and subset fonts/pages of a PDF file.\n\
-         Note: Unlike MuPDF 1.28, RuPDF fully supports linearized saving (-l) and\n\
-         ISO/TS 32003 AES-256-GCM encryption (-E aes-256-gcm).\n\
+         Supports linearized saving (-l), ISO/TS 32003 AES-256-GCM (-E aes-256-gcm),\n\
+         and ISO 32000-2 X.509 /PubSec certificate encryption (--pubsec-cert / --pubsec-key).\n\
          \n\
          Options:\n\
            -p <password>  Password for encrypted input PDF\n\
@@ -680,8 +822,11 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -f             Compress font streams\n\
            -i             Compress image streams\n\
            -e <0..100>    Compression effort level (default 6; 11..100 scales to Flate 1..10 or Zopfli iterations)\n\
-           -Z / --zopfli  Optimal Zopfli Flate stream recompression\n\
-           -m             Preserve document metadata\n\
+           -Z / --zopfli  Optimal Zopfli Flate stream recompression (preserves XMP /Metadata)\n\
+           -m             Preserve document /Info and /Metadata during sanitize (-s) or leave metadata plain when encrypting\n\
+           --structure    Preserve /StructTreeRoot and /MarkInfo during sanitize (-s)\n\
+           --pubsec-cert <pem|der>  Encrypt output PDF with X.509 /PubSec certificate(s) (repeatable)\n\
+           --pubsec-key <pem|der>   Decrypt input /PubSec PDF using recipient RSA private key\n\
            -v / --verbose Print input/output size summary to stderr\n\
            -L             Alias for -l (linearize output PDF)\n\
            --copy-encryption <src.pdf>  Copy encryption algorithm and permissions from another PDF\n\
@@ -707,7 +852,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --recompress-images-when <never|smaller|always>\n\
            --color-lossy-image-recompression-method <keep|flate|jpeg|j2k>\n\
            --color-lossy-image-recompression-quality <1..100>\n\
-           --color-lossy-image-subsample-method <average|bicubic>\n\
+           --color-lossy-image-subsample-method <average|box>\n\
            --color-lossy-image-subsample-threshold <dpi>\n\
            --color-lossy-image-subsample-to <dpi>\n\
            --color-lossless-image-* / --gray-lossy-image-* / --gray-lossless-image-* / --bitonal-image-*\n\

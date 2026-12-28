@@ -59,8 +59,10 @@ interface PendingTask {
 interface WorkerSlot {
   worker: WorkerLike;
   busy: boolean;
+  initialized: boolean;
   loadedDocs: Set<string>;
   pending: Map<number, PendingTask>;
+  activeJob: Promise<void>;
 }
 
 interface QueuedJob {
@@ -85,10 +87,14 @@ export class RenderPool implements Disposable {
   private readonly slots: WorkerSlot[] = [];
   private readonly queue: QueuedJob[] = [];
   private readonly docs = new Map<string, StoredDoc>();
+  private readonly wasmModuleUrl?: string;
+  private readonly wasmBinaryUrl?: string;
   private nextRequestId = 1;
   private disposed = false;
 
   public constructor(options: RenderPoolOptions = {}) {
+    this.wasmModuleUrl = options.wasmModuleUrl;
+    this.wasmBinaryUrl = options.wasmBinaryUrl;
     const defaultThreads =
       typeof navigator !== "undefined" && typeof navigator.hardwareConcurrency === "number"
         ? Math.max(1, Math.min(8, navigator.hardwareConcurrency))
@@ -106,8 +112,10 @@ export class RenderPool implements Disposable {
       const slot: WorkerSlot = {
         worker,
         busy: false,
+        initialized: false,
         loadedDocs: new Set(),
         pending: new Map(),
+        activeJob: Promise.resolve(),
       };
       worker.onmessage = (ev) => this.onWorkerMessage(slot, ev.data);
       worker.onerror = (ev) => this.onWorkerError(slot, new Error(ev.message ?? "Worker execution error"));
@@ -123,16 +131,24 @@ export class RenderPool implements Disposable {
   /** Initializes WASM eagerly inside all workers. */
   public async init(wasmModuleUrl?: string, wasmBinaryUrl?: string): Promise<void> {
     this.ensureOpen();
-    await Promise.all(
-      this.slots.map((slot) =>
-        this.sendDirect(slot, {
+    const modUrl = wasmModuleUrl ?? this.wasmModuleUrl;
+    const binUrl = wasmBinaryUrl ?? this.wasmBinaryUrl;
+    const responses = await Promise.all(
+      this.slots.map(async (slot) => {
+        const resp = await this.sendDirect(slot, {
           id: this.nextRequestId++,
           type: "init",
-          wasmModuleUrl,
-          wasmBinaryUrl,
-        }),
-      ),
+          wasmModuleUrl: modUrl,
+          wasmBinaryUrl: binUrl,
+        });
+        if (!resp.ok || resp.type !== "init") {
+          throw new Error(resp.ok ? "Unexpected worker response during init" : resp.error);
+        }
+        slot.initialized = true;
+        return resp;
+      }),
     );
+    void responses;
   }
 
   /**
@@ -147,6 +163,7 @@ export class RenderPool implements Disposable {
     const docId = opts?.docId ?? `doc-${this.nextRequestId++}`;
     const storedBytes = bytes.slice();
     const primary = this.slots[0]!;
+    await this.ensureSlotInitialized(primary);
     const resp = await this.sendDirect(primary, {
       id: this.nextRequestId++,
       type: "open",
@@ -259,7 +276,10 @@ export class RenderPool implements Disposable {
     );
     const hits: Array<{ page: number; quads: Quad[][] }> = [];
     for (const resp of results) {
-      if (resp.ok && resp.type === "searchPage" && resp.quads.length > 0) {
+      if (!resp.ok || resp.type !== "searchPage") {
+        throw new Error(resp.ok ? "Unexpected worker response during searchAll" : resp.error);
+      }
+      if (resp.quads.length > 0) {
         hits.push({
           page: resp.pageIndex,
           quads: resp.quads.map((group) => group.map((q) => Quad.fromArray(q))),
@@ -290,16 +310,43 @@ export class RenderPool implements Disposable {
     }));
   }
 
-  /** Releases cached document handles for `docId` across every worker. */
+  /** Releases cached document handles for `docId` across every worker after active jobs settle. */
   public async closeDocument(docId: string): Promise<void> {
     this.docs.delete(docId);
+    for (let i = this.queue.length - 1; i >= 0; i--) {
+      if (this.queue[i]!.docId === docId) {
+        const [removed] = this.queue.splice(i, 1);
+        removed?.reject(new Error(`Document '${docId}' was closed`));
+      }
+    }
     await Promise.all(
-      this.slots
-        .filter((s) => s.loadedDocs.has(docId))
-        .map(async (slot) => {
-          slot.loadedDocs.delete(docId);
-          await this.sendDirect(slot, { id: this.nextRequestId++, type: "closeDoc", docId });
-        }),
+      this.slots.map(async (slot) => {
+        while (slot.busy && !this.disposed) {
+          await slot.activeJob;
+        }
+        if (this.disposed || !slot.loadedDocs.has(docId)) {
+          return;
+        }
+        slot.busy = true;
+        const closePromise = (async () => {
+          try {
+            slot.loadedDocs.delete(docId);
+            const resp = await this.sendDirect(slot, {
+              id: this.nextRequestId++,
+              type: "closeDoc",
+              docId,
+            });
+            if (!resp.ok || resp.type !== "closeDoc") {
+              throw new Error(resp.ok ? "Unexpected worker response during closeDocument" : resp.error);
+            }
+          } finally {
+            slot.busy = false;
+            this.pump();
+          }
+        })();
+        slot.activeJob = closePromise.catch(() => {});
+        await closePromise;
+      }),
     );
   }
 
@@ -333,6 +380,22 @@ export class RenderPool implements Disposable {
     }
   }
 
+  private async ensureSlotInitialized(slot: WorkerSlot): Promise<void> {
+    if (slot.initialized || (this.wasmModuleUrl === undefined && this.wasmBinaryUrl === undefined)) {
+      return;
+    }
+    const resp = await this.sendDirect(slot, {
+      id: this.nextRequestId++,
+      type: "init",
+      wasmModuleUrl: this.wasmModuleUrl,
+      wasmBinaryUrl: this.wasmBinaryUrl,
+    });
+    if (!resp.ok || resp.type !== "init") {
+      throw new Error(resp.ok ? "Unexpected worker response during init" : resp.error);
+    }
+    slot.initialized = true;
+  }
+
   private enqueue(docId: string, requestFactory: (id: number) => WorkerRequest): Promise<WorkerResponse> {
     return new Promise((resolve, reject) => {
       this.queue.push({ docId, requestFactory, resolve, reject });
@@ -353,12 +416,13 @@ export class RenderPool implements Disposable {
       }
       this.queue.shift();
       idle.busy = true;
-      void this.runJobOnSlot(idle, nextJob);
+      idle.activeJob = this.runJobOnSlot(idle, nextJob);
     }
   }
 
   private async runJobOnSlot(slot: WorkerSlot, job: QueuedJob): Promise<void> {
     try {
+      await this.ensureSlotInitialized(slot);
       if (!slot.loadedDocs.has(job.docId)) {
         const stored = this.docs.get(job.docId);
         if (!stored) {

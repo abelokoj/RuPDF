@@ -46,10 +46,15 @@ pub enum A11yTarget {
     SelectTab(usize),
     /// Trigger a viewer [`Action`].
     ViewerAction(Action),
-    /// Activate a link target on the page or in the outline.
+    /// Activate a link target on the page.
     ActivateLink(LinkTarget),
-    /// Toggle an outline row's expansion state.
-    ToggleOutlineRow(usize),
+    /// Expand, collapse, or activate an outline row.
+    OutlineRow {
+        /// Visible flattened row index inside [`crate::panels::OutlinePanel`].
+        row_index: usize,
+        /// Optional navigation target activated on click.
+        target: Option<LinkTarget>,
+    },
     /// Jump to thumbnail page `usize`.
     SelectThumbnailPage(usize),
     /// Toggle optional content layer `ObjRef`.
@@ -69,6 +74,8 @@ pub enum A11yTarget {
     },
     /// Jump to snapshot history index.
     JumpHistory(usize),
+    /// Password input field inside an active password modal dialog.
+    PasswordModalInput,
     /// Save unsaved edits and confirm active close/quit modal dialog.
     SaveAndConfirmModal,
     /// Confirm active modal dialog.
@@ -300,12 +307,13 @@ impl AccessibilityTreeBuilder {
                         item.add_action(A11yAction::Collapse);
                     }
                     item.add_action(A11yAction::Click);
-                    if let Some(target) = &row.target {
-                        self.targets
-                            .insert(id, A11yTarget::ActivateLink(target.clone()));
-                    } else {
-                        self.targets.insert(id, A11yTarget::ToggleOutlineRow(idx));
-                    }
+                    self.targets.insert(
+                        id,
+                        A11yTarget::OutlineRow {
+                            row_index: idx,
+                            target: row.target.clone(),
+                        },
+                    );
                     container.push_child(id);
                     nodes.push((id, item));
                 }
@@ -605,13 +613,26 @@ impl AccessibilityTreeBuilder {
                     if field.is_required() {
                         node.set_required();
                     }
+                    let widget_on_state =
+                        matches!(kind, FieldKind::CheckBox | FieldKind::RadioGroup)
+                            .then(|| widget.on_state());
                     match field.value() {
                         FieldValue::Text(s) => node.set_value(s),
                         FieldValue::Choices(list) => node.set_value(list.join(", ")),
-                        FieldValue::Button(_) => {
-                            node.set_toggled(Toggled::from(field.is_checked()));
+                        FieldValue::Button(ref active) => {
+                            let checked = if kind == FieldKind::RadioGroup {
+                                let on = widget_on_state.as_deref().unwrap_or("");
+                                !active.is_empty() && active != "Off" && active == on
+                            } else {
+                                field.is_checked()
+                            };
+                            node.set_toggled(Toggled::from(checked));
                         }
-                        FieldValue::None => {}
+                        FieldValue::None => {
+                            if matches!(kind, FieldKind::CheckBox | FieldKind::RadioGroup) {
+                                node.set_toggled(Toggled::False);
+                            }
+                        }
                     }
                     let page_rect = pdf_rect_to_page_rect(&file, page_idx, widget.rect());
                     node.set_bounds(map_rect(page_rect));
@@ -793,12 +814,36 @@ impl AccessibilityTreeBuilder {
         };
         dialog.set_label(title);
 
-        if matches!(
+        if let ModalDialog::PasswordPrompt { input, error }
+        | ModalDialog::Pkcs12PasswordPrompt { input, error, .. } = modal
+        {
+            let pw_id = self.alloc();
+            let mut pw_node = Node::new(Role::PasswordInput);
+            pw_node.set_label(
+                if matches!(modal, ModalDialog::Pkcs12PasswordPrompt { .. }) {
+                    "Certificate Password"
+                } else {
+                    "Document Password"
+                },
+            );
+            pw_node.set_value("*".repeat(input.chars().count()));
+            if let Some(err) = error {
+                pw_node.set_description(err.clone());
+            }
+            pw_node.add_action(A11yAction::Focus);
+            pw_node.add_action(A11yAction::SetValue);
+            self.targets.insert(pw_id, A11yTarget::PasswordModalInput);
+            dialog.push_child(pw_id);
+            nodes.push((pw_id, pw_node));
+        }
+
+        let is_unsaved_modal = matches!(
             modal,
             ModalDialog::ConfirmCloseTab { .. }
                 | ModalDialog::ConfirmReloadTab { .. }
                 | ModalDialog::ConfirmQuitUnsaved { .. }
-        ) {
+        );
+        if is_unsaved_modal {
             let save_id = self.alloc();
             let mut save_btn = Node::new(Role::DefaultButton);
             save_btn.set_label("Save");
@@ -810,19 +855,16 @@ impl AccessibilityTreeBuilder {
         }
 
         let ok_id = self.alloc();
-        let mut ok_btn = Node::new(Role::DefaultButton);
-        ok_btn.set_label(
-            if matches!(
-                modal,
-                ModalDialog::ConfirmCloseTab { .. }
-                    | ModalDialog::ConfirmReloadTab { .. }
-                    | ModalDialog::ConfirmQuitUnsaved { .. }
-            ) {
-                "Discard"
-            } else {
-                "Confirm"
-            },
-        );
+        let mut ok_btn = Node::new(if is_unsaved_modal {
+            Role::Button
+        } else {
+            Role::DefaultButton
+        });
+        ok_btn.set_label(if is_unsaved_modal {
+            "Discard"
+        } else {
+            "Confirm"
+        });
         ok_btn.add_action(A11yAction::Click);
         self.targets.insert(ok_id, A11yTarget::ConfirmModal);
         dialog.push_child(ok_id);
@@ -860,15 +902,39 @@ impl AccessibilityTreeBuilder {
             }
             A11yTarget::ViewerAction(act) => app.handle_action(act, None),
             A11yTarget::ActivateLink(link) => app.activate_link_target(&link),
-            A11yTarget::ToggleOutlineRow(idx) => {
-                if let Some(tab) = app.active_tab_mut() {
-                    tab.outline.toggle_row(idx);
+            A11yTarget::OutlineRow { row_index, target } => match request.action {
+                A11yAction::Expand => {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.outline.set_row_expanded(row_index, true);
+                    }
+                    vec![
+                        PlatformCommand::RefreshAccessibility,
+                        PlatformCommand::RequestRedraw,
+                    ]
                 }
-                vec![
-                    PlatformCommand::RefreshAccessibility,
-                    PlatformCommand::RequestRedraw,
-                ]
-            }
+                A11yAction::Collapse => {
+                    if let Some(tab) = app.active_tab_mut() {
+                        tab.outline.set_row_expanded(row_index, false);
+                    }
+                    vec![
+                        PlatformCommand::RefreshAccessibility,
+                        PlatformCommand::RequestRedraw,
+                    ]
+                }
+                _ => {
+                    if let Some(link) = target {
+                        app.activate_link_target(&link)
+                    } else {
+                        if let Some(tab) = app.active_tab_mut() {
+                            tab.outline.toggle_row(row_index);
+                        }
+                        vec![
+                            PlatformCommand::RefreshAccessibility,
+                            PlatformCommand::RequestRedraw,
+                        ]
+                    }
+                }
+            },
             A11yTarget::SelectThumbnailPage(page) => {
                 if let Some(tab) = app.active_tab_mut() {
                     tab.viewport.jump_to_page_immediate(page);
@@ -908,7 +974,12 @@ impl AccessibilityTreeBuilder {
                     PlatformCommand::RequestRedraw,
                 ]
             }
-            A11yTarget::FormField { field_id, kind, .. } => {
+            A11yTarget::FormField {
+                page,
+                field_id,
+                widget_id,
+                kind,
+            } => {
                 if request.action == A11yAction::SetValue
                     && let Some(ActionData::Value(val)) = &request.data
                     && let Some(tab) = app.active_tab_mut()
@@ -927,28 +998,244 @@ impl AccessibilityTreeBuilder {
                         PlatformCommand::RequestRedraw,
                     ];
                 }
-                if request.action == A11yAction::Click
-                    && kind == FieldKind::CheckBox
+                if request.action == A11yAction::Focus
                     && let Some(tab) = app.active_tab_mut()
                     && let Some(file) = tab.document.pdf_file().cloned()
                 {
-                    let checked = Form::new(&file)
-                        .find_by_id(field_id)
-                        .is_some_and(|f| f.is_checked());
-                    let next = if checked {
-                        FieldValue::Button("Off".to_owned())
-                    } else {
-                        FieldValue::Button("Yes".to_owned())
-                    };
-                    if let Ok(updated) = FormsPanel::set_field_value_no_js(&file, field_id, &next) {
-                        let _ = tab.commit_pdf_snapshot("Toggle checkbox", updated, &cancel);
+                    let target_widget = widget_id.or_else(|| {
+                        Form::new(&file)
+                            .find_by_id(field_id)
+                            .and_then(|f| f.widgets().first().and_then(|w| w.id()))
+                    });
+                    if let Some(w_id) = target_widget
+                        && let Ok((out, committed)) =
+                            tab.run_form_interaction(move |interaction, engine| {
+                                interaction.focus(engine, page, w_id)
+                            })
+                    {
+                        if out.changed {
+                            let _ = tab.commit_pdf_snapshot("Focus form field", committed, &cancel);
+                        }
+                        let mut cmds = Vec::new();
+                        for eff in out.effects {
+                            cmds.extend(app.apply_action_effect(eff));
+                        }
                         app.schedule_visible_tiles();
-                        return vec![
-                            PlatformCommand::SetWindowTitle(app.window_title()),
-                            PlatformCommand::RefreshAccessibility,
-                            PlatformCommand::RequestRedraw,
-                        ];
+                        cmds.push(PlatformCommand::SetWindowTitle(app.window_title()));
+                        cmds.push(PlatformCommand::RefreshAccessibility);
+                        cmds.push(PlatformCommand::RequestRedraw);
+                        return cmds;
                     }
+                }
+                if request.action == A11yAction::Click
+                    && let Some(tab) = app.active_tab_mut()
+                    && let Some(file) = tab.document.pdf_file().cloned()
+                {
+                    match kind {
+                        FieldKind::CheckBox => {
+                            let (checked, on_state) = Form::new(&file).find_by_id(field_id).map_or(
+                                (false, "Yes".to_owned()),
+                                |f| {
+                                    let on = f
+                                        .widgets()
+                                        .iter()
+                                        .find(|w| widget_id.is_none() || w.id() == widget_id)
+                                        .or_else(|| f.widgets().first())
+                                        .map(|w| w.on_state())
+                                        .filter(|s| !s.is_empty() && s != "Off")
+                                        .or_else(|| {
+                                            f.export_values()
+                                                .into_iter()
+                                                .find(|v| !v.is_empty() && v != "Off")
+                                        })
+                                        .unwrap_or_else(|| "Yes".to_owned());
+                                    (f.is_checked(), on)
+                                },
+                            );
+                            let next = if checked {
+                                FieldValue::Button("Off".to_owned())
+                            } else {
+                                FieldValue::Button(on_state)
+                            };
+                            if let Ok(updated) =
+                                FormsPanel::set_field_value_no_js(&file, field_id, &next)
+                            {
+                                let _ =
+                                    tab.commit_pdf_snapshot("Toggle checkbox", updated, &cancel);
+                                app.schedule_visible_tiles();
+                                return vec![
+                                    PlatformCommand::SetWindowTitle(app.window_title()),
+                                    PlatformCommand::RefreshAccessibility,
+                                    PlatformCommand::RequestRedraw,
+                                ];
+                            }
+                        }
+                        FieldKind::RadioGroup => {
+                            let target_state =
+                                Form::new(&file).find_by_id(field_id).and_then(|f| {
+                                    let widget = f
+                                        .widgets()
+                                        .iter()
+                                        .find(|w| widget_id.is_none() || w.id() == widget_id)
+                                        .or_else(|| f.widgets().first())?;
+                                    let on = widget.on_state();
+                                    let already_selected = matches!(
+                                        f.value(),
+                                        FieldValue::Button(ref cur) if cur == &on
+                                    );
+                                    if already_selected && !f.no_toggle_to_off() {
+                                        Some(FieldValue::Button("Off".to_owned()))
+                                    } else {
+                                        Some(FieldValue::Button(on))
+                                    }
+                                });
+                            if let Some(next) = target_state
+                                && let Ok(updated) =
+                                    FormsPanel::set_field_value_no_js(&file, field_id, &next)
+                            {
+                                let _ = tab.commit_pdf_snapshot(
+                                    "Select radio option",
+                                    updated,
+                                    &cancel,
+                                );
+                                app.schedule_visible_tiles();
+                                return vec![
+                                    PlatformCommand::SetWindowTitle(app.window_title()),
+                                    PlatformCommand::RefreshAccessibility,
+                                    PlatformCommand::RequestRedraw,
+                                ];
+                            }
+                        }
+                        FieldKind::ComboBox | FieldKind::ListBox => {
+                            let next_val = Form::new(&file).find_by_id(field_id).and_then(|f| {
+                                if f.is_read_only() {
+                                    return None;
+                                }
+                                let options: Vec<String> =
+                                    f.options().into_iter().map(|opt| opt.label).collect();
+                                if options.is_empty() {
+                                    return None;
+                                }
+                                let current = match f.value() {
+                                    FieldValue::Text(s) => Some(s),
+                                    FieldValue::Choices(list) => list.into_iter().next(),
+                                    _ => None,
+                                };
+                                let next_idx = current
+                                    .as_deref()
+                                    .and_then(|cur| options.iter().position(|o| o == cur))
+                                    .map_or(0, |i| (i + 1) % options.len());
+                                let chosen = options[next_idx].clone();
+                                Some(if kind == FieldKind::ListBox {
+                                    FieldValue::Choices(vec![chosen])
+                                } else {
+                                    FieldValue::Text(chosen)
+                                })
+                            });
+                            if let Some(next) = next_val
+                                && let Ok(updated) =
+                                    FormsPanel::set_field_value_no_js(&file, field_id, &next)
+                            {
+                                let _ =
+                                    tab.commit_pdf_snapshot("Select form choice", updated, &cancel);
+                                app.schedule_visible_tiles();
+                                return vec![
+                                    PlatformCommand::SetWindowTitle(app.window_title()),
+                                    PlatformCommand::RefreshAccessibility,
+                                    PlatformCommand::RequestRedraw,
+                                ];
+                            }
+                        }
+                        FieldKind::PushButton => {
+                            let widget_center =
+                                Form::new(&file).find_by_id(field_id).and_then(|f| {
+                                    let w = f
+                                        .widgets()
+                                        .iter()
+                                        .find(|w| widget_id.is_none() || w.id() == widget_id)
+                                        .or_else(|| f.widgets().first())?;
+                                    let w_page = w.page().unwrap_or(page);
+                                    let pr = pdf_rect_to_page_rect(&file, w_page, w.rect());
+                                    Some((
+                                        w_page,
+                                        Point::new((pr.x0 + pr.x1) * 0.5, (pr.y0 + pr.y1) * 0.5),
+                                    ))
+                                });
+                            if let Some((w_page, center)) = widget_center
+                                && let Ok(((down_out, up_out), committed)) = tab
+                                    .run_form_interaction(move |interaction, engine| {
+                                        let d = interaction.pointer_down(engine, w_page, center)?;
+                                        let u = interaction.pointer_up(engine, w_page, center)?;
+                                        Ok((d, u))
+                                    })
+                            {
+                                if down_out.changed || up_out.changed {
+                                    let _ = tab.commit_pdf_snapshot(
+                                        "Activate form button",
+                                        committed,
+                                        &cancel,
+                                    );
+                                }
+                                let mut cmds = Vec::new();
+                                for eff in down_out.effects.into_iter().chain(up_out.effects) {
+                                    cmds.extend(app.apply_action_effect(eff));
+                                }
+                                app.schedule_visible_tiles();
+                                cmds.push(PlatformCommand::SetWindowTitle(app.window_title()));
+                                cmds.push(PlatformCommand::RefreshAccessibility);
+                                cmds.push(PlatformCommand::RequestRedraw);
+                                return cmds;
+                            }
+                        }
+                        FieldKind::Text => {
+                            let target_widget = widget_id.or_else(|| {
+                                Form::new(&file)
+                                    .find_by_id(field_id)
+                                    .and_then(|f| f.widgets().first().and_then(|w| w.id()))
+                            });
+                            if let Some(w_id) = target_widget
+                                && let Ok((out, committed)) =
+                                    tab.run_form_interaction(move |interaction, engine| {
+                                        interaction.focus(engine, page, w_id)
+                                    })
+                            {
+                                if out.changed {
+                                    let _ = tab.commit_pdf_snapshot(
+                                        "Focus text field",
+                                        committed,
+                                        &cancel,
+                                    );
+                                }
+                                let mut cmds = Vec::new();
+                                for eff in out.effects {
+                                    cmds.extend(app.apply_action_effect(eff));
+                                }
+                                app.schedule_visible_tiles();
+                                cmds.push(PlatformCommand::SetWindowTitle(app.window_title()));
+                                cmds.push(PlatformCommand::RefreshAccessibility);
+                                cmds.push(PlatformCommand::RequestRedraw);
+                                return cmds;
+                            }
+                        }
+                        FieldKind::Signature => {}
+                    }
+                }
+                Vec::new()
+            }
+            A11yTarget::PasswordModalInput => {
+                if request.action == A11yAction::SetValue
+                    && let Some(ActionData::Value(val)) = &request.data
+                    && let Some(
+                        ModalDialog::PasswordPrompt { input, error }
+                        | ModalDialog::Pkcs12PasswordPrompt { input, error, .. },
+                    ) = &mut app.modal
+                {
+                    *input = val.to_string();
+                    *error = None;
+                    return vec![
+                        PlatformCommand::RefreshAccessibility,
+                        PlatformCommand::RequestRedraw,
+                    ];
                 }
                 Vec::new()
             }
@@ -1094,5 +1381,306 @@ mod tests {
         .expect("field")
         .is_checked();
         assert!(checked);
+    }
+
+    #[test]
+    fn outline_expand_collapse_radio_toggle_custom_checkbox_and_modals_are_accessible() {
+        use rupdf_display::{Destination, OutlineItem};
+        use rupdf_pdf::interactive::ChoiceOption;
+
+        let mut edit = Edit::new(&PdfFile::empty());
+        for idx in 0..2 {
+            let mut page = Dict::new();
+            page.set(
+                "MediaBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(500),
+                    Object::Int(800),
+                ],
+            );
+            edit.insert_page(idx, page).expect("page");
+        }
+        let mut looks = Appearances::new(LoaderOptions::default());
+        let cb_id = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "custom_cb",
+                FieldKind::CheckBox,
+                Rect::new(40.0, 600.0, 60.0, 620.0),
+                &mut looks,
+            )
+            .expect("custom checkbox");
+        // Give checkbox a non-"Yes" /AP /N on-state ("On").
+        let mut cb_dict = edit
+            .file()
+            .resolve(&Object::Ref(cb_id))
+            .as_dict()
+            .expect("cb dict")
+            .clone();
+        let mut ap_n = Dict::new();
+        ap_n.set("On", Object::Null);
+        ap_n.set("Off", Object::Null);
+        let mut ap = Dict::new();
+        ap.set("N", ap_n);
+        cb_dict.set("AP", ap);
+        cb_dict.set("AS", Object::name("Off"));
+        edit.set(cb_id, cb_dict);
+
+        let radio_id = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "color_choice",
+                FieldKind::RadioGroup,
+                Rect::new(40.0, 500.0, 60.0, 520.0),
+                &mut looks,
+            )
+            .expect("radio 1");
+        FormEdit::new(&mut edit)
+            .add_widget(
+                radio_id,
+                0,
+                Rect::new(80.0, 500.0, 100.0, 520.0),
+                Some("Blue"),
+                &mut looks,
+            )
+            .expect("radio 2");
+
+        let combo_id = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "tier",
+                FieldKind::ComboBox,
+                Rect::new(40.0, 400.0, 160.0, 420.0),
+                &mut looks,
+            )
+            .expect("combo");
+        FormEdit::new(&mut edit)
+            .field(combo_id)
+            .expect("combo edit")
+            .set_options(&[ChoiceOption::new("Alpha"), ChoiceOption::new("Beta")])
+            .finish(&mut looks)
+            .expect("combo options");
+
+        looks.finish(&mut edit).expect("looks");
+        let pdf_bytes: Arc<[u8]> =
+            Arc::from(write(&edit.commit(), &WriteOptions::default()).expect("write"));
+
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_bytes("forms_a11y.pdf", pdf_bytes, None)
+            .expect("open");
+        app.active_panel = Some(PanelKind::Outline);
+        app.active_tab_mut()
+            .expect("tab")
+            .outline
+            .load(vec![OutlineItem {
+                title: "Chapter 1".to_owned(),
+                target: Some(LinkTarget::Internal(Destination::page_top(1))),
+                open: false,
+                bold: false,
+                italic: false,
+                color: None,
+                children: vec![OutlineItem {
+                    title: "Section 1.1".to_owned(),
+                    target: Some(LinkTarget::Internal(Destination::page_top(1))),
+                    open: false,
+                    bold: false,
+                    italic: false,
+                    color: None,
+                    children: Vec::new(),
+                }],
+            }]);
+
+        let mut builder = AccessibilityTreeBuilder::new();
+        let update = builder.build_tree(&mut app);
+
+        // 1. Outline row Expand/Collapse must not jump pages, and Expand must be idempotent.
+        let (chap_id, _) = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::TreeItem && n.label() == Some("Chapter 1"))
+            .expect("chapter row");
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Expand,
+                target_tree: TreeId::ROOT,
+                target_node: *chap_id,
+                data: None,
+            },
+        );
+        assert_eq!(app.active_tab().expect("tab").viewport.current_page(), 0);
+        assert_eq!(app.active_tab().expect("tab").outline.rows().len(), 2);
+        // Repeating Expand must keep it expanded (not toggle closed).
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Expand,
+                target_tree: TreeId::ROOT,
+                target_node: *chap_id,
+                data: None,
+            },
+        );
+        assert_eq!(app.active_tab().expect("tab").outline.rows().len(), 2);
+        // Collapse closes subtree without navigating.
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Collapse,
+                target_tree: TreeId::ROOT,
+                target_node: *chap_id,
+                data: None,
+            },
+        );
+        assert_eq!(app.active_tab().expect("tab").outline.rows().len(), 1);
+        assert_eq!(app.active_tab().expect("tab").viewport.current_page(), 0);
+        // Click activates link destination -> page 1.
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *chap_id,
+                data: None,
+            },
+        );
+        assert_eq!(app.active_tab().expect("tab").viewport.current_page(), 1);
+
+        // Return to page 0 for form widget tests.
+        app.active_tab_mut()
+            .expect("tab")
+            .viewport
+            .jump_to_page_immediate(0);
+        let update = builder.build_tree(&mut app);
+
+        // 2. Checkbox with custom "On" export value sets FieldValue::Button("On").
+        let (cb_id, _) = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::CheckBox)
+            .expect("custom checkbox");
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *cb_id,
+                data: None,
+            },
+        );
+        let cb_val = Form::new(
+            app.active_tab()
+                .expect("tab")
+                .document
+                .pdf_file()
+                .expect("pdf"),
+        )
+        .find("custom_cb")
+        .expect("cb")
+        .value();
+        assert_eq!(cb_val, FieldValue::Button("On".to_owned()));
+
+        // 3. RadioGroup: clicking second radio button selects ONLY that radio button.
+        let update = builder.build_tree(&mut app);
+        let radio_nodes: Vec<NodeId> = update
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::RadioButton)
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(radio_nodes.len(), 2);
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: radio_nodes[1],
+                data: None,
+            },
+        );
+        let update_after_radio = builder.build_tree(&mut app);
+        let radio_states: Vec<Option<Toggled>> = update_after_radio
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::RadioButton)
+            .map(|(_, n)| n.toggled())
+            .collect();
+        assert_eq!(
+            radio_states,
+            vec![Some(Toggled::False), Some(Toggled::True)]
+        );
+
+        // 4. ComboBox Click cycles to first option.
+        let (combo_node_id, _) = update_after_radio
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::ComboBox)
+            .expect("combobox");
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::Click,
+                target_tree: TreeId::ROOT,
+                target_node: *combo_node_id,
+                data: None,
+            },
+        );
+        let combo_val = Form::new(
+            app.active_tab()
+                .expect("tab")
+                .document
+                .pdf_file()
+                .expect("pdf"),
+        )
+        .find("tier")
+        .expect("tier")
+        .value();
+        assert_eq!(combo_val, FieldValue::Text("Alpha".to_owned()));
+
+        // 5. Unsaved-changes modal: Save is DefaultButton, Discard is Button.
+        let tab_id = app.active_tab().expect("tab").id;
+        app.modal = Some(ModalDialog::ConfirmCloseTab {
+            tab_id,
+            title: "forms_a11y.pdf".to_owned(),
+        });
+        let unsaved_tree = builder.build_tree(&mut app);
+        let save_role = unsaved_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Save"))
+            .map(|(_, n)| n.role());
+        let discard_role = unsaved_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("Discard"))
+            .map(|(_, n)| n.role());
+        assert_eq!(save_role, Some(Role::DefaultButton));
+        assert_eq!(discard_role, Some(Role::Button));
+
+        // 6. Password modal exposes Role::PasswordInput supporting SetValue.
+        app.modal = Some(ModalDialog::PasswordPrompt {
+            input: String::new(),
+            error: None,
+        });
+        let pw_tree = builder.build_tree(&mut app);
+        let (pw_node_id, _) = pw_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::PasswordInput)
+            .expect("password input node");
+        let _ = builder.handle_action_request(
+            &mut app,
+            &ActionRequest {
+                action: A11yAction::SetValue,
+                target_tree: TreeId::ROOT,
+                target_node: *pw_node_id,
+                data: Some(ActionData::Value("s3cr3t".into())),
+            },
+        );
+        assert!(matches!(
+            &app.modal,
+            Some(ModalDialog::PasswordPrompt { input, .. }) if input == "s3cr3t"
+        ));
     }
 }

@@ -193,8 +193,8 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_cookieMetrics<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Updates `Cookie` counters (`0`=setIncomplete, `1`=setProgress, `2`=setProgressMax,
-/// `3`=setErrorCount, `4`=incrementErrorCount, `5`=reset).
+/// Updates `Cookie` counters (`0`=`setIncomplete`, `1`=`setProgress`, `2`=`setProgressMax`,
+/// `3`=`setErrorCount`, `4`=`incrementErrorCount`, `5`=`reset`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_cookieUpdate<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1908,7 +1908,7 @@ pub fn flush_open_writer_page(writer_handle: i64) -> BindingResult<()> {
     Ok(())
 }
 
-/// Parses MuPDF/RuPDF metadata key strings into [`MetadataKey`].
+/// Parses prefixed or plain metadata key strings into [`MetadataKey`].
 #[must_use]
 pub fn parse_metadata_key(key: &str) -> Option<MetadataKey> {
     match key.trim().to_ascii_lowercase().as_str() {
@@ -1938,7 +1938,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metadata_keys_parse_mupdf_and_plain_names() {
+    fn metadata_keys_parse_prefixed_and_plain_names() {
         assert_eq!(parse_metadata_key("info:Title"), Some(MetadataKey::Title));
         assert_eq!(parse_metadata_key("format"), Some(MetadataKey::Format));
         assert_eq!(

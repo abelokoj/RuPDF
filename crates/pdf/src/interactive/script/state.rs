@@ -26,13 +26,13 @@ pub(super) struct EngineState {
     /// Widgets/fields needing appearance regeneration once `delay` is false.
     pub(super) dirty_widgets: HashSet<u32>,
     pub(super) dirty_widget_refs: Vec<ObjRef>,
-    /// Mirrors Acrobat `doc.calculate`.
+    /// Mirrors PDF JS `doc.calculate`.
     pub(super) calculate: bool,
-    /// Mirrors Acrobat `doc.delay`.
+    /// Mirrors PDF JS `doc.delay`.
     pub(super) delay: bool,
-    /// Mirrors Acrobat `doc.dirty`.
+    /// Mirrors PDF JS `doc.dirty`.
     pub(super) dirty: bool,
-    /// Mirrors Acrobat `doc.pageNum` (0-based).
+    /// Mirrors PDF JS `doc.pageNum` (0-based).
     pub(super) current_page: usize,
     /// Current recursion depth of calculation cascades.
     pub(super) calc_depth: usize,
@@ -124,7 +124,7 @@ impl EngineState {
     }
 }
 
-/// Backing data for Acrobat's global `event` object.
+/// Backing data for the global `event` object.
 #[derive(Debug, Clone)]
 pub(super) struct EventData {
     pub(super) name: String,
@@ -176,7 +176,7 @@ pub(super) struct JsDoc {
     pub(super) state: Rc<RefCell<EngineState>>,
 }
 
-/// Rust host object behind an Acrobat `Field` object.
+/// Rust host object behind a PDF form `Field` object.
 #[derive(Clone)]
 pub(super) struct JsField {
     pub(super) state: Rc<RefCell<EngineState>>,
@@ -193,7 +193,7 @@ pub(super) struct JsEvent {
     pub(super) data: Rc<RefCell<EventData>>,
 }
 
-/// Rust host object behind an Acrobat `Annot` object.
+/// Rust host object behind a PDF form `Annot` object.
 #[derive(Clone)]
 pub(super) struct JsAnnot {
     pub(super) state: Rc<RefCell<EngineState>>,
@@ -201,7 +201,7 @@ pub(super) struct JsAnnot {
     pub(super) id: ObjRef,
 }
 
-/// Converts an interactive [`Color`] into an Acrobat `JavaScript` color array.
+/// Converts an interactive [`Color`] into a PDF form `JavaScript` color array.
 pub(super) fn color_to_js(color: Color) -> Value {
     match color {
         Color::Transparent => Value::Array(vec![Value::from("T")]),
@@ -222,7 +222,7 @@ pub(super) fn color_to_js(color: Color) -> Value {
     }
 }
 
-/// Parses an Acrobat `JavaScript` color array (`["T"]`, `["G", g]`, `["RGB", r, g, b]`,
+/// Parses a PDF form `JavaScript` color array (`["T"]`, `["G", g]`, `["RGB", r, g, b]`,
 /// `["CMYK", c, m, y, k]`) into a [`Color`].
 pub(super) fn color_from_js(scope: &mut Scope<'_>, value: &Value) -> Result<Color, ScriptError> {
     let Value::Array(items) = value else {
@@ -246,8 +246,8 @@ pub(super) fn color_from_js(scope: &mut Scope<'_>, value: &Value) -> Result<Colo
     })
 }
 
-/// Converts a PDF string value into an Acrobat `field.value` (numbers become JS numbers when
-/// lossless, matching Acrobat's `event.value` / `field.value` semantics, except leading-zero
+/// Converts a PDF string value into a JS `field.value` (numbers become JS numbers when
+/// lossless, matching PDF form `event.value` / `field.value` semantics, except leading-zero
 /// strings like zip codes stay strings!).
 pub(super) fn text_to_js_value(text: &str) -> Value {
     if text.is_empty() {

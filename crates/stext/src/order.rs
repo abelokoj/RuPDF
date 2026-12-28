@@ -431,9 +431,44 @@ impl Layout<'_> {
             if self.is_rtl {
                 members.reverse();
             }
-            let (main, side): (Vec<_>, Vec<_>) = members
-                .into_iter()
-                .partition(|(column, _)| width(column) > self.tuning.sidebar_width * widest);
+            let column_bounds = |slots: &[Slot]| -> Option<(f32, f32)> {
+                let mut top = f32::INFINITY;
+                let mut bottom = f32::NEG_INFINITY;
+                for slot in slots {
+                    top = top.min(slot.area.y0);
+                    bottom = bottom.max(slot.area.y1);
+                }
+                (top <= bottom).then_some((top, bottom))
+            };
+            let (main_top, main_height) = members
+                .iter()
+                .filter(|(column, _)| width(column) > self.tuning.sidebar_width * widest)
+                .filter_map(|(_, slots)| column_bounds(slots))
+                .fold((f32::INFINITY, 0.0_f32), |(top, max_h), (y0, y1)| {
+                    (top.min(y0), max_h.max(y1 - y0))
+                });
+            let first_main_idx = members
+                .iter()
+                .position(|(column, _)| width(column) > self.tuning.sidebar_width * widest)
+                .unwrap_or(members.len());
+            let mut main = Vec::new();
+            let mut side = Vec::new();
+            for (idx, (column, slots)) in members.into_iter().enumerate() {
+                let is_wide = width(&column) > self.tuning.sidebar_width * widest;
+                // Keep a leading narrow column before the main column when it aligns with the
+                // main content top and spans a comparable height; shorter callout sidebars stay
+                // deferred to `Part::Sidebar`.
+                let is_primary_leading = idx < first_main_idx
+                    && main_height > 0.0
+                    && column_bounds(&slots).is_some_and(|(y0, y1)| {
+                        (y0 - main_top).abs() <= 2.0 * self.size && (y1 - y0) >= 0.75 * main_height
+                    });
+                if is_wide || is_primary_leading {
+                    main.push((column, slots));
+                } else {
+                    side.push((column, slots));
+                }
+            }
             for (_, slots) in main {
                 self.divide(slots, depth + 1, parts, cancel)?;
             }
@@ -786,6 +821,18 @@ mod tests {
         assert_eq!(
             order(&slots, false),
             [(Part::Body, vec![1]), (Part::Sidebar, vec![0])]
+        );
+    }
+
+    #[test]
+    fn full_height_leading_narrow_column_precedes_main_column() {
+        let slots = [
+            text_slot(0, 50.0, 100.0, 180.0, 480.0),
+            text_slot(1, 210.0, 100.0, 550.0, 500.0),
+        ];
+        assert_eq!(
+            order(&slots, false),
+            [(Part::Body, vec![0]), (Part::Body, vec![1])]
         );
     }
 

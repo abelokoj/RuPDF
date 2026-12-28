@@ -392,7 +392,10 @@ impl Viewport {
         self.clamp_scroll();
     }
 
-    fn effective_page_bounds(&self, page: usize) -> Rect {
+    /// Returns the active page bounds for `page` in page-space points, preferring any active
+    /// `MarginAutoCrop` box over the uncropped page size.
+    #[must_use]
+    pub fn effective_page_bounds(&self, page: usize) -> Rect {
         if let Some(crop) = self.page_crops.get(page).copied().flatten() {
             return crop;
         }
@@ -746,20 +749,27 @@ impl Viewport {
     pub fn goto_destination(&mut self, dest: Destination) {
         self.history.push(self.bookmark_pos());
         self.jump_to_page_immediate(dest.page);
+        let target_page = self.current_page;
         match dest.view {
-            DestinationView::Fit => self.set_fit_mode(FitMode::FitPage),
+            DestinationView::Fit => {
+                self.set_fit_mode(FitMode::FitPage);
+                self.settle_animation();
+                self.anchor_scroll_to_page(target_page);
+            }
             DestinationView::FitWidth(y) => {
                 self.set_fit_mode(FitMode::FitWidth);
                 self.settle_animation();
+                self.anchor_scroll_to_page(target_page);
                 if let Some(y_pt) = y {
-                    self.scroll_to_page_point(dest.page, Point::new(0.0, y_pt));
+                    self.scroll_to_page_point(target_page, Point::new(0.0, y_pt));
                 }
             }
             DestinationView::FitHeight(x) => {
                 self.set_fit_mode(FitMode::FitHeight);
                 self.settle_animation();
+                self.anchor_scroll_to_page(target_page);
                 if let Some(x_pt) = x {
-                    self.scroll_to_page_point(dest.page, Point::new(x_pt, 0.0));
+                    self.scroll_to_page_point(target_page, Point::new(x_pt, 0.0));
                 }
             }
             DestinationView::Position { x, y, zoom } => {
@@ -769,10 +779,11 @@ impl Viewport {
                 {
                     self.set_zoom_dpi(Some(z * DEFAULT_DPI));
                     self.settle_animation();
+                    self.anchor_scroll_to_page(target_page);
                 }
                 if x.is_some() || y.is_some() {
                     self.scroll_to_page_point(
-                        dest.page,
+                        target_page,
                         Point::new(x.unwrap_or(0.0), y.unwrap_or(0.0)),
                     );
                 }
@@ -782,10 +793,27 @@ impl Viewport {
                 let sy = self.viewport_height / rect.height().max(1.0);
                 self.set_zoom_dpi(Some((sx.min(sy) * DEFAULT_DPI).clamp(MIN_DPI, MAX_DPI)));
                 self.settle_animation();
-                self.scroll_to_page_point(dest.page, Point::new(rect.x0, rect.y0));
+                self.anchor_scroll_to_page(target_page);
+                self.scroll_to_page_point(target_page, Point::new(rect.x0, rect.y0));
             }
             _ => {}
         }
+    }
+
+    fn anchor_scroll_to_page(&mut self, page: usize) {
+        if self.page_sizes.is_empty() {
+            return;
+        }
+        let clamped = page.min(self.page_sizes.len() - 1);
+        self.current_page = clamped;
+        let placements = self.placements_at_dpi(self.dpi);
+        if let Some(found) = placements.iter().find(|p| p.page == clamped) {
+            self.scroll_x = 0.0;
+            self.target_scroll_x = 0.0;
+            self.scroll_y = (found.canvas_rect.y0 - PAGE_GAP_PX * 0.5).max(0.0);
+            self.target_scroll_y = self.scroll_y;
+        }
+        self.clamp_scroll();
     }
 
     /// Scrolls so that `page_pt` on `page` appears near the top-left of the viewport.
@@ -801,12 +829,12 @@ impl Viewport {
 
     /// Computes the ideal desktop window size to tightly wrap the current rendered page (`w` key).
     #[must_use]
-    pub fn shrinkwrap_size(&self, chrome_width: u32, chrome_height: u32) -> (u32, u32) {
+    pub fn shrinkwrap_size(&self, frame_width: u32, frame_height: u32) -> (u32, u32) {
         let bounds = self.effective_page_bounds(self.current_page);
         let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
         let scale = self.target_dpi / DEFAULT_DPI;
-        let width = (rw * scale).ceil().clamp(240.0, 3840.0) as u32 + chrome_width;
-        let height = (rh * scale).ceil().clamp(240.0, 2160.0) as u32 + chrome_height;
+        let width = (rw * scale).ceil().clamp(240.0, 3840.0) as u32 + frame_width;
+        let height = (rh * scale).ceil().clamp(240.0, 2160.0) as u32 + frame_height;
         (width, height)
     }
 
@@ -861,10 +889,10 @@ impl Viewport {
         }
         let bounds = self.effective_page_bounds(self.current_page);
         let (rw, rh) = self.rotation.rotated_size(bounds.width(), bounds.height());
-        let spread_multiplier = match self.view_mode {
-            ViewMode::Facing => 2.0,
-            ViewMode::Book if self.current_page > 0 => 2.0,
-            _ => 1.0,
+        let spread_multiplier = if self.active_spread_pages().len() >= 2 {
+            2.0
+        } else {
+            1.0
         };
         let avail_w = (self.viewport_width - PAGE_GAP_PX * (spread_multiplier + 1.0)).max(32.0);
         let avail_h = (self.viewport_height - PAGE_GAP_PX * 2.0).max(32.0);
@@ -1118,5 +1146,78 @@ mod tests {
         let mark = vp.history.bookmark(3).expect("slot 3");
         vp.restore_bookmark(mark);
         assert_eq!(vp.current_page(), 4);
+    }
+
+    #[test]
+    fn goto_destination_reanchors_scroll_after_fit_and_zoom_changes() {
+        let mut vp = Viewport::new(vec![(612.0, 792.0); 10], 800.0, 600.0, 72.0);
+        vp.set_view_mode(ViewMode::Continuous);
+
+        // Jump to page 6 with FitPage (changes DPI from 72 -> ~52).
+        vp.goto_destination(Destination {
+            page: 6,
+            view: DestinationView::Fit,
+        });
+        assert_eq!(vp.current_page(), 6);
+        let p6 = vp
+            .placements()
+            .into_iter()
+            .find(|p| p.page == 6)
+            .expect("page 6 placement");
+        assert!(
+            (vp.scroll().1 - (p6.canvas_rect.y0 - PAGE_GAP_PX * 0.5).max(0.0)).abs() < 2.0,
+            "Fit destination drifted away from page 6"
+        );
+
+        // Jump to page 4 with explicit 2x zoom and no x/y coordinates.
+        vp.goto_destination(Destination {
+            page: 4,
+            view: DestinationView::Position {
+                x: None,
+                y: None,
+                zoom: Some(2.0),
+            },
+        });
+        assert_eq!(vp.current_page(), 4);
+        assert!((vp.dpi() - 144.0).abs() < 0.5);
+        let p4 = vp
+            .placements()
+            .into_iter()
+            .find(|p| p.page == 4)
+            .expect("page 4 placement");
+        assert!(
+            (vp.scroll().1 - (p4.canvas_rect.y0 - PAGE_GAP_PX * 0.5).max(0.0)).abs() < 2.0,
+            "Position zoom destination drifted away from page 4"
+        );
+    }
+
+    #[test]
+    fn fit_width_only_halves_dpi_when_spread_actually_has_two_pages() {
+        // 3-page doc in Facing mode: pages (0,1) share a spread, page 2 is solo.
+        let mut facing = Viewport::new(vec![(400.0, 600.0); 3], 1000.0, 800.0, 72.0);
+        facing.set_view_mode(ViewMode::Facing);
+        facing.set_fit_mode(FitMode::FitWidth);
+        facing.settle_animation();
+        let paired_dpi = facing.dpi();
+
+        facing.jump_to_page_immediate(2);
+        let solo_dpi = facing.dpi();
+        assert!(
+            solo_dpi > paired_dpi * 1.8,
+            "solo trailing page in Facing mode should fit full width ({solo_dpi} vs {paired_dpi})"
+        );
+
+        // 4-page doc in Book mode: page 0 solo, (1,2) paired, page 3 solo.
+        let mut book = Viewport::new(vec![(400.0, 600.0); 4], 1000.0, 800.0, 72.0);
+        book.set_view_mode(ViewMode::Book);
+        book.set_fit_mode(FitMode::FitWidth);
+        book.jump_to_page_immediate(1);
+        let book_paired_dpi = book.dpi();
+        book.jump_to_page_immediate(3);
+        let book_solo_back_dpi = book.dpi();
+        assert!(
+            book_solo_back_dpi > book_paired_dpi * 1.8,
+            "solo last page in Book mode should fit full width ({book_solo_back_dpi} vs {book_paired_dpi})"
+        );
     }
 }

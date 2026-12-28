@@ -11,8 +11,8 @@ use rupdf_display::{
     ImageSourceError, Interpolation, Raster, RasterSamples,
 };
 
-/// Resolution of images that do not state one, the size of a CSS pixel.
-const DEFAULT_DPI: f32 = 96.0;
+/// Resolution of images that do not state one, matching PDF points (`1 px = 1 pt`).
+const DEFAULT_DPI: f32 = 72.0;
 /// Resolutions outside this range are mistakes, such as a pixel shape written as 1 x 1.
 const PLAUSIBLE_DPI: std::ops::RangeInclusive<f32> = 30.0..=9600.0;
 /// Longest side of a page in points, the most that many PDF programs accept.
@@ -138,12 +138,18 @@ impl Picture {
         }
     }
 
-    /// Returns the pixels per inch of the upright picture, or 96 if the file states nothing usable.
+    /// Returns the pixels per inch of the upright picture, or 72 if the file states nothing usable.
     pub(crate) fn dpi(&self) -> (f32, f32) {
+        self.dpi_or(DEFAULT_DPI)
+    }
+
+    /// Returns the pixels per inch of the upright picture, falling back to `default` when the
+    /// file omits or states an implausible resolution.
+    pub(crate) fn dpi_or(&self, default: f32) -> (f32, f32) {
         let (across, down) = self
             .dpi
             .filter(|(x, y)| PLAUSIBLE_DPI.contains(x) && PLAUSIBLE_DPI.contains(y))
-            .unwrap_or((DEFAULT_DPI, DEFAULT_DPI));
+            .unwrap_or((default, default));
         if self.orientation >= 5 {
             (down, across)
         } else {
@@ -701,7 +707,8 @@ mod tests {
             decode(&picture).samples,
             RasterSamples::Eight(vec![0, 255, 0])
         );
-        assert_eq!(picture.dpi(), (96.0, 96.0));
+        assert_eq!(picture.dpi(), (72.0, 72.0));
+        assert_eq!(picture.page_size(), (3.0, 1.0));
     }
 
     #[test]

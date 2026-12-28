@@ -284,8 +284,6 @@ impl CanvasToolState {
         self.is_drawing = true;
         if self.active_tool == CanvasTool::Ink {
             self.ink_strokes.push(vec![InkSample::new(point, pressure)]);
-        } else if self.active_tool == CanvasTool::MeasureArea {
-            self.drag_points.push(point);
         } else {
             self.drag_points.clear();
             self.drag_points.push(point);
@@ -309,7 +307,25 @@ impl CanvasToolState {
     }
 
     /// Updates the active pointer or stylus drag with a new page-space sample.
+    ///
+    /// For [`CanvasTool::MeasureArea`], mouse drags track only the `[start, current]` opposing
+    /// rectangle corners so intermediate pointer move samples do not collapse into a zero-area
+    /// collinear polygon. Explicit multi-vertex polygons can still be constructed via
+    /// [`Self::push_point`].
     pub fn update_drag(&mut self, point: Point, pressure: f32) {
+        if !self.is_drawing {
+            return;
+        }
+        if self.active_tool == CanvasTool::MeasureArea {
+            if self.drag_points.len() >= 2 {
+                if let Some(last) = self.drag_points.last_mut() {
+                    *last = point;
+                }
+            } else {
+                self.drag_points.push(point);
+            }
+            return;
+        }
         self.push_point(point, pressure);
     }
 
@@ -375,12 +391,14 @@ fn ensure_non_degenerate_rect(bounds: Rect, tool: CanvasTool) -> Rect {
         CanvasTool::FreeText => 120.0,
         CanvasTool::Stamp | CanvasTool::SignatureImage => 120.0,
         CanvasTool::StickyNote => MIN_PLACED_SIZE_PT,
+        CanvasTool::MeasureDistance | CanvasTool::MeasureArea => 0.0,
         _ => 4.0,
     };
     let min_h = match tool {
         CanvasTool::FreeText => 32.0,
         CanvasTool::Stamp | CanvasTool::SignatureImage => 40.0,
         CanvasTool::StickyNote => MIN_PLACED_SIZE_PT,
+        CanvasTool::MeasureDistance | CanvasTool::MeasureArea => 0.0,
         _ => 4.0,
     };
     let x1 = if bounds.width() < min_w {
@@ -1507,6 +1525,38 @@ mod tests {
                 assert_eq!(unit, MeasureUnit::Feet);
             }
             _ => panic!("expected area"),
+        }
+    }
+
+    #[test]
+    fn measure_area_drag_preserves_two_corner_rectangle_across_move_samples() {
+        let mut state = CanvasToolState::new();
+        state.select_tool(CanvasTool::MeasureArea);
+        state.begin_drag(0, Point::new(10.0, 20.0), 0.5);
+        state.update_drag(Point::new(60.0, 45.0), 0.5);
+        state.update_drag(Point::new(110.0, 70.0), 0.5);
+        state.update_drag(Point::new(210.0, 120.0), 0.5);
+
+        let draft = state.finish_drag().expect("area drag draft");
+        assert_eq!(draft.points.len(), 2);
+        assert_eq!(draft.points[0], Point::new(10.0, 20.0));
+        assert_eq!(draft.points[1], Point::new(210.0, 120.0));
+        assert!((draft.page_rect.width() - 200.0).abs() < 1e-3);
+        assert!((draft.page_rect.height() - 100.0).abs() < 1e-3);
+
+        let mut measure = MeasureTool::new(PageScale::unscaled(MeasureUnit::Points));
+        let r = draft.page_rect;
+        let rect_area = measure.measure_area(&[
+            Point::new(r.x0, r.y0),
+            Point::new(r.x1, r.y0),
+            Point::new(r.x1, r.y1),
+            Point::new(r.x0, r.y1),
+        ]);
+        match rect_area {
+            MeasurementResult::Area { sq_points, .. } => {
+                assert!((sq_points - 20_000.0).abs() < 1e-3);
+            }
+            _ => panic!("expected rectangular area"),
         }
     }
 }

@@ -55,7 +55,7 @@ public abstract class NativeHandle implements AutoCloseable {
         }
     }
 
-    /** Alias for {@link #close()} matching the MuPDF Java {@code destroy()} convention. */
+    /** Alias for {@link #close()} matching the {@code destroy()} lifecycle convention. */
     public void destroy() {
         close();
     }

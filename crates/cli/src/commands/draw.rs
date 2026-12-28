@@ -40,7 +40,8 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options, hex_lower,
-    is_null_output, parse_byte_size, parse_colorspace, parse_hex_rgb, pixmap_to_image_data,
+    is_null_output, merged_resource_dirs, parse_byte_size, parse_colorspace, parse_hex_rgb,
+    pixmap_to_image_data,
 };
 use crate::pages::parse_page_ranges;
 
@@ -103,6 +104,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let parallel_interpret = parsed.has('P');
 
     let memory_limit = parsed.value('m').map(parse_byte_size).transpose()?;
+    let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
+    let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
     let open_opts = build_open_options(&OpenOptionFlags {
         password: parsed.value('p'),
         width: parsed.parse_f32('W')?,
@@ -112,8 +115,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         disable_doc_css: parsed.has('X'),
         low_memory,
         memory_limit,
-        font_dirs: parsed.long_values("font-dir"),
-        cmap_dirs: parsed.long_values("cmap-dir"),
+        font_dirs: &font_dirs,
+        cmap_dirs: &cmap_dirs,
         notes: parsed.long_value("notes"),
         tracked_changes: parsed.long_value("tracked-changes"),
         include_comments: parsed.has_long("include-comments"),
@@ -156,6 +159,86 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let show_features = show_flags.contains('f');
     let show_md5 = show_flags.contains('5');
 
+    let (aa_graphics, aa_text) = parse_aa(parsed.value('A'))?;
+    let threads = parsed.parse_u32('T')?.map(|n| n as usize);
+    let mut spot_rendering = false;
+    let mut overprint_mode = match parsed.value('M') {
+        Some("0") => OverprintMode::Ignore,
+        Some("2") => {
+            spot_rendering = true;
+            OverprintMode::Follow
+        }
+        Some("1") | None => OverprintMode::Follow,
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "invalid overprint mode {other:?} for '-M'; expected 0, 1, or 2"
+            )));
+        }
+    };
+
+    let mut clip_rect = parsed
+        .long_value("clip")
+        .map(crate::commands::automation::parse_clip_rect)
+        .transpose()?;
+
+    let mut filtered_extra_opts: Vec<&str> = Vec::new();
+    for group in parsed.values('O') {
+        let tokens: Vec<&str> = group
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut idx = 0_usize;
+        while idx < tokens.len() {
+            let tok = tokens[idx];
+            if let Some(first) = tok.strip_prefix("clip=") {
+                if first.contains(':') {
+                    let normalized = first.replace(':', ",");
+                    clip_rect = Some(crate::commands::automation::parse_clip_rect(&normalized)?);
+                    idx += 1;
+                } else if idx + 3 < tokens.len() {
+                    let joined = format!(
+                        "{first},{},{},{}",
+                        tokens[idx + 1],
+                        tokens[idx + 2],
+                        tokens[idx + 3]
+                    );
+                    clip_rect = Some(crate::commands::automation::parse_clip_rect(&joined)?);
+                    idx += 4;
+                } else {
+                    clip_rect = Some(crate::commands::automation::parse_clip_rect(first)?);
+                    idx += 1;
+                }
+                continue;
+            }
+            match tok {
+                "0" => {
+                    spot_rendering = false;
+                    overprint_mode = OverprintMode::Ignore;
+                }
+                "1" => {
+                    spot_rendering = false;
+                    overprint_mode = OverprintMode::Follow;
+                }
+                "2" => {
+                    spot_rendering = true;
+                    overprint_mode = OverprintMode::Follow;
+                }
+                other => filtered_extra_opts.push(other),
+            }
+            idx += 1;
+        }
+    }
+    let extra_writer_opts = filtered_extra_opts.join(",");
+
+    let clip_filter = match parsed.count('K') {
+        0 => ClipFilter::None,
+        1 => ClipFilter::DropTextClips,
+        _ => ClipFilter::DropAllClips,
+    };
+
+    let page_box_name = parsed.value('b');
+
     if let Some(sep_dir) = parsed.long_value("separations") {
         let Some(pdf) = custom_pdf.as_ref().or_else(|| doc.as_pdf()) else {
             return Err(CliError::usage("--separations requires a PDF document"));
@@ -163,9 +246,31 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         let exported = crate::commands::phase19_20_cmds::export_separations(
             pdf,
             &selected_pages,
-            dpi_x,
+            (dpi_x, dpi_y),
             Path::new(sep_dir),
             doc.cancel_token(),
+            |page_idx| {
+                let list = load_page_list(
+                    &doc,
+                    custom_pdf.as_ref(),
+                    page_idx,
+                    page_box_name,
+                    clip_rect,
+                    clip_filter,
+                    disable_icc,
+                )?;
+                let transform = compute_transform(
+                    list.bounds(),
+                    dpi_x,
+                    dpi_y,
+                    rotation,
+                    fit_width,
+                    fit_height,
+                    fit_exact,
+                )
+                .unwrap_or_else(|| Matrix::scale(dpi_x / 72.0, dpi_y / 72.0));
+                Ok((list, transform))
+            },
         )?;
         if json_mode {
             let plates: Vec<Value> = exported
@@ -206,54 +311,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         )?;
     }
 
-    let (aa_graphics, aa_text) = parse_aa(parsed.value('A'))?;
-    let threads = parsed.parse_u32('T')?.map(|n| n as usize);
-    let mut spot_rendering = false;
-    let mut overprint_mode = match parsed.value('M') {
-        Some("0") => OverprintMode::Ignore,
-        Some("2") => {
-            spot_rendering = true;
-            OverprintMode::Follow
-        }
-        Some("1") | None => OverprintMode::Follow,
-        Some(other) => {
-            return Err(CliError::usage(format!(
-                "invalid overprint mode {other:?} for '-M'; expected 0, 1, or 2"
-            )));
-        }
-    };
-
-    let mut clip_rect = parsed
-        .long_value("clip")
-        .map(crate::commands::automation::parse_clip_rect)
-        .transpose()?;
-
-    let mut filtered_extra_opts: Vec<&str> = Vec::new();
-    for group in parsed.values('O') {
-        if let Some(spec) = group.trim().strip_prefix("clip=") {
-            clip_rect = Some(crate::commands::automation::parse_clip_rect(spec)?);
-            continue;
-        }
-        for tok in group.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            match tok {
-                "0" => {
-                    spot_rendering = false;
-                    overprint_mode = OverprintMode::Ignore;
-                }
-                "1" => {
-                    spot_rendering = false;
-                    overprint_mode = OverprintMode::Follow;
-                }
-                "2" => {
-                    spot_rendering = true;
-                    overprint_mode = OverprintMode::Follow;
-                }
-                other => filtered_extra_opts.push(other),
-            }
-        }
-    }
-    let extra_writer_opts = filtered_extra_opts.join(",");
-
     let mut colorspace = match parsed.value('c') {
         Some(cs_name) => parse_colorspace(cs_name)?,
         None => ParsedColorSpace {
@@ -280,14 +337,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     } else {
         None
     };
-
-    let clip_filter = match parsed.count('K') {
-        0 => ClipFilter::None,
-        1 => ClipFilter::DropTextClips,
-        _ => ClipFilter::DropAllClips,
-    };
-
-    let page_box_name = parsed.value('b');
 
     if let TargetFormat::Standard(fmt) = target
         && !is_direct_raster_format(fmt)
@@ -326,6 +375,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         && proof_space.is_none()
         && !(fit_exact && fit_width.is_some() && fit_height.is_some())
         && !show_md5
+        && !show_memory
+        && !show_features
         && overprint_mode != OverprintMode::Ignore
         && parsed.value('c').is_none_or(is_writer_supported_cs);
 
@@ -615,7 +666,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     pixmap.invert();
                 }
                 if let Some((black, white)) = tint {
-                    let _ = pixmap.tint(black, white);
+                    pixmap.tint(black, white)?;
                 }
 
                 let is_color = !matches!(
@@ -971,6 +1022,28 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     if show_timing {
                         writeln!(io.stderr, "page {} {:.2}ms", page_idx + 1, elapsed_ms)?;
                     }
+                    if show_memory {
+                        writeln!(io.stderr, "page {} {} events", page_idx + 1, list.len())?;
+                    }
+                    if show_features {
+                        writeln!(
+                            io.stderr,
+                            "page {} {}",
+                            page_idx + 1,
+                            if is_direct_raster_format(fmt) {
+                                if matches!(
+                                    colorspace.space.kind(),
+                                    ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+                                ) {
+                                    "gray"
+                                } else {
+                                    "color"
+                                }
+                            } else {
+                                "vector"
+                            }
+                        )?;
+                    }
                     if verbose {
                         writeln!(io.stderr, "rendered page {}", page_idx + 1)?;
                     }
@@ -1221,7 +1294,7 @@ fn load_page_list(
     };
 
     let cropped = if let Some(rect) = clip_rect {
-        apply_rect_crop(boxed, rect)
+        apply_rect_crop(boxed, rect)?
     } else {
         boxed
     };
@@ -1733,12 +1806,12 @@ fn apply_pdf_box_crop(
         })
         .unwrap_or_else(|| page.media_box(file));
     let page_rect = geom.to_page().transform_rect(pdf_rect);
-    Ok(apply_rect_crop(list, page_rect))
+    apply_rect_crop(list, page_rect)
 }
 
-fn apply_rect_crop(list: Arc<DisplayList>, rect: Rect) -> Arc<DisplayList> {
+fn apply_rect_crop(list: Arc<DisplayList>, rect: Rect) -> CliResult<Arc<DisplayList>> {
     if !rect.is_valid() || rect.is_empty() {
-        return list;
+        return Ok(list);
     }
     let shift = Matrix::translate(-rect.x0, -rect.y0);
     let bounds = Rect::new(0.0, 0.0, rect.width(), rect.height());
@@ -1748,8 +1821,9 @@ fn apply_rect_crop(list: Arc<DisplayList>, rect: Rect) -> Arc<DisplayList> {
         area: Some(bounds),
         cancel: CancelToken::new(),
     };
-    let _ = list.replay(&mut builder, &replay);
-    Arc::new(builder.finish())
+    list.replay(&mut builder, &replay)
+        .map_err(|err| CliError::runtime(format!("crop replay failed: {err}")))?;
+    Ok(Arc::new(builder.finish()))
 }
 
 fn parse_resolution(raw: Option<&str>) -> CliResult<(f32, f32)> {
@@ -2383,8 +2457,11 @@ fn stream_bands_to_writer<W: Write>(
             if invert {
                 band.invert();
             }
-            if let Some((black, white)) = tint {
-                let _ = band.tint(black, white);
+            if let Some((black, white)) = tint
+                && let Err(err) = band.tint(black, white)
+            {
+                enc_err = Some(err.into());
+                return Err(rupdf_render::RenderError::Cancelled);
             }
             let img = match pixmap_to_image_data(&band) {
                 Ok(i) => i,

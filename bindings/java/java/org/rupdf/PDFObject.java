@@ -65,11 +65,11 @@ public class PDFObject extends NativeHandle {
     }
 
     public int asInteger() {
-        return (int) Math.round(NativeBridge.pdfObjectAsDouble(requireHandle()));
+        return (int) NativeBridge.pdfObjectAsLong(requireHandle());
     }
 
     public long asLong() {
-        return Math.round(NativeBridge.pdfObjectAsDouble(requireHandle()));
+        return NativeBridge.pdfObjectAsLong(requireHandle());
     }
 
     public float asFloat() {

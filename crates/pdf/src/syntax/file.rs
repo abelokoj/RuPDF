@@ -130,6 +130,8 @@ struct Base {
     linearization: Option<Linearization>,
     security: Option<Arc<Security>>,
     encrypt_number: Option<u32>,
+    /// Recipient-enforced permissions for documents decrypted externally (such as `/PubSec`).
+    pubsec_permissions: Option<Permissions>,
     limits: Limits,
     cancel: CancelToken,
     diagnostics: Diagnostics,
@@ -212,6 +214,25 @@ impl File {
         options: &OpenOptions,
         existing_security: Option<&Arc<Security>>,
     ) -> Result<Self, SyntaxError> {
+        Self::open_internal(bytes, options, existing_security, None)
+    }
+
+    /// Opens an already-decrypted byte buffer while preserving recipient-level [`Permissions`]
+    /// (for example, permissions unwrapped from a `/PubSec` recipient envelope).
+    pub(crate) fn open_with_permissions(
+        bytes: Arc<[u8]>,
+        options: &OpenOptions,
+        permissions: Permissions,
+    ) -> Result<Self, SyntaxError> {
+        Self::open_internal(bytes, options, None, Some(permissions))
+    }
+
+    fn open_internal(
+        bytes: Arc<[u8]>,
+        options: &OpenOptions,
+        existing_security: Option<&Arc<Security>>,
+        pubsec_permissions: Option<Permissions>,
+    ) -> Result<Self, SyntaxError> {
         check_cancel(&options.cancel)?;
         let available = options
             .available
@@ -243,6 +264,7 @@ impl File {
         let opened = seed.load_xref().and_then(|xref| {
             let trailer = xref.trailer.clone();
             let mut base = seed.base(xref);
+            base.pubsec_permissions = pubsec_permissions;
             base.open_security(&trailer, options.password.as_deref(), existing_security)?;
             let file = Self::from_base(base, trailer);
             Ok((file.is_usable()?, file))
@@ -265,7 +287,7 @@ impl File {
             available.require(0..available.total_len)?;
         }
         check_cancel(&options.cancel)?;
-        seed.repair(found.is_some(), existing_security)
+        seed.repair(found.is_some(), existing_security, pubsec_permissions)
     }
 
     /// Creates a new document with no pages.
@@ -535,20 +557,24 @@ impl File {
     /// Returns whether the file is encrypted.
     #[must_use]
     pub fn is_encrypted(&self) -> bool {
-        self.security().is_some()
+        self.security().is_some() || self.snapshot.base.pubsec_permissions.is_some()
     }
 
     /// Returns which password opened the file, or `None` if it is not encrypted.
     #[must_use]
     pub fn access(&self) -> Option<Access> {
-        self.security().map(|security| security.access())
+        self.security()
+            .map(|security| security.access())
+            .or_else(|| self.snapshot.base.pubsec_permissions.map(|_| Access::User))
     }
 
-    /// Returns what the password used allows.
+    /// Returns what the password or recipient certificate used allows.
     #[must_use]
     pub fn permissions(&self) -> Permissions {
         self.security()
-            .map_or(Permissions::ALL, |security| security.permissions())
+            .map(|security| security.permissions())
+            .or(self.snapshot.base.pubsec_permissions)
+            .unwrap_or(Permissions::ALL)
     }
 
     /// Returns the linearization parameters, if the file is linearized and unchanged since.
@@ -789,6 +815,7 @@ impl Seed<'_> {
             linearization: self.linearization.clone(),
             security: None,
             encrypt_number: None,
+            pubsec_permissions: None,
             limits: self.options.limits,
             cancel: self.options.cancel.clone(),
             diagnostics: self.diagnostics.clone(),
@@ -800,6 +827,7 @@ impl Seed<'_> {
         &self,
         has_header: bool,
         existing_security: Option<&Arc<Security>>,
+        pubsec_permissions: Option<Permissions>,
     ) -> Result<File, SyntaxError> {
         let scan = repair::scan(&self.bytes, self.options.limits.max_depth);
         check_cancel(&self.options.cancel)?;
@@ -823,6 +851,7 @@ impl Seed<'_> {
         });
         base.scanned = true;
         base.repaired = AtomicBool::new(true);
+        base.pubsec_permissions = pubsec_permissions;
         base.open_security(
             &trailer,
             self.options.password.as_deref(),
@@ -1126,7 +1155,7 @@ impl Base {
             (Object::Dict(dict), Some(start)) => (dict, start),
             (mut object, _) => {
                 if let Some(security) = security {
-                    security.decrypt_strings(id, &mut object);
+                    security.decrypt_strings(id, &mut object)?;
                 }
                 return Ok(object);
             }
@@ -1156,7 +1185,7 @@ impl Base {
         if let Some(security) = security
             && !dict.is_type("XRef")
         {
-            security.decrypt_dict(id, &mut dict);
+            security.decrypt_dict(id, &mut dict)?;
         }
         let crypt = security.map(|security| Arc::new(StreamCrypt::new(Arc::clone(security), id)));
         Ok(Stream {
@@ -1302,10 +1331,11 @@ impl Base {
             .and_then(<[Object]>::first)
             .and_then(Object::as_string)
             .map_or(&[] as &[u8], |id| id.as_bytes());
-        let security = Security::open(dict, id, password)?;
+        let mut security = Security::open(dict, id, password)?;
         if !permissions_are_intact(&security) {
             self.diagnostics
                 .warn("the permissions were changed without the password");
+            security.enforce_authenticated_permissions();
         }
         self.encrypt_number = encrypt_number;
         self.security = Some(Arc::new(security));

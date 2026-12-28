@@ -398,6 +398,9 @@ impl TileCache {
 
     /// Invalidates tiles changed between `earlier` and `current` using
     /// [`Document::page_change_since`], updating only affected areas on unchanged pages.
+    ///
+    /// Prefer [`Self::invalidate_diff_for_viewport`] when `MarginAutoCrop` may be active so dirty
+    /// areas are mapped into cropped tile coordinates.
     pub fn invalidate_diff(
         &mut self,
         earlier: &Document,
@@ -407,6 +410,60 @@ impl TileCache {
         rotation: Rotation,
         cancel: &CancelToken,
     ) {
+        self.invalidate_diff_with_bounds(
+            earlier,
+            current,
+            visible_pages,
+            dpi,
+            rotation,
+            |page| {
+                current
+                    .page_bounds(page)
+                    .unwrap_or_else(|_| Rect::new(0.0, 0.0, 612.0, 792.0))
+            },
+            cancel,
+        );
+    }
+
+    /// Invalidates tiles changed between `earlier` and `current` using the active [`Viewport`]'s
+    /// DPI, rotation, and [`Viewport::effective_page_bounds`] (incorporating `MarginAutoCrop`).
+    pub fn invalidate_diff_for_viewport(
+        &mut self,
+        earlier: &Document,
+        current: &Document,
+        viewport: &Viewport,
+        visible_pages: &[usize],
+        cancel: &CancelToken,
+    ) {
+        self.invalidate_diff_with_bounds(
+            earlier,
+            current,
+            visible_pages,
+            viewport.dpi(),
+            viewport.rotation(),
+            |page| viewport.effective_page_bounds(page),
+            cancel,
+        );
+    }
+
+    /// Invalidates tiles changed between `earlier` and `current`, mapping each page's dirty areas
+    /// through the effective page bounds returned by `page_bounds`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "surgical diff invalidation takes before/after docs, visible pages, transform, bounds callback, and cancel token"
+    )]
+    pub fn invalidate_diff_with_bounds<F>(
+        &mut self,
+        earlier: &Document,
+        current: &Document,
+        visible_pages: &[usize],
+        dpi: f32,
+        rotation: Rotation,
+        page_bounds: F,
+        cancel: &CancelToken,
+    ) where
+        F: Fn(usize) -> Rect,
+    {
         let dpi_millis = TileKey::quantize_dpi(dpi);
         let rot_q = rotation.quadrants();
         let scale = dpi / 72.0;
@@ -425,9 +482,7 @@ impl TileCache {
             match current.page_change_since(earlier, page, &opts) {
                 Ok(PageChange::None) => {}
                 Ok(PageChange::Areas(areas)) => {
-                    let bounds = current
-                        .page_bounds(page)
-                        .unwrap_or_else(|_| Rect::new(0.0, 0.0, 612.0, 792.0));
+                    let bounds = page_bounds(page);
                     let mat = rotation.page_to_pixel_matrix(bounds, scale);
                     let dirty: Vec<IntRect> = areas
                         .into_iter()
@@ -1213,5 +1268,73 @@ mod tests {
         cancelled.cancel();
         let err = render_thumbnail(&doc, 0, &color, None, &cancelled);
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn invalidate_diff_for_viewport_uses_cropped_page_bounds() {
+        use rupdf_pdf::interactive::{AnnotationEdit, AnnotationKind, Appearances};
+        use rupdf_pdf::resource::LoaderOptions;
+
+        let earlier = sample_pdf_document();
+        let mut edit = Edit::new(earlier.pdf_file().expect("pdf file"));
+        let mut looks = Appearances::new(LoaderOptions::default());
+        // Add an annotation at PDF user-space (110..150, 250..290) -> page-space (110..150, 110..150)
+        // on a 300x400 page.
+        AnnotationEdit::create(
+            &mut edit,
+            0,
+            AnnotationKind::Square,
+            Rect::new(110.0, 250.0, 150.0, 290.0),
+        )
+        .expect("create annot")
+        .finish(&mut looks)
+        .expect("finish annot");
+        looks.finish(&mut edit).expect("finish looks");
+        let current = Document::from_pdf_file(edit.commit(), &OpenOptions::default());
+
+        // Apply MarginAutoCrop box starting at (100, 100) so page-space (110..150, 110..150)
+        // maps to cropped pixel coordinates (10..50, 10..50) at 72 DPI (inside tile (0, 0)),
+        // whereas uncropped coordinates would map to (110..150, 110..150).
+        let mut vp = Viewport::new(vec![(300.0, 400.0)], 400.0, 500.0, 72.0);
+        vp.set_page_crop(0, Some(Rect::new(100.0, 100.0, 260.0, 360.0)));
+
+        let mut cache = TileCache::new(4 * 1024 * 1024, 1024 * 1024, 1024 * 1024).with_tab_id(1);
+        let mk_key = |tx: i32, ty: i32| TileKey {
+            tab_id: 1,
+            doc_generation: 1,
+            page: 0,
+            dpi_millis: 72_000,
+            rotation_quadrants: 0,
+            color_fingerprint: 0,
+            tile_x: tx,
+            tile_y: ty,
+        };
+        // Tile A covers cropped pixels [0..64, 0..64] (contains annotation in cropped space).
+        let tile_a = mk_key(0, 0);
+        cache.insert_tile(
+            tile_a,
+            TileBitmap::new(IntRect::new(0, 0, 64, 64), 64, 64, vec![255; 64 * 64 * 4]),
+        );
+        // Tile B covers cropped pixels [100..164, 100..164] (would only match if uncropped!).
+        let tile_b = mk_key(1, 1);
+        cache.insert_tile(
+            tile_b,
+            TileBitmap::new(
+                IntRect::new(100, 100, 164, 164),
+                64,
+                64,
+                vec![255; 64 * 64 * 4],
+            ),
+        );
+
+        cache.invalidate_diff_for_viewport(&earlier, &current, &vp, &[0], &CancelToken::new());
+        assert!(
+            cache.peek_tile(tile_a).is_none(),
+            "cropped tile containing edited area must be invalidated"
+        );
+        assert!(
+            cache.peek_tile(tile_b).is_some(),
+            "unaffected tile at uncropped coordinates should remain cached"
+        );
     }
 }

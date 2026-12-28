@@ -759,8 +759,9 @@ pub struct VerifyOptions {
     pub extra_crls: Vec<Vec<u8>>,
     /// Additional DER-encoded OCSP responses supplied by the caller.
     pub extra_ocsps: Vec<Vec<u8>>,
-    /// Explicit evaluation time in Unix seconds. When `None`, uses a valid time stamp's time,
-    /// falling back to the signer's claimed time or the current clock.
+    /// Explicit evaluation time in Unix seconds. When `None`, uses a trusted RFC 3161 time
+    /// stamp's time (or covering trusted `DocTimeStamp`), falling back to the current clock.
+    /// Unauthenticated claimed signing time (`/M` or CMS `signingTime`) is never used.
     pub validation_time: Option<i64>,
     /// Password used when opening earlier revisions of an encrypted PDF.
     pub password: Option<String>,
@@ -887,9 +888,11 @@ pub fn verify(file: &File, options: &VerifyOptions) -> Result<Vec<SignatureRepor
     let sigs = collect_existing_signatures(file);
     let dss = read_dss(file);
     let rev_ends = find_revision_ends(file.source());
+    let doc_ts_anchors = compute_trusted_doc_timestamps(file, &sigs, &dss, &rev_ends, options);
     let mut reports = Vec::with_capacity(sigs.len());
     for sig in &sigs {
-        reports.push(verify_one(file, sig, &dss, &rev_ends, options));
+        let covering = covering_doc_timestamp_time(file, sig, &doc_ts_anchors);
+        reports.push(verify_one(file, sig, &dss, &rev_ends, options, covering));
     }
     Ok(reports)
 }
@@ -911,7 +914,151 @@ pub fn verify_signature(
         .ok_or_else(|| ProtectError::NotFound(format!("signature {field_name}")))?;
     let dss = read_dss(file);
     let rev_ends = find_revision_ends(file.source());
-    Ok(verify_one(file, sig, &dss, &rev_ends, options))
+    let doc_ts_anchors = compute_trusted_doc_timestamps(file, &sigs, &dss, &rev_ends, options);
+    let covering = covering_doc_timestamp_time(file, sig, &doc_ts_anchors);
+    Ok(verify_one(file, sig, &dss, &rev_ends, options, covering))
+}
+
+/// Verified trusted `DocTimeStamp` anchor: `(covered_prefix_end, tsa_time)`.
+///
+/// Any earlier revision ending at or before `covered_prefix_end` was cryptographically sealed by
+/// this trusted `DocTimeStamp`.
+fn compute_trusted_doc_timestamps(
+    file: &File,
+    sigs: &[FoundSignature],
+    dss: &DssData,
+    rev_ends: &[usize],
+    options: &VerifyOptions,
+) -> Vec<(usize, i64)> {
+    let source = file.source();
+    let ts_roots = options.timestamp_roots.as_deref().unwrap_or(&options.roots);
+    if ts_roots.is_empty() {
+        return Vec::new();
+    }
+
+    // Gather all DocTimeStamp signatures with valid byte ranges starting at offset 0.
+    let mut candidates: Vec<(usize, usize, usize)> = Vec::new();
+    for (idx, sig) in sigs.iter().enumerate() {
+        let subfilter = read::name(file, &sig.dict, "SubFilter").unwrap_or_default();
+        let is_doc_ts = read::name(file, &sig.dict, "Type").as_deref() == Some("DocTimeStamp")
+            || subfilter == "ETSI.RFC3161";
+        if !is_doc_ts {
+            continue;
+        }
+        let byte_range = read_byte_range(file, &sig.dict);
+        let Some([0, l0, o1, l1]) = byte_range else {
+            continue;
+        };
+        let Some(rev_end) = o1.checked_add(l1) else {
+            continue;
+        };
+        let coverage = evaluate_coverage(source, byte_range, &sig.raw_contents, rev_ends);
+        if !matches!(
+            coverage,
+            ByteRangeCoverage::WholeFile | ByteRangeCoverage::SignedRevision { .. }
+        ) {
+            continue;
+        }
+        candidates.push((rev_end, l0, idx));
+    }
+
+    // Validate outermost/latest DocTimeStamps first so each trusted outer timestamp can anchor
+    // earlier covered timestamps.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut base_pool = dss.all_certificates();
+    for extra in &options.extra_certificates {
+        if !base_pool.contains(extra) {
+            base_pool.push(extra.clone());
+        }
+    }
+
+    let mut anchors: Vec<(usize, i64)> = Vec::new();
+    for (rev_end, l0, idx) in candidates {
+        let sig = &sigs[idx];
+        let Some([o0, len0, o1, len1]) = read_byte_range(file, &sig.dict) else {
+            continue;
+        };
+        let (Some(s0), Some(s1)) = (
+            o0.checked_add(len0).and_then(|end| source.get(o0..end)),
+            o1.checked_add(len1).and_then(|end| source.get(o1..end)),
+        ) else {
+            continue;
+        };
+        let Some(der) = sig.raw_der.as_deref() else {
+            continue;
+        };
+        let Some(ts) = Timestamp::read(der) else {
+            continue;
+        };
+        let Some(hash) = ts.hash else {
+            continue;
+        };
+        if hash.digest(&[s0, s1]) != ts.digest {
+            continue;
+        }
+        let (tsa_cert, check) = ts.check();
+        if check != SignatureCheck::Valid {
+            continue;
+        }
+        let Some(tsa_cert) = tsa_cert else {
+            continue;
+        };
+
+        let covering_time = anchors
+            .iter()
+            .filter(|&&(prefix_end, _)| prefix_end >= rev_end)
+            .map(|&(_, time)| time)
+            .min();
+        let ts_eval_time = options
+            .validation_time
+            .or(covering_time)
+            .unwrap_or_else(current_unix_time);
+
+        let mut ts_pool = base_pool.clone();
+        for cert in &ts.message.certificates {
+            if !ts_pool.contains(cert) {
+                ts_pool.push(cert.clone());
+            }
+        }
+        let vri_hash = sig.raw_der.as_deref().map(vri_key);
+        let mut evidence = dss.evidence_for(vri_hash.as_deref());
+        evidence.lists.extend(options.extra_crls.iter().cloned());
+        evidence
+            .responses
+            .extend(options.extra_ocsps.iter().cloned());
+
+        let tsa_chain = chain::build(
+            tsa_cert,
+            &ts_pool,
+            ts_roots,
+            &evidence,
+            ts_eval_time,
+            Usage::Timestamps,
+        );
+        if tsa_chain.leads_to_supplied_root() {
+            anchors.push((l0, ts.time));
+        }
+    }
+
+    anchors
+}
+
+/// Returns the earliest trusted `DocTimeStamp` time covering `sig`'s signed revision, if any.
+fn covering_doc_timestamp_time(
+    file: &File,
+    sig: &FoundSignature,
+    anchors: &[(usize, i64)],
+) -> Option<i64> {
+    let [0, _, o1, l1] = read_byte_range(file, &sig.dict)? else {
+        return None;
+    };
+    let rev_end = o1.checked_add(l1)?;
+    anchors
+        .iter()
+        .filter(|&&(prefix_end, _)| prefix_end >= rev_end)
+        .map(|&(_, time)| time)
+        .min()
 }
 
 /// Extracted signature dictionary and context found in a PDF.
@@ -1035,6 +1182,7 @@ fn verify_one(
     dss: &DssData,
     rev_ends: &[usize],
     options: &VerifyOptions,
+    covering_doc_ts_time: Option<i64>,
 ) -> SignatureReport {
     let mut warnings = Vec::new();
     let subfilter = read::name(file, &sig.dict, "SubFilter").unwrap_or_default();
@@ -1071,10 +1219,12 @@ fn verify_one(
     let mut signer_certificate = None;
     let mut chain = None;
     let mut timestamp_report = None;
-    let mut validation_time = options
+    // Never anchor certificate validity to unauthenticated `/M` or CMS `signingTime`.
+    let base_eval_time = options
         .validation_time
-        .or(claimed_signing_time)
+        .or(covering_doc_ts_time)
         .unwrap_or_else(current_unix_time);
+    let mut validation_time = base_eval_time;
 
     let mut cert_pool = dss.all_certificates();
     for extra in &options.extra_certificates {
@@ -1103,7 +1253,9 @@ fn verify_one(
             }
             let (tsa_cert, check) = ts.check();
             signature_check = check;
-            validation_time = options.validation_time.unwrap_or(ts.time);
+            // Evaluate outermost TSA chain at caller validation_time (or current clock), never at
+            // the TSA's own self-asserted genTime, unless covered by a later trusted DocTimeStamp.
+            validation_time = base_eval_time;
             claimed_signing_time = claimed_signing_time.or(Some(ts.time));
 
             let mut ts_pool = cert_pool.clone();
@@ -1181,7 +1333,9 @@ fn verify_one(
                         ts_pool.push(cert.clone());
                     }
                 }
-                let ts_eval_time = options.validation_time.unwrap_or(ts.time);
+                // Evaluate TSA chain at caller validation_time, covering trusted DocTimeStamp, or
+                // current clock, never at the TSA's own self-asserted genTime.
+                let ts_eval_time = base_eval_time;
                 let ts_chain = tsa_cert.map(|cert| {
                     chain::build(
                         cert,
@@ -1206,12 +1360,7 @@ fn verify_one(
                              time stamp signing time was not used to anchor certificate validity"
                                 .into(),
                         );
-                        if options.validation_time.is_none() {
-                            validation_time = current_unix_time();
-                        }
                     }
-                } else if options.validation_time.is_none() {
-                    validation_time = current_unix_time();
                 }
                 timestamp_report = Some(TimestampReport {
                     time: ts.time,
@@ -1221,37 +1370,13 @@ fn verify_one(
                     signer: tsa_cert.cloned(),
                     chain: ts_chain,
                 });
-            } else if options.validation_time.is_none()
-                && let Some(claimed) = claimed_signing_time
-            {
-                validation_time = claimed;
             }
 
-            // Compute and compare digest of the signed byte ranges.
+            // Compute digest of the signed byte ranges.
             let computed_digest = match (info.hash, signed_slices) {
                 (Some(hash), Some((s0, s1))) => Some(hash.digest(&[s0, s1])),
                 _ => None,
             };
-            if let Some(computed) = &computed_digest {
-                if subfilter == "adbe.pkcs7.sha1" {
-                    // Legacy SHA-1 encapsulation puts the SHA-1 digest inside eContent.
-                    let sha1_digest = DigestAlgorithm::Sha1.digest(&[
-                        signed_slices.map_or(&[][..], |(s0, _)| s0),
-                        signed_slices.map_or(&[][..], |(_, s1)| s1),
-                    ]);
-                    digest_matches = message.content.as_deref() == Some(sha1_digest.as_slice());
-                    if let Some(content) = message.content.as_deref()
-                        && let Some(hash) = info.hash
-                    {
-                        let content_hash = hash.digest(&[content]);
-                        if let Some(matched) = info.digest_matches(&content_hash) {
-                            digest_matches &= matched;
-                        }
-                    }
-                } else {
-                    digest_matches = info.digest_matches(computed).unwrap_or(true);
-                }
-            }
 
             let holder = info.certificate(&cert_pool);
             if let Some(cert) = holder {
@@ -1282,6 +1407,32 @@ fn verify_one(
             } else {
                 signature_check = SignatureCheck::Unsupported;
                 warnings.push("signer certificate was not found in the signature or store".into());
+            }
+
+            // Compare digest of the signed byte ranges. When signedAttrs is absent, the signature
+            // covers the content digest directly, so digest integrity holds iff signature is valid.
+            if let Some(computed) = &computed_digest {
+                if subfilter == "adbe.pkcs7.sha1" {
+                    // Legacy SHA-1 encapsulation puts the SHA-1 digest inside eContent.
+                    let sha1_digest = DigestAlgorithm::Sha1.digest(&[
+                        signed_slices.map_or(&[][..], |(s0, _)| s0),
+                        signed_slices.map_or(&[][..], |(_, s1)| s1),
+                    ]);
+                    digest_matches = message.content.as_deref() == Some(sha1_digest.as_slice());
+                    if let Some(content) = message.content.as_deref()
+                        && let Some(hash) = info.hash
+                    {
+                        let content_hash = hash.digest(&[content]);
+                        match info.digest_matches(&content_hash) {
+                            Some(matched) => digest_matches &= matched,
+                            None => digest_matches &= signature_check == SignatureCheck::Valid,
+                        }
+                    }
+                } else {
+                    digest_matches = info
+                        .digest_matches(computed)
+                        .unwrap_or(signature_check == SignatureCheck::Valid);
+                }
             }
         } else {
             warnings.push("CMS SignedData contains no SignerInfo".into());
@@ -2117,5 +2268,210 @@ mod tests {
             "expected untrusted TSA warning, got {:?}",
             rep.warnings
         );
+    }
+
+    #[test]
+    fn backdated_claimed_signing_time_never_rescues_expired_certificate() {
+        let doc = page_file("", "BT ET", "");
+        let expired = testing::expired_signer();
+        // Backdate /M inside the expired certificate's historical validity window (NOW - 1.5*YEAR).
+        let backdated = testing::NOW - (3 * testing::YEAR) / 2;
+        let signed = sign_document(
+            &doc,
+            &expired,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                signing_time: Some(backdated),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs B-B with backdated /M");
+
+        // With validation_time: None and no trusted RFC 3161 timestamp, validation_time must fall
+        // back to current_unix_time() rather than trusting /M.
+        let reports = verify(
+            &signed,
+            &VerifyOptions {
+                roots: vec![test_root()],
+                validation_time: None,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies");
+        assert_eq!(reports.len(), 1);
+        let rep = &reports[0];
+        assert_eq!(rep.claimed_signing_time, Some(backdated));
+        assert!(rep.validation_time > backdated);
+        let chain = rep.chain.as_ref().expect("chain");
+        assert!(
+            chain.problems.contains(&ChainProblem::Expired { index: 0 }),
+            "backdated /M must not rescue expired certificate: {:?}",
+            chain.problems
+        );
+        assert!(!chain.leads_to_supplied_root());
+    }
+
+    #[test]
+    fn expired_tsa_cannot_validate_itself_via_backdated_gentime() {
+        use super::super::asn1;
+        use super::super::oid;
+        use crate::protect::error::ExternalError;
+
+        struct BackdatedExpiredTsa;
+        impl TimestampSource for BackdatedExpiredTsa {
+            fn timestamp(&self, request: &[u8]) -> Result<Vec<u8>, ExternalError> {
+                let usage = asn1::sequence([asn1::oid(oid::USE_TIMESTAMPING)]);
+                let ext = testing::extension(oid::EXTENDED_KEY_USAGE, &usage);
+                // TSA certificate expired a year before NOW (valid 2024..2025).
+                let tsa_cert = testing::issue(
+                    ("Expired Clock", 41),
+                    testing::ROOT,
+                    (
+                        testing::NOW - 2 * testing::YEAR,
+                        testing::NOW - testing::YEAR,
+                    ),
+                    vec![ext],
+                );
+                // Self-asserted genTime backdated into 2024-06-01 (within TSA's old window).
+                testing::custom_timestamp_response(request, &tsa_cert, b"20240601000000Z")
+            }
+        }
+
+        let doc = page_file("", "BT ET", "");
+        let expired_signer = testing::expired_signer();
+
+        // 1. B-T signature with expired TSA backdating genTime: TSA chain evaluated at current
+        // clock fails with Expired, so the expired signer cert is NOT rescued.
+        let signed_bt = sign_document(
+            &doc,
+            &expired_signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBT,
+                signing_time: Some(testing::NOW - (3 * testing::YEAR) / 2),
+                timestamps: Some(&BackdatedExpiredTsa),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs B-T");
+        let bt_reports = verify(
+            &signed_bt,
+            &VerifyOptions {
+                roots: vec![test_root()],
+                validation_time: None,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies B-T");
+        let bt = &bt_reports[0];
+        let ts_chain = bt
+            .timestamp
+            .as_ref()
+            .expect("ts report")
+            .chain
+            .as_ref()
+            .expect("tsa chain");
+        assert!(
+            ts_chain
+                .problems
+                .contains(&ChainProblem::Expired { index: 0 })
+        );
+        assert!(!ts_chain.leads_to_supplied_root());
+        let signer_chain = bt.chain.as_ref().expect("signer chain");
+        assert!(
+            signer_chain
+                .problems
+                .contains(&ChainProblem::Expired { index: 0 })
+        );
+
+        // 2. Standalone DocTimeStamp from expired TSA backdating genTime: outermost DocTimeStamp
+        // is evaluated at current clock, NOT its self-asserted genTime.
+        let doc_ts = add_document_timestamp(&doc, &BackdatedExpiredTsa, 16_384, None)
+            .expect("adds DocTimeStamp");
+        let ts_reports = verify(
+            &doc_ts,
+            &VerifyOptions {
+                roots: vec![test_root()],
+                validation_time: None,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies DocTimeStamp");
+        assert_eq!(ts_reports.len(), 1);
+        let tsa = ts_reports[0].chain.as_ref().expect("DocTS chain");
+        assert!(tsa.problems.contains(&ChainProblem::Expired { index: 0 }));
+        assert!(!tsa.leads_to_supplied_root());
+    }
+
+    #[test]
+    fn missing_signed_attrs_ties_digest_matches_to_signature_validity() {
+        use super::super::asn1::{self, INTEGER, SEQUENCE, SET, context, encode};
+        use super::super::oid;
+
+        let doc = page_file("", "BT ET", "");
+        let signer = testing::signer();
+        let signed = sign_document(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                signing_time: Some(testing::NOW),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs");
+
+        // Replace /Contents with a CMS SignedData whose SignerInfo has NO signedAttrs and an
+        // invalid signature -> digest_matches MUST be false, not default to true.
+        let leaf = &signer.certificates()[0];
+        let issuer = asn1::sequence([
+            leaf.issuer_name().to_vec(),
+            encode(INTEGER, leaf.serial_bytes()),
+        ]);
+        let signer_info = asn1::join(
+            SEQUENCE,
+            vec![
+                asn1::integer(&[1]),
+                issuer,
+                DigestAlgorithm::Sha256.identifier(),
+                signer.algorithm().identifier(),
+                asn1::octets(&[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]),
+            ],
+        );
+        let message = asn1::sequence([
+            asn1::integer(&[1]),
+            encode(SET, &DigestAlgorithm::Sha256.identifier()),
+            asn1::sequence([asn1::oid(oid::DATA)]),
+            asn1::set_of(context(0), vec![leaf.der().to_vec()]),
+            encode(SET, &signer_info),
+        ]);
+        let cms = asn1::sequence([asn1::oid(oid::SIGNED_DATA), encode(context(0), &message)]);
+
+        let mut bytes = signed.source().to_vec();
+        let needle = b"/Contents<";
+        let pos = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("Contents");
+        let lt = pos + b"/Contents".len();
+        let gt = bytes[lt..]
+            .iter()
+            .position(|&b| b == b'>')
+            .map(|r| lt + r)
+            .expect(">");
+        write_contents_hex(&mut bytes, lt, gt + 1, &cms).expect("writes hex");
+
+        let mutated = File::open(Arc::from(bytes), &OpenOptions::default()).expect("opens");
+        let reports = verify(
+            &mutated,
+            &VerifyOptions {
+                roots: vec![test_root()],
+                validation_time: Some(testing::NOW),
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].signature_check, SignatureCheck::Invalid);
+        assert!(!reports[0].digest_matches);
     }
 }

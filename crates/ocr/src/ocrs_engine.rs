@@ -418,7 +418,10 @@ impl OcrEngine for OcrsEngine {
                 }
             }
             if !words.is_empty() {
-                raw_lines.push(RawRecognizedLine { words });
+                raw_lines.push(RawRecognizedLine {
+                    words,
+                    language: line_lang,
+                });
             }
         }
 
@@ -719,6 +722,7 @@ struct RawRecognizedWord {
 #[derive(Debug, Clone)]
 struct RawRecognizedLine {
     words: Vec<RawRecognizedWord>,
+    language: LanguageCode,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -737,7 +741,6 @@ fn assemble_ocr_result(
     options: &OcrOptions,
 ) -> OcrResult {
     let bcp47 = options.language.primary().bcp47().to_owned();
-    let writing_mode: WritingMode = options.language.primary().direction().writing_mode();
     let mut ocr_lines: Vec<OcrLine> = Vec::new();
     let mut full_text = String::new();
 
@@ -755,15 +758,19 @@ fn assemble_ocr_result(
     };
 
     for raw_line in raw_lines {
-        let mut ocr_words = Vec::new();
+        let line_lang_bcp47 = raw_line.language.bcp47().to_owned();
+        let line_writing_mode = raw_line.language.direction().writing_mode();
+        let mut word_entries: Vec<(f32, OcrWord)> = Vec::new();
         for raw_word in raw_line.words {
             if raw_word.text.is_empty() || raw_word.chars.is_empty() {
                 continue;
             }
             let mut conf_sum = 0.0_f32;
+            let mut upright_word_x1 = f32::NEG_INFINITY;
             let mut word_bounds = Rect::INVALID;
             let mut chars = Vec::with_capacity(raw_word.chars.len());
             for rc in raw_word.chars {
+                upright_word_x1 = upright_word_x1.max(rc.upright_rect.x1);
                 let pt_bounds = map_upright_to_points(rc.upright_rect);
                 let conf = rc.confidence.clamp(0.0, 1.0);
                 conf_sum += conf;
@@ -778,28 +785,38 @@ fn assemble_ocr_result(
             if word_conf < options.min_confidence {
                 continue;
             }
-            if !full_text.is_empty() {
-                full_text.push(' ');
-            }
-            full_text.push_str(&raw_word.text);
             let baseline = word_bounds.y0 + word_bounds.height() * 0.82;
-            ocr_words.push(OcrWord {
-                text: raw_word.text,
-                bounds: word_bounds,
-                baseline: Some(baseline),
-                confidence: word_conf,
-                chars,
-            });
+            word_entries.push((
+                upright_word_x1,
+                OcrWord {
+                    text: raw_word.text,
+                    bounds: word_bounds,
+                    baseline: Some(baseline),
+                    confidence: word_conf,
+                    chars,
+                },
+            ));
         }
 
-        if !ocr_words.is_empty() {
-            let line_str_probe: String = ocr_words.iter().map(|w| w.text.as_str()).collect();
+        if !word_entries.is_empty() {
+            let line_str_probe: String =
+                word_entries.iter().map(|(_, w)| w.text.as_str()).collect();
             let script = detect_script(&line_str_probe);
-            if writing_mode == WritingMode::Horizontal
-                && (options.language.primary().direction() == WritingDirection::RightToLeft
+            if line_writing_mode == WritingMode::Horizontal
+                && (raw_line.language.direction() == WritingDirection::RightToLeft
+                    || options.language.primary().direction() == WritingDirection::RightToLeft
                     || script.direction() == WritingDirection::RightToLeft)
             {
-                ocr_words.sort_by(|a, b| b.bounds.x1.total_cmp(&a.bounds.x1));
+                // Sort in upright space before orientation mapping so 90/180/270 deg rotated
+                // RTL pages preserve true right-to-left reading order.
+                word_entries.sort_by(|a, b| b.0.total_cmp(&a.0));
+            }
+            let ocr_words: Vec<OcrWord> = word_entries.into_iter().map(|(_, w)| w).collect();
+            for w in &ocr_words {
+                if !full_text.is_empty() {
+                    full_text.push(' ');
+                }
+                full_text.push_str(&w.text);
             }
             let line_bounds = ocr_words
                 .iter()
@@ -812,9 +829,9 @@ fn assemble_ocr_result(
                 bounds: line_bounds,
                 baseline,
                 confidence: line_conf,
-                language: Some(bcp47.clone()),
+                language: Some(line_lang_bcp47),
                 script,
-                writing_mode,
+                writing_mode: line_writing_mode,
             });
         }
     }
@@ -1008,7 +1025,9 @@ mod tests {
     fn assemble_result_maps_orientation_deskew_points_and_filters_confidence() {
         // Original image is 200x100 at 144 DPI (so 1 px = 0.5 pt), rotated 90 degrees CW.
         // Upright straightened image is therefore 100x200.
+        let eng_lang = LanguageCode::parse("eng").expect("parse eng");
         let line1 = RawRecognizedLine {
+            language: eng_lang.clone(),
             words: vec![
                 RawRecognizedWord {
                     text: "HIGH".to_owned(),
@@ -1046,6 +1065,7 @@ mod tests {
             ],
         };
         let line2_second_paragraph = RawRecognizedLine {
+            language: eng_lang,
             words: vec![RawRecognizedWord {
                 text: "NEXT".to_owned(),
                 chars: vec![RawRecognizedChar {
@@ -1168,5 +1188,113 @@ mod tests {
             estimate_char_confidence(&gray, Rect::new(20.0, 2.0, 34.0, 18.0), 'A', Script::Latin);
         assert!(crisp > blank, "crisp ({crisp}) must exceed blank ({blank})");
         assert!(crisp < 1.0, "heuristic confidence must not claim 1.0");
+    }
+
+    #[test]
+    fn assemble_result_preserves_per_line_winning_language_tag() {
+        let eng = LanguageCode::parse("eng").expect("parse eng");
+        let deu = LanguageCode::parse("deu").expect("parse deu");
+        let line_en = RawRecognizedLine {
+            language: eng,
+            words: vec![RawRecognizedWord {
+                text: "Hello".to_owned(),
+                chars: vec![RawRecognizedChar {
+                    ch: 'H',
+                    upright_rect: Rect::new(10.0, 10.0, 50.0, 24.0),
+                    confidence: 0.9,
+                }],
+            }],
+        };
+        let line_de = RawRecognizedLine {
+            language: deu,
+            words: vec![RawRecognizedWord {
+                text: "Hallo".to_owned(),
+                chars: vec![RawRecognizedChar {
+                    ch: 'H',
+                    upright_rect: Rect::new(10.0, 80.0, 50.0, 94.0),
+                    confidence: 0.9,
+                }],
+            }],
+        };
+        let mut opts = OcrOptions::default();
+        opts.language = LanguageSpec::parse("eng+deu").expect("parse eng+deu");
+        let res = assemble_ocr_result(
+            vec![line_en, line_de],
+            PageGeometry {
+                orig_width: 200.0,
+                orig_height: 200.0,
+                origin: (0, 0),
+                dpi: (72.0, 72.0),
+                orientation: Orientation::Deg0,
+                skew_degrees: 0.0,
+            },
+            &opts,
+        );
+        let langs: Vec<Option<&str>> = res
+            .blocks
+            .iter()
+            .flat_map(|b| b.lines.iter())
+            .map(|l| l.language.as_deref())
+            .collect();
+        assert_eq!(langs, vec![Some("en"), Some("de")]);
+    }
+
+    #[test]
+    fn assemble_result_sorts_rtl_words_in_upright_space_across_rotations() {
+        let ara = LanguageCode::parse("ara").expect("parse ara");
+        let mut opts = OcrOptions::default();
+        opts.language = LanguageSpec::parse("ara").expect("parse ara");
+
+        // In upright space, "FIRST" sits on the right (x=60..90) and "SECOND" sits on the left
+        // (x=10..40). RTL reading order must always place the rightmost upright word first,
+        // regardless of whether the source scan was rotated 90, 180, or 270 degrees.
+        for orientation in [
+            Orientation::Deg0,
+            Orientation::Deg90,
+            Orientation::Deg180,
+            Orientation::Deg270,
+        ] {
+            let rtl_line = RawRecognizedLine {
+                language: ara.clone(),
+                words: vec![
+                    RawRecognizedWord {
+                        text: "يسار".to_owned(),
+                        chars: vec![RawRecognizedChar {
+                            ch: 'ي',
+                            upright_rect: Rect::new(10.0, 20.0, 40.0, 36.0),
+                            confidence: 0.9,
+                        }],
+                    },
+                    RawRecognizedWord {
+                        text: "يمين".to_owned(),
+                        chars: vec![RawRecognizedChar {
+                            ch: 'ي',
+                            upright_rect: Rect::new(60.0, 20.0, 90.0, 36.0),
+                            confidence: 0.9,
+                        }],
+                    },
+                ],
+            };
+            let res = assemble_ocr_result(
+                vec![rtl_line],
+                PageGeometry {
+                    orig_width: 120.0,
+                    orig_height: 120.0,
+                    origin: (0, 0),
+                    dpi: (72.0, 72.0),
+                    orientation,
+                    skew_degrees: 0.0,
+                },
+                &opts,
+            );
+            let line = &res.blocks[0].lines[0];
+            let texts: Vec<&str> = line.words.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                vec!["يمين", "يسار"],
+                "RTL word order failed under orientation {orientation:?}"
+            );
+            assert_eq!(line.language.as_deref(), Some("ar"));
+        }
     }
 }

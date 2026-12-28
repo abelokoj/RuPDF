@@ -248,11 +248,18 @@ pub fn assign_page_content_to_layer(
     };
     let existing_content = read::page_content(file, &page)?;
 
+    let mut edit = Edit::new(file);
+    let mut resources = Dict::clone(&read::page_resources(file, &page));
+    let mut properties = read::dict(file, &resources, "Properties");
+    let chosen_name = pick_free_property_name(&properties, oc_resource_name, layer_id);
+    properties.set(&chosen_name, layer_id);
+    resources.set("Properties", properties);
+
     let begin_op = Operation::BeginMarked {
         tag: Name::new("OC"),
-        properties: Some(Properties::Named(Name::new(oc_resource_name))),
+        properties: Some(Properties::Named(Name::new(&chosen_name))),
     };
-    let mut wrapped = Vec::with_capacity(existing_content.len() + oc_resource_name.len() + 24);
+    let mut wrapped = Vec::with_capacity(existing_content.len() + chosen_name.len() + 24);
     begin_op.write(&mut wrapped);
     wrapped.extend_from_slice(&existing_content);
     if !wrapped.ends_with(b"\n") {
@@ -260,13 +267,7 @@ pub fn assign_page_content_to_layer(
     }
     Operation::EndMarked.write(&mut wrapped);
 
-    let mut edit = Edit::new(file);
     let content_ref = edit.add(pack_stream(Dict::new(), wrapped));
-
-    let mut resources = Dict::clone(&read::page_resources(file, &page));
-    let mut properties = read::dict(file, &resources, "Properties");
-    properties.set(oc_resource_name, layer_id);
-    resources.set("Properties", properties);
 
     edit.update_dict(page_id, |dict| {
         dict.set("Contents", content_ref);
@@ -274,6 +275,24 @@ pub fn assign_page_content_to_layer(
     })?;
 
     Ok(edit.commit())
+}
+
+fn pick_free_property_name(properties: &Dict, requested: &str, layer_id: ObjRef) -> String {
+    match properties.get(requested) {
+        None => requested.to_owned(),
+        Some(existing) if is_ref(existing, layer_id) => requested.to_owned(),
+        Some(_) => {
+            for suffix in 1_usize.. {
+                let candidate = format!("{requested}_{suffix}");
+                match properties.get(&candidate) {
+                    None => return candidate,
+                    Some(existing) if is_ref(existing, layer_id) => return candidate,
+                    Some(_) => {}
+                }
+            }
+            requested.to_owned()
+        }
+    }
 }
 
 /// Deletes an optional content group (`OCG`) from the document, either keeping or removing the
@@ -314,9 +333,11 @@ pub fn delete_layer(
         let page_changed = new_content.is_some() || updated_res.is_some();
         let new_content_ref = new_content.map(|bytes| edit.add(pack_stream(Dict::new(), bytes)));
 
-        // Clean `/OC` on page annotations directly referencing `layer_id` or multi-layer `/OCMD`.
+        // Clean `/OC` on page annotations directly referencing `layer_id` or multi-layer `/OCMD`,
+        // and clean `/OC` inside every kept annotation's `/AP` appearance streams.
         let snap = edit.file().clone();
         let page = snap.page(page_index)?;
+        let fallback_page_res = read::page_resources(&snap, &page);
         let annots = read::array(&snap, page.dict(), "Annots");
         let mut annots_changed = false;
         let mut kept_annots = Vec::with_capacity(annots.len());
@@ -326,7 +347,7 @@ pub fn delete_layer(
                 .as_dict()
                 .and_then(|d| d.get("OC"))
                 .map(|oc| classify_oc_for_delete(&snap, oc, layer_id, mode));
-            match oc_action {
+            let mut kept_item = match oc_action {
                 Some(OcDeleteAction::RemoveContent) => {
                     annots_changed = true;
                     continue;
@@ -337,10 +358,12 @@ pub fn delete_layer(
                         edit.update_dict(aref, |d| {
                             d.remove("OC");
                         })?;
-                        kept_annots.push(item);
+                        item
                     } else if let Some(mut d) = resolved.as_dict().cloned() {
                         d.remove("OC");
-                        kept_annots.push(d.into());
+                        d.into()
+                    } else {
+                        item
                     }
                 }
                 Some(OcDeleteAction::RewriteOcmd(new_ocmd)) => {
@@ -354,16 +377,40 @@ pub fn delete_layer(
                             Some(oid) => edit.set(oid, new_ocmd),
                             None => edit.update_dict(aref, |d| d.set("OC", new_ocmd))?,
                         }
-                        kept_annots.push(item);
+                        item
                     } else if let Some(mut d) = resolved.as_dict().cloned() {
                         d.set("OC", new_ocmd);
-                        kept_annots.push(d.into());
+                        d.into()
+                    } else {
+                        item
                     }
                 }
-                Some(OcDeleteAction::Unchanged) | None => {
-                    kept_annots.push(item);
+                Some(OcDeleteAction::Unchanged) | None => item,
+            };
+
+            if let Some(adict) = resolved.as_dict()
+                && let Some(ap_dict) = snap.get(adict, "AP").as_dict().cloned()
+            {
+                let ap_changed = clean_appearance_dict_for_deleted_layer(
+                    &mut edit,
+                    &ap_dict,
+                    &fallback_page_res,
+                    layer_id,
+                    mode,
+                    max_depth,
+                    &mut visited_forms,
+                )?;
+                if let Some(updated_ap) = ap_changed {
+                    if let Some(aref) = kept_item.as_reference() {
+                        edit.update_dict(aref, |d| d.set("AP", updated_ap))?;
+                    } else if let Object::Dict(mut d) = kept_item {
+                        d.set("AP", updated_ap);
+                        kept_item = Object::Dict(d);
+                        annots_changed = true;
+                    }
                 }
             }
+            kept_annots.push(kept_item);
         }
 
         if page_changed || annots_changed {
@@ -452,9 +499,14 @@ pub fn embed_missing_fonts(
     file: &File,
     fonts: &FontLibrary,
 ) -> Result<(File, FontEmbedReport), ProtectError> {
-    let candidates = collect_simple_fonts(file)?;
+    let (candidates, skipped_cid_names) = collect_simple_fonts(file)?;
     let mut edit = Edit::new(file);
     let mut report = FontEmbedReport::default();
+    for cid_name in skipped_cid_names {
+        if !report.missing_names.contains(&cid_name) {
+            report.missing_names.push(cid_name);
+        }
+    }
     let mut stream_cache: HashMap<u64, (ObjRef, FontFormat)> = HashMap::new();
 
     for target in candidates {
@@ -524,7 +576,7 @@ pub fn replace_font(
     }
 
     let wanted = strip_subset_prefix(target_font_name);
-    let candidates = collect_simple_fonts(file)?;
+    let (candidates, _) = collect_simple_fonts(file)?;
     let mut edit = Edit::new(file);
     let mut report = FontEmbedReport::default();
     let mut stream_cache: HashMap<u64, (ObjRef, FontFormat)> = HashMap::new();
@@ -743,6 +795,89 @@ enum OcDeleteAction {
     RewriteOcmd(Dict),
 }
 
+enum VeSimplified {
+    AlwaysTrue,
+    AlwaysFalse,
+    Expr(Object),
+}
+
+fn simplify_ve_for_deleted_layer(
+    file: &File,
+    obj: &Object,
+    target: ObjRef,
+    deleted_value: bool,
+    depth: usize,
+) -> VeSimplified {
+    if depth > 16 {
+        return VeSimplified::Expr(obj.clone());
+    }
+    if is_ref(obj, target) {
+        return if deleted_value {
+            VeSimplified::AlwaysTrue
+        } else {
+            VeSimplified::AlwaysFalse
+        };
+    }
+    let resolved = file.resolve(obj);
+    let Some(arr) = resolved.as_array() else {
+        return VeSimplified::Expr(obj.clone());
+    };
+    let Some(op_name) = arr.first().and_then(|o| file.resolve(o).as_name().cloned()) else {
+        return VeSimplified::Expr(obj.clone());
+    };
+    match op_name.as_bytes() {
+        b"Not" => match arr.get(1) {
+            Some(arg) => {
+                match simplify_ve_for_deleted_layer(file, arg, target, deleted_value, depth + 1) {
+                    VeSimplified::AlwaysTrue => VeSimplified::AlwaysFalse,
+                    VeSimplified::AlwaysFalse => VeSimplified::AlwaysTrue,
+                    VeSimplified::Expr(sub) => {
+                        VeSimplified::Expr(Object::from(vec![Object::Name(op_name), sub]))
+                    }
+                }
+            }
+            None => VeSimplified::AlwaysTrue,
+        },
+        b"And" => {
+            let mut kept = Vec::new();
+            for item in arr.iter().skip(1) {
+                match simplify_ve_for_deleted_layer(file, item, target, deleted_value, depth + 1) {
+                    VeSimplified::AlwaysFalse => return VeSimplified::AlwaysFalse,
+                    VeSimplified::AlwaysTrue => {}
+                    VeSimplified::Expr(sub) => kept.push(sub),
+                }
+            }
+            if kept.is_empty() {
+                VeSimplified::AlwaysTrue
+            } else {
+                let mut out = Vec::with_capacity(kept.len() + 1);
+                out.push(Object::Name(op_name));
+                out.extend(kept);
+                VeSimplified::Expr(Object::from(out))
+            }
+        }
+        b"Or" => {
+            let mut kept = Vec::new();
+            for item in arr.iter().skip(1) {
+                match simplify_ve_for_deleted_layer(file, item, target, deleted_value, depth + 1) {
+                    VeSimplified::AlwaysTrue => return VeSimplified::AlwaysTrue,
+                    VeSimplified::AlwaysFalse => {}
+                    VeSimplified::Expr(sub) => kept.push(sub),
+                }
+            }
+            if kept.is_empty() {
+                VeSimplified::AlwaysFalse
+            } else {
+                let mut out = Vec::with_capacity(kept.len() + 1);
+                out.push(Object::Name(op_name));
+                out.extend(kept);
+                VeSimplified::Expr(Object::from(out))
+            }
+        }
+        _ => VeSimplified::Expr(obj.clone()),
+    }
+}
+
 fn classify_oc_for_delete(
     file: &File,
     value: &Object,
@@ -761,6 +896,54 @@ fn classify_oc_for_delete(
     };
     if !dict.is_type("OCMD") {
         return OcDeleteAction::Unchanged;
+    }
+
+    // Per ISO 32000-1 §8.11.2.2, `/VE` takes precedence over `/OCGs` and `/P` when present.
+    if let Some(ve) = dict.get("VE") {
+        if !object_mentions_ref(file, ve, layer_id, 0) {
+            return OcDeleteAction::Unchanged;
+        }
+        let mut new_ocmd = Dict::clone(dict);
+        // Clean `/OCGs` too so no dangling reference to `layer_id` remains on the OCMD.
+        if let Some(ocgs_val) = dict.get("OCGs") {
+            if is_ref(ocgs_val, layer_id) {
+                new_ocmd.remove("OCGs");
+            } else if let Some(arr) = file.resolve(ocgs_val).as_array() {
+                let kept: Vec<Object> = arr
+                    .iter()
+                    .filter(|item| !is_ref(item, layer_id))
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    new_ocmd.remove("OCGs");
+                } else {
+                    new_ocmd.set("OCGs", kept);
+                }
+            }
+        }
+
+        return match mode {
+            DeleteLayerMode::RemoveContent => {
+                // Evaluate `/VE` with deleted `layer_id = false`.
+                match simplify_ve_for_deleted_layer(file, ve, layer_id, false, 0) {
+                    VeSimplified::AlwaysFalse => OcDeleteAction::RemoveContent,
+                    VeSimplified::AlwaysTrue => OcDeleteAction::StripOc,
+                    VeSimplified::Expr(new_ve) => {
+                        new_ocmd.set("VE", new_ve);
+                        OcDeleteAction::RewriteOcmd(new_ocmd)
+                    }
+                }
+            }
+            DeleteLayerMode::KeepContent => {
+                match simplify_ve_for_deleted_layer(file, ve, layer_id, true, 0) {
+                    VeSimplified::AlwaysTrue | VeSimplified::AlwaysFalse => OcDeleteAction::StripOc,
+                    VeSimplified::Expr(new_ve) => {
+                        new_ocmd.set("VE", new_ve);
+                        OcDeleteAction::RewriteOcmd(new_ocmd)
+                    }
+                }
+            }
+        };
     }
 
     let policy = read::name(file, dict, "P").unwrap_or_else(|| "AnyOn".to_owned());
@@ -788,34 +971,31 @@ fn classify_oc_for_delete(
         }
     }
 
-    if let Some(ve) = dict.get("VE")
-        && object_mentions_ref(file, ve, layer_id, 0)
-    {
-        references_layer = true;
-        let pruned = prune_ve_ref(file, ve, layer_id, 0);
-        match pruned {
-            Some(v) => new_ocmd.set("VE", v),
-            None => {
-                new_ocmd.remove("VE");
-            }
-        }
-    }
-
     if !references_layer {
         return OcDeleteAction::Unchanged;
     }
 
-    let has_remaining_ocgs = new_ocmd.contains_key("OCGs") || new_ocmd.contains_key("VE");
+    let has_remaining_ocgs = new_ocmd.contains_key("OCGs");
     match mode {
-        DeleteLayerMode::RemoveContent => {
-            // If no other layers remain, or policy requires AllOn (including the deleted layer),
-            // remove the content completely.
-            if !has_remaining_ocgs || policy == "AllOn" {
-                OcDeleteAction::RemoveContent
-            } else {
-                OcDeleteAction::RewriteOcmd(new_ocmd)
+        DeleteLayerMode::RemoveContent => match policy.as_str() {
+            "AllOff" => {
+                if has_remaining_ocgs {
+                    OcDeleteAction::RewriteOcmd(new_ocmd)
+                } else {
+                    OcDeleteAction::StripOc
+                }
             }
-        }
+            "AnyOff" => OcDeleteAction::StripOc,
+            "AllOn" => OcDeleteAction::RemoveContent,
+            _ => {
+                // AnyOn (default): if no other layers remain, content becomes invisible -> remove.
+                if !has_remaining_ocgs {
+                    OcDeleteAction::RemoveContent
+                } else {
+                    OcDeleteAction::RewriteOcmd(new_ocmd)
+                }
+            }
+        },
         DeleteLayerMode::KeepContent => {
             if !has_remaining_ocgs {
                 OcDeleteAction::StripOc
@@ -841,22 +1021,162 @@ fn object_mentions_ref(file: &File, obj: &Object, target: ObjRef, depth: usize) 
     false
 }
 
-fn prune_ve_ref(file: &File, obj: &Object, target: ObjRef, depth: usize) -> Option<Object> {
-    if depth > 16 || is_ref(obj, target) {
-        return None;
-    }
-    if let Some(arr) = file.resolve(obj).as_array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for (idx, item) in arr.iter().enumerate() {
-            if idx == 0 {
-                out.push(item.clone());
-            } else if let Some(kept) = prune_ve_ref(file, item, target, depth + 1) {
-                out.push(kept);
+#[allow(clippy::too_many_arguments)]
+fn clean_appearance_stream_for_deleted_layer(
+    edit: &mut Edit,
+    entry: &Object,
+    fallback_res: &Dict,
+    layer_id: ObjRef,
+    mode: DeleteLayerMode,
+    max_depth: usize,
+    visited_forms: &mut HashSet<u32>,
+) -> Result<Option<Object>, ProtectError> {
+    let cur_snap = edit.file().clone();
+    let Object::Stream(stream) = cur_snap.resolve(entry) else {
+        return Ok(None);
+    };
+    let mut dict_copy = stream.dict.clone();
+    let mut dict_modified = false;
+    if let Some(oc_entry) = stream.dict.get("OC") {
+        match classify_oc_for_delete(&cur_snap, oc_entry, layer_id, mode) {
+            OcDeleteAction::Unchanged => {}
+            OcDeleteAction::RemoveContent => {
+                dict_copy.remove("OC");
+                let empty_stream = Stream::new(dict_copy, Vec::new());
+                return match entry.as_reference() {
+                    Some(sref) => {
+                        edit.set(sref, empty_stream);
+                        Ok(None)
+                    }
+                    None => Ok(Some(edit.add(empty_stream).into())),
+                };
+            }
+            OcDeleteAction::StripOc => {
+                dict_copy.remove("OC");
+                dict_modified = true;
+            }
+            OcDeleteAction::RewriteOcmd(new_ocmd) => {
+                if let Some(ocmd_ref) = oc_entry.as_reference() {
+                    edit.set(ocmd_ref, new_ocmd);
+                } else {
+                    dict_copy.set("OC", new_ocmd);
+                    dict_modified = true;
+                }
             }
         }
-        return (out.len() >= 2).then(|| Object::from(out));
     }
-    Some(obj.clone())
+
+    let can_visit = entry
+        .as_reference()
+        .is_none_or(|id| visited_forms.insert(id.number));
+    let (new_bytes, new_res) = if can_visit {
+        let own_res = match cur_snap.get(&stream.dict, "Resources") {
+            Object::Dict(d) => Dict::clone(&d),
+            _ => fallback_res.clone(),
+        };
+        let form_bytes = cur_snap.stream_bytes(&stream).data;
+        clean_stream_and_resources_for_deleted_layer(
+            edit,
+            &own_res,
+            &form_bytes,
+            layer_id,
+            mode,
+            max_depth,
+            visited_forms,
+            1,
+        )?
+    } else {
+        (None, None)
+    };
+
+    if !dict_modified && new_bytes.is_none() && new_res.is_none() {
+        return Ok(None);
+    }
+
+    if let Some(res) = new_res {
+        dict_copy.set("Resources", res);
+    }
+    let updated_stream = match new_bytes {
+        Some(bytes) => pack_stream(dict_copy, bytes),
+        None => Stream {
+            dict: dict_copy,
+            data: stream.data.clone(),
+        },
+    };
+    match entry.as_reference() {
+        Some(sref) => {
+            edit.set(sref, updated_stream);
+            Ok(None)
+        }
+        None => Ok(Some(edit.add(updated_stream).into())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_appearance_dict_for_deleted_layer(
+    edit: &mut Edit,
+    ap_dict: &Dict,
+    fallback_res: &Dict,
+    layer_id: ObjRef,
+    mode: DeleteLayerMode,
+    max_depth: usize,
+    visited_forms: &mut HashSet<u32>,
+) -> Result<Option<Dict>, ProtectError> {
+    let mut updated_ap = ap_dict.clone();
+    let mut ap_changed = false;
+
+    for key in ["N", "R", "D"] {
+        let Some(entry) = ap_dict.get(key) else {
+            continue;
+        };
+        let snap = edit.file().clone();
+        match snap.resolve(entry) {
+            Object::Stream(_) => {
+                if let Some(replacement) = clean_appearance_stream_for_deleted_layer(
+                    edit,
+                    entry,
+                    fallback_res,
+                    layer_id,
+                    mode,
+                    max_depth,
+                    visited_forms,
+                )? {
+                    updated_ap.set(key, replacement);
+                    ap_changed = true;
+                }
+            }
+            Object::Dict(states) => {
+                let mut updated_states = Dict::clone(&states);
+                let mut states_changed = false;
+                for (sname, sval) in states.iter() {
+                    if let Some(replacement) = clean_appearance_stream_for_deleted_layer(
+                        edit,
+                        sval,
+                        fallback_res,
+                        layer_id,
+                        mode,
+                        max_depth,
+                        visited_forms,
+                    )? {
+                        updated_states.insert(sname.clone(), replacement);
+                        states_changed = true;
+                    }
+                }
+                if states_changed {
+                    match entry.as_reference() {
+                        Some(dref) => edit.set(dref, updated_states),
+                        None => {
+                            updated_ap.set(key, updated_states);
+                            ap_changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ap_changed.then_some(updated_ap))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,14 +1199,19 @@ fn clean_stream_and_resources_for_deleted_layer(
 
     // 1. Inspect `/Properties` for OCG and single-/multi-layer OCMD entries.
     let properties = read::dict(&snap, resources, "Properties");
-    let mut matched_props: HashSet<Name> = HashSet::new();
+    let mut prop_actions: HashMap<Name, MarkAction> = HashMap::new();
     let mut updated_props = properties.clone();
     let mut props_changed = false;
     for (prop_name, prop_val) in properties.iter() {
         match classify_oc_for_delete(&snap, prop_val, layer_id, mode) {
             OcDeleteAction::Unchanged => {}
-            OcDeleteAction::RemoveContent | OcDeleteAction::StripOc => {
-                matched_props.insert(prop_name.clone());
+            OcDeleteAction::RemoveContent => {
+                prop_actions.insert(prop_name.clone(), MarkAction::Drop);
+                updated_props.remove(&prop_name.to_text());
+                props_changed = true;
+            }
+            OcDeleteAction::StripOc => {
+                prop_actions.insert(prop_name.clone(), MarkAction::Unwrap);
                 updated_props.remove(&prop_name.to_text());
                 props_changed = true;
             }
@@ -909,7 +1234,126 @@ fn clean_stream_and_resources_for_deleted_layer(
         res_changed = true;
     }
 
-    // 2. Inspect `/XObject` for Image/Form `/OC` entries and recursively clean Form XObjects.
+    // 2. Inspect `/Pattern` for `/OC` references and nested tiling pattern streams/resources.
+    let patterns = read::dict(&snap, resources, "Pattern");
+    let mut updated_patterns = patterns.clone();
+    let mut patterns_changed = false;
+    for (pname, pval) in patterns.iter() {
+        let cur_snap = edit.file().clone();
+        match cur_snap.resolve(pval) {
+            Object::Stream(stream) => {
+                let mut dict_copy = stream.dict.clone();
+                let mut dict_modified = false;
+                let mut clear_pattern_content = false;
+                if let Some(oc_entry) = stream.dict.get("OC") {
+                    match classify_oc_for_delete(&cur_snap, oc_entry, layer_id, mode) {
+                        OcDeleteAction::Unchanged => {}
+                        OcDeleteAction::RemoveContent => {
+                            dict_copy.remove("OC");
+                            dict_modified = true;
+                            clear_pattern_content = true;
+                        }
+                        OcDeleteAction::StripOc => {
+                            dict_copy.remove("OC");
+                            dict_modified = true;
+                        }
+                        OcDeleteAction::RewriteOcmd(new_ocmd) => {
+                            if let Some(ocmd_ref) = oc_entry.as_reference() {
+                                edit.set(ocmd_ref, new_ocmd);
+                            } else {
+                                dict_copy.set("OC", new_ocmd);
+                                dict_modified = true;
+                            }
+                        }
+                    }
+                }
+                let can_visit = pval
+                    .as_reference()
+                    .is_none_or(|id| visited_forms.insert(id.number));
+                let (new_pat_bytes, new_pat_res) = if clear_pattern_content {
+                    (Some(Vec::new()), None)
+                } else if can_visit {
+                    let pat_res = match cur_snap.get(&stream.dict, "Resources") {
+                        Object::Dict(d) => Dict::clone(&d),
+                        _ => resources.clone(),
+                    };
+                    let pat_bytes = cur_snap.stream_bytes(&stream).data;
+                    clean_stream_and_resources_for_deleted_layer(
+                        edit,
+                        &pat_res,
+                        &pat_bytes,
+                        layer_id,
+                        mode,
+                        max_depth,
+                        visited_forms,
+                        depth + 1,
+                    )?
+                } else {
+                    (None, None)
+                };
+                if dict_modified || new_pat_bytes.is_some() || new_pat_res.is_some() {
+                    if let Some(res) = new_pat_res {
+                        dict_copy.set("Resources", res);
+                    }
+                    let updated_stream = match new_pat_bytes {
+                        Some(bytes) => pack_stream(dict_copy, bytes),
+                        None => Stream {
+                            dict: dict_copy,
+                            data: stream.data.clone(),
+                        },
+                    };
+                    match pval.as_reference() {
+                        Some(pref) => edit.set(pref, updated_stream),
+                        None => {
+                            let r = edit.add(updated_stream);
+                            updated_patterns.insert(pname.clone(), r.into());
+                            patterns_changed = true;
+                        }
+                    }
+                }
+            }
+            Object::Dict(pdict) => {
+                if let Some(oc_entry) = pdict.get("OC") {
+                    match classify_oc_for_delete(&cur_snap, oc_entry, layer_id, mode) {
+                        OcDeleteAction::Unchanged => {}
+                        OcDeleteAction::RemoveContent | OcDeleteAction::StripOc => {
+                            let mut copy = Dict::clone(&pdict);
+                            copy.remove("OC");
+                            match pval.as_reference() {
+                                Some(pref) => edit.set(pref, copy),
+                                None => {
+                                    updated_patterns.insert(pname.clone(), copy.into());
+                                    patterns_changed = true;
+                                }
+                            }
+                        }
+                        OcDeleteAction::RewriteOcmd(new_ocmd) => {
+                            if let Some(ocmd_ref) = oc_entry.as_reference() {
+                                edit.set(ocmd_ref, new_ocmd);
+                            } else {
+                                let mut copy = Dict::clone(&pdict);
+                                copy.set("OC", new_ocmd);
+                                match pval.as_reference() {
+                                    Some(pref) => edit.set(pref, copy),
+                                    None => {
+                                        updated_patterns.insert(pname.clone(), copy.into());
+                                        patterns_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if patterns_changed {
+        updated_res.set("Pattern", updated_patterns);
+        res_changed = true;
+    }
+
+    // 3. Inspect `/XObject` for Image/Form `/OC` entries and recursively clean Form XObjects.
     let xobjects = read::dict(&snap, resources, "XObject");
     let mut dropped_xobjects: HashSet<Name> = HashSet::new();
     let mut updated_xobjects = xobjects.clone();
@@ -1021,11 +1465,11 @@ fn clean_stream_and_resources_for_deleted_layer(
         res_changed = true;
     }
 
-    // 3. Rewrite content stream operations for matched `/OC` properties and dropped XObjects.
-    let new_content = if !matched_props.is_empty() || !dropped_xobjects.is_empty() {
+    // 4. Rewrite content stream operations for matched `/OC` properties and dropped XObjects.
+    let new_content = if !prop_actions.is_empty() || !dropped_xobjects.is_empty() {
         let ops: Vec<Operation> = OperationParser::new(content, max_depth).collect();
         let (rewritten, modified) =
-            rewrite_ops_for_deleted_layer(&ops, &matched_props, &dropped_xobjects, mode);
+            rewrite_ops_for_deleted_layer(&ops, &prop_actions, &dropped_xobjects, mode);
         modified.then(|| write_operations(&rewritten))
     } else {
         None
@@ -1043,7 +1487,7 @@ enum MarkAction {
 
 fn rewrite_ops_for_deleted_layer(
     ops: &[Operation],
-    matched_props: &HashSet<Name>,
+    prop_actions: &HashMap<Name, MarkAction>,
     dropped_xobjects: &HashSet<Name>,
     mode: DeleteLayerMode,
 ) -> (Vec<Operation>, bool) {
@@ -1061,23 +1505,27 @@ fn rewrite_ops_for_deleted_layer(
                     modified = true;
                     continue;
                 }
-                let is_target = *tag == "OC"
-                    && matches!(
-                        properties,
-                        Some(Properties::Named(prop_name)) if matched_props.contains(prop_name)
-                    );
-                if is_target {
-                    modified = true;
-                    match mode {
-                        DeleteLayerMode::KeepContent => stack.push(MarkAction::Unwrap),
-                        DeleteLayerMode::RemoveContent => {
-                            stack.push(MarkAction::Drop);
-                            drop_depth += 1;
-                        }
-                    }
+                let action = if *tag == "OC"
+                    && let Some(Properties::Named(prop_name)) = properties
+                {
+                    prop_actions.get(prop_name).copied()
                 } else {
-                    stack.push(MarkAction::Keep);
-                    out.push(op.clone());
+                    None
+                };
+                match action {
+                    Some(MarkAction::Unwrap) => {
+                        modified = true;
+                        stack.push(MarkAction::Unwrap);
+                    }
+                    Some(MarkAction::Drop) => {
+                        modified = true;
+                        stack.push(MarkAction::Drop);
+                        drop_depth += 1;
+                    }
+                    _ => {
+                        stack.push(MarkAction::Keep);
+                        out.push(op.clone());
+                    }
                 }
             }
             Operation::EndMarked => match stack.pop() {
@@ -1171,8 +1619,9 @@ impl FontTarget {
     }
 }
 
-fn collect_simple_fonts(file: &File) -> Result<Vec<FontTarget>, ProtectError> {
+fn collect_simple_fonts(file: &File) -> Result<(Vec<FontTarget>, Vec<String>), ProtectError> {
     let mut targets = Vec::new();
+    let mut skipped_cid_names = Vec::new();
     let mut seen_indirect: BTreeSet<u32> = BTreeSet::new();
     let mut seen_forms: HashSet<u32> = HashSet::new();
 
@@ -1185,12 +1634,98 @@ fn collect_simple_fonts(file: &File) -> Result<Vec<FontTarget>, ProtectError> {
             Some(page_index),
             &resources,
             &mut targets,
+            &mut skipped_cid_names,
             &mut seen_indirect,
             &mut seen_forms,
             0,
         );
+
+        // Descend into annotation `/AP` appearance streams (`/N`, `/R`, `/D`).
+        for annot_item in read::array(file, page.dict(), "Annots") {
+            let resolved = file.resolve(&annot_item);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            let Some(ap) = file.get(adict, "AP").as_dict().cloned() else {
+                continue;
+            };
+            for key in ["N", "R", "D"] {
+                let Some(entry) = ap.get(key) else {
+                    continue;
+                };
+                collect_fonts_from_ap_entry(
+                    file,
+                    entry,
+                    &mut targets,
+                    &mut skipped_cid_names,
+                    &mut seen_indirect,
+                    &mut seen_forms,
+                );
+            }
+        }
     }
-    Ok(targets)
+    Ok((targets, skipped_cid_names))
+}
+
+fn collect_fonts_from_ap_entry(
+    file: &File,
+    entry: &Object,
+    targets: &mut Vec<FontTarget>,
+    skipped_cid_names: &mut Vec<String>,
+    seen_indirect: &mut BTreeSet<u32>,
+    seen_forms: &mut HashSet<u32>,
+) {
+    let entry_id = entry.as_reference();
+    if let Some(id) = entry_id
+        && !seen_forms.insert(id.number)
+    {
+        return;
+    }
+    match file.resolve(entry) {
+        Object::Stream(stream) => {
+            let form_res = read::dict(file, &stream.dict, "Resources");
+            if !form_res.is_empty() {
+                collect_fonts_from_resources(
+                    file,
+                    entry_id,
+                    None,
+                    &form_res,
+                    targets,
+                    skipped_cid_names,
+                    seen_indirect,
+                    seen_forms,
+                    1,
+                );
+            }
+        }
+        Object::Dict(states) => {
+            for (_, sval) in states.iter() {
+                let sid = sval.as_reference();
+                if let Some(id) = sid
+                    && !seen_forms.insert(id.number)
+                {
+                    continue;
+                }
+                if let Object::Stream(stream) = file.resolve(sval) {
+                    let form_res = read::dict(file, &stream.dict, "Resources");
+                    if !form_res.is_empty() {
+                        collect_fonts_from_resources(
+                            file,
+                            sid,
+                            None,
+                            &form_res,
+                            targets,
+                            skipped_cid_names,
+                            seen_indirect,
+                            seen_forms,
+                            1,
+                        );
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1200,6 +1735,7 @@ fn collect_fonts_from_resources(
     page_index: Option<usize>,
     resources: &Dict,
     targets: &mut Vec<FontTarget>,
+    skipped_cid_names: &mut Vec<String>,
     seen_indirect: &mut BTreeSet<u32>,
     seen_forms: &mut HashSet<u32>,
     depth: usize,
@@ -1213,21 +1749,30 @@ fn collect_fonts_from_resources(
             if !seen_indirect.insert(font_ref.number) {
                 continue;
             }
-            if let Some(dict) = file.object(font_ref).as_dict()
-                && is_simple_font_dict(file, dict)
-            {
-                targets.push(FontTarget::Indirect(font_ref));
+            if let Some(dict) = file.object(font_ref).as_dict() {
+                if is_simple_font_dict(file, dict) {
+                    targets.push(FontTarget::Indirect(font_ref));
+                } else if is_unembedded_cid_font(file, dict)
+                    && let Some(name) = read::name(file, dict, "BaseFont")
+                {
+                    skipped_cid_names.push(name);
+                }
             }
-        } else if let Some(dict) = val.as_dict()
-            && is_simple_font_dict(file, dict)
-            && let Some(owner) = owner_id
-        {
-            targets.push(FontTarget::Inline {
-                owner_id: owner,
-                page_index,
-                resource_name: res_name.clone(),
-                dict: dict.clone(),
-            });
+        } else if let Some(dict) = val.as_dict() {
+            if is_simple_font_dict(file, dict)
+                && let Some(owner) = owner_id
+            {
+                targets.push(FontTarget::Inline {
+                    owner_id: owner,
+                    page_index,
+                    resource_name: res_name.clone(),
+                    dict: dict.clone(),
+                });
+            } else if is_unembedded_cid_font(file, dict)
+                && let Some(name) = read::name(file, dict, "BaseFont")
+            {
+                skipped_cid_names.push(name);
+            }
         }
     }
 
@@ -1250,6 +1795,7 @@ fn collect_fonts_from_resources(
                     None,
                     &form_res,
                     targets,
+                    skipped_cid_names,
                     seen_indirect,
                     seen_forms,
                     depth + 1,
@@ -1257,6 +1803,45 @@ fn collect_fonts_from_resources(
             }
         }
     }
+
+    // Descend into tiling `/Pattern` `/Resources`.
+    let patterns = read::dict(file, resources, "Pattern");
+    for (_, pval) in patterns.iter() {
+        let pat_id = pval.as_reference();
+        if let Some(id) = pat_id
+            && !seen_forms.insert(id.number)
+        {
+            continue;
+        }
+        if let Object::Stream(stream) = file.resolve(pval) {
+            let pat_res = read::dict(file, &stream.dict, "Resources");
+            if !pat_res.is_empty() {
+                collect_fonts_from_resources(
+                    file,
+                    pat_id,
+                    None,
+                    &pat_res,
+                    targets,
+                    skipped_cid_names,
+                    seen_indirect,
+                    seen_forms,
+                    depth + 1,
+                );
+            }
+        }
+    }
+}
+
+fn is_unembedded_cid_font(file: &File, dict: &Dict) -> bool {
+    if read::name(file, dict, "Subtype").as_deref() != Some("Type0") {
+        return false;
+    }
+    let descendants = read::array(file, dict, "DescendantFonts");
+    descendants.iter().any(|desc_obj| {
+        file.resolve(desc_obj)
+            .as_dict()
+            .is_some_and(|d| !is_font_embedded(file, d))
+    })
 }
 
 fn is_simple_font_dict(file: &File, dict: &Dict) -> bool {
@@ -1307,10 +1892,14 @@ fn query_from_font_dict(file: &File, font_dict: &Dict, base_font: &str) -> Fallb
 
 fn read_simple_encoding(file: &File, font_dict: &Dict, base_font: &str) -> (Encoding, bool) {
     let std_name = standard_font_name(base_font);
+    let is_truetype = read::name(file, font_dict, "Subtype").as_deref() == Some("TrueType");
     let default_base = match std_name {
         Some("Symbol") => BaseEncoding::Symbol,
         Some("ZapfDingbats") => BaseEncoding::ZapfDingbats,
-        _ => BaseEncoding::WinAnsi,
+        // Per ISO 32000-1 §9.6.6.1, an unembedded Type 1 font lacking /Encoding defaults to
+        // StandardEncoding (not WinAnsiEncoding).
+        _ if is_truetype => BaseEncoding::WinAnsi,
+        _ => BaseEncoding::Standard,
     };
     let enc_obj = file.get(font_dict, "Encoding");
     match enc_obj {
@@ -1467,13 +2056,50 @@ fn build_embedded_simple_font(
     updated.set("Subtype", Object::name(subtype));
     updated.set("BaseFont", Object::name(&clean_name));
     if !has_encoding && !is_symbolic {
-        updated.set("Encoding", Object::name("WinAnsiEncoding"));
+        if encoding.base() == Some(BaseEncoding::Standard) {
+            if subtype == "TrueType" {
+                updated.set("Encoding", build_standard_encoding_differences_dict());
+            } else {
+                updated.set("Encoding", Object::name("StandardEncoding"));
+            }
+        } else {
+            updated.set("Encoding", Object::name("WinAnsiEncoding"));
+        }
     }
     updated.set("FirstChar", 0);
     updated.set("LastChar", 255);
     updated.set("Widths", widths);
     updated.set("FontDescriptor", desc_ref);
     Ok(updated)
+}
+
+fn build_standard_encoding_differences_dict() -> Dict {
+    let mut diffs: Vec<Object> = Vec::new();
+    let mut in_run = false;
+    for code in 0..=u8::MAX {
+        let std_name = BaseEncoding::Standard.name(code);
+        let win_name = BaseEncoding::WinAnsi.name(code);
+        if std_name != win_name {
+            if let Some(gname) = std_name {
+                if !in_run {
+                    diffs.push(Object::Int(i64::from(code)));
+                    in_run = true;
+                }
+                diffs.push(Object::name(gname));
+            } else {
+                in_run = false;
+            }
+        } else {
+            in_run = false;
+        }
+    }
+    let mut enc = Dict::new();
+    enc.set("Type", Object::name("Encoding"));
+    enc.set("BaseEncoding", Object::name("WinAnsiEncoding"));
+    if !diffs.is_empty() {
+        enc.set("Differences", diffs);
+    }
+    enc
 }
 
 fn strip_subset_prefix(name: &str) -> &str {
@@ -1768,5 +2394,143 @@ mod tests {
             .display_list(0, &PageOptions::default())
             .expect("displays with embedded fonts");
         assert!(!list.is_empty());
+    }
+
+    #[test]
+    fn layer_property_collision_ve_not_preservation_and_ap_pattern_cleanup() {
+        let base = page_file("", "10 10 40 20 re f", "");
+        let (f1, layer_a) = create_layer(&base, &LayerSpec::new("A")).expect("layer A");
+        let (f2, layer_b) = create_layer(&f1, &LayerSpec::new("B")).expect("layer B");
+
+        // Assign twice with same requested name "OC1" for different layers -> collision-free key.
+        let f3 = assign_page_content_to_layer(&f2, 0, layer_a, "OC1").expect("assign A");
+        let f4 = assign_page_content_to_layer(&f3, 0, layer_b, "OC1").expect("assign B");
+        let p0 = f4.page(0).expect("page 0");
+        let res = read::page_resources(&f4, &p0);
+        let props = read::dict(&f4, &res, "Properties");
+        assert_eq!(props.get("OC1"), Some(&Object::Reference(layer_a)));
+        assert_eq!(props.get("OC1_1"), Some(&Object::Reference(layer_b)));
+
+        // Build an OCMD with /VE [/Not layer_a]: deleting layer_a with RemoveContent MUST keep
+        // content guarded by [/Not layer_a] because !false == true!
+        let mut edit = Edit::new(&f2);
+        let mut ocmd = Dict::new();
+        ocmd.set("Type", Object::name("OCMD"));
+        ocmd.set("VE", vec![Object::name("Not"), Object::Reference(layer_a)]);
+        let ocmd_ref = edit.add(ocmd);
+        let pid = f2.page(0).expect("p0").id().expect("pid");
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"/OC /NotA BDC 10 10 20 20 re f EMC\n".to_vec(),
+        ));
+        // Also attach an annotation whose /AP /N stream carries /OC layer_a.
+        let mut ap_dict = Dict::new();
+        ap_dict.set("Type", Object::name("XObject"));
+        ap_dict.set("Subtype", Object::name("Form"));
+        ap_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(10),
+            ],
+        );
+        ap_dict.set("OC", layer_a);
+        let ap_ref = edit.add(Stream::new(ap_dict, b"0 0 10 10 re f".to_vec()));
+        let mut annot = Dict::new();
+        annot.set("Type", Object::name("Annot"));
+        annot.set("Subtype", Object::name("Stamp"));
+        annot.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(10),
+            ],
+        );
+        let mut ap = Dict::new();
+        ap.set("N", ap_ref);
+        annot.set("AP", ap);
+        let annot_ref = edit.add(annot);
+        edit.update_dict(pid, |d| {
+            let mut p = Dict::new();
+            p.set("NotA", ocmd_ref);
+            let mut r = Dict::new();
+            r.set("Properties", p);
+            d.set("Resources", r);
+            d.set("Contents", content_ref);
+            d.set("Annots", vec![Object::Reference(annot_ref)]);
+        })
+        .expect("sets page");
+        let with_not = edit.commit();
+
+        let deleted =
+            delete_layer(&with_not, layer_a, DeleteLayerMode::RemoveContent).expect("deletes");
+        let text = page_text(&deleted, 0);
+        assert!(
+            text.contains("10 10 20 20 re"),
+            "content under [/Not layer_a] must survive RemoveContent, got: {text:?}"
+        );
+        assert!(!text.contains("BDC"));
+        let ap_after = deleted.object(ap_ref);
+        assert!(
+            !ap_after
+                .as_stream()
+                .expect("ap stream")
+                .dict
+                .contains_key("OC"),
+            "deleted layer /OC must be stripped from /AP stream"
+        );
+    }
+
+    #[test]
+    fn type1_without_encoding_defaults_to_standard_encoding_and_collects_ap_pattern_fonts() {
+        let raw = "\
+%PDF-1.7
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 10 0 R >> /Pattern << /P1 12 0 R >> >> /Annots [13 0 R] >> endobj
+4 0 obj << /Length 0 >>\nstream\n\nendstream\nendobj
+10 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+11 0 obj << /Type /Font /Subtype /TrueType /BaseFont /ApCustom >> endobj
+12 0 obj << /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Font << /FP 14 0 R >> >> /Length 0 >>\nstream\n\nendstream\nendobj
+13 0 obj << /Type /Annot /Subtype /FreeText /Rect [0 0 50 20] /AP << /N 15 0 R >> >> endobj
+14 0 obj << /Type /Font /Subtype /TrueType /BaseFont /PatCustom >> endobj
+15 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 50 20] /Resources << /Font << /FA 11 0 R >> >> /Length 0 >>\nstream\n\nendstream\nendobj
+trailer << /Root 1 0 R >>
+startxref
+0
+%%EOF
+";
+        let file = File::open(
+            Arc::from(raw.as_bytes().to_vec()),
+            &crate::syntax::OpenOptions::default(),
+        )
+        .expect("opens");
+        let library = FontLibrary::bundled();
+        library.add(synthetic_ttf("ApCustom"));
+        library.add(synthetic_ttf("PatCustom"));
+
+        let (embedded, report) = embed_missing_fonts(&file, &library).expect("embeds");
+        assert_eq!(report.fonts_embedded, 3);
+        let f1 = embedded.object(ObjRef::new(10, 0));
+        let enc_name = read::name(&embedded, f1.as_dict().expect("f1"), "Encoding");
+        assert_eq!(enc_name.as_deref(), Some("StandardEncoding"));
+        assert!(is_font_embedded(
+            &embedded,
+            embedded
+                .object(ObjRef::new(11, 0))
+                .as_dict()
+                .expect("ap font")
+        ));
+        assert!(is_font_embedded(
+            &embedded,
+            embedded
+                .object(ObjRef::new(14, 0))
+                .as_dict()
+                .expect("pat font")
+        ));
     }
 }

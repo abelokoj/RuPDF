@@ -7,16 +7,16 @@ import java.io.InputStream;
  * Standard {@link InputStream} view over an in-memory or native-backed byte payload (such as a
  * {@link Buffer} or decoded PDF stream).
  */
-public class FitzInputStream extends InputStream {
+public class RuPdfInputStream extends InputStream {
     private final byte[] data;
     private int pos;
     private int markPos;
 
-    public FitzInputStream(byte[] data) {
+    public RuPdfInputStream(byte[] data) {
         this.data = data != null ? data.clone() : new byte[0];
     }
 
-    public FitzInputStream(Buffer buffer) {
+    public RuPdfInputStream(Buffer buffer) {
         this(buffer.getBytes());
     }
 

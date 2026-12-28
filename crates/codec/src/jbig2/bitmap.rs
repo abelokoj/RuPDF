@@ -14,9 +14,9 @@ pub(super) struct Budget {
 }
 
 impl Budget {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(limit: usize) -> Self {
         Self {
-            memory: MAX_MEMORY,
+            memory: limit.min(MAX_MEMORY),
             work: MAX_WORK,
         }
     }
@@ -27,6 +27,10 @@ impl Budget {
             .checked_sub(bytes)
             .ok_or(CodecError::LimitExceeded)?;
         Ok(())
+    }
+
+    pub(super) fn release_memory(&mut self, bytes: usize) {
+        self.memory = self.memory.saturating_add(bytes);
     }
 
     pub(super) fn use_work(&mut self, units: usize) -> Result<(), CodecError> {
@@ -287,7 +291,7 @@ mod tests {
         for operator in operators {
             for (x, y) in [(0, 0), (3, 1), (-4, -1), (12, 4), (8, 2), (-20, 0), (0, 9)] {
                 let mut result = page.clone();
-                let mut budget = Budget::new();
+                let mut budget = Budget::new(MAX_MEMORY);
                 result
                     .combine(&source, x, y, operator, &mut budget)
                     .unwrap();
@@ -308,7 +312,7 @@ mod tests {
 
     #[test]
     fn sizes_are_limited() {
-        let mut budget = Budget::new();
+        let mut budget = Budget::new(MAX_MEMORY);
         assert!(budget.bitmap(u32::MAX, u32::MAX).is_err());
         let bitmap = budget.bitmap(1 << 16, 1 << 15).unwrap();
         assert!(budget.bitmap(1 << 16, 1 << 16).is_err());

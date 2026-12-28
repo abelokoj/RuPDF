@@ -965,3 +965,31 @@ fn convert_document_page_subset_remaps_internal_links_and_drops_outside_links() 
     assert!(!svg.contains("href=\"#page2\""), "{svg}");
     assert!(!svg.contains("href=\"#page10\""), "{svg}");
 }
+
+#[test]
+fn facade_reexports_barcode_and_ocr_and_wires_jxl_filter_option() {
+    use rupdf_pdf::resource::JxlFilterPolicy;
+
+    // Verify top-level facade re-exports for barcode and ocr crates (API-19).
+    let _ = crate::barcode::BarcodeFormat::Qr;
+    let _ = crate::ocr::OcrOptions::default();
+
+    // Verify OpenOptions::jxl_filter defaults to false and propagates to PdfDocument's Loader (API-18).
+    let default_opts = test_open_options();
+    assert!(!default_opts.jxl_filter);
+    let pdf_bytes = build_pdf_bytes(&[("JXL Policy Test", [0.1, 0.2, 0.3])]);
+    let doc_default =
+        Document::from_bytes(Arc::from(pdf_bytes.clone()), None, &default_opts).expect("open");
+    assert_eq!(
+        doc_default.as_pdf().expect("pdf").loader().jxl_filter(),
+        JxlFilterPolicy::Disabled
+    );
+
+    let jxl_opts = test_open_options().with_jxl_filter(true);
+    assert!(jxl_opts.jxl_filter);
+    let doc_jxl = Document::from_bytes(Arc::from(pdf_bytes), None, &jxl_opts).expect("open");
+    assert_eq!(
+        doc_jxl.as_pdf().expect("pdf").loader().jxl_filter(),
+        JxlFilterPolicy::Enabled
+    );
+}

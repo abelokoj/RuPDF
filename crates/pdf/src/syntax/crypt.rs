@@ -526,36 +526,94 @@ impl Security {
     }
 
     /// Decrypts every string inside `object`, which belongs to the indirect object `id`.
-    pub(crate) fn decrypt_strings(&self, id: ObjRef, object: &mut Object) {
+    ///
+    /// Under authenticated `AES-256-GCM` (`AesV4`), decryption or tag verification failures are
+    /// returned as an error instead of silently keeping ciphertext bytes in place.
+    pub(crate) fn decrypt_strings(
+        &self,
+        id: ObjRef,
+        object: &mut Object,
+    ) -> Result<(), SyntaxError> {
         if self.strings == Cipher::Identity {
-            return;
+            return Ok(());
         }
         match object {
-            Object::String(string) => {
-                // A string that does not decrypt stays as it is.
-                if let Ok(plain) = self.decrypt(self.strings, id, string.as_bytes()) {
-                    *string = string.with_bytes(plain.into_owned());
-                }
-            }
+            Object::String(string) => match self.decrypt(self.strings, id, string.as_bytes()) {
+                Ok(plain) => *string = string.with_bytes(plain.into_owned()),
+                Err(err) if self.strings == Cipher::AesV4 => return Err(err),
+                Err(_) => {}
+            },
             Object::Array(items) => {
                 for item in Arc::make_mut(items) {
-                    self.decrypt_strings(id, item);
+                    self.decrypt_strings(id, item)?;
                 }
             }
-            Object::Dict(dict) => self.decrypt_dict(id, Arc::make_mut(dict)),
+            Object::Dict(dict) => self.decrypt_dict(id, Arc::make_mut(dict))?,
             _ => {}
         }
+        Ok(())
     }
 
     /// Decrypts every string in the values of `dict`.
-    pub(crate) fn decrypt_dict(&self, id: ObjRef, dict: &mut Dict) {
-        // The signature itself is never encrypted.
-        let signature = signature_contents(dict).cloned();
-        for value in dict.values_mut() {
-            self.decrypt_strings(id, value);
-        }
+    pub(crate) fn decrypt_dict(&self, id: ObjRef, dict: &mut Dict) -> Result<(), SyntaxError> {
+        // The signature itself is never encrypted; remove before decrypting so AES-GCM does not
+        // try to verify unencrypted signature bytes.
+        let signature = signature_contents(dict)
+            .is_some()
+            .then(|| dict.remove("Contents"))
+            .flatten();
+        let result = (|| {
+            for value in dict.values_mut() {
+                self.decrypt_strings(id, value)?;
+            }
+            Ok(())
+        })();
         if let Some(contents) = signature {
             dict.set("Contents", contents);
+        }
+        result
+    }
+
+    /// Decrypts and authenticates `/Perms` for AES-256 revisions (ISO 32000-2, algorithm 13).
+    ///
+    /// Returns `Some((authenticated_permissions, encrypt_metadata))` when `/Perms` decrypts to a
+    /// valid block (`plain[9..12] == b"adb"` and `plain[8]` is `b'T'` or `b'F'`).
+    pub(crate) fn authenticated_perms(&self) -> Option<(Permissions, bool)> {
+        if self.revision < 5 {
+            return Some((self.permissions, self.encrypt_metadata));
+        }
+        let block = self
+            .dict
+            .get("Perms")
+            .and_then(Object::as_string)
+            .and_then(|string| <[u8; 16]>::try_from(string.as_bytes().get(..16)?).ok())?;
+        let plain = aes_ecb_decrypt_block(&self.key, &block).ok()?;
+        if plain[9..12] != *b"adb" {
+            return None;
+        }
+        let encrypt_metadata = match plain[8] {
+            b'T' => true,
+            b'F' => false,
+            _ => return None,
+        };
+        let stored = i32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
+        Some((Permissions::from_entry(stored), encrypt_metadata))
+    }
+
+    /// Overrides plaintext `/P` and `/EncryptMetadata` with the authenticated `/Perms` block, or
+    /// falls back to [`Permissions::NONE`] if `/Perms` cannot be authenticated.
+    pub(crate) fn enforce_authenticated_permissions(&mut self) {
+        if self.revision < 5 {
+            return;
+        }
+        match self.authenticated_perms() {
+            Some((perms, encrypt_metadata)) => {
+                self.permissions = perms;
+                self.encrypt_metadata = encrypt_metadata;
+            }
+            None => {
+                self.permissions = Permissions::NONE;
+            }
         }
     }
 
@@ -685,8 +743,12 @@ pub(crate) fn signature_contents(dict: &Dict) -> Option<&Object> {
 fn remove_padding(plain: &mut Vec<u8>) {
     if let Some(&last) = plain.last() {
         let count = usize::from(last);
-        // Wrong padding is left in place rather than losing data.
-        if (1..=AES_BLOCK).contains(&count) && count <= plain.len() {
+        // Only strip valid PKCS #7 padding; malformed padding is left in place rather than
+        // silently truncating legitimate data ending in 0x01..=0x10.
+        if (1..=AES_BLOCK).contains(&count)
+            && count <= plain.len()
+            && plain[plain.len() - count..].iter().all(|&b| b == last)
+        {
             plain.truncate(plain.len() - count);
         }
     }
@@ -872,22 +934,13 @@ impl Entries<'_> {
     }
 }
 
-/// Checks that `/Perms` agrees with the other entries (algorithm 13).
+/// Checks that `/Perms` agrees with `/P` and `/EncryptMetadata` (algorithm 13).
 pub(crate) fn permissions_are_intact(security: &Security) -> bool {
-    if security.revision < 5 {
-        return true;
-    }
-    let block = security
-        .dict
-        .get("Perms")
-        .and_then(Object::as_string)
-        .and_then(|string| <[u8; 16]>::try_from(string.as_bytes().get(..16)?).ok());
-    let Some(plain) = block.and_then(|block| aes_ecb_decrypt_block(&security.key, &block).ok())
-    else {
-        return false;
-    };
-    let stored = i32::from_le_bytes([plain[0], plain[1], plain[2], plain[3]]);
-    plain[9..12] == *b"adb" && Permissions::from_entry(stored) == security.permissions
+    security
+        .authenticated_perms()
+        .is_some_and(|(perms, encrypt_metadata)| {
+            perms == security.permissions && encrypt_metadata == security.encrypt_metadata
+        })
 }
 
 /// Hashes a password for revisions 6 and 7 (ISO 32000-2, algorithm 2.B).
@@ -1124,7 +1177,64 @@ mod tests {
         signature.set("ByteRange", Object::from(vec![Object::Int(0)]));
         signature.set("Contents", PdfString::new_hex(b"signed"));
         let before = signature.clone();
-        made.decrypt_dict(ObjRef::new(1, 0), &mut signature);
+        made.decrypt_dict(ObjRef::new(1, 0), &mut signature)
+            .expect("decrypts signature dict");
         assert_eq!(signature, before);
+    }
+
+    #[test]
+    fn remove_padding_verifies_all_trailing_bytes_and_gcm_surfaces_tamper() {
+        // Non-PKCS#7 data ending in 0x0A ('\n') must NOT lose 10 bytes.
+        let mut unpadded = b"hello world data\n".to_vec();
+        let expected = unpadded.clone();
+        remove_padding(&mut unpadded);
+        assert_eq!(unpadded, expected);
+
+        // Valid PKCS#7 padding of 4 bytes is removed cleanly.
+        let mut padded = b"123456789012\x04\x04\x04\x04".to_vec();
+        remove_padding(&mut padded);
+        assert_eq!(padded, b"123456789012");
+
+        // AES-256-GCM string decrypt must return Err on tampered ciphertext instead of keeping it.
+        let id = ObjRef::new(5, 0);
+        let gcm = create(&settings(EncryptionMethod::Aes256Gcm, "", ""));
+        let mut cipher = gcm
+            .encrypt_string(id, b"sensitive", &mut Entropy::seeded([9; 32]))
+            .expect("encrypts");
+        let last = cipher.len() - 1;
+        cipher[last] ^= 0xFF;
+        let mut obj = Object::String(PdfString::new(&cipher));
+        assert!(gcm.decrypt_strings(id, &mut obj).is_err());
+    }
+
+    #[test]
+    fn tampered_aes256_p_and_encrypt_metadata_are_overridden_by_perms() {
+        let mut cfg = settings(EncryptionMethod::Aes256, "user", "owner");
+        cfg.permissions = Permissions::PRINT;
+        let made = create(&cfg);
+
+        // 1. Tamper plaintext /P to Permissions::ALL without owner password.
+        let mut tampered_p = made.dict.clone();
+        tampered_p.set("P", Permissions::ALL.to_entry());
+        let mut sec = Security::open(&tampered_p, ID, Some("user")).expect("opens");
+        assert!(!permissions_are_intact(&sec));
+        sec.enforce_authenticated_permissions();
+        assert_eq!(sec.permissions(), Permissions::PRINT);
+
+        // 2. Tamper plaintext /EncryptMetadata to false while /Perms says 'T'.
+        let mut tampered_meta = made.dict.clone();
+        tampered_meta.set("EncryptMetadata", false);
+        let mut sec_meta = Security::open(&tampered_meta, ID, Some("user")).expect("opens");
+        assert!(!permissions_are_intact(&sec_meta));
+        sec_meta.enforce_authenticated_permissions();
+        assert!(permissions_are_intact(&sec_meta));
+
+        // 3. Corrupt /Perms itself -> falls back to Permissions::NONE.
+        let mut bad_perms = made.dict.clone();
+        bad_perms.set("Perms", PdfString::new_hex([0xAA_u8; 16]));
+        let mut sec_bad = Security::open(&bad_perms, ID, Some("user")).expect("opens");
+        assert!(!permissions_are_intact(&sec_bad));
+        sec_bad.enforce_authenticated_permissions();
+        assert_eq!(sec_bad.permissions(), Permissions::NONE);
     }
 }

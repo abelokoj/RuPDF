@@ -290,9 +290,14 @@ impl SignerInfo<'_> {
 
     /// Checks the signature with the key of `certificate`. `digest` is that of the content.
     pub(super) fn check(&self, certificate: &Certificate, digest: &[u8]) -> SignatureCheck {
-        let (Some(scheme), Some(key_info)) = (self.scheme, certificate.key_info()) else {
+        let (Some(scheme), Some(key_info), Some(info_hash)) =
+            (self.scheme, certificate.key_info(), self.hash)
+        else {
             return SignatureCheck::Unsupported;
         };
+        if info_hash != scheme.algorithm.digest() {
+            return SignatureCheck::Invalid;
+        }
         let Some(attributes) = &self.attributes else {
             return key::check(&key_info, scheme, digest, &self.signature);
         };
@@ -441,5 +446,24 @@ mod tests {
         assert_eq!(timestamp.check().1, SignatureCheck::Valid);
         let expected = DigestAlgorithm::Sha256.digest(&[&info.signature]);
         assert_eq!(timestamp.digest, expected);
+    }
+
+    #[test]
+    fn rejects_mismatched_signer_info_digest_algorithm() {
+        let signer = testing::signer();
+        let digest = DigestAlgorithm::Sha256.digest(&[b"document"]);
+        let options = MessageOptions {
+            signing_time: Some(testing::NOW),
+            timestamps: None,
+        };
+        let bytes = sign_message(&signer, &digest, &options).expect("signs");
+        let mut message = SignedMessage::parse(&bytes).expect("a message");
+        let certificate = message.certificates[0].clone();
+        // Force a digestAlgorithm mismatch (SHA-384 vs ECDSA-SHA-256 scheme).
+        message.signers[0].hash = Some(DigestAlgorithm::Sha384);
+        assert_eq!(
+            message.signers[0].check(&certificate, &digest),
+            SignatureCheck::Invalid
+        );
     }
 }

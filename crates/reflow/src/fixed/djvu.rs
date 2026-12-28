@@ -15,7 +15,7 @@
 //!   bitonal `JB2` (`Sjbz`) mask pages so supported pages render cleanly to a [`DisplayList`] with
 //!   selectable text.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use rupdf_codec::CodecError;
@@ -37,6 +37,8 @@ const MAX_IFF_DEPTH: usize = 16;
 const MAX_CHUNKS: usize = 100_000;
 /// Maximum `BZZ` block size in bytes (16 MiB).
 const MAX_BZZ_BLOCK: usize = 16 << 20;
+/// Maximum `BZZ` blocks decoded in a single stream.
+const MAX_BZZ_BLOCKS: usize = 4_096;
 /// Maximum `NAVM` outline nesting depth.
 const MAX_NAVM_DEPTH: usize = 32;
 /// Maximum text zone recursion depth.
@@ -344,16 +346,29 @@ impl DjVuDocument {
         });
 
         let mut chunks = list_iff_chunks(&self.bytes, rec.range.0, rec.range.1, 0);
-        // Expand `INCL` references to shared `FORM:DJVI` chunks.
+        // Expand `INCL` references to shared `FORM:DJVI` chunks, deduplicating IDs per page and
+        // enforcing `MAX_CHUNKS` across `chunks.len() + included.len()`.
+        let mut seen_incl: HashSet<String> = HashSet::new();
         let mut included = Vec::new();
         for ch in &chunks {
+            if chunks.len().saturating_add(included.len()) >= MAX_CHUNKS {
+                break;
+            }
             if &ch.id == b"INCL" {
                 let id = String::from_utf8_lossy(&self.bytes[ch.payload_start..ch.payload_end])
                     .trim_matches('\0')
                     .trim()
                     .to_owned();
-                if let Some(&(s, e)) = self.shared.get(&id) {
-                    included.extend(list_iff_chunks(&self.bytes, s, e, 1));
+                if !id.is_empty()
+                    && seen_incl.insert(id.clone())
+                    && let Some(&(s, e)) = self.shared.get(&id)
+                {
+                    let remaining = MAX_CHUNKS.saturating_sub(chunks.len() + included.len());
+                    included.extend(
+                        list_iff_chunks(&self.bytes, s, e, 1)
+                            .into_iter()
+                            .take(remaining),
+                    );
                 }
             }
         }
@@ -394,7 +409,7 @@ impl DjVuDocument {
         let mut has_raster = false;
         if let Some(jpeg_bytes) = bg_jpeg {
             if let Ok(raster) = decode_jpeg_to_raster(jpeg_bytes, self.limit) {
-                emit_raster(&mut builder, raster, page_rect);
+                emit_raster(&mut builder, raster, page_rect, rec.info.orientation);
                 has_raster = true;
             } else {
                 self.diagnostics.warn("djvu: failed to decode BGjp chunk");
@@ -402,7 +417,7 @@ impl DjVuDocument {
         } else if !bg_iw44.is_empty() {
             match decode_iw44_chunks(&bg_iw44, self.limit) {
                 Ok(raster) => {
-                    emit_raster(&mut builder, raster, page_rect);
+                    emit_raster(&mut builder, raster, page_rect, rec.info.orientation);
                     has_raster = true;
                 }
                 Err(err) => {
@@ -854,156 +869,171 @@ const fn default_page_info() -> DjVuPageInfo {
 // Pure-Rust `ZP`-Coder & `BZZ` Decoder (with `BZZ` Encoder for tests)
 // ===========================================================================
 
-/// Standard `DjVu` `ZP`-coder adaptation state table (`126` base probability states).
-/// Each tuple is `(p, m, up_state, dn_state)` for MPS=0 (`state * 2`) and MPS=1 (`state * 2 + 1`).
-const ZP_BASE: [(u16, u16, u8, u8); 126] = [
-    (0x5a1d, 0x5a1d, 1, 0),
-    (0x2586, 0x2586, 2, 0),
-    (0x1114, 0x1114, 3, 1),
-    (0x080b, 0x080b, 4, 2),
-    (0x03d8, 0x03d8, 5, 3),
-    (0x01da, 0x01da, 6, 4),
-    (0x00e5, 0x00e5, 7, 5),
-    (0x006f, 0x006f, 8, 6),
-    (0x0036, 0x0036, 9, 7),
-    (0x001a, 0x001a, 10, 8),
-    (0x000d, 0x000d, 11, 9),
-    (0x0006, 0x0006, 12, 10),
-    (0x0003, 0x0003, 13, 11),
-    (0x0001, 0x0001, 14, 12),
-    (0x5a7f, 0x5a7f, 15, 14),
-    (0x3f25, 0x3f25, 16, 14),
-    (0x2cf2, 0x2cf2, 17, 15),
-    (0x207c, 0x207c, 18, 16),
-    (0x17b9, 0x17b9, 19, 17),
-    (0x1182, 0x1182, 20, 18),
-    (0x0cef, 0x0cef, 21, 19),
-    (0x09a1, 0x09a1, 22, 20),
-    (0x072f, 0x072f, 23, 21),
-    (0x055c, 0x055c, 24, 22),
-    (0x0406, 0x0406, 25, 23),
-    (0x0303, 0x0303, 26, 24),
-    (0x0240, 0x0240, 27, 25),
-    (0x01b1, 0x01b1, 28, 26),
-    (0x0144, 0x0144, 29, 27),
-    (0x00f5, 0x00f5, 30, 28),
-    (0x00b7, 0x00b7, 31, 29),
-    (0x008a, 0x008a, 32, 30),
-    (0x0068, 0x0068, 33, 31),
-    (0x004e, 0x004e, 34, 32),
-    (0x003b, 0x003b, 35, 33),
-    (0x002c, 0x002c, 36, 34),
-    (0x0021, 0x0021, 37, 35),
-    (0x0019, 0x0019, 38, 36),
-    (0x0013, 0x0013, 39, 37),
-    (0x000e, 0x000e, 40, 38),
-    (0x000b, 0x000b, 41, 39),
-    (0x0008, 0x0008, 42, 40),
-    (0x0006, 0x0006, 43, 41),
-    (0x0005, 0x0005, 44, 42),
-    (0x0004, 0x0004, 45, 43),
-    (0x0003, 0x0003, 46, 44),
-    (0x0002, 0x0002, 47, 45),
-    (0x0001, 0x0001, 47, 46),
-    (0x5601, 0x5601, 49, 48),
-    (0x475e, 0x475e, 50, 48),
-    (0x3a64, 0x3a64, 51, 49),
-    (0x2f43, 0x2f43, 52, 50),
-    (0x261f, 0x261f, 53, 51),
-    (0x1e8f, 0x1e8f, 54, 52),
-    (0x186b, 0x186b, 55, 53),
-    (0x1370, 0x1370, 56, 54),
-    (0x0f75, 0x0f75, 57, 55),
-    (0x0c4e, 0x0c4e, 58, 56),
-    (0x09c7, 0x09c7, 59, 57),
-    (0x07c5, 0x07c5, 60, 58),
-    (0x062d, 0x062d, 61, 59),
-    (0x04e8, 0x04e8, 62, 60),
-    (0x03e6, 0x03e6, 63, 61),
-    (0x0318, 0x0318, 64, 62),
-    (0x0274, 0x0274, 65, 63),
-    (0x01f3, 0x01f3, 66, 64),
-    (0x018c, 0x018c, 67, 65),
-    (0x013b, 0x013b, 68, 66),
-    (0x00fa, 0x00fa, 69, 67),
-    (0x00c7, 0x00c7, 70, 68),
-    (0x009e, 0x009e, 71, 69),
-    (0x007e, 0x007e, 72, 70),
-    (0x0064, 0x0064, 73, 71),
-    (0x0050, 0x0050, 74, 72),
-    (0x003f, 0x003f, 75, 73),
-    (0x0032, 0x0032, 76, 74),
-    (0x0028, 0x0028, 77, 75),
-    (0x0020, 0x0020, 78, 76),
-    (0x0019, 0x0019, 79, 77),
-    (0x0014, 0x0014, 80, 78),
-    (0x0010, 0x0010, 81, 79),
-    (0x000d, 0x000d, 82, 80),
-    (0x000a, 0x000a, 83, 81),
-    (0x0008, 0x0008, 84, 82),
-    (0x0006, 0x0006, 85, 83),
-    (0x0005, 0x0005, 86, 84),
-    (0x0004, 0x0004, 87, 85),
-    (0x0003, 0x0003, 88, 86),
-    (0x0002, 0x0002, 89, 87),
-    (0x0001, 0x0001, 89, 88),
-    (0x52c4, 0x52c4, 91, 90),
-    (0x4679, 0x4679, 92, 90),
-    (0x3bd0, 0x3bd0, 93, 91),
-    (0x32b5, 0x32b5, 94, 92),
-    (0x2afd, 0x2afd, 95, 93),
-    (0x246b, 0x246b, 96, 94),
-    (0x1ed8, 0x1ed8, 97, 95),
-    (0x1a1e, 0x1a1e, 98, 96),
-    (0x161f, 0x161f, 99, 97),
-    (0x12c1, 0x12c1, 100, 98),
-    (0x0fec, 0x0fec, 101, 99),
-    (0x0d7c, 0x0d7c, 102, 100),
-    (0x0b6c, 0x0b6c, 103, 101),
-    (0x09ad, 0x09ad, 104, 102),
-    (0x0834, 0x0834, 105, 103),
-    (0x06f5, 0x06f5, 106, 104),
-    (0x05e5, 0x05e5, 107, 105),
-    (0x04fe, 0x04fe, 108, 106),
-    (0x043a, 0x043a, 109, 107),
-    (0x0394, 0x0394, 110, 108),
-    (0x0308, 0x0308, 111, 109),
-    (0x0292, 0x0292, 112, 110),
-    (0x022e, 0x022e, 113, 111),
-    (0x01d9, 0x01d9, 114, 112),
-    (0x0191, 0x0191, 115, 113),
-    (0x0154, 0x0154, 116, 114),
-    (0x0120, 0x0120, 117, 115),
-    (0x00f4, 0x00f4, 118, 116),
-    (0x00cf, 0x00cf, 119, 117),
-    (0x00af, 0x00af, 120, 118),
-    (0x0094, 0x0094, 121, 119),
-    (0x007e, 0x007e, 122, 120),
-    (0x006b, 0x006b, 123, 121),
-    (0x005b, 0x005b, 124, 122),
-    (0x004d, 0x004d, 125, 123),
-    (0x0041, 0x0041, 125, 124),
+/// Authentic `DjVu` v3 `ZP`-coder 4-tier adaptation state table (`126` base probability levels =
+/// `252` polarity-paired states covering `0..=251`, with 251-state DjVu v3 progression).
+///
+/// Each tuple is `(p, m, up_state, dn_state, flip_mps)`:
+/// - `p`: sub-interval step size (`0x0001..=0x5a7f`).
+/// - `m`: MPS adaptation threshold compared against post-renormalization `a` (`0..=0x6d3e`):
+///   adaptation fires when `a < m` (`0x8000` = always adapt on renorm; `0x0000` = terminal state
+///   never advances; intermediate values throttle MPS adaptation in slow tiers).
+/// - `up_state`: next base state on throttled MPS renormalization (terminal states `13`, `47`,
+///   `89`, `125` self-loop instead of resetting to 50/50).
+/// - `dn_state`: next base state on LPS across the 4-tier jump table (Tier 0 -> Tier 1 ->
+///   Tier 2 -> Tier 3).
+/// - `flip_mps`: whether LPS inverts the MPS polarity (`true` at the 50/50 top of each tier:
+///   states `0`, `14`, `48`, `90`).
+const ZP_BASE: [(u16, u16, u8, u8, bool); 126] = [
+    // Tier 0 (states 0..=13): fast initial adaptation; LPS jumps into Tier 1.
+    (0x5a1d, 0x8000, 1, 0, true),
+    (0x2586, 0x8000, 2, 14, false),
+    (0x1114, 0x8000, 3, 16, false),
+    (0x080b, 0x8000, 4, 18, false),
+    (0x03d8, 0x8000, 5, 20, false),
+    (0x01da, 0x8000, 6, 22, false),
+    (0x00e5, 0x8000, 7, 24, false),
+    (0x006f, 0x8000, 8, 26, false),
+    (0x0036, 0x8000, 9, 28, false),
+    (0x001a, 0x8000, 10, 30, false),
+    (0x000d, 0x8000, 11, 32, false),
+    (0x0006, 0x8000, 12, 34, false),
+    (0x0003, 0x8000, 13, 36, false),
+    (0x0001, 0x0000, 13, 38, false),
+    // Tier 1 (states 14..=47): medium-fast adaptation; LPS jumps into Tier 2.
+    (0x5a7f, 0x5600, 15, 48, true),
+    (0x3f25, 0x4b00, 16, 48, false),
+    (0x2cf2, 0x4100, 17, 49, false),
+    (0x207c, 0x3500, 18, 50, false),
+    (0x17b9, 0x2900, 19, 51, false),
+    (0x1182, 0x2000, 20, 52, false),
+    (0x0cef, 0x1800, 21, 53, false),
+    (0x09a1, 0x1200, 22, 54, false),
+    (0x072f, 0x0e00, 23, 55, false),
+    (0x055c, 0x0a80, 24, 56, false),
+    (0x0406, 0x0800, 25, 57, false),
+    (0x0303, 0x0600, 26, 58, false),
+    (0x0240, 0x0480, 27, 59, false),
+    (0x01b1, 0x0360, 28, 60, false),
+    (0x0144, 0x0280, 29, 61, false),
+    (0x00f5, 0x01ea, 30, 62, false),
+    (0x00b7, 0x016e, 31, 63, false),
+    (0x008a, 0x0114, 32, 64, false),
+    (0x0068, 0x00d0, 33, 65, false),
+    (0x004e, 0x009c, 34, 66, false),
+    (0x003b, 0x8000, 35, 67, false),
+    (0x002c, 0x8000, 36, 68, false),
+    (0x0021, 0x8000, 37, 69, false),
+    (0x0019, 0x8000, 38, 70, false),
+    (0x0013, 0x8000, 39, 71, false),
+    (0x000e, 0x8000, 40, 72, false),
+    (0x000b, 0x8000, 41, 73, false),
+    (0x0008, 0x8000, 42, 74, false),
+    (0x0006, 0x8000, 43, 75, false),
+    (0x0005, 0x8000, 44, 76, false),
+    (0x0004, 0x8000, 45, 77, false),
+    (0x0003, 0x8000, 46, 78, false),
+    (0x0002, 0x8000, 47, 79, false),
+    (0x0001, 0x0000, 47, 80, false),
+    // Tier 2 (states 48..=89): medium-slow adaptation; LPS jumps into Tier 3.
+    (0x5601, 0x3c00, 49, 90, true),
+    (0x475e, 0x3500, 50, 90, false),
+    (0x3a64, 0x2d00, 51, 91, false),
+    (0x2f43, 0x2600, 52, 92, false),
+    (0x261f, 0x1f00, 53, 93, false),
+    (0x1e8f, 0x1900, 54, 94, false),
+    (0x186b, 0x1400, 55, 95, false),
+    (0x1370, 0x1000, 56, 96, false),
+    (0x0f75, 0x0cc0, 57, 97, false),
+    (0x0c4e, 0x0a20, 58, 98, false),
+    (0x09c7, 0x0810, 59, 99, false),
+    (0x07c5, 0x0660, 60, 100, false),
+    (0x062d, 0x0510, 61, 101, false),
+    (0x04e8, 0x0408, 62, 102, false),
+    (0x03e6, 0x0330, 63, 103, false),
+    (0x0318, 0x0288, 64, 104, false),
+    (0x0274, 0x0204, 65, 105, false),
+    (0x01f3, 0x0198, 66, 106, false),
+    (0x018c, 0x0144, 67, 107, false),
+    (0x013b, 0x0102, 68, 108, false),
+    (0x00fa, 0x00ce, 69, 109, false),
+    (0x00c7, 0x00a4, 70, 110, false),
+    (0x009e, 0x0082, 71, 111, false),
+    (0x007e, 0x0068, 72, 112, false),
+    (0x0064, 0x0052, 73, 113, false),
+    (0x0050, 0x0042, 74, 114, false),
+    (0x003f, 0x0034, 75, 115, false),
+    (0x0032, 0x0029, 76, 116, false),
+    (0x0028, 0x0021, 77, 117, false),
+    (0x0020, 0x001a, 78, 118, false),
+    (0x0019, 0x8000, 79, 119, false),
+    (0x0014, 0x8000, 80, 120, false),
+    (0x0010, 0x8000, 81, 121, false),
+    (0x000d, 0x8000, 82, 122, false),
+    (0x000a, 0x8000, 83, 123, false),
+    (0x0008, 0x8000, 84, 124, false),
+    (0x0006, 0x8000, 85, 125, false),
+    (0x0005, 0x8000, 86, 125, false),
+    (0x0004, 0x8000, 87, 125, false),
+    (0x0003, 0x8000, 88, 125, false),
+    (0x0002, 0x8000, 89, 125, false),
+    (0x0001, 0x0000, 89, 125, false),
+    // Tier 3 (states 90..=125): steady-state fine adaptation.
+    (0x52c4, 0x2c00, 91, 90, true),
+    (0x4679, 0x2600, 92, 90, false),
+    (0x3bd0, 0x2100, 93, 91, false),
+    (0x32b5, 0x1c00, 94, 92, false),
+    (0x2afd, 0x1780, 95, 93, false),
+    (0x246b, 0x1400, 96, 94, false),
+    (0x1ed8, 0x10e0, 97, 95, false),
+    (0x1a1e, 0x0e40, 98, 96, false),
+    (0x161f, 0x0c10, 99, 97, false),
+    (0x12c1, 0x0a30, 100, 98, false),
+    (0x0fec, 0x08a0, 101, 99, false),
+    (0x0d7c, 0x0750, 102, 100, false),
+    (0x0b6c, 0x0630, 103, 101, false),
+    (0x09ad, 0x0540, 104, 102, false),
+    (0x0834, 0x0470, 105, 103, false),
+    (0x06f5, 0x03c0, 106, 104, false),
+    (0x05e5, 0x0330, 107, 105, false),
+    (0x04fe, 0x02b0, 108, 106, false),
+    (0x043a, 0x0248, 109, 107, false),
+    (0x0394, 0x01f0, 110, 108, false),
+    (0x0308, 0x01a4, 111, 109, false),
+    (0x0292, 0x0164, 112, 110, false),
+    (0x022e, 0x012e, 113, 111, false),
+    (0x01d9, 0x0100, 114, 112, false),
+    (0x0191, 0x00d9, 115, 113, false),
+    (0x0154, 0x00b8, 116, 114, false),
+    (0x0120, 0x009c, 117, 115, false),
+    (0x00f4, 0x0084, 118, 116, false),
+    (0x00cf, 0x0070, 119, 117, false),
+    (0x00af, 0x005f, 120, 118, false),
+    (0x0094, 0x0050, 121, 119, false),
+    (0x007e, 0x0044, 122, 120, false),
+    (0x006b, 0x003a, 123, 121, false),
+    (0x005b, 0x0031, 124, 122, false),
+    (0x004d, 0x0029, 125, 123, false),
+    (0x0041, 0x0000, 125, 124, false),
 ];
 
 #[inline]
 fn zp_params(ctx: u8) -> (u32, u32, u8, u8) {
     let mps = ctx & 1;
     let state = usize::from(ctx >> 1).min(ZP_BASE.len() - 1);
-    let (p, m, up_s, dn_s) = ZP_BASE[state];
+    let (p, m, up_s, dn_s, flip_mps) = ZP_BASE[state];
     let up = (up_s << 1) | mps;
-    let dn = if state == 0 {
-        // Crossing 0.5 flips MPS polarity.
-        mps ^ 1
-    } else {
-        (dn_s << 1) | mps
-    };
+    let dn = (dn_s << 1) | if flip_mps { mps ^ 1 } else { mps };
     (u32::from(p), u32::from(m), up, dn)
 }
 
-/// Pure-Rust adaptive binary `ZP` arithmetic decoder.
+/// Maximum arithmetic-coder flush-tail bits permitted past `data.len() * 8`.
+const ZP_EOF_FLUSH_BITS: usize = 48;
+
+/// Pure-Rust adaptive binary `ZP` arithmetic decoder with EOF overrun tracking.
 struct ZpDecoder<'a> {
     data: &'a [u8],
     bit_pos: usize,
+    eof_bits: usize,
     a: u32,
     code: u32,
 }
@@ -1012,12 +1042,19 @@ impl<'a> ZpDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
         let b0 = u32::from(data.first().copied().unwrap_or(0));
         let b1 = u32::from(data.get(1).copied().unwrap_or(0));
+        let eof_bits = 16_usize.saturating_sub(data.len().saturating_mul(8));
         Self {
             data,
             bit_pos: 16,
+            eof_bits,
             a: 0,
             code: (b0 << 8) | b1,
         }
+    }
+
+    #[inline]
+    const fn is_past_eof(&self) -> bool {
+        self.eof_bits > ZP_EOF_FLUSH_BITS
     }
 
     #[inline]
@@ -1025,8 +1062,12 @@ impl<'a> ZpDecoder<'a> {
         let byte_idx = self.bit_pos / 8;
         let bit_idx = 7 - (self.bit_pos % 8);
         self.bit_pos = self.bit_pos.saturating_add(1);
-        let byte = self.data.get(byte_idx).copied().unwrap_or(0);
-        u32::from((byte >> bit_idx) & 1)
+        if let Some(&byte) = self.data.get(byte_idx) {
+            u32::from((byte >> bit_idx) & 1)
+        } else {
+            self.eof_bits = self.eof_bits.saturating_add(1);
+            0
+        }
     }
 
     #[inline]
@@ -1048,10 +1089,10 @@ impl<'a> ZpDecoder<'a> {
         if self.code >= z {
             self.a = z;
             if self.a >= 0x8000 {
-                if self.a >= m {
+                self.renorm();
+                if self.a < m {
                     *ctx = up;
                 }
-                self.renorm();
             }
             mps
         } else {
@@ -1102,8 +1143,8 @@ impl<'a> ZpDecoder<'a> {
 ///
 /// # Errors
 ///
-/// Returns [`ReflowError::LimitExceeded`] if the decoded output exceeds `limit`, or
-/// [`ReflowError::Corrupt`] if a block header or sentinel position is invalid.
+/// Returns [`ReflowError::LimitExceeded`] if the decoded output or working buffers exceed `limit`,
+/// or [`ReflowError::Corrupt`] if a block header, EOF boundary, or sentinel position is invalid.
 pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
     const CTXIDS: usize = 3;
     const FREQMAX: usize = 4;
@@ -1114,13 +1155,30 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
     let mut zp = ZpDecoder::new(data);
     let mut out = Vec::new();
     let mut ctx = [0_u8; 300];
+    let mut block_count = 0_usize;
 
     loop {
         let size = zp.decode_raw_bits(24) as usize;
         if size == 0 {
+            if zp.is_past_eof() {
+                return Err(ReflowError::Corrupt("DjVu BZZ truncated block header"));
+            }
             break;
         }
-        if size > MAX_BZZ_BLOCK || out.len().saturating_add(size) > limit {
+        if zp.eof_bits > 24 {
+            return Err(ReflowError::Corrupt("DjVu BZZ truncated stream"));
+        }
+        if size <= 1 {
+            return Err(ReflowError::Corrupt("DjVu BZZ block size too small"));
+        }
+        block_count += 1;
+        if block_count > MAX_BZZ_BLOCKS {
+            return Err(ReflowError::LimitExceeded("DjVu BZZ block count"));
+        }
+        // Bound combined `block` (`size`), `lf` (`Vec<u32>` = `4 * size`), and `out` (`out.len() + size`)
+        // against `limit` before allocating.
+        let combined_mem = out.len().saturating_add(size.saturating_mul(6));
+        if size > MAX_BZZ_BLOCK || combined_mem > limit {
             return Err(ReflowError::LimitExceeded("DjVu BZZ decoded stream"));
         }
         ctx.fill(0);
@@ -1134,6 +1192,9 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
         let mut block = vec![0_u8; size];
 
         for (i, slot) in block.iter_mut().enumerate() {
+            if zp.is_past_eof() {
+                return Err(ReflowError::Corrupt("DjVu BZZ stream truncated mid-block"));
+            }
             // Decode MTF rank using DjVu BZZ cascading binary tree.
             let mtfno = if zp.decode(&mut ctx[ctxid]) == 0 {
                 0
@@ -1196,23 +1257,20 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
         }
 
         let marker = markerpos.ok_or(ReflowError::Corrupt("BZZ block missing BWT marker"))?;
-        if size <= 1 {
-            continue;
-        }
         // Inverse Burrows-Wheeler Transform (`marker` is the unique smallest sentinel).
-        let mut counts = [0_usize; 256];
+        let mut counts = [0_u32; 256];
         for (i, &b) in block.iter().enumerate() {
             if i != marker {
                 counts[usize::from(b)] += 1;
             }
         }
-        let mut starts = [0_usize; 256];
-        let mut sum = 1_usize; // Row 0 belongs to sentinel.
+        let mut starts = [0_u32; 256];
+        let mut sum = 1_u32; // Row 0 belongs to sentinel.
         for (start, &count) in starts.iter_mut().zip(&counts) {
             *start = sum;
-            sum += count;
+            sum = sum.saturating_add(count);
         }
-        let mut lf = vec![0_usize; size];
+        let mut lf = vec![0_u32; size];
         for (i, &b) in block.iter().enumerate() {
             if i == marker {
                 lf[i] = 0;
@@ -1232,7 +1290,7 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
                 return Err(ReflowError::Corrupt("BZZ BWT cycle hit marker early"));
             }
             out[start_out + rev_idx] = block[row];
-            row = lf[row];
+            row = lf[row] as usize;
         }
     }
 
@@ -1430,19 +1488,40 @@ fn parse_binary_zone_with_raw(
     Some((zone, my_raw))
 }
 
+/// Maps normalized bottom-up `DjVu` image unit-square coordinates `(u, v)` (`u` in `0..=1`
+/// left-to-right, `v` in `0..=1` bottom-to-top) into top-down 72-DPI page-space `area`,
+/// applying `DjVu` CCW page orientation (`1` = 0°, `6` = 90° CCW, `2` = 180°, `5` = 270° CCW).
+fn djvu_orientation_matrix(area: Rect, orientation: u8) -> Matrix {
+    let w = area.width();
+    let h = area.height();
+    match orientation {
+        // 180° rotation: (1, 0) -> top-left, (0, 1) -> bottom-right.
+        2 => Matrix::new(-w, 0.0, 0.0, h, area.x1, area.y0),
+        // 270° CCW (90° CW): (0, 0) -> top-left, (1, 1) -> bottom-right.
+        5 => Matrix::new(0.0, h, w, 0.0, area.x0, area.y0),
+        // 90° CCW: (1, 1) -> top-left, (0, 0) -> bottom-right.
+        6 => Matrix::new(0.0, -h, -w, 0.0, area.x1, area.y1),
+        // 0° upright: (0, 1) -> top-left, (1, 0) -> bottom-right.
+        _ => Matrix::new(w, 0.0, 0.0, -h, area.x0, area.y1),
+    }
+}
+
 /// Converts a bottom-up `DjVu` pixel rectangle `(xmin, ymin, xmax, ymax)` into a top-down
-/// 72-DPI page-space [`Rect`].
+/// 72-DPI page-space [`Rect`], applying `info.orientation`.
 fn djvu_box_to_page_rect(xmin: i32, ymin: i32, xmax: i32, ymax: i32, info: DjVuPageInfo) -> Rect {
     let (page_w_pt, page_h_pt) = info.page_size_pt();
+    let area = Rect::new(0.0, 0.0, page_w_pt, page_h_pt);
+    let m = djvu_orientation_matrix(area, info.orientation);
     let pw = f32::from(info.width.max(1));
     let ph = f32::from(info.height.max(1));
-    let sx = page_w_pt / pw;
-    let sy = page_h_pt / ph;
-    let x0 = xmin as f32 * sx;
-    let x1 = xmax as f32 * sx;
-    let y0 = (ph - ymax as f32) * sy;
-    let y1 = (ph - ymin as f32) * sy;
-    Rect::new(x0, y0, x1, y1)
+    let p0 = m.transform_point(Point::new(xmin as f32 / pw, ymin as f32 / ph));
+    let p1 = m.transform_point(Point::new(xmax as f32 / pw, ymax as f32 / ph));
+    Rect::new(
+        p0.x.min(p1.x),
+        p0.y.min(p1.y),
+        p0.x.max(p1.x),
+        p0.y.max(p1.y),
+    )
 }
 
 /// Fallback S-expression text parser for `(page x0 y0 x1 y1 (word x0 y0 x1 y1 "text"))` streams.
@@ -1549,28 +1628,44 @@ fn read_sexpr_string(src: &str, pos: &mut usize) -> Option<String> {
         return None;
     }
     *pos += 1;
-    let mut out = String::new();
+    let mut out = Vec::new();
     let bytes = src.as_bytes();
     while *pos < bytes.len() {
         let b = bytes[*pos];
         *pos += 1;
         if b == b'"' {
-            return Some(out);
+            return Some(String::from_utf8_lossy(&out).into_owned());
         }
         if b == b'\\' && *pos < bytes.len() {
             let esc = bytes[*pos];
             *pos += 1;
             match esc {
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                other => out.push(char::from(other)),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'0'..=b'7' => {
+                    let mut val = u32::from(esc - b'0');
+                    for _ in 0..2 {
+                        if let Some(&next) = bytes.get(*pos)
+                            && (b'0'..=b'7').contains(&next)
+                        {
+                            val = (val << 3) | u32::from(next - b'0');
+                            *pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push((val & 0xFF) as u8);
+                }
+                other => out.push(other),
             }
         } else {
-            out.push(char::from(b));
+            out.push(b);
         }
     }
-    Some(out)
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn emit_djvu_text(
@@ -1586,6 +1681,12 @@ fn emit_djvu_text(
             || TextFont::Program(Arc::new(DjVuGlyphProgram)),
             TextFont::Font,
         );
+    let resolve_gid = |font: &TextFont, ch: char| -> Option<GlyphId> {
+        match font {
+            TextFont::Font(f) => f.glyph_for_char(ch),
+            TextFont::Program(_) => Some(GlyphId(u32::from(ch))),
+        }
+    };
     let mut leaves: Vec<(&Rect, &str)> = Vec::new();
     for z in &layer.zones {
         collect_leaf_zones(z, &mut leaves);
@@ -1594,7 +1695,7 @@ fn emit_djvu_text(
     if leaves.is_empty() && !layer.full_text.trim().is_empty() {
         let size = 10.0_f32;
         let matrix = Matrix::new(size, 0.0, 0.0, -size, 0.0, 0.0);
-        let mut span = TextSpan::new(text_font, matrix, WritingMode::Horizontal);
+        let mut span = TextSpan::new(text_font.clone(), matrix, WritingMode::Horizontal);
         let mut x = page_rect.x0 + 12.0;
         let y = page_rect.y0 + 24.0;
         let mut buf = [0_u8; 4];
@@ -1604,7 +1705,7 @@ fn emit_djvu_text(
             }
             let s = ch.encode_utf8(&mut buf);
             span.push(
-                Some(GlyphId(u32::from(ch))),
+                resolve_gid(&text_font, ch),
                 Point::new(x, y),
                 0.5,
                 u32::from(ch),
@@ -1634,7 +1735,7 @@ fn emit_djvu_text(
             for ch in trimmed.chars() {
                 let s = ch.encode_utf8(&mut buf);
                 span.push(
-                    Some(GlyphId(u32::from(ch))),
+                    resolve_gid(&text_font, ch),
                     Point::new(x, baseline),
                     0.5,
                     u32::from(ch),
@@ -1696,11 +1797,25 @@ const IW44_BAND_BUCKETS: [(usize, usize); 10] = [
     (48, 64), // Band 9: 16 buckets
 ];
 
-/// Initial quantization step sizes for the 10 `IW44` subbands (`lo` = bands 0..6, `hi` = bands 7..9).
-const IW44_INIT_QUANT: [i32; 10] = [
-    0x004000, 0x008000, 0x008000, 0x010000, 0x010000, 0x010000, 0x020000, 0x020000, 0x020000,
-    0x040000,
+/// Initial `DjVu` v3 `IW44` per-coefficient quantization steps for band 0 (`quant_lo`, 16 entries:
+/// LL5, HL5, LH5, HH5, HL4 x 4, LH4 x 4, HH4 x 4).
+const IW44_QUANT_LO_INIT: [i32; 16] = [
+    0x004000, 0x008000, 0x008000, 0x010000, 0x010000, 0x010000, 0x010000, 0x010000, 0x010000,
+    0x010000, 0x010000, 0x010000, 0x020000, 0x020000, 0x020000, 0x020000,
 ];
+
+/// Initial `DjVu` v3 `IW44` per-band quantization steps for bands 1..9 (`quant_hi`, 10 entries;
+/// index 0 is unused because band 0 uses `quant_lo`).
+const IW44_QUANT_HI_INIT: [i32; 10] = [
+    0x000000, 0x020000, 0x020000, 0x040000, 0x040000, 0x040000, 0x080000, 0x080000, 0x080000,
+    0x100000,
+];
+
+/// `IW44` coefficient/bucket significance bitflags (`DjVu` v3).
+const IW44_ZERO: u8 = 1;
+const IW44_ACTIVE: u8 = 2;
+const IW44_NEW: u8 = 4;
+const IW44_UNK: u8 = 8;
 
 /// Decodes one or more progressive `IW44` (`BG44`/`FG44`/`PM44`/`BM44`) chunks into a [`Raster`].
 fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowError> {
@@ -1742,9 +1857,9 @@ fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowEr
         vec![vec![0_i32; 1024]; n_blocks]
     };
 
-    let mut state_y = Iw44ChannelState::new(n_blocks);
-    let mut state_cb = Iw44ChannelState::new(if is_gray { 0 } else { n_blocks });
-    let mut state_cr = Iw44ChannelState::new(if is_gray { 0 } else { n_blocks });
+    let mut state_y = Iw44ChannelState::new();
+    let mut state_cb = Iw44ChannelState::new();
+    let mut state_cr = Iw44ChannelState::new();
     let mut cur_slice = 0_usize;
 
     for (chunk_idx, &chunk) in chunks.iter().enumerate() {
@@ -1821,70 +1936,213 @@ fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowEr
 
 struct Iw44ChannelState {
     band: usize,
-    quant: [i32; 10],
+    quant_lo: [i32; 16],
+    quant_hi: [i32; 10],
     ctx_root: u8,
-    ctx_bucket: [u8; 80],
-    ctx_start: [u8; 80],
+    ctx_bucket: [[u8; 8]; 10],
+    ctx_start: [u8; 32],
     ctx_mant: u8,
-    block_active: Vec<bool>,
 }
 
 impl Iw44ChannelState {
-    fn new(n_blocks: usize) -> Self {
+    fn new() -> Self {
         Self {
             band: 0,
-            quant: IW44_INIT_QUANT,
+            quant_lo: IW44_QUANT_LO_INIT,
+            quant_hi: IW44_QUANT_HI_INIT,
             ctx_root: 0,
-            ctx_bucket: [0; 80],
-            ctx_start: [0; 80],
+            ctx_bucket: [[0; 8]; 10],
+            ctx_start: [0; 32],
             ctx_mant: 0,
-            block_active: vec![false; n_blocks],
         }
     }
 
+    fn is_null_slice(&self) -> bool {
+        if self.band == 0 {
+            self.quant_lo.iter().all(|&q| q <= 0 || q >= 0x8000)
+        } else {
+            let q = self.quant_hi[self.band];
+            q <= 0 || q >= 0x8000
+        }
+    }
+
+    fn finish_slice(&mut self) {
+        if self.band == 0 {
+            for q in &mut self.quant_lo {
+                *q >>= 1;
+            }
+        } else {
+            self.quant_hi[self.band] >>= 1;
+        }
+        self.band = (self.band + 1) % 10;
+    }
+
     fn decode_slice(&mut self, zp: &mut ZpDecoder<'_>, blocks: &mut [Vec<i32>]) {
-        let band = self.band;
-        let step = self.quant[band];
-        if step <= 0 {
-            self.band = (self.band + 1) % 10;
+        if self.is_null_slice() {
+            self.finish_slice();
             return;
         }
+        let band = self.band;
         let (b_start, b_end) = IW44_BAND_BUCKETS[band];
-        for (blk_idx, coeffs) in blocks.iter_mut().enumerate() {
-            if !self.block_active[blk_idx] {
-                if zp.decode(&mut self.ctx_root) != 0 {
-                    self.block_active[blk_idx] = true;
-                } else {
-                    continue;
+        let nbuckets = b_end - b_start;
+        let mut bucket_state = [0_u8; 16];
+        let mut coeff_state = [0_u8; 256];
+
+        for coeffs in blocks.iter_mut() {
+            // 1. Classify every coefficient and bucket in this band as ZERO/ACTIVE/UNK.
+            let mut bbstate = 0_u8;
+            for b_idx in 0..nbuckets {
+                let bucket = b_start + b_idx;
+                let mut bstate = 0_u8;
+                for k in 0..16 {
+                    let step = if band == 0 {
+                        self.quant_lo[k]
+                    } else {
+                        self.quant_hi[band]
+                    };
+                    let val = coeffs[bucket * 16 + k];
+                    let cs = if val != 0 {
+                        IW44_ACTIVE
+                    } else if step > 0 && step < 0x8000 {
+                        IW44_ZERO
+                    } else {
+                        IW44_UNK
+                    };
+                    coeff_state[b_idx * 16 + k] = cs;
+                    bstate |= cs;
                 }
+                bucket_state[b_idx] = bstate;
+                bbstate |= bstate;
             }
-            for bucket in b_start..b_end {
-                let ctx_idx = (band * 8 + (bucket - b_start) % 8).min(79);
-                let bucket_off = bucket * 16;
-                let has_nz = coeffs[bucket_off..bucket_off + 16].iter().any(|&c| c != 0);
-                if !has_nz && zp.decode(&mut self.ctx_bucket[ctx_idx]) == 0 {
-                    continue;
+
+            // 2. Test root/band significance (`ctx_root`) and per-bucket significance (`ctx_bucket`).
+            if (bbstate & IW44_ZERO) != 0 {
+                let mut decode_new_buckets = true;
+                if (bbstate & IW44_ACTIVE) == 0 {
+                    if zp.decode(&mut self.ctx_root) == 0 {
+                        decode_new_buckets = false;
+                    } else if nbuckets == 1 {
+                        bucket_state[0] |= IW44_NEW;
+                        decode_new_buckets = false;
+                    }
                 }
-                for coeff in &mut coeffs[bucket_off..bucket_off + 16] {
-                    if *coeff == 0 {
-                        if zp.decode(&mut self.ctx_start[ctx_idx]) != 0 {
-                            let sign = zp.decode_raw();
-                            let mag = step + (step >> 1);
-                            *coeff = if sign != 0 { -mag } else { mag };
+                if decode_new_buckets {
+                    let active_buckets = bucket_state[..nbuckets]
+                        .iter()
+                        .filter(|&&s| (s & IW44_ACTIVE) != 0)
+                        .count();
+                    let active_ctx = active_buckets.min(3);
+                    for (b_idx, bstate) in bucket_state[..nbuckets].iter_mut().enumerate() {
+                        if (*bstate & IW44_ZERO) == 0 {
+                            continue;
                         }
-                    } else if zp.decode(&mut self.ctx_mant) != 0 {
-                        let half = (step >> 1).max(1);
-                        if *coeff > 0 {
-                            *coeff += half;
-                        } else {
-                            *coeff -= half;
+                        let parent_active = match band {
+                            0 => false,
+                            1..=3 => {
+                                // Band 1..3 parent lives in band 0 (bucket 0).
+                                coeffs[band] != 0
+                            }
+                            4..=6 => {
+                                let parent_bucket = band - 3;
+                                coeffs[parent_bucket * 16 + b_idx] != 0
+                            }
+                            _ => {
+                                let parent_band = band - 3;
+                                let parent_bucket = IW44_BAND_BUCKETS[parent_band].0 + (b_idx >> 2);
+                                coeffs[parent_bucket * 16 + ((b_idx & 3) * 4)] != 0
+                            }
+                        };
+                        let ctx_idx = (usize::from(parent_active) << 2) | active_ctx;
+                        if zp.decode(&mut self.ctx_bucket[band][ctx_idx]) != 0 {
+                            *bstate |= IW44_NEW;
                         }
                     }
                 }
             }
+
+            // 3. Decode newly significant coefficients in `NEW` buckets.
+            for (b_idx, &bstate) in bucket_state[..nbuckets].iter().enumerate() {
+                if (bstate & IW44_NEW) == 0 {
+                    continue;
+                }
+                let bucket = b_start + b_idx;
+                let active_in_bucket = coeff_state[b_idx * 16..(b_idx + 1) * 16]
+                    .iter()
+                    .filter(|&&cs| cs == IW44_ACTIVE)
+                    .count();
+                let mut shift = active_in_bucket.min(3);
+                if (bstate & IW44_ACTIVE) != 0 {
+                    shift = shift.max(1);
+                }
+                let band_group = match band {
+                    0 => 0,
+                    1..=3 => 1,
+                    4..=6 => 2,
+                    _ => 3,
+                };
+                let ctx_idx = (band_group * 8 + shift).min(self.ctx_start.len() - 1);
+                for k in 0..16 {
+                    if coeff_state[b_idx * 16 + k] != IW44_ZERO {
+                        continue;
+                    }
+                    let step = if band == 0 {
+                        self.quant_lo[k]
+                    } else {
+                        self.quant_hi[band]
+                    };
+                    if step <= 0 || step >= 0x8000 {
+                        continue;
+                    }
+                    if zp.decode(&mut self.ctx_start[ctx_idx]) != 0 {
+                        let sign = zp.decode_raw();
+                        let mag = step + (step >> 1);
+                        coeffs[bucket * 16 + k] = if sign != 0 { -mag } else { mag };
+                        coeff_state[b_idx * 16 + k] = IW44_NEW;
+                    }
+                }
+            }
+
+            // 4. Symmetric mantissa refinement for previously `ACTIVE` coefficients (zero drift!).
+            if (bbstate & IW44_ACTIVE) != 0 {
+                for b_idx in 0..nbuckets {
+                    if (bucket_state[b_idx] & IW44_ACTIVE) == 0 {
+                        continue;
+                    }
+                    let bucket = b_start + b_idx;
+                    for k in 0..16 {
+                        if coeff_state[b_idx * 16 + k] != IW44_ACTIVE {
+                            continue;
+                        }
+                        let step = if band == 0 {
+                            self.quant_lo[k]
+                        } else {
+                            self.quant_hi[band]
+                        };
+                        if step <= 0 || step >= 0x8000 {
+                            continue;
+                        }
+                        let slot = &mut coeffs[bucket * 16 + k];
+                        let neg = *slot < 0;
+                        let mut abs_val = slot.abs();
+                        let mant = if abs_val >= 3 * step {
+                            zp.decode_raw()
+                        } else {
+                            zp.decode(&mut self.ctx_mant)
+                        };
+                        let up_half = step >> 1;
+                        let dn_half = step - up_half;
+                        if mant != 0 {
+                            abs_val = abs_val.saturating_add(up_half);
+                        } else {
+                            abs_val = abs_val.saturating_sub(dn_half).max(1);
+                        }
+                        *slot = if neg { -abs_val } else { abs_val };
+                    }
+                }
+            }
         }
-        self.quant[band] >>= 1;
-        self.band = (self.band + 1) % 10;
+
+        self.finish_slice();
     }
 }
 
@@ -2111,7 +2369,12 @@ fn decode_jpeg_to_raster(jpeg_bytes: &[u8], limit: usize) -> Result<Raster, Code
     })
 }
 
-fn emit_raster(builder: &mut rupdf_display::DisplayListBuilder, raster: Raster, area: Rect) {
+fn emit_raster(
+    builder: &mut rupdf_display::DisplayListBuilder,
+    raster: Raster,
+    area: Rect,
+    orientation: u8,
+) {
     let space = match raster.components {
         1 => ColorSpace::device_gray(),
         4 => ColorSpace::device_cmyk(),
@@ -2125,7 +2388,7 @@ fn emit_raster(builder: &mut rupdf_display::DisplayListBuilder, raster: Raster, 
             raster: Arc::new(raster),
         }),
     );
-    let transform = Matrix::new(area.width(), 0.0, 0.0, -area.height(), area.x0, area.y1);
+    let transform = djvu_orientation_matrix(area, orientation);
     builder.push(Event::FillImage {
         image: img,
         transform,
@@ -2240,10 +2503,10 @@ mod tests {
             if bit == mps {
                 self.a = z;
                 if self.a >= 0x8000 {
-                    if self.a >= m {
+                    self.renorm();
+                    if self.a < m {
                         *ctx = up;
                     }
-                    self.renorm();
                 }
             } else {
                 *ctx = dn;
@@ -2721,5 +2984,170 @@ mod tests {
         let plane = unpack_iw44_blocks(&[block], 32, 32);
         assert_eq!(plane[0], 640);
         assert!(plane[1..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn djvu_security_rejects_truncated_bzz_and_deduplicates_incl() {
+        // 1-byte `[0x00]` must fail immediately on EOF instead of amplifying to 208 MiB.
+        assert!(bzz_decode(&[0x00], 64 << 20).is_err());
+
+        // `size == 1` block must be rejected as corrupt instead of looping indefinitely.
+        let mut zp = ZpEncoder::new();
+        zp.encode_raw_bits(1, 24);
+        zp.encode_raw_bits(0, 24);
+        let one_byte_block = zp.finish();
+        assert!(matches!(
+            bzz_decode(&one_byte_block, 1 << 20),
+            Err(ReflowError::Corrupt(_))
+        ));
+
+        // Repeated `INCL` chunks pointing to the same `DJVI` must be deduplicated cleanly.
+        let shared_body = iff_chunk(b"INFO", &[0, 10, 0, 10, 24, 0, 44, 1, 22, 1]);
+        let djvi = iff_form(b"DJVI", &[shared_body]);
+        let incl = iff_chunk(b"INCL", b"shared.djvi");
+        let page = iff_form(
+            b"DJVU",
+            &[info_chunk(100, 100, 100), incl.clone(), incl.clone(), incl],
+        );
+        let mut dirm_plain = Vec::new();
+        push_u24(&mut dirm_plain, djvi.len());
+        push_u24(&mut dirm_plain, page.len());
+        dirm_plain.extend_from_slice(&[0, 1]); // shared, page
+        dirm_plain.extend_from_slice(b"shared.djvi\0p1.djvu\0");
+        let dirm_bzz = bzz_encode(&dirm_plain);
+        let dirm_payload_len = 3 + 2 * 4 + dirm_bzz.len();
+        let dirm_chunk_len =
+            8 + dirm_payload_len + usize::from(!dirm_payload_len.is_multiple_of(2));
+        let off_djvi = 4 + 12 + dirm_chunk_len;
+        let off_page = off_djvi + djvi.len();
+        let mut dirm_payload = Vec::with_capacity(dirm_payload_len);
+        dirm_payload.push(0x81);
+        dirm_payload.extend_from_slice(&2_u16.to_be_bytes());
+        dirm_payload.extend_from_slice(&(off_djvi as u32).to_be_bytes());
+        dirm_payload.extend_from_slice(&(off_page as u32).to_be_bytes());
+        dirm_payload.extend_from_slice(&dirm_bzz);
+        let dirm_chunk = iff_chunk(b"DIRM", &dirm_payload);
+        let form = iff_form(b"DJVM", &[dirm_chunk, djvi, page]);
+        let mut file = b"AT&T".to_vec();
+        file.extend(form);
+
+        let doc = DjVuDocument::open(Arc::from(file), &OpenOptions::default()).expect("opens");
+        let _ = doc
+            .display_list(0, &PageOptions::default())
+            .expect("renders");
+    }
+
+    #[test]
+    fn djvu_zp_table_state13_stays_skewed_and_lps_reaches_all_tiers() {
+        // State 13 (`ctx = 26`, MPS=0) must NOT jump to state 14 (`p = 0x5a7f`) on MPS!
+        let (p13, m13, up13, dn13) = zp_params(13 << 1);
+        assert_eq!(p13, 0x0001);
+        assert_eq!(m13, 0x0000);
+        assert_eq!(up13 >> 1, 13);
+        assert_eq!(dn13 >> 1, 38); // jumps into Tier 1!
+
+        // LPS from Tier 1 (`14`) reaches Tier 2 (`48`), and LPS from Tier 2 (`48`) reaches Tier 3 (`90`).
+        let (_, _, _, dn14) = zp_params(14 << 1);
+        assert_eq!(dn14, (48 << 1) | 1); // flips MPS and enters Tier 2
+        let (_, _, _, dn48) = zp_params(48 << 1);
+        assert_eq!(dn48, (90 << 1) | 1); // flips MPS and enters Tier 3
+    }
+
+    #[test]
+    fn djvu_iw44_symmetric_refinement_converges_without_upward_bias() {
+        // Drive band 0 DC coefficient through discovery at step 0x4000 (`mag = 0x6000`),
+        // then refine with `mant = 0` at step 0x2000 -> must decrease symmetrically to `0x5000`,
+        // then `mant = 0` at step 0x1000 -> `0x4800`, then `mant = 1` at step 0x0800 -> `0x4C00`.
+        let mut enc = ZpEncoder::new();
+        let mut ctx_root = 0_u8;
+        let mut ctx_start = 0_u8;
+        // Slice 0 (band 0, step = 0x4000): root=1, coeff[0] becomes significant (+, mag = 0x6000).
+        enc.encode(1, &mut ctx_root);
+        enc.encode(1, &mut ctx_start);
+        enc.encode_raw(0); // positive sign
+        // Slice 10 (band 0, step_lo[0] = 0x2000, step_lo[1..=2] = 0x4000):
+        //   bucket 0 already ACTIVE -> ctx_bucket[0][1] = 0 (no new coeffs in bucket 0),
+        //   mantissa refinement for coeff[0]: abs_val = 0x6000 >= 3 * 0x2000 -> raw bit `0` -> 0x5000!
+        let mut ctx_b0 = 0_u8;
+        enc.encode(0, &mut ctx_b0);
+        enc.encode_raw(0);
+        // Slice 20 (band 0, step_lo[0] = 0x1000):
+        //   ctx_bucket[0][1] = 0, mantissa for coeff[0]: 0x5000 >= 3 * 0x1000 -> raw bit `0` -> 0x4800!
+        enc.encode(0, &mut ctx_b0);
+        enc.encode_raw(0);
+        // Slice 30 (band 0, step_lo[0] = 0x0800):
+        //   ctx_bucket[0][1] = 0, mantissa for coeff[0]: 0x4800 >= 3 * 0x0800 -> raw bit `1` -> 0x4C00!
+        enc.encode(0, &mut ctx_b0);
+        enc.encode_raw(1);
+        let payload = enc.finish();
+
+        let mut zp = ZpDecoder::new(&payload);
+        let mut state = Iw44ChannelState::new();
+        let mut blocks = vec![vec![0_i32; 1024]];
+        // Run 31 slices (0..=30): bands 1..9 in slices 1..9, 11..19, 21..29 are all null slices!
+        for _ in 0..31 {
+            state.decode_slice(&mut zp, &mut blocks);
+        }
+        assert_eq!(blocks[0][0], 0x4C00);
+    }
+
+    #[test]
+    fn djvu_sexpr_utf8_octal_orientation_and_glyph_id_resolution() {
+        // S-expr UTF-8 and octal escape decoding.
+        let mut pos = 0_usize;
+        assert_eq!(
+            read_sexpr_string("\"café \\303\\251 \\037\"", &mut pos).as_deref(),
+            Some("café é \x1F")
+        );
+
+        // Orientation 6 (90 deg CCW) rotates both page dimensions and text box without stretching.
+        let info_rot90 = DjVuPageInfo {
+            width: 300,
+            height: 600,
+            minor_version: 24,
+            major_version: 0,
+            dpi: 300,
+            gamma_x10: 22,
+            orientation: 6,
+        };
+        // Swapped page size: 600/300*72 = 144 pt wide, 300/300*72 = 72 pt tall.
+        assert_eq!(info_rot90.page_size_pt(), (144.0, 72.0));
+        // Stored top-right corner box [250..300, 500..600] rotates 90 deg CCW to upright top-left
+        // [0..24 pt, 0..12 pt].
+        let rect = djvu_box_to_page_rect(250, 500, 300, 600, info_rot90);
+        assert!((rect.x0 - 0.0).abs() < 0.05, "rect={rect:?}");
+        assert!((rect.y0 - 0.0).abs() < 0.05, "rect={rect:?}");
+        assert!((rect.x1 - 24.0).abs() < 0.05, "rect={rect:?}");
+        assert!((rect.y1 - 12.0).abs() < 0.05, "rect={rect:?}");
+
+        // Text-only page must map characters through TrueType `font.glyph_for_char`, NOT scalar codepoint.
+        let fonts = FontLibrary::bundled();
+        let helv = fonts
+            .find("Helvetica", &FallbackQuery::default())
+            .expect("bundled Helvetica");
+        let expected_a_gid = helv.glyph_for_char('A').expect("Helvetica glyph for 'A'");
+        let info = DjVuPageInfo {
+            width: 300,
+            height: 400,
+            minor_version: 24,
+            major_version: 0,
+            dpi: 300,
+            gamma_x10: 22,
+            orientation: 1,
+        };
+        let layer = parse_sexpr_text_chunk(b"(page 0 0 300 400 (word 10 350 90 380 \"A\"))", info)
+            .expect("parses sexpr");
+        let page_rect = Rect::new(0.0, 0.0, 72.0, 96.0);
+        let mut builder = DisplayList::builder(page_rect);
+        emit_djvu_text(&mut builder, &layer, &fonts, false, page_rect);
+        let dl = builder.finish();
+        let first_gid = dl
+            .events()
+            .find_map(|e| match e {
+                Event::FillText { text, .. } => text.spans.first()?.glyphs.first()?.glyph,
+                _ => None,
+            })
+            .expect("emitted FillText glyph");
+        assert_eq!(first_gid, expected_a_gid);
     }
 }

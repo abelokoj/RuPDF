@@ -83,12 +83,28 @@ public class PDFPage extends Page {
             return new PDFAnnotation[0];
         }
         PDFAnnotation[] out = new PDFAnnotation[handles.length];
-        for (int i = 0; i < handles.length; i++) {
-            Map<String, Object> info = JsonMini.asObject(JsonMini.parse(NativeBridge.pdfAnnotInfoJson(handles[i])));
-            boolean isWidget = JsonMini.asBoolean(info.get("is_widget"), false);
-            out[i] = isWidget ? new PDFWidget(handles[i]) : new PDFAnnotation(handles[i]);
+        int wrapped = 0;
+        try {
+            for (int i = 0; i < handles.length; i++) {
+                Map<String, Object> info = JsonMini.asObject(JsonMini.parse(NativeBridge.pdfAnnotInfoJson(handles[i])));
+                boolean isWidget = JsonMini.asBoolean(info.get("is_widget"), false);
+                out[i] = isWidget ? new PDFWidget(handles[i]) : new PDFAnnotation(handles[i]);
+                wrapped = i + 1;
+            }
+            return out;
+        } catch (RuntimeException | Error e) {
+            for (int i = 0; i < wrapped; i++) {
+                if (out[i] != null) {
+                    out[i].close();
+                }
+            }
+            for (int i = wrapped; i < handles.length; i++) {
+                if (handles[i] != 0L) {
+                    NativeBridge.release(handles[i]);
+                }
+            }
+            throw e;
         }
-        return out;
     }
 
     /** Lists only interactive form field widgets on this page. */
@@ -107,13 +123,25 @@ public class PDFPage extends Page {
 
     /** Finds a form widget on this page at {@code point}, or returns {@code null} if none contains it. */
     public PDFWidget activateWidgetAt(float pageX, float pageY) {
-        for (PDFWidget w : getWidgets()) {
-            if (w.getRect().contains(pageX, pageY)) {
-                return w;
+        PDFWidget[] widgets = getWidgets();
+        PDFWidget match = null;
+        try {
+            for (PDFWidget w : widgets) {
+                if (match == null && w.getRect().contains(pageX, pageY)) {
+                    match = w;
+                } else {
+                    w.close();
+                }
             }
-            w.close();
+            return match;
+        } catch (RuntimeException | Error e) {
+            for (PDFWidget w : widgets) {
+                if (w.isOpen()) {
+                    w.close();
+                }
+            }
+            throw e;
         }
-        return null;
     }
 
     /** Creates a new annotation by integer type constant ({@code PDFAnnotation.TYPE_*}). */

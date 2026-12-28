@@ -238,6 +238,7 @@ final class NativeBridge {
     static native long displayListDeviceFinish(long deviceHandle);
     static native long bboxDeviceNew();
     static native float[] bboxDeviceRect(long deviceHandle);
+    static native void deviceFlush(long deviceHandle);
     static native void deviceClose(long deviceHandle);
     static native void deviceFillPath(
             long deviceHandle, long pathHandle, boolean evenOdd,
@@ -327,6 +328,7 @@ final class NativeBridge {
     static native long pdfAddObject(long docHandle, long objHandle);
     static native long pdfAddStream(long docHandle, long dictHandle, byte[] data);
     static native int pdfObjectKind(long handle);
+    static native long pdfObjectAsLong(long handle);
     static native double pdfObjectAsDouble(long handle);
     static native String pdfObjectAsString(long handle);
     static native int pdfObjectSize(long handle);

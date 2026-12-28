@@ -21,15 +21,35 @@ const RAR5_SIGNATURE: &[u8] = b"Rar!\x1A\x07\x01\x00";
 /// Most links that are followed to find the content of a file.
 const MAX_LINKS: usize = 8;
 
-/// Most bytes that are unpacked from earlier files to reach a file in a solid archive.
+/// Floor for bytes unpacked from earlier files in a solid archive (16 MiB).
+const MIN_SKIPPED: u64 = 16 << 20;
+
+/// Ceiling for bytes unpacked from earlier files in a solid archive (4 GiB).
 const MAX_SKIPPED: u64 = 4 << 30;
 
 /// How far back RAR 2.0 to 4.x data can refer.
 const LEGACY_DICTIONARY: usize = 4 << 20;
 
+/// Floor for RAR dictionary retention (16 MiB) so normal archives stay readable on small limits.
+const MIN_DICTIONARY: usize = 16 << 20;
+
 /// shortcut: a solid archive with a larger dictionary fails if a file refers further back; raise
 /// this if such archives turn up.
 const MAX_DICTIONARY: u64 = 256 << 20;
+
+/// Returns the solid-archive skip budget (in bytes) scaled to the caller's `limit`.
+fn skip_budget(limit: usize) -> u64 {
+    (limit as u64)
+        .saturating_mul(16)
+        .clamp(MIN_SKIPPED, MAX_SKIPPED)
+}
+
+/// Returns the RAR dictionary memory budget (in bytes) scaled to the caller's `limit`.
+fn dictionary_budget(limit: usize) -> usize {
+    limit
+        .saturating_mul(4)
+        .clamp(MIN_DICTIONARY, MAX_DICTIONARY as usize)
+}
 
 /// A RAR archive in the format of RAR 1.5 to 4.x or of RAR 5 and later.
 ///
@@ -236,7 +256,7 @@ impl RarArchive {
             .take_session()
             .filter(|session| session.group == file.group && session.next <= position)
             .unwrap_or_else(|| Session::new(file.group, algorithm));
-        match self.skip_files(&mut session, position) {
+        match self.skip_files(&mut session, position, limit) {
             Ok(()) => {}
             Err(Failure::Unsupported(feature)) => return Err(ArchiveError::unsupported(feature)),
             Err(Failure::Damaged(reason)) => {
@@ -247,7 +267,10 @@ impl RarArchive {
 
         let most = (limit as u64).saturating_add(1);
         let size = file.unpacked.map_or(most, |size| size.min(most));
-        session.window.begin_file(file.dictionary, Purpose::Content);
+        let dict_cap = dictionary_budget(limit);
+        session
+            .window
+            .begin_file(file.dictionary.min(dict_cap), Purpose::Content);
         let result = session.unpack(algorithm, self.packed(file), size);
         let mut content = session.window.file().to_vec();
         if result.is_ok() && content.len() <= limit && self.is_needed_later(position) {
@@ -262,8 +285,14 @@ impl RarArchive {
     }
 
     /// Unpacks the files of the session's group that come before `position`.
-    fn skip_files(&self, session: &mut Session, position: usize) -> Result<(), Failure> {
-        let mut left = MAX_SKIPPED;
+    fn skip_files(
+        &self,
+        session: &mut Session,
+        position: usize,
+        limit: usize,
+    ) -> Result<(), Failure> {
+        let mut left = skip_budget(limit);
+        let dict_cap = dictionary_budget(limit);
         for file in &self.files[session.next..position] {
             let Method::Packed(algorithm) = file.method else {
                 continue;
@@ -273,9 +302,13 @@ impl RarArchive {
             }
             let size = file.unpacked.unwrap_or(left);
             if size > left {
-                return Err(Failure::Unsupported("solid RAR archive over 4 GiB"));
+                return Err(Failure::Unsupported(
+                    "solid RAR archive exceeds skip budget",
+                ));
             }
-            session.window.begin_file(file.dictionary, Purpose::History);
+            session
+                .window
+                .begin_file(file.dictionary.min(dict_cap), Purpose::History);
             session.unpack(algorithm, self.packed(file), size)?;
             left -= session.window.written().min(left);
         }
@@ -1058,5 +1091,16 @@ mod tests {
                 assert!(session.window.written() <= 1000);
             }
         }
+    }
+
+    #[test]
+    fn budgets_scale_with_caller_limit() {
+        assert_eq!(skip_budget(1024), MIN_SKIPPED);
+        assert_eq!(skip_budget(4 << 20), 64 << 20);
+        assert_eq!(skip_budget(usize::MAX), MAX_SKIPPED);
+
+        assert_eq!(dictionary_budget(1024), MIN_DICTIONARY);
+        assert_eq!(dictionary_budget(16 << 20), 64 << 20);
+        assert_eq!(dictionary_budget(usize::MAX), MAX_DICTIONARY as usize);
     }
 }

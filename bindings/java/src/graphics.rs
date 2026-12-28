@@ -40,7 +40,9 @@ use crate::convert::{
     usize_to_jint,
 };
 use crate::error::{BindingResult, JniBindingError, ThrowRuPdfException};
-use crate::handles::{HandleEntry, NativeDeviceKind, global_anti_aliasing, global_handles};
+use crate::handles::{
+    HandleEntry, NativeDeviceKind, effective_render_space, global_anti_aliasing, global_handles,
+};
 
 /// Static [`ImageSource`] backed by an already decoded [`Raster`].
 struct StaticRasterSource {
@@ -378,7 +380,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapSamples<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Returns packed ARGB_8888 `int[]` pixels for JVM `BufferedImage` or Android `Bitmap.setPixels`.
+/// Returns packed `ARGB_8888` `int[]` pixels for JVM `BufferedImage` or Android `Bitmap.setPixels`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapPixelsArgb<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -395,7 +397,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapPixelsArgb<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Writes RGBA_8888 pixel bytes directly into a Java direct `ByteBuffer` (zero-copy Android
+/// Writes `RGBA_8888` pixel bytes directly into a Java direct `ByteBuffer` (zero-copy Android
 /// `Bitmap.copyPixelsFromBuffer` bridge).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pixmapCopyRgbaToDirectBuffer<'local>(
@@ -1564,7 +1566,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pathCountSegments<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Appends a path segment (`0`=moveTo, `1`=lineTo, `2`=curveTo, `3`=close, `4`=rect, `5`=quadTo).
+/// Appends a path segment (`0`=`moveTo`, `1`=`lineTo`, `2`=`curveTo`, `3`=close, `4`=rect, `5`=`quadTo`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pathOp<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1938,14 +1940,22 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_drawDeviceNew<'local>(
         .with_env(|_env| -> BindingResult<jlong> {
             let pix_arc = global_handles().pixmap(pixmap_handle)?;
             let snapshot = pix_arc.lock().expect("pixmap lock poisoned").clone();
+            let eff_space = effective_render_space(snapshot.color_space().clone());
+            let target = if eff_space == *snapshot.color_space() {
+                snapshot
+            } else {
+                snapshot.convert(&eff_space, ColorParams::default())?
+            };
             let aa = global_anti_aliasing();
             let mut opts = RenderOptions::default();
+            opts.space = eff_space;
             opts.anti_aliasing = aa;
             opts.text_anti_aliasing = aa;
-            let raster = RasterDevice::new(snapshot, opts)?;
+            let raster = RasterDevice::new(target, opts.clone())?;
             let dev = NativeDeviceKind::Draw {
                 device: Some(raster),
                 target_pixmap: Some(pixmap_handle),
+                options: opts,
             };
             Ok(global_handles().insert(HandleEntry::Device(Arc::new(Mutex::new(dev)))))
         })
@@ -2055,6 +2065,39 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_bboxDeviceRect<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
+/// Flushes a native `Device` without closing it (for `DrawDevice`, copies rendered pixels back
+/// into its target `Pixmap` and keeps the device open for subsequent drawing calls).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_deviceFlush<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    device_handle: jlong,
+) {
+    unowned_env
+        .with_env(|_env| -> BindingResult<()> {
+            let dev_arc = global_handles().device(device_handle)?;
+            let mut guard = dev_arc.lock().expect("device lock poisoned");
+            if let NativeDeviceKind::Draw {
+                device,
+                target_pixmap,
+                options,
+            } = &mut *guard
+                && let Some(mut raster) = device.take()
+            {
+                raster.finish()?;
+                let pixmap = raster.into_pixmap();
+                if let Some(pix_h) = *target_pixmap
+                    && let Ok(pix_arc) = global_handles().pixmap(pix_h)
+                {
+                    *pix_arc.lock().expect("pixmap lock poisoned") = pixmap.clone();
+                }
+                *device = Some(RasterDevice::new(pixmap, options.clone())?);
+            }
+            Ok(())
+        })
+        .resolve::<ThrowRuPdfException>();
+}
+
 /// Closes a native `Device` (flushing any `DrawDevice` pixels back into its target `Pixmap`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_deviceClose<'local>(
@@ -2070,6 +2113,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_deviceClose<'local>(
                 NativeDeviceKind::Draw {
                     device,
                     target_pixmap,
+                    ..
                 } => {
                     if let Some(mut raster) = device.take() {
                         raster.finish()?;
@@ -2308,7 +2352,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_deviceFillShade<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Sends clip/group/layer scope control events (`0`=popClip, `1`=beginGroup, `2`=endGroup, `3`=endMask, `4`=endTile, `5`=endLayer).
+/// Sends clip/group/layer scope control events (`0`=`popClip`, `1`=`beginGroup`, `2`=`endGroup`, `3`=`endMask`, `4`=`endTile`, `5`=`endLayer`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_deviceScopeOp<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -2808,16 +2852,25 @@ fn image_from_image_data(data: &ImageData) -> BindingResult<Image> {
             packed.extend_from_slice(row);
         }
     }
+    let (bits_per_component, samples) = if data.bits_per_component == 16 {
+        let samples16: Vec<u16> = packed
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        (16_u8, RasterSamples::Sixteen(samples16))
+    } else {
+        (8_u8, RasterSamples::Eight(packed))
+    };
     let raster = Arc::new(Raster {
         width: data.width,
         height: data.height,
         components,
         has_alpha,
-        samples: RasterSamples::Eight(packed),
+        samples,
     });
     Ok(Image::new(
         (data.width, data.height),
-        8,
+        bits_per_component,
         ImageKind::Color(space),
         Arc::new(StaticRasterSource { raster }),
     ))

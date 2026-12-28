@@ -18,12 +18,14 @@ use rupdf_pdf::protect::{
     parse_trust_list_xml, sign_document, verify,
 };
 use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, replace_file, save, write as write_pdf};
-use rupdf_pdf::syntax::{Dict, Edit, File, Object, OpenOptions, Stream};
+use rupdf_pdf::syntax::{
+    Dict, Edit, File, MacLocation, Object, OpenOptions, Stream, embed_pdf_mac, verify_pdf_mac,
+};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::RunIo;
+use crate::output_fmt::{RunIo, hex_lower};
 
 /// Maximum response body accepted from an HTTP(S) TSA, OCSP responder, CRL, or AIA endpoint.
 const MAX_HTTP_RESPONSE_BYTES: u64 = 4 << 20;
@@ -59,6 +61,10 @@ const SIGN_LONG: &[LongFlag] = &[
     LongFlag::value("ocsp"),
     LongFlag::value("extra-cert"),
     LongFlag::switch("rewrite"),
+    LongFlag::switch("mac-embed"),
+    LongFlag::switch("mac-verify"),
+    LongFlag::value("mac-key"),
+    LongFlag::value("mac-location"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
@@ -525,6 +531,96 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .map(str::to_owned);
 
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
+
+    if parsed.has_long("mac-embed") || parsed.has_long("mac-verify") {
+        if parsed.has_long("mac-embed") && parsed.has_long("mac-verify") {
+            return Err(CliError::usage(
+                "cannot specify both --mac-embed and --mac-verify",
+            ));
+        }
+        let mac_key = load_mac_key(parsed.long_value("mac-key"))?;
+        if parsed.has_long("mac-embed") {
+            let location = match parsed
+                .long_value("mac-location")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("encrypt" | "encrypt-dict") => MacLocation::EncryptDict,
+                Some("catalog" | "root") => MacLocation::Catalog,
+                None => {
+                    let probe = File::open(
+                        Arc::clone(&raw),
+                        &OpenOptions {
+                            password: doc_password,
+                            ..OpenOptions::default()
+                        },
+                    )?;
+                    if probe.trailer().get("Encrypt").is_some() {
+                        MacLocation::EncryptDict
+                    } else {
+                        MacLocation::Catalog
+                    }
+                }
+                Some(other) => {
+                    return Err(CliError::usage(format!(
+                        "invalid --mac-location {other:?}; expected encrypt or catalog"
+                    )));
+                }
+            };
+            let (updated_bytes, info) = embed_pdf_mac(&raw, &mac_key, location)?;
+            let output_path = parsed.value('o').unwrap_or("out.pdf");
+            replace_file(Path::new(output_path), &updated_bytes)?;
+            let mac_hex = hex_lower(&info.embedded_mac);
+            if json_mode {
+                io.write_json(&json!({
+                    "command": "sign",
+                    "mode": "mac-embed",
+                    "input": input_path,
+                    "output": output_path,
+                    "location": format!("{:?}", info.location),
+                    "mac": mac_hex,
+                    "valid": info.valid,
+                    "bytes": updated_bytes.len(),
+                }))?;
+            } else {
+                writeln!(
+                    io.stdout,
+                    "Embedded ISO/TS 32004 /MAC ({:?}) -> {output_path}: {mac_hex}",
+                    info.location
+                )?;
+            }
+            return Ok(());
+        }
+
+        let info = verify_pdf_mac(&raw, &mac_key)?;
+        let embedded_hex = hex_lower(&info.embedded_mac);
+        let computed_hex = hex_lower(&info.computed_mac);
+        if json_mode {
+            io.write_json(&json!({
+                "command": "sign",
+                "mode": "mac-verify",
+                "input": input_path,
+                "location": format!("{:?}", info.location),
+                "embedded_mac": embedded_hex,
+                "computed_mac": computed_hex,
+                "valid": info.valid,
+            }))?;
+        } else {
+            writeln!(
+                io.stdout,
+                "ISO/TS 32004 /MAC ({:?}): {}",
+                info.location,
+                if info.valid { "VALID" } else { "INVALID" }
+            )?;
+        }
+        if !info.valid {
+            return Err(CliError::check_failed(
+                "ISO/TS 32004 /MAC integrity verification failed",
+            ));
+        }
+        return Ok(());
+    }
+
     let file = File::open(
         raw,
         &OpenOptions {
@@ -1079,41 +1175,45 @@ fn parse_signature_algorithm(raw: Option<&str>) -> CliResult<SignatureAlgorithm>
 fn load_ed25519_seed(raw: Option<&str>) -> CliResult<[u8; 32]> {
     let Some(spec) = raw else {
         let mut seed = [0_u8; 32];
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0_u128, |d| d.as_nanos());
-        let pid = u64::from(std::process::id());
-        let mut input = Vec::with_capacity(24);
-        input.extend_from_slice(&nanos.to_le_bytes());
-        input.extend_from_slice(&pid.to_le_bytes());
-        let digest = rupdf_codec::crypto::sha256(&input);
-        seed.copy_from_slice(&digest);
+        rupdf_codec::crypto::random_bytes(&mut seed).map_err(|err| {
+            CliError::runtime(format!("failed to generate random Ed25519 seed: {err}"))
+        })?;
         return Ok(seed);
     };
+    parse_32_byte_key_or_hex(spec, "--ed25519-seed")
+}
+
+fn load_mac_key(raw: Option<&str>) -> CliResult<[u8; 32]> {
+    let spec = raw.ok_or_else(|| {
+        CliError::usage(
+            "--mac-embed / --mac-verify requires --mac-key <64-hex-chars|32-byte-key-file>",
+        )
+    })?;
+    parse_32_byte_key_or_hex(spec, "--mac-key")
+}
+
+fn parse_32_byte_key_or_hex(spec: &str, flag: &str) -> CliResult<[u8; 32]> {
     let trimmed = spec.trim();
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let mut seed = [0_u8; 32];
+        let mut key = [0_u8; 32];
         for (idx, pair) in trimmed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let s = str::from_utf8(pair)
-                .map_err(|_| CliError::usage("invalid hex in --ed25519-seed"))?;
-            seed[idx] = u8::from_str_radix(s, 16)
-                .map_err(|_| CliError::usage("invalid hex in --ed25519-seed"))?;
+                .map_err(|_| CliError::usage(format!("invalid hex in {flag}")))?;
+            key[idx] = u8::from_str_radix(s, 16)
+                .map_err(|_| CliError::usage(format!("invalid hex in {flag}")))?;
         }
-        return Ok(seed);
+        return Ok(key);
     }
-    let bytes = fs::read(trimmed).map_err(|err| {
-        CliError::runtime(format!(
-            "cannot read --ed25519-seed file {trimmed:?}: {err}"
-        ))
-    })?;
+    let bytes = fs::read(trimmed)
+        .map_err(|err| CliError::runtime(format!("cannot read {flag} file {trimmed:?}: {err}")))?;
     if bytes.len() == 32 {
-        let mut seed = [0_u8; 32];
-        seed.copy_from_slice(&bytes);
-        return Ok(seed);
+        let mut key = [0_u8; 32];
+        key.copy_from_slice(&bytes);
+        return Ok(key);
     }
-    Err(CliError::usage(
-        "--ed25519-seed must be 64 hex characters or a path to a 32-byte raw seed file",
-    ))
+    Err(CliError::usage(format!(
+        "{flag} must be 64 hex characters or a path to a 32-byte raw key file"
+    )))
 }
 
 /// Ensures caller-supplied offline `--crl` and `--ocsp-response` streams are recorded in `/DSS`
@@ -1340,6 +1440,10 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --crl <file>            Embed or verify against offline DER/PEM CRL file\n\
            --ocsp-response <file>  Embed or verify against offline DER OCSP response file\n\
            --extra-cert <file>     Extra intermediate DER/PEM certificate(s) for /DSS\n\
+           --mac-embed             Embed an ISO/TS 32004 /MAC integrity code (requires --mac-key)\n\
+           --mac-verify            Verify an embedded ISO/TS 32004 /MAC code (requires --mac-key, exit 3 on mismatch)\n\
+           --mac-key <hex|file>    32-byte key (64 hex chars or 32-byte file) for --mac-embed / --mac-verify\n\
+           --mac-location <loc>    Where to embed /MAC: encrypt or catalog (default: encrypt if encrypted, else catalog)\n\
            --json                  Emit JSON verification or signing report",
         io.program
     )?;

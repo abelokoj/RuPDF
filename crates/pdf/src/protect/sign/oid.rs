@@ -83,6 +83,7 @@ pub(super) const REVOCATION_LISTS: &[u8] = &[0x55, 0x1D, 0x1F];
 pub(super) const CERTIFICATE_POLICIES: &[u8] = &[0x55, 0x1D, 0x20];
 pub(super) const AUTHORITY_KEY_ID: &[u8] = &[0x55, 0x1D, 0x23];
 pub(super) const EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x25];
+pub(super) const USE_ANY: &[u8] = &[0x55, 0x1D, 0x25, 0x00];
 
 /// Object identifiers below 1.3.6.1.5.5.7, the arc of PKIX.
 macro_rules! pkix {
@@ -92,8 +93,23 @@ macro_rules! pkix {
 }
 
 pub(super) const AUTHORITY_ACCESS: &[u8] = pkix!(0x01, 0x01);
+#[cfg(test)]
+pub(super) const USE_SERVER_AUTH: &[u8] = pkix!(0x03, 0x01);
+#[cfg(test)]
+pub(super) const USE_CODE_SIGNING: &[u8] = pkix!(0x03, 0x03);
+pub(super) const USE_EMAIL_PROTECTION: &[u8] = pkix!(0x03, 0x04);
 pub(super) const USE_TIMESTAMPING: &[u8] = pkix!(0x03, 0x08);
 pub(super) const USE_OCSP: &[u8] = pkix!(0x03, 0x09);
+/// `id-kp-documentSigning` (RFC 9336), 1.3.6.1.5.5.7.3.36.
+pub(super) const USE_DOCUMENT_SIGNING: &[u8] = pkix!(0x03, 0x24);
+/// Microsoft document signing EKU, 1.3.6.1.4.1.311.10.3.12.
+pub(super) const USE_MS_DOCUMENT_SIGNING: &[u8] =
+    &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0A, 0x03, 0x0C];
+/// Traditional PDF document signing EKU, 1.2.840.113583.1.1.5.
+pub(super) const USE_PDF_DOCUMENT_SIGNING: &[u8] =
+    &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x2F, 0x01, 0x01, 0x05];
 pub(super) const OCSP: &[u8] = pkix!(0x30, 0x01);
 pub(super) const OCSP_BASIC: &[u8] = pkix!(0x30, 0x01, 0x01);
+/// `id-pkix-ocsp-nocheck` (RFC 6960), 1.3.6.1.5.5.7.48.1.5.
+pub(super) const OCSP_NOCHECK: &[u8] = pkix!(0x30, 0x01, 0x05);
 pub(super) const ISSUER_CERTIFICATE: &[u8] = pkix!(0x30, 0x02);

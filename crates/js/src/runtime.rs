@@ -7,12 +7,12 @@ use boa_engine::Context;
 use boa_engine::module::IdleModuleLoader;
 use rupdf_core::{CancelToken, Limits};
 
-use crate::acrobat;
 use crate::builtins;
 use crate::class::Class;
 use crate::error::ScriptError;
 use crate::host::ScriptHost;
 use crate::meter::{Hooks, State};
+use crate::pdf_forms;
 use crate::scope::{self, MAX_STACK, Scope};
 use crate::value::{Object, Value};
 
@@ -144,7 +144,7 @@ impl Runtime {
 
     /// Puts a host value behind the global object.
     ///
-    /// Its methods and properties become global, both as `this.name` and as `name`. Acrobat
+    /// Its methods and properties become global, both as `this.name` and as `name`. PDF form
     /// scripts see their document this way.
     ///
     /// # Errors
@@ -167,8 +167,7 @@ impl Runtime {
         Ok(value)
     }
 
-    /// Adds Acrobat's `util`, `color`, `console`, and `app` objects and the `AF` functions of its
-    /// forms.
+    /// Adds PDF form `util`, `color`, `console`, and `app` objects and the `AF` functions.
     ///
     /// The `AF` functions work on a global object named `event`, which the caller sets before each
     /// call. The design note lists the properties they use.
@@ -176,7 +175,7 @@ impl Runtime {
     /// # Errors
     ///
     /// Fails if the limits are too small for these objects.
-    pub fn install_acrobat(&mut self) -> Result<(), ScriptError> {
-        self.enter(acrobat::install)
+    pub fn install_pdf_form_api(&mut self) -> Result<(), ScriptError> {
+        self.enter(pdf_forms::install)
     }
 }

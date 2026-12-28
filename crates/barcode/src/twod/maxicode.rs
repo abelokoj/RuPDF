@@ -1151,7 +1151,11 @@ pub(crate) fn decode_maxicode_grid(
             let (sec_raw, mut sec_text, eci) = decode_message_codewords(&datawords, 10, 84)?;
             let carrier_insert = format!("{postcode}\x1D{country}\x1D{service}\x1D");
             let mut full_raw = Vec::with_capacity(sec_raw.len() + carrier_insert.len());
-            if sec_text.starts_with("[)>\x1E01\x1D") && sec_text.len() >= 9 {
+            if sec_text.starts_with("[)>\x1E01\x1D")
+                && sec_text.len() >= 9
+                && sec_text.as_bytes()[7].is_ascii_digit()
+                && sec_text.as_bytes()[8].is_ascii_digit()
+            {
                 sec_text.insert_str(9, &carrier_insert);
                 full_raw.extend_from_slice(&sec_raw[..9.min(sec_raw.len())]);
                 full_raw.extend_from_slice(carrier_insert.as_bytes());
@@ -1417,6 +1421,7 @@ pub(crate) fn detect_and_decode(
     for (cx, cy, radius) in find_bullseye_candidates(matrix) {
         options.cancel.check()?;
         // Try standard ISO/IEC 16023 bullseye-to-symbol ratios (outer_r ~ 4.28..4.50 modules).
+        let mut found_here = false;
         for r_mod in [4.28_f32, 4.40, 4.15, 4.52] {
             let s = radius / r_mod;
             let sym_w = 30.0 * s;
@@ -1446,18 +1451,19 @@ pub(crate) fn detect_and_decode(
                             if results.len() >= options.max_results {
                                 return Ok(results);
                             }
+                            found_here = true;
                             break;
                         }
                     }
-                    if !results.is_empty() {
+                    if found_here {
                         break;
                     }
                 }
-                if !results.is_empty() {
+                if found_here {
                     break;
                 }
             }
-            if !results.is_empty() {
+            if found_here {
                 break;
             }
         }
@@ -1538,5 +1544,32 @@ mod tests {
         let got_bin =
             decode_pixmap(&sym_bin.to_pixmap(5).expect("pm"), &dec).expect("decode binary");
         assert_eq!(got_bin[0].raw_bytes, latin1);
+    }
+
+    #[test]
+    fn maxicode_mode3_non_ascii_secondary_header_does_not_panic() {
+        // Secondary message starts with `[)>\x1E01\x1D0\xE9TAIL`: in UTF-8, byte 8 is 0xC3 and
+        // byte 9 is 0xA9 (mid-codepoint), so unguarded `insert_str(9, ...)` would panic.
+        let payload = b"AB12CD\x1D826\x1D002\x1D[)>\x1E01\x1D0\xE9TAIL";
+        let sym = encode_bytes(
+            BarcodeFormat::MaxiCode,
+            payload,
+            &EncodeOptions {
+                maxicode_mode: MaxiCodeMode::Mode3,
+                ..EncodeOptions::default()
+            },
+        )
+        .expect("encode Mode 3 with non-ASCII secondary header");
+        let dec = DecodeOptions {
+            formats: vec![BarcodeFormat::MaxiCode],
+            ..DecodeOptions::default()
+        };
+        let got = decode_pixmap(&sym.to_pixmap(5).expect("pm"), &dec)
+            .expect("decode Mode 3 without panic");
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            got[0].text,
+            "AB12CD\x1D826\x1D002\x1D[)>\x1E01\x1D0\u{e9}TAIL"
+        );
     }
 }

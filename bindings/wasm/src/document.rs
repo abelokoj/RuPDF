@@ -14,10 +14,12 @@ use rupdf_core::archive::{Archive as CoreArchive, MemoryArchive, open as open_co
 use rupdf_core::{CancelToken, DocumentFormat, Limits, Matrix, Rect};
 use rupdf_display::{
     Destination, DestinationView, DisplayList as CoreDisplayList, LinkTarget, OutlineItem,
-    PageParts, PagedDocument, ReplayOptions,
+    PageOptions, PageParts, PagedDocument, ReplayOptions,
 };
+use rupdf_pdf::PdfDocument;
 use rupdf_pdf::protect::{named_destinations, read_metadata, set_metadata, set_outline};
-use rupdf_pdf::syntax::Available;
+use rupdf_pdf::resource::LoaderOptions;
+use rupdf_pdf::syntax::{Available, Edit, Object as PdfObject};
 use rupdf_render::{AlphaChannel, Background, Depth};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -731,10 +733,53 @@ impl Page {
         replay_list_to_device(&list, device, matrix_from_slice(matrix)).map_err(to_js_error)
     }
 
-    /// Runs interactive form widgets on this page into `device`.
+    /// Runs only interactive form widget annotations (`/Subtype /Widget`) on this page into `device`.
     #[wasm_bindgen(js_name = runPageWidgets)]
     pub fn run_page_widgets(&self, device: &Device, matrix: &[f32]) -> Result<(), JsError> {
-        self.run_page_annots(device, matrix)
+        let page_index = self.inner.index();
+        let pdf_file = {
+            let guard = self.state.lock().expect("document lock poisoned");
+            guard.document.pdf_file().cloned()
+        };
+        let Some(file) = pdf_file else {
+            return Ok(());
+        };
+        let page_obj = file.page(page_index).map_err(|e| to_js_error(e.into()))?;
+        let widget_entries: Vec<PdfObject> =
+            if let Some(annots) = file.get(page_obj.dict(), "Annots").as_array() {
+                annots
+                    .iter()
+                    .filter(|item| {
+                        file.resolve(item)
+                            .as_dict()
+                            .and_then(|d| file.get(d, "Subtype").as_name().map(|n| n == "Widget"))
+                            .unwrap_or(false)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        if widget_entries.is_empty() {
+            return Ok(());
+        }
+        let isolated_file = if let Some(page_id) = page_obj.id() {
+            let mut edit = Edit::new(&file);
+            edit.update_dict(page_id, |dict| {
+                dict.set("Annots", widget_entries);
+            })
+            .map_err(|e| to_js_error(e.into()))?;
+            edit.commit()
+        } else {
+            file
+        };
+        let pdf_doc = PdfDocument::new(isolated_file, LoaderOptions::default());
+        let mut opts = PageOptions::default();
+        opts.parts = PageParts::Annotations;
+        let list = pdf_doc
+            .display_list(page_index, &opts)
+            .map_err(|e| to_js_error(WasmError::InvalidArgument(e.to_string())))?;
+        replay_list_to_device(&list, device, matrix_from_slice(matrix)).map_err(to_js_error)
     }
 
     /// Returns the `[a, b, c, d, e, f]` transform from PDF user space to page space (identity for

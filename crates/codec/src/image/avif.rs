@@ -16,6 +16,8 @@ const MAX_BOX_DEPTH: usize = 16;
 const MAX_BOXES: usize = 4_096;
 /// Maximum item count in `iinf` / `iloc` / `ipma`.
 const MAX_ITEMS: usize = 16_384;
+/// Maximum cumulative extents across all items in `iloc`.
+const MAX_TOTAL_EXTENTS: usize = 65_536;
 /// Maximum `OBU` units parsed from a single `AV1` payload.
 const MAX_OBUS: usize = 256;
 
@@ -671,9 +673,12 @@ fn parse_iloc(payload: &[u8], state: &mut MetaState<'_>) -> Result<(), CodecErro
         at += 4;
         usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(usize::MAX)
     };
-    if item_count > MAX_ITEMS {
+    if state.locations.len().saturating_add(item_count) > MAX_ITEMS {
         return Err(CodecError::LimitExceeded);
     }
+
+    let mut total_extents: usize = state.locations.iter().map(|loc| loc.extents.len()).sum();
+    let extent_bytes = index_size + offset_size + length_size;
 
     for _ in 0..item_count {
         let item_id = if version < 2 {
@@ -705,9 +710,26 @@ fn parse_iloc(payload: &[u8], state: &mut MetaState<'_>) -> Result<(), CodecErro
         let Some(extent_count) = read_be_uint(payload, &mut at, 2) else {
             break;
         };
-        let extent_count = (extent_count as usize).min(MAX_ITEMS);
-        let mut extents = Vec::with_capacity(extent_count);
+        let extent_count = extent_count as usize;
+        if extent_count > 0 && offset_size == 0 && length_size == 0 {
+            return Err(CodecError::Corrupt(
+                "AVIF iloc has extents with zero offset and length sizes",
+            ));
+        }
+        if total_extents.saturating_add(extent_count) > MAX_TOTAL_EXTENTS {
+            return Err(CodecError::LimitExceeded);
+        }
+        let remaining = payload.len().saturating_sub(at);
+        let max_possible = if extent_bytes > 0 {
+            remaining / extent_bytes
+        } else {
+            0
+        };
+        let mut extents = Vec::with_capacity(extent_count.min(max_possible).min(64));
         for _ in 0..extent_count {
+            if total_extents >= MAX_TOTAL_EXTENTS {
+                return Err(CodecError::LimitExceeded);
+            }
             if (version == 1 || version == 2)
                 && index_size > 0
                 && read_be_uint(payload, &mut at, index_size).is_none()
@@ -721,6 +743,7 @@ fn parse_iloc(payload: &[u8], state: &mut MetaState<'_>) -> Result<(), CodecErro
                 break;
             };
             extents.push((ext_offset, ext_len));
+            total_extents += 1;
         }
         state.locations.push(ItemLocation {
             item_id,
@@ -1652,5 +1675,52 @@ mod tests {
             let _ = info(&avif[..len]);
             let _ = decode(&avif[..len], &DecodeOptions::default());
         }
+    }
+
+    #[test]
+    fn rejects_zero_size_iloc_extent_bomb_and_cumulative_extent_overflow() {
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(b"avif");
+        ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"mif1avif");
+        let ftyp = make_box(b"ftyp", &ftyp_body);
+
+        // Zero-size iloc bomb: offset_size=0, length_size=0, base_offset_size=0,
+        // 16_384 items each claiming 16_384 extents.
+        let mut bomb_iloc = Vec::new();
+        bomb_iloc.push(0x00); // offset_size=0, length_size=0
+        bomb_iloc.push(0x00); // base_offset_size=0, index_size=0
+        bomb_iloc.extend_from_slice(&(MAX_ITEMS as u16).to_be_bytes());
+        for id in 1..=(MAX_ITEMS as u16) {
+            bomb_iloc.extend_from_slice(&id.to_be_bytes());
+            bomb_iloc.extend_from_slice(&0_u16.to_be_bytes()); // data_reference_index
+            bomb_iloc.extend_from_slice(&(MAX_ITEMS as u16).to_be_bytes()); // extent_count
+        }
+        let meta = make_full_box(b"meta", 0, 0, &make_full_box(b"iloc", 0, 0, &bomb_iloc));
+        let mut file = ftyp.clone();
+        file.extend(meta);
+        let err = parse_avif_metadata(&file).expect_err("zero-size iloc bomb must fail cleanly");
+        assert!(matches!(err, CodecError::Corrupt(_)));
+
+        // Non-zero extent sizes exceeding cumulative MAX_TOTAL_EXTENTS across items.
+        let mut many_iloc = Vec::new();
+        many_iloc.push(0x10); // offset_size=1, length_size=0
+        many_iloc.push(0x00); // base_offset_size=0, index_size=0
+        many_iloc.extend_from_slice(&2_u16.to_be_bytes()); // item_count = 2
+        // Item 1: 40_000 valid 1-byte offset extents.
+        many_iloc.extend_from_slice(&1_u16.to_be_bytes());
+        many_iloc.extend_from_slice(&0_u16.to_be_bytes());
+        many_iloc.extend_from_slice(&40_000_u16.to_be_bytes());
+        many_iloc.resize(many_iloc.len() + 40_000, 0);
+        // Item 2: 30_000 more extents -> 70_000 > MAX_TOTAL_EXTENTS (65_536).
+        many_iloc.extend_from_slice(&2_u16.to_be_bytes());
+        many_iloc.extend_from_slice(&0_u16.to_be_bytes());
+        many_iloc.extend_from_slice(&30_000_u16.to_be_bytes());
+        let meta = make_full_box(b"meta", 0, 0, &make_full_box(b"iloc", 0, 0, &many_iloc));
+        let mut file = ftyp;
+        file.extend(meta);
+        let err =
+            parse_avif_metadata(&file).expect_err("cumulative extent overflow must fail cleanly");
+        assert_eq!(err, CodecError::LimitExceeded);
     }
 }

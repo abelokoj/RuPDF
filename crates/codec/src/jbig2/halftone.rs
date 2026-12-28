@@ -109,8 +109,16 @@ pub(super) fn decode_halftone(
 
     let mut skip = None;
     if params.skips_hidden {
-        let mut hidden = budget.bitmap(columns, rows)?;
-        let mut line = vec![0; columns as usize];
+        let line_bytes = usize::try_from(columns).map_err(|_| CodecError::LimitExceeded)?;
+        budget.use_memory(line_bytes)?;
+        let mut hidden = match budget.bitmap(columns, rows) {
+            Ok(hidden) => hidden,
+            Err(err) => {
+                budget.release_memory(line_bytes);
+                return Err(err);
+            }
+        };
+        let mut line = vec![0; line_bytes];
         for row in 0..rows {
             for (column, pixel) in (0..).zip(&mut line) {
                 let (x, y) = params.position(column, row);
@@ -122,6 +130,8 @@ pub(super) fn decode_halftone(
             }
             hidden.pack(row, &line);
         }
+        drop(line);
+        budget.release_memory(line_bytes);
         skip = Some(hidden);
     }
 
@@ -184,4 +194,29 @@ pub(super) fn decode_halftone(
         budget.release(bitmap);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_halftone_columns_respect_budget_without_oom() {
+        let mut budget = Budget::new(512 * 1024 * 1024);
+        let pattern = budget.bitmap(1, 1).expect("pattern bitmap");
+        let mut region = budget.bitmap(1, 1).expect("region bitmap");
+        let params = HalftoneParams {
+            coding: Coding::Arithmetic(0),
+            skips_hidden: true,
+            operator: Operator::Or,
+            columns: 500_000_000,
+            rows: 1,
+            origin: (0, 0),
+            step: (256, 0),
+        };
+        assert_eq!(
+            decode_halftone(&[], &params, &[pattern], &mut region, &mut budget),
+            Err(CodecError::LimitExceeded)
+        );
+    }
 }

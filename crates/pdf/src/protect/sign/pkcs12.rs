@@ -183,7 +183,17 @@ fn check_mac(mac: &Element<'_>, data: &[u8], password: &[u8]) -> Result<bool, Pr
     let Some(digest) = DigestAlgorithm::read(&algorithm) else {
         return Ok(true);
     };
-    let key = derive(digest, password, &salt, Purpose::Mac, rounds, wanted.len());
+    if wanted.len() != digest.output_len() {
+        return Ok(false);
+    }
+    let key = derive(
+        digest,
+        password,
+        &salt,
+        Purpose::Mac,
+        rounds,
+        digest.output_len(),
+    );
     Ok(match digest {
         DigestAlgorithm::Sha1 => verify::<Hmac<Sha1>>(&key, data, &wanted),
         DigestAlgorithm::Sha256 => verify::<Hmac<Sha256>>(&key, data, &wanted),
@@ -534,5 +544,23 @@ mod tests {
             rc2_decrypt_block(&k128, [0x22, 0x69, 0x55, 0x2A, 0xB0, 0xF8, 0x5C, 0xA6]),
             [0; 8]
         );
+    }
+
+    #[test]
+    fn check_mac_rejects_wrong_digest_length_without_kdf_dos() {
+        let oversized_mac = vec![0xAA_u8; 65_536];
+        let digest_info = asn1::sequence([
+            DigestAlgorithm::Sha256.identifier(),
+            asn1::octets(&oversized_mac),
+        ]);
+        // Max allowed rounds (10_000_000): would hang for minutes if derive() ran on 64 KiB.
+        let rounds_bytes = MAX_ROUNDS.to_be_bytes();
+        let mac_data = asn1::sequence([
+            digest_info,
+            asn1::octets(b"12345678"),
+            asn1::integer(&rounds_bytes),
+        ]);
+        let elem = Element::parse(&mac_data).expect("parses MacData");
+        assert!(!check_mac(&elem, b"safe-contents", b"pw\0").expect("runs"));
     }
 }

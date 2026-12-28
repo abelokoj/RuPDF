@@ -3,16 +3,20 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rupdf::codec::encode_flate;
 use rupdf::{Document, RenderConfig};
 use rupdf_color::ColorSpace;
 use rupdf_core::{CancelToken, Matrix};
 use rupdf_display::{PageParts, Usage};
+use rupdf_pdf::syntax::write::{WriteOptions, write as write_pdf};
+use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, Object, Stream};
 use rupdf_render::{AlphaChannel, Background, Depth, Pixmap, Samples};
 
 use crate::error::ViewerError;
@@ -32,6 +36,15 @@ const PWG_SYNC_WORD: &[u8; 4] = b"RaS2";
 
 /// Size in bytes of one PWG Raster v2 page header (`PageHeader2`, PWG 5102.4 section 4.3).
 const PWG_PAGE_HEADER_BYTES: usize = 1796;
+
+/// Maximum identical consecutive scanlines represented by one PWG line-repeat count byte.
+const PWG_MAX_REPEAT_ROWS: usize = 256;
+
+/// Maximum pixels represented by one PWG `PackBits` packet count byte.
+const PWG_MAX_PACK_PIXELS: usize = 128;
+
+/// Process-wide monotonic sequence number ensuring unique exclusive temporary spool filenames.
+static SPOOL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Subset of document pages to include in a print job.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -288,8 +301,8 @@ pub struct PrintPageRaster {
 }
 
 impl PrintPageRaster {
-    /// Encodes this page into a PWG Raster v2 page header (1796 bytes) followed by `PackBits`-free
-    /// uncompressed 24-bit `sRGB` scanline packets suitable for streaming to `CUPS` / IPP
+    /// Encodes this page into a PWG Raster v2 page header (1796 bytes) followed by PWG 5102.4
+    /// `PackBits`-compressed 24-bit `sRGB` scanlines suitable for streaming to `CUPS` / IPP
     /// Everywhere printers.
     #[must_use]
     pub fn encode_pwg_page(&self, duplex: PrintDuplex) -> Vec<u8> {
@@ -305,6 +318,17 @@ impl PrintPageRaster {
         let dpi_u32 = self.dpi.round().clamp(72.0, 2400.0) as u32;
         header[276..280].copy_from_slice(&dpi_u32.to_be_bytes());
         header[280..284].copy_from_slice(&dpi_u32.to_be_bytes());
+        // NumCopies = 1 (impressions are already expanded in the spool stream).
+        header[340..344].copy_from_slice(&1_u32.to_be_bytes());
+        // PageSize X/Y in PDF points at offsets 352..360.
+        let page_size_x = ((f64::from(self.width) * 72.0) / f64::from(dpi_u32))
+            .round()
+            .max(1.0) as u32;
+        let page_size_y = ((f64::from(self.height) * 72.0) / f64::from(dpi_u32))
+            .round()
+            .max(1.0) as u32;
+        header[352..356].copy_from_slice(&page_size_x.to_be_bytes());
+        header[356..360].copy_from_slice(&page_size_y.to_be_bytes());
         // Width / Height / BitsPerColor / BitsPerPixel / BytesPerLine / ColorOrder / ColorSpace.
         let bpl = self.width.saturating_mul(3);
         header[372..376].copy_from_slice(&self.width.to_be_bytes());
@@ -315,19 +339,225 @@ impl PrintPageRaster {
         header[396..400].copy_from_slice(&0_u32.to_be_bytes()); // Chunky RGB
         header[400..404].copy_from_slice(&19_u32.to_be_bytes()); // PWG sRGB = 19
         header[420..424].copy_from_slice(&3_u32.to_be_bytes()); // NumColors = 3
+        // PWG 5102.4 CrossFeedTransform / FeedTransform = +1 (no back-side mirroring).
+        header[456..460].copy_from_slice(&1_u32.to_be_bytes());
+        header[460..464].copy_from_slice(&1_u32.to_be_bytes());
+        // ImageBoxRight / ImageBoxBottom covering the full page, AlternatePrimary = white.
+        header[472..476].copy_from_slice(&self.width.to_be_bytes());
+        header[476..480].copy_from_slice(&self.height.to_be_bytes());
+        header[480..484].copy_from_slice(&0x00ff_ffff_u32.to_be_bytes());
 
-        let mut out = Vec::with_capacity(
-            PWG_PAGE_HEADER_BYTES + (self.width as usize) * (self.height as usize) * 3,
-        );
+        let mut out = Vec::with_capacity(PWG_PAGE_HEADER_BYTES + (self.width as usize) * 4);
         out.extend_from_slice(&header);
-        // Emit RGB24 rows (stripping alpha channel).
-        for px in self.pixels_rgba8.as_chunks::<4>().0 {
-            out.push(px[0]);
-            out.push(px[1]);
-            out.push(px[2]);
-        }
+        pwg_packbits_encode_rgb24(
+            self.width as usize,
+            self.height as usize,
+            &self.pixels_rgba8,
+            &mut out,
+        );
         out
     }
+}
+
+fn flush_pwg_packbits_row(row_rgb: &[u8], repeat_count: usize, out: &mut Vec<u8>) {
+    if repeat_count == 0 || row_rgb.is_empty() {
+        return;
+    }
+    out.push((repeat_count - 1) as u8);
+    let (pixels, _) = row_rgb.as_chunks::<3>();
+    let mut rest = pixels;
+    while let [first, after @ ..] = rest {
+        let equal = 1 + after
+            .iter()
+            .take(PWG_MAX_PACK_PIXELS - 1)
+            .take_while(|px| *px == first)
+            .count();
+        let mixed = rest
+            .windows(2)
+            .position(|pair| pair[0] == pair[1])
+            .unwrap_or(rest.len())
+            .min(PWG_MAX_PACK_PIXELS);
+        let used = if equal > 1 || mixed < 2 {
+            out.push((equal - 1) as u8);
+            out.extend_from_slice(first);
+            equal
+        } else {
+            out.push((257 - mixed) as u8);
+            for px in &rest[..mixed] {
+                out.extend_from_slice(px);
+            }
+            mixed
+        };
+        rest = &rest[used..];
+    }
+}
+
+fn pwg_packbits_encode_rgb24(width: usize, height: usize, pixels_rgba8: &[u8], out: &mut Vec<u8>) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let row_rgb_len = width.saturating_mul(3);
+    let row_rgba_len = width.saturating_mul(4);
+    let mut prev_row: Vec<u8> = Vec::with_capacity(row_rgb_len);
+    let mut cur_row: Vec<u8> = Vec::with_capacity(row_rgb_len);
+    let mut repeat_count: usize = 0;
+
+    for row_idx in 0..height {
+        cur_row.clear();
+        let src_start = row_idx.saturating_mul(row_rgba_len);
+        let src_end = src_start.saturating_add(row_rgba_len);
+        if let Some(src_row) = pixels_rgba8.get(src_start..src_end) {
+            for px in src_row.as_chunks::<4>().0 {
+                cur_row.push(px[0]);
+                cur_row.push(px[1]);
+                cur_row.push(px[2]);
+            }
+        } else {
+            cur_row.resize(row_rgb_len, 255);
+        }
+
+        if repeat_count > 0 && repeat_count < PWG_MAX_REPEAT_ROWS && prev_row == cur_row {
+            repeat_count += 1;
+        } else {
+            flush_pwg_packbits_row(&prev_row, repeat_count, out);
+            std::mem::swap(&mut prev_row, &mut cur_row);
+            repeat_count = 1;
+        }
+    }
+    flush_pwg_packbits_row(&prev_row, repeat_count, out);
+}
+
+/// Encodes rasterized pages into a self-contained PDF suitable for OS shell print verbs that do
+/// not register a `.pwg` file association (such as Windows `Start-Process -Verb Print`).
+fn encode_raster_pdf(pages: &[PrintPageRaster]) -> Result<Vec<u8>, ViewerError> {
+    let mut edit = Edit::new(&PdfFile::empty());
+    for (idx, page) in pages.iter().enumerate() {
+        let width = page.width.max(1);
+        let height = page.height.max(1);
+        let dpi = f64::from(page.dpi.clamp(72.0, 2400.0));
+        let w_pt = ((f64::from(width) * 72.0) / dpi).round().max(1.0) as i64;
+        let h_pt = ((f64::from(height) * 72.0) / dpi).round().max(1.0) as i64;
+
+        let expected_rgb = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(3);
+        let mut rgb = Vec::with_capacity(expected_rgb);
+        for px in page.pixels_rgba8.as_chunks::<4>().0 {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        if rgb.len() < expected_rgb {
+            rgb.resize(expected_rgb, 255);
+        } else {
+            rgb.truncate(expected_rgb);
+        }
+        let compressed = encode_flate(&rgb, 6);
+
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", Object::Int(i64::from(width)));
+        img_dict.set("Height", Object::Int(i64::from(height)));
+        img_dict.set("ColorSpace", Object::name("DeviceRGB"));
+        img_dict.set("BitsPerComponent", Object::Int(8));
+        img_dict.set("Filter", Object::name("FlateDecode"));
+        let img_ref = edit.add(Stream::new(img_dict, compressed));
+
+        let content_ops = format!("q {w_pt} 0 0 {h_pt} 0 0 cm /Im0 Do Q").into_bytes();
+        let content_ref = edit.add(Stream::new(Dict::new(), content_ops));
+
+        let mut xobjects = Dict::new();
+        xobjects.set("Im0", img_ref);
+        let mut resources = Dict::new();
+        resources.set("XObject", xobjects);
+
+        let mut page_dict = Dict::new();
+        page_dict.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(w_pt),
+                Object::Int(h_pt),
+            ],
+        );
+        page_dict.set("Resources", resources);
+        page_dict.set("Contents", content_ref);
+        edit.insert_page(idx, page_dict)
+            .map_err(|err| ViewerError::Platform(format!("failed to assemble print PDF: {err}")))?;
+    }
+    write_pdf(&edit.commit(), &WriteOptions::default())
+        .map_err(|err| ViewerError::Platform(format!("failed to serialize print PDF: {err}")))
+}
+
+fn default_private_spool_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(unix)]
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let base = std::env::temp_dir();
+
+    base.join(format!("rupdf-print-spool-{}", std::process::id()))
+}
+
+fn prepare_private_spool_dir(dir: &Path, restrict_permissions: bool) -> Result<(), ViewerError> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(ViewerError::Platform(
+                "refusing to write print spool into symlinked directory".to_owned(),
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(ViewerError::Platform(
+                "print spool path exists and is not a directory".to_owned(),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        if restrict_permissions {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = restrict_permissions;
+        fs::create_dir_all(dir)?;
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(ViewerError::Platform(
+            "print spool directory verification failed".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn write_spool_file_exclusive(path: &Path, bytes: &[u8]) -> Result<(), ViewerError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
 }
 
 /// Summary returned upon completing [`execute_print_job`].
@@ -497,6 +727,7 @@ impl PrintSpooler for MemorySpooler {
 struct SpoolJobBuffer {
     config: PrintJobConfig,
     pwg_bytes: Vec<u8>,
+    pdf_pages: Vec<PrintPageRaster>,
 }
 
 type CompletedSpoolJob = (String, Vec<u8>, Option<PathBuf>);
@@ -548,14 +779,15 @@ impl SystemCommandSpooler {
         }
     }
 
-    /// Creates a real OS print spooler that writes a unique spool file under
-    /// [`std::env::temp_dir`] and submits it to the platform print queue (`lp`/`lpr` on Unix,
-    /// `powershell` `Start-Process -Verb Print` on Windows).
+    /// Creates a real OS print spooler that writes a unique spool file under a private
+    /// per-user/per-process directory and submits it to the platform print queue (`lp`/`lpr` on
+    /// Unix, `powershell` `Start-Process -Verb Print` on Windows), removing the temporary file
+    /// immediately after synchronous submission.
     #[must_use]
     pub fn system_default() -> Self {
         Self {
             next_id: AtomicU64::new(0),
-            spool_dir: Some(std::env::temp_dir().join("rupdf-print-spool")),
+            spool_dir: Some(default_private_spool_dir()),
             dispatch_to_os: true,
             command_override: None,
             in_flight: Mutex::new(HashMap::new()),
@@ -609,8 +841,10 @@ impl SystemCommandSpooler {
         }
         args.push("-t".to_owned());
         args.push(config.job_name.clone());
+        // The spool stream already contains every requested copy in collation order, so always
+        // request 1 copy from CUPS to avoid multiplying by `copies` a second time.
         args.push("-n".to_owned());
-        args.push(config.copies.max(1).to_string());
+        args.push("1".to_owned());
         let sides = match config.duplex {
             PrintDuplex::Simplex => "one-sided",
             PrintDuplex::LongEdge => "two-sided-long-edge",
@@ -623,6 +857,12 @@ impl SystemCommandSpooler {
         args.push("--".to_owned());
         args.push(spool_path.display().to_string());
         args
+    }
+}
+
+impl SystemCommandSpooler {
+    fn uses_windows_pdf_spool(&self) -> bool {
+        cfg!(target_os = "windows") && self.dispatch_to_os && self.command_override.is_none()
     }
 }
 
@@ -647,12 +887,14 @@ impl PrintSpooler for SystemCommandSpooler {
             SpoolJobBuffer {
                 config: config.clone(),
                 pwg_bytes,
+                pdf_pages: Vec::new(),
             },
         );
         Ok(id)
     }
 
     fn submit_page(&self, job_id: &str, page: &PrintPageRaster) -> Result<usize, ViewerError> {
+        let emit_pdf = self.uses_windows_pdf_spool();
         let mut guard = self
             .in_flight
             .lock()
@@ -660,6 +902,11 @@ impl PrintSpooler for SystemCommandSpooler {
         let job = guard
             .get_mut(job_id)
             .ok_or_else(|| ViewerError::InvalidState(format!("unknown print job `{job_id}`")))?;
+        if emit_pdf {
+            let len = page.pixels_rgba8.len();
+            job.pdf_pages.push(page.clone());
+            return Ok(len);
+        }
         let encoded = page.encode_pwg_page(job.config.duplex);
         let len = encoded.len();
         job.pwg_bytes.extend_from_slice(&encoded);
@@ -667,6 +914,7 @@ impl PrintSpooler for SystemCommandSpooler {
     }
 
     fn finish_job(&self, job_id: &str) -> Result<usize, ViewerError> {
+        let emit_pdf = self.uses_windows_pdf_spool();
         let job = {
             let mut guard = self.in_flight.lock().map_err(|_| {
                 ViewerError::InvalidState("system spooler lock poisoned".to_owned())
@@ -675,23 +923,35 @@ impl PrintSpooler for SystemCommandSpooler {
                 .remove(job_id)
                 .ok_or_else(|| ViewerError::InvalidState(format!("unknown print job `{job_id}`")))?
         };
-        let total = job.pwg_bytes.len();
+        let spool_bytes = if emit_pdf {
+            encode_raster_pdf(&job.pdf_pages)?
+        } else {
+            job.pwg_bytes
+        };
+        let ext = if emit_pdf { "pdf" } else { "pwg" };
+        let total = spool_bytes.len();
         let written_path = if let Some(dir) = &self.spool_dir {
-            fs::create_dir_all(dir)?;
+            prepare_private_spool_dir(dir, self.dispatch_to_os)?;
+            let seq = SPOOL_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
             let filename = if self.dispatch_to_os {
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos());
-                format!("rupdf-{}-{nanos}-{job_id}.pwg", std::process::id())
+                format!("rupdf-{}-{nanos}-{seq}-{job_id}.{ext}", std::process::id())
             } else {
-                format!("{job_id}.pwg")
+                format!("{job_id}.{ext}")
             };
             let path = dir.join(filename);
-            fs::write(&path, &job.pwg_bytes)?;
+            write_spool_file_exclusive(&path, &spool_bytes)?;
             if self.dispatch_to_os {
-                dispatch_spool_file(&job.config, &path, self.command_override.as_deref())?;
+                let dispatch_res =
+                    dispatch_spool_file(&job.config, &path, self.command_override.as_deref());
+                let _ = fs::remove_file(&path);
+                dispatch_res?;
+                None
+            } else {
+                Some(path)
             }
-            Some(path)
         } else {
             if self.dispatch_to_os {
                 return Err(ViewerError::Platform(
@@ -701,7 +961,7 @@ impl PrintSpooler for SystemCommandSpooler {
             None
         };
         if let Ok(mut done) = self.last_completed.lock() {
-            *done = Some((job_id.to_owned(), job.pwg_bytes, written_path));
+            *done = Some((job_id.to_owned(), spool_bytes, written_path));
         }
         Ok(total)
     }
@@ -762,7 +1022,7 @@ fn dispatch_spool_file(
                     lpr_args.push(printer.trim().to_owned());
                 }
                 lpr_args.push("-#".to_owned());
-                lpr_args.push(config.copies.max(1).to_string());
+                lpr_args.push("1".to_owned());
                 lpr_args.push("--".to_owned());
                 lpr_args.push(spool_path.display().to_string());
                 let output = Command::new("lpr").args(&lpr_args).output().map_err(|e| {
@@ -931,10 +1191,17 @@ fn render_print_page(
     let page_w = bounds.width().max(1.0);
     let page_h = bounds.height().max(1.0);
 
+    let natural_landscape = page_w > page_h;
     let landscape = match config.orientation {
-        PrintOrientation::Auto => page_w > page_h,
+        PrintOrientation::Auto => natural_landscape,
         PrintOrientation::Portrait => false,
         PrintOrientation::Landscape => true,
+    };
+    let rotate_90 = (landscape && page_h > page_w) || (!landscape && page_w > page_h);
+    let (oriented_w, oriented_h) = if rotate_90 {
+        (page_h, page_w)
+    } else {
+        (page_w, page_h)
     };
 
     let (sheet_w, sheet_h) = if landscape {
@@ -950,8 +1217,8 @@ fn render_print_page(
     };
 
     let scale_factor = match config.scaling {
-        PrintScalingMode::Fit => (sheet_w / page_w).min(sheet_h / page_h),
-        PrintScalingMode::ShrinkToFit => (sheet_w / page_w).min(sheet_h / page_h).min(1.0),
+        PrintScalingMode::Fit => (sheet_w / oriented_w).min(sheet_h / oriented_h),
+        PrintScalingMode::ShrinkToFit => (sheet_w / oriented_w).min(sheet_h / oriented_h).min(1.0),
         PrintScalingMode::ActualSize => 1.0,
         PrintScalingMode::CustomPercent(pct) => {
             if pct.is_finite() && pct > 0.0 {
@@ -964,7 +1231,18 @@ fn render_print_page(
 
     let effective_dpi = (config.dpi * scale_factor).clamp(18.0, 1200.0);
     let px_scale = effective_dpi / 72.0;
-    let transform = Matrix::scale(px_scale, px_scale);
+    let base = Matrix::scale(px_scale, px_scale);
+    let transform = if rotate_90 {
+        let rotated = base.concat(Matrix::rotate(90.0));
+        let rect = rotated.transform_rect(bounds);
+        if rect.is_valid() && !rect.is_infinite() {
+            rotated.concat(Matrix::translate(-rect.x0, -rect.y0))
+        } else {
+            rotated
+        }
+    } else {
+        base
+    };
     let color_space = match config.color_mode {
         PrintColorMode::Color => ColorSpace::device_rgb(),
         PrintColorMode::Grayscale => ColorSpace::device_gray(),
@@ -1140,6 +1418,126 @@ mod tests {
             msg.contains("unavailable") || msg.contains("failed"),
             "unexpected print error: {msg}"
         );
+        // Temporary spool file must be removed even when submission fails.
+        let leftover = fs::read_dir(&spool_dir)
+            .map(|iter| iter.count())
+            .unwrap_or(0);
+        assert_eq!(leftover, 0, "temp spool file leaked after failed dispatch");
         let _ = fs::remove_dir_all(&spool_dir);
+    }
+
+    fn decode_pwg_packbits_rgb24(data: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(width * height * 3);
+        let mut pos = 0;
+        let mut rows_done = 0;
+        while rows_done < height && pos < data.len() {
+            let line_rep = usize::from(data[pos]) + 1;
+            pos += 1;
+            let mut row = Vec::with_capacity(width * 3);
+            while row.len() < width * 3 && pos < data.len() {
+                let code = data[pos];
+                pos += 1;
+                if code < 128 {
+                    let count = usize::from(code) + 1;
+                    let px = &data[pos..pos + 3];
+                    pos += 3;
+                    for _ in 0..count {
+                        row.extend_from_slice(px);
+                    }
+                } else {
+                    let count = 257 - usize::from(code);
+                    row.extend_from_slice(&data[pos..pos + count * 3]);
+                    pos += count * 3;
+                }
+            }
+            for _ in 0..line_rep {
+                out.extend_from_slice(&row);
+                rows_done += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pwg_packbits_roundtrip_header_fields_and_single_copy_cups_args() {
+        let page = PrintPageRaster {
+            page_index: 0,
+            copy_index: 0,
+            width: 4,
+            height: 3,
+            dpi: 144.0,
+            scale_factor: 1.0,
+            landscape: false,
+            pixels_rgba8: vec![
+                // Row 0: [R, R, G, B]
+                255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+                // Row 1: identical to Row 0 (tests line-repeat encoding)
+                255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+                // Row 2: [W, B, G, R] (literal run)
+                255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255,
+            ],
+        };
+        let encoded = page.encode_pwg_page(PrintDuplex::LongEdge);
+        assert_eq!(&encoded[0..9], b"PwgRaster");
+        assert_eq!(
+            u32::from_be_bytes(encoded[340..344].try_into().expect("num_copies")),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes(encoded[352..356].try_into().expect("page_size_x")),
+            2
+        );
+        assert_eq!(
+            u32::from_be_bytes(encoded[356..360].try_into().expect("page_size_y")),
+            2
+        );
+        assert_eq!(
+            u32::from_be_bytes(encoded[456..460].try_into().expect("cross_feed")),
+            1
+        );
+        assert_eq!(
+            u32::from_be_bytes(encoded[460..464].try_into().expect("feed")),
+            1
+        );
+        let decoded = decode_pwg_packbits_rgb24(&encoded[PWG_PAGE_HEADER_BYTES..], 4, 3);
+        let expected: Vec<u8> = page
+            .pixels_rgba8
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2]])
+            .collect();
+        assert_eq!(decoded, expected);
+
+        let pdf_bytes = encode_raster_pdf(&[page]).expect("encode raster pdf");
+        assert!(pdf_bytes.starts_with(b"%PDF-"));
+
+        let mut cfg = PrintJobConfig::new("Multi Copy");
+        cfg.copies = 3;
+        let args = SystemCommandSpooler::build_cups_args(&cfg, Path::new("job.pwg"));
+        let n_idx = args.iter().position(|a| a == "-n").expect("cups -n flag");
+        assert_eq!(args[n_idx + 1], "1");
+    }
+
+    #[test]
+    fn forced_print_orientation_rotates_rendered_page_ninety_degrees() {
+        // Portrait page (200x300) printed with forced Landscape must rotate to width > height.
+        let doc = sample_doc(1);
+        let spooler = MemorySpooler::new();
+        let mut cfg = PrintJobConfig::new("Forced Landscape");
+        cfg.orientation = PrintOrientation::Landscape;
+        cfg.scaling = PrintScalingMode::ActualSize;
+        cfg.dpi = 72.0;
+
+        execute_print_job(&doc, &cfg, &spooler, &CancelToken::new()).expect("print landscape");
+        let jobs = spooler.jobs();
+        let page = &jobs[0].pages[0];
+        assert!(page.landscape);
+        assert!(
+            page.width > page.height,
+            "expected rotated landscape pixels, got {}x{}",
+            page.width,
+            page.height
+        );
     }
 }

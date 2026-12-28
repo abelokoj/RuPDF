@@ -615,6 +615,7 @@ fn check_pdf_a_file(
     let mut uses_device_cmyk = false;
     let mut found_transparency = false;
     let mut visited_substreams: HashSet<ObjRef> = HashSet::new();
+    let mut visited_pages: HashSet<ObjRef> = HashSet::new();
     let mut af_referenced_nums: HashSet<u32> = HashSet::new();
     let mut has_inline_af = false;
     let mut collect_af = |dict: &Dict| {
@@ -631,6 +632,38 @@ fn check_pdf_a_file(
         }
     };
     collect_af(root);
+
+    // Walk every page in the page tree first (honoring inherited `/Resources` and `/Default*`
+    // color-space substitutions on nested Form XObjects, Images, Patterns, Shadings, `/AP`, and
+    // inline images).
+    for page_idx in 0..file.page_count() {
+        if let Ok(page) = file.page(page_idx) {
+            if let Some(pid) = page.id() {
+                visited_pages.insert(pid);
+            }
+            if let Some(group) = file.get(page.dict(), "Group").as_dict()
+                && file
+                    .get(group, "S")
+                    .as_name()
+                    .is_some_and(|n| *n == "Transparency")
+            {
+                found_transparency = true;
+            }
+            let inherited_res = page
+                .attribute("Resources")
+                .and_then(|o| file.resolve(o).as_dict().cloned());
+            walk_page_and_nested_streams(
+                file,
+                page.dict(),
+                inherited_res.as_ref(),
+                &mut visited_substreams,
+                &mut uses_device_gray,
+                &mut uses_device_rgb,
+                &mut uses_device_cmyk,
+                &mut found_transparency,
+            );
+        }
+    }
 
     for id in file.object_ids().into_iter().take(MAX_WALK) {
         let obj = file.object(id);
@@ -680,13 +713,15 @@ fn check_pdf_a_file(
                 if dict.contains_key("SMask") {
                     found_transparency = true;
                 }
-                note_color_space(
-                    file,
-                    &file.get(dict, "ColorSpace"),
-                    &mut uses_device_gray,
-                    &mut uses_device_rgb,
-                    &mut uses_device_cmyk,
-                );
+                if !visited_substreams.contains(&id) {
+                    note_color_space(
+                        file,
+                        &file.get(dict, "ColorSpace"),
+                        &mut uses_device_gray,
+                        &mut uses_device_rgb,
+                        &mut uses_device_cmyk,
+                    );
+                }
             }
             if dict
                 .get("Subtype")
@@ -766,9 +801,8 @@ fn check_pdf_a_file(
             }
         }
 
-        // Check pages for transparency group and device color spaces in content/resources,
-        // recursively walking Form XObjects, annotation `/AP` streams, and tiling `/Pattern`s.
-        if dict.is_type("Page") {
+        // Check any orphan Page dicts not visited through the page tree.
+        if dict.is_type("Page") && !visited_pages.contains(&id) {
             if let Some(group) = file.get(dict, "Group").as_dict()
                 && file
                     .get(group, "S")
@@ -777,9 +811,11 @@ fn check_pdf_a_file(
             {
                 found_transparency = true;
             }
+            let own_res = file.get(dict, "Resources").as_dict().cloned();
             walk_page_and_nested_streams(
                 file,
                 dict,
+                own_res.as_ref(),
                 &mut visited_substreams,
                 &mut uses_device_gray,
                 &mut uses_device_rgb,
@@ -947,13 +983,22 @@ fn check_pdf_a_file(
                             .is_some_and(|c| c.eq_ignore_ascii_case(expected)),
                         None => packet.pdfa_conformance.is_none(),
                     };
-                    if !part_ok || !conf_ok {
+                    let rev_ok = match pdf_a.revision() {
+                        Some(expected_rev) => packet.pdfa_rev.as_deref() == Some(expected_rev),
+                        None => true,
+                    };
+                    if !part_ok || !conf_ok || !rev_ok {
+                        let clause = if matches!(pdf_a, PdfALevel::A4 | PdfALevel::A4f) {
+                            "ISO 19005-4, 6.7.3"
+                        } else {
+                            "ISO 19005-1, 6.7.11"
+                        };
                         report.push(
                             std_name,
-                            "ISO 19005-1, 6.7.11",
+                            clause,
                             format!(
-                                "XMP pdfaid identification does not match {std_name} (found part={:?}, conformance={:?})",
-                                packet.pdfa_part, packet.pdfa_conformance
+                                "XMP pdfaid identification does not match {std_name} (found part={:?}, conformance={:?}, rev={:?})",
+                                packet.pdfa_part, packet.pdfa_conformance, packet.pdfa_rev
                             ),
                             None,
                         );
@@ -1100,15 +1145,44 @@ fn check_info_xmp_sync(
         return;
     };
     if matches!(pdf_a, PdfALevel::A4 | PdfALevel::A4f) {
+        let has_piece_info = !file.get(&file.root(), "PieceInfo").is_null();
+        if !has_piece_info {
+            report.push(
+                std_name,
+                "ISO 19005-4, 6.1.3",
+                "PDF/A-4 forbids the trailer /Info dictionary unless /Catalog /PieceInfo is present",
+                None,
+            );
+            return;
+        }
         for (key, _) in info.iter() {
-            if *key != "ModDate" && *key != "CreationDate" {
+            if *key != "ModDate" {
                 report.push(
                     std_name,
                     "ISO 19005-4, 6.1.3",
                     format!(
-                        "PDF/A-4 forbids /Info entry /{} (only /ModDate and /CreationDate are allowed)",
+                        "PDF/A-4 forbids /Info entry /{} (only /ModDate is permitted when /Catalog /PieceInfo is present)",
                         key.to_text()
                     ),
+                    None,
+                );
+            }
+        }
+        if let Some(info_mod) = file
+            .get(info, "ModDate")
+            .as_string()
+            .map(|s| s.to_text().trim().to_owned())
+            .filter(|s| !s.is_empty())
+        {
+            let info_parsed = PdfDate::parse(&info_mod);
+            let xmp_parsed = xmp.modify_date.as_deref().and_then(parse_xmp_date);
+            if info_parsed.is_some()
+                && info_parsed.map(|d| d.to_unix()) != xmp_parsed.map(|d| d.to_unix())
+            {
+                report.push(
+                    std_name,
+                    "ISO 19005-4, 6.1.3",
+                    "/Info /ModDate timestamp disagrees with XMP xmp:ModifyDate",
                     None,
                 );
             }
@@ -1555,16 +1629,47 @@ fn note_color_space(file: &File, obj: &Object, gray: &mut bool, rgb: &mut bool, 
     }
 }
 
+#[derive(Clone, Copy)]
+struct DefaultColorSpaces {
+    gray: bool,
+    rgb: bool,
+    cmyk: bool,
+}
+
+fn note_color_space_with_defaults(
+    file: &File,
+    obj: &Object,
+    defaults: DefaultColorSpaces,
+    gray: &mut bool,
+    rgb: &mut bool,
+    cmyk: &mut bool,
+) {
+    let mut g = false;
+    let mut r = false;
+    let mut c = false;
+    note_color_space(file, obj, &mut g, &mut r, &mut c);
+    if g && !defaults.gray {
+        *gray = true;
+    }
+    if r && !defaults.rgb {
+        *rgb = true;
+    }
+    if c && !defaults.cmyk {
+        *cmyk = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn walk_page_and_nested_streams(
     file: &File,
     page: &Dict,
+    page_res: Option<&Dict>,
     visited: &mut HashSet<ObjRef>,
     gray: &mut bool,
     rgb: &mut bool,
     cmyk: &mut bool,
     transparency: &mut bool,
 ) {
-    let page_res = file.get(page, "Resources").as_dict().cloned();
     let contents = file.get(page, "Contents");
     let streams: Vec<_> = match contents {
         Object::Stream(s) => vec![s],
@@ -1579,9 +1684,9 @@ fn walk_page_and_nested_streams(
     };
     for stream in &streams {
         let bytes = file.stream_bytes(stream).data;
-        scan_content_bytes(file, &bytes, page_res.as_ref(), gray, rgb, cmyk);
+        scan_content_bytes(file, &bytes, page_res, gray, rgb, cmyk);
     }
-    if let Some(res) = page_res.as_ref() {
+    if let Some(res) = page_res {
         walk_resources_recursively(file, res, visited, gray, rgb, cmyk, transparency, 0);
     }
 
@@ -1613,7 +1718,7 @@ fn walk_page_and_nested_streams(
                 walk_appearance_entry(
                     file,
                     entry,
-                    page_res.as_ref(),
+                    page_res,
                     visited,
                     gray,
                     rgb,
@@ -1731,8 +1836,15 @@ fn walk_resources_recursively(
     if depth > 64 || visited.len() > MAX_WALK {
         return;
     }
-    if let Some(cs_dict) = file.get(res, "ColorSpace").as_dict() {
-        for (_, cs) in cs_dict.iter() {
+    let cs_obj = file.get(res, "ColorSpace");
+    let cs_dict = cs_obj.as_dict();
+    let defaults = DefaultColorSpaces {
+        gray: cs_dict.is_some_and(|d| d.contains_key("DefaultGray")),
+        rgb: cs_dict.is_some_and(|d| d.contains_key("DefaultRGB")),
+        cmyk: cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK")),
+    };
+    if let Some(cs_map) = cs_dict {
+        for (_, cs) in cs_map.iter() {
             note_color_space(file, cs, gray, rgb, cmyk);
         }
     }
@@ -1786,7 +1898,7 @@ fn walk_resources_recursively(
             if let Some(sd) = file.resolve(sh_val).as_dict()
                 && let Some(cs) = sd.get("ColorSpace")
             {
-                note_color_space(file, cs, gray, rgb, cmyk);
+                note_color_space_with_defaults(file, cs, defaults, gray, rgb, cmyk);
             }
         }
     }
@@ -1816,7 +1928,7 @@ fn walk_resources_recursively(
                         && let Some(sd) = file.resolve(sh).as_dict()
                         && let Some(cs) = sd.get("ColorSpace")
                     {
-                        note_color_space(file, cs, gray, rgb, cmyk);
+                        note_color_space_with_defaults(file, cs, defaults, gray, rgb, cmyk);
                     }
                 }
                 _ => {}
@@ -1850,7 +1962,7 @@ fn walk_resources_recursively(
                             *transparency = true;
                         }
                         if let Some(cs) = xstream.dict.get("ColorSpace") {
-                            note_color_space(file, cs, gray, rgb, cmyk);
+                            note_color_space_with_defaults(file, cs, defaults, gray, rgb, cmyk);
                         }
                     }
                     _ => {}
@@ -1870,22 +1982,186 @@ fn scan_content_bytes(
 ) {
     let cs = res.map(|d| file.get(d, "ColorSpace"));
     let cs_dict = cs.as_ref().and_then(Object::as_dict);
-    let has_def_gray = cs_dict.is_some_and(|d| d.contains_key("DefaultGray"));
-    let has_def_rgb = cs_dict.is_some_and(|d| d.contains_key("DefaultRGB"));
-    let has_def_cmyk = cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK"));
+    let defaults = DefaultColorSpaces {
+        gray: cs_dict.is_some_and(|d| d.contains_key("DefaultGray")),
+        rgb: cs_dict.is_some_and(|d| d.contains_key("DefaultRGB")),
+        cmyk: cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK")),
+    };
 
     for op in OperationParser::new(bytes, 64) {
         match op {
-            Operation::Gray(_, _) if !has_def_gray => *gray = true,
-            Operation::Rgb(_, _) if !has_def_rgb => *rgb = true,
-            Operation::Cmyk(_, _) if !has_def_cmyk => *cmyk = true,
+            Operation::Gray(_, _) if !defaults.gray => *gray = true,
+            Operation::Rgb(_, _) if !defaults.rgb => *rgb = true,
+            Operation::Cmyk(_, _) if !defaults.cmyk => *cmyk = true,
             Operation::ColorSpace(_, name) => match name.as_bytes() {
-                b"DeviceGray" if !has_def_gray => *gray = true,
-                b"DeviceRGB" if !has_def_rgb => *rgb = true,
-                b"DeviceCMYK" if !has_def_cmyk => *cmyk = true,
+                b"DeviceGray" if !defaults.gray => *gray = true,
+                b"DeviceRGB" if !defaults.rgb => *rgb = true,
+                b"DeviceCMYK" if !defaults.cmyk => *cmyk = true,
                 _ => {}
             },
+            Operation::InlineImage(stream) => {
+                if let Some(img_cs) = stream.dict.get("ColorSpace") {
+                    let resolved_cs = match img_cs.as_name() {
+                        Some(name) => cs_dict
+                            .and_then(|d| d.get_bytes(name.as_bytes()))
+                            .unwrap_or(img_cs),
+                        None => img_cs,
+                    };
+                    note_color_space_with_defaults(file, resolved_cs, defaults, gray, rgb, cmyk);
+                }
+            }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rupdf_codec::encode_flate;
+    use rupdf_color::{IccVersion, ProfileModel, ProfileSpec, write_profile};
+
+    use super::*;
+    use crate::syntax::{Edit, OpenOptions, PdfString};
+
+    fn make_pdfa4_file(
+        with_rev: bool,
+        with_piece_info: bool,
+        info_entries: &[(&str, &str)],
+    ) -> File {
+        let mut edit = Edit::new(&File::empty());
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        let content = edit.add(Stream::new(Dict::new(), b"0 g 0 0 10 10 re f".to_vec()));
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+
+        let icc = write_profile(&ProfileSpec {
+            version: IccVersion::V4,
+            description: "sRGB",
+            model: ProfileModel::srgb(),
+        });
+        let mut icc_dict = Dict::new();
+        icc_dict.set("N", 3);
+        icc_dict.set("Filter", Object::name("FlateDecode"));
+        let icc_ref = edit.add(Stream::new(icc_dict, encode_flate(&icc, 6)));
+        let mut oi = Dict::new();
+        oi.set("Type", Object::name("OutputIntent"));
+        oi.set("S", Object::name("GTS_PDFA1"));
+        oi.set("OutputConditionIdentifier", PdfString::from_text("sRGB"));
+        oi.set("DestOutputProfile", icc_ref);
+        let oi_ref = edit.add(oi);
+
+        edit.update_root(|root| {
+            root.set("Version", Object::name("2.0"));
+            root.set("OutputIntents", vec![Object::Reference(oi_ref)]);
+            if with_piece_info {
+                let mut pi = Dict::new();
+                pi.set("App", Dict::new());
+                root.set("PieceInfo", pi);
+            }
+        });
+
+        let id_bytes = PdfString::new_hex(&[0xAB; 16]);
+        edit.set_trailer_entry(
+            "ID",
+            Some(vec![Object::from(id_bytes.clone()), Object::from(id_bytes)].into()),
+        );
+
+        if !info_entries.is_empty() {
+            let mut info = Dict::new();
+            for &(k, v) in info_entries {
+                info.set(k, PdfString::new(v.as_bytes()));
+            }
+            let info_ref = edit.add(info);
+            edit.set_trailer_entry("Info", Some(info_ref.into()));
+        }
+
+        let mut xmp = XmpPacket::new();
+        xmp.pdfa_part = Some(4);
+        xmp.pdfa_rev = with_rev.then(|| "2020".to_owned());
+        xmp.modify_date = Some("2026-03-15T10:20:30Z".to_owned());
+        xmp.write_to_edit(&mut edit);
+
+        let committed = edit.commit();
+        let mut raw =
+            crate::syntax::write::write(&committed, &crate::syntax::WriteOptions::default())
+                .expect("writes");
+        raw[5..8].copy_from_slice(b"2.0");
+        File::open(Arc::from(raw), &OpenOptions::default()).expect("opens")
+    }
+
+    #[test]
+    fn pdfa4_requires_rev_2020_and_enforces_iso_19005_4_info_rules() {
+        // Missing pdfaid:rev = "2020" fails.
+        let no_rev = make_pdfa4_file(false, false, &[]);
+        let r = check_conformance(&no_rev, Conformance::pdf_a(PdfALevel::A4));
+        assert!(!r.is_conformant());
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.7.3")
+        );
+
+        // /Info present without /PieceInfo fails.
+        let info_no_piece = make_pdfa4_file(true, false, &[("ModDate", "D:20260315102030Z")]);
+        let r = check_conformance(&info_no_piece, Conformance::pdf_a(PdfALevel::A4));
+        assert!(!r.is_conformant());
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.1.3")
+        );
+
+        // /CreationDate in /Info fails even when /PieceInfo exists.
+        let info_creation = make_pdfa4_file(
+            true,
+            true,
+            &[
+                ("CreationDate", "D:20260315102030Z"),
+                ("ModDate", "D:20260315102030Z"),
+            ],
+        );
+        let r = check_conformance(&info_creation, Conformance::pdf_a(PdfALevel::A4));
+        assert!(!r.is_conformant());
+        assert!(
+            r.violations
+                .iter()
+                .any(|v| v.message.contains("CreationDate"))
+        );
+
+        // /PieceInfo + /Info containing ONLY matching /ModDate passes!
+        let valid_piece = make_pdfa4_file(true, true, &[("ModDate", "D:20260315102030Z")]);
+        let r = check_conformance(&valid_piece, Conformance::pdf_a(PdfALevel::A4));
+        assert!(r.is_conformant(), "violations: {r}");
+    }
+
+    #[test]
+    fn pdfa_detects_inline_image_device_colorspace() {
+        let base = make_pdfa4_file(true, false, &[]);
+        let mut edit = Edit::new(&base);
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+        // Inline image using /CS /CMYK against an sRGB OutputIntent must fail conformance.
+        let content = b"BI /W 1 /H 1 /CS /CMYK /BPC 8 ID \x00\x00\x00\x00 EI".to_vec();
+        let stm = edit.add(Stream::new(Dict::new(), content));
+        edit.update_dict(page_id, |d| d.set("Contents", stm))
+            .expect("updates contents");
+        let with_inline_cmyk = edit.commit();
+        let rep = check_conformance(&with_inline_cmyk, Conformance::pdf_a(PdfALevel::A4));
+        assert!(!rep.is_conformant());
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.message.contains("DeviceCMYK"))
+        );
     }
 }

@@ -8,7 +8,11 @@ use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use rupdf_core::{CancelToken, Matrix, Point, Quad, Rect};
-use rupdf_display::{BlendMode, Device, DisplayList, Event, FillRule};
+use rupdf_display::{
+    BlendMode, Device, DisplayList, DisplayListBuilder, Event, PageOptions, PageParts,
+    PagedDocument, ReplayOptions,
+};
+use rupdf_pdf::PdfDocument;
 use rupdf_pdf::interactive::{
     AnnotActionKind, Annotation, AnnotationEdit, AnnotationFlags, AnnotationKind, Appearances,
     BorderEffect, BorderStyle, Color, DefaultAppearance, FieldKind, FieldValue, Form, FormEdit,
@@ -365,7 +369,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotGetObject<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Sets a string property on a `PDFAnnotation` (`0`=contents, `1`=author, `2`=modDate, `3`=creationDate, `4`=blendMode, `5`=borderStyle, `6`=borderEffect, `7`=icon, `8`=defaultAppearance, `9`=language, `10`=overlayText, `11`=subject, `12`=name).
+/// Sets a string property on a `PDFAnnotation` (`0`=contents, `1`=author, `2`=`modDate`, `3`=`creationDate`, `4`=`blendMode`, `5`=`borderStyle`, `6`=`borderEffect`, `7`=icon, `8`=`defaultAppearance`, `9`=language, `10`=`overlayText`, `11`=subject, `12`=name).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotSetStringProp<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -560,7 +564,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotSetNumProp<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Sets a float-array geometric or color property on a `PDFAnnotation` (`0`=rect, `1`=color, `2`=interiorColor, `3`=dashPattern, `4`=line, `5`=vertices, `6`=quadPoints, `7`=popupRect, `8`=border).
+/// Sets a float-array geometric or color property on a `PDFAnnotation` (`0`=rect, `1`=color, `2`=`interiorColor`, `3`=`dashPattern`, `4`=line, `5`=vertices, `6`=`quadPoints`, `7`=`popupRect`, `8`=border).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotSetFloatsProp<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1084,7 +1088,8 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotUpdateAppearance<'loc
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Records an annotation's appearance clipped to its page bounds as a `DisplayList` handle.
+/// Records only this annotation's `/AP /N` appearance stream (excluding page content and sibling
+/// annotations) as a `DisplayList` handle translated into local `[0, w] x [0, h]` bounds.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotToDisplayList<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1093,13 +1098,10 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotToDisplayList<'local>
 ) -> jlong {
     unowned_env
         .with_env(|_env| -> BindingResult<jlong> {
-            let info = global_handles()
-                .pdf_annotation(annot_handle)?
-                .lock()
-                .expect("annotation lock poisoned")
-                .clone();
             let (file, annot) = load_annotation(annot_handle)?;
-            let page_geom = file.page(annot.page())?.geometry(&file);
+            let page_idx = annot.page();
+            let page_obj = file.page(page_idx)?;
+            let page_geom = page_obj.geometry(&file);
             let page_rect = page_geom.to_page().transform_rect(annot.rect());
             let local_bounds = Rect::new(
                 0.0,
@@ -1107,33 +1109,36 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAnnotToDisplayList<'local>
                 page_rect.width().max(1.0),
                 page_rect.height().max(1.0),
             );
-            let doc = global_handles()
-                .document(info.doc_handle)?
-                .lock()
-                .expect("document lock poisoned")
-                .document
-                .clone();
-            let page = doc.page(annot.page())?;
-            let full_list = page.display_list()?;
+            let isolated_file = if let Some(page_id) = page_obj.id() {
+                let single_entry = match annot.id() {
+                    Some(id) => PdfObject::Reference(id),
+                    None => PdfObject::Dict(Arc::new(annot.dict().clone())),
+                };
+                let mut edit = Edit::new(&file);
+                edit.update_dict(page_id, |dict| {
+                    dict.set("Annots", vec![single_entry]);
+                })?;
+                edit.commit()
+            } else {
+                file
+            };
+            let pdf_doc = PdfDocument::new(isolated_file, LoaderOptions::default());
+            let mut page_opts = PageOptions::default();
+            page_opts.parts = PageParts::Annotations;
+            let annot_list = pdf_doc
+                .display_list(page_idx, &page_opts)
+                .map_err(|e| JniBindingError::InvalidArgument(e.to_string()))?;
             let mut builder = DisplayList::builder(local_bounds);
-            let mut clip_path = rupdf_core::Path::new();
-            clip_path.rect(local_bounds);
-            builder.push(Event::ClipPath {
-                path: Arc::new(clip_path),
-                rule: FillRule::NonZero,
-                transform: Matrix::IDENTITY,
-            });
-            let mut replay = rupdf_display::ReplayOptions::default();
+            let mut replay = ReplayOptions::default();
             replay.transform = Matrix::translate(-page_rect.x0, -page_rect.y0);
-            struct Rec<'a>(&'a mut rupdf_display::DisplayListBuilder);
+            struct Rec<'a>(&'a mut DisplayListBuilder);
             impl Device for Rec<'_> {
                 fn event(&mut self, ev: &Event) -> Result<(), rupdf_display::DeviceError> {
                     self.0.push(ev.clone());
                     Ok(())
                 }
             }
-            full_list.replay(&mut Rec(&mut builder), &replay)?;
-            builder.push(Event::PopClip);
+            annot_list.replay(&mut Rec(&mut builder), &replay)?;
             let list = Arc::new(builder.finish());
             Ok(global_handles().insert(HandleEntry::DisplayList(list)))
         })

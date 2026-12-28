@@ -29,7 +29,7 @@ use crate::error::ViewerError;
 use crate::keymap::{KeyChord, KeyCode, Modifiers};
 use crate::tabs::{ModalDialog, ViewerApp};
 use crate::tiles::AsyncTileWorker;
-use crate::ui::{Framebuffer, UiCompositor, UiLayout, dispatch_chrome_click};
+use crate::ui::{Framebuffer, UiCompositor, UiLayout, dispatch_ui_frame_click};
 
 /// Fullscreen triangle shader presenting the RGBA8 software-composited viewer framebuffer.
 const PRESENT_WGSL: &str = r"
@@ -725,10 +725,10 @@ impl ApplicationHandler<ViewerEvent> for DesktopRunner {
                 let cmds = match state {
                     ElementState::Pressed => {
                         if btn == PointerButton::Left
-                            && let Some(chrome_cmds) =
-                                dispatch_chrome_click(&mut self.app, &self.last_layout, pos)
+                            && let Some(frame_cmds) =
+                                dispatch_ui_frame_click(&mut self.app, &self.last_layout, pos)
                         {
-                            chrome_cmds
+                            frame_cmds
                         } else if btn == PointerButton::Left
                             && (self.modifiers.control_key() || self.modifiers.super_key())
                             && let Some(synctex_cmds) = self.app.handle_ctrl_click(pos)
@@ -899,8 +899,21 @@ fn winit_key_to_chord(key: &Key, modifiers: Modifiers) -> Option<KeyChord> {
     })
 }
 
-/// Safely launches a user-confirmed external URI without invoking a command shell.
-fn open_external_uri_safely(uri: &str) -> Result<(), &'static str> {
+/// Validates that an external URI uses an allowlisted scheme and contains no control characters,
+/// whitespace, quotes, or backslashes that could inject arguments into OS URI handlers.
+fn validate_external_uri(uri: &str) -> Result<&str, &'static str> {
+    if uri.is_empty() {
+        return Err("External URI is empty");
+    }
+    if uri
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'"' | b'\'' | b'`' | b'\\'))
+        || uri.chars().any(char::is_whitespace)
+    {
+        return Err(
+            "External URI contains disallowed control, whitespace, quote, or backslash characters",
+        );
+    }
     let lower = uri.to_ascii_lowercase();
     let allowed = lower.starts_with("http://")
         || lower.starts_with("https://")
@@ -908,6 +921,12 @@ fn open_external_uri_safely(uri: &str) -> Result<(), &'static str> {
     if !allowed {
         return Err("External application launch is disabled for security");
     }
+    Ok(uri)
+}
+
+/// Safely launches a user-confirmed external URI without invoking a command shell.
+fn open_external_uri_safely(uri: &str) -> Result<(), &'static str> {
+    let uri = validate_external_uri(uri)?;
     #[cfg(target_os = "windows")]
     let spawned = Command::new("rundll32")
         .args(["url.dll,FileProtocolHandler", uri])
@@ -946,4 +965,26 @@ pub fn run_desktop(config: ViewerConfig) -> Result<(), ViewerError> {
     event_loop
         .run_app(&mut runner)
         .map_err(|err| ViewerError::Platform(format!("event loop exited with error: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_external_uri;
+
+    #[test]
+    fn external_uri_validator_rejects_control_whitespace_quotes_and_backslashes() {
+        assert!(validate_external_uri("https://example.org/docs?a=1&b=2#top").is_ok());
+        assert!(validate_external_uri("http://example.org/path").is_ok());
+        assert!(validate_external_uri("mailto:support@example.org").is_ok());
+
+        assert!(validate_external_uri("https://example.org/a b").is_err());
+        assert!(validate_external_uri("https://example.org/\"calc\"").is_err());
+        assert!(validate_external_uri("https://example.org/'test'").is_err());
+        assert!(validate_external_uri("https://example.org/`id`").is_err());
+        assert!(validate_external_uri("https://example.org\\..\\evil").is_err());
+        assert!(validate_external_uri("https://example.org/\r\ncmd").is_err());
+        assert!(validate_external_uri("https://example.org/\x00foo").is_err());
+        assert!(validate_external_uri("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(validate_external_uri("javascript:alert(1)").is_err());
+    }
 }

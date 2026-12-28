@@ -31,6 +31,7 @@ use super::edit::Edit;
 use super::error::SyntaxError;
 use super::file::{File, OpenOptions};
 use super::filespec::FileSpec;
+use super::lexer::{Lexer, Token};
 use super::object::{Dict, Name, ObjRef, Object, Stream};
 use super::parser::{Parser, parse_indirect};
 use super::serialize::{Style, write_dict, write_object};
@@ -106,7 +107,7 @@ pub fn compute_pdf_mac(
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mac_key)
         .map_err(|_| SyntaxError::Encryption("failed to initialize HMAC-SHA-256".into()))?;
 
-    if let Some(span) = find_last_mac_token(pdf_bytes) {
+    if let Some(span) = find_structural_mac_token(pdf_bytes, Some(location)) {
         mac.update(&pdf_bytes[..span.token_start]);
         mac.update(&pdf_bytes[span.token_end..]);
     } else {
@@ -142,8 +143,8 @@ pub fn embed_pdf_mac(
     let expected_token_len = expected_hex_len + 2;
 
     // Reuse an existing DER CMS AuthenticatedData hex placeholder if present at `location`.
-    let existing = find_last_mac_token(&out).filter(|span| {
-        span.location == location
+    let existing = find_structural_mac_token(&out, Some(location)).filter(|span| {
+        span.is_hex_token
             && span.hex_len == expected_hex_len
             && span.token_end - span.token_start == expected_token_len
     });
@@ -203,10 +204,10 @@ pub fn embed_pdf_mac(
 
     let mac = compute_pdf_mac(&out, key, location)?;
     let cms_der = encode_cms_authenticated_data(&mac);
-    let span = find_last_mac_token(&out).ok_or(SyntaxError::Damaged(
+    let span = find_structural_mac_token(&out, Some(location)).ok_or(SyntaxError::Damaged(
         "embedded /MAC token not found after write",
     ))?;
-    if span.token_end - span.token_start != cms_der.len() * 2 + 2 {
+    if !span.is_hex_token || span.token_end - span.token_start != cms_der.len() * 2 + 2 {
         return Err(SyntaxError::Damaged("unexpected /MAC hex token length"));
     }
     let hex_upper = encode_hex_upper(&cms_der);
@@ -221,17 +222,18 @@ pub fn embed_pdf_mac(
     Ok((out, info))
 }
 
-/// Verifies an embedded `ISO/TS 32004` `/MAC` integrity token (DER CMS `AuthenticatedData`, or
-/// legacy 32-byte raw HMAC hex) in `pdf_bytes` against `key`.
+/// Verifies an embedded `ISO/TS 32004` `/MAC` integrity token (DER CMS `AuthenticatedData`)
+/// resolved structurally from `/Encrypt` or `/Root` via the PDF cross-reference table.
 ///
 /// # Errors
 ///
-/// Returns [`SyntaxError::Damaged`] if `pdf_bytes` has no valid `/MAC` hex entry.
+/// Returns [`SyntaxError::Damaged`] if `pdf_bytes` has no valid `/MAC` entry in `/Encrypt` or
+/// `/Root`.
 pub fn verify_pdf_mac(pdf_bytes: &[u8], key: &[u8; 32]) -> Result<PdfMacInfo, SyntaxError> {
-    let span =
-        find_last_mac_token(pdf_bytes).ok_or(SyntaxError::Damaged("PDF contains no /MAC entry"))?;
+    let span = find_structural_mac_token(pdf_bytes, None)
+        .ok_or(SyntaxError::Damaged("PDF contains no /MAC entry"))?;
     let embedded_mac = span.decoded_32.ok_or(SyntaxError::Damaged(
-        "/MAC value is not a valid CMS AuthenticatedData or 32-byte MAC token",
+        "/MAC value is not a valid CMS AuthenticatedData token",
     ))?;
     let computed_mac = compute_pdf_mac(pdf_bytes, key, span.location)?;
     let valid = constant_time_eq(&embedded_mac, &computed_mac);
@@ -259,7 +261,9 @@ fn encode_cms_authenticated_data(mac: &[u8; 32]) -> Vec<u8> {
     der_sequence(&[&der_oid(OID_AUTH_DATA), &der_tlv(0xA0, &auth_data)])
 }
 
-/// Extracts the 32-byte HMAC-SHA-256 value from a DER CMS `AuthenticatedData` `ContentInfo`.
+/// Extracts the 32-byte HMAC-SHA-256 value from a strictly validated DER CMS `AuthenticatedData`
+/// `ContentInfo`. Rejects unexpected or unverified `digestAlgorithm` / `authAttrs` / trailing
+/// fields.
 fn decode_cms_authenticated_data(der: &[u8]) -> Option<[u8; 32]> {
     let (content_info, rem) = der_parse(der)?;
     if content_info.tag != 0x30 || !rem.is_empty() {
@@ -269,42 +273,46 @@ fn decode_cms_authenticated_data(der: &[u8]) -> Option<[u8; 32]> {
     if oid_elem.tag != 0x06 || oid_elem.content != OID_AUTH_DATA {
         return None;
     }
-    let (ctx0, _) = der_parse(rest)?;
-    if ctx0.tag != 0xA0 {
+    let (ctx0, ctx_rem) = der_parse(rest)?;
+    if ctx0.tag != 0xA0 || !ctx_rem.is_empty() {
         return None;
     }
-    let (auth_data, _) = der_parse(ctx0.content)?;
-    if auth_data.tag != 0x30 {
+    let (auth_data, auth_rem) = der_parse(ctx0.content)?;
+    if auth_data.tag != 0x30 || !auth_rem.is_empty() {
         return None;
     }
     let mut cur = auth_data.content;
-    let (_version, next) = der_parse(cur)?;
+    let (version, next) = der_parse(cur)?;
+    if version.tag != 0x02 {
+        return None;
+    }
     cur = next;
-    let (_recipient_infos, next) = der_parse(cur)?;
+    let (recipient_infos, next) = der_parse(cur)?;
+    if recipient_infos.tag != 0x31 {
+        return None;
+    }
     cur = next;
     let (mac_alg, next) = der_parse(cur)?;
+    if mac_alg.tag != 0x30 {
+        return None;
+    }
     cur = next;
     let (mac_alg_oid, _) = der_parse(mac_alg.content)?;
     if mac_alg_oid.tag != 0x06 || mac_alg_oid.content != OID_HMAC_WITH_SHA256 {
         return None;
     }
-    // Optional digestAlgorithm [1], then encapContentInfo (SEQUENCE), optional authAttrs [2],
-    // then mac (OCTET STRING).
-    let (elem, next) = der_parse(cur)?;
-    cur = if elem.tag == 0xA1 {
-        let (_encap, after_encap) = der_parse(next)?;
-        after_encap
-    } else {
-        next
-    };
-    let (elem, next) = der_parse(cur)?;
-    let mac_elem = if elem.tag == 0xA2 {
-        let (m, _) = der_parse(next)?;
-        m
-    } else {
-        elem
-    };
-    if mac_elem.tag != 0x04 {
+    // Reject unexpected digestAlgorithm [1] (0xA1) or unverified authAttrs [2] (0xA2): expect
+    // encapContentInfo (SEQUENCE containing detached id-data) followed directly by mac.
+    let (encap, next) = der_parse(cur)?;
+    if encap.tag != 0x30 {
+        return None;
+    }
+    let (encap_oid, encap_rest) = der_parse(encap.content)?;
+    if encap_oid.tag != 0x06 || encap_oid.content != OID_DATA || !encap_rest.is_empty() {
+        return None;
+    }
+    let (mac_elem, tail) = der_parse(next)?;
+    if mac_elem.tag != 0x04 || !tail.is_empty() {
         return None;
     }
     <[u8; 32]>::try_from(mac_elem.content).ok()
@@ -314,82 +322,126 @@ struct MacTokenSpan {
     token_start: usize,
     token_end: usize,
     hex_len: usize,
+    is_hex_token: bool,
     decoded_32: Option<[u8; 32]>,
     location: MacLocation,
 }
 
-fn find_last_mac_token(data: &[u8]) -> Option<MacTokenSpan> {
-    let needle = b"/MAC";
-    let mut pos = data.len();
-    while pos >= needle.len() {
-        let search_end = pos;
-        let Some(rel) = data[..search_end]
-            .windows(needle.len())
-            .rposition(|window| window == needle)
-        else {
-            break;
-        };
-        pos = rel;
+/// Structurally resolves `/Encrypt` and/or `/Root` through the PDF xref table and locates the
+/// top-level `/MAC` string token inside that dictionary's exact byte span.
+fn find_structural_mac_token(data: &[u8], requested: Option<MacLocation>) -> Option<MacTokenSpan> {
+    let header = find_pdf_header(data)?;
+    let limits = Limits::default();
+    let diagnostics = Diagnostics::new();
+    let source = xref::Source {
+        data,
+        header,
+        available: None,
+        limits: &limits,
+        diagnostics: &diagnostics,
+    };
+    let loaded = xref::load(&source, None).ok()?;
 
-        let after_key = rel + needle.len();
-        // Ensure /MAC is a complete PDF name, not a prefix like /MACKey.
-        if let Some(&next_byte) = data.get(after_key)
-            && !next_byte.is_ascii_whitespace()
-            && next_byte != b'<'
-        {
-            continue;
-        }
-        let mut cursor = after_key;
-        while cursor < data.len() && data[cursor].is_ascii_whitespace() {
-            cursor += 1;
-        }
-        if data.get(cursor) != Some(&b'<') || data.get(cursor + 1) == Some(&b'<') {
-            continue;
-        }
-        let Some(close_rel) = data[cursor + 1..].iter().position(|&b| b == b'>') else {
+    let locations: &[MacLocation] = match requested {
+        Some(MacLocation::EncryptDict) => &[MacLocation::EncryptDict],
+        Some(MacLocation::Catalog) => &[MacLocation::Catalog],
+        None => &[MacLocation::EncryptDict, MacLocation::Catalog],
+    };
+
+    for &location in locations {
+        let key = match location {
+            MacLocation::EncryptDict => "Encrypt",
+            MacLocation::Catalog => "Root",
+        };
+        let Some(target_ref) = loaded.trailer.get(key).and_then(Object::as_reference) else {
             continue;
         };
-        let token_end = cursor + 1 + close_rel + 1;
-        let inner = &data[cursor + 1..token_end - 1];
-        if !inner
-            .iter()
-            .all(|&b| b.is_ascii_hexdigit() || b.is_ascii_whitespace())
-        {
+        let Some(entry) = loaded.entries.get(&target_ref.number) else {
             continue;
+        };
+        let Location::Offset(offset) = entry.location else {
+            continue;
+        };
+        if let Some(span) = find_mac_entry_in_indirect_dict(data, offset, location) {
+            return Some(span);
         }
-        let decoded = decode_hex_bytes(inner);
-        let decoded_32 = decoded.as_deref().and_then(|bytes| {
-            decode_cms_authenticated_data(bytes).or_else(|| <[u8; 32]>::try_from(bytes).ok())
-        });
-        let location = infer_mac_location(data, rel);
-        return Some(MacTokenSpan {
-            token_start: cursor,
-            token_end,
-            hex_len: inner.iter().filter(|b| b.is_ascii_hexdigit()).count(),
-            decoded_32,
-            location,
-        });
     }
     None
 }
 
-fn infer_mac_location(data: &[u8], mac_key_pos: usize) -> MacLocation {
-    let window_start = mac_key_pos.saturating_sub(2048);
-    let context_before = &data[window_start..mac_key_pos];
-    let dict_start = context_before
-        .windows(2)
-        .rposition(|w| w == b"<<")
-        .map_or(window_start, |rel| window_start + rel);
-    let dict_end = data[mac_key_pos..]
-        .windows(2)
-        .position(|w| w == b">>")
-        .map_or(data.len(), |rel| (mac_key_pos + rel + 2).min(data.len()));
-    let slice = &data[dict_start..dict_end];
-    if contains_subslice(slice, b"/Filter") || contains_subslice(slice, b"/CF") {
-        MacLocation::EncryptDict
-    } else {
-        MacLocation::Catalog
+/// Scans only the top-level key-value pairs of the indirect dictionary at `offset` to find the
+/// exact byte span of its `/MAC` string value.
+fn find_mac_entry_in_indirect_dict(
+    data: &[u8],
+    offset: usize,
+    location: MacLocation,
+) -> Option<MacTokenSpan> {
+    let parsed = parse_indirect(data, offset, 256)?;
+    let end = parsed.end.min(data.len());
+    if offset >= end {
+        return None;
     }
+    let slice = &data[..end];
+    let mut lexer = Lexer::new(slice, offset);
+    // Consume `<num> <gen> obj`.
+    let Token::Int(_) = lexer.next_token() else {
+        return None;
+    };
+    let Token::Int(_) = lexer.next_token() else {
+        return None;
+    };
+    let Token::Keyword(b"obj") = lexer.next_token() else {
+        return None;
+    };
+    let Token::DictOpen = lexer.next_token() else {
+        return None;
+    };
+
+    let mut found: Option<MacTokenSpan> = None;
+    loop {
+        match lexer.next_token() {
+            Token::DictClose | Token::Eof => break,
+            Token::Name(key_name) => {
+                lexer.skip_whitespace();
+                let val_start = lexer.position();
+                let mut val_parser = Parser::new(slice, val_start, 256);
+                let Some(val_obj) = val_parser.parse_object() else {
+                    break;
+                };
+                let val_end = val_parser.position();
+                lexer.seek(val_end);
+
+                if key_name.as_bytes() == b"MAC"
+                    && let Object::String(mac_str) = val_obj
+                {
+                    let raw_token = slice.get(val_start..val_end)?;
+                    let is_hex_token = raw_token.len() >= 2
+                        && raw_token.first() == Some(&b'<')
+                        && raw_token.get(1) != Some(&b'<')
+                        && raw_token.last() == Some(&b'>');
+                    let hex_len = if is_hex_token {
+                        raw_token[1..raw_token.len() - 1]
+                            .iter()
+                            .filter(|b| b.is_ascii_hexdigit())
+                            .count()
+                    } else {
+                        0
+                    };
+                    let decoded_32 = decode_cms_authenticated_data(mac_str.as_bytes());
+                    found = Some(MacTokenSpan {
+                        token_start: val_start,
+                        token_end: val_end,
+                        hex_len,
+                        is_hex_token,
+                        decoded_32,
+                        location,
+                    });
+                }
+            }
+            _ => break,
+        }
+    }
+    found
 }
 
 fn append_incremental_dict_update(
@@ -805,14 +857,14 @@ pub fn decrypt_with_recipient_key(
         return Err(SyntaxError::Damaged("/PubSec /Encrypt has no /Recipients"));
     }
 
-    let mut recovered_seed: Option<[u8; 20]> = None;
+    let mut recovered: Option<([u8; 20], Permissions)> = None;
     for cms_der in &recipient_cms_list {
-        if let Ok((seed, _perms)) = unwrap_recipient_envelope(cms_der, recipient_key) {
-            recovered_seed = Some(seed);
+        if let Ok((seed, perms)) = unwrap_recipient_envelope(cms_der, recipient_key) {
+            recovered = Some((seed, perms));
             break;
         }
     }
-    let seed = recovered_seed.ok_or(SyntaxError::WrongPassword)?;
+    let (seed, recipient_permissions) = recovered.ok_or(SyntaxError::WrongPassword)?;
 
     let fek = derive_pubsec_fek_raw(&seed, &recipient_cms_list, encrypt_metadata);
 
@@ -893,7 +945,11 @@ pub fn decrypt_with_recipient_key(
     let mut trailer = loaded.trailer.clone();
     trailer.remove("Encrypt");
     let plain_pdf = serialize_complete_pdf(b"%PDF-2.0\n", &decrypted_objects, &trailer);
-    File::open(Arc::from(plain_pdf), &OpenOptions::default())
+    File::open_with_permissions(
+        Arc::from(plain_pdf),
+        &OpenOptions::default(),
+        recipient_permissions,
+    )
 }
 
 fn build_recipient_envelope(
@@ -959,12 +1015,21 @@ fn unwrap_recipient_envelope(
 ) -> Result<([u8; 20], Permissions), SyntaxError> {
     const BAD: SyntaxError = SyntaxError::Damaged("malformed PubSec CMS EnvelopedData");
     let (content_info, _) = der_parse(cms_der).ok_or(BAD)?;
+    if content_info.tag != 0x30 {
+        return Err(BAD);
+    }
     let (oid_elem, rest) = der_parse(content_info.content).ok_or(BAD)?;
     if oid_elem.tag != 0x06 || oid_elem.content != OID_ENVELOPED_DATA {
         return Err(BAD);
     }
     let (ctx0, _) = der_parse(rest).ok_or(BAD)?;
+    if ctx0.tag != 0xA0 {
+        return Err(BAD);
+    }
     let (enveloped, _) = der_parse(ctx0.content).ok_or(BAD)?;
+    if enveloped.tag != 0x30 {
+        return Err(BAD);
+    }
 
     let mut cur = enveloped.content;
     let (_version, next) = der_parse(cur).ok_or(BAD)?;
@@ -972,12 +1037,23 @@ fn unwrap_recipient_envelope(
     let (recipient_infos, next) = der_parse(cur).ok_or(BAD)?;
     let (enc_content_info, _) = der_parse(next).ok_or(BAD)?;
 
-    // Parse EncryptedContentInfo -> IV and encrypted payload.
-    let (_data_oid, eci_rest) = der_parse(enc_content_info.content).ok_or(BAD)?;
+    // Parse EncryptedContentInfo -> validate id-data, id-aes256-CBC, IV, and encrypted payload.
+    let (data_oid, eci_rest) = der_parse(enc_content_info.content).ok_or(BAD)?;
+    if data_oid.tag != 0x06 || data_oid.content != OID_DATA {
+        return Err(BAD);
+    }
     let (content_alg, eci_rest) = der_parse(eci_rest).ok_or(BAD)?;
     let (enc_payload_elem, _) = der_parse(eci_rest).ok_or(BAD)?;
-    let (_cipher_oid, alg_rest) = der_parse(content_alg.content).ok_or(BAD)?;
+    let (cipher_oid, alg_rest) = der_parse(content_alg.content).ok_or(BAD)?;
+    if cipher_oid.tag != 0x06 || cipher_oid.content != OID_AES256_CBC {
+        return Err(SyntaxError::UnsupportedEncryption(
+            "PubSec recipient envelope must use AES-256-CBC".into(),
+        ));
+    }
     let (iv_elem, _) = der_parse(alg_rest).ok_or(BAD)?;
+    if iv_elem.tag != 0x04 {
+        return Err(BAD);
+    }
     let iv = <[u8; 16]>::try_from(iv_elem.content).map_err(|_| BAD)?;
 
     // Try each KeyTransRecipientInfo entry in recipientInfos.
@@ -993,7 +1069,14 @@ fn unwrap_recipient_envelope(
         kc = next;
         let (_rid, next) = der_parse(kc).ok_or(BAD)?;
         kc = next;
-        let (_key_alg, next) = der_parse(kc).ok_or(BAD)?;
+        let (key_alg, next) = der_parse(kc).ok_or(BAD)?;
+        if key_alg.tag != 0x30 {
+            continue;
+        }
+        let (key_alg_oid, _) = der_parse(key_alg.content).ok_or(BAD)?;
+        if key_alg_oid.tag != 0x06 || key_alg_oid.content != OID_RSAES_OAEP {
+            continue;
+        }
         let (enc_key_elem, _) = der_parse(next).ok_or(BAD)?;
         if enc_key_elem.tag != 0x04 {
             continue;
@@ -1187,41 +1270,67 @@ fn decrypt_dict_strings(dict: &Dict, key: &[u8; 32]) -> Result<Dict, SyntaxError
     Ok(out)
 }
 
+const MAX_XREF_OBJECT_DEPTH: usize = 16;
+
 fn parse_object_from_xref(
     bytes: &[u8],
     loaded: &xref::Xref,
     number: u32,
 ) -> Option<(Object, Option<Vec<u8>>)> {
-    let entry = loaded.entries.get(&number)?;
-    let Location::Offset(offset) = entry.location else {
+    let mut visited = BTreeSet::new();
+    parse_object_from_xref_bounded(bytes, loaded, number, 0, &mut visited)
+}
+
+fn parse_object_from_xref_bounded(
+    bytes: &[u8],
+    loaded: &xref::Xref,
+    number: u32,
+    depth: usize,
+    visited: &mut BTreeSet<u32>,
+) -> Option<(Object, Option<Vec<u8>>)> {
+    if depth >= MAX_XREF_OBJECT_DEPTH || !visited.insert(number) {
         return None;
-    };
-    let parsed = parse_indirect(bytes, offset, 256)?;
-    let stream_bytes = if let Some(start) = parsed.stream_start {
-        let len_opt = parsed
-            .object
-            .as_dict()
-            .and_then(|dict| match dict.get("Length") {
-                Some(Object::Int(n)) => usize::try_from(*n).ok(),
-                Some(Object::Reference(len_ref)) => {
-                    let (len_obj, _) = parse_object_from_xref(bytes, loaded, len_ref.number)?;
-                    len_obj.as_int().and_then(|n| usize::try_from(n).ok())
-                }
-                _ => None,
-            });
-        let end = match len_opt {
-            Some(len) if start.saturating_add(len) <= bytes.len() => start + len,
-            _ => bytes
-                .get(start..)?
-                .windows(9)
-                .position(|w| w == b"endstream")
-                .map(|rel| trim_stream_eol(&bytes[start..start + rel]) + start)?,
+    }
+    let result = (|| {
+        let entry = loaded.entries.get(&number)?;
+        let Location::Offset(offset) = entry.location else {
+            return None;
         };
-        Some(bytes.get(start..end)?.to_vec())
-    } else {
-        None
-    };
-    Some((parsed.object, stream_bytes))
+        let parsed = parse_indirect(bytes, offset, 256)?;
+        let stream_bytes = if let Some(start) = parsed.stream_start {
+            let len_opt = parsed
+                .object
+                .as_dict()
+                .and_then(|dict| match dict.get("Length") {
+                    Some(Object::Int(n)) => usize::try_from(*n).ok(),
+                    Some(Object::Reference(len_ref)) => {
+                        let (len_obj, _) = parse_object_from_xref_bounded(
+                            bytes,
+                            loaded,
+                            len_ref.number,
+                            depth + 1,
+                            visited,
+                        )?;
+                        len_obj.as_int().and_then(|n| usize::try_from(n).ok())
+                    }
+                    _ => None,
+                });
+            let end = match len_opt {
+                Some(len) if start.saturating_add(len) <= bytes.len() => start + len,
+                _ => bytes
+                    .get(start..)?
+                    .windows(9)
+                    .position(|w| w == b"endstream")
+                    .map(|rel| trim_stream_eol(&bytes[start..start + rel]) + start)?,
+            };
+            Some(bytes.get(start..end)?.to_vec())
+        } else {
+            None
+        };
+        Some((parsed.object, stream_bytes))
+    })();
+    visited.remove(&number);
+    result
 }
 
 fn trim_stream_eol(slice: &[u8]) -> usize {
@@ -1510,14 +1619,20 @@ pub fn read_protected_attachment(
             .get(&root, "EFF")
             .as_dict()
             .and_then(|eff| eff.get(&filter_name))
-            .and_then(|entry| file.resolve(entry).as_dict().cloned());
-        let salt = eff_dict
-            .as_ref()
-            .and_then(|d| {
-                file.get(d, "Salt")
-                    .as_string()
-                    .map(|s| s.as_bytes().to_vec())
-            })
+            .and_then(|entry| file.resolve(entry).as_dict().cloned())
+            .ok_or(SyntaxError::Damaged(
+                "protected attachment /EFF crypt filter is missing",
+            ))?;
+        let cfm = file.get(&eff_dict, "CFM").as_name().map(Name::as_bytes);
+        if cfm != Some(b"AESV3") {
+            return Err(SyntaxError::UnsupportedEncryption(
+                "protected attachment /EFF crypt filter must use /CFM /AESV3".into(),
+            ));
+        }
+        let salt = file
+            .get(&eff_dict, "Salt")
+            .as_string()
+            .map(|s| s.as_bytes().to_vec())
             .ok_or(SyntaxError::Damaged(
                 "protected attachment /EFF crypt filter lacks /Salt",
             ))?;
@@ -1530,23 +1645,41 @@ pub fn read_protected_attachment(
             &mut derived_key,
         );
 
-        if let Some(params) = file.get(&stream.dict, "Params").as_dict()
-            && let Some(stored_tag) = file
-                .get(params, "CheckSum")
-                .as_string()
-                .map(|s| s.as_bytes().to_vec())
-            && stored_tag.len() == 32
-        {
-            let expected_tag = compute_eff_key_tag(&derived_key, &filter_name, filename, &raw)?;
-            if !constant_time_eq(&stored_tag, &expected_tag) {
-                return Err(SyntaxError::WrongPassword);
-            }
+        let params =
+            file.get(&stream.dict, "Params")
+                .as_dict()
+                .cloned()
+                .ok_or(SyntaxError::Damaged(
+                    "protected attachment stream lacks /Params dictionary",
+                ))?;
+        let stored_tag = file
+            .get(&params, "CheckSum")
+            .as_string()
+            .map(|s| s.as_bytes().to_vec())
+            .ok_or(SyntaxError::Damaged(
+                "protected attachment /Params lacks /CheckSum",
+            ))?;
+        if stored_tag.len() != 32 {
+            return Err(SyntaxError::Damaged(
+                "protected attachment /Params /CheckSum must be 32 bytes",
+            ));
+        }
+        let expected_tag = compute_eff_key_tag(&derived_key, &filter_name, filename, &raw)?;
+        if !constant_time_eq(&stored_tag, &expected_tag) {
+            return Err(SyntaxError::WrongPassword);
         }
 
         let decrypted = aes256_cbc_decrypt_with_iv(&derived_key, &raw)?;
         if has_flate {
-            miniz_oxide::inflate::decompress_to_vec_zlib(&decrypted)
-                .map_err(|_| SyntaxError::WrongPassword)
+            let limit = file.limits().max_decoded_stream;
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&decrypted, limit).map_err(
+                |err| match err.status {
+                    miniz_oxide::inflate::TINFLStatus::HasMoreOutput => SyntaxError::LimitExceeded(
+                        "protected attachment exceeds max decoded stream size",
+                    ),
+                    _ => SyntaxError::WrongPassword,
+                },
+            )
         } else {
             Ok(decrypted)
         }
@@ -1963,6 +2096,7 @@ fn find_pdf_header(bytes: &[u8]) -> Option<usize> {
     bytes[..limit].windows(5).position(|w| w == b"%PDF-")
 }
 
+#[cfg(test)]
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
@@ -1975,34 +2109,6 @@ fn encode_hex_upper(bytes: &[u8]) -> String {
         out.push(DIGITS[usize::from(byte & 0x0F)] as char);
     }
     out
-}
-
-fn decode_hex_bytes(input: &[u8]) -> Option<Vec<u8>> {
-    let filtered: Vec<u8> = input
-        .iter()
-        .copied()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    if filtered.len() % 2 != 0 {
-        return None;
-    }
-    let mut out = Vec::with_capacity(filtered.len() / 2);
-    for pair in filtered.as_chunks::<2>().0 {
-        let hi = match pair[0] {
-            b'0'..=b'9' => pair[0] - b'0',
-            b'a'..=b'f' => pair[0] - b'a' + 10,
-            b'A'..=b'F' => pair[0] - b'A' + 10,
-            _ => return None,
-        };
-        let lo = match pair[1] {
-            b'0'..=b'9' => pair[1] - b'0',
-            b'a'..=b'f' => pair[1] - b'a' + 10,
-            b'A'..=b'F' => pair[1] - b'A' + 10,
-            _ => return None,
-        };
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
 }
 
 const _: () = {
@@ -2121,10 +2227,12 @@ mod tests {
         assert!(contains_subslice(&encrypted, b"/Adobe.PubSec"));
         assert!(contains_subslice(&encrypted, b"/adbe.pkcs7.s5"));
 
-        // Alice decrypts cleanly.
+        // Alice decrypts cleanly with her Permissions::ALL preserved.
         let alice_file =
             decrypt_with_recipient_key(&encrypted, &alice_key).expect("Alice decrypts PDF");
         assert_eq!(alice_file.page_count(), 1);
+        assert!(alice_file.is_encrypted());
+        assert_eq!(alice_file.permissions(), Permissions::ALL);
         let title = alice_file
             .get(alice_file.trailer(), "Info")
             .as_dict()
@@ -2133,13 +2241,156 @@ mod tests {
             .map(PdfString::to_text);
         assert_eq!(title.as_deref(), Some("Security Extensions Test"));
 
-        // Bob also decrypts cleanly.
+        // Bob decrypts cleanly and receives ONLY his restricted Permissions::PRINT.
         let bob_file = decrypt_with_recipient_key(&encrypted, &bob_key).expect("Bob decrypts PDF");
         assert_eq!(bob_file.page_count(), 1);
+        assert!(bob_file.is_encrypted());
+        assert_eq!(bob_file.permissions(), Permissions::PRINT);
+        assert!(bob_file.permissions().can_print());
+        assert!(!bob_file.permissions().can_copy());
+        assert!(!bob_file.permissions().can_modify());
 
         // Mallory is rejected with WrongPassword.
         let mallory_res = decrypt_with_recipient_key(&encrypted, &mallory_key);
         assert!(matches!(mallory_res, Err(SyntaxError::WrongPassword)));
+    }
+
+    #[test]
+    fn mac_ignores_comment_spoofing_and_rejects_unverified_auth_attrs() {
+        let file = sample_file();
+        let plain_bytes = write(&file, &WriteOptions::default()).expect("writes PDF");
+        let key = [0x42u8; 32];
+
+        // A fake /MAC in a trailing comment must NOT be treated as a structural /MAC token.
+        let mut spoofed = plain_bytes;
+        let fake_cms = encode_hex_upper(&encode_cms_authenticated_data(&[0x11; 32]));
+        spoofed.extend_from_slice(format!("\n% /MAC <{fake_cms}>\n").as_bytes());
+        assert!(matches!(
+            verify_pdf_mac(&spoofed, &key),
+            Err(SyntaxError::Damaged(_))
+        ));
+
+        // CMS AuthenticatedData carrying unexpected authAttrs [2] must be rejected.
+        let mac_alg = der_sequence(&[&der_oid(OID_HMAC_WITH_SHA256), &der_tlv(0x05, &[])]);
+        let encap = der_sequence(&[&der_oid(OID_DATA)]);
+        let bogus_auth_attrs = der_tlv(0xA2, &[0x30, 0x00]);
+        let auth_data = der_sequence(&[
+            &der_integer(&[0]),
+            &der_tlv(0x31, &[]),
+            &mac_alg,
+            &encap,
+            &bogus_auth_attrs,
+            &der_tlv(0x04, &[0x22; 32]),
+        ]);
+        let cms_with_attrs = der_sequence(&[&der_oid(OID_AUTH_DATA), &der_tlv(0xA0, &auth_data)]);
+        assert!(decode_cms_authenticated_data(&cms_with_attrs).is_none());
+    }
+
+    #[test]
+    fn eff_enforces_checksum_cfm_and_decompression_limit() {
+        let base = sample_file();
+        let payload = vec![0x55_u8; 16_384];
+        let with_att = attach_protected_file(
+            &base,
+            "bomb.bin",
+            &payload,
+            "ef-pass",
+            &ProtectedAttachmentOptions::default(),
+        )
+        .expect("attaches");
+
+        // 1. Decompression limit exceeded returns LimitExceeded instead of OOM.
+        let raw_bytes = write(&with_att, &WriteOptions::default()).expect("writes");
+        let mut limits = Limits::default();
+        limits.max_decoded_stream = 1_024;
+        let tight = File::open(
+            Arc::from(raw_bytes),
+            &OpenOptions {
+                limits,
+                ..OpenOptions::default()
+            },
+        )
+        .expect("opens");
+        let bomb_res =
+            read_protected_attachment(&tight, "bomb.bin", &StaticAuth(Some("ef-pass".into())));
+        assert!(matches!(bomb_res, Err(SyntaxError::LimitExceeded(_))));
+
+        // 2. Stripping /Params /CheckSum must fail rather than bypassing HMAC authentication.
+        let mut stripped_edit = Edit::new(&with_att);
+        let ef_ids: Vec<ObjRef> = with_att
+            .object_ids()
+            .into_iter()
+            .filter(|&id| {
+                with_att
+                    .object(id)
+                    .as_stream()
+                    .is_some_and(|s| s.dict.is_type("EmbeddedFile"))
+            })
+            .collect();
+        assert_eq!(ef_ids.len(), 1);
+        let Object::Stream(ef_stream) = with_att.object(ef_ids[0]) else {
+            panic!("expected EmbeddedFile stream");
+        };
+        let mut ef_stream = Stream::clone(&ef_stream);
+        ef_stream.dict.remove("Params");
+        stripped_edit.set(ef_ids[0], ef_stream);
+        let stripped = stripped_edit.commit();
+        let no_cs =
+            read_protected_attachment(&stripped, "bomb.bin", &StaticAuth(Some("ef-pass".into())));
+        assert!(matches!(no_cs, Err(SyntaxError::Damaged(_))));
+
+        // 3. Changing /EFF /StdCF /CFM away from /AESV3 must be rejected.
+        let mut bad_cfm_edit = Edit::new(&with_att);
+        bad_cfm_edit.update_root(|root| {
+            if let Some(mut eff) = root.get("EFF").and_then(Object::as_dict).cloned()
+                && let Some(mut cf) = eff.get("StdCF").and_then(Object::as_dict).cloned()
+            {
+                cf.set("CFM", Object::name("V2"));
+                eff.set("StdCF", cf);
+                root.set("EFF", eff);
+            }
+        });
+        let bad_cfm = bad_cfm_edit.commit();
+        let cfm_res =
+            read_protected_attachment(&bad_cfm, "bomb.bin", &StaticAuth(Some("ef-pass".into())));
+        assert!(matches!(
+            cfm_res,
+            Err(SyntaxError::UnsupportedEncryption(_))
+        ));
+    }
+
+    #[test]
+    fn parse_object_from_xref_breaks_self_referential_length_cycle() {
+        let mut raw = b"%PDF-1.7\n".to_vec();
+        let o1 = raw.len();
+        raw.extend_from_slice(b"1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n");
+        let o2 = raw.len();
+        raw.extend_from_slice(b"2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n");
+        let o3 = raw.len();
+        raw.extend_from_slice(b"3 0 obj\n<</Length 3 0 R>>\nstream\nabc\nendstream\nendobj\n");
+        let xref_pos = raw.len();
+        raw.extend_from_slice(
+            format!(
+                "xref\n0 4\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n\
+                 trailer\n<</Size 4/Root 1 0 R>>\nstartxref\n{xref_pos}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let limits = Limits::default();
+        let diagnostics = Diagnostics::new();
+        let loaded = xref::load(
+            &xref::Source {
+                data: &raw,
+                header: 0,
+                available: None,
+                limits: &limits,
+                diagnostics: &diagnostics,
+            },
+            None,
+        )
+        .expect("loads xref");
+        let parsed = parse_object_from_xref(&raw, &loaded, 3).expect("does not stack overflow");
+        assert_eq!(parsed.1.as_deref(), Some(&b"abc"[..]));
     }
 
     // -----------------------------------------------------------------

@@ -696,7 +696,7 @@ fn single_char(text: &str) -> Option<char> {
     characters.next().filter(|_| characters.next().is_none())
 }
 
-/// Writes out the short font names that Acrobat's forms use.
+/// Writes out the short font names that PDF forms use.
 fn full_name(name: &str) -> &str {
     match name {
         "Helv" | "HeOb" => "Helvetica",

@@ -1099,6 +1099,10 @@ impl Font {
 }
 
 impl Font {
+    pub(crate) const fn core_font(&self) -> &CoreFont {
+        &self.inner
+    }
+
     /// Pure-Rust font loader from bytes.
     ///
     /// # Errors

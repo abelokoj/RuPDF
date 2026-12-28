@@ -15,13 +15,13 @@ use rupdf_pdf::protect::{
     flatten_rotation, image_as_page, list_stamps, ndown, nup, overlay, remove_stamps, resize_pages,
     split_by_bookmarks, split_by_max_bytes, split_every_n, underlay,
 };
-use rupdf_pdf::syntax::write::{WriteOptions, save};
+use rupdf_pdf::syntax::write::{Garbage, StreamMode, WriteOptions, save};
 use rupdf_pdf::syntax::{File, OpenOptions};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::{RunIo, parse_byte_size, parse_hex_rgb};
+use crate::output_fmt::{RunIo, build_loader_options, parse_byte_size, parse_hex_rgb};
 use crate::pages::parse_page_range;
 
 // =========================================================================
@@ -92,7 +92,7 @@ fn write_assemble_help(io: &mut RunIo<'_>) -> CliResult<()> {
 
 /// Extracts the first non-flag action token while preserving any leading global flags (`--json`,
 /// `--font-dir`, `--cmap-dir`) so they are forwarded to the action parser.
-fn extract_subaction(args: &[String]) -> (Option<String>, Vec<String>) {
+pub(crate) fn extract_subaction(args: &[String]) -> (Option<String>, Vec<String>) {
     let mut forwarded = Vec::with_capacity(args.len());
     let mut action: Option<String> = None;
     let mut i = 0;
@@ -917,6 +917,14 @@ fn run_collect(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         return Ok(());
     }
 
+    if !io.font_dirs.is_empty()
+        || !io.cmap_dirs.is_empty()
+        || !parsed.long_values("font-dir").is_empty()
+        || !parsed.long_values("cmap-dir").is_empty()
+    {
+        let _ = build_loader_options(io, &parsed)?;
+    }
+
     let input_path = parsed.positionals()[0].clone();
     let range_spec = parsed
         .long_value("pages")
@@ -1087,6 +1095,14 @@ pub(crate) fn run_split(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ));
     }
 
+    if !io.font_dirs.is_empty()
+        || !io.cmap_dirs.is_empty()
+        || !parsed.long_values("font-dir").is_empty()
+        || !parsed.long_values("cmap-dir").is_empty()
+    {
+        let _ = build_loader_options(io, &parsed)?;
+    }
+
     let file = open_pdf(input_path, password_of(&parsed))?;
     let out_dir = PathBuf::from(parsed.long_value("output-dir").unwrap_or("."));
     fs::create_dir_all(&out_dir)?;
@@ -1137,10 +1153,15 @@ pub(crate) fn run_split(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         mode_label = "max-bytes";
         let max_bytes = parse_byte_size(limit_raw)?;
         let chunks = split_by_max_bytes(&file, max_bytes)?;
+        let max_bytes_write_opts = WriteOptions {
+            garbage: Garbage::Unused,
+            streams: StreamMode::Compress,
+            ..WriteOptions::default()
+        };
         for (idx, part) in chunks.into_iter().enumerate() {
             let filename = format!("{prefix}_{:03}.pdf", idx + 1);
             let dest = out_dir.join(filename);
-            save(&part, &dest, &write_opts)?;
+            save(&part, &dest, &max_bytes_write_opts)?;
             let bytes = fs::metadata(&dest).map_or(0, |m| m.len());
             part_reports.push(json!({
                 "path": dest.to_string_lossy(),
@@ -1334,6 +1355,14 @@ pub(crate) fn run_stamp(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             io.program
         )?;
         return Ok(());
+    }
+
+    if !io.font_dirs.is_empty()
+        || !io.cmap_dirs.is_empty()
+        || !parsed.long_values("font-dir").is_empty()
+        || !parsed.long_values("cmap-dir").is_empty()
+    {
+        let _ = build_loader_options(io, &parsed)?;
     }
 
     let input_path = parsed.positionals()[0].clone();

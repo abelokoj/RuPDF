@@ -18,8 +18,8 @@ use std::sync::Arc;
 use rupdf_codec::image::encode::png;
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, SeparationBehavior, Separations};
-use rupdf_core::{CancelToken, Rect};
-use rupdf_display::{PageOptions, PagedDocument};
+use rupdf_core::{CancelToken, Matrix, Rect};
+use rupdf_display::{DisplayList, PageOptions, PagedDocument};
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::content::page_usage;
 use rupdf_pdf::interactive::{
@@ -37,7 +37,7 @@ use rupdf_render::{AlphaChannel, Background, Depth, RenderOptions, Renderer, Sam
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::error::{CliError, CliResult};
+use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK};
 use crate::output_fmt::{RunIo, build_loader_options};
 
 const PROCESS_PLATES: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
@@ -154,7 +154,7 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             ..OpenOptions::default()
         },
     )?;
-    let loader_opts = build_loader_options(&parsed)?;
+    let loader_opts = build_loader_options(io, &parsed)?;
     let loader = Loader::new(file.clone(), loader_opts);
     let cancel = CancelToken::new();
 
@@ -322,7 +322,7 @@ fn parse_rect_arg(spec: &str) -> CliResult<RedactionArea> {
 /// # Errors
 ///
 /// Returns [`CliError`] if arguments are invalid, input or `ICC` files cannot be read, or saving fails.
-pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let spec = FlagSpec {
         short: "p:o:",
         long: &[
@@ -359,7 +359,7 @@ pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult
                --json                 Emit JSON conversion report",
             io.program
         )?;
-        return Ok(());
+        return Ok(EXIT_OK);
     }
 
     let input_path = &parsed.positionals()[0];
@@ -382,7 +382,7 @@ pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult
         .transpose()
         .map_err(CliError::from)?;
 
-    let loader_opts = build_loader_options(&parsed)?;
+    let loader_opts = build_loader_options(io, &parsed)?;
     let mut opts = PdfAConvertOptions::new(target);
     opts.output_intent_icc = icc_bytes;
     opts.title = parsed.long_value("title").map(str::to_owned);
@@ -433,7 +433,11 @@ pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult
             "remaining_violations": report.remaining_violations.len(),
             "blockers": blockers,
         }))?;
-        return Ok(());
+        return Ok(if report.converted {
+            EXIT_OK
+        } else {
+            EXIT_CHECK_FAILED
+        });
     }
 
     writeln!(
@@ -454,7 +458,11 @@ pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult
             blocker.clause, blocker.reason
         )?;
     }
-    Ok(())
+    Ok(if report.converted {
+        EXIT_OK
+    } else {
+        EXIT_CHECK_FAILED
+    })
 }
 
 // =========================================================================
@@ -536,9 +544,11 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             TagOverwritePolicy::PreserveExisting
         };
         let (tagged, report) = auto_tag_pdf(&file, &opts)?;
-        file = tagged;
+        modified = !report.skipped_already_tagged;
+        if modified {
+            file = tagged;
+        }
         auto_report = Some(report);
-        modified = true;
     }
 
     let mut editor = TagEditor::load(&file);
@@ -558,10 +568,15 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         modified = true;
     }
 
-    if modified {
-        let dest = output_path.unwrap_or("tagged.pdf");
+    let saved_output = if modified {
+        let dest = output_path.ok_or_else(|| {
+            CliError::usage("tag requires -o / --output <out.pdf> when modifying a PDF")
+        })?;
         save(&file, dest, &WriteOptions::default())?;
-    }
+        Some(dest)
+    } else {
+        None
+    };
 
     let show_dump = do_dump || !modified;
     if json_mode {
@@ -596,7 +611,7 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         io.write_json(&json!({
             "command": "tag",
             "input": input_path,
-            "output": modified.then(|| output_path.unwrap_or("tagged.pdf")),
+            "output": saved_output,
             "node_count": nodes.len(),
             "auto_tag": auto_json,
             "nodes": if show_dump { Value::Array(nodes) } else { Value::Null },
@@ -617,12 +632,8 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             report.total_mcids
         )?;
     }
-    if modified {
-        writeln!(
-            io.stdout,
-            "Saved tagged PDF -> {}",
-            output_path.unwrap_or("tagged.pdf")
-        )?;
+    if let Some(dest) = saved_output {
+        writeln!(io.stdout, "Saved tagged PDF -> {dest}")?;
     }
     if show_dump {
         write!(io.stdout, "{}", editor.dump_tree())?;
@@ -670,14 +681,18 @@ pub(crate) struct SeparationExport {
 /// # Errors
 ///
 /// Returns [`CliError`] if page interpretation, rendering, `PNG` encoding, or filesystem I/O fails.
-pub(crate) fn export_separations(
+pub(crate) fn export_separations<F>(
     pdf: &PdfDocument,
     pages: &[usize],
-    dpi: f32,
+    dpi: (f32, f32),
     out_dir: &Path,
     cancel: &CancelToken,
-) -> CliResult<Vec<SeparationExport>> {
-    if !dpi.is_finite() || dpi <= 0.0 {
+    mut prepare_page: F,
+) -> CliResult<Vec<SeparationExport>>
+where
+    F: FnMut(usize) -> CliResult<(Arc<DisplayList>, Matrix)>,
+{
+    if !dpi.0.is_finite() || dpi.0 <= 0.0 || !dpi.1.is_finite() || dpi.1 <= 0.0 {
         return Err(CliError::usage(
             "separation DPI must be finite and positive",
         ));
@@ -701,7 +716,10 @@ pub(crate) fn export_separations(
             }
         }
 
-        let mut render_opts = RenderOptions::for_resolution(dpi);
+        let (display_list, transform) = prepare_page(page_index)?;
+        let mut render_opts = RenderOptions::default();
+        render_opts.transform = transform;
+        render_opts.resolution = dpi;
         render_opts.space = cmyk;
         render_opts.alpha = AlphaChannel::None;
         render_opts.background = Background::Paper;
@@ -709,14 +727,6 @@ pub(crate) fn export_separations(
         render_opts.separations = seps;
         render_opts.cancel = cancel.clone();
 
-        let mut page_opts = PageOptions::default();
-        page_opts.cancel = cancel.clone();
-        let display_list = pdf.display_list(page_index, &page_opts).map_err(|err| {
-            CliError::runtime(format!(
-                "page {} display list failed: {err}",
-                page_index + 1
-            ))
-        })?;
         let renderer = Renderer::new(render_opts);
         let pixmap = renderer.render(&display_list)?;
 
@@ -768,7 +778,7 @@ pub(crate) fn export_separations(
                 stride: width as usize,
                 data: gray_bytes,
                 icc: None,
-                dpi: Some((dpi, dpi)),
+                dpi: Some(dpi),
                 orientation: 1,
             };
             let png_bytes = png(&image)?;

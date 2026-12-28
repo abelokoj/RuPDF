@@ -155,7 +155,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_stextCopyArea<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Exports `StructuredText` in format code (`0`=Text, `1`=FlatText, `2`=Html, `3`=Xhtml, `4`=Xml, `5`=Json, `6`=Markdown, `7`=Csv).
+/// Exports `StructuredText` in format code (`0`=Text, `1`=`FlatText`, `2`=Html, `3`=Xhtml, `4`=Xml, `5`=Json, `6`=Markdown, `7`=Csv).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_stextFormat<'local>(
     mut unowned_env: EnvUnowned<'local>,

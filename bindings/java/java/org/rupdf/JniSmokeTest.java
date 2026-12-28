@@ -467,6 +467,65 @@ public final class JniSmokeTest {
             }
         }
 
+        // Verify non-destructive DrawDevice.flush(), Pixmap.clear(), PDFObject.asLong() 64-bit precision,
+        // incremental multi-stroke ink annotations, Greek/Cyrillic simple font encodings, and RuPdfInputStream.
+        try (Pixmap clearPix = new Pixmap(ColorSpace.DeviceRGB, 0, 0, 8, 8, true)) {
+            clearPix.clear(255);
+            check(clearPix.getSample(0, 0, 3) == 255, "clear(255) should leave alpha opaque");
+            clearPix.clear();
+            check(clearPix.getSample(0, 0, 3) == 0, "clear() on alpha pixmap should clear transparent zero");
+
+            try (DrawDevice dev = new DrawDevice(clearPix);
+                 Path rectPath = new Path()) {
+                rectPath.moveTo(0, 0);
+                rectPath.lineTo(4, 0);
+                rectPath.lineTo(4, 4);
+                rectPath.lineTo(0, 4);
+                rectPath.closePath();
+                dev.fillPath(rectPath, false, Matrix.Identity(), ColorSpace.DeviceRGB, new float[] {1.0f, 0.0f, 0.0f}, 1.0f);
+                dev.flush();
+                // Device must remain open for subsequent draws after flush().
+                dev.fillPath(rectPath, false, Matrix.Translate(4.0f, 4.0f), ColorSpace.DeviceRGB, new float[] {0.0f, 0.0f, 1.0f}, 1.0f);
+            }
+            check(clearPix.getSample(1, 1, 0) > 200, "First flushed red draw should be present");
+            check(clearPix.getSample(5, 5, 2) > 200, "Second draw after flush() should also succeed");
+        }
+
+        try (PDFDocument utilPdf = new PDFDocument();
+             Font helvetica = new Font("Helvetica")) {
+            long precise = (1L << 55) + 7L;
+            try (PDFObject bigInt = utilPdf.newInteger(precise)) {
+                check(bigInt.asLong() == precise, "PDFObject.asLong() must preserve >53-bit integers");
+            }
+            try (PDFObject greekFont = utilPdf.addSimpleFont(helvetica, PDFDocument.ENCODING_GREEK);
+                 PDFObject greekEnc = greekFont.get("Encoding");
+                 PDFObject cyrFont = utilPdf.addSimpleFont(helvetica, PDFDocument.ENCODING_CYRILLIC);
+                 PDFObject cyrEnc = cyrFont.get("Encoding")) {
+                check(greekEnc.isDictionary(), "Greek simple font should emit custom Encoding dictionary");
+                check(cyrEnc.isDictionary(), "Cyrillic simple font should emit custom Encoding dictionary");
+            }
+            try (PDFObject ignoredPage = utilPdf.insertPage(0, 300.0f, 300.0f, 0);
+                 PDFPage p = utilPdf.loadPage(0);
+                 PDFAnnotation ink = p.createAnnotation(PDFAnnotation.TYPE_INK, new Rect(10, 10, 100, 100))) {
+                ink.addInkListStroke();
+                ink.addInkListStrokeVertex(15.0f, 15.0f);
+                ink.addInkListStrokeVertex(35.0f, 35.0f);
+                ink.addInkListStroke();
+                ink.addInkListStrokeVertex(50.0f, 20.0f);
+                ink.addInkListStrokeVertex(80.0f, 60.0f);
+                Point[][] strokes = ink.getInkList();
+                check(strokes.length == 2 && strokes[0].length == 2 && strokes[1].length == 2,
+                        "Incremental addInkListStroke + addInkListStrokeVertex must preserve 2 distinct strokes");
+                try (DisplayList annotDl = ink.toDisplayList()) {
+                    check(annotDl.getBounds().width() > 0.0f, "Isolated annotation display list should have valid bounds");
+                }
+            }
+        }
+
+        try (RuPdfInputStream ris = new RuPdfInputStream("RuPDF".getBytes(StandardCharsets.UTF_8))) {
+            check(ris.available() == 5 && ris.read() == 'R', "RuPdfInputStream should read bytes cleanly");
+        }
+
         long afterHandles = Context.activeHandleCount();
         check(afterHandles == beforeHandles,
                 "native handle leak detected: before=" + beforeHandles + ", after=" + afterHandles);

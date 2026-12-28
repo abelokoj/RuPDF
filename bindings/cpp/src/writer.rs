@@ -11,7 +11,7 @@ use rupdf::{
 use crate::document::{RupdfDisplayList, RupdfDocument};
 use crate::error::{
     FfiError, RupdfError, cstr_to_str, ffi_catch, ffi_try_code, ffi_try_ptr, ffi_try_string,
-    free_box, opt_cstr_to_str, require_mut, require_ref,
+    free_box, opt_cstr_to_str, raw_slice, require_mut, require_ref,
 };
 use crate::{RupdfErrorCode, bytes_into_raw};
 
@@ -268,9 +268,8 @@ pub unsafe extern "C" fn rupdf_document_convert_to_path(
                 Some(s) if !s.trim().is_empty() => WriterOptions::parse(s)?,
                 _ => WriterOptions::default(),
             };
-            let selected = if !pages.is_null() && page_count > 0 {
-                // SAFETY: caller guarantees `pages` has `page_count` readable `usize` elements.
-                Some(std::slice::from_raw_parts(pages, page_count))
+            let selected = if page_count > 0 {
+                Some(raw_slice(pages, page_count, "pages")?)
             } else {
                 None
             };
@@ -314,9 +313,8 @@ pub unsafe extern "C" fn rupdf_document_convert_to_bytes(
                 Some(s) if !s.trim().is_empty() => WriterOptions::parse(s)?,
                 _ => WriterOptions::default(),
             };
-            let selected = if !pages.is_null() && page_count > 0 {
-                // SAFETY: caller guarantees `pages` has `page_count` readable elements.
-                Some(std::slice::from_raw_parts(pages, page_count))
+            let selected = if page_count > 0 {
+                Some(raw_slice(pages, page_count, "pages")?)
             } else {
                 None
             };

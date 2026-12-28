@@ -1,7 +1,9 @@
 //! Shared scripting runtime state, sandboxed filesystem access, and value conversion helpers.
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, mpsc};
@@ -124,7 +126,6 @@ impl ScriptState {
                 .unwrap_or_else(|_| PathBuf::from("."))
                 .join(candidate)
         };
-        let normalized = normalize_lexical(&resolved);
 
         match &self.file_access {
             FileAccess::Unrestricted => Ok(if candidate.is_absolute() {
@@ -138,18 +139,23 @@ impl ScriptState {
                 "filesystem read"
             })),
             FileAccess::AllowedDirs(dirs) => {
-                let target_check = if write {
-                    let parent = normalized.parent().unwrap_or(&normalized);
-                    fs::canonicalize(parent)
-                        .unwrap_or_else(|_| normalize_lexical(parent))
-                        .join(normalized.file_name().unwrap_or_default())
-                } else {
-                    fs::canonicalize(&normalized).unwrap_or_else(|_| normalized.clone())
-                };
+                if raw_path.is_empty() {
+                    return Err(ScriptError::not_allowed("empty path"));
+                }
+                if write
+                    && !matches!(
+                        candidate.components().next_back(),
+                        Some(Component::Normal(_))
+                    )
+                {
+                    return Err(ScriptError::not_allowed("path outside --allow-dir"));
+                }
                 for dir in dirs {
-                    let allowed = fs::canonicalize(dir).unwrap_or_else(|_| normalize_lexical(dir));
-                    if target_check.starts_with(&allowed) {
-                        return Ok(target_check);
+                    let Ok(allowed) = fs::canonicalize(dir) else {
+                        continue;
+                    };
+                    if let Some(checked) = resolve_within_allowed_dir(&resolved, &allowed, write) {
+                        return Ok(checked);
                     }
                 }
                 Err(ScriptError::not_allowed("path outside --allow-dir"))
@@ -174,23 +180,72 @@ impl ScriptState {
                 ScriptError::error(format!("cannot create directory for {path:?}: {err}"))
             })?;
         }
+        if matches!(self.file_access, FileAccess::AllowedDirs(_))
+            && fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(ScriptError::not_allowed("writing through a symbolic link"));
+        }
         fs::write(&resolved, data)
             .map_err(|err| ScriptError::error(format!("cannot write {path:?}: {err}")))
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
+/// Resolves `resolved` against canonical `allowed_canonical`, walking upward to the deepest
+/// existing ancestor so new subdirectories match canonical prefixes (including Windows `\\?\` and
+/// macOS `/private/var`), rejecting `..` suffix components, and rejecting leaf symlinks on write.
+fn resolve_within_allowed_dir(
+    resolved: &Path,
+    allowed_canonical: &Path,
+    write: bool,
+) -> Option<PathBuf> {
+    if write
+        && let Ok(meta) = fs::symlink_metadata(resolved)
+        && meta.file_type().is_symlink()
+    {
+        return None;
+    }
+
+    let mut cur = resolved.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canon_ancestor = loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let canon = fs::canonicalize(&cur).ok()?;
+                break canon;
             }
-            other => out.push(other),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                match cur.components().next_back()? {
+                    Component::Normal(seg) => suffix.push(seg.to_os_string()),
+                    _ => return None,
+                }
+                cur = cur.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    };
+
+    if !canon_ancestor.starts_with(allowed_canonical) {
+        return None;
+    }
+
+    let mut final_path = canon_ancestor;
+    for seg in suffix.into_iter().rev() {
+        final_path.push(seg);
+    }
+
+    if !final_path.starts_with(allowed_canonical) {
+        return None;
+    }
+    if write && let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let canon_final = fs::canonicalize(&final_path).ok()?;
+        if !canon_final.starts_with(allowed_canonical) {
+            return None;
         }
     }
-    out
+    Some(final_path)
 }
 
 /// Sentinel error name thrown by `quit(code)` so the runner exits cleanly without error text.
@@ -258,14 +313,25 @@ pub(crate) fn val_to_bool(v: &Value, default: bool) -> bool {
     }
 }
 
+/// Maximum length accepted for a plain (non-`Array`, non-`Buffer`) array-like object without
+/// verifying density via own keys.
+const MAX_PLAIN_ARRAY_LIKE_LEN: usize = 65_536;
+
+/// Hard upper bound on bytes extracted from an array-like object.
+const MAX_VAL_TO_BYTES_LEN: usize = 64 * 1024 * 1024;
+
 /// Converts a JS `Buffer`, `string`, or numeric byte array into bytes.
 pub(crate) fn val_to_bytes(scope: &mut Scope<'_>, v: &Value) -> Result<Vec<u8>, ScriptError> {
     match v {
         Value::Undefined | Value::Null => Ok(Vec::new()),
         Value::String(s) => Ok(s.as_bytes().to_vec()),
         Value::Array(items) => {
+            scope.charge(items.len())?;
             let mut out = Vec::with_capacity(items.len());
-            for item in items {
+            for (i, item) in items.iter().enumerate() {
+                if i.is_multiple_of(64) {
+                    scope.charge(64)?;
+                }
                 let n = scope.to_number(item)?;
                 out.push((n.trunc() as i64 & 0xFF) as u8);
             }
@@ -273,16 +339,33 @@ pub(crate) fn val_to_bytes(scope: &mut Scope<'_>, v: &Value) -> Result<Vec<u8>, 
         }
         Value::Object(obj) => {
             if let Some(buf) = scope.host_value::<JsBuffer>(obj) {
-                return Ok(buf.bytes());
+                let bytes = buf.bytes();
+                scope.charge(bytes.len())?;
+                return Ok(bytes);
             }
             let len_val = scope.get(obj, "length")?;
             if let Some(len) = len_val.as_number()
                 && len.is_finite()
                 && len >= 0.0
             {
-                let len = (len as usize).min(64 * 1024 * 1024);
+                if len > MAX_VAL_TO_BYTES_LEN as f64 {
+                    return Err(ScriptError::MemoryLimit);
+                }
+                let len = len as usize;
+                // Reject huge sparse non-Array/non-Buffer objects (e.g. `{ length: 67108864 }`)
+                // before allocating or iterating millions of empty slots.
+                if len > MAX_PLAIN_ARRAY_LIKE_LEN {
+                    let own_keys = scope.keys(obj)?;
+                    if own_keys.len() < len {
+                        return Err(ScriptError::MemoryLimit);
+                    }
+                }
+                scope.charge(len)?;
                 let mut out = Vec::with_capacity(len);
                 for i in 0..len {
+                    if i.is_multiple_of(64) {
+                        scope.charge(64)?;
+                    }
                     let elem = scope.get(obj, &i.to_string())?;
                     let b = scope.to_number(&elem)?;
                     out.push((b.trunc() as i64 & 0xFF) as u8);
@@ -793,4 +876,141 @@ pub(crate) fn set_fn(
 ) -> Result<(), ScriptError> {
     let f = scope.function(name, arity, func)?;
     scope.set(target, name, &Value::Object(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rupdf_js::{RefusingHost, Runtime};
+
+    use super::*;
+
+    static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "rupdf_script_state_{label}_{}_{}",
+                std::process::id(),
+                id
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self { path: dir }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn check_path_and_write_file_allow_nested_subdirs_and_block_escapes_and_symlinks() {
+        let allowed = TempDir::new("allowed");
+        let outside = TempDir::new("outside");
+        let outside_file = outside.path.join("outside.txt");
+        fs::write(&outside_file, b"keep").expect("write outside");
+
+        let state = ScriptState::new(
+            FileAccess::AllowedDirs(vec![allowed.path.clone()]),
+            Some(allowed.path.clone()),
+            Limits::default(),
+            &[],
+            Vec::new(),
+            None,
+        );
+
+        // Nested not-yet-created directory under `--allow-dir` works across Windows/macOS/Linux.
+        state
+            .borrow()
+            .write_file("new_dir/sub/hello.txt", b"ok")
+            .expect("nested write inside --allow-dir should succeed");
+        assert_eq!(
+            fs::read(allowed.path.join("new_dir/sub/hello.txt")).expect("read written"),
+            b"ok"
+        );
+
+        // Traversal via `..` in nonexistent suffix or escaping root must be rejected.
+        assert!(
+            state
+                .borrow()
+                .check_path("nonexistent/../escape.txt", true)
+                .is_err()
+        );
+        assert!(state.borrow().check_path("../outside.txt", true).is_err());
+
+        #[cfg(unix)]
+        let symlink_setup = || -> Option<()> {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_file, allowed.path.join("live_leaf.txt")).expect("live symlink");
+            symlink(
+                outside.path.join("dangling.txt"),
+                allowed.path.join("dangling_leaf.txt"),
+            )
+            .expect("dangling symlink");
+            symlink(&outside.path, allowed.path.join("dir_escape")).expect("dir symlink");
+            Some(())
+        };
+        #[cfg(windows)]
+        let symlink_setup = || -> Option<()> {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            if let Err(err) = symlink_file(&outside_file, allowed.path.join("live_leaf.txt")) {
+                if err.raw_os_error() == Some(1314) {
+                    return None;
+                }
+                panic!("create live symlink: {err}");
+            }
+            symlink_file(
+                outside.path.join("dangling.txt"),
+                allowed.path.join("dangling_leaf.txt"),
+            )
+            .expect("dangling symlink");
+            symlink_dir(&outside.path, allowed.path.join("dir_escape")).expect("dir symlink");
+            Some(())
+        };
+
+        if symlink_setup().is_some() {
+            assert!(
+                state.borrow().write_file("live_leaf.txt", b"pwn").is_err(),
+                "live leaf symlink write must be rejected"
+            );
+            assert!(
+                state
+                    .borrow()
+                    .write_file("dangling_leaf.txt", b"pwn")
+                    .is_err(),
+                "dangling leaf symlink write must be rejected"
+            );
+            assert!(
+                state
+                    .borrow()
+                    .write_file("dir_escape/new_sub/pwn.txt", b"pwn")
+                    .is_err(),
+                "new subdir under escaping dir symlink must be rejected"
+            );
+            assert_eq!(fs::read(&outside_file).expect("outside intact"), b"keep");
+        }
+    }
+
+    #[test]
+    fn val_to_bytes_rejects_huge_sparse_object_with_sandbox_limit_error() {
+        let mut runtime = Runtime::new(Limits::default(), Box::new(RefusingHost));
+        let err = runtime
+            .enter(|scope| {
+                let val = scope.evaluate("test.js", "({ length: 67108864 })")?;
+                val_to_bytes(scope, &val)
+            })
+            .expect_err("sparse 64 MiB object must fail with sandbox limit error");
+        assert!(
+            matches!(err, ScriptError::MemoryLimit | ScriptError::StepLimit),
+            "expected sandbox limit error, got {err:?}"
+        );
+    }
 }

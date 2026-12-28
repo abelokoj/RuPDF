@@ -60,7 +60,7 @@ pub enum ExtendedProfile {
     WtpdfAccessibility,
     /// Well-Tagged PDF 1.0 (`WTPDF`) Reuse profile (ISO 32000-2 / PDF 2.0).
     WtpdfReuse,
-    /// `PDF/X-1a:2001` (ISO 15930-1: `CMYK`/spot only, no transparency).
+    /// `PDF/X-1a:2003` (ISO 15930-4: `CMYK`/spot only, no transparency, PDF 1.4).
     PdfX1a,
     /// `PDF/X-3:2002` (ISO 15930-6: color-managed `RGB`/`Lab`/`CMYK`, no transparency).
     PdfX3,
@@ -98,11 +98,11 @@ impl fmt::Display for ExtendedProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum PdfXLevel {
-    /// `PDF/X-1a:2001` (`CMYK`/gray/spot only, no transparency, PDF 1.3/1.4).
+    /// `PDF/X-1a:2003` (`CMYK`/gray/spot only, no transparency, PDF 1.4).
     X1a,
     /// `PDF/X-3:2002` (calibrated color allowed, no uncalibrated `DeviceRGB`, no transparency).
     X3,
-    /// `PDF/X-4` (calibrated color and transparency allowed, PDF 1.6+).
+    /// `PDF/X-4` (calibrated color and transparency allowed, PDF 1.6).
     #[default]
     X4,
 }
@@ -112,19 +112,18 @@ impl PdfXLevel {
     #[must_use]
     pub const fn pdfx_version_string(self) -> &'static str {
         match self {
-            Self::X1a => "PDF/X-1:2001",
+            Self::X1a => "PDF/X-1a:2003",
             Self::X3 => "PDF/X-3:2002",
             Self::X4 => "PDF/X-4",
         }
     }
 
-    /// Returns the optional `GTS_PDFXConformance` string used by `PDF/X-1a` and `PDF/X-3`.
+    /// Returns the optional `GTS_PDFXConformance` string used by `PDF/X-3`.
     #[must_use]
     pub const fn pdfx_conformance_string(self) -> Option<&'static str> {
         match self {
-            Self::X1a => Some("PDF/X-1a:2001"),
+            Self::X1a | Self::X4 => None,
             Self::X3 => Some("PDF/X-3:2002"),
-            Self::X4 => None,
         }
     }
 
@@ -339,7 +338,8 @@ pub fn prepare_pdfx(file: &File, options: &PdfXOptions) -> Result<File, WritePdf
         }
     }
 
-    // 3. Update /Info with GTS_PDFXVersion, optional GTS_PDFXConformance, /Trapped, and /Title.
+    // 3. Update /Info with GTS_PDFXVersion, optional GTS_PDFXConformance, /Trapped, /Title, and
+    // dates (needed by PDF/X-4 XMP requirements).
     let mut info = match edit.file().get(edit.file().trailer(), "Info") {
         Object::Dict(dict) => Dict::clone(&dict),
         _ => Dict::new(),
@@ -357,22 +357,46 @@ pub fn prepare_pdfx(file: &File, options: &PdfXOptions) -> Result<File, WritePdf
     if !info.contains_key("Title") {
         info.set("Title", PdfString::from_text("Untitled"));
     }
+    if options.level == PdfXLevel::X4 {
+        if !info.contains_key("CreationDate") {
+            info.set("CreationDate", PdfString::new(b"D:20260101000000Z"));
+        }
+        if !info.contains_key("ModDate") {
+            let mod_val = info
+                .get("CreationDate")
+                .cloned()
+                .unwrap_or_else(|| PdfString::new(b"D:20260101000000Z").into());
+            info.set("ModDate", mod_val);
+        }
+    }
     let title_for_xmp = edit
         .file()
         .get(&info, "Title")
         .as_string()
         .map_or_else(|| "Untitled".to_owned(), PdfString::to_text);
+    let info_created_iso = edit
+        .file()
+        .get(&info, "CreationDate")
+        .as_string()
+        .and_then(|s| crate::syntax::PdfDate::parse(&s.to_text()))
+        .map(format_xmp_iso8601);
+    let info_modified_iso = edit
+        .file()
+        .get(&info, "ModDate")
+        .as_string()
+        .and_then(|s| crate::syntax::PdfDate::parse(&s.to_text()))
+        .map(format_xmp_iso8601);
     let info_ref = edit.add(info);
     edit.set_trailer_entry("Info", Some(info_ref.into()));
 
     // 4. Ensure trailer /ID is a two-element array.
+    let digest = sha256(&icc_bytes);
     let has_id = edit
         .file()
         .get(edit.file().trailer(), "ID")
         .as_array()
         .is_some_and(|arr| arr.len() == 2);
     if !has_id {
-        let digest = sha256(&icc_bytes);
         let id_bytes = PdfString::new_hex(&digest[..16]);
         edit.set_trailer_entry(
             "ID",
@@ -380,13 +404,49 @@ pub fn prepare_pdfx(file: &File, options: &PdfXOptions) -> Result<File, WritePdf
         );
     }
 
-    // 5. Write uncompressed XMP packet with pdfxid:GTS_PDFXVersion.
+    // 5. Write uncompressed XMP packet with pdfxid:GTS_PDFXVersion, pdf:Trapped, and for X-4
+    // mandatory xmpMM:DocumentID, xmpMM:InstanceID, xmp:CreateDate, and xmp:ModifyDate.
     let mut xmp = XmpPacket::from_file(edit.file()).unwrap_or_default();
     if xmp.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
         xmp.title = Some(title_for_xmp);
     }
     xmp.trapped = Some(options.trapped);
     xmp.format = Some("application/pdf".to_owned());
+    if options.level == PdfXLevel::X4 {
+        if xmp
+            .document_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            xmp.document_id = Some(format_uuid_urn(&digest[..16]));
+        }
+        if xmp
+            .instance_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            xmp.instance_id = Some(format_uuid_urn(&digest[16..32]));
+        }
+        if xmp
+            .create_date
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            xmp.create_date =
+                Some(info_created_iso.unwrap_or_else(|| "2026-01-01T00:00:00Z".to_owned()));
+        }
+        if xmp
+            .modify_date
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            xmp.modify_date = Some(
+                info_modified_iso
+                    .or_else(|| xmp.create_date.clone())
+                    .unwrap_or_else(|| "2026-01-01T00:00:00Z".to_owned()),
+            );
+        }
+    }
     xmp.custom.insert(
         (
             NS_PDFX_ID.to_owned(),
@@ -409,11 +469,16 @@ pub fn prepare_pdfx(file: &File, options: &PdfXOptions) -> Result<File, WritePdf
 
     let mut prepared = edit.commit();
 
-    // Downgrade PDF header to 1.4 without object streams when preparing X-1a / X-3 from a
-    // newer PDF version.
-    if matches!(options.level, PdfXLevel::X1a | PdfXLevel::X3)
-        && prepared.version() > PdfVersion::new(1, 4)
-    {
+    // Enforce exact target PDF version: 1.4 (no object streams) for X-1a / X-3 when > 1.4,
+    // and PDF 1.6 for X-4 (ISO 15930-7, 6.1).
+    let target_rewrite: Option<(&[u8; 3], bool)> = match options.level {
+        PdfXLevel::X1a | PdfXLevel::X3 if prepared.version() > PdfVersion::new(1, 4) => {
+            Some((b"1.4", false))
+        }
+        PdfXLevel::X4 if prepared.version() != PdfVersion::new(1, 6) => Some((b"1.6", false)),
+        _ => None,
+    };
+    if let Some((ver_bytes, obj_stms)) = target_rewrite {
         let mut ver_edit = Edit::new(&prepared);
         ver_edit.update_root(|root| {
             root.remove("Version");
@@ -423,12 +488,12 @@ pub fn prepare_pdfx(file: &File, options: &PdfXOptions) -> Result<File, WritePdf
             &committed,
             &WriteOptions {
                 mode: WriteMode::Rewrite,
-                object_streams: false,
+                object_streams: obj_stms,
                 ..WriteOptions::default()
             },
         )?;
         if raw.starts_with(b"%PDF-") && raw.len() >= 8 {
-            raw[5..8].copy_from_slice(b"1.4");
+            raw[5..8].copy_from_slice(ver_bytes);
         }
         prepared = File::open(Arc::from(raw), &OpenOptions::default())?;
     }
@@ -587,7 +652,8 @@ fn check_pdfa4e(file: &File) -> ConformanceReport {
     // engineering 3D / RichMedia annotations (ISO 19005-4, 6.9).
     let mut report = check_conformance(file, Conformance::pdf_a(PdfALevel::A4f));
     report.violations.retain(|v| {
-        !(v.clause == "ISO 19005-1, 6.7.11" && v.message.contains("XMP pdfaid identification"))
+        !((v.clause == "ISO 19005-1, 6.7.11" || v.clause == "ISO 19005-4, 6.7.3")
+            && v.message.contains("XMP pdfaid identification"))
     });
     for v in &mut report.violations {
         v.standard = std_name;
@@ -599,14 +665,15 @@ fn check_pdfa4e(file: &File) -> ConformanceReport {
             .pdfa_conformance
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case("E"));
-        if !part_ok || !conf_ok {
+        let rev_ok = packet.pdfa_rev.as_deref() == Some("2020");
+        if !part_ok || !conf_ok || !rev_ok {
             push_violation(
                 &mut report,
                 std_name,
                 "ISO 19005-4, 6.7.3",
                 format!(
-                    "XMP pdfaid identification must specify part=4, conformance=E for PDF/A-4e (found part={:?}, conformance={:?})",
-                    packet.pdfa_part, packet.pdfa_conformance
+                    "XMP pdfaid identification must specify part=4, conformance=E, rev=2020 for PDF/A-4e (found part={:?}, conformance={:?}, rev={:?})",
+                    packet.pdfa_part, packet.pdfa_conformance, packet.pdfa_rev
                 ),
                 None,
             );
@@ -957,11 +1024,11 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
             format!("PDF/X-3 requires PDF 1.3 or 1.4, found {version}"),
             None,
         ),
-        PdfXLevel::X4 if version > PdfVersion::new(1, 7) => push_violation(
+        PdfXLevel::X4 if version != PdfVersion::new(1, 6) => push_violation(
             &mut report,
             std_name,
             "ISO 15930-7, 6.1",
-            format!("PDF/X-4 requires PDF 1.6 or 1.7, found {version}"),
+            format!("PDF/X-4 requires PDF 1.6, found {version}"),
             None,
         ),
         _ => {}
@@ -982,10 +1049,17 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
         );
     }
 
-    // 4. /Info dictionary: GTS_PDFXVersion, /Trapped (True/False), /Title.
+    // 4. /Info and XMP metadata: GTS_PDFXVersion, /Trapped (True/False, consistent), and
+    // PDF/X-4 mandatory XMP stream + xmpMM:DocumentID/InstanceID + xmp:CreateDate/ModifyDate.
     let info_obj = file.get(file.trailer(), "Info");
     let info_dict = info_obj.as_dict();
-    let xmp = XmpPacket::from_file(file);
+    let xmp_stream = match file.get(&root, "Metadata") {
+        Object::Stream(s) => Some(s),
+        _ => None,
+    };
+    let xmp = xmp_stream
+        .as_ref()
+        .and_then(|s| XmpPacket::parse(&file.stream_bytes(s).data).ok());
     let info_version = info_dict.and_then(|d| {
         file.get(d, "GTS_PDFXVersion")
             .as_string()
@@ -1000,43 +1074,175 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
             ))
             .cloned()
     });
-    let expected_ver = level.pdfx_version_string();
-    let version_claimed = info_version
-        .as_deref()
-        .is_some_and(|v| v.starts_with(expected_ver) || v == level.label())
-        || xmp_version
-            .as_deref()
-            .is_some_and(|v| v.starts_with(expected_ver) || v == level.label());
-    if !version_claimed {
-        push_violation(
-            &mut report,
-            std_name,
-            "ISO 15930, 6.7",
-            format!(
-                "missing or mismatched GTS_PDFXVersion (expected {expected_ver} in /Info or XMP pdfxid:GTS_PDFXVersion)"
+    let version_matches = |val: &str| match level {
+        PdfXLevel::X1a => {
+            val == "PDF/X-1a:2003"
+                || ((val == "PDF/X-1:2001" || val == "PDF/X-1a:2001")
+                    && version <= PdfVersion::new(1, 3))
+        }
+        PdfXLevel::X3 => val == "PDF/X-3:2002" || val == "PDF/X-3:2003",
+        PdfXLevel::X4 => val == "PDF/X-4" || val == "PDF/X-4p",
+    };
+
+    if level == PdfXLevel::X4 {
+        match &xmp_stream {
+            None => push_violation(
+                &mut report,
+                std_name,
+                "ISO 15930-7, 6.7.2",
+                "PDF/X-4 requires a catalog /Metadata XMP stream",
+                None,
             ),
-            None,
-        );
+            Some(stream) => {
+                if !file.stream_filters(stream).is_empty() {
+                    push_violation(
+                        &mut report,
+                        std_name,
+                        "ISO 15930-7, 6.7.2",
+                        "PDF/X-4 catalog /Metadata XMP stream must be uncompressed",
+                        None,
+                    );
+                }
+                match &xmp {
+                    None => push_violation(
+                        &mut report,
+                        std_name,
+                        "ISO 15930-7, 6.7.2",
+                        "PDF/X-4 catalog /Metadata stream is not a valid XMP packet",
+                        None,
+                    ),
+                    Some(packet) => {
+                        if !xmp_version.as_deref().is_some_and(version_matches) {
+                            push_violation(
+                                &mut report,
+                                std_name,
+                                "ISO 15930-7, 6.7.2",
+                                "PDF/X-4 requires XMP pdfxid:GTS_PDFXVersion = \"PDF/X-4\"",
+                                None,
+                            );
+                        }
+                        if packet
+                            .document_id
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            push_violation(
+                                &mut report,
+                                std_name,
+                                "ISO 15930-7, 6.7.2",
+                                "PDF/X-4 requires XMP xmpMM:DocumentID",
+                                None,
+                            );
+                        }
+                        if packet
+                            .instance_id
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            push_violation(
+                                &mut report,
+                                std_name,
+                                "ISO 15930-7, 6.7.2",
+                                "PDF/X-4 requires XMP xmpMM:InstanceID",
+                                None,
+                            );
+                        }
+                        if packet
+                            .create_date
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            push_violation(
+                                &mut report,
+                                std_name,
+                                "ISO 15930-7, 6.7.2",
+                                "PDF/X-4 requires XMP xmp:CreateDate",
+                                None,
+                            );
+                        }
+                        if packet
+                            .modify_date
+                            .as_deref()
+                            .is_none_or(|s| s.trim().is_empty())
+                        {
+                            push_violation(
+                                &mut report,
+                                std_name,
+                                "ISO 15930-7, 6.7.2",
+                                "PDF/X-4 requires XMP xmp:ModifyDate",
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(iv) = info_version.as_deref()
+            && !version_matches(iv)
+        {
+            push_violation(
+                &mut report,
+                std_name,
+                "ISO 15930-7, 6.7.2",
+                format!("/Info /GTS_PDFXVersion ({iv}) disagrees with PDF/X-4"),
+                None,
+            );
+        }
+    } else {
+        let info_ok = info_version.as_deref().is_some_and(version_matches);
+        let xmp_ok = xmp_version.as_deref().is_some_and(version_matches);
+        if !info_ok {
+            push_violation(
+                &mut report,
+                std_name,
+                "ISO 15930, 6.7",
+                format!(
+                    "missing or mismatched /Info /GTS_PDFXVersion for {std_name} (expected {}, found {:?})",
+                    level.pdfx_version_string(),
+                    info_version
+                ),
+                None,
+            );
+        }
+        if xmp_version.is_some() && !xmp_ok {
+            push_violation(
+                &mut report,
+                std_name,
+                "ISO 15930, 6.7",
+                format!(
+                    "XMP pdfxid:GTS_PDFXVersion ({:?}) disagrees with {std_name}",
+                    xmp_version
+                ),
+                None,
+            );
+        }
     }
 
-    let trapped_ok = info_dict
-        .and_then(|d| file.get(d, "Trapped").as_name().cloned())
-        .is_some_and(|n| matches!(n.as_bytes(), b"True" | b"False"))
-        || xmp
-            .as_ref()
-            .and_then(|p| p.trapped)
-            .is_some_and(|t| matches!(t, Trapped::True | Trapped::False));
-    if !trapped_ok {
+    let info_trapped_name = info_dict.and_then(|d| file.get(d, "Trapped").as_name().cloned());
+    let info_trapped = info_trapped_name.as_ref().map(|n| match n.as_bytes() {
+        b"True" => Trapped::True,
+        b"False" => Trapped::False,
+        _ => Trapped::Unknown,
+    });
+    let xmp_trapped = xmp.as_ref().and_then(|p| p.trapped);
+    let trapped_valid = match (info_trapped, xmp_trapped) {
+        (Some(Trapped::Unknown), _) | (_, Some(Trapped::Unknown)) => false,
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) => level != PdfXLevel::X4,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    if !trapped_valid {
         push_violation(
             &mut report,
             std_name,
             "ISO 15930, 6.7.2",
-            "PDF/X requires /Trapped to be /True or /False",
+            "PDF/X requires consistent /Trapped (True or False, never Unknown or conflicting between /Info and XMP)",
             None,
         );
     }
 
-    // 5. GTS_PDFX OutputIntent required.
+    // 5. GTS_PDFX OutputIntent with valid /DestOutputProfile required.
     let mut oi_space: Option<IccSpace> = None;
     let mut found_pdfx_oi = false;
     if let Object::Array(intents) = file.get(&root, "OutputIntents") {
@@ -1066,41 +1272,52 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
                     item.as_reference(),
                 );
             }
-            if let Object::Stream(profile_stream) = file.get(dict, "DestOutputProfile") {
-                let bytes = file.stream_bytes(&profile_stream).data;
-                match IccProfile::parse(&bytes) {
-                    Ok(profile) => {
-                        oi_space = Some(profile.space());
-                        if level == PdfXLevel::X1a && profile.space() != IccSpace::Cmyk {
-                            push_violation(
-                                &mut report,
-                                std_name,
-                                "ISO 15930-1, 6.2.2",
-                                "PDF/X-1a GTS_PDFX OutputIntent must use a CMYK ICC profile",
-                                item.as_reference(),
-                            );
+            match file.get(dict, "DestOutputProfile") {
+                Object::Stream(profile_stream) => {
+                    let bytes = file.stream_bytes(&profile_stream).data;
+                    match IccProfile::parse(&bytes) {
+                        Ok(profile) => {
+                            oi_space = Some(profile.space());
+                            if level == PdfXLevel::X1a && profile.space() != IccSpace::Cmyk {
+                                push_violation(
+                                    &mut report,
+                                    std_name,
+                                    "ISO 15930-1, 6.2.2",
+                                    "PDF/X-1a GTS_PDFX OutputIntent must use a CMYK ICC profile",
+                                    item.as_reference(),
+                                );
+                            }
+                            if matches!(level, PdfXLevel::X1a | PdfXLevel::X3)
+                                && profile.version().0 >= 4
+                            {
+                                push_violation(
+                                    &mut report,
+                                    std_name,
+                                    "ISO 15930, 6.2.2",
+                                    "PDF/X-1a and PDF/X-3 require an ICC v2 DestOutputProfile",
+                                    item.as_reference(),
+                                );
+                            }
                         }
-                        if matches!(level, PdfXLevel::X1a | PdfXLevel::X3)
-                            && profile.version().0 >= 4
-                        {
+                        Err(_) => {
                             push_violation(
                                 &mut report,
                                 std_name,
                                 "ISO 15930, 6.2.2",
-                                "PDF/X-1a and PDF/X-3 require an ICC v2 DestOutputProfile",
+                                "GTS_PDFX OutputIntent /DestOutputProfile is not a valid ICC profile",
                                 item.as_reference(),
                             );
                         }
                     }
-                    Err(_) => {
-                        push_violation(
-                            &mut report,
-                            std_name,
-                            "ISO 15930, 6.2.2",
-                            "GTS_PDFX OutputIntent /DestOutputProfile is not a valid ICC profile",
-                            item.as_reference(),
-                        );
-                    }
+                }
+                _ => {
+                    push_violation(
+                        &mut report,
+                        std_name,
+                        "ISO 15930, 6.2.2",
+                        "GTS_PDFX OutputIntent must contain a /DestOutputProfile ICC profile stream",
+                        item.as_reference(),
+                    );
                 }
             }
         }
@@ -1116,8 +1333,18 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
     }
 
     // 6. Every page must define /TrimBox or /ArtBox (and not both).
+    // 7. Recursively scan pages (including inherited /Resources, Form XObjects, annotation /AP,
+    //    tiling/shading /Pattern, /Shading, and inline images) for color spaces and transparency.
+    let mut color_usage = PdfXColorUsage::default();
+    let mut found_transparency = false;
+    let mut visited_substreams: HashSet<ObjRef> = HashSet::new();
+    let mut visited_pages: HashSet<ObjRef> = HashSet::new();
+
     for page_idx in 0..file.page_count() {
         if let Ok(page) = file.page(page_idx) {
+            if let Some(pid) = page.id() {
+                visited_pages.insert(pid);
+            }
             let has_trim = page.dict().contains_key("TrimBox");
             let has_art = page.dict().contains_key("ArtBox");
             if !has_trim && !has_art {
@@ -1143,12 +1370,27 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
                     page.id(),
                 );
             }
+            if let Some(group) = file.get(page.dict(), "Group").as_dict()
+                && file
+                    .get(group, "S")
+                    .as_name()
+                    .is_some_and(|n| *n == "Transparency")
+            {
+                found_transparency = true;
+            }
+            let inherited_res = page
+                .attribute("Resources")
+                .and_then(|o| file.resolve(o).as_dict().cloned());
+            walk_page_pdfx(
+                file,
+                page.dict(),
+                inherited_res.as_ref(),
+                &mut visited_substreams,
+                &mut color_usage,
+                &mut found_transparency,
+            );
         }
     }
-
-    // 7. Scan objects for color spaces, transparency, fonts, forbidden actions, and filters.
-    let mut color_usage = PdfXColorUsage::default();
-    let mut found_transparency = false;
 
     for id in file.object_ids().into_iter().take(MAX_WALK) {
         let obj = file.object(id);
@@ -1193,7 +1435,15 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
                 if dict.contains_key("SMask") {
                     found_transparency = true;
                 }
-                record_pdfx_colorspace(file, &file.get(dict, "ColorSpace"), &mut color_usage);
+                if !visited_substreams.contains(&id) {
+                    record_pdfx_colorspace(
+                        file,
+                        &file.get(dict, "ColorSpace"),
+                        false,
+                        false,
+                        &mut color_usage,
+                    );
+                }
             }
             if file
                 .get(dict, "Subtype")
@@ -1243,7 +1493,7 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
             }
         }
 
-        if dict.is_type("Page") {
+        if dict.is_type("Page") && !visited_pages.contains(&id) {
             if let Some(group) = file.get(dict, "Group").as_dict()
                 && file
                     .get(group, "S")
@@ -1252,7 +1502,15 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
             {
                 found_transparency = true;
             }
-            scan_page_pdfx_colors(file, dict, &mut color_usage);
+            let own_res = file.get(dict, "Resources").as_dict().cloned();
+            walk_page_pdfx(
+                file,
+                dict,
+                own_res.as_ref(),
+                &mut visited_substreams,
+                &mut color_usage,
+                &mut found_transparency,
+            );
         }
 
         if let Some(action_type) = file.get(dict, "S").as_name()
@@ -1274,27 +1532,40 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
     // Color space enforcement per PDF/X level.
     match level {
         PdfXLevel::X1a => {
-            if color_usage.uncalibrated_rgb || color_usage.calibrated_non_cmyk {
+            if color_usage.uncalibrated_rgb
+                || color_usage.calibrated_non_cmyk
+                || color_usage.icc_based
+            {
                 push_violation(
                     &mut report,
                     std_name,
-                    "ISO 15930-1, 6.2.3",
-                    "PDF/X-1a allows only CMYK, DeviceGray, and Spot/Separation color spaces; RGB, Lab, and ICC-based non-CMYK colors are forbidden",
+                    "ISO 15930-4, 6.2.3",
+                    "PDF/X-1a allows only CMYK, DeviceGray, and Spot/Separation color spaces; RGB, Lab, CalGray/CalRGB, and all ICCBased color spaces are forbidden",
                     None,
                 );
             }
         }
         PdfXLevel::X3 | PdfXLevel::X4 => {
+            let clause = if level == PdfXLevel::X3 {
+                "ISO 15930-6, 6.2.3"
+            } else {
+                "ISO 15930-7, 6.2.4"
+            };
             if color_usage.uncalibrated_rgb && oi_space != Some(IccSpace::Rgb) {
                 push_violation(
                     &mut report,
                     std_name,
-                    if level == PdfXLevel::X3 {
-                        "ISO 15930-6, 6.2.3"
-                    } else {
-                        "ISO 15930-7, 6.2.4"
-                    },
+                    clause,
                     "uncalibrated DeviceRGB is forbidden in PDF/X-3 and PDF/X-4 without a DefaultRGB calibrated space or RGB OutputIntent",
+                    None,
+                );
+            }
+            if color_usage.uncalibrated_cmyk && oi_space != Some(IccSpace::Cmyk) {
+                push_violation(
+                    &mut report,
+                    std_name,
+                    clause,
+                    "uncalibrated DeviceCMYK is forbidden in PDF/X-3 and PDF/X-4 without a DefaultCMYK calibrated space or CMYK OutputIntent",
                     None,
                 );
             }
@@ -1343,25 +1614,93 @@ fn check_pdfx_file(file: &File, level: PdfXLevel) -> ConformanceReport {
 #[derive(Debug, Default)]
 struct PdfXColorUsage {
     uncalibrated_rgb: bool,
+    uncalibrated_cmyk: bool,
     calibrated_non_cmyk: bool,
+    icc_based: bool,
 }
 
-fn record_pdfx_colorspace(file: &File, obj: &Object, usage: &mut PdfXColorUsage) {
+fn format_uuid_urn(bytes: &[u8]) -> String {
+    let mut b = [0_u8; 16];
+    let n = bytes.len().min(16);
+    b[..n].copy_from_slice(&bytes[..n]);
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    format!(
+        "urn:uuid:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
+fn format_xmp_iso8601(date: crate::syntax::PdfDate) -> String {
+    let zone = match date.utc_offset {
+        None | Some(0) => "Z".to_owned(),
+        Some(minutes) => {
+            let sign = if minutes < 0 { '-' } else { '+' };
+            let abs = minutes.unsigned_abs();
+            format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+        }
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}",
+        date.year, date.month, date.day, date.hour, date.minute, date.second
+    )
+}
+
+fn record_pdfx_colorspace(
+    file: &File,
+    obj: &Object,
+    has_def_rgb: bool,
+    has_def_cmyk: bool,
+    usage: &mut PdfXColorUsage,
+) {
     let resolved = file.resolve(obj);
     match resolved {
-        Object::Name(name) => {
-            if matches!(name.as_bytes(), b"DeviceRGB" | b"RGB") {
-                usage.uncalibrated_rgb = true;
+        Object::Name(name) => match name.as_bytes() {
+            b"DeviceRGB" | b"RGB" => {
+                if has_def_rgb {
+                    usage.calibrated_non_cmyk = true;
+                } else {
+                    usage.uncalibrated_rgb = true;
+                }
             }
-        }
+            b"DeviceCMYK" | b"CMYK" if !has_def_cmyk => {
+                usage.uncalibrated_cmyk = true;
+            }
+            _ => {}
+        },
         Object::Array(arr) => {
             let Some(first) = arr.first().and_then(|o| file.resolve(o).as_name().cloned()) else {
                 return;
             };
             match first.as_bytes() {
-                b"DeviceRGB" | b"RGB" => usage.uncalibrated_rgb = true,
+                b"DeviceRGB" | b"RGB" => {
+                    if has_def_rgb {
+                        usage.calibrated_non_cmyk = true;
+                    } else {
+                        usage.uncalibrated_rgb = true;
+                    }
+                }
+                b"DeviceCMYK" | b"CMYK" if !has_def_cmyk => {
+                    usage.uncalibrated_cmyk = true;
+                }
                 b"CalRGB" | b"CalGray" | b"Lab" => usage.calibrated_non_cmyk = true,
                 b"ICCBased" => {
+                    usage.icc_based = true;
                     if let Some(stream_obj) = arr.get(1)
                         && let Object::Stream(stream) = file.resolve(stream_obj)
                     {
@@ -1373,12 +1712,12 @@ fn record_pdfx_colorspace(file: &File, obj: &Object, usage: &mut PdfXColorUsage)
                 }
                 b"Indexed" | b"I" => {
                     if let Some(base) = arr.get(1) {
-                        record_pdfx_colorspace(file, base, usage);
+                        record_pdfx_colorspace(file, base, has_def_rgb, has_def_cmyk, usage);
                     }
                 }
                 b"Separation" | b"DeviceN" | b"NChannel" => {
                     if let Some(alt) = arr.get(2) {
-                        record_pdfx_colorspace(file, alt, usage);
+                        record_pdfx_colorspace(file, alt, has_def_rgb, has_def_cmyk, usage);
                     }
                 }
                 _ => {}
@@ -1388,19 +1727,14 @@ fn record_pdfx_colorspace(file: &File, obj: &Object, usage: &mut PdfXColorUsage)
     }
 }
 
-fn scan_page_pdfx_colors(file: &File, page: &Dict, usage: &mut PdfXColorUsage) {
-    let res_obj = file.get(page, "Resources");
-    let res = res_obj.as_dict();
-    let cs_obj = res.map(|r| file.get(r, "ColorSpace"));
-    let cs_dict = cs_obj.as_ref().and_then(Object::as_dict);
-    let has_def_rgb = cs_dict.is_some_and(|d| d.contains_key("DefaultRGB"));
-
-    if let Some(cs_map) = cs_dict {
-        for (_, val) in cs_map.iter() {
-            record_pdfx_colorspace(file, val, usage);
-        }
-    }
-
+fn walk_page_pdfx(
+    file: &File,
+    page: &Dict,
+    page_res: Option<&Dict>,
+    visited: &mut HashSet<ObjRef>,
+    usage: &mut PdfXColorUsage,
+    transparency: &mut bool,
+) {
     let contents = file.get(page, "Contents");
     let streams: Vec<_> = match contents {
         Object::Stream(s) => vec![s],
@@ -1415,24 +1749,304 @@ fn scan_page_pdfx_colors(file: &File, page: &Dict, usage: &mut PdfXColorUsage) {
     };
     for stream in &streams {
         let bytes = file.stream_bytes(stream).data;
-        for op in OperationParser::new(&bytes, 64) {
-            match op {
-                Operation::Rgb(_, _) => {
-                    if has_def_rgb {
-                        usage.calibrated_non_cmyk = true;
-                    } else {
-                        usage.uncalibrated_rgb = true;
+        scan_pdfx_content_bytes(file, &bytes, page_res, usage);
+    }
+    if let Some(res) = page_res {
+        walk_pdfx_resources(file, res, visited, usage, transparency, 0);
+    }
+
+    if let Object::Array(annots) = file.get(page, "Annots") {
+        for annot_item in annots.iter() {
+            let resolved = file.resolve(annot_item);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            if file
+                .get(adict, "CA")
+                .as_f64()
+                .is_some_and(|v| v < 1.0 - 1e-6)
+            {
+                *transparency = true;
+            }
+            if let Some(bm) = file.get(adict, "BM").as_name()
+                && *bm != "Normal"
+                && *bm != "Compatible"
+            {
+                *transparency = true;
+            }
+            let Some(ap) = file.get(adict, "AP").as_dict().cloned() else {
+                continue;
+            };
+            for key in ["N", "R", "D"] {
+                let Some(entry) = ap.get(key) else {
+                    continue;
+                };
+                walk_pdfx_appearance(file, entry, page_res, visited, usage, transparency);
+            }
+        }
+    }
+}
+
+fn walk_pdfx_appearance(
+    file: &File,
+    entry: &Object,
+    fallback_res: Option<&Dict>,
+    visited: &mut HashSet<ObjRef>,
+    usage: &mut PdfXColorUsage,
+    transparency: &mut bool,
+) {
+    if let Some(id) = entry.as_reference()
+        && !visited.insert(id)
+    {
+        return;
+    }
+    match file.resolve(entry) {
+        Object::Stream(stream) => {
+            walk_pdfx_form_or_pattern(file, &stream, fallback_res, visited, usage, transparency, 0);
+        }
+        Object::Dict(states) => {
+            for (_, val) in states.iter() {
+                if let Some(sid) = val.as_reference()
+                    && !visited.insert(sid)
+                {
+                    continue;
+                }
+                if let Object::Stream(stream) = file.resolve(val) {
+                    walk_pdfx_form_or_pattern(
+                        file,
+                        &stream,
+                        fallback_res,
+                        visited,
+                        usage,
+                        transparency,
+                        0,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk_pdfx_form_or_pattern(
+    file: &File,
+    stream: &Stream,
+    fallback_res: Option<&Dict>,
+    visited: &mut HashSet<ObjRef>,
+    usage: &mut PdfXColorUsage,
+    transparency: &mut bool,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(group) = file.get(&stream.dict, "Group").as_dict() {
+        if file
+            .get(group, "S")
+            .as_name()
+            .is_some_and(|n| *n == "Transparency")
+        {
+            *transparency = true;
+        }
+        if let Some(cs) = group.get("CS") {
+            record_pdfx_colorspace(file, cs, false, false, usage);
+        }
+    }
+    let own_res = file.get(&stream.dict, "Resources").as_dict().cloned();
+    let active_res = own_res.as_ref().or(fallback_res);
+    let bytes = file.stream_bytes(stream).data;
+    scan_pdfx_content_bytes(file, &bytes, active_res, usage);
+    if let Some(res) = own_res.as_ref() {
+        walk_pdfx_resources(file, res, visited, usage, transparency, depth + 1);
+    }
+}
+
+fn walk_pdfx_resources(
+    file: &File,
+    res: &Dict,
+    visited: &mut HashSet<ObjRef>,
+    usage: &mut PdfXColorUsage,
+    transparency: &mut bool,
+    depth: usize,
+) {
+    if depth > 64 || visited.len() > MAX_WALK {
+        return;
+    }
+    let cs_obj = file.get(res, "ColorSpace");
+    let cs_dict = cs_obj.as_dict();
+    let has_def_rgb = cs_dict.is_some_and(|d| d.contains_key("DefaultRGB"));
+    let has_def_cmyk = cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK"));
+    if let Some(cs_map) = cs_dict {
+        for (_, val) in cs_map.iter() {
+            record_pdfx_colorspace(file, val, false, false, usage);
+        }
+    }
+    if let Some(gs_dict) = file.get(res, "ExtGState").as_dict() {
+        for (_, gs_val) in gs_dict.iter() {
+            if let Some(gs) = file.resolve(gs_val).as_dict() {
+                if file.get(gs, "ca").as_f64().is_some_and(|v| v < 1.0 - 1e-6)
+                    || file.get(gs, "CA").as_f64().is_some_and(|v| v < 1.0 - 1e-6)
+                {
+                    *transparency = true;
+                }
+                if let Some(bm) = file.get(gs, "BM").as_name()
+                    && *bm != "Normal"
+                    && *bm != "Compatible"
+                {
+                    *transparency = true;
+                }
+                if let Some(sm) = gs.get("SMask") {
+                    let sm_res = file.resolve(sm);
+                    if !sm_res.is_null() && sm_res.as_name().is_none_or(|n| *n != "None") {
+                        *transparency = true;
+                        if let Some(sm_dict) = sm_res.as_dict()
+                            && let Some(g) = sm_dict.get("G")
+                        {
+                            if let Some(gid) = g.as_reference()
+                                && !visited.insert(gid)
+                            {
+                                continue;
+                            }
+                            if let Object::Stream(g_stream) = file.resolve(g) {
+                                walk_pdfx_form_or_pattern(
+                                    file,
+                                    &g_stream,
+                                    Some(res),
+                                    visited,
+                                    usage,
+                                    transparency,
+                                    depth + 1,
+                                );
+                            }
+                        }
                     }
                 }
-                Operation::ColorSpace(_, name) if name == "DeviceRGB" => {
-                    if has_def_rgb {
-                        usage.calibrated_non_cmyk = true;
-                    } else {
-                        usage.uncalibrated_rgb = true;
+            }
+        }
+    }
+    if let Some(sh_dict) = file.get(res, "Shading").as_dict() {
+        for (_, sh_val) in sh_dict.iter() {
+            if let Some(sd) = file.resolve(sh_val).as_dict()
+                && let Some(cs) = sd.get("ColorSpace")
+            {
+                record_pdfx_colorspace(file, cs, has_def_rgb, has_def_cmyk, usage);
+            }
+        }
+    }
+    if let Some(pat_dict) = file.get(res, "Pattern").as_dict() {
+        for (_, pat_val) in pat_dict.iter() {
+            if let Some(pid) = pat_val.as_reference()
+                && !visited.insert(pid)
+            {
+                continue;
+            }
+            match file.resolve(pat_val) {
+                Object::Stream(pat_stream) => {
+                    walk_pdfx_form_or_pattern(
+                        file,
+                        &pat_stream,
+                        Some(res),
+                        visited,
+                        usage,
+                        transparency,
+                        depth + 1,
+                    );
+                }
+                Object::Dict(pat_d) => {
+                    if let Some(sh) = pat_d.get("Shading")
+                        && let Some(sd) = file.resolve(sh).as_dict()
+                        && let Some(cs) = sd.get("ColorSpace")
+                    {
+                        record_pdfx_colorspace(file, cs, has_def_rgb, has_def_cmyk, usage);
                     }
                 }
                 _ => {}
             }
+        }
+    }
+    if let Some(xobj_dict) = file.get(res, "XObject").as_dict() {
+        for (_, xval) in xobj_dict.iter() {
+            if let Some(xid) = xval.as_reference()
+                && !visited.insert(xid)
+            {
+                continue;
+            }
+            if let Object::Stream(xstream) = file.resolve(xval) {
+                match file.get(&xstream.dict, "Subtype").as_name() {
+                    Some(n) if *n == "Form" => {
+                        walk_pdfx_form_or_pattern(
+                            file,
+                            &xstream,
+                            Some(res),
+                            visited,
+                            usage,
+                            transparency,
+                            depth + 1,
+                        );
+                    }
+                    Some(n) if *n == "Image" => {
+                        if xstream.dict.contains_key("SMask") {
+                            *transparency = true;
+                        }
+                        if let Some(cs) = xstream.dict.get("ColorSpace") {
+                            record_pdfx_colorspace(file, cs, has_def_rgb, has_def_cmyk, usage);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn scan_pdfx_content_bytes(
+    file: &File,
+    bytes: &[u8],
+    res: Option<&Dict>,
+    usage: &mut PdfXColorUsage,
+) {
+    let cs = res.map(|d| file.get(d, "ColorSpace"));
+    let cs_dict = cs.as_ref().and_then(Object::as_dict);
+    let has_def_rgb = cs_dict.is_some_and(|d| d.contains_key("DefaultRGB"));
+    let has_def_cmyk = cs_dict.is_some_and(|d| d.contains_key("DefaultCMYK"));
+
+    for op in OperationParser::new(bytes, 64) {
+        match op {
+            Operation::Rgb(_, _) => {
+                if has_def_rgb {
+                    usage.calibrated_non_cmyk = true;
+                } else {
+                    usage.uncalibrated_rgb = true;
+                }
+            }
+            Operation::Cmyk(_, _) if !has_def_cmyk => {
+                usage.uncalibrated_cmyk = true;
+            }
+            Operation::ColorSpace(_, name) => match name.as_bytes() {
+                b"DeviceRGB" => {
+                    if has_def_rgb {
+                        usage.calibrated_non_cmyk = true;
+                    } else {
+                        usage.uncalibrated_rgb = true;
+                    }
+                }
+                b"DeviceCMYK" if !has_def_cmyk => {
+                    usage.uncalibrated_cmyk = true;
+                }
+                _ => {}
+            },
+            Operation::InlineImage(stream) => {
+                if let Some(img_cs) = stream.dict.get("ColorSpace") {
+                    let resolved_cs = match img_cs.as_name() {
+                        Some(name) => cs_dict
+                            .and_then(|d| d.get_bytes(name.as_bytes()))
+                            .unwrap_or(img_cs),
+                        None => img_cs,
+                    };
+                    record_pdfx_colorspace(file, resolved_cs, has_def_rgb, has_def_cmyk, usage);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1572,13 +2186,89 @@ mod tests {
                     "GTS_PDFXVersion".to_owned()
                 ))
                 .map(String::as_str),
-            Some("PDF/X-1:2001")
+            Some("PDF/X-1a:2003")
         );
 
-        let x4_base = make_cmyk_page("1.6", "0.2 0.3 0.4 0.1 k 0 0 100 100 re f", "");
+        // PDF 1.7 input must be downgraded to PDF 1.6 for PDF/X-4 with DocumentID/InstanceID/dates.
+        let x4_base = make_cmyk_page("1.7", "0.2 0.3 0.4 0.1 k 0 0 100 100 re f", "");
         let x4 = prepare_pdfx(&x4_base, &PdfXOptions::new(PdfXLevel::X4))
             .expect("CMYK file prepares cleanly for PDF/X-4");
+        assert_eq!(x4.version(), PdfVersion::new(1, 6));
         assert!(check_extended_conformance(&x4, ExtendedProfile::PdfX4).is_conformant());
+        let x4_xmp = XmpPacket::from_file(&x4).expect("X-4 XMP");
+        assert!(x4_xmp.document_id.is_some());
+        assert!(x4_xmp.instance_id.is_some());
+        assert!(x4_xmp.create_date.is_some());
+        assert!(x4_xmp.modify_date.is_some());
+    }
+
+    #[test]
+    fn pdfx_forbids_cmyk_iccbased_in_x1a_and_device_cmyk_with_rgb_oi_in_x4_and_scans_nested_forms()
+    {
+        // 1. 4-component ICCBased CMYK must be rejected in PDF/X-1a.
+        let base = make_cmyk_page("1.4", "/CS1 cs 0 1 0 0 scn 0 0 10 10 re f", "");
+        let mut edit = Edit::new(&base);
+        let cmyk_icc = write_profile(&ProfileSpec {
+            version: IccVersion::V2,
+            description: "CMYK",
+            model: ProfileModel::Cmyk,
+        });
+        let mut icc_d = Dict::new();
+        icc_d.set("N", 4);
+        let icc_ref = edit.add(Stream::new(icc_d, cmyk_icc));
+        let page_id = base.page(0).expect("p0").id().expect("pid");
+        edit.update_dict(page_id, |d| {
+            let mut cs = Dict::new();
+            cs.set(
+                "CS1",
+                vec![Object::name("ICCBased"), Object::Reference(icc_ref)],
+            );
+            let mut res = Dict::new();
+            res.set("ColorSpace", cs);
+            d.set("Resources", res);
+        })
+        .expect("sets ICCBased");
+        let with_icc = edit.commit();
+        assert!(prepare_pdfx(&with_icc, &PdfXOptions::new(PdfXLevel::X1a)).is_err());
+
+        // 2. DeviceCMYK against an RGB OutputIntent must fail PDF/X-4.
+        let rgb_icc = write_profile(&ProfileSpec {
+            version: IccVersion::V4,
+            description: "sRGB",
+            model: ProfileModel::srgb(),
+        });
+        let mut opts = PdfXOptions::new(PdfXLevel::X4);
+        opts.icc_profile = Some(rgb_icc);
+        let cmyk_doc = make_cmyk_page("1.6", "0 1 1 0 k 0 0 10 10 re f", "");
+        assert!(prepare_pdfx(&cmyk_doc, &opts).is_err());
+
+        // 3. DeviceRGB hidden inside a Form XObject must be caught in PDF/X-1a.
+        let form_base = make_cmyk_page("1.4", "/Fm1 Do", "");
+        let mut edit = Edit::new(&form_base);
+        let mut fm_dict = Dict::new();
+        fm_dict.set("Type", Object::name("XObject"));
+        fm_dict.set("Subtype", Object::name("Form"));
+        fm_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(50),
+                Object::Int(50),
+            ],
+        );
+        let fm_ref = edit.add(Stream::new(fm_dict, b"1 0 0 rg 0 0 10 10 re f".to_vec()));
+        let pid = form_base.page(0).expect("p0").id().expect("pid");
+        edit.update_dict(pid, |d| {
+            let mut xo = Dict::new();
+            xo.set("Fm1", fm_ref);
+            let mut res = Dict::new();
+            res.set("XObject", xo);
+            d.set("Resources", res);
+        })
+        .expect("sets form");
+        let with_rgb_form = edit.commit();
+        assert!(prepare_pdfx(&with_rgb_form, &PdfXOptions::new(PdfXLevel::X1a)).is_err());
     }
 
     #[test]

@@ -411,12 +411,12 @@ impl<'a> ChmContainer<'a> {
         }
 
         let window_bits = window_size_to_bits(window_size);
-        let reset_stride = reset_interval.max(block_len);
         decompress_lzx(
             &compressed,
             target_len,
             window_bits,
-            reset_stride,
+            reset_interval,
+            block_len,
             &reset_offsets,
         )
     }
@@ -444,23 +444,40 @@ fn build_chm_book(bytes: &[u8], options: &OpenOptions) -> Result<Book, ReflowErr
         .map(|buf| parse_hhc_toc(&decode_html(&buf)))
         .unwrap_or_default();
 
-    // Populate in-memory resource archive with all user files (skip internal `::` / `#` / `$` streams).
+    // Populate in-memory resource archive with all user files (skip internal `::` / `#` / `$` streams),
+    // enforcing a cumulative memory budget so overlapping directory entries cannot amplify memory.
     let mut resources = MemoryArchive::new();
     let mut html_paths: Vec<String> = Vec::new();
+    let mut total_bytes = 0_usize;
     for entry in &chm.entries {
         if entry.path.ends_with('/') || is_internal_chm_path(&entry.path) {
             continue;
         }
         let norm = normalize_name(entry.path.trim_start_matches('/'));
-        if norm.is_empty() {
+        if norm.is_empty() || resources.contains(&norm) {
             continue;
         }
-        if let Ok(content) = chm.read_entry(entry, limit) {
-            let lower = norm.to_ascii_lowercase();
-            if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml") {
-                html_paths.push(norm.clone());
+        let entry_len = usize::try_from(entry.length)
+            .map_err(|_| ReflowError::LimitExceeded("CHM total extracted resources"))?;
+        if total_bytes.saturating_add(entry_len) > limit {
+            return Err(ReflowError::LimitExceeded("CHM total extracted resources"));
+        }
+        let remaining = limit.saturating_sub(total_bytes);
+        match chm.read_entry(entry, remaining) {
+            Ok(content) => {
+                total_bytes = total_bytes.saturating_add(content.len());
+                if total_bytes > limit {
+                    return Err(ReflowError::LimitExceeded("CHM total extracted resources"));
+                }
+                let lower = norm.to_ascii_lowercase();
+                if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xhtml")
+                {
+                    html_paths.push(norm.clone());
+                }
+                resources.insert(&norm, content);
             }
-            resources.insert(&norm, content);
+            Err(err @ ReflowError::LimitExceeded(_)) => return Err(err),
+            Err(_) => {}
         }
     }
 
@@ -938,6 +955,7 @@ fn decompress_lzx(
     target_len: usize,
     window_bits: u8,
     reset_interval: usize,
+    block_len: usize,
     reset_offsets: &[usize],
 ) -> Result<Vec<u8>, ReflowError> {
     let window_size = 1_usize << window_bits;
@@ -966,24 +984,29 @@ fn decompress_lzx(
     let mut block_remaining = 0_usize;
     let mut frame_idx = 0_usize;
     let mut bytes_since_reset = 0_usize;
-    let mut reset_idx = 0_usize;
 
     while out.len() < target_len {
         if reset_interval > 0 && bytes_since_reset >= reset_interval {
-            // Reset LZX state at configured interval.
+            // Reset LZX state at configured interval boundary.
+            if block_type == 3 && !bits.byte_pos.is_multiple_of(2) {
+                bits.byte_pos = (bits.byte_pos + 1).min(bits.data.len());
+            }
             r0 = 1;
             r1 = 1;
             r2 = 1;
             main_lengths.fill(0);
             length_lengths.fill(0);
+            block_type = 0;
             block_remaining = 0;
             header_read = false;
             bytes_since_reset = 0;
-            reset_idx += 1;
-            if let Some(&byte_off) = reset_offsets.get(reset_idx)
-                && byte_off < compressed.len()
-            {
-                bits = LzxBits::new(&compressed[byte_off..]);
+            if block_len > 0 && out.len().is_multiple_of(block_len) {
+                let table_idx = out.len() / block_len;
+                if let Some(&byte_off) = reset_offsets.get(table_idx)
+                    && byte_off < compressed.len()
+                {
+                    bits = LzxBits::new(&compressed[byte_off..]);
+                }
             }
         }
 
@@ -1526,8 +1549,97 @@ mod tests {
         w.put_bits(0, 1); // footer bit = 0 => offset = 4 + 0 - 2 = 2
         w.flush_word();
 
-        let decoded = decompress_lzx(&w.bytes, 6, 15, LZX_FRAME_SIZE, &[])
+        let decoded = decompress_lzx(&w.bytes, 6, 15, LZX_FRAME_SIZE, LZX_FRAME_SIZE, &[])
             .expect("LZX verbatim block decompresses");
         assert_eq!(decoded, b"ABABAB");
+    }
+
+    #[test]
+    fn decompresses_multi_frame_lzx_when_reset_interval_exceeds_block_len() {
+        // Two 32 KiB frames in the first 64 KiB reset interval, followed by a 16-byte tail
+        // in the second interval. `reset_offsets` has one entry per 32 KiB `block_len`, so the
+        // 64 KiB reset boundary must index `reset_offsets[2]`, not `reset_offsets[1]`.
+        let mut first_interval = vec![b'A'; LZX_FRAME_SIZE];
+        first_interval.extend(std::iter::repeat_n(b'B', LZX_FRAME_SIZE));
+        let tail = b"0123456789ABCDEF";
+
+        let chunk0 = encode_lzx_uncompressed(&first_interval);
+        let chunk1 = encode_lzx_uncompressed(tail);
+        let mut compressed = chunk0.clone();
+        let second_interval_off = compressed.len();
+        compressed.extend_from_slice(&chunk1);
+
+        // Deliberately put a wrong offset at index 1 (32 KiB) so seeking to `reset_offsets[1]`
+        // instead of `reset_offsets[2]` would corrupt the decoded tail.
+        let reset_offsets = [0_usize, 16_usize, second_interval_off];
+        let target_len = first_interval.len() + tail.len();
+        let decoded = decompress_lzx(
+            &compressed,
+            target_len,
+            16,
+            2 * LZX_FRAME_SIZE,
+            LZX_FRAME_SIZE,
+            &reset_offsets,
+        )
+        .expect("multi-frame LZX with distinct block_len and reset_interval decompresses");
+        assert_eq!(decoded.len(), target_len);
+        assert!(decoded[..LZX_FRAME_SIZE].iter().all(|&b| b == b'A'));
+        assert!(
+            decoded[LZX_FRAME_SIZE..2 * LZX_FRAME_SIZE]
+                .iter()
+                .all(|&b| b == b'B')
+        );
+        assert_eq!(&decoded[2 * LZX_FRAME_SIZE..], tail);
+    }
+
+    #[test]
+    fn rejects_chm_overlap_amplification_bomb() {
+        // One 4 KiB uncompressed Section 1 stream aliased by 20 distinct directory entries
+        // (80 KiB logical total) under a 32 KiB limit must be rejected cleanly.
+        let payload = vec![b'X'; 4096];
+        let lzx_stream = encode_lzx_uncompressed(&payload);
+
+        let mut lzxc = Vec::new();
+        lzxc.extend_from_slice(&6_u32.to_le_bytes());
+        lzxc.extend_from_slice(b"LZXC");
+        lzxc.extend_from_slice(&2_u32.to_le_bytes());
+        lzxc.extend_from_slice(&2_u32.to_le_bytes());
+        lzxc.extend_from_slice(&2_u32.to_le_bytes());
+        lzxc.extend_from_slice(&0_u32.to_le_bytes());
+        lzxc.extend_from_slice(&0_u32.to_le_bytes());
+
+        let mut reset_table = Vec::new();
+        reset_table.extend_from_slice(&2_u32.to_le_bytes());
+        reset_table.extend_from_slice(&1_u32.to_le_bytes());
+        reset_table.extend_from_slice(&8_u32.to_le_bytes());
+        reset_table.extend_from_slice(&40_u32.to_le_bytes());
+        reset_table.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        reset_table.extend_from_slice(&(lzx_stream.len() as u64).to_le_bytes());
+        reset_table.extend_from_slice(&(LZX_FRAME_SIZE as u64).to_le_bytes());
+        reset_table.extend_from_slice(&0_u64.to_le_bytes());
+
+        let names: Vec<String> = (0..20).map(|i| format!("/page_{i}.html")).collect();
+        let sec1_entries: Vec<(&str, u64, u64)> = names
+            .iter()
+            .map(|n| (n.as_str(), 0_u64, payload.len() as u64))
+            .collect();
+
+        let chm_bytes = build_synthetic_chm(
+            &[
+                ("::DataSpace/Storage/MSCompressed/ControlData", &lzxc),
+                (
+                    "::DataSpace/Storage/MSCompressed/Transform/{7FC28940-9D31-11D0-9B27-00A0C91E9C7C}/InstanceData/ResetTable",
+                    &reset_table,
+                ),
+                ("::DataSpace/Storage/MSCompressed/Content", &lzx_stream),
+            ],
+            &sec1_entries,
+        );
+
+        let mut opts = OpenOptions::default();
+        opts.limits.max_decoded_stream = 32 * 1024;
+        let err = ChmBook::open(Arc::from(chm_bytes), &opts)
+            .expect_err("overlapping CHM entries exceeding cumulative limit must fail");
+        assert!(matches!(err, ReflowError::LimitExceeded(_)), "got {err:?}");
     }
 }

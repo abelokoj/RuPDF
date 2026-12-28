@@ -1106,6 +1106,11 @@ fn emit_signature_sides(
 
                 match binding {
                     BindingEdge::Top => {
+                        // Long-edge duplex (flip around vertical long edge, matching 2-up
+                        // Left/Right, 4-up, and 8-up): back row 0 sits behind front row 0 (b0),
+                        // and back row 1 sits behind front row 1 (a0). When opened upward around
+                        // the top fold spine, b1 (back row 0) stays upright (rotate_180: false)
+                        // and a1 (back row 1) lifts into the top half (rotate_180: true).
                         out.push(vec![
                             BookletSlot {
                                 col: 0,
@@ -1124,14 +1129,14 @@ fn emit_signature_sides(
                             BookletSlot {
                                 col: 0,
                                 row: 0,
-                                source_page: a1,
-                                rotate_180: true,
+                                source_page: b1,
+                                rotate_180: false,
                             },
                             BookletSlot {
                                 col: 0,
                                 row: 1,
-                                source_page: b1,
-                                rotate_180: false,
+                                source_page: a1,
+                                rotate_180: true,
                             },
                         ]);
                     }
@@ -1658,6 +1663,11 @@ fn compose_overlay(
 
         let mut annots = read::array(&snapshot, page.dict(), "Annots");
         for link in &form.links {
+            // Skip internal links when overlaying onto another document (no target_page_map),
+            // keeping only external URI/File links so dead destination-less links are not emitted.
+            if link.internal_target_page.is_some() {
+                continue;
+            }
             let annot_dict = link.to_annotation_dict(pdf_place, Some(page_id), None);
             let annot_ref = edit.add(annot_dict);
             annots.push(annot_ref.into());
@@ -2416,8 +2426,10 @@ fn attach_removable_stamp_to_page(
     });
 
     // Preserve original `/Contents` objects untouched so removing the stamp restores them verbatim.
+    // Encode STAMP_ID_KEY / STAMP_GUARD_KEY via `PdfString::from_text` so non-ASCII IDs round-trip
+    // identically through `PdfString::to_text()` in `remove_stamps`.
     let existing_parts = page_content_entries(snapshot, page);
-    let escaped_id = pdf_literal_string(payload.stamp_id.as_str());
+    let encoded_id_token = pdf_text_string_token(payload.stamp_id.as_str());
     let (artifact_type, artifact_subtype) = match payload.kind {
         StampKind::Stamp => ("Background", "Watermark"),
         StampKind::HeaderFooter | StampKind::Bates => ("Pagination", "Header"),
@@ -2428,7 +2440,7 @@ fn attach_removable_stamp_to_page(
         StampLayer::Background => {
             let mut body = format!(
                 "/Artifact << /Type /{artifact_type} /Subtype /{artifact_subtype} \
-                 /{STAMP_ID_KEY} ({escaped_id}) >> BDC\n"
+                 /{STAMP_ID_KEY} {encoded_id_token} >> BDC\n"
             );
             emit_do_form(&mut body, &xobj_name, payload.pdf_place, gs_name.as_ref());
             body.push_str("EMC\n");
@@ -2440,14 +2452,14 @@ fn attach_removable_stamp_to_page(
             let has_existing = !existing_parts.is_empty();
             if has_existing {
                 let guard =
-                    format!("/Artifact << /{STAMP_GUARD_KEY} ({escaped_id}) >> BDC\nq\nEMC\n");
+                    format!("/Artifact << /{STAMP_GUARD_KEY} {encoded_id_token} >> BDC\nq\nEMC\n");
                 let guard_stream = add_flate_stream(edit, guard.as_bytes());
                 new_parts.push(guard_stream.into());
                 new_parts.extend(existing_parts);
             }
             let mut body = format!(
                 "/Artifact << /Type /{artifact_type} /Subtype /{artifact_subtype} \
-                 /{STAMP_ID_KEY} ({escaped_id}) >> BDC\n"
+                 /{STAMP_ID_KEY} {encoded_id_token} >> BDC\n"
             );
             if has_existing {
                 body.push_str("Q\n");
@@ -3954,6 +3966,7 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
         let to_pdf = geom.to_pdf();
         let annots = read::array(file, &standalone, "Annots");
         let mut tile_ordinal = 0_usize;
+        let mut claimed_annot_refs: HashSet<u32> = HashSet::new();
 
         for &r_idx in &row_indices {
             let (v0, v1) = y_spans[r_idx];
@@ -3986,8 +3999,23 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
                 let pdf_tile = to_pdf.transform_rect(Rect::new(x0, y0, x1, y1));
                 let box_obj = read::rect_object(pdf_tile);
 
+                // Reuse the original page ObjRef for tile 0 so bookmarks/links to the page survive;
+                // allocate fresh ObjRefs upfront for subsequent tiles so cloned annotations get
+                // accurate `/P` back-references.
+                let tile_ref = if tile_ordinal == 0
+                    && let Some(orig_id) = orig_page_id
+                {
+                    orig_id
+                } else {
+                    edit.allocate()
+                };
+
                 let mut tile_dict = standalone.clone();
                 tile_dict.remove("Parent");
+                if tile_ordinal > 0 {
+                    // Prevent multiple tiles from colliding on the same `/StructParents` key.
+                    tile_dict.remove("StructParents");
+                }
                 tile_dict.set("MediaBox", box_obj.clone());
                 tile_dict.set("CropBox", box_obj.clone());
                 for key in ["BleedBox", "TrimBox", "ArtBox"] {
@@ -3996,33 +4024,52 @@ pub fn cut_free_lines(file: &File, options: &CutOptions) -> Result<File, Protect
                     }
                 }
                 if !annots.is_empty() {
-                    let tile_annots: Vec<Object> = annots
-                        .iter()
-                        .filter(|item| {
-                            let resolved = file.resolve(item);
-                            let Some(dict) = resolved.as_dict() else {
-                                return false;
-                            };
-                            read::rect(file, dict, "Rect")
-                                .is_some_and(|r| !r.intersect(pdf_tile).is_empty())
-                        })
-                        .cloned()
-                        .collect();
+                    let mut tile_annots: Vec<Object> = Vec::new();
+                    for item in &annots {
+                        let resolved = file.resolve(item);
+                        let Some(dict) = resolved.as_dict() else {
+                            continue;
+                        };
+                        let overlaps = read::rect(file, dict, "Rect")
+                            .is_some_and(|r| !r.intersect(pdf_tile).is_empty());
+                        if !overlaps {
+                            continue;
+                        }
+                        if let Some(orig_ref) = item.as_reference() {
+                            if claimed_annot_refs.insert(orig_ref.number) {
+                                if dict.contains_key("P") && Some(tile_ref) != orig_page_id {
+                                    let _ = edit.update_dict(orig_ref, |d| {
+                                        d.set("P", tile_ref);
+                                    });
+                                }
+                                tile_annots.push(Object::Reference(orig_ref));
+                            } else {
+                                // Clone shared indirect annotation into a fresh ObjRef with
+                                // updated `/P` and without colliding `/StructParent`.
+                                let mut cloned = Dict::clone(dict);
+                                cloned.set("P", tile_ref);
+                                cloned.remove("StructParent");
+                                let fresh_ref = edit.add(cloned);
+                                tile_annots.push(Object::Reference(fresh_ref));
+                            }
+                        } else {
+                            let mut cloned = Dict::clone(dict);
+                            if cloned.contains_key("P") {
+                                cloned.set("P", tile_ref);
+                            }
+                            if tile_ordinal > 0 {
+                                cloned.remove("StructParent");
+                            }
+                            tile_annots.push(Object::Dict(cloned));
+                        }
+                    }
                     if tile_annots.is_empty() {
                         tile_dict.remove("Annots");
                     } else {
                         tile_dict.set("Annots", tile_annots);
                     }
                 }
-                // Reuse the original page ObjRef for tile 0 so bookmarks/links to the page survive.
-                let tile_ref = if tile_ordinal == 0
-                    && let Some(orig_id) = orig_page_id
-                {
-                    edit.set(orig_id, tile_dict);
-                    orig_id
-                } else {
-                    edit.add(tile_dict)
-                };
+                edit.set(tile_ref, tile_dict);
                 tile_ordinal += 1;
                 final_page_refs.push(tile_ref);
             }
@@ -4179,7 +4226,7 @@ pub fn flatten_rotation(file: &File, pages: Option<&[usize]>) -> Result<File, Pr
                 continue;
             };
             let transformed =
-                transform_annotation_dict(&snapshot, &mut edit, adict, rot_matrix, rot_linear);
+                transform_annotation_dict(&snapshot, &mut edit, adict, rot_matrix, rot_linear, rot);
             match item.as_reference() {
                 Some(orig_id) => {
                     edit.set(orig_id, transformed);
@@ -4280,12 +4327,25 @@ fn transform_annotation_dict(
     adict: &Dict,
     rot_matrix: Matrix,
     rot_linear: Matrix,
+    page_rot: i32,
 ) -> Dict {
     const FLAG_NO_ROTATE: i64 = 1 << 4;
 
+    let flags = read::int(file, adict, "F").unwrap_or(0);
+    let no_rotate = flags & FLAG_NO_ROTATE != 0;
+
     let mut out = adict.clone();
     if let Some(r) = read::rect(file, adict, "Rect") {
-        out.set("Rect", read::rect_object(rot_matrix.transform_rect(r)));
+        let new_rect = if no_rotate {
+            // Preserve unrotated `(width, height)` anchored at the transformed upper-left corner.
+            let anchor = rot_matrix.transform_point(Point::new(r.x0, r.y1));
+            let w = r.width();
+            let h = r.height();
+            Rect::new(anchor.x, anchor.y - h, anchor.x + w, anchor.y)
+        } else {
+            rot_matrix.transform_rect(r)
+        };
+        out.set("Rect", read::rect_object(new_rect));
     }
     for key in ["QuadPoints", "Vertices", "L", "CL"] {
         let nums = read::numbers(file, adict, key);
@@ -4322,18 +4382,24 @@ fn transform_annotation_dict(
         }
     }
 
-    let flags = read::int(file, adict, "F").unwrap_or(0);
-    if flags & FLAG_NO_ROTATE == 0
-        && let Object::Dict(ap_dict) = file.get(adict, "AP")
-    {
-        let mut new_ap = Dict::clone(&ap_dict);
-        for key in ["N", "R", "D"] {
-            if let Some(entry) = ap_dict.get(key) {
-                let rotated = rotate_appearance_entry(file, edit, entry, rot_linear);
-                new_ap.set(key, rotated);
+    if !no_rotate {
+        if let Object::Dict(ap_dict) = file.get(adict, "AP") {
+            let mut new_ap = Dict::clone(&ap_dict);
+            for key in ["N", "R", "D"] {
+                if let Some(entry) = ap_dict.get(key) {
+                    let rotated = rotate_appearance_entry(file, edit, entry, rot_linear);
+                    new_ap.set(key, rotated);
+                }
             }
+            out.set("AP", new_ap);
         }
-        out.set("AP", new_ap);
+        if let Object::Dict(mk_dict) = file.get(adict, "MK") {
+            let mut new_mk = Dict::clone(&mk_dict);
+            let old_r = read::int(file, &mk_dict, "R").unwrap_or(0);
+            let adjusted_r = (old_r - i64::from(page_rot)).rem_euclid(360);
+            new_mk.set("R", adjusted_r);
+            out.set("MK", new_mk);
+        }
     }
     out
 }
@@ -4759,12 +4825,32 @@ fn pdf_literal_win_ansi(text: &str) -> String {
             ' '..='~' => ch as u8,
             '\u{00A0}'..='\u{00FF}' => ch as u8,
             '\u{20AC}' => 0x80,
-            '\u{2013}' => 0x96,
+            '\u{201A}' => 0x82,
+            '\u{0192}' => 0x83,
+            '\u{201E}' => 0x84,
+            '\u{2026}' => 0x85,
+            '\u{2020}' => 0x86,
+            '\u{2021}' => 0x87,
+            '\u{02C6}' => 0x88,
+            '\u{2030}' => 0x89,
+            '\u{0160}' => 0x8A,
+            '\u{2039}' => 0x8B,
+            '\u{0152}' => 0x8C,
+            '\u{017D}' => 0x8E,
             '\u{2018}' => 0x91,
             '\u{2019}' => 0x92,
             '\u{201C}' => 0x93,
             '\u{201D}' => 0x94,
             '\u{2022}' => 0x95,
+            '\u{2013}' => 0x96,
+            '\u{2014}' => 0x97,
+            '\u{02DC}' => 0x98,
+            '\u{2122}' => 0x99,
+            '\u{0161}' => 0x9A,
+            '\u{203A}' => 0x9B,
+            '\u{0153}' => 0x9C,
+            '\u{017E}' => 0x9E,
+            '\u{0178}' => 0x9F,
             _ => b'?',
         };
         match byte {
@@ -4781,21 +4867,29 @@ fn pdf_literal_win_ansi(text: &str) -> String {
     out
 }
 
-fn pdf_literal_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.as_bytes() {
-        match *byte {
-            b'(' | b')' | b'\\' => {
+fn pdf_text_string_token(text: &str) -> String {
+    let encoded = PdfString::from_text(text);
+    let bytes = encoded.as_bytes();
+    if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        let mut out = String::with_capacity(bytes.len() + 2);
+        out.push('(');
+        for &b in bytes {
+            if matches!(b, b'(' | b')' | b'\\') {
                 out.push('\\');
-                out.push(char::from(*byte));
             }
-            0x20..=0x7E => out.push(char::from(*byte)),
-            other => {
-                let _ = write!(out, "\\{other:03o}");
-            }
+            out.push(char::from(b));
         }
+        out.push(')');
+        out
+    } else {
+        let mut out = String::with_capacity(bytes.len() * 2 + 2);
+        out.push('<');
+        for &b in bytes {
+            let _ = write!(out, "{b:02X}");
+        }
+        out.push('>');
+        out
     }
-    out
 }
 
 fn truncate_label(text: &str, max_chars: usize) -> String {
@@ -5555,6 +5649,149 @@ mod tests {
             p1_mat,
             Matrix::IDENTITY,
             "pattern matrix must be rotated: {p1_mat:?}"
+        );
+    }
+
+    #[test]
+    fn booklet_top_binding_2up_long_edge_duplex_orientations_and_pages() {
+        let sig: Vec<Option<usize>> = (0..8).map(Some).collect();
+        let mut sides = Vec::new();
+        emit_signature_sides(&sig, BookletPagesPerSide::Two, BindingEdge::Top, &mut sides);
+        assert_eq!(sides.len(), 4);
+
+        // Sheet 1 front: top row = p8 (idx 7) rotated 180, bottom row = p1 (idx 0) upright.
+        assert_eq!(sides[0][0].row, 0);
+        assert_eq!(sides[0][0].source_page, Some(7));
+        assert!(sides[0][0].rotate_180);
+        assert_eq!(sides[0][1].row, 1);
+        assert_eq!(sides[0][1].source_page, Some(0));
+        assert!(!sides[0][1].rotate_180);
+
+        // Sheet 1 back (long-edge duplex): top row = p7 (idx 6) upright (behind p8),
+        // bottom row = p2 (idx 1) rotated 180 (behind p1).
+        assert_eq!(sides[1][0].row, 0);
+        assert_eq!(sides[1][0].source_page, Some(6));
+        assert!(!sides[1][0].rotate_180);
+        assert_eq!(sides[1][1].row, 1);
+        assert_eq!(sides[1][1].source_page, Some(1));
+        assert!(sides[1][1].rotate_180);
+
+        // Sheet 2 front: p6 (idx 5) rot 180 on row 0, p3 (idx 2) upright on row 1.
+        assert_eq!(sides[2][0].source_page, Some(5));
+        assert!(sides[2][0].rotate_180);
+        assert_eq!(sides[2][1].source_page, Some(2));
+        assert!(!sides[2][1].rotate_180);
+
+        // Sheet 2 back: p5 (idx 4) upright on row 0, p4 (idx 3) rot 180 on row 1.
+        assert_eq!(sides[3][0].source_page, Some(4));
+        assert!(!sides[3][0].rotate_180);
+        assert_eq!(sides[3][1].source_page, Some(3));
+        assert!(sides[3][1].rotate_180);
+    }
+
+    #[test]
+    fn non_ascii_stamp_id_round_trips_and_removes_cleanly_and_win_ansi_maps_cp1252() {
+        let base = page_file("", "10 10 40 20 re f", "");
+        let mut opts = StampOptions::new(StampContent::text("Draft\u{2014}TM\u{2122}\u{2026}"));
+        opts.id = Some(StampId::new("tampon-\u{00E9}-\u{30B9}"));
+        let (stamped, id) = apply_stamp(&base, &opts).expect("applies non-ascii stamp");
+        assert_eq!(id.as_str(), "tampon-\u{00E9}-\u{30B9}");
+        assert_eq!(list_stamps(&stamped).len(), 1);
+
+        let (cleaned, removed) = remove_stamps(&stamped, &StampFilter::ById(id))
+            .expect("removes non-ascii stamp cleanly");
+        assert_eq!(removed, 1);
+        assert!(list_stamps(&cleaned).is_empty());
+        let text = page_text(&cleaned, 0);
+        assert!(!text.contains(STAMP_ID_KEY));
+        assert!(!text.contains(STAMP_GUARD_KEY));
+
+        // Verify complete CP1252 / WinAnsi mapping.
+        let win = pdf_literal_win_ansi(
+            "\u{2014}\u{2026}\u{2122}\u{0152}\u{0153}\u{0160}\u{0161}\u{017D}\u{017E}\u{0178}",
+        );
+        assert!(win.contains("\\227")); // 0x97 = em dash
+        assert!(win.contains("\\205")); // 0x85 = ellipsis
+        assert!(win.contains("\\231")); // 0x99 = trademark
+        assert!(!win.contains('?'));
+    }
+
+    #[test]
+    fn cut_clones_shared_annotations_flatten_handles_no_rotate_and_mk_r_and_overlay_skips_internal_links()
+     {
+        // 1. Cut with overlap clones straddling annotation into distinct ObjRefs with distinct /P
+        // and strips colliding /StructParents on cloned tiles.
+        let tiled_src = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]/StructParents 0\
+             /Contents 4 0 R/Annots[5 0 R]>>endobj\n\
+             4 0 obj{}endobj\n\
+             5 0 obj<</Type/Annot/Subtype/Text/P 3 0 R/StructParent 7/Rect[90 10 110 90]>>endobj\n",
+            stream("", "0 0 200 100 re f")
+        ));
+        let cut = ndown(&tiled_src, &NdownOptions::new(2, 1)).expect("ndown 2x1");
+        assert_eq!(cut.page_count(), 2);
+        let p0 = cut.page(0).expect("tile 0");
+        let p1 = cut.page(1).expect("tile 1");
+        let a0 = read::array(&cut, p0.dict(), "Annots")[0]
+            .as_reference()
+            .expect("tile 0 annot ref");
+        let a1 = read::array(&cut, p1.dict(), "Annots")[0]
+            .as_reference()
+            .expect("tile 1 annot ref");
+        assert_ne!(a0, a1, "shared annotation must be cloned to fresh ObjRef");
+        assert_eq!(
+            cut.object(a1).as_dict().and_then(|d| d.get("P")).cloned(),
+            p1.id().map(Object::Reference)
+        );
+        assert!(!p1.dict().contains_key("StructParents"));
+
+        // 2. flatten_rotation preserves (width, height) on NoRotate annotation and adjusts /MK /R.
+        let rot_file = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]/Rotate 90\
+             /Contents 4 0 R/Annots[5 0 R 6 0 R]>>endobj\n\
+             4 0 obj{}endobj\n\
+             5 0 obj<</Type/Annot/Subtype/Text/F 16/Rect[10 20 70 40]>>endobj\n\
+             6 0 obj<</Type/Annot/Subtype/Widget/FT/Tx/T(w)/Rect[10 50 50 70]/MK<</R 90>>>>endobj\n",
+            stream("", "0 0 10 10 re f")
+        ));
+        let flat = flatten_rotation(&rot_file, None).expect("flattens");
+        let no_rot_rect = read::rect(
+            &flat,
+            flat.object(ObjRef::new(5, 0)).as_dict().expect("no_rot"),
+            "Rect",
+        )
+        .expect("rect");
+        assert!((no_rot_rect.width() - 60.0).abs() < 1e-3);
+        assert!((no_rot_rect.height() - 20.0).abs() < 1e-3);
+        let mk = read::dict(
+            &flat,
+            flat.object(ObjRef::new(6, 0)).as_dict().expect("widget"),
+            "MK",
+        );
+        assert_eq!(read::int(&flat, &mk, "R"), Some(0));
+
+        // 3. overlay skips internal links from stamp_doc while keeping external URI links.
+        let host = page_file("", "0 0 100 100 re f", "");
+        let stamp_doc = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+             3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]\
+             /Contents 4 0 R/Annots[5 0 R 6 0 R]>>endobj\n\
+             4 0 obj{}endobj\n\
+             5 0 obj<</Type/Annot/Subtype/Link/Rect[0 0 20 20]/Dest[3 0 R/Fit]>>endobj\n\
+             6 0 obj<</Type/Annot/Subtype/Link/Rect[30 0 50 20]/A<</S/URI/URI(https://example.com)>>>>endobj\n",
+            stream("", "0 0 50 50 re f")
+        ));
+        let overlaid = overlay(&host, &stamp_doc, &OverlayOptions::default()).expect("overlays");
+        let ov_annots = read::array(&overlaid, overlaid.page(0).expect("p0").dict(), "Annots");
+        assert_eq!(
+            ov_annots.len(),
+            1,
+            "internal link must be skipped, external kept"
         );
     }
 }

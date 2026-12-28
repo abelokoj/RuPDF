@@ -240,7 +240,8 @@ public class PDFDocument extends Document {
 
     public PDFObject addSimpleFont(Font font, int encoding) {
         String encName = switch (encoding) {
-            case ENCODING_GREEK, ENCODING_CYRILLIC -> "WinAnsiEncoding";
+            case ENCODING_GREEK -> "ISO-8859-7";
+            case ENCODING_CYRILLIC -> "Windows-1251";
             default -> "WinAnsiEncoding";
         };
         return addSimpleFont(font, encName);
@@ -504,9 +505,15 @@ public class PDFDocument extends Document {
     }
 
     public Buffer saveToBuffer(String options) {
+        byte[] bytes = saveToBytes(options);
         Buffer buf = new Buffer();
-        buf.writeBytes(saveToBytes(options));
-        return buf;
+        try {
+            buf.writeBytes(bytes);
+            return buf;
+        } catch (RuntimeException | Error e) {
+            buf.close();
+            throw e;
+        }
     }
 
     public byte[] saveToBytes(String options) {
@@ -901,6 +908,13 @@ public class PDFDocument extends Document {
         NativeBridge.pdfSetJsEnabled(requireHandle(), false);
     }
 
+    /**
+     * Stores an application-level {@link JsEventListener} on this document handle.
+     *
+     * <p>Note: interactive form scripts executed inside JNI currently run under a sandboxed
+     * refusing host (UI callbacks such as {@code app.alert}, {@code app.beep}, {@code doc.print},
+     * and {@code app.launchURL} are not yet bridged to JVM listeners).
+     */
     public void setJsEventListener(JsEventListener listener) {
         this.jsEventListener = listener;
     }

@@ -18,23 +18,23 @@ public sealed class Context : IDisposable
         _handle = new SafeContextHandle(raw);
     }
 
-    internal nint RawHandle => _handle.Raw;
+    internal SafeContextHandle Handle => _handle;
 
     /// <summary>Gets or sets the maximum bitmap allocation limit in bytes.</summary>
     public nuint MaxBitmapBytes
     {
-        get => NativeMethods.rupdf_context_max_bitmap(_handle.Raw);
-        set => NativeMethods.rupdf_context_set_max_bitmap(_handle.Raw, value);
+        get => NativeMethods.rupdf_context_max_bitmap(_handle);
+        set => NativeMethods.rupdf_context_set_max_bitmap(_handle, value);
     }
 
     /// <summary>Sets the maximum decoded stream size in bytes.</summary>
     public void SetMaxDecodedStreamBytes(nuint maxBytes) =>
-        NativeMethods.rupdf_context_set_max_decoded_stream(_handle.Raw, maxBytes);
+        NativeMethods.rupdf_context_set_max_decoded_stream(_handle, maxBytes);
 
     /// <summary>Drains non-fatal diagnostic warnings collected on this context.</summary>
     public string? TakeWarnings()
     {
-        nint raw = NativeMethods.rupdf_context_take_warnings(_handle.Raw, out nint err);
+        nint raw = NativeMethods.rupdf_context_take_warnings(_handle, out nint err);
         return NativeMarshaling.TakeOptionalString(raw, err);
     }
 
@@ -60,16 +60,16 @@ public sealed class CancelToken : IDisposable
 
     internal CancelToken(nint raw) => _handle = new SafeCancelTokenHandle(raw);
 
-    internal nint RawHandle => _handle.Raw;
+    internal SafeCancelTokenHandle Handle => _handle;
 
     /// <summary>Returns a clone sharing the same underlying atomic cancellation flag.</summary>
-    public CancelToken Clone() => new(NativeMethods.rupdf_cancel_token_clone(_handle.Raw));
+    public CancelToken Clone() => new(NativeMarshaling.CheckPtr(NativeMethods.rupdf_cancel_token_clone(_handle), 0));
 
     /// <summary>Signals cancellation to all operations sharing this token.</summary>
-    public void Cancel() => NativeMethods.rupdf_cancel_token_cancel(_handle.Raw);
+    public void Cancel() => NativeMethods.rupdf_cancel_token_cancel(_handle);
 
     /// <summary>Returns <see langword="true"/> once <see cref="Cancel"/> has been called.</summary>
-    public bool IsCancelled => NativeMethods.rupdf_cancel_token_is_cancelled(_handle.Raw);
+    public bool IsCancelled => NativeMethods.rupdf_cancel_token_is_cancelled(_handle);
 
     /// <inheritdoc />
     public void Dispose() => _handle.Dispose();
@@ -82,19 +82,19 @@ public sealed class ColorSpace : IDisposable
 
     internal ColorSpace(nint raw) => _handle = new SafeColorSpaceHandle(raw);
 
-    internal nint RawHandle => _handle.Raw;
+    internal SafeColorSpaceHandle Handle => _handle;
 
     /// <summary>Device gray color space.</summary>
-    public static ColorSpace DeviceGray() => new(NativeMethods.rupdf_color_space_device_gray());
+    public static ColorSpace DeviceGray() => new(NativeMarshaling.CheckPtr(NativeMethods.rupdf_color_space_device_gray(), 0));
 
     /// <summary>Device sRGB color space.</summary>
-    public static ColorSpace DeviceRgb() => new(NativeMethods.rupdf_color_space_device_rgb());
+    public static ColorSpace DeviceRgb() => new(NativeMarshaling.CheckPtr(NativeMethods.rupdf_color_space_device_rgb(), 0));
 
     /// <summary>Device BGR color space.</summary>
-    public static ColorSpace DeviceBgr() => new(NativeMethods.rupdf_color_space_device_bgr());
+    public static ColorSpace DeviceBgr() => new(NativeMarshaling.CheckPtr(NativeMethods.rupdf_color_space_device_bgr(), 0));
 
     /// <summary>Device CMYK color space.</summary>
-    public static ColorSpace DeviceCmyk() => new(NativeMethods.rupdf_color_space_device_cmyk());
+    public static ColorSpace DeviceCmyk() => new(NativeMarshaling.CheckPtr(NativeMethods.rupdf_color_space_device_cmyk(), 0));
 
     /// <summary>Creates an ICC-based color space from raw profile bytes.</summary>
     public static unsafe ColorSpace FromIcc(ReadOnlySpan<byte> iccProfile, int components)
@@ -107,14 +107,14 @@ public sealed class ColorSpace : IDisposable
     }
 
     /// <summary>Number of color components in this space.</summary>
-    public int Components => (int)NativeMethods.rupdf_color_space_components(_handle.Raw);
+    public int Components => (int)NativeMethods.rupdf_color_space_components(_handle);
 
     /// <summary>Descriptive name of this color space.</summary>
     public string Name
     {
         get
         {
-            nint raw = NativeMethods.rupdf_color_space_name(_handle.Raw, out nint err);
+            nint raw = NativeMethods.rupdf_color_space_name(_handle, out nint err);
             return NativeMarshaling.TakeString(raw, err);
         }
     }
@@ -130,7 +130,7 @@ public sealed class Archive : IDisposable
 
     internal Archive(nint raw) => _handle = new SafeArchiveHandle(raw);
 
-    internal nint RawHandle => _handle.Raw;
+    internal SafeArchiveHandle Handle => _handle;
 
     /// <summary>Opens an archive from in-memory bytes.</summary>
     public static unsafe Archive OpenBytes(ReadOnlySpan<byte> data)
@@ -150,7 +150,7 @@ public sealed class Archive : IDisposable
     }
 
     /// <summary>Number of file entries in the archive.</summary>
-    public int EntryCount => (int)NativeMethods.rupdf_archive_entry_count(_handle.Raw);
+    public int EntryCount => (int)NativeMethods.rupdf_archive_entry_count(_handle);
 
     /// <summary>Lists all entry names in the archive.</summary>
     public IReadOnlyList<string> EntryNames()
@@ -159,19 +159,19 @@ public sealed class Archive : IDisposable
         var list = new List<string>(count);
         for (int i = 0; i < count; i++)
         {
-            nint raw = NativeMethods.rupdf_archive_entry_name(_handle.Raw, (nuint)i, out nint err);
+            nint raw = NativeMethods.rupdf_archive_entry_name(_handle, (nuint)i, out nint err);
             list.Add(NativeMarshaling.TakeString(raw, err));
         }
         return list;
     }
 
     /// <summary>Returns <see langword="true"/> if an entry named <paramref name="name"/> exists.</summary>
-    public bool Contains(string name) => NativeMethods.rupdf_archive_contains(_handle.Raw, name);
+    public bool Contains(string name) => NativeMethods.rupdf_archive_contains(_handle, name);
 
     /// <summary>Reads an entry's bytes from the archive.</summary>
     public byte[] ReadEntry(string name, nuint maxBytes = 0)
     {
-        int code = NativeMethods.rupdf_archive_read_entry(_handle.Raw, name, maxBytes, out nint data, out nuint len, out nint err);
+        int code = NativeMethods.rupdf_archive_read_entry(_handle, name, maxBytes, out nint data, out nuint len, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
         return NativeMarshaling.TakeBytes(data, len);
     }

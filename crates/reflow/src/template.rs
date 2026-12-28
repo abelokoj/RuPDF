@@ -905,34 +905,50 @@ fn eval_nodes<'a>(
     Ok(())
 }
 
+fn resolve_parent_frame<'a, 'b, 'p>(
+    scopes: &'a [ScopeFrame<'b>],
+    path: &'p str,
+) -> Option<(&'a ScopeFrame<'b>, &'p str)> {
+    let mut rest = path.trim();
+    let mut up = 0_usize;
+    while let Some(after) = rest.strip_prefix("../") {
+        up += 1;
+        rest = after;
+    }
+    let target_idx = scopes.len().checked_sub(1 + up)?;
+    Some((&scopes[target_idx], rest))
+}
+
 fn eval_truthy(scopes: &[ScopeFrame<'_>], expr: &str) -> bool {
     let trimmed = expr.trim();
-    match trimmed {
-        "@first" => scopes.last().is_some_and(|f| f.first),
-        "@last" => scopes.last().is_some_and(|f| f.last),
-        "@index" => scopes.last().and_then(|f| f.index).is_some(),
-        "@key" => scopes.last().and_then(|f| f.key).is_some(),
-        _ => resolve_value(scopes, trimmed).is_some_and(TemplateValue::is_truthy),
+    if let Some((frame, rest)) = resolve_parent_frame(scopes, trimmed) {
+        match rest {
+            "@first" => return frame.first,
+            "@last" => return frame.last,
+            "@index" => return frame.index.is_some_and(|i| i != 0),
+            "@key" => return frame.key.is_some_and(|k| !k.is_empty()),
+            _ => {}
+        }
     }
+    resolve_value(scopes, trimmed).is_some_and(TemplateValue::is_truthy)
 }
 
 fn resolve_to_string(scopes: &[ScopeFrame<'_>], path: &str) -> String {
-    match path.trim() {
-        "@index" => scopes
-            .last()
-            .and_then(|f| f.index)
-            .map_or_else(String::new, |i| i.to_string()),
-        "@first" => scopes.last().is_some_and(|f| f.first).to_string(),
-        "@last" => scopes.last().is_some_and(|f| f.last).to_string(),
-        "@key" => scopes
-            .last()
-            .and_then(|f| f.key)
-            .unwrap_or_default()
-            .to_owned(),
-        other => resolve_value(scopes, other)
-            .map(TemplateValue::to_display_string)
-            .unwrap_or_default(),
+    let trimmed = path.trim();
+    if let Some((frame, rest)) = resolve_parent_frame(scopes, trimmed) {
+        match rest {
+            "@index" => {
+                return frame.index.map_or_else(String::new, |i| i.to_string());
+            }
+            "@first" => return frame.first.to_string(),
+            "@last" => return frame.last.to_string(),
+            "@key" => return frame.key.unwrap_or_default().to_owned(),
+            _ => {}
+        }
     }
+    resolve_value(scopes, trimmed)
+        .map(TemplateValue::to_display_string)
+        .unwrap_or_default()
 }
 
 fn resolve_value<'a>(scopes: &[ScopeFrame<'a>], path: &str) -> Option<&'a TemplateValue> {
@@ -1126,57 +1142,82 @@ fn coalesce_paragraph_spans(xml: &str, spans: &[WtSpan], edits: &mut Vec<(usize,
     }
 }
 
-/// Replaces `<w:p ...>...</w:p>` paragraphs whose entire visible text is a single block directive
-/// (`{{#each ...}}`, `{{/each}}`, `{{#if ...}}`, `{{else}}`, `{{/if}}`, `{{#unless ...}}`,
-/// `{{/unless}}`) with the directive itself so repeating paragraphs produce clean `OOXML`.
+/// Replaces leaf `<w:p ...>...</w:p>` paragraphs whose entire visible text is a single block
+/// directive (`{{#each ...}}`, `{{/each}}`, `{{#if ...}}`, `{{else}}`, `{{/if}}`,
+/// `{{#unless ...}}`, `{{/unless}}`) with the directive itself so repeating paragraphs produce
+/// clean `OOXML`, while keeping enclosing paragraphs (such as those containing nested textbox
+/// `<w:p>` elements) structurally intact.
 fn lift_standalone_block_paragraphs(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
+    struct OpenPara {
+        start: usize,
+        has_nested_p: bool,
+        has_non_text_object: bool,
+    }
+
+    let mut stack: Vec<OpenPara> = Vec::new();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut pos = 0_usize;
 
     while pos < xml.len() {
-        let Some(rel) = xml[pos..].find("<w:p") else {
-            out.push_str(&xml[pos..]);
+        let Some(lt_rel) = xml[pos..].find('<') else {
             break;
         };
-        let start = pos + rel;
-        let after_wp = &xml[start + 4..];
-        let is_para = after_wp
-            .chars()
-            .next()
-            .is_some_and(|c| c == '>' || c == '/' || c.is_ascii_whitespace());
-        if !is_para {
-            out.push_str(&xml[pos..start + 4]);
-            pos = start + 4;
+        let tag_start = pos + lt_rel;
+        if xml[tag_start..].starts_with("<!--") {
+            let Some(comment_end) = xml[tag_start + 4..].find("-->") else {
+                break;
+            };
+            pos = tag_start + 4 + comment_end + 3;
             continue;
         }
-        let Some(open_gt) = xml[start..].find('>') else {
-            out.push_str(&xml[pos..]);
+        let Some(gt_rel) = xml[tag_start..].find('>') else {
             break;
         };
-        if xml[start..start + open_gt].ends_with('/') {
-            let end = start + open_gt + 1;
-            out.push_str(&xml[pos..end]);
-            pos = end;
-            continue;
+        let tag_end = tag_start + gt_rel + 1;
+        let tag_body = &xml[tag_start + 1..tag_end - 1];
+        let is_self_closing = tag_body.ends_with('/');
+
+        if is_tag(tag_body, "w:p") {
+            for open in &mut stack {
+                open.has_nested_p = true;
+            }
+            if !is_self_closing {
+                stack.push(OpenPara {
+                    start: tag_start,
+                    has_nested_p: false,
+                    has_non_text_object: false,
+                });
+            }
+        } else if tag_body.trim() == "/w:p" {
+            if let Some(frame) = stack.pop()
+                && !frame.has_nested_p
+                && !frame.has_non_text_object
+                && let Some(directive) = extract_sole_block_directive(&xml[frame.start..tag_end])
+            {
+                edits.push((frame.start, tag_end, directive));
+            }
+        } else if (is_tag(tag_body, "w:drawing") || is_tag(tag_body, "w:pict"))
+            && let Some(top) = stack.last_mut()
+        {
+            top.has_non_text_object = true;
         }
-        let Some(close_rel) = xml[start..].find("</w:p>") else {
-            out.push_str(&xml[pos..]);
-            break;
-        };
-        let end = start + close_rel + "</w:p>".len();
-        let para_xml = &xml[start..end];
-        // Skip paragraphs that contain nested `<w:p` (e.g. drawing textboxes).
-        let has_nested_p = para_xml[4..].contains("<w:p>") || para_xml[4..].contains("<w:p ");
-        if !has_nested_p && let Some(directive) = extract_sole_block_directive(para_xml) {
-            out.push_str(&xml[pos..start]);
-            out.push_str(&directive);
-            pos = end;
-            continue;
-        }
-        out.push_str(&xml[pos..end]);
-        pos = end;
+        pos = tag_end;
     }
 
+    if edits.is_empty() {
+        return xml.to_owned();
+    }
+    edits.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0_usize;
+    for (start, end, replacement) in edits {
+        if start >= cursor && end <= xml.len() {
+            out.push_str(&xml[cursor..start]);
+            out.push_str(&replacement);
+            cursor = end;
+        }
+    }
+    out.push_str(&xml[cursor..]);
     out
 }
 
@@ -1525,6 +1566,72 @@ mod tests {
         assert_eq!(
             val.get_path("flt").map(TemplateValue::to_display_string),
             Some("3.5".to_owned())
+        );
+    }
+
+    #[test]
+    fn template_index_zero_is_falsy_and_parent_meta_vars_resolve() {
+        let html = "{{#each groups}}[{{#if @index}}|{{/if}}{{../prefix}}{{#each items}}{{#if @index}},{{/if}}{{../@index}}.{{@index}}({{../@first}}/{{../@last}}):{{this}}{{/each}}]{{/each}}";
+        let json = r#"{
+            "prefix": "G",
+            "groups": [
+                { "items": ["a", "b"] },
+                { "items": ["c"] }
+            ]
+        }"#;
+        let out = render_html_template(html, json).expect("renders nested meta vars");
+        assert_eq!(
+            out,
+            "[G0.0(true/false):a,0.1(true/false):b][|G1.0(false/true):c]"
+        );
+
+        let obj_html =
+            "{{#each outer}}{{#each this}}{{../@key}}:{{@key}}={{this}};{{/each}}{{/each}}";
+        let obj_json = r#"{"outer":{"k1":{"x":1}}}"#;
+        assert_eq!(
+            render_html_template(obj_html, obj_json).expect("renders parent @key"),
+            "k1:x=1;"
+        );
+    }
+
+    #[test]
+    fn docx_textbox_nested_paragraphs_lift_only_leaf_directives() {
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r>
+        <w:drawing>
+          <w:txbxContent>
+            <w:p><w:r><w:t>{{#if show}}</w:t></w:r></w:p>
+            <w:p><w:r><w:t>Inside</w:t></w:r></w:p>
+            <w:p><w:r><w:t>{{/if}}</w:t></w:r></w:p>
+          </w:txbxContent>
+        </w:drawing>
+      </w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+        let docx = minimal_docx(doc_xml, None, None);
+        let rendered_false =
+            render_docx_template(&docx, r#"{"show":false}"#).expect("renders false branch");
+        let zip = ZipArchive::new(Arc::from(rendered_false)).expect("valid ZIP");
+        let out_doc = String::from_utf8(zip.read("word/document.xml", 1 << 20).expect("doc xml"))
+            .expect("utf8");
+        assert!(
+            !out_doc.contains("Inside"),
+            "hidden body should drop: {out_doc}"
+        );
+        assert!(
+            rupdf_core::xml::Document::parse_lenient(out_doc.as_bytes())
+                .root()
+                .is_some(),
+            "output XML must remain well-formed: {out_doc}"
+        );
+        // Verify balanced `<w:p>` and `</w:p>` tags.
+        assert_eq!(
+            out_doc.matches("<w:p>").count(),
+            out_doc.matches("</w:p>").count()
         );
     }
 }

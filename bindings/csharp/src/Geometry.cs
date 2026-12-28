@@ -256,31 +256,55 @@ public sealed class RenderConfig
     public int Usage { get; set; }
     /// <summary>Optional cancellation token.</summary>
     public CancelToken? Cancel { get; set; }
+}
 
-    internal NativeRenderConfig ToNative()
+internal ref struct NativeRenderConfigLease
+{
+    internal NativeRenderConfig Config;
+    private SafeHandleLease _colorSpace;
+    private SafeHandleLease _cancel;
+
+    internal NativeRenderConfigLease(RenderConfig config)
     {
+        _colorSpace = new SafeHandleLease(config.ColorSpace?.Handle);
+        try
+        {
+            _cancel = new SafeHandleLease(config.Cancel?.Handle);
+        }
+        catch
+        {
+            _colorSpace.Dispose();
+            throw;
+        }
+
         var cfg = NativeMethods.rupdf_render_config_default();
-        cfg.Dpi = Dpi;
-        cfg.Rotation = Rotation;
-        if (Transform is { } m)
+        cfg.Dpi = config.Dpi;
+        cfg.Rotation = config.Rotation;
+        if (config.Transform is { } m)
         {
             cfg.HasTransform = 1;
             cfg.Transform = m.ToNative();
         }
-        if (Area is { } a)
+        if (config.Area is { } a)
         {
             cfg.HasArea = 1;
             cfg.Area = a.ToNative();
         }
-        cfg.ColorSpace = ColorSpace?.RawHandle ?? 0;
-        cfg.Alpha = (byte)(Alpha ? 1 : 0);
-        cfg.TransparentBackground = (byte)(TransparentBackground ? 1 : 0);
-        cfg.Depth16 = (byte)(Depth16 ? 1 : 0);
-        cfg.AntiAliasing = AntiAliasing ? 1 : 0;
-        cfg.Parts = Parts;
-        cfg.Usage = Usage;
-        cfg.Cancel = Cancel?.RawHandle ?? 0;
-        return cfg;
+        cfg.ColorSpace = _colorSpace.Pointer;
+        cfg.Alpha = (byte)(config.Alpha ? 1 : 0);
+        cfg.TransparentBackground = (byte)(config.TransparentBackground ? 1 : 0);
+        cfg.Depth16 = (byte)(config.Depth16 ? 1 : 0);
+        cfg.AntiAliasing = config.AntiAliasing ? 1 : 0;
+        cfg.Parts = config.Parts;
+        cfg.Usage = config.Usage;
+        cfg.Cancel = _cancel.Pointer;
+        Config = cfg;
+    }
+
+    public void Dispose()
+    {
+        _cancel.Dispose();
+        _colorSpace.Dispose();
     }
 }
 

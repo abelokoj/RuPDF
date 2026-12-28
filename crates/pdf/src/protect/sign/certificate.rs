@@ -12,6 +12,7 @@ use crate::protect::ProtectError;
 const USE_DIGITAL_SIGNATURE: u16 = 1 << 15;
 const USE_NON_REPUDIATION: u16 = 1 << 14;
 const USE_CERTIFICATE_SIGN: u16 = 1 << 10;
+const USE_CRL_SIGN: u16 = 1 << 9;
 
 /// A certificate. Cloning is cheap.
 ///
@@ -46,6 +47,7 @@ struct Fields {
     ocsp: Vec<String>,
     issuer_locations: Vec<String>,
     revocation_lists: Vec<String>,
+    ocsp_nocheck: bool,
     has_unknown_critical: bool,
 }
 
@@ -186,6 +188,37 @@ impl Certificate {
         self.0.fields.has_unknown_critical
     }
 
+    /// Returns whether this certificate may sign CRLs (`cRLSign` set when `keyUsage` is present).
+    pub(super) fn may_sign_crls(&self) -> bool {
+        self.0
+            .fields
+            .usage
+            .is_none_or(|usage| usage & USE_CRL_SIGN != 0)
+    }
+
+    /// Returns whether the certificate carries the `id-pkix-ocsp-nocheck` extension (RFC 6960).
+    pub(super) fn has_ocsp_nocheck(&self) -> bool {
+        self.0.fields.ocsp_nocheck
+    }
+
+    /// Returns whether the certificate's Extended Key Usage allows document signing (or is absent).
+    pub(super) fn allows_document_signing_eku(&self) -> bool {
+        let usages = &self.0.fields.extended_usage;
+        if usages.is_empty() {
+            return true;
+        }
+        usages.iter().any(|arcs| {
+            matches!(
+                arcs.as_slice(),
+                oid::USE_ANY
+                    | oid::USE_EMAIL_PROTECTION
+                    | oid::USE_DOCUMENT_SIGNING
+                    | oid::USE_MS_DOCUMENT_SIGNING
+                    | oid::USE_PDF_DOCUMENT_SIGNING
+            )
+        })
+    }
+
     pub(super) fn has_extended_usage(&self, usage: &[u8]) -> bool {
         self.0
             .fields
@@ -281,7 +314,11 @@ fn read_fields(whole: &Element<'_>) -> Option<Fields> {
     let mut parts = signed.reader();
     parts.read(context(0));
     let serial = parts.read(INTEGER)?.content.to_vec();
-    parts.read(SEQUENCE)?;
+    let tbs_algorithm = parts.read(SEQUENCE)?;
+    // RFC 5280 §4.1.1.2: TBSCertificate.signature MUST match outer Certificate.signatureAlgorithm.
+    if tbs_algorithm.raw != algorithm.raw {
+        return None;
+    }
     let issuer = parts.read(SEQUENCE)?.raw.to_vec();
     let mut validity = parts.enter(SEQUENCE)?;
     let not_before = validity.next()?.time()?;
@@ -371,6 +408,7 @@ impl Fields {
                     self.revocation_lists.extend(locations);
                 }
             }
+            oid::OCSP_NOCHECK => self.ocsp_nocheck = true,
             oid::ALTERNATIVE_NAME | oid::CERTIFICATE_POLICIES => {}
             _ if is_critical => self.has_unknown_critical = true,
             _ => {}
@@ -503,5 +541,20 @@ mod tests {
         for end in [0, 1, 10, 100, root.certificate.len() - 1] {
             assert!(Certificate::from_bytes(&root.certificate[..end]).is_err());
         }
+    }
+
+    #[test]
+    fn mismatched_tbs_and_outer_signature_algorithm_is_rejected() {
+        let root = testing::authority();
+        let whole = Element::parse(&root.certificate).expect("parses cert");
+        let mut outer = whole.reader();
+        let signed = outer.read(SEQUENCE).expect("tbs");
+        let _outer_alg = outer.read(SEQUENCE).expect("outer alg");
+        let sig = outer.read(asn1::BIT_STRING).expect("sig");
+
+        // Replace outer signatureAlgorithm with RSA-SHA256 while TBSCertificate still has ECDSA-SHA256.
+        let different_alg = asn1::algorithm(oid::RSA_SHA256, &asn1::encode(asn1::NULL, &[]));
+        let mismatched = asn1::sequence([signed.raw.to_vec(), different_alg, sig.raw.to_vec()]);
+        assert!(Certificate::from_bytes(&mismatched).is_err());
     }
 }

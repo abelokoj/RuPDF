@@ -460,7 +460,7 @@ pub enum PageMode {
     UseOutlines,
     /// Thumbnail images visible.
     UseThumbs,
-    /// Full-screen mode without window chrome.
+    /// Full-screen mode without window UI.
     FullScreen,
     /// Optional content group panel visible.
     UseOc,

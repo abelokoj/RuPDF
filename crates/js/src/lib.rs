@@ -1,4 +1,4 @@
-//! Runs `JavaScript` within limits, with host objects written in Rust and Acrobat's form functions.
+//! Runs `JavaScript` within limits, with host objects written in Rust and PDF form functions.
 //!
 //! - [`Runtime`] is one isolated engine. [`Scope`] gives access to it while it runs.
 //! - [`Value`] and [`Object`] carry data between Rust and scripts.
@@ -7,7 +7,6 @@
 //!
 //! The note `docs/design/javascript.md` explains what the limits cover and what they do not.
 
-mod acrobat;
 mod builtins;
 mod class;
 mod error;
@@ -15,6 +14,7 @@ mod guard;
 mod helpers;
 mod host;
 mod meter;
+mod pdf_forms;
 mod regex;
 mod runtime;
 mod scope;

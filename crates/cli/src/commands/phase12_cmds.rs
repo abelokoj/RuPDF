@@ -425,7 +425,7 @@ fn run_barcode_decode(parsed: &ParsedArgs, json_mode: bool, io: &mut RunIo<'_>) 
         if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
             open_opts = open_opts.with_password(pw);
         }
-        open_opts = apply_parsed_resource_dirs(open_opts, parsed)?;
+        open_opts = apply_parsed_resource_dirs(open_opts, io, parsed)?;
         let doc = Document::open_with(input, &open_opts)?;
         if doc.needs_password() {
             return Err(CliError::runtime(format!(
@@ -721,7 +721,7 @@ pub(crate) fn run_ocr(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
-    open_opts = apply_parsed_resource_dirs(open_opts, &parsed)?;
+    open_opts = apply_parsed_resource_dirs(open_opts, io, &parsed)?;
     let doc = Document::open_with(input, &open_opts)?;
     if doc.needs_password() {
         return Err(CliError::runtime(format!(

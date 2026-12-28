@@ -20,6 +20,7 @@ use rupdf_core::page_space::PageGeometry;
 use rupdf_core::{Matrix, Path, PathSegment, Point, Rect};
 use rupdf_display::FillRule;
 use rupdf_font::WritingMode;
+use rupdf_font::cmap::{CMap, NoCMaps};
 
 use super::document::{page_content, page_resources};
 use super::error::ContentError;
@@ -376,11 +377,16 @@ struct ObjectMeta {
     orig_ctm: Matrix,
     orig_bounds: Rect,
     local_bounds: Rect,
-    transform: Matrix,
+    /// Accumulated page-space transform delta applied via [`PageEditor::transform_object`].
+    page_transform: Matrix,
     recolor: Option<PageObjectColor>,
     replaced_bytes: Option<Vec<u8>>,
-    /// When a painted path also applied a clip (`W`/`W*`), keep its clip-only ops on deletion.
+    /// When a painted path also applied a clip (`W`/`W*`), keep its clip-only ops outside `q..Q`
+    /// and on deletion.
     clip_fallback: Option<Vec<u8>>,
+    /// Graphics-state ops (such as inline `cm`) encountered inside a path span that must be
+    /// replayed after `Q` (or on deletion) so subsequent objects keep their exact CTM/state.
+    path_state_tail: Vec<Operation>,
     text_meta: Option<TextMeta>,
 }
 
@@ -395,6 +401,7 @@ struct DeletedOriginal {
 #[derive(Debug, Clone)]
 pub struct PageEditor {
     file: File,
+    loader: Loader,
     page_id: ObjRef,
     geometry: PageGeometry,
     original_content: Vec<u8>,
@@ -407,7 +414,6 @@ pub struct PageEditor {
     replaced_xobjects: BTreeMap<Name, BuiltImage>,
     next_id: u32,
     next_resource_seq: usize,
-    end_ctm_is_initial: bool,
 }
 
 impl PageEditor {
@@ -451,6 +457,7 @@ impl PageEditor {
 
         Ok(Self {
             file: file.clone(),
+            loader,
             page_id,
             geometry,
             original_content,
@@ -463,7 +470,6 @@ impl PageEditor {
             replaced_xobjects: BTreeMap::new(),
             next_id,
             next_resource_seq: 1,
-            end_ctm_is_initial: parsed.end_ctm_is_initial,
         })
     }
 
@@ -485,15 +491,18 @@ impl PageEditor {
         self.objects.iter().find(|obj| obj.id == id)
     }
 
-    /// Applies an incremental affine `delta` matrix to the object identified by `id`.
+    /// Applies an incremental affine `delta` matrix (in page space, matching [`PageObject::bounds`]
+    /// and the `insert_*` APIs) to the object identified by `id`.
     ///
-    /// Only that object's span is wrapped in `q <delta> cm ... Q` on commit. If consecutive
-    /// transforms compose back to identity, the wrapper is eliminated completely so untouched
-    /// bytes stay bit-for-bit identical.
+    /// Converts `delta` from page space into the object's active user space via `orig_ctm` so
+    /// `q <cm_user> cm ... Q` moves/scales/rotates the object identically regardless of page
+    /// rotation or surrounding `cm` scales. If consecutive transforms compose back to identity,
+    /// the wrapper is eliminated completely so untouched bytes stay bit-for-bit identical.
     ///
     /// # Errors
     ///
-    /// Returns [`ContentError::Unsupported`] if `id` does not exist or `delta` is non-finite.
+    /// Returns [`ContentError::Unsupported`] if `id` does not exist, `delta` is non-finite, or
+    /// the object's `CTM` is singular.
     pub fn transform_object(
         &mut self,
         id: PageObjectId,
@@ -504,17 +513,25 @@ impl PageEditor {
         }
         let idx = self.find_index(id)?;
         let meta = &mut self.meta[idx];
-        let combined = meta.transform.concat(delta);
+        let inv_orig = meta
+            .orig_ctm
+            .invert()
+            .ok_or(ContentError::Unsupported("singular object CTM"))?;
+        let combined = meta.page_transform.concat(delta);
         if !combined.is_finite() {
             return Err(ContentError::Unsupported("transform overflow"));
         }
         if is_near_identity(combined) {
-            meta.transform = Matrix::IDENTITY;
+            meta.page_transform = Matrix::IDENTITY;
             self.objects[idx].ctm = meta.orig_ctm;
             self.objects[idx].bounds = meta.orig_bounds;
         } else {
-            meta.transform = combined;
-            let new_ctm = combined.concat(meta.orig_ctm);
+            let user_cm = meta.orig_ctm.concat(combined).concat(inv_orig);
+            if !user_cm.is_finite() {
+                return Err(ContentError::Unsupported("transform overflow"));
+            }
+            meta.page_transform = combined;
+            let new_ctm = meta.orig_ctm.concat(combined);
             self.objects[idx].ctm = new_ctm;
             if meta.local_bounds.is_valid() {
                 self.objects[idx].bounds = new_ctm.transform_rect(meta.local_bounds);
@@ -523,19 +540,30 @@ impl PageEditor {
         Ok(())
     }
 
-    /// Recolors the object identified by `id` without leaking state into sibling objects.
+    /// Recolors a [`PageObjectKind::Text`] or [`PageObjectKind::Path`] object without leaking
+    /// color state into sibling objects.
     ///
     /// # Errors
     ///
-    /// Returns [`ContentError::Unsupported`] if `id` does not exist.
+    /// Returns [`ContentError::Unsupported`] if `id` does not exist or refers to a non-recolorable
+    /// object kind (`Image`, `Form`, or `Shading`).
     pub fn recolor_object(
         &mut self,
         id: PageObjectId,
         color: PageObjectColor,
     ) -> Result<(), ContentError> {
         let idx = self.find_index(id)?;
-        self.meta[idx].recolor = Some(color);
-        Ok(())
+        match self.objects[idx].kind {
+            PageObjectKind::Text | PageObjectKind::Path => {
+                self.meta[idx].recolor = Some(color);
+                Ok(())
+            }
+            PageObjectKind::Image | PageObjectKind::Form | PageObjectKind::Shading => {
+                Err(ContentError::Unsupported(
+                    "recolor_object is only supported on Text and Path objects",
+                ))
+            }
+        }
     }
 
     /// Deletes the object identified by `id` from the page.
@@ -548,10 +576,13 @@ impl PageEditor {
         let removed_meta = self.meta.remove(idx);
         let _removed_obj = self.objects.remove(idx);
         if let ObjectSource::Original(span) = removed_meta.source {
-            let state_tail = removed_meta
+            let mut state_tail = removed_meta
                 .text_meta
                 .map(|tm| tm.inner_state_tail)
                 .unwrap_or_default();
+            if removed_meta.clip_fallback.is_none() {
+                state_tail.extend(removed_meta.path_state_tail);
+            }
             self.deleted_originals.push(DeletedOriginal {
                 span,
                 clip_fallback: removed_meta.clip_fallback,
@@ -640,10 +671,11 @@ impl PageEditor {
             orig_ctm: to_page,
             orig_bounds: bounds,
             local_bounds,
-            transform: Matrix::IDENTITY,
+            page_transform: Matrix::IDENTITY,
             recolor: None,
             replaced_bytes: None,
             clip_fallback: None,
+            path_state_tail: Vec::new(),
             text_meta: Some(TextMeta {
                 font_name: Some(font_res_name),
                 font: None,
@@ -734,10 +766,11 @@ impl PageEditor {
             orig_ctm: to_page,
             orig_bounds: bounds,
             local_bounds,
-            transform: Matrix::IDENTITY,
+            page_transform: Matrix::IDENTITY,
             recolor: None,
             replaced_bytes: None,
             clip_fallback: None,
+            path_state_tail: Vec::new(),
             text_meta: None,
         });
         Ok(id)
@@ -804,10 +837,11 @@ impl PageEditor {
             orig_ctm: to_page,
             orig_bounds: bounds,
             local_bounds,
-            transform: Matrix::IDENTITY,
+            page_transform: Matrix::IDENTITY,
             recolor: None,
             replaced_bytes: None,
             clip_fallback: None,
+            path_state_tail: Vec::new(),
             text_meta: None,
         });
         Ok(id)
@@ -816,10 +850,11 @@ impl PageEditor {
     /// Replaces the image data of an existing [`PageObjectKind::Image`] in place while preserving
     /// its exact placement matrix and bounding rectangle.
     ///
-    /// For named image `XObject`s, only this page's `/Resources /XObject` mapping is updated to a
-    /// newly added image stream so shared objects on other pages stay untouched and the page
-    /// content stream bytes do not change. Inline images are promoted to an `XObject` using the
-    /// identical active `CTM`.
+    /// When a named image `XObject` is referenced only once on the page (and not inherited by any
+    /// Form `XObject`), only this page's `/Resources /XObject` entry is updated so the content
+    /// stream stays untouched. When the resource name is shared by multiple occurrences, a fresh
+    /// `/XObject` name is allocated so sibling occurrences keep the original image. Inline images
+    /// are promoted to an `XObject` using the identical active `CTM`.
     ///
     /// # Errors
     ///
@@ -836,8 +871,23 @@ impl PageEditor {
         }
         let built = build_pdf_image(new_image_bytes, self.file.limits().max_bitmap)?;
         if let Some(name_str) = self.objects[idx].resource_name.clone() {
-            let name = Name::new(name_str);
-            if let Some(existing) = self.added_xobjects.get_mut(&name) {
+            let name = Name::new(&name_str);
+            let same_name_refs = self
+                .objects
+                .iter()
+                .filter(|obj| {
+                    matches!(obj.kind, PageObjectKind::Image | PageObjectKind::Form)
+                        && obj.resource_name.as_deref() == Some(name_str.as_str())
+                })
+                .count();
+            let used_by_form = self.xobject_used_by_inheriting_form(&name);
+            if same_name_refs > 1 || used_by_form {
+                let fresh = self.fresh_resource_name("XObject", "ImRepl");
+                self.added_xobjects.insert(fresh.clone(), built);
+                let op_bytes = write_operations(&[Operation::XObject(fresh.clone())]);
+                self.meta[idx].replaced_bytes = Some(op_bytes);
+                self.objects[idx].resource_name = Some(fresh.to_text().into_owned());
+            } else if let Some(existing) = self.added_xobjects.get_mut(&name) {
                 *existing = built;
             } else {
                 self.replaced_xobjects.insert(name, built);
@@ -857,6 +907,9 @@ impl PageEditor {
     /// text-show operators inside each `BT..ET` block so surrounding fonts, sizes, colors, and
     /// positioning stay intact.
     ///
+    /// Supports both simple 1-byte fonts and composite `Type0`/`CID` fonts via `/ToUnicode` and
+    /// embedded font `cmap` tables, and preserves `TJ` positioning offsets outside matched spans.
+    ///
     /// # Errors
     ///
     /// Returns [`ContentError::Unsupported`] if the active font at a matched text operator cannot
@@ -874,7 +927,6 @@ impl PageEditor {
         let mut remaining = options.max_replacements.unwrap_or(usize::MAX);
         let page_width = self.geometry.bounds().width();
         let max_depth = self.file.limits().max_depth;
-        let mut lazy_loader: Option<Loader> = None;
 
         for idx in 0..self.objects.len() {
             if remaining == 0 {
@@ -915,6 +967,8 @@ impl PageEditor {
             let mut block_replaced = 0_usize;
             let mut block_reflowed = false;
             let mut rebuilt_text = String::new();
+            let mut prev_tm_y: Option<f32> = None;
+            let mut pending_newline = false;
 
             let column_width = if tm.orig_line_count > 1 {
                 tm.orig_max_line_width.max(tm.font_size * 2.0)
@@ -933,11 +987,8 @@ impl PageEditor {
                         cur_font_name = Some(name.clone());
                         cur_font_size = size.abs().max(1.0);
                         if !self.added_fonts.contains_key(name) {
-                            let loader = lazy_loader.get_or_insert_with(|| {
-                                Loader::new(self.file.clone(), LoaderOptions::default())
-                            });
                             cur_font = lookup(&self.file, &self.resources, "Font", name)
-                                .and_then(|fobj| loader.font(&fobj).ok());
+                                .and_then(|fobj| self.loader.font(&fobj).ok());
                         } else {
                             cur_font = None;
                         }
@@ -948,9 +999,34 @@ impl PageEditor {
                         has_leading_op = true;
                         new_ops.push(op);
                     }
+                    Operation::MoveText(pt) => {
+                        if !rebuilt_text.is_empty() && pt.y.abs() > cur_font_size * 0.35 {
+                            pending_newline = true;
+                        }
+                        new_ops.push(op);
+                    }
                     Operation::MoveTextSetLeading(pt) => {
                         cur_leading = -pt.y;
                         has_leading_op = true;
+                        if !rebuilt_text.is_empty() && pt.y.abs() > cur_font_size * 0.35 {
+                            pending_newline = true;
+                        }
+                        new_ops.push(op);
+                    }
+                    Operation::NextLine => {
+                        if !rebuilt_text.is_empty() {
+                            pending_newline = true;
+                        }
+                        new_ops.push(op);
+                    }
+                    Operation::TextMatrix(tmat) => {
+                        if let Some(py) = prev_tm_y
+                            && (tmat.f - py).abs() > cur_font_size * 0.35
+                            && !rebuilt_text.is_empty()
+                        {
+                            pending_newline = true;
+                        }
+                        prev_tm_y = Some(tmat.f);
                         new_ops.push(op);
                     }
                     op_ref if op_ref.shows_text() => {
@@ -961,21 +1037,22 @@ impl PageEditor {
                             (decoded.clone(), 0)
                         };
                         if !rebuilt_text.is_empty()
-                            && matches!(
-                                op_ref,
-                                Operation::NextLineShow(_) | Operation::NextLineShowSpaced { .. }
-                            )
+                            && !rebuilt_text.ends_with('\n')
+                            && (pending_newline
+                                || matches!(
+                                    op_ref,
+                                    Operation::NextLineShow(_)
+                                        | Operation::NextLineShowSpaced { .. }
+                                ))
                         {
                             rebuilt_text.push('\n');
                         }
+                        pending_newline = false;
                         if count == 0 {
                             rebuilt_text.push_str(&decoded);
                             new_ops.push(op);
                             continue;
                         }
-
-                        remaining = remaining.saturating_sub(count);
-                        block_replaced += count;
 
                         let mut op_tm = tm.clone();
                         op_tm.font = cur_font.clone();
@@ -988,6 +1065,30 @@ impl PageEditor {
                                 wrap_text_with_meta(&updated, &op_tm, column_width)
                             }
                         };
+
+                        // Preserve TJ positioning adjustments outside matched spans whenever the
+                        // replacement stays on a single line.
+                        if let Operation::ShowAdjusted(items) = &op
+                            && lines.len() == 1
+                        {
+                            let (adjusted_items, tj_count) = self.replace_in_tj_items(
+                                items,
+                                cur_font_name.as_ref(),
+                                cur_font.as_deref(),
+                                find,
+                                replace,
+                                options.case,
+                                remaining,
+                            )?;
+                            remaining = remaining.saturating_sub(tj_count);
+                            block_replaced += tj_count;
+                            rebuilt_text.push_str(&lines[0]);
+                            new_ops.push(Operation::ShowAdjusted(Arc::from(adjusted_items)));
+                            continue;
+                        }
+
+                        remaining = remaining.saturating_sub(count);
+                        block_replaced += count;
 
                         // Encode strictly using the active font; refuse rather than downgrading
                         // the block to Helvetica with '?' substitutes.
@@ -1106,22 +1207,40 @@ impl PageEditor {
         };
 
         for meta in &self.meta {
+            let user_transform = user_space_transform(meta.orig_ctm, meta.page_transform);
             match &meta.source {
                 ObjectSource::Original(span) => {
                     let is_modified = meta.replaced_bytes.is_some()
                         || meta.recolor.is_some()
-                        || !is_near_identity(meta.transform);
+                        || !is_near_identity(meta.page_transform);
                     if is_modified {
                         let base_bytes = meta
                             .replaced_bytes
                             .as_deref()
                             .unwrap_or(&self.original_content[span.start..span.end]);
+                        let wraps_in_q =
+                            !is_near_identity(user_transform) || meta.recolor.is_some();
                         let mut spliced = render_modified_object(
                             base_bytes,
-                            meta.transform,
+                            user_transform,
                             meta.recolor,
                             self.file.limits().max_depth,
                         );
+                        if wraps_in_q {
+                            // Preserve `W`/`W*` clip (and any inline `cm` inside the path) outside
+                            // `q ... Q` so subsequent objects keep the exact clip and CTM.
+                            if let Some(clip_bytes) = &meta.clip_fallback {
+                                if !spliced.ends_with(b"\n") {
+                                    spliced.push(b'\n');
+                                }
+                                spliced.extend_from_slice(clip_bytes);
+                            } else if !meta.path_state_tail.is_empty() {
+                                if !spliced.ends_with(b"\n") {
+                                    spliced.push(b'\n');
+                                }
+                                spliced.extend_from_slice(&write_operations(&meta.path_state_tail));
+                            }
+                        }
                         if later_text_without_font(span.end)
                             && let Some(tm) = &meta.text_meta
                             && !tm.inner_state_tail.is_empty()
@@ -1136,10 +1255,11 @@ impl PageEditor {
                 }
                 ObjectSource::Appended(raw) => {
                     let base_bytes = meta.replaced_bytes.as_deref().unwrap_or(raw.as_slice());
-                    let chunk = if meta.recolor.is_some() || !is_near_identity(meta.transform) {
+                    let chunk = if meta.recolor.is_some() || !is_near_identity(meta.page_transform)
+                    {
                         render_modified_object(
                             base_bytes,
-                            meta.transform,
+                            user_transform,
                             meta.recolor,
                             self.file.limits().max_depth,
                         )
@@ -1160,7 +1280,20 @@ impl PageEditor {
 
         for deleted in &self.deleted_originals {
             let mut replacement = deleted.clip_fallback.clone().unwrap_or_default();
-            if later_text_without_font(deleted.span.end) && !deleted.state_tail.is_empty() {
+            let needs_tail = !deleted.state_tail.is_empty()
+                && (deleted.state_tail.iter().any(|op| {
+                    !matches!(
+                        op,
+                        Operation::Font { .. }
+                            | Operation::CharSpacing(_)
+                            | Operation::WordSpacing(_)
+                            | Operation::HorizontalScale(_)
+                            | Operation::Leading(_)
+                            | Operation::TextMode(_)
+                            | Operation::Rise(_)
+                    )
+                }) || later_text_without_font(deleted.span.end));
+            if needs_tail {
                 if !replacement.is_empty() && !replacement.ends_with(b"\n") {
                     replacement.push(b'\n');
                 }
@@ -1198,7 +1331,9 @@ impl PageEditor {
             }
 
             if !appended_chunks.is_empty() {
-                if !self.end_ctm_is_initial && !out.is_empty() {
+                // Always isolate existing page content in `q ... Q` before appending inserted
+                // objects so active clips, opacity/blend states, dashes, or CTMs cannot leak.
+                if !out.is_empty() {
                     let mut isolated = Vec::with_capacity(out.len() + 8);
                     isolated.extend_from_slice(b"q\n");
                     isolated.extend_from_slice(&out);
@@ -1207,8 +1342,6 @@ impl PageEditor {
                     }
                     isolated.extend_from_slice(b"Q\n");
                     out = isolated;
-                } else if !out.is_empty() && !out.ends_with(b"\n") {
-                    out.push(b'\n');
                 }
                 for chunk in appended_chunks {
                     out.extend_from_slice(&chunk);
@@ -1308,6 +1441,145 @@ impl PageEditor {
         name
     }
 
+    fn xobject_used_by_inheriting_form(&self, name: &Name) -> bool {
+        let Some(xobjs) = self.file.get(&self.resources, "XObject").as_dict().cloned() else {
+            return false;
+        };
+        let max_depth = self.file.limits().max_depth;
+        for (_, val) in xobjs.iter() {
+            let Object::Stream(stream) = self.file.resolve(val) else {
+                continue;
+            };
+            if read::name(&self.file, &stream.dict, "Subtype")
+                .as_ref()
+                .is_none_or(|n| n.as_bytes() != b"Form")
+            {
+                continue;
+            }
+            let has_own_xobj = self
+                .file
+                .get(&stream.dict, "Resources")
+                .as_dict()
+                .is_some_and(|r| r.contains_key("XObject"));
+            if has_own_xobj {
+                continue;
+            }
+            let bytes = self.file.stream_bytes(&stream).data;
+            if OperationParser::new(&bytes, max_depth)
+                .any(|op| matches!(op, Operation::XObject(ref x) if x == name))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "TJ replacement passes active font, needle/replacement, case sensitivity, and remaining cap"
+    )]
+    fn replace_in_tj_items(
+        &self,
+        items: &[TextItem],
+        font_name: Option<&Name>,
+        pdf_font: Option<&PdfFont>,
+        find: &str,
+        replace: &str,
+        case: CaseSensitivity,
+        max_replacements: usize,
+    ) -> Result<(Vec<TextItem>, usize), ContentError> {
+        let mut full_text = String::new();
+        let mut text_spans: Vec<(usize, usize, usize)> = Vec::new();
+        for (idx, item) in items.iter().enumerate() {
+            if let TextItem::Text(s) = item {
+                let start = full_text.len();
+                let seg = decode_bytes_with_font(s.as_bytes(), pdf_font);
+                full_text.push_str(&seg);
+                text_spans.push((idx, start, full_text.len()));
+            }
+        }
+
+        let match_ranges = find_match_byte_ranges(&full_text, find, case, max_replacements);
+        if match_ranges.is_empty() {
+            return Ok((items.to_vec(), 0));
+        }
+
+        let encoded_replace = if replace.is_empty() {
+            None
+        } else {
+            let mut enc =
+                self.try_encode_lines_strict(font_name, pdf_font, &[replace.to_owned()])?;
+            Some(enc.remove(0))
+        };
+
+        let mut out: Vec<TextItem> = Vec::with_capacity(items.len());
+        let mut span_cursor = 0_usize;
+        let mut cur_byte_pos = 0_usize;
+        let mut emitted_match: Vec<bool> = vec![false; match_ranges.len()];
+
+        for item in items {
+            match item {
+                TextItem::Offset(off) => {
+                    // Preserve every TJ displacement outside a matched span; only drop kerning
+                    // strictly inside a replaced match.
+                    let inside_match = match_ranges
+                        .iter()
+                        .any(|r| cur_byte_pos > r.start && cur_byte_pos < r.end);
+                    if !inside_match {
+                        out.push(TextItem::Offset(*off));
+                    }
+                }
+                TextItem::Text(orig_s) => {
+                    let (_, seg_start, seg_end) = text_spans[span_cursor];
+                    span_cursor += 1;
+                    cur_byte_pos = seg_end;
+
+                    let overlaps_any = match_ranges
+                        .iter()
+                        .any(|r| r.start < seg_end && r.end > seg_start);
+                    if !overlaps_any {
+                        out.push(TextItem::Text(orig_s.clone()));
+                        continue;
+                    }
+
+                    let mut local_pos = seg_start;
+                    for (m_idx, range) in match_ranges.iter().enumerate() {
+                        if range.end <= seg_start || range.start >= seg_end {
+                            continue;
+                        }
+                        if range.start > local_pos {
+                            let prefix = &full_text[local_pos..range.start];
+                            let mut enc = self.try_encode_lines_strict(
+                                font_name,
+                                pdf_font,
+                                &[prefix.to_owned()],
+                            )?;
+                            out.push(TextItem::Text(enc.remove(0)));
+                        }
+                        if !emitted_match[m_idx] {
+                            emitted_match[m_idx] = true;
+                            if let Some(rep) = &encoded_replace {
+                                out.push(TextItem::Text(rep.clone()));
+                            }
+                        }
+                        local_pos = range.end.min(seg_end);
+                    }
+                    if local_pos < seg_end {
+                        let suffix = &full_text[local_pos..seg_end];
+                        let mut enc = self.try_encode_lines_strict(
+                            font_name,
+                            pdf_font,
+                            &[suffix.to_owned()],
+                        )?;
+                        out.push(TextItem::Text(enc.remove(0)));
+                    }
+                }
+            }
+        }
+
+        Ok((out, match_ranges.len()))
+    }
+
     fn try_encode_lines_strict(
         &self,
         font_name: Option<&Name>,
@@ -1315,7 +1587,8 @@ impl PageEditor {
         lines: &[String],
     ) -> Result<Vec<PdfString>, ContentError> {
         if let Some(pf) = pdf_font
-            && let Some(encoded) = try_encode_with_simple_pdf_font(pf, lines)
+            && let Some(encoded) =
+                try_encode_with_pdf_font(&self.file, &self.resources, font_name, pf, lines)
         {
             return Ok(encoded);
         }
@@ -1340,7 +1613,6 @@ impl PageEditor {
 struct ParsedPage {
     objects: Vec<PageObject>,
     meta: Vec<ObjectMeta>,
-    end_ctm_is_initial: bool,
 }
 
 struct SpannedOp {
@@ -1484,6 +1756,7 @@ fn parse_top_level_objects(
     let mut path_ctm = states.current.ctm;
     let mut path_start: Option<usize> = None;
     let mut path_ops: Vec<Operation> = Vec::new();
+    let mut path_inline_state_ops: Vec<Operation> = Vec::new();
     let mut clip_rule: Option<FillRule> = None;
 
     for SpannedOp { op, span } in spanned {
@@ -1561,10 +1834,11 @@ fn parse_top_level_objects(
                         orig_ctm: at.ctm,
                         orig_bounds: bounds,
                         local_bounds,
-                        transform: Matrix::IDENTITY,
+                        page_transform: Matrix::IDENTITY,
                         recolor: None,
                         replaced_bytes: None,
                         clip_fallback: None,
+                        path_state_tail: Vec::new(),
                         text_meta: Some(TextMeta {
                             font_name: at.font_name,
                             font: at.font,
@@ -1605,6 +1879,7 @@ fn parse_top_level_objects(
                 let clipped = clip_rule.take();
                 let built_path = std::mem::take(&mut path);
                 let saved_ops = std::mem::take(&mut path_ops);
+                let saved_state_ops = std::mem::take(&mut path_inline_state_ops);
                 if *painting != PathPainting::Discard
                     && !built_path.is_empty()
                     && let Some(start_byte) = start
@@ -1648,10 +1923,11 @@ fn parse_top_level_objects(
                         orig_ctm: ctm,
                         orig_bounds: bounds,
                         local_bounds,
-                        transform: Matrix::IDENTITY,
+                        page_transform: Matrix::IDENTITY,
                         recolor: None,
                         replaced_bytes: None,
                         clip_fallback,
+                        path_state_tail: saved_state_ops,
                         text_meta: None,
                     });
                 }
@@ -1690,10 +1966,11 @@ fn parse_top_level_objects(
                         orig_ctm: ctm,
                         orig_bounds: bounds,
                         local_bounds,
-                        transform: Matrix::IDENTITY,
+                        page_transform: Matrix::IDENTITY,
                         recolor: None,
                         replaced_bytes: None,
                         clip_fallback: None,
+                        path_state_tail: Vec::new(),
                         text_meta: None,
                     });
                 }
@@ -1718,10 +1995,11 @@ fn parse_top_level_objects(
                     orig_ctm: ctm,
                     orig_bounds: bounds,
                     local_bounds,
-                    transform: Matrix::IDENTITY,
+                    page_transform: Matrix::IDENTITY,
                     recolor: None,
                     replaced_bytes: None,
                     clip_fallback: None,
+                    path_state_tail: Vec::new(),
                     text_meta: None,
                 });
             }
@@ -1748,14 +2026,39 @@ fn parse_top_level_objects(
                     orig_ctm: ctm,
                     orig_bounds: bounds,
                     local_bounds,
-                    transform: Matrix::IDENTITY,
+                    page_transform: Matrix::IDENTITY,
                     recolor: None,
                     replaced_bytes: None,
                     clip_fallback: None,
+                    path_state_tail: Vec::new(),
                     text_meta: None,
                 });
             }
             _ => {
+                // Record inline `cm` (or other graphics state ops) that appear mid-path so they
+                // are never lost when the path span is deleted or wrapped in `q ... Q`.
+                if path_start.is_some()
+                    && matches!(
+                        op,
+                        Operation::Concat(_)
+                            | Operation::LineWidth(_)
+                            | Operation::LineCap(_)
+                            | Operation::LineJoin(_)
+                            | Operation::MiterLimit(_)
+                            | Operation::Dash { .. }
+                            | Operation::ExtGState(_)
+                            | Operation::ColorSpace(_, _)
+                            | Operation::Color { .. }
+                            | Operation::Gray(_, _)
+                            | Operation::Rgb(_, _)
+                            | Operation::Cmyk(_, _)
+                    )
+                {
+                    if matches!(op, Operation::Concat(_)) {
+                        path_ops.push(op.clone());
+                    }
+                    path_inline_state_ops.push(op.clone());
+                }
                 if let Operation::Font { name, size } = &op {
                     active_font_name = Some(name.clone());
                     if let Some(at) = &mut active_text {
@@ -1864,11 +2167,16 @@ fn parse_top_level_objects(
         }
     }
 
-    let end_ctm_is_initial = states.current.ctm == to_page;
-    ParsedPage {
-        objects,
-        meta,
-        end_ctm_is_initial,
+    ParsedPage { objects, meta }
+}
+
+fn user_space_transform(orig_ctm: Matrix, page_delta: Matrix) -> Matrix {
+    if is_near_identity(page_delta) {
+        return Matrix::IDENTITY;
+    }
+    match orig_ctm.invert() {
+        Some(inv) => orig_ctm.concat(page_delta).concat(inv),
+        None => page_delta,
     }
 }
 
@@ -2149,16 +2457,34 @@ fn resolve_standard_font(name: &str) -> StandardFont {
 
 fn encode_win_ansi_char(c: char) -> Option<u8> {
     match c {
+        '\u{0020}'..='\u{007E}' | '\u{00A0}'..='\u{00FF}' => Some(c as u8),
         '\u{20AC}' => Some(0x80),
-        '\u{2013}' => Some(0x96),
-        '\u{2014}' => Some(0x97),
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85),
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
         '\u{2018}' => Some(0x91),
         '\u{2019}' => Some(0x92),
         '\u{201C}' => Some(0x93),
         '\u{201D}' => Some(0x94),
         '\u{2022}' => Some(0x95),
-        '\u{2026}' => Some(0x85),
-        '\u{0020}'..='\u{00FF}' => Some(c as u8),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
         _ => None,
     }
 }
@@ -2177,25 +2503,30 @@ fn try_encode_win_ansi_strict(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn decode_bytes_with_font(bytes: &[u8], font: Option<&PdfFont>) -> String {
+    let mut out = String::new();
+    if let Some(pf) = font {
+        for code in pf.decode(bytes) {
+            out.push_str(code.text.as_str());
+        }
+    } else {
+        out.push_str(&crate::syntax::decode_pdf_doc(bytes));
+    }
+    out
+}
+
 fn decode_show_op_text(op: &Operation, font: Option<&PdfFont>) -> String {
     let mut out = String::new();
-    let mut decode_bytes = |bytes: &[u8]| {
-        if let Some(pf) = font {
-            for code in pf.decode(bytes) {
-                out.push_str(code.text.as_str());
-            }
-        } else {
-            out.push_str(&crate::syntax::decode_pdf_doc(bytes));
-        }
-    };
     match op {
         Operation::ShowText(s)
         | Operation::NextLineShow(s)
-        | Operation::NextLineShowSpaced { text: s, .. } => decode_bytes(s.as_bytes()),
+        | Operation::NextLineShowSpaced { text: s, .. } => {
+            out.push_str(&decode_bytes_with_font(s.as_bytes(), font));
+        }
         Operation::ShowAdjusted(items) => {
             for item in items.iter() {
                 if let TextItem::Text(s) = item {
-                    decode_bytes(s.as_bytes());
+                    out.push_str(&decode_bytes_with_font(s.as_bytes(), font));
                 }
             }
         }
@@ -2204,14 +2535,130 @@ fn decode_show_op_text(op: &Operation, font: Option<&PdfFont>) -> String {
     out
 }
 
-fn try_encode_with_simple_pdf_font(pdf_font: &PdfFont, lines: &[String]) -> Option<Vec<PdfString>> {
+fn encode_code_be(code: u32, len: usize) -> Option<Vec<u8>> {
+    match len {
+        1 if code <= 0xFF => Some(vec![code as u8]),
+        2 if code <= 0xFFFF => Some((code as u16).to_be_bytes().to_vec()),
+        3 if code <= 0xFF_FFFF => Some(vec![
+            ((code >> 16) & 0xFF) as u8,
+            ((code >> 8) & 0xFF) as u8,
+            (code & 0xFF) as u8,
+        ]),
+        4 => Some(code.to_be_bytes().to_vec()),
+        _ => None,
+    }
+}
+
+fn verify_decoded_char(pdf_font: &PdfFont, bytes: &[u8], expected: char) -> bool {
+    let mut iter = pdf_font.decode(bytes);
+    let Some(ch) = iter.next() else {
+        return false;
+    };
+    if ch.len != bytes.len() || iter.next().is_some() {
+        return false;
+    }
+    let mut chars = ch.text.as_str().chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if c == expected)
+}
+
+fn try_encode_type0_pdf_font(
+    file: &File,
+    font_dict: Option<&Dict>,
+    pdf_font: &PdfFont,
+    lines: &[String],
+) -> Option<Vec<PdfString>> {
+    let to_unicode = font_dict.and_then(|d| match file.get(d, "ToUnicode") {
+        Object::Stream(stream) => CMap::parse(&file.stream_bytes(&stream).data, &NoCMaps).ok(),
+        _ => None,
+    });
+    let encoding_cmap = font_dict.and_then(|d| match file.get(d, "Encoding") {
+        Object::Stream(stream) => CMap::parse(&file.stream_bytes(&stream).data, &NoCMaps).ok(),
+        Object::Name(n) if *n == "Identity-H" => Some(CMap::identity(WritingMode::Horizontal)),
+        Object::Name(n) if *n == "Identity-V" => Some(CMap::identity(WritingMode::Vertical)),
+        _ => None,
+    });
+
+    let try_code = |code: u32, preferred_len: Option<usize>, expected: char| -> Option<Vec<u8>> {
+        let mut tried = [false; 5];
+        if let Some(len) = preferred_len
+            && (1..=4).contains(&len)
+        {
+            tried[len] = true;
+            if let Some(buf) = encode_code_be(code, len)
+                && verify_decoded_char(pdf_font, &buf, expected)
+            {
+                return Some(buf);
+            }
+        }
+        for len in [2_usize, 1, 4, 3] {
+            if tried[len] {
+                continue;
+            }
+            if let Some(buf) = encode_code_be(code, len)
+                && verify_decoded_char(pdf_font, &buf, expected)
+            {
+                return Some(buf);
+            }
+        }
+        None
+    };
+
+    let mut cache: HashMap<char, Vec<u8>> = HashMap::new();
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let mut bytes = Vec::with_capacity(line.len() * 2);
+        for c in line.chars() {
+            if let Some(cached) = cache.get(&c) {
+                bytes.extend_from_slice(cached);
+                continue;
+            }
+            let encoded = to_unicode
+                .as_ref()
+                .and_then(|tu| tu.code_for_char(c))
+                .and_then(|code| try_code(code, Some(2), c))
+                .or_else(|| {
+                    let gid = pdf_font.font()?.glyph_for_char(c)?;
+                    let cid = u32::from(gid.0);
+                    encoding_cmap
+                        .as_ref()
+                        .and_then(|ec| ec.code_for_cid(cid))
+                        .and_then(|(code, len)| try_code(code, Some(len), c))
+                        .or_else(|| try_code(cid, Some(2), c))
+                })
+                .or_else(|| try_code(u32::from(c), Some(2), c))?;
+            bytes.extend_from_slice(&encoded);
+            cache.insert(c, encoded);
+        }
+        out.push(PdfString::new_hex(bytes));
+    }
+    Some(out)
+}
+
+fn try_encode_with_pdf_font(
+    file: &File,
+    resources: &Dict,
+    font_name: Option<&Name>,
+    pdf_font: &PdfFont,
+    lines: &[String],
+) -> Option<Vec<PdfString>> {
     if pdf_font.is_type3() {
         return None;
     }
+    let font_dict = font_name
+        .and_then(|name| lookup(file, resources, "Font", name))
+        .and_then(|obj| file.resolve(&obj).as_dict().cloned());
+    let is_type0 = font_dict
+        .as_ref()
+        .and_then(|d| read::name(file, d, "Subtype"))
+        .is_some_and(|s| s.as_bytes() == b"Type0");
+    if is_type0 {
+        return try_encode_type0_pdf_font(file, font_dict.as_ref(), pdf_font, lines);
+    }
+
     if let Some(probe) = pdf_font.decode(&[0x00, 0x41]).next()
         && probe.len != 1
     {
-        return None;
+        return try_encode_type0_pdf_font(file, font_dict.as_ref(), pdf_font, lines);
     }
     let mut reverse: HashMap<char, u8> = HashMap::new();
     for code in 0..=u8::MAX {
@@ -2221,7 +2668,7 @@ fn try_encode_with_simple_pdf_font(pdf_font: &PdfFont, lines: &[String]) -> Opti
             continue;
         };
         if ch.len != 1 {
-            return None;
+            return try_encode_type0_pdf_font(file, font_dict.as_ref(), pdf_font, lines);
         }
         let mut chars = ch.text.as_str().chars();
         if let (Some(c), None) = (chars.next(), chars.next()) {
@@ -2241,6 +2688,68 @@ fn try_encode_with_simple_pdf_font(pdf_font: &PdfFont, lines: &[String]) -> Opti
         out.push(PdfString::new(bytes));
     }
     Some(out)
+}
+
+fn find_match_byte_ranges(
+    haystack: &str,
+    find: &str,
+    case: CaseSensitivity,
+    max_replacements: usize,
+) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if find.is_empty() || max_replacements == 0 {
+        return ranges;
+    }
+    match case {
+        CaseSensitivity::Sensitive => {
+            let mut offset = 0_usize;
+            while ranges.len() < max_replacements && offset <= haystack.len() {
+                let Some(pos) = haystack[offset..].find(find) else {
+                    break;
+                };
+                let start = offset + pos;
+                let end = start + find.len();
+                ranges.push(start..end);
+                offset = end;
+            }
+        }
+        CaseSensitivity::Insensitive => {
+            let needle_chars: Vec<char> = find.chars().flat_map(char::to_lowercase).collect();
+            if needle_chars.is_empty() {
+                return ranges;
+            }
+            let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
+            let mut idx = 0_usize;
+            while idx < hay_chars.len() && ranges.len() < max_replacements {
+                let mut h = idx;
+                let mut n = 0_usize;
+                while h < hay_chars.len() && n < needle_chars.len() {
+                    let lower: Vec<char> = hay_chars[h].1.to_lowercase().collect();
+                    if n + lower.len() <= needle_chars.len()
+                        && needle_chars[n..n + lower.len()] == lower[..]
+                    {
+                        n += lower.len();
+                        h += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if n == needle_chars.len() {
+                    let start = hay_chars[idx].0;
+                    let end = if h < hay_chars.len() {
+                        hay_chars[h].0
+                    } else {
+                        haystack.len()
+                    };
+                    ranges.push(start..end);
+                    idx = h;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+    ranges
 }
 
 fn measure_standard_width(text: &str, font: StandardFont, size: f32) -> f32 {
@@ -2654,6 +3163,177 @@ mod tests {
         assert_eq!(
             reopened.objects()[0].text.as_deref(),
             Some("Inserted heading")
+        );
+    }
+
+    #[test]
+    fn cor14_type0_cid_replace_preserves_tj_offsets_line_breaks_and_cp1252() {
+        // 1. Complete CP1252 table rejects C1 control codes and maps trademark/ligatures.
+        assert_eq!(encode_win_ansi_char('\u{0081}'), None);
+        assert_eq!(encode_win_ansi_char('\u{2122}'), Some(0x99));
+        assert_eq!(encode_win_ansi_char('\u{0152}'), Some(0x8C));
+        assert_eq!(encode_win_ansi_char('\u{0178}'), Some(0x9F));
+
+        // 2. TJ offsets outside matched spans survive, and Td line breaks preserve '\n' in text.
+        let (res, objs) = font_resources();
+        let stream = "BT /F1 12 Tf 10 150 Td [(Col1) -1200 (World) -1200 (Col3)] TJ 0 -18 Td (Line2) Tj ET\n";
+        let file = page_file(stream, res, &objs);
+        let mut editor = PageEditor::open(&file, 0).expect("opens");
+        let rep = editor
+            .find_and_replace_text(
+                "World",
+                "Earth",
+                &TextReplaceOptions {
+                    reflow: TextReflowMode::SingleLine,
+                    ..TextReplaceOptions::new()
+                },
+            )
+            .expect("replaces in TJ");
+        assert_eq!(rep.occurrences_replaced, 1);
+        assert_eq!(
+            editor.objects()[0].text.as_deref(),
+            Some("Col1EarthCol3\nLine2")
+        );
+        let committed = editor.commit().expect("commits");
+        let out_bytes = page_content(&committed, &committed.page(0).expect("p0")).expect("bytes");
+        let out_str = String::from_utf8_lossy(&out_bytes);
+        assert!(
+            out_str.contains("-1200"),
+            "TJ offsets must be preserved: {out_str}"
+        );
+
+        // 3. Type0/CID font with /ToUnicode CMap supports find_and_replace_text.
+        let to_unicode = "/CIDInit /ProcSet findresource begin\n\
+            12 dict begin begincmap\n\
+            1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+            5 beginbfchar\n\
+            <0001> <0041>\n\
+            <0002> <0042>\n\
+            <0003> <0043>\n\
+            <0004> <0044>\n\
+            <0005> <0045>\n\
+            endbfchar\n\
+            endcmap CMapName currentdict /CMap defineresource pop end end";
+        let cid_stream = "BT /F0 12 Tf 10 100 Td <00010002> Tj ET";
+        let cid_raw = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F0 10 0 R >> >> >> endobj\n\
+             4 0 obj << /Length {} >>\nstream\n{cid_stream}\nendstream\nendobj\n\
+             10 0 obj << /Type /Font /Subtype /Type0 /BaseFont /TestCID /Encoding /Identity-H /DescendantFonts [11 0 R] /ToUnicode 12 0 R >> endobj\n\
+             11 0 obj << /Type /Font /Subtype /CIDFontType2 /BaseFont /TestCID /CIDSystemInfo << /Registry (RuPDF) /Ordering (Identity) /Supplement 0 >> /CIDToGIDMap /Identity >> endobj\n\
+             12 0 obj << /Length {} >>\nstream\n{to_unicode}\nendstream\nendobj\n\
+             trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
+            cid_stream.len(),
+            to_unicode.len()
+        );
+        let cid_file = File::open(
+            Arc::from(cid_raw.into_bytes()),
+            &crate::syntax::OpenOptions::default(),
+        )
+        .expect("opens cid pdf");
+        let mut cid_editor = PageEditor::open(&cid_file, 0).expect("opens cid editor");
+        let cid_rep = cid_editor
+            .find_and_replace_text(
+                "AB",
+                "CDE",
+                &TextReplaceOptions {
+                    reflow: TextReflowMode::SingleLine,
+                    ..TextReplaceOptions::new()
+                },
+            )
+            .expect("Type0 replace succeeds");
+        assert_eq!(cid_rep.occurrences_replaced, 1);
+        let cid_saved = cid_editor.commit().expect("commits cid");
+        let cid_reopened = PageEditor::open(&cid_saved, 0).expect("reopens cid");
+        assert_eq!(cid_reopened.objects()[0].text.as_deref(), Some("CDE"));
+    }
+
+    #[test]
+    fn cor15_shared_image_replace_page_space_transform_clip_preservation_and_recolor_guard() {
+        // 1. Two placements sharing `/Im1`: replacing one allocates a fresh `/XObject` name so
+        // the second instance keeps the original red image.
+        let red_jpeg = make_jpeg(4, 4, 220, 20, 20);
+        let blue_jpeg = make_jpeg(8, 8, 20, 40, 220);
+        let base = page_file("", "", &[]);
+        let mut ed0 = PageEditor::open(&base, 0).expect("opens");
+        ed0.insert_image_object(&red_jpeg, Rect::new(0.0, 0.0, 20.0, 20.0))
+            .expect("insert");
+        let one_img = ed0.commit().expect("commits");
+        // Duplicate the `/ImEdit1 Do` call on the same page so two objects share `/ImEdit1`.
+        let mut edit = Edit::new(&one_img);
+        let pid = one_img.page(0).expect("p0").id().expect("pid");
+        let dup_stream =
+            b"q 20 0 0 20 0 180 cm /ImEdit1 Do Q\nq 20 0 0 20 50 180 cm /ImEdit1 Do Q\n".to_vec();
+        let dup_ref = edit.add(Stream::new(Dict::new(), dup_stream));
+        edit.update_dict(pid, |d| d.set("Contents", dup_ref))
+            .expect("sets dup");
+        let shared_file = edit.commit();
+
+        let mut ed_shared = PageEditor::open(&shared_file, 0).expect("opens shared");
+        assert_eq!(ed_shared.objects().len(), 2);
+        let first_id = ed_shared.objects()[0].id;
+        // recolor_object on Image must return an explicit error.
+        assert!(
+            ed_shared
+                .recolor_object(first_id, PageObjectColor::Rgb(1.0, 0.0, 0.0))
+                .is_err()
+        );
+        ed_shared
+            .replace_image(first_id, &blue_jpeg)
+            .expect("replaces first instance");
+        let after_shared = ed_shared.commit().expect("commits");
+        let reopened_shared = PageEditor::open(&after_shared, 0).expect("reopens");
+        assert_ne!(
+            reopened_shared.objects()[0].resource_name,
+            reopened_shared.objects()[1].resource_name,
+            "shared image replacement must allocate fresh XObject name"
+        );
+
+        // 2. transform_object translates in page space (Y-down), matching bounds even under scaled CTM.
+        let scaled = page_file("2 0 0 2 0 0 cm\n10 10 20 20 re f\n", "", &[]);
+        let mut ed_sc = PageEditor::open(&scaled, 0).expect("opens scaled");
+        let obj_id = ed_sc.objects()[0].id;
+        let orig_bounds = ed_sc.objects()[0].bounds;
+        ed_sc
+            .transform_object(obj_id, Matrix::translate(10.0, 20.0))
+            .expect("translates in page space");
+        let moved_bounds = ed_sc.objects()[0].bounds;
+        assert!((moved_bounds.x0 - (orig_bounds.x0 + 10.0)).abs() < 1e-2);
+        assert!((moved_bounds.y0 - (orig_bounds.y0 + 20.0)).abs() < 1e-2);
+
+        // 3. Recoloring a clipping+painted path (`W f`) preserves the clip outside `q ... Q`.
+        let clipped = page_file("10 10 50 50 re W f\n20 20 10 10 re f\n", "", &[]);
+        let mut ed_clip = PageEditor::open(&clipped, 0).expect("opens clipped");
+        let clip_id = ed_clip.objects()[0].id;
+        ed_clip
+            .recolor_object(clip_id, PageObjectColor::Rgb(0.5, 0.0, 0.0))
+            .expect("recolors clipped path");
+        let clip_out = ed_clip.commit().expect("commits clipped");
+        let clip_bytes = page_content(&clip_out, &clip_out.page(0).expect("p0")).expect("bytes");
+        let clip_str = String::from_utf8_lossy(&clip_bytes);
+        assert!(
+            clip_str.contains("Q\n10 10 50 50 re") && clip_str.contains("W\nn"),
+            "clip must be re-emitted outside q..Q: {clip_str}"
+        );
+
+        // 4. Appending inserted objects always isolates prior page content (e.g. active W n clip) in q..Q.
+        let with_clip = page_file("0 0 10 10 re W n\n", "", &[]);
+        let mut ed_ins = PageEditor::open(&with_clip, 0).expect("opens");
+        ed_ins
+            .insert_text_object(&InsertTextSpec::new(
+                "Outside clip",
+                Point::new(100.0, 100.0),
+                12.0,
+            ))
+            .expect("inserts text");
+        let ins_out = ed_ins.commit().expect("commits");
+        let ins_bytes = page_content(&ins_out, &ins_out.page(0).expect("p0")).expect("bytes");
+        let ins_str = String::from_utf8_lossy(&ins_bytes);
+        assert!(
+            ins_str.starts_with("q\n") && ins_str.contains("W n\nQ\n"),
+            "prior page content must be wrapped in q..Q before appended objects: {ins_str}"
         );
     }
 }

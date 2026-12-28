@@ -462,7 +462,7 @@ impl RichStyle {
                 "bold" | "bolder" | "600" | "700" | "800" | "900" => self.bold = true,
                 "italic" | "oblique" => self.italic = true,
                 "normal" => (self.bold, self.italic) = (false, false),
-                // Acrobat writes the family before the size, as in `font: Helvetica 12pt`.
+                // Some PDF form generators write the family before the size, as in `font: Helvetica 12pt`.
                 _ => {
                     let (names, last) = rest.rsplit_once(' ').unwrap_or((rest, ""));
                     let size = length(&last.to_ascii_lowercase(), self.size);
@@ -770,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn short_font_in_acrobat_order() {
+    fn short_font_in_pdf_form_order() {
         let mut style = RichStyle::default();
         style.apply(
             "font: Courier New,monospace 9.0pt; color:rgb(0,100%,0)",

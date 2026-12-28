@@ -33,6 +33,13 @@ const MAX_BENCH_PAGES: usize = 3;
 const MAX_CORPUS_PDFS: usize = 3;
 /// Maximum corpus PDF size included in the CI benchmark (10 MiB).
 const MAX_CORPUS_PDF_BYTES: u64 = 10 * 1024 * 1024;
+/// Per-operation median `rupdf / mutool` ratio caps enforced when `--max-median-ratio` is set.
+const PER_OP_MEDIAN_CAPS: [(&str, f64); 4] = [
+    ("info", 1.5),
+    ("clean", 2.0),
+    ("text", 2.0),
+    ("draw-150dpi", 4.5),
+];
 
 /// Parsed CLI options for `rupdf-parity ci-bench`.
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +189,7 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
     ];
 
     let mut rows = Vec::with_capacity(fixtures.len() * operations.len());
+    let mut mutool_failures = Vec::new();
     for fixture in &fixtures {
         for &(op_name, op) in &operations {
             let rupdf_median_ms = measure_rupdf(
@@ -192,9 +200,18 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
                 &work_dir,
                 options.runs,
             )?;
-            let mutool_median_ms = mutool_bin.as_deref().and_then(|bin| {
-                measure_cli_tool(bin, false, fixture, op, &work_dir, options.runs).ok()
-            });
+            let mutool_median_ms = match mutool_bin.as_deref() {
+                Some(bin) => {
+                    match measure_cli_tool(bin, false, fixture, op, &work_dir, options.runs) {
+                        Ok(ms) => Some(ms),
+                        Err(err) => {
+                            mutool_failures.push(format!("{}/{op_name}: {err}", fixture.name));
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             rows.push(BenchRow {
                 fixture: fixture.name.clone(),
                 operation: op_name,
@@ -208,26 +225,74 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
 
     let tsv_path = options.out_dir.join("ci-bench.tsv");
     write_bench_tsv(&tsv_path, &rows)?;
-    let overall_ratio = print_summary_table(&rows);
+    let summary = print_summary_table(&rows);
     println!("ci-bench report written to {}", tsv_path.display());
 
     let _ = fs::remove_dir_all(&work_dir);
-    enforce_median_ratio(overall_ratio, options.max_median_ratio, &tsv_path)
+    enforce_median_ratio(
+        &summary,
+        &mutool_failures,
+        options.max_median_ratio,
+        &tsv_path,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BenchSummary {
+    overall_ratio: Option<f64>,
+    per_op_ratios: Vec<(&'static str, f64)>,
 }
 
 fn enforce_median_ratio(
-    overall_ratio: Option<f64>,
+    summary: &BenchSummary,
+    mutool_failures: &[String],
     max_median_ratio: Option<f64>,
     tsv_path: &Path,
 ) -> Result<(), String> {
-    if let (Some(limit), Some(actual)) = (max_median_ratio, overall_ratio)
-        && actual > limit
-    {
+    let Some(limit) = max_median_ratio else {
+        return Ok(());
+    };
+    if !mutool_failures.is_empty() {
+        return Err(format!(
+            "ci-bench gate C-30 failed: {} mutool comparison cell(s) failed ({}) (see {})",
+            mutool_failures.len(),
+            mutool_failures.join("; "),
+            tsv_path.display()
+        ));
+    }
+    let Some(actual) = summary.overall_ratio else {
+        return Err(format!(
+            "ci-bench gate C-30 failed: --max-median-ratio {limit:.2}x was requested, \
+             but mutool produced no valid comparison samples (see {})",
+            tsv_path.display()
+        ));
+    };
+    if actual > limit {
         return Err(format!(
             "ci-bench gate C-30 failed: overall median rupdf/mutool ratio {actual:.2}x \
              exceeds --max-median-ratio {limit:.2}x (see {})",
             tsv_path.display()
         ));
+    }
+    for &(op_name, op_cap) in &PER_OP_MEDIAN_CAPS {
+        let Some(&(_, op_ratio)) = summary
+            .per_op_ratios
+            .iter()
+            .find(|&&(name, _)| name == op_name)
+        else {
+            return Err(format!(
+                "ci-bench gate C-30 failed: missing mutool comparison ratio for operation \
+                 '{op_name}' (see {})",
+                tsv_path.display()
+            ));
+        };
+        if op_ratio > op_cap {
+            return Err(format!(
+                "ci-bench gate C-30 failed: operation '{op_name}' median rupdf/mutool ratio \
+                 {op_ratio:.2}x exceeds per-operation cap {op_cap:.2}x (see {})",
+                tsv_path.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -555,7 +620,7 @@ fn write_bench_tsv(path: &Path, rows: &[BenchRow]) -> Result<(), String> {
     tsv::write(path, columns, formatted)
 }
 
-fn print_summary_table(rows: &[BenchRow]) -> Option<f64> {
+fn print_summary_table(rows: &[BenchRow]) -> BenchSummary {
     println!(
         "{:<24} {:<12} {:>12} {:>12} {:>10}",
         "fixture", "operation", "rupdf(ms)", "mutool(ms)", "ratio"
@@ -576,12 +641,33 @@ fn print_summary_table(rows: &[BenchRow]) -> Option<f64> {
             row.fixture, row.operation, row.rupdf_median_ms, mutool_text, ratio_text
         );
     }
-    if ratios.is_empty() {
+    let mut per_op_ratios = Vec::new();
+    for &(op_name, _) in &PER_OP_MEDIAN_CAPS {
+        let mut op_ratios: Vec<f64> = rows
+            .iter()
+            .filter(|row| row.operation == op_name)
+            .filter_map(|row| {
+                row.mutool_median_ms
+                    .filter(|&ref_ms| ref_ms > 0.0)
+                    .map(|ref_ms| row.rupdf_median_ms / ref_ms)
+            })
+            .collect();
+        if !op_ratios.is_empty() {
+            let op_median = median_ms(&mut op_ratios);
+            println!("  {op_name:<12} median rupdf/mutool ratio: {op_median:.2}x");
+            per_op_ratios.push((op_name, op_median));
+        }
+    }
+    let overall_ratio = if ratios.is_empty() {
         None
     } else {
         let overall = median_ms(&mut ratios);
         println!("overall median rupdf/mutool ratio: {overall:.2}x");
         Some(overall)
+    };
+    BenchSummary {
+        overall_ratio,
+        per_op_ratios,
     }
 }
 
@@ -819,13 +905,80 @@ mod tests {
     }
 
     #[test]
-    fn enforces_max_median_ratio_gate() {
+    fn enforces_max_median_ratio_and_per_op_gates() {
         let report = Path::new("target/parity/ci-bench.tsv");
-        assert!(enforce_median_ratio(Some(1.85), Some(2.0), report).is_ok());
-        assert!(enforce_median_ratio(Some(2.0), Some(2.0), report).is_ok());
-        assert!(enforce_median_ratio(None, Some(2.0), report).is_ok());
-        assert!(enforce_median_ratio(Some(2.88), None, report).is_ok());
-        assert!(enforce_median_ratio(Some(2.01), Some(2.0), report).is_err());
+        let healthy = BenchSummary {
+            overall_ratio: Some(1.85),
+            per_op_ratios: vec![
+                ("info", 1.2),
+                ("clean", 1.7),
+                ("text", 1.6),
+                ("draw-150dpi", 3.5),
+            ],
+        };
+        assert!(enforce_median_ratio(&healthy, &[], Some(2.0), report).is_ok());
+
+        let at_limit = BenchSummary {
+            overall_ratio: Some(2.0),
+            per_op_ratios: vec![
+                ("info", 1.5),
+                ("clean", 2.0),
+                ("text", 2.0),
+                ("draw-150dpi", 4.5),
+            ],
+        };
+        assert!(enforce_median_ratio(&at_limit, &[], Some(2.0), report).is_ok());
+
+        // Missing mutool samples must fail whenever --max-median-ratio is enforced.
+        let empty = BenchSummary {
+            overall_ratio: None,
+            per_op_ratios: Vec::new(),
+        };
+        assert!(enforce_median_ratio(&empty, &[], Some(2.0), report).is_err());
+        assert!(enforce_median_ratio(&empty, &[], None, report).is_ok());
+
+        // Any failed mutool comparison cell must fail when --max-median-ratio is enforced.
+        let failures = vec!["synth-text-12p/draw-150dpi: exit 1".to_owned()];
+        assert!(enforce_median_ratio(&healthy, &failures, Some(2.0), report).is_err());
+        assert!(enforce_median_ratio(&healthy, &failures, None, report).is_ok());
+
+        // Exceeding overall cap fails.
+        let slow_overall = BenchSummary {
+            overall_ratio: Some(2.01),
+            per_op_ratios: healthy.per_op_ratios.clone(),
+        };
+        assert!(enforce_median_ratio(&slow_overall, &[], Some(2.0), report).is_err());
+        assert!(enforce_median_ratio(&slow_overall, &[], None, report).is_ok());
+
+        // Severe single-operation regression fails even if overall median passes.
+        let slow_draw = BenchSummary {
+            overall_ratio: Some(1.6),
+            per_op_ratios: vec![
+                ("info", 1.1),
+                ("clean", 1.2),
+                ("text", 1.3),
+                ("draw-150dpi", 4.6),
+            ],
+        };
+        assert!(enforce_median_ratio(&slow_draw, &[], Some(2.0), report).is_err());
+
+        let slow_info = BenchSummary {
+            overall_ratio: Some(1.4),
+            per_op_ratios: vec![
+                ("info", 1.55),
+                ("clean", 1.1),
+                ("text", 1.2),
+                ("draw-150dpi", 2.0),
+            ],
+        };
+        assert!(enforce_median_ratio(&slow_info, &[], Some(2.0), report).is_err());
+
+        // Missing per-operation ratio fails when gate is enforced.
+        let missing_op = BenchSummary {
+            overall_ratio: Some(1.3),
+            per_op_ratios: vec![("info", 1.1), ("clean", 1.2), ("text", 1.3)],
+        };
+        assert!(enforce_median_ratio(&missing_op, &[], Some(2.0), report).is_err());
     }
 
     #[test]

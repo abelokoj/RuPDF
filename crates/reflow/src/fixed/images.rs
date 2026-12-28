@@ -129,7 +129,7 @@ mod tests {
         let file: Arc<[u8]> = Arc::from(&b"P5 4 2 255\n12345678P5 8 8 255\n"[..]);
         let document = open(file, &OpenOptions::default()).expect("an image");
         assert_eq!(document.page_count(&CancelToken::new()).ok(), Some(2));
-        assert_eq!(document.page_size(0).ok(), Some((3.0, 1.5)));
+        assert_eq!(document.page_size(0).ok(), Some((4.0, 2.0)));
         let list = document
             .display_list(0, &PageOptions::default())
             .expect("page 1");
@@ -137,7 +137,7 @@ mod tests {
         let [Event::FillImage { transform, .. }] = events.as_slice() else {
             panic!("expected one image, got {events:?}");
         };
-        assert_eq!((transform.a, transform.d, transform.f), (3.0, -1.5, 1.5));
+        assert_eq!((transform.a, transform.d, transform.f), (4.0, -2.0, 2.0));
         assert_eq!(
             document.metadata(MetadataKey::Format).as_deref(),
             Some("PNM")

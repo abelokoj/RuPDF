@@ -1124,6 +1124,7 @@ export interface RawPDFWidget extends RawWasmHandle {
   signPkcs12(pkcs12: Uint8Array, password: string, reason?: string, location?: string): void;
   clearSignature(): void;
   verifyJson(): string;
+  verifyWithRootsJson(rootsFramed: Uint8Array): string;
   layoutTextWidgetJson(): string;
   update(): boolean;
 }
@@ -1264,6 +1265,7 @@ export interface RawPDFDocument extends RawWasmHandle {
     location?: string,
   ): void;
   verifySignaturesJson(): string;
+  verifySignaturesWithRootsJson(rootsFramed: Uint8Array): string;
   clearSignatures(fieldName?: string): void;
   validateJson(pdfa?: string, pdfua?: string): string;
 }

@@ -1,4 +1,4 @@
-//! PDF form scripting through `rupdf-js`: Acrobat `Doc`, `Field`, `Event`, `Annot`, `app`,
+//! PDF form scripting through `rupdf-js`: PDF `Doc`, `Field`, `Event`, `Annot`, `app`,
 //! `util`, `color`, `console`, and `AF*` functions with Keystroke -> Validate -> Calculate ->
 //! Format event ordering and document/page/annotation actions (ISO 32000-2, 12.6.3 and 12.6.4.16).
 
@@ -278,7 +278,7 @@ impl ScriptEngine {
         let runtime = if config.mode == ScriptMode::Enabled {
             let mut rt = Runtime::new(&config.limits, HostBridge(host))?;
             rt.set_cancel_token(config.cancel.clone());
-            rt.install_acrobat()?;
+            rt.install_pdf_form_api()?;
             rt.register(&field_class())?;
             rt.register(&event_class())?;
             rt.register(&annot_class())?;
@@ -607,7 +607,7 @@ impl ScriptEngine {
         Ok(outcome)
     }
 
-    /// Commits a proposed value to `field_id` in strict Acrobat event order:
+    /// Commits a proposed value to `field_id` in strict PDF form event order:
     ///
     /// 1. Keystroke (`/AA /K`, `willCommit = true`)
     /// 2. Validate (`/AA /V`)

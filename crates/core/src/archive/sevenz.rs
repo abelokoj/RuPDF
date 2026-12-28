@@ -9,11 +9,32 @@ use super::{Archive, ArchiveError, Decoded, NameIndex, conclude, read_limited};
 /// Most memory for the list of files, in KiB.
 const LIST_MEMORY: usize = 256 << 10;
 
-/// Most memory for the dictionary of a decoder, in KiB.
-const DECODER_MEMORY: usize = 1 << 20;
+/// Floor for decoder dictionary memory (in KiB) so normal solid archives stay readable on small limits.
+const MIN_DECODER_MEMORY_KIB: usize = 64 << 10;
 
-/// Most bytes that are unpacked from earlier files to reach a file in the same block.
+/// Ceiling for decoder dictionary memory, in KiB (1 GiB).
+const MAX_DECODER_MEMORY_KIB: usize = 1 << 20;
+
+/// Floor for bytes unpacked from earlier files in a solid block (16 MiB).
+const MIN_SKIPPED: u64 = 16 << 20;
+
+/// Ceiling for bytes unpacked from earlier files in a solid block (4 GiB).
 const MAX_SKIPPED: u64 = 4 << 30;
+
+/// Returns the solid-block skip budget (in bytes) scaled to the caller's `limit`.
+fn skip_budget(limit: usize) -> u64 {
+    (limit as u64)
+        .saturating_mul(16)
+        .clamp(MIN_SKIPPED, MAX_SKIPPED)
+}
+
+/// Returns the decoder dictionary memory limit (in KiB) scaled to the caller's `limit`.
+fn decoder_memory_kib(limit: usize) -> usize {
+    limit
+        .saturating_mul(4)
+        .div_ceil(1024)
+        .clamp(MIN_DECODER_MEMORY_KIB, MAX_DECODER_MEMORY_KIB)
+}
 
 /// A 7z archive.
 ///
@@ -80,8 +101,11 @@ impl SevenZArchive {
             .zip(&map.file_block_index)
             .filter(|(_, other)| **other == Some(block))
             .fold(0_u64, |sum, (file, _)| sum.saturating_add(file.size));
-        if skipped > MAX_SKIPPED {
-            return Err(ArchiveError::unsupported("7z block over 4 GiB"));
+        let max_skipped = skip_budget(limit);
+        if skipped > max_skipped {
+            return Err(ArchiveError::unsupported(
+                "7z solid block exceeds skip budget",
+            ));
         }
 
         let wanted = &files[position];
@@ -90,7 +114,7 @@ impl SevenZArchive {
         let mut decoded = None;
         let result = BlockDecoder::new_with_memory_limit(
             1,
-            DECODER_MEMORY,
+            decoder_memory_kib(limit),
             block,
             &self.archive,
             &password,
@@ -230,5 +254,16 @@ mod tests {
         for length in 0..SAMPLE.len() {
             assert!(SevenZArchive::new(Arc::from(&SAMPLE[..length])).is_err());
         }
+    }
+
+    #[test]
+    fn budgets_scale_with_caller_limit() {
+        assert_eq!(skip_budget(1024), MIN_SKIPPED);
+        assert_eq!(skip_budget(4 << 20), 64 << 20);
+        assert_eq!(skip_budget(usize::MAX), MAX_SKIPPED);
+
+        assert_eq!(decoder_memory_kib(1024), MIN_DECODER_MEMORY_KIB);
+        assert_eq!(decoder_memory_kib(32 << 20), 128 << 10);
+        assert_eq!(decoder_memory_kib(usize::MAX), MAX_DECODER_MEMORY_KIB);
     }
 }

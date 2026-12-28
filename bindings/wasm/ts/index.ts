@@ -100,6 +100,23 @@ const DISPOSE_SYMBOL: typeof Symbol.dispose =
     ? Symbol.dispose
     : (Symbol.for("Symbol.dispose") as unknown as typeof Symbol.dispose);
 
+function encodeTrustedRoots(trustedRoots: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const cert of trustedRoots) {
+    total += 4 + cert.byteLength;
+  }
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let offset = 0;
+  for (const cert of trustedRoots) {
+    view.setUint32(offset, cert.byteLength, true);
+    offset += 4;
+    out.set(cert, offset);
+    offset += cert.byteLength;
+  }
+  return out;
+}
+
 let wasmModule: WasmBindingsModule | null = null;
 let wasmMemory: WebAssembly.Memory | null = null;
 
@@ -918,7 +935,7 @@ export class Device extends DisposableHandle<RawDevice> {
 }
 
 export class DrawDevice extends Device {
-  private readonly owner: RawDrawDevice;
+  private owner: RawDrawDevice | null;
 
   public constructor(pixmap: Pixmap) {
     const owner = new (getWasmModule().DrawDevice)(pixmap._raw());
@@ -930,13 +947,17 @@ export class DrawDevice extends Device {
     try {
       super.destroy();
     } finally {
-      this.owner.free();
+      if (this.owner) {
+        const o = this.owner;
+        this.owner = null;
+        o.free();
+      }
     }
   }
 }
 
 export class DisplayListDevice extends Device {
-  private readonly owner: RawDisplayListDevice;
+  private owner: RawDisplayListDevice | null;
 
   public constructor(bounds?: RectLike) {
     const arr = bounds ? Rect.from(bounds).toFloat32Array() : new Float32Array();
@@ -946,6 +967,9 @@ export class DisplayListDevice extends Device {
   }
 
   public finish(): DisplayList {
+    if (!this.owner) {
+      throw new Error("DisplayListDevice has already been destroyed");
+    }
     return DisplayList._fromRaw(this.owner.finish());
   }
 
@@ -953,13 +977,17 @@ export class DisplayListDevice extends Device {
     try {
       super.destroy();
     } finally {
-      this.owner.free();
+      if (this.owner) {
+        const o = this.owner;
+        this.owner = null;
+        o.free();
+      }
     }
   }
 }
 
 export class BBoxDevice extends Device {
-  private readonly owner: RawBBoxDevice;
+  private owner: RawBBoxDevice | null;
 
   public constructor() {
     const owner = new (getWasmModule().BBoxDevice)();
@@ -968,6 +996,9 @@ export class BBoxDevice extends Device {
   }
 
   public getRect(): Rect {
+    if (!this.owner) {
+      throw new Error("BBoxDevice has already been destroyed");
+    }
     return Rect.from(this.owner.getRect());
   }
 
@@ -975,7 +1006,11 @@ export class BBoxDevice extends Device {
     try {
       super.destroy();
     } finally {
-      this.owner.free();
+      if (this.owner) {
+        const o = this.owner;
+        this.owner = null;
+        o.free();
+      }
     }
   }
 }
@@ -2317,8 +2352,12 @@ export class PDFWidget extends DisposableHandle<RawPDFWidget> {
   }
   public clearSignature(): void { this.requireRaw().clearSignature(); }
 
-  public verify(): WidgetSignatureCheck {
-    const r = JSON.parse(this.requireRaw().verifyJson()) as {
+  public verify(trustedRoots?: readonly Uint8Array[]): WidgetSignatureCheck {
+    const json =
+      trustedRoots && trustedRoots.length > 0
+        ? this.requireRaw().verifyWithRootsJson(encodeTrustedRoots(trustedRoots))
+        : this.requireRaw().verifyJson();
+    const r = JSON.parse(json) as {
       is_signed: boolean;
       is_valid: boolean;
       digest_matches: boolean;
@@ -2417,21 +2456,35 @@ export class PDFPage extends DisposableHandle<RawPDFPage> {
       return Pixmap._fromRaw(
         this.requireRaw().toPixmap(Matrix.from(matrix).toFloat32Array(), cs._raw(), alpha, showExtras),
       );
+    } catch (err) {
+      return rethrowMappedError(err);
     } finally {
       if (!colorSpace) cs.destroy();
     }
   }
 
   public toDisplayList(showExtras = true): DisplayList {
-    return DisplayList._fromRaw(this.requireRaw().toDisplayList(showExtras));
+    try {
+      return DisplayList._fromRaw(this.requireRaw().toDisplayList(showExtras));
+    } catch (err) {
+      return rethrowMappedError(err);
+    }
   }
 
   public toStructuredText(options?: string): StructuredText {
-    return StructuredText._fromRaw(this.requireRaw().toStructuredText(options));
+    try {
+      return StructuredText._fromRaw(this.requireRaw().toStructuredText(options));
+    } catch (err) {
+      return rethrowMappedError(err);
+    }
   }
 
   public run(device: Device, matrix: MatrixLike = Matrix.identity(), showExtras = true): void {
-    this.requireRaw().run(device._raw(), Matrix.from(matrix).toFloat32Array(), showExtras);
+    try {
+      this.requireRaw().run(device._raw(), Matrix.from(matrix).toFloat32Array(), showExtras);
+    } catch (err) {
+      rethrowMappedError(err);
+    }
   }
 
   public countAnnotations(): number { return this.requireRaw().countAnnotations(); }
@@ -2531,8 +2584,21 @@ export class PDFDocument extends DisposableHandle<RawPDFDocument> {
   public isPDF(): boolean { return this.requireRaw().isPDF(); }
 
   // --- Pages ---
-  public countPages(): number { return this.requireRaw().countPages(); }
-  public loadPage(index: number): PDFPage { return PDFPage._fromRaw(this.requireRaw().loadPage(index)); }
+  public countPages(): number {
+    try {
+      return this.requireRaw().countPages();
+    } catch (err) {
+      return rethrowMappedError(err);
+    }
+  }
+
+  public loadPage(index: number): PDFPage {
+    try {
+      return PDFPage._fromRaw(this.requireRaw().loadPage(index));
+    } catch (err) {
+      return rethrowMappedError(err);
+    }
+  }
   public findPage(pageObjOrNum: PDFObject | number): number {
     const num = typeof pageObjOrNum === "number" ? pageObjOrNum : pageObjOrNum.asIndirect();
     return this.requireRaw().findPage(num);
@@ -2869,8 +2935,12 @@ export class PDFDocument extends DisposableHandle<RawPDFDocument> {
     this.requireRaw().signPkcs12(pkcs12, password, opts?.fieldName, opts?.reason, opts?.location);
   }
 
-  public verifySignatures(): SignatureReport[] {
-    const raw = JSON.parse(this.requireRaw().verifySignaturesJson()) as Array<{
+  public verifySignatures(trustedRoots?: readonly Uint8Array[]): SignatureReport[] {
+    const json =
+      trustedRoots && trustedRoots.length > 0
+        ? this.requireRaw().verifySignaturesWithRootsJson(encodeTrustedRoots(trustedRoots))
+        : this.requireRaw().verifySignaturesJson();
+    const raw = JSON.parse(json) as Array<{
       field_name: string;
       subfilter: string;
       signer_name: string | null;

@@ -31,7 +31,7 @@ pub struct Barcode;
 #[wasm_bindgen]
 impl Barcode {
     /// Encodes `payload` using `format` (e.g., `"qr"`, `"code128"`, `"ean13"`, `"datamatrix"`)
-    /// and returns a crisp sRGB [`Pixmap`].
+    /// and returns a crisp `sRGB` [`Pixmap`].
     #[wasm_bindgen(js_name = encodeToPixmap)]
     pub fn encode_to_pixmap(format: &str, payload: &str, scale: u32) -> Result<Pixmap, JsError> {
         Self::encode_to_pixmap_inner(format, payload, scale).map_err(to_js_error)

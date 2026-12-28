@@ -32,7 +32,7 @@ public class Pixmap extends NativeHandle {
 
     /** Clears all pixels to transparent zero (if alpha is present) or black zero. */
     public void clear() {
-        NativeBridge.pixmapClear(requireHandle(), 255);
+        NativeBridge.pixmapClear(requireHandle(), getAlpha() ? -1 : 0);
     }
 
     /** Clears all pixels to uniform gray level {@code 0..255} (or transparent when {@code value < 0}). */

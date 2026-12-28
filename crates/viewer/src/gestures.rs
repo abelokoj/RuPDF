@@ -144,7 +144,7 @@ pub struct GestureRecognizer {
     active_touches: BTreeMap<u64, TouchPoint>,
     swipe_origin: Option<(u64, Point)>,
     had_multitouch: bool,
-    prev_two_finger: Option<(Point, f32)>,
+    prev_two_finger: Option<((u64, u64), Point, f32)>,
     swipe_threshold_px: f32,
     pressure_smoothing: f32,
 }
@@ -200,18 +200,24 @@ impl GestureRecognizer {
                 self.active_touches.insert(point.id, point);
                 if self.active_touches.len() == 1 && !self.had_multitouch {
                     self.swipe_origin = Some((point.id, point.as_point()));
-                } else if self.active_touches.len() >= 2 {
+                } else if self.active_touches.len() == 2 {
                     self.had_multitouch = true;
                     self.swipe_origin = None;
                     self.prev_two_finger = self.current_two_finger_metrics();
+                } else if self.active_touches.len() > 2 {
+                    self.had_multitouch = true;
+                    self.swipe_origin = None;
+                    self.prev_two_finger = None;
                 }
             }
             TouchPhase::Moved => {
                 self.active_touches.insert(point.id, point);
-                if self.active_touches.len() == 2
-                    && let Some((mid, dist)) = self.current_two_finger_metrics()
-                {
-                    if let Some((prev_mid, prev_dist)) = self.prev_two_finger {
+                if self.active_touches.len() != 2 {
+                    self.prev_two_finger = None;
+                } else if let Some((pair, mid, dist)) = self.current_two_finger_metrics() {
+                    if let Some((prev_pair, mut prev_mid, mut prev_dist)) = self.prev_two_finger
+                        && prev_pair == pair
+                    {
                         if prev_dist > 1.0 && dist > 1.0 {
                             let ratio = dist / prev_dist;
                             if (ratio - 1.0).abs() > 1e-3 {
@@ -219,15 +225,21 @@ impl GestureRecognizer {
                                     scale_factor: ratio.clamp(0.25, 4.0),
                                     focal: mid,
                                 });
+                                prev_dist = dist;
                             }
+                        } else if prev_dist <= 1.0 && dist > 1.0 {
+                            prev_dist = dist;
                         }
                         let dx = mid.x - prev_mid.x;
                         let dy = mid.y - prev_mid.y;
                         if dx.hypot(dy) > 0.25 {
                             events.push(GestureEvent::Pan { dx, dy });
+                            prev_mid = mid;
                         }
+                        self.prev_two_finger = Some((pair, prev_mid, prev_dist));
+                    } else {
+                        self.prev_two_finger = Some((pair, mid, dist));
                     }
-                    self.prev_two_finger = Some((mid, dist));
                 }
             }
             TouchPhase::Ended => {
@@ -247,7 +259,10 @@ impl GestureRecognizer {
                         events.push(GestureEvent::SwipePage { direction });
                     }
                 }
-                if self.active_touches.len() < 2 {
+                if self.active_touches.len() != 2
+                    || self.prev_two_finger.map(|(pair, _, _)| pair)
+                        != self.current_two_finger_metrics().map(|(pair, _, _)| pair)
+                {
                     self.prev_two_finger = None;
                 }
                 if self.active_touches.is_empty() {
@@ -258,7 +273,10 @@ impl GestureRecognizer {
             TouchPhase::Cancelled => {
                 self.active_touches.remove(&point.id);
                 self.swipe_origin = None;
-                if self.active_touches.len() < 2 {
+                if self.active_touches.len() != 2
+                    || self.prev_two_finger.map(|(pair, _, _)| pair)
+                        != self.current_two_finger_metrics().map(|(pair, _, _)| pair)
+                {
                     self.prev_two_finger = None;
                 }
                 if self.active_touches.is_empty() {
@@ -327,13 +345,16 @@ impl GestureRecognizer {
         out
     }
 
-    fn current_two_finger_metrics(&self) -> Option<(Point, f32)> {
-        let mut iter = self.active_touches.values();
-        let a = iter.next()?;
-        let b = iter.next()?;
+    fn current_two_finger_metrics(&self) -> Option<((u64, u64), Point, f32)> {
+        if self.active_touches.len() != 2 {
+            return None;
+        }
+        let mut iter = self.active_touches.iter();
+        let (&id_a, a) = iter.next()?;
+        let (&id_b, b) = iter.next()?;
         let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
         let dist = (b.x - a.x).hypot(b.y - a.y);
-        Some((mid, dist))
+        Some(((id_a, id_b), mid, dist))
     }
 }
 
@@ -409,5 +430,76 @@ mod tests {
         assert!(verts[1].radius < verts[2].radius);
         assert!(verts[0].radius >= 0.49);
         assert!(verts[2].radius <= 4.01);
+    }
+
+    #[test]
+    fn accumulates_sub_deadband_pinch_and_pan_and_avoids_three_finger_jump() {
+        let mut rec = GestureRecognizer::new();
+        assert!(
+            rec.on_touch(TouchPhase::Started, TouchPoint::new(1, 100.0, 200.0))
+                .is_empty()
+        );
+        assert!(
+            rec.on_touch(TouchPhase::Started, TouchPoint::new(2, 200.0, 200.0))
+                .is_empty()
+        );
+
+        // Move both fingers by tiny 0.05 px steps (below 0.25 px pan deadband per frame) while
+        // slowly spreading by 0.04 px per step (below 1e-3 ratio deadband per frame).
+        let mut total_pan_x = 0.0_f32;
+        let mut total_pinch_scale = 1.0_f32;
+        for step in 1..=20 {
+            let shift = step as f32 * 0.05;
+            let spread = step as f32 * 0.04;
+            for ev in rec.on_touch(
+                TouchPhase::Moved,
+                TouchPoint::new(1, 100.0 + shift - spread, 200.0),
+            ) {
+                match ev {
+                    GestureEvent::Pan { dx, .. } => total_pan_x += dx,
+                    GestureEvent::PinchZoom { scale_factor, .. } => {
+                        total_pinch_scale *= scale_factor;
+                    }
+                    GestureEvent::SwipePage { .. } => {}
+                }
+            }
+            for ev in rec.on_touch(
+                TouchPhase::Moved,
+                TouchPoint::new(2, 200.0 + shift + spread, 200.0),
+            ) {
+                match ev {
+                    GestureEvent::Pan { dx, .. } => total_pan_x += dx,
+                    GestureEvent::PinchZoom { scale_factor, .. } => {
+                        total_pinch_scale *= scale_factor;
+                    }
+                    GestureEvent::SwipePage { .. } => {}
+                }
+            }
+        }
+        assert!(
+            total_pan_x > 0.75,
+            "sub-deadband pan should accumulate, got {total_pan_x}"
+        );
+        assert!(
+            total_pinch_scale > 1.01,
+            "sub-deadband pinch should accumulate, got {total_pinch_scale}"
+        );
+
+        // Third finger touches down far away, then finger 1 lifts: remaining pair (2, 3) must
+        // re-anchor silently without emitting a synthetic jump on first move.
+        assert!(
+            rec.on_touch(TouchPhase::Started, TouchPoint::new(3, 500.0, 600.0))
+                .is_empty()
+        );
+        assert!(
+            rec.on_touch(TouchPhase::Ended, TouchPoint::new(1, 100.0, 200.0))
+                .is_empty()
+        );
+        let first_after_reanchor =
+            rec.on_touch(TouchPhase::Moved, TouchPoint::new(3, 501.0, 600.0));
+        assert!(
+            first_after_reanchor.is_empty(),
+            "3-to-2 finger pair change must re-anchor cleanly without jump: {first_after_reanchor:?}"
+        );
     }
 }

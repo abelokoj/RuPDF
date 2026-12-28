@@ -116,9 +116,9 @@ public abstract class Device extends NativeHandle {
 
     public void setDefaultColorSpaces(DefaultColorSpaces defaultColorSpaces) {}
 
-    /** Flushes any buffered drawing operations on this device. */
+    /** Flushes any buffered drawing operations on this device without closing it. */
     public void flush() {
-        NativeBridge.deviceClose(requireHandle());
+        NativeBridge.deviceFlush(requireHandle());
     }
 
     @Override

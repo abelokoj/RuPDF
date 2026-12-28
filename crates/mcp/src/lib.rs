@@ -8,10 +8,11 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error as StdError;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufRead, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 
 use rupdf::{
     Conformance, Document, InsertTextOptions, OpenOptions, PdfALevel, PdfUaLevel, RenderConfig,
@@ -343,10 +344,14 @@ impl McpServer {
 
     /// Resolves a writable output path strictly inside the configured [`AllowedRoot`] sandbox.
     ///
+    /// Walks upward to the deepest existing ancestor, canonicalizes it, verifies it remains inside
+    /// an [`AllowedRoot`], rejects non-normal trailing components (such as `..`), and immediately
+    /// rejects any live or dangling symbolic link at the destination path.
+    ///
     /// # Errors
     ///
-    /// Returns [`McpError::AccessDenied`] if the parent directory does not exist inside an allowed
-    /// root or the filename contains traversal components.
+    /// Returns [`McpError::AccessDenied`] if no allowed root contains the target path, if a
+    /// traversal component escapes the sandbox, or if the destination is a symbolic link.
     pub fn resolve_output_path(&self, raw_path: &str) -> Result<PathBuf, McpError> {
         if self.config.allowed_roots.is_empty() {
             return Err(McpError::AccessDenied(
@@ -354,30 +359,28 @@ impl McpServer {
             ));
         }
         let candidate = Path::new(raw_path);
-        let file_name = candidate
-            .file_name()
-            .filter(|n| !n.is_empty())
-            .ok_or_else(|| {
-                McpError::InvalidArgument(format!("invalid output path {raw_path:?}"))
-            })?;
-        let raw_parent = candidate
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let has_normal_leaf = matches!(
+            candidate.components().next_back(),
+            Some(Component::Normal(_))
+        );
+        if !has_normal_leaf || candidate.file_name().is_none_or(|n| n.is_empty()) {
+            return Err(McpError::InvalidArgument(format!(
+                "invalid output path {raw_path:?}"
+            )));
+        }
+
         for root in &self.config.allowed_roots {
-            let joined_parent = if raw_parent.is_absolute() {
-                raw_parent.to_path_buf()
+            let joined = if candidate.is_absolute() {
+                candidate.to_path_buf()
             } else {
-                root.path().join(raw_parent)
+                root.path().join(candidate)
             };
-            if let Ok(canon_parent) = fs::canonicalize(&joined_parent)
-                && canon_parent.starts_with(root.path())
-            {
-                return Ok(canon_parent.join(file_name));
+            if let Some(final_path) = resolve_output_within_root(&joined, root.path()) {
+                return Ok(final_path);
             }
         }
         Err(McpError::AccessDenied(format!(
-            "output path {raw_path:?} is outside allowed roots"
+            "output path {raw_path:?} is outside allowed roots or targets a symbolic link"
         )))
     }
 
@@ -1107,6 +1110,7 @@ impl McpServer {
                 let updated = editor
                     .commit()
                     .map_err(|err| McpError::Document(err.to_string()))?;
+                prepare_output_parent(&output_path)?;
                 save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
                     .map_err(|err| McpError::Document(err.to_string()))?;
                 Ok(vec![text_content(
@@ -1131,6 +1135,7 @@ impl McpServer {
                 let opts = InsertTextOptions::new(text, Point::new(x, y), font_size);
                 let updated = insert_text(&pdf_file, page_idx, &opts)
                     .map_err(|err| McpError::Document(err.to_string()))?;
+                prepare_output_parent(&output_path)?;
                 save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
                     .map_err(|err| McpError::Document(err.to_string()))?;
                 Ok(vec![text_content(
@@ -1152,6 +1157,7 @@ impl McpServer {
                 let output_path = self.resolve_output_path(required_str(args, "output_path")?)?;
                 let updated = insert_htmlbox(&pdf_file, page_idx, rect, html, css)
                     .map_err(|err| McpError::Document(err.to_string()))?;
+                prepare_output_parent(&output_path)?;
                 save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
                     .map_err(|err| McpError::Document(err.to_string()))?;
                 Ok(vec![text_content(
@@ -1167,6 +1173,7 @@ impl McpServer {
                 let output_path = self.resolve_output_path(required_str(args, "output_path")?)?;
                 let (updated, added) = add_detected_web_links(&pdf_file)
                     .map_err(|err| McpError::Document(err.to_string()))?;
+                prepare_output_parent(&output_path)?;
                 save_pdf_file(&updated, &output_path, &PdfSyntaxWriteOptions::default())
                     .map_err(|err| McpError::Document(err.to_string()))?;
                 Ok(vec![text_content(
@@ -1211,6 +1218,7 @@ impl McpServer {
                     .map_err(|err| McpError::Document(err.to_string()))?;
                 if let Some(out_raw) = args.get("output_path").and_then(Value::as_str) {
                     let out_path = self.resolve_output_path(out_raw)?;
+                    prepare_output_parent(&out_path)?;
                     fs::write(&out_path, rendered.as_bytes())?;
                 }
                 Ok(vec![text_content(
@@ -1227,6 +1235,7 @@ impl McpServer {
                 let raw_docx = fs::read(&in_path)?;
                 let rendered = render_docx_template_value(&raw_docx, &data)
                     .map_err(|err| McpError::Document(err.to_string()))?;
+                prepare_output_parent(&out_path)?;
                 fs::write(&out_path, &rendered)?;
                 Ok(vec![text_content(
                     json!({
@@ -2057,4 +2066,170 @@ mod tests {
         let line_json: Value = serde_json::from_str(out_str.trim()).expect("json");
         assert_eq!(line_json["id"], 42);
     }
+
+    #[test]
+    fn resolve_output_path_allows_nested_new_dir_and_rejects_traversal_and_symlinks() {
+        let sandbox = TempSandbox::new("out_sandbox");
+        let outside = TempSandbox::new("out_outside");
+        let outside_file = outside.dir.join("secret.txt");
+        fs::write(&outside_file, b"keep").expect("write outside file");
+
+        let root = AllowedRoot::new(&sandbox.dir).expect("root");
+        let server = McpServer::new(McpConfig {
+            allowed_roots: vec![root],
+            ..McpConfig::default()
+        });
+
+        // New nested subdirectory inside the allowed root resolves cleanly.
+        let nested = server
+            .resolve_output_path("sub_new/deeper/result.pdf")
+            .expect("nested output inside root should be permitted");
+        assert!(nested.starts_with(server.config().allowed_roots[0].path()));
+        assert_eq!(
+            nested.file_name().and_then(|n| n.to_str()),
+            Some("result.pdf")
+        );
+
+        // Non-normal `..` traversal in a non-existent suffix must be rejected.
+        assert!(
+            matches!(
+                server.resolve_output_path("nonexistent/../escape.pdf"),
+                Err(McpError::AccessDenied(_))
+            ),
+            "traversal through non-existent dir must be denied"
+        );
+        assert!(
+            matches!(
+                server.resolve_output_path("../outside.pdf"),
+                Err(McpError::AccessDenied(_))
+            ),
+            "parent escape must be denied"
+        );
+
+        // Symlink tests: reject live leaf symlink, dangling leaf symlink, and directory symlink
+        // escaping outside the allowed root.
+        #[cfg(unix)]
+        let symlink_setup = || -> Option<()> {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_file, sandbox.dir.join("live_link.pdf")).expect("live symlink");
+            symlink(
+                outside.dir.join("dangling_target.pdf"),
+                sandbox.dir.join("dangling_link.pdf"),
+            )
+            .expect("dangling symlink");
+            symlink(&outside.dir, sandbox.dir.join("dir_link")).expect("dir symlink");
+            Some(())
+        };
+        #[cfg(windows)]
+        let symlink_setup = || -> Option<()> {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            if let Err(err) = symlink_file(&outside_file, sandbox.dir.join("live_link.pdf")) {
+                if err.raw_os_error() == Some(1314) {
+                    return None;
+                }
+                panic!("create live symlink: {err}");
+            }
+            symlink_file(
+                outside.dir.join("dangling_target.pdf"),
+                sandbox.dir.join("dangling_link.pdf"),
+            )
+            .expect("dangling symlink");
+            symlink_dir(&outside.dir, sandbox.dir.join("dir_link")).expect("dir symlink");
+            Some(())
+        };
+
+        if symlink_setup().is_some() {
+            assert!(
+                matches!(
+                    server.resolve_output_path("live_link.pdf"),
+                    Err(McpError::AccessDenied(_))
+                ),
+                "live leaf symlink must be rejected"
+            );
+            assert!(
+                matches!(
+                    server.resolve_output_path("dangling_link.pdf"),
+                    Err(McpError::AccessDenied(_))
+                ),
+                "dangling leaf symlink must be rejected"
+            );
+            assert!(
+                matches!(
+                    server.resolve_output_path("dir_link/new_sub/escape.pdf"),
+                    Err(McpError::AccessDenied(_))
+                ),
+                "new subdir beneath escaping directory symlink must be rejected"
+            );
+        }
+    }
+}
+
+/// Resolves a writable output path `joined` within canonical `root_canonical`, walking upward to
+/// the deepest existing ancestor, rejecting non-normal trailing components, and rejecting any live
+/// or dangling symlink at the destination.
+fn resolve_output_within_root(joined: &Path, root_canonical: &Path) -> Option<PathBuf> {
+    if let Ok(meta) = fs::symlink_metadata(joined)
+        && meta.file_type().is_symlink()
+    {
+        return None;
+    }
+
+    let mut cur = joined.to_path_buf();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let canon_ancestor = loop {
+        match fs::symlink_metadata(&cur) {
+            Ok(_) => {
+                let canon = fs::canonicalize(&cur).ok()?;
+                break canon;
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                match cur.components().next_back()? {
+                    Component::Normal(seg) => suffix.push(seg.to_os_string()),
+                    _ => return None,
+                }
+                cur = cur.parent()?.to_path_buf();
+            }
+            Err(_) => return None,
+        }
+    };
+
+    if !canon_ancestor.starts_with(root_canonical) {
+        return None;
+    }
+
+    let mut final_path = canon_ancestor;
+    for seg in suffix.into_iter().rev() {
+        final_path.push(seg);
+    }
+
+    if !final_path.starts_with(root_canonical) {
+        return None;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&final_path) {
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let canon_final = fs::canonicalize(&final_path).ok()?;
+        if !canon_final.starts_with(root_canonical) {
+            return None;
+        }
+    }
+    Some(final_path)
+}
+
+/// Creates missing parent directories for a sandbox-validated output path and re-checks that the
+/// destination itself is not a symbolic link immediately before writing.
+fn prepare_output_parent(path: &Path) -> Result<(), McpError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(McpError::AccessDenied(format!(
+            "refusing to write through symbolic link {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }

@@ -90,6 +90,13 @@ enum OfdColorSpaceKind {
     Gray,
 }
 
+#[derive(Debug, Default)]
+struct OfdPageResources {
+    fonts: HashMap<String, OfdFontDef>,
+    media: HashMap<String, String>,
+    colorspaces: HashMap<String, OfdColorSpaceKind>,
+}
+
 /// Minimal fallback [`GlyphProgram`] used when neither an embedded `OFD` font nor `FontLibrary`
 /// provides a matching font face.
 #[derive(Debug)]
@@ -261,8 +268,36 @@ impl OfdDocument {
         })
     }
 
-    fn resolve_font(&self, font_id: &str) -> TextFont {
-        if let Some(def) = self.res_fonts.get(font_id) {
+    fn load_page_resources(&self, part_path: &str, root: Node<'_>) -> OfdPageResources {
+        let mut page_res = OfdPageResources::default();
+        for res_node in root.elements().filter(|n| n.local_name() == "PageRes") {
+            let rel = res_node.text();
+            if let Some(res_path) = uri::resolve(part_path, rel.trim()) {
+                load_resource_file(
+                    &self.archive,
+                    &res_path,
+                    self.limit,
+                    &self.diagnostics,
+                    &mut page_res.fonts,
+                    &mut page_res.media,
+                    &mut page_res.colorspaces,
+                );
+            }
+        }
+        page_res
+    }
+
+    fn resolve_font(
+        &self,
+        font_id: &str,
+        page_res: &OfdPageResources,
+        sample: Option<char>,
+    ) -> TextFont {
+        let def = page_res
+            .fonts
+            .get(font_id)
+            .or_else(|| self.res_fonts.get(font_id));
+        let (name, query) = if let Some(def) = def {
             let embedded = def.loaded.get_or_init(|| {
                 let path = def.file_path.as_deref()?;
                 let bytes = self.archive.read(path, self.limit).ok()?;
@@ -283,13 +318,41 @@ impl OfdDocument {
             {
                 return TextFont::Font(found);
             }
-            return TextFont::Program(Arc::new(OfdFallbackGlyphs {
-                name: def.name.clone(),
-            }));
+            (def.name.clone(), query)
+        } else {
+            ("OFD-Default".to_owned(), FallbackQuery::default())
+        };
+        let fallback_font = sample
+            .and_then(|ch| self.fonts.fallback(ch, &query))
+            .or_else(|| self.fonts.fallback('A', &query))
+            .or_else(|| self.fonts.standard14("Helvetica"));
+        if let Some(font) = fallback_font {
+            return TextFont::Font(font);
         }
-        TextFont::Program(Arc::new(OfdFallbackGlyphs {
-            name: "OFD-Default".to_owned(),
-        }))
+        TextFont::Program(Arc::new(OfdFallbackGlyphs { name }))
+    }
+
+    fn render_templates(
+        &self,
+        root: Node<'_>,
+        target_z_order: &str,
+        builder: &mut rupdf_display::DisplayListBuilder,
+        cancel: &CancelToken,
+    ) -> Result<(), PageError> {
+        for tpl in root.elements().filter(|n| n.local_name() == "Template") {
+            let z_order = tpl.attr("ZOrder").unwrap_or("Background");
+            if z_order.eq_ignore_ascii_case(target_z_order)
+                && let Some(id) = tpl.attr("TemplateID")
+                && let Some(tpl_path) = self.templates.get(id)
+                && let Some(tpl_doc) =
+                    read_xml(&self.archive, tpl_path, self.limit, &self.diagnostics)
+                && let Some(tpl_root) = tpl_doc.root()
+            {
+                let tpl_res = self.load_page_resources(tpl_path, tpl_root);
+                self.render_layers(tpl_path, tpl_root, &tpl_res, builder, cancel)?;
+            }
+        }
+        Ok(())
     }
 
     fn render_content_xml(
@@ -299,35 +362,14 @@ impl OfdDocument {
         builder: &mut rupdf_display::DisplayListBuilder,
         cancel: &CancelToken,
     ) -> Result<(), PageError> {
-        // Render background templates first.
-        for tpl in root.elements().filter(|n| n.local_name() == "Template") {
-            let z_order = tpl.attr("ZOrder").unwrap_or("Background");
-            if z_order.eq_ignore_ascii_case("Background")
-                && let Some(id) = tpl.attr("TemplateID")
-                && let Some(tpl_path) = self.templates.get(id)
-                && let Some(tpl_doc) =
-                    read_xml(&self.archive, tpl_path, self.limit, &self.diagnostics)
-                && let Some(tpl_root) = tpl_doc.root()
-            {
-                self.render_layers(tpl_path, tpl_root, builder, cancel)?;
-            }
-        }
-
-        self.render_layers(content_path, root, builder, cancel)?;
-
-        // Render foreground templates on top.
-        for tpl in root.elements().filter(|n| n.local_name() == "Template") {
-            let z_order = tpl.attr("ZOrder").unwrap_or("Background");
-            if z_order.eq_ignore_ascii_case("Foreground")
-                && let Some(id) = tpl.attr("TemplateID")
-                && let Some(tpl_path) = self.templates.get(id)
-                && let Some(tpl_doc) =
-                    read_xml(&self.archive, tpl_path, self.limit, &self.diagnostics)
-                && let Some(tpl_root) = tpl_doc.root()
-            {
-                self.render_layers(tpl_path, tpl_root, builder, cancel)?;
-            }
-        }
+        let page_res = self.load_page_resources(content_path, root);
+        // GB/T 33190 ZOrder pass order: Background -> Body -> Foreground.
+        self.render_templates(root, "Background", builder, cancel)?;
+        self.render_layer_pass(content_path, root, &page_res, "Background", builder, cancel)?;
+        self.render_templates(root, "Body", builder, cancel)?;
+        self.render_layer_pass(content_path, root, &page_res, "Body", builder, cancel)?;
+        self.render_layer_pass(content_path, root, &page_res, "Foreground", builder, cancel)?;
+        self.render_templates(root, "Foreground", builder, cancel)?;
         Ok(())
     }
 
@@ -335,31 +377,51 @@ impl OfdDocument {
         &self,
         part_path: &str,
         root: Node<'_>,
+        page_res: &OfdPageResources,
+        builder: &mut rupdf_display::DisplayListBuilder,
+        cancel: &CancelToken,
+    ) -> Result<(), PageError> {
+        for pass in ["Background", "Body", "Foreground"] {
+            self.render_layer_pass(part_path, root, page_res, pass, builder, cancel)?;
+        }
+        Ok(())
+    }
+
+    fn render_layer_pass(
+        &self,
+        part_path: &str,
+        root: Node<'_>,
+        page_res: &OfdPageResources,
+        pass: &str,
         builder: &mut rupdf_display::DisplayListBuilder,
         cancel: &CancelToken,
     ) -> Result<(), PageError> {
         let Some(content) = root.child("Content") else {
             return Ok(());
         };
-        let layers: Vec<Node<'_>> = content
-            .elements()
-            .filter(|n| n.local_name() == "Layer")
-            .collect();
-        for pass in ["Background", "Body", "Foreground"] {
-            for &layer in &layers {
-                let ty = layer.attr("Type").unwrap_or("Body");
-                if ty.eq_ignore_ascii_case(pass) {
-                    self.render_objects(part_path, layer, Matrix::IDENTITY, 0, builder, cancel)?;
-                }
+        for layer in content.elements().filter(|n| n.local_name() == "Layer") {
+            let ty = layer.attr("Type").unwrap_or("Body");
+            if ty.eq_ignore_ascii_case(pass) {
+                self.render_objects(
+                    part_path,
+                    layer,
+                    page_res,
+                    Matrix::IDENTITY,
+                    0,
+                    builder,
+                    cancel,
+                )?;
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_objects(
         &self,
         part_path: &str,
         container: Node<'_>,
+        page_res: &OfdPageResources,
         parent_mm: Matrix,
         depth: usize,
         builder: &mut rupdf_display::DisplayListBuilder,
@@ -371,14 +433,17 @@ impl OfdDocument {
         for node in container.elements() {
             cancel.check()?;
             match node.local_name() {
-                "TextObject" => self.render_text_object(node, parent_mm, builder),
-                "PathObject" => self.render_path_object(node, parent_mm, builder),
-                "ImageObject" => self.render_image_object(part_path, node, parent_mm, builder),
+                "TextObject" => self.render_text_object(node, page_res, parent_mm, builder),
+                "PathObject" => self.render_path_object(node, page_res, parent_mm, builder),
+                "ImageObject" => {
+                    self.render_image_object(part_path, node, page_res, parent_mm, builder);
+                }
                 "PageBlock" => {
                     let local = object_origin_matrix(node);
                     self.render_objects(
                         part_path,
                         node,
+                        page_res,
                         local.concat(parent_mm),
                         depth + 1,
                         builder,
@@ -394,6 +459,7 @@ impl OfdDocument {
     fn render_text_object(
         &self,
         node: Node<'_>,
+        page_res: &OfdPageResources,
         parent_mm: Matrix,
         builder: &mut rupdf_display::DisplayListBuilder,
     ) {
@@ -406,7 +472,11 @@ impl OfdDocument {
             .filter(|&v| v > 0.0 && v.is_finite())
             .unwrap_or(3.5);
         let font_id = node.attr("Font").unwrap_or("");
-        let text_font = self.resolve_font(font_id);
+        let sample_char = node
+            .elements()
+            .filter(|n| n.local_name() == "TextCode")
+            .find_map(|c| c.text().chars().find(|ch| !ch.is_whitespace()));
+        let text_font = self.resolve_font(font_id, page_res, sample_char);
         let ctm = node
             .attr("CTM")
             .and_then(parse_ctm)
@@ -419,19 +489,27 @@ impl OfdDocument {
         let glyph_matrix = Matrix::new(size_mm, 0.0, 0.0, -size_mm, 0.0, 0.0);
 
         let mut spans = Vec::new();
+        let mut cur_x = 0.0_f32;
+        let mut cur_y = size_mm;
         for code in node.elements().filter(|n| n.local_name() == "TextCode") {
+            if let Some(attr_x) = code
+                .attr("X")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                cur_x = attr_x;
+            }
+            if let Some(attr_y) = code
+                .attr("Y")
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+            {
+                cur_y = attr_y;
+            }
             let content = code.text();
             if content.is_empty() {
                 continue;
             }
-            let mut x = code
-                .attr("X")
-                .and_then(|s| s.trim().parse::<f32>().ok())
-                .unwrap_or(0.0);
-            let mut y = code
-                .attr("Y")
-                .and_then(|s| s.trim().parse::<f32>().ok())
-                .unwrap_or(size_mm);
             let dx = code
                 .attr("DeltaX")
                 .map(parse_ofd_deltas)
@@ -456,9 +534,9 @@ impl OfdDocument {
                 let step_y = dy.get(idx).copied().unwrap_or(0.0);
                 let adv_em = (step_x / size_mm).abs().max(0.01);
                 let s = ch.encode_utf8(&mut utf8);
-                span.push(glyph_id, Point::new(x, y), adv_em, u32::from(ch), s);
-                x += step_x;
-                y += step_y;
+                span.push(glyph_id, Point::new(cur_x, cur_y), adv_em, u32::from(ch), s);
+                cur_x += step_x;
+                cur_y += step_y;
             }
             if !span.glyphs.is_empty() {
                 spans.push(span);
@@ -471,7 +549,7 @@ impl OfdDocument {
         let alpha = parse_alpha(node.attr("Alpha"));
         let fill_paint = node
             .child("FillColor")
-            .and_then(|c| self.parse_ofd_color(c, alpha))
+            .and_then(|c| self.parse_ofd_color(c, page_res, alpha))
             .unwrap_or_else(|| Paint::gray(0.0).with_alpha(alpha));
         let do_fill = !node
             .attr("Fill")
@@ -491,7 +569,7 @@ impl OfdDocument {
         if do_stroke {
             let stroke_paint = node
                 .child("StrokeColor")
-                .and_then(|c| self.parse_ofd_color(c, alpha))
+                .and_then(|c| self.parse_ofd_color(c, page_res, alpha))
                 .unwrap_or_else(|| Paint::gray(0.0).with_alpha(alpha));
             let line_w = node
                 .attr("LineWidth")
@@ -513,6 +591,7 @@ impl OfdDocument {
     fn render_path_object(
         &self,
         node: Node<'_>,
+        page_res: &OfdPageResources,
         parent_mm: Matrix,
         builder: &mut rupdf_display::DisplayListBuilder,
     ) {
@@ -550,7 +629,7 @@ impl OfdDocument {
         if do_fill {
             let paint = node
                 .child("FillColor")
-                .and_then(|c| self.parse_ofd_color(c, alpha))
+                .and_then(|c| self.parse_ofd_color(c, page_res, alpha))
                 .unwrap_or_else(|| Paint::gray(0.0).with_alpha(alpha));
             builder.push(Event::FillPath {
                 path: Arc::clone(&path),
@@ -562,7 +641,7 @@ impl OfdDocument {
         if do_stroke {
             let paint = node
                 .child("StrokeColor")
-                .and_then(|c| self.parse_ofd_color(c, alpha))
+                .and_then(|c| self.parse_ofd_color(c, page_res, alpha))
                 .unwrap_or_else(|| Paint::gray(0.0).with_alpha(alpha));
             let width = node
                 .attr("LineWidth")
@@ -617,6 +696,7 @@ impl OfdDocument {
         &self,
         part_path: &str,
         node: Node<'_>,
+        page_res: &OfdPageResources,
         parent_mm: Matrix,
         builder: &mut rupdf_display::DisplayListBuilder,
     ) {
@@ -626,7 +706,11 @@ impl OfdDocument {
         let Some(res_id) = node.attr("ResourceID") else {
             return;
         };
-        let Some(media_path) = self.res_media.get(res_id) else {
+        let Some(media_path) = page_res
+            .media
+            .get(res_id)
+            .or_else(|| self.res_media.get(res_id))
+        else {
             self.diagnostics
                 .warn(format!("{part_path}: missing OFD media resource {res_id}"));
             return;
@@ -658,15 +742,24 @@ impl OfdDocument {
         ));
     }
 
-    fn parse_ofd_color(&self, node: Node<'_>, parent_alpha: f32) -> Option<Paint> {
+    fn parse_ofd_color(
+        &self,
+        node: Node<'_>,
+        page_res: &OfdPageResources,
+        parent_alpha: f32,
+    ) -> Option<Paint> {
         let nums = geometry::numbers(node.attr("Value")?);
         let alpha = node
             .attr("Alpha")
             .map(|a| parse_alpha(Some(a)) * parent_alpha)
             .unwrap_or(parent_alpha);
-        let cs = node
-            .attr("ColorSpace")
-            .and_then(|id| self.res_colorspaces.get(id).copied());
+        let cs = node.attr("ColorSpace").and_then(|id| {
+            page_res
+                .colorspaces
+                .get(id)
+                .or_else(|| self.res_colorspaces.get(id))
+                .copied()
+        });
         let norm = |v: f32| (v / 255.0).clamp(0.0, 1.0);
         let paint = match (cs, nums.as_slice()) {
             (Some(OfdColorSpaceKind::Cmyk), &[c, m, y, k, ..]) => {
@@ -1264,5 +1357,112 @@ mod tests {
         let path = parse_ofd_abbreviated_data("M 0 0 L 10 0 Q 15 5 10 10 B 8 12 2 12 0 10 C");
         assert!(!path.is_empty());
         assert!(path.bounds().width() >= 10.0);
+    }
+
+    #[test]
+    fn ofd_renders_body_template_page_res_fallback_font_and_carries_textcode_coords() {
+        let ofd_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.1" DocType="OFD">
+  <ofd:DocBody>
+    <ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot>
+  </ofd:DocBody>
+</ofd:OFD>"#;
+
+        let doc_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Document xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:CommonData>
+    <ofd:PageArea><ofd:PhysicalBox>0 0 210 140</ofd:PhysicalBox></ofd:PageArea>
+    <ofd:TemplatePage ID="99" BaseLoc="Tpls/BodyTpl.xml"/>
+  </ofd:CommonData>
+  <ofd:Pages>
+    <ofd:Page ID="10" BaseLoc="Pages/Page_0/Content.xml"/>
+  </ofd:Pages>
+</ofd:Document>"#;
+
+        let body_tpl = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Content>
+    <ofd:Layer ID="1" Type="Body">
+      <ofd:TextObject ID="2" Boundary="10 10 80 10" Font="404" Size="4">
+        <ofd:TextCode X="0" Y="4">BODYTPL</ofd:TextCode>
+      </ofd:TextObject>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>"#;
+
+        let page_res_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Res xmlns:ofd="http://www.ofdspec.org/2016" BaseLoc="Res">
+  <ofd:MultiMedias>
+    <ofd:MultiMedia ID="77" Type="Image" Format="PNM">
+      <ofd:MediaFile>local.ppm</ofd:MediaFile>
+    </ofd:MultiMedia>
+  </ofd:MultiMedias>
+</ofd:Res>"#;
+
+        let page_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<ofd:Page xmlns:ofd="http://www.ofdspec.org/2016">
+  <ofd:Template TemplateID="99" ZOrder="Body"/>
+  <ofd:PageRes>PageRes.xml</ofd:PageRes>
+  <ofd:Content>
+    <ofd:Layer ID="2" Type="Body">
+      <ofd:TextObject ID="3" Boundary="10 20 120 20" Font="999" Size="5">
+        <ofd:TextCode X="2" Y="12" DeltaX="3">AB</ofd:TextCode>
+        <ofd:TextCode X="20">C</ofd:TextCode>
+      </ofd:TextObject>
+      <ofd:ImageObject ID="4" Boundary="50 50 10 10" ResourceID="77"/>
+    </ofd:Layer>
+  </ofd:Content>
+</ofd:Page>"#;
+
+        let ppm = b"P6\n1 1\n255\n\x10\x20\x30";
+        let zip = build_stored_zip(&[
+            ("OFD.xml", ofd_xml),
+            ("Doc_0/Document.xml", doc_xml),
+            ("Doc_0/Tpls/BodyTpl.xml", body_tpl),
+            ("Doc_0/Pages/Page_0/Content.xml", page_xml),
+            ("Doc_0/Pages/Page_0/PageRes.xml", page_res_xml),
+            ("Doc_0/Pages/Page_0/Res/local.ppm", ppm),
+        ]);
+
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            ..OpenOptions::default()
+        };
+        let doc = OfdDocument::open(Arc::from(zip), &opts).expect("opens OFD");
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("display list");
+        let events: Vec<&Event> = list.events().collect();
+
+        // Body template rendered + PageRes image loaded.
+        assert!(events.iter().any(|e| matches!(e, Event::FillImage { .. })));
+        let texts: Vec<&Arc<Text>> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::FillText { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.spans.iter().any(|s| s.text() == "BODYTPL")),
+            "ZOrder=Body template must render"
+        );
+        // Unmapped font must resolve via FontLibrary fallback, not invisible OfdFallbackGlyphs.
+        let page_text = texts
+            .iter()
+            .find(|t| t.spans.len() == 2 && t.spans[0].text() == "AB")
+            .expect("page TextObject with two TextCode spans");
+        assert!(
+            matches!(page_text.spans[0].font, TextFont::Font(_)),
+            "expected real fallback font instead of empty GlyphProgram"
+        );
+        // Second TextCode omitted `Y`, so it must carry Y=12.0 from the first TextCode.
+        assert!(
+            (page_text.spans[1].glyphs[0].origin.y - 12.0).abs() < 1e-4,
+            "expected inherited Y=12.0, got {}",
+            page_text.spans[1].glyphs[0].origin.y
+        );
     }
 }

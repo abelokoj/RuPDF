@@ -15,12 +15,14 @@ sevenz = ["rupdf-core/sevenz"]
 
 [dependencies]
 rayon = "1.12"
+rupdf-barcode.workspace = true
 rupdf-codec.workspace = true
 rupdf-color.workspace = true
 rupdf-core.workspace = true
 rupdf-display.workspace = true
 rupdf-font.workspace = true
 rupdf-js.workspace = true
+rupdf-ocr.workspace = true
 rupdf-output.workspace = true
 rupdf-pdf.workspace = true
 rupdf-reflow.workspace = true

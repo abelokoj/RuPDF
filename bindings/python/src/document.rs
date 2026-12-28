@@ -413,7 +413,7 @@ impl PyPage {
         Ok(PyPixmap { inner: pixmap })
     }
 
-    /// PyMuPDF-compatible alias for [`Self::render`].
+    /// Convenience alias for [`Self::render`].
     #[pyo3(signature = (dpi = 72.0, matrix = None, colorspace = None, alpha = false, clip = None))]
     fn get_pixmap(
         &self,
@@ -836,7 +836,7 @@ impl PyDocument {
             .collect())
     }
 
-    /// PyMuPDF-compatible flattened TOC `list[[level, title, page_1based]]`.
+    /// Flattened TOC `list[[level, title, page_1based]]`.
     fn get_toc(&self) -> PyResult<Vec<(usize, String, isize)>> {
         fn walk(items: &[OutlineItem], level: usize, out: &mut Vec<(usize, String, isize)>) {
             for item in items {

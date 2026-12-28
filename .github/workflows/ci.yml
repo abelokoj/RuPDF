@@ -67,13 +67,16 @@ jobs:
             pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcursor-dev libxi-dev libxrandr-dev
       - name: Cross-check and run Linux ARM64 tests under QEMU (C-31)
+        env:
+          QEMU_LD_PREFIX: /usr/aarch64-linux-gnu
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64
         run: |
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            cargo check --workspace --exclude rupdf-viewer --target aarch64-unknown-linux-gnu
-          QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 \
-            cargo test -p rupdf-core --test geometry_props --target aarch64-unknown-linux-gnu
+          cargo check --workspace --exclude rupdf-viewer --target aarch64-unknown-linux-gnu
+          cargo test -p rupdf-core --test geometry_props --target aarch64-unknown-linux-gnu
+          cargo test -p rupdf-codec --lib --target aarch64-unknown-linux-gnu
+          cargo test -p rupdf-render --lib --target aarch64-unknown-linux-gnu
+          cargo test -p rupdf-barcode --lib --target aarch64-unknown-linux-gnu
       - name: Check single-feature-off matrix (C-32)
         run: |
           cargo check -p rupdf-core --no-default-features --all-targets
@@ -113,15 +116,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bindings/cpp
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
-      - name: Build and test rupdf-c
+      - name: Lint, build, and test rupdf-c
         working-directory: bindings/cpp
         run: |
+          cargo clippy --all-targets -- -D warnings
           cargo build --release
           cargo test --no-fail-fast
       - name: Compile and run C and C++ examples
@@ -160,17 +166,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bindings/python
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build and test Python extension
+      - name: Lint, build, and test Python extension
         working-directory: bindings/python
         run: |
           python -m venv .venv
           source .venv/bin/activate
+          cargo clippy --all-targets -- -D warnings
           python -m pip install --upgrade pip maturin pytest
           maturin develop
           pytest -v
@@ -181,6 +190,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: bindings/java
@@ -188,18 +199,28 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Build and test rupdf-java
+      - name: Lint, build, and test rupdf-java
         working-directory: bindings/java
         run: |
+          cargo clippy --all-targets -- -D warnings
           cargo build
           cargo test --no-fail-fast
-      - name: Compile Java sources and run JNI smoke test
+      - name: Compile Java sources and run JNI smoke and JUnit tests
         working-directory: bindings/java
         run: |
+          set -euo pipefail
+          JUNIT_JAR=target/junit-platform-console-standalone-1.11.4.jar
+          curl -fsSL \
+            "https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/1.11.4/junit-platform-console-standalone-1.11.4.jar" \
+            -o "$JUNIT_JAR"
           mkdir -p target/java-classes
-          find java -name '*.java' ! -name 'RuPdfTest.java' > target/java-sources.txt
-          javac -d target/java-classes @target/java-sources.txt
+          find java -name '*.java' > target/java-sources.txt
+          javac -cp "$JUNIT_JAR" -d target/java-classes @target/java-sources.txt
           java -ea -Djava.library.path=target/debug -cp target/java-classes org.rupdf.JniSmokeTest
+          java -ea -Djava.library.path=target/debug -jar "$JUNIT_JAR" execute \
+            --class-path target/java-classes \
+            --select-class org.rupdf.RuPdfTest \
+            --fail-if-no-tests
 
   binding-wasm:
     name: Bindings (WASM & TypeScript)
@@ -208,6 +229,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          components: clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
@@ -215,18 +237,40 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Check wasm32 target and host unit tests
+      - name: Lint, build wasm32 binary, and run host unit tests
         working-directory: bindings/wasm
         run: |
-          cargo check --target wasm32-unknown-unknown
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --lib -- -D warnings
           cargo test --no-fail-fast
-      - name: Type-check, build, and test TypeScript wrapper
+          cargo build --release --target wasm32-unknown-unknown
+      - name: Generate Node WASM bindings with matching wasm-bindgen CLI
+        working-directory: bindings/wasm
+        run: |
+          set -euo pipefail
+          WBG_VER=$(python3 -c 'import json, subprocess; m = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"])); print(next(p["version"] for p in m["packages"] if p["name"] == "wasm-bindgen"))')
+          echo "Resolved wasm-bindgen version: ${WBG_VER}"
+          mkdir -p /tmp/wbg-cli
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          if curl -fsSL "$URL" -o /tmp/wbg-cli/wbg.tar.gz; then
+            tar -xzf /tmp/wbg-cli/wbg.tar.gz -C /tmp/wbg-cli --strip-components=1
+            WBG_BIN=/tmp/wbg-cli/wasm-bindgen
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+            WBG_BIN=wasm-bindgen
+          fi
+          "$WBG_BIN" --version
+          "$WBG_BIN" --target nodejs --out-dir pkg-node \
+            target/wasm32-unknown-unknown/release/rupdf_wasm.wasm
+          printf '{"type":"commonjs"}\n' > pkg-node/package.json
+      - name: Type-check, build, and test TypeScript wrapper and live .wasm module
         working-directory: bindings/wasm
         run: |
           npm install
           npm run typecheck
           npm run build:ts
           npm test
+          node --test tests/wasm_live.test.mjs
 
   parity:
     name: Differential Parity & Final Gates

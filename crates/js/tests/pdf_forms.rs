@@ -1,4 +1,4 @@
-//! Acrobat's functions, called as the scripts of a form call them.
+//! PDF form functions, called as the scripts of a form call them.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -51,7 +51,9 @@ impl Form {
         let effects = Rc::new(RefCell::new(Vec::new()));
         let mut runtime =
             Runtime::new(&Limits::default(), Desk(effects.clone())).expect("create test runtime");
-        runtime.install_acrobat().expect("install acrobat runtime");
+        runtime
+            .install_pdf_form_api()
+            .expect("install pdf form api");
         Self { runtime, effects }
     }
 
@@ -378,8 +380,10 @@ fn effects_go_through_the_host() {
 
 #[test]
 fn a_host_refuses_by_default() {
-    let mut runtime = Runtime::new(&Limits::default(), RefusingHost).unwrap();
-    runtime.install_acrobat().unwrap();
+    let mut runtime = Runtime::new(&Limits::default(), RefusingHost).expect("create test runtime");
+    runtime
+        .install_pdf_form_api()
+        .expect("install pdf form api");
     for call in [
         "app.alert('x')",
         "app.response('x')",

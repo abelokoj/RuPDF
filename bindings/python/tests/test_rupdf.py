@@ -556,3 +556,42 @@ def test_encrypted_save_rearrange_pages_and_honest_signature_verification() -> N
         assert t_reports[0].is_valid is False
         assert bool(t_reports[0]) is False
 
+
+def _make_packed_gray_png(width: int, height: int, bit_depth: int, rows: list[bytes]) -> bytes:
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(payload))
+            + tag
+            + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, 0, 0, 0, 0)
+    raw = b"".join(b"\x00" + r for r in rows)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
+def test_image_unpacks_2bit_and_4bit_png_samples() -> None:
+    # 2-bit grayscale: 4 pixels [0, 1, 2, 3] packed into 0x1B -> [0, 85, 170, 255]
+    png_2bit = _make_packed_gray_png(4, 1, 2, [bytes([0x1B])])
+    img2 = rupdf.Image.from_bytes(png_2bit)
+    pix2 = img2.to_pixmap()
+    assert (pix2.width, pix2.height, pix2.channels) == (4, 1, 1)
+    assert pix2.samples == bytes([0, 85, 170, 255])
+
+    # 4-bit grayscale: 4 pixels [0, 5, 10, 15] packed into 0x05, 0xAF -> [0, 85, 170, 255]
+    png_4bit = _make_packed_gray_png(4, 1, 4, [bytes([0x05, 0xAF])])
+    img4 = rupdf.Image.from_bytes(png_4bit)
+    pix4 = img4.to_pixmap()
+    assert (pix4.width, pix4.height, pix4.channels) == (4, 1, 1)
+    assert pix4.samples == bytes([0, 85, 170, 255])
+
+

@@ -17,6 +17,7 @@ android {
     sourceSets {
         getByName("main") {
             java.srcDirs("src/main/java", "../java")
+            java.exclude("**/RuPdfTest.java", "**/JniSmokeTest.java")
             jniLibs.srcDirs("src/main/jniLibs")
         }
     }

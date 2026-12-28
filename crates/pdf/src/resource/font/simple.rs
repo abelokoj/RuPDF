@@ -13,7 +13,8 @@ use rupdf_font::{CmapTable, Font, GlyphId, WritingMode, standard_font_name};
 use super::super::loader::Scope;
 use super::program::{Descriptor, Program};
 use super::{
-    CharCode, FontKind, PdfFont, Type3Font, base_font, best_text, fit, is_readable, to_unicode,
+    CharCode, FontKind, PdfFont, Type3Font, base_font, best_text, detect_legacy_cjk_simple_font,
+    fit, is_readable, raw_base_font, to_unicode,
 };
 use crate::content::{Operation, OperationParser};
 use crate::syntax::{Dict, Object, Stream};
@@ -28,6 +29,79 @@ const DEFAULT_MATRIX: Matrix = Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0);
 pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
     let name = base_font(scope, dict);
     let descriptor = Descriptor::read(scope, dict);
+    let to_unicode = to_unicode(scope, dict);
+    let widths = Widths::read(scope, dict);
+
+    // Detect non-embedded legacy CJK `/TrueType` or `/Type1` simple fonts without `/ToUnicode`
+    // (absent or `/WinAnsiEncoding`) whose `/BaseFont` uses raw GBK/Big5/Shift-JIS/EUC-KR bytes
+    // or a known CJK family name.
+    if descriptor.program.is_none() && to_unicode.is_none() {
+        let enc_obj = scope.get(dict, "Encoding");
+        let is_plain_or_winansi = enc_obj.is_null()
+            || enc_obj
+                .as_name()
+                .is_some_and(|enc_name| enc_name == "WinAnsiEncoding");
+        if is_plain_or_winansi
+            && let Some(cjk) = detect_legacy_cjk_simple_font(&raw_base_font(scope, dict))
+        {
+            let font =
+                descriptor.substitute(scope, &cjk.decoded_name, cjk.sample, Some(cjk.language));
+            let cjk_width = descriptor
+                .missing_width
+                .filter(|&w| w > 0.0)
+                .map_or(1.0, |w| w / 1000.0);
+            let ascii: Vec<CharCode> = (0..0x80_u8)
+                .map(|code| {
+                    let ch = char::from(code);
+                    let glyph = font
+                        .as_ref()
+                        .and_then(|f| f.glyph_for_char(ch).filter(|&g| g != GlyphId::NOTDEF))
+                        .or((!ch.is_whitespace() && !ch.is_control() && font.is_some())
+                            .then_some(GlyphId::NOTDEF));
+                    let own_width = || {
+                        let advance =
+                            |g| font.as_ref().map(|f| f.advance(g, WritingMode::Horizontal));
+                        glyph.and_then(advance)
+                    };
+                    let width = widths.get(code).or_else(own_width).unwrap_or(DEFAULT_WIDTH);
+                    let mut buf = [0_u8; 4];
+                    let text = if ch.is_control() {
+                        super::CharText::default()
+                    } else {
+                        super::CharText::from(ch.encode_utf8(&mut buf) as &str)
+                    };
+                    CharCode {
+                        code: code.into(),
+                        len: 1,
+                        glyph,
+                        width,
+                        vertical: None,
+                        scale_x: match &font {
+                            Some(f) => fit(f, glyph, width),
+                            None => 1.0,
+                        },
+                        text,
+                        is_space: code == b' ',
+                    }
+                })
+                .collect();
+            let cost = descriptor.cost() + ascii.len() * size_of::<CharCode>();
+            return (
+                PdfFont {
+                    name: cjk.decoded_name,
+                    writing_mode: WritingMode::Horizontal,
+                    kind: FontKind::LegacyCjkSimple {
+                        font,
+                        encoding: cjk.encoding,
+                        ascii,
+                        cjk_width,
+                    },
+                },
+                cost,
+            );
+        }
+    }
+
     let standard = standard_font_name(&name);
     let pictures = match standard {
         Some("Symbol") => Some(BaseEncoding::Symbol),
@@ -41,8 +115,6 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         Some(pictures.unwrap_or(BaseEncoding::Standard))
     };
     let (encoding, has_encoding) = read_encoding(scope, dict, base);
-    let to_unicode = to_unicode(scope, dict);
-    let widths = Widths::read(scope, dict);
 
     let finder = match &descriptor.program {
         Some(program) if program.has_named_glyphs() => Finder::Named {
@@ -165,14 +237,26 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             .and_then(|cmap| cmap.unicode(code.into()));
         let text = match stated {
             Some(text) if is_readable(&text) => text.as_str().into(),
-            stated => best_text([
-                stated,
-                encoding.unicode(code),
-                name.and_then(glyph_name_to_unicode_lenient),
-                BaseEncoding::WinAnsi
-                    .unicode(code)
-                    .filter(|_| (0x20..0x7f).contains(&code) && (code == b' ' || stream.is_some())),
-            ]),
+            stated => {
+                let resolved = best_text([
+                    stated,
+                    encoding.unicode(code),
+                    name.and_then(glyph_name_to_unicode_lenient),
+                    BaseEncoding::WinAnsi.unicode(code).filter(|_| {
+                        name.is_none()
+                            && (0x20..0x7f).contains(&code)
+                            && (code == b' ' || stream.is_some())
+                    }),
+                ]);
+                if resolved.as_str().is_empty()
+                    && name.is_some_and(|n| n != ".notdef")
+                    && stream.is_some()
+                {
+                    "\u{FFFD}".into()
+                } else {
+                    resolved
+                }
+            }
         };
         codes.push(CharCode {
             code: code.into(),
@@ -656,5 +740,85 @@ mod tests {
             text(&font, &[0xc7, 0xe1, 0x03]),
             "\u{0627}\u{0644}\u{0644}\u{0627}"
         );
+    }
+
+    #[test]
+    fn type3_custom_non_agl_glyph_names_emit_replacement_char_instead_of_winansi() {
+        let sq = Object::Stream(stream("<< >>", b"60 0 0 0 50 50 d1 0 0 50 50 re S"));
+        let tri = Object::Stream(stream(
+            "<< >>",
+            b"60 0 0 0 50 50 d1 0 0 m 50 0 l 25 50 l b*",
+        ));
+        let (loader, [sq, tri]) = loader_with([sq, tri]);
+        let font = object(&format!(
+            "<< /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] \
+             /CharProcs << /square {sq} /triangle {tri} >> \
+             /Encoding << /Differences [97 /square /triangle] >> \
+             /FirstChar 97 /Widths [60 60] >>"
+        ));
+        let font = loader.font(&font).expect("Type 3 font");
+        // Bytes 97 ('a' -> /square) and 98 ('b' -> /triangle) must emit U+FFFD, while byte 32
+        // (unmapped space) still emits " ".
+        let decoded: Vec<CharCode> = font.decode(b"ab a").collect();
+        assert_eq!(decoded[0].text.as_str(), "\u{FFFD}");
+        assert_eq!(decoded[1].text.as_str(), "\u{FFFD}");
+        assert_eq!(decoded[2].text.as_str(), " ");
+        assert!(decoded[2].is_space);
+        assert_eq!(decoded[3].text.as_str(), "\u{FFFD}");
+    }
+
+    #[test]
+    fn legacy_cjk_simple_truetype_font_decodes_raw_gbk_basefont_and_multibyte_text() {
+        // Synthetic TrueType fallback font containing U+7684 ('的'), U+76EE ('目'), U+5F55 ('录'),
+        // and ASCII space (0x20).
+        let program = truetype(
+            5,
+            &[(3, 1, &[(0x0020, 1), (0x7684, 2), (0x76ee, 3), (0x5f55, 4)])],
+        );
+        let fonts = FontLibrary::new();
+        fonts.add(Font::from_bytes(program.into(), 0).expect("a font"));
+        let loader = Loader::new(
+            File::empty(),
+            LoaderOptions {
+                fonts: Arc::new(fonts),
+                cmaps: Arc::new(NoCMaps),
+            },
+        );
+
+        // Modeled directly on XiaoBiaoSong.pdf: non-embedded /Subtype /TrueType with raw GBK
+        // /BaseFont `/#CB#CE#CC#E5` ("宋体"), /Encoding /WinAnsiEncoding, /Widths [500] for
+        // space, /MissingWidth 1000, no /ToUnicode, and 2-byte GBK content `<C4BF20>` ("目 ").
+        let songti = object(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /#CB#CE#CC#E5 \
+             /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 32 /Widths [500] \
+             /FontDescriptor << /Type /FontDescriptor /FontName /#CB#CE#CC#E5 /MissingWidth 1000 >> >>",
+        );
+        let font = loader.font(&songti).expect("legacy GBK font");
+        assert_eq!(font.name(), "宋体");
+
+        let chars: Vec<CharCode> = font.decode(&[0xC4, 0xBF, 0x20]).collect();
+        assert_eq!(chars.len(), 2);
+        assert_eq!(chars[0].text.as_str(), "目");
+        assert_eq!(chars[0].len, 2);
+        assert_eq!(chars[0].glyph, Some(GlyphId(3)));
+        assert!((chars[0].width - 1.0).abs() < 1e-6);
+        assert_eq!(chars[1].text.as_str(), " ");
+        assert_eq!(chars[1].len, 1);
+        assert!(chars[1].is_space);
+        assert!((chars[1].width - 0.5).abs() < 1e-6);
+
+        // Also verify raw GBK with _GB2312 suffix (`/#B7#C2#CB#CE_GB2312` = "仿宋_GB2312") and
+        // ASCII CJK font name (`SimSun`).
+        let fangsong = object(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /#B7#C2#CB#CE_GB2312 \
+             /Encoding /WinAnsiEncoding >>",
+        );
+        let fs_font = loader.font(&fangsong).expect("fangsong font");
+        assert_eq!(fs_font.name(), "仿宋_GB2312");
+        assert_eq!(text(&fs_font, &[0xC2, 0xBC, 0x20]), "录 ");
+
+        let simsun = object("<< /Type /Font /Subtype /TrueType /BaseFont /SimSun >>");
+        let ss_font = loader.font(&simsun).expect("SimSun font");
+        assert_eq!(text(&ss_font, &[0xC4, 0xBF]), "目");
     }
 }

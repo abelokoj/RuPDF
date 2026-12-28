@@ -168,7 +168,7 @@ pub fn open_revision(
 #[must_use]
 pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     let mut changes = Vec::new();
-    let mut classified_objects: BTreeSet<u32> = BTreeSet::new();
+    let mut classified_objects: BTreeSet<(u32, u16)> = BTreeSet::new();
     let mut flagged_pages: BTreeSet<usize> = BTreeSet::new();
     let cmp = CompareCtx::new(older, newer);
 
@@ -191,7 +191,7 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     for index in 0..old_pages.min(new_pages) {
         if let (Ok(old_page), Ok(new_page)) = (older.page(index), newer.page(index)) {
             if let Some(id) = new_page.id() {
-                classified_objects.insert(id.number);
+                classified_objects.insert((id.number, id.generation));
             }
             let unowned_widget_changed = unowned_widgets_differ(
                 &cmp,
@@ -246,14 +246,14 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     for (key, new_field) in &new_fields {
         let name = &new_field.name;
         if let Some(id) = new_field.id {
-            classified_objects.insert(id.number);
+            classified_objects.insert((id.number, id.generation));
         }
         if let Some(v_ref) = new_field.value.as_reference() {
-            classified_objects.insert(v_ref.number);
+            classified_objects.insert((v_ref.number, v_ref.generation));
         }
         for (widget_id, _) in &new_field.widgets {
             if let Some(id) = widget_id {
-                classified_objects.insert(id.number);
+                classified_objects.insert((id.number, id.generation));
             }
         }
 
@@ -390,9 +390,14 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                         field: name.clone(),
                     });
                 }
-                if name_changed || geom_or_flags_changed || (!val_changed && ap_or_as_changed) {
-                    // Unauthorized visual tampering: widget /Rect, /F, /MK, /BS, /A, /AA changed,
-                    // field /T renamed, or /AP / /AS changed without a field value update.
+                if name_changed
+                    || geom_or_flags_changed
+                    || meta_changed
+                    || (!val_changed && ap_or_as_changed)
+                {
+                    // Unauthorized visual or field-definition tampering: widget /Rect, /F, /MK,
+                    // /BS, /A, /AA changed, field /T renamed, field metadata (/FT, /Ff, /DA, /Opt,
+                    // /DV, /RV, etc.) altered, or /AP / /AS changed without a field value update.
                     flag_field_pages(
                         Some(of),
                         Some(new_field),
@@ -432,7 +437,7 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     let old_root = older.root();
     let new_root = newer.root();
     if let Some(id) = newer.trailer().get("Root").and_then(Object::as_reference) {
-        classified_objects.insert(id.number);
+        classified_objects.insert((id.number, id.generation));
     }
     let old_dss = older.get(&old_root, "DSS");
     let new_dss = newer.get(&new_root, "DSS");
@@ -453,10 +458,10 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
     if info_differs || xmp_differs {
         changes.push(RevisionChange::MetadataChanged);
         if let Some(id) = newer.trailer().get("Info").and_then(Object::as_reference) {
-            classified_objects.insert(id.number);
+            classified_objects.insert((id.number, id.generation));
         }
         if let Some(id) = new_root.get("Metadata").and_then(Object::as_reference) {
-            classified_objects.insert(id.number);
+            classified_objects.insert((id.number, id.generation));
         }
     }
 
@@ -470,7 +475,28 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         &mut classified_objects,
         &mut changes,
     );
-    collect_referenced_objects(newer, new_root.get("Perms"), &mut classified_objects, 0);
+
+    // Explicitly diff /Root /Perms instead of silencing arbitrary /Perms-reachable objects.
+    match cmp.compare(
+        old_root.get("Perms").unwrap_or(&Object::Null),
+        new_root.get("Perms").unwrap_or(&Object::Null),
+    ) {
+        CompareOutcome::Equal => {
+            if let Some(id) = new_root.get("Perms").and_then(Object::as_reference) {
+                classified_objects.insert((id.number, id.generation));
+            }
+        }
+        CompareOutcome::Different => {
+            changes.push(RevisionChange::CatalogEntryChanged {
+                key: "Perms".into(),
+            });
+        }
+        CompareOutcome::BudgetExceeded => {
+            changes.push(RevisionChange::CatalogEntryChanged {
+                key: "Perms (comparison limit exceeded)".into(),
+            });
+        }
+    }
 
     let known_catalog_keys = ["DSS", "Metadata", "AcroForm", "Perms", "Pages"];
     let mut catalog_keys: BTreeSet<String> = old_root
@@ -498,27 +524,45 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         }
     }
 
-    // 4. Raw object-level diff for completeness.
-    let mut all_ids: BTreeSet<u32> = older
+    // 4. Raw object-level diff comparing (number, generation) across xref tables.
+    let old_gens: BTreeMap<u32, u16> = older
         .object_ids()
         .into_iter()
-        .chain(newer.object_ids())
-        .map(|id| id.number)
+        .map(|id| (id.number, id.generation))
         .collect();
+    let new_gens: BTreeMap<u32, u16> = newer
+        .object_ids()
+        .into_iter()
+        .map(|id| (id.number, id.generation))
+        .collect();
+    let mut all_numbers: BTreeSet<u32> = old_gens.keys().chain(new_gens.keys()).copied().collect();
     // Skip XRef and ObjStm infrastructure objects when comparing semantics.
-    all_ids.retain(|&num| {
-        let obj = newer.object(ObjRef::new(num, 0));
-        !obj.as_dict()
+    all_numbers.retain(|&num| {
+        let probe = if let Some(&g) = new_gens.get(&num) {
+            newer.object(ObjRef::new(num, g))
+        } else if let Some(&g) = old_gens.get(&num) {
+            older.object(ObjRef::new(num, g))
+        } else {
+            Object::Null
+        };
+        !probe
+            .as_dict()
             .is_some_and(|dict| dict.is_type("XRef") || dict.is_type("ObjStm"))
     });
     let mut changed_objects = Vec::new();
-    for number in all_ids {
-        let id = ObjRef::new(number, 0);
-        let a = older.object(id);
-        let b = newer.object(id);
-        if !objects_equal(older, &a, newer, &b) {
+    for number in all_numbers {
+        let old_gen = old_gens.get(&number).copied();
+        let new_gen = new_gens.get(&number).copied();
+        let a = old_gen.map_or(Object::Null, |g| older.object(ObjRef::new(number, g)));
+        let b = new_gen.map_or(Object::Null, |g| newer.object(ObjRef::new(number, g)));
+        let gen_changed = old_gen != new_gen;
+        if gen_changed || !objects_equal(older, &a, newer, &b) {
             changed_objects.push(number);
-            if !classified_objects.contains(&number) {
+            let is_classified =
+                !gen_changed && new_gen.is_some_and(|g| classified_objects.contains(&(number, g)));
+            let is_newly_classified_added = old_gen.is_none()
+                && new_gen.is_some_and(|g| classified_objects.contains(&(number, g)));
+            if !is_classified && !is_newly_classified_added {
                 // Only report OtherObjectChanged if not already covered by a page/field/DSS/etc.
                 let is_page_tree = b.as_dict().is_some_and(|dict| dict.is_type("Pages"));
                 if !is_page_tree {
@@ -1059,7 +1103,7 @@ fn rect_overlaps_existing_content_or_widgets(
     false
 }
 
-fn classify_non_widget_annotations(file: &File, page: &Page, seen: &mut BTreeSet<u32>) {
+fn classify_non_widget_annotations(file: &File, page: &Page, seen: &mut BTreeSet<(u32, u16)>) {
     for item in read::array(file, page.dict(), "Annots") {
         let Some(dict) = file.resolve(&item).as_dict().cloned() else {
             continue;
@@ -1068,11 +1112,11 @@ fn classify_non_widget_annotations(file: &File, page: &Page, seen: &mut BTreeSet
             continue;
         }
         if let Some(id) = item.as_reference() {
-            seen.insert(id.number);
+            seen.insert((id.number, id.generation));
         }
         collect_referenced_objects(file, dict.get("AP"), seen, 0);
         if let Some(popup_id) = dict.get("Popup").and_then(Object::as_reference) {
-            seen.insert(popup_id.number);
+            seen.insert((popup_id.number, popup_id.generation));
         }
     }
 }
@@ -1236,7 +1280,7 @@ fn field_non_value_entries_differ(
     false
 }
 
-fn classify_field_appearances(file: &File, field: &Field, seen: &mut BTreeSet<u32>) {
+fn classify_field_appearances(file: &File, field: &Field, seen: &mut BTreeSet<(u32, u16)>) {
     collect_referenced_objects(file, field.dict.get("AP"), seen, 0);
     for (_, w) in &field.widgets {
         collect_referenced_objects(file, w.get("AP"), seen, 0);
@@ -1287,13 +1331,13 @@ fn classify_acroform(
     old_root: &Dict,
     new_root: &Dict,
     allow_dr_growth: bool,
-    classified: &mut BTreeSet<u32>,
+    classified: &mut BTreeSet<(u32, u16)>,
     changes: &mut Vec<RevisionChange>,
 ) {
     let older = cmp.older;
     let newer = cmp.newer;
     if let Some(id) = new_root.get("AcroForm").and_then(Object::as_reference) {
-        classified.insert(id.number);
+        classified.insert((id.number, id.generation));
     }
     let old_acro = older
         .get(old_root, "AcroForm")
@@ -1346,10 +1390,10 @@ fn classify_acroform(
                 continue;
             }
             if let Some(id) = obj.as_reference() {
-                if !visited.insert(id.number) {
+                if !visited.insert((id.number, id.generation)) {
                     continue;
                 }
-                classified.insert(id.number);
+                classified.insert((id.number, id.generation));
             }
             if let Object::Dict(dict) = newer.resolve(&obj)
                 && let Object::Array(kids) = newer.get(&dict, "Kids")
@@ -1442,7 +1486,7 @@ impl<'a> CompareCtx<'a> {
     /// sibling chains do not increase recursion depth, and hitting the traversal cap fails closed
     /// with [`CompareOutcome::BudgetExceeded`].
     fn compare(&self, a: &Object, b: &Object) -> CompareOutcome {
-        let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut seen: BTreeSet<((u32, u16), (u32, u16))> = BTreeSet::new();
         let mut budget = MAX_COMPARE_PAIRS;
         let mut stack: Vec<(Object, Object, usize)> = vec![(a.clone(), b.clone(), 0)];
 
@@ -1461,7 +1505,7 @@ impl<'a> CompareCtx<'a> {
                     }
                     return CompareOutcome::Different;
                 }
-                if !seen.insert((ia.number, ib.number)) {
+                if !seen.insert(((ia.number, ia.generation), (ib.number, ib.generation))) {
                     continue;
                 }
                 let oa = self.older.object(*ia);
@@ -1583,7 +1627,7 @@ fn objects_equal(older: &File, a: &Object, newer: &File, b: &Object) -> bool {
 fn collect_referenced_objects(
     file: &File,
     object: Option<&Object>,
-    seen: &mut BTreeSet<u32>,
+    seen: &mut BTreeSet<(u32, u16)>,
     depth: usize,
 ) {
     const MAX_DEPTH: usize = 16;
@@ -1595,7 +1639,7 @@ fn collect_referenced_objects(
     };
     match object {
         Object::Reference(id) => {
-            if seen.insert(id.number) {
+            if seen.insert((id.number, id.generation)) {
                 let resolved = file.object(*id);
                 collect_referenced_objects(file, Some(&resolved), seen, depth + 1);
             }
@@ -1968,6 +2012,104 @@ mod tests {
                     field: "Sig2".into()
                 }),
             "expected SignatureAdded, got: {diff_outlines:?}"
+        );
+    }
+
+    #[test]
+    fn detects_perms_tampering_form_metadata_tampering_and_nonzero_generation_changes() {
+        use crate::protect::testing::{open_text, page_file_with};
+
+        let inc_save = |file: &File| -> File {
+            let bytes = write(
+                file,
+                &WriteOptions {
+                    mode: WriteMode::Incremental,
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("incremental write");
+            File::open(Arc::from(bytes), &OpenOptions::default()).expect("reopens")
+        };
+
+        // 1. /Root /Perms addition + smuggled modified object under /Perms must NOT be silenced.
+        let base = page_file_with(
+            "/AcroForm<</Fields[5 0 R]>>",
+            "/Annots[5 0 R]",
+            "BT ET",
+            "5 0 obj<</Type/Annot/Subtype/Widget/FT/Tx/T(note)/Ff 1/V(locked)/Rect[10 10 90 30]>>endobj \
+             6 0 obj<</Payload(clean)>>endobj",
+        );
+        let v1_bytes = write(&base, &WriteOptions::default()).expect("v1");
+        let v1 = File::open(Arc::from(v1_bytes), &OpenOptions::default()).expect("opens v1");
+
+        let mut perms_tamper = Edit::new(&v1);
+        perms_tamper
+            .update_dict(ObjRef::new(6, 0), |d| {
+                d.set("Payload", PdfString::from_text("smuggled"));
+            })
+            .expect("mutates obj 6");
+        perms_tamper.update_root(|r| {
+            let mut perms = Dict::new();
+            perms.set("Smuggled", ObjRef::new(6, 0));
+            r.set("Perms", perms);
+        });
+        let v2_perms = inc_save(&perms_tamper.commit());
+        let diff_perms = diff_revisions(&v1, &v2_perms);
+        assert!(
+            diff_perms
+                .changes
+                .contains(&RevisionChange::CatalogEntryChanged {
+                    key: "Perms".into()
+                }),
+            "expected CatalogEntryChanged(Perms), got {diff_perms:?}"
+        );
+        assert!(
+            diff_perms
+                .changes
+                .contains(&RevisionChange::OtherObjectChanged { number: 6 }),
+            "smuggled object under /Perms must still emit OtherObjectChanged: {diff_perms:?}"
+        );
+
+        // 2. Clearing ReadOnly /Ff (form metadata tampering) must emit PageContentChanged.
+        let mut meta_tamper = Edit::new(&v1);
+        meta_tamper
+            .update_dict(ObjRef::new(5, 0), |d| {
+                d.set("Ff", 0);
+                d.set("V", PdfString::from_text("unlocked"));
+            })
+            .expect("clears Ff");
+        let v2_meta = inc_save(&meta_tamper.commit());
+        let diff_meta = diff_revisions(&v1, &v2_meta);
+        assert!(
+            diff_meta
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 }),
+            "clearing /Ff must flag PageContentChanged: {diff_meta:?}"
+        );
+
+        // 3. Object with non-zero generation modified in later revision is detected.
+        let gen_v1 = open_text(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R>>endobj \
+             5 2 obj<</Secret(old)>>endobj",
+        );
+        let gen_v2 = open_text(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R>>endobj \
+             5 2 obj<</Secret(new)>>endobj",
+        );
+        let diff_gen = diff_revisions(&gen_v1, &gen_v2);
+        assert!(
+            diff_gen.changed_objects.contains(&5),
+            "expected generation-2 object 5 in changed_objects: {diff_gen:?}"
+        );
+        assert!(
+            diff_gen
+                .changes
+                .contains(&RevisionChange::OtherObjectChanged { number: 5 }),
+            "expected OtherObjectChanged(5) for generation-2 object: {diff_gen:?}"
         );
     }
 }

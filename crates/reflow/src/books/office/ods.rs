@@ -261,7 +261,10 @@ fn render_ods_sheet(
             truncated_rows = truncated_rows.saturating_add(repeat - avail_rows);
         }
         let effective_repeat = repeat.min(MAX_REPEATS).min(avail_rows);
-        let row_cols = parsed.len();
+        let row_cols: usize = parsed
+            .iter()
+            .map(|c| if c.covered { 1 } else { c.colspan })
+            .sum();
         max_cols = max_cols.max(row_cols);
 
         let per_row = row_cols.max(1);
@@ -418,17 +421,31 @@ fn parse_ods_row(
     styles: &OdfStyles,
     col_hidden: &[bool],
 ) -> (Vec<RenderedCell>, bool) {
+    struct DeferredSpan {
+        html: String,
+        style_attr: String,
+        rowspan: usize,
+        is_empty: bool,
+    }
+
     let mut cells: Vec<RenderedCell> = Vec::new();
+    let mut visible_cols = 0_usize;
     let mut raw_col = 0_usize;
     let mut last_non_empty = 0_usize;
     let mut cols_truncated = false;
+    // Remaining `table:covered-table-cell` elements belonging to the current row's active
+    // horizontal `colspan` anchor, together with the emitted cell index (or deferred anchor data
+    // when the anchor's own column was hidden).
+    let mut hspan_remaining = 0_usize;
+    let mut hspan_owner: Option<usize> = None;
+    let mut hspan_deferred: Option<DeferredSpan> = None;
 
     for node in row.elements() {
         let is_covered = node.matches("covered-table-cell");
         if !is_covered && !node.matches("table-cell") {
             continue;
         }
-        if cells.len() >= MAX_COLS {
+        if visible_cols >= MAX_COLS && !(is_covered && hspan_remaining > 0) {
             if !is_covered && !node.text().trim().is_empty() {
                 cols_truncated = true;
             }
@@ -439,9 +456,47 @@ fn parse_ods_row(
             .unwrap_or(1);
 
         if is_covered {
-            let capped = repeat.min(MAX_COLS.saturating_sub(cells.len()));
+            let max_hidden_ahead = col_hidden.len().saturating_sub(raw_col);
+            let cap = MAX_COLS
+                .saturating_sub(visible_cols)
+                .saturating_add(hspan_remaining)
+                .saturating_add(max_hidden_ahead);
+            let capped = repeat.min(cap);
             for _ in 0..capped {
-                if !col_hidden.get(raw_col).copied().unwrap_or(false) {
+                let hidden = col_hidden.get(raw_col).copied().unwrap_or(false);
+                raw_col += 1;
+                if hspan_remaining > 0 {
+                    hspan_remaining -= 1;
+                    if !hidden && visible_cols < MAX_COLS {
+                        if let Some(owner_idx) = hspan_owner {
+                            cells[owner_idx].colspan += 1;
+                            visible_cols += 1;
+                        } else if let Some(deferred) = hspan_deferred.take() {
+                            let is_empty = deferred.is_empty;
+                            let has_style = !deferred.style_attr.is_empty();
+                            cells.push(RenderedCell {
+                                covered: false,
+                                html: deferred.html,
+                                style_attr: deferred.style_attr,
+                                colspan: 1,
+                                rowspan: deferred.rowspan,
+                            });
+                            let owner_idx = cells.len() - 1;
+                            hspan_owner = Some(owner_idx);
+                            visible_cols += 1;
+                            if !is_empty || has_style {
+                                last_non_empty = cells.len();
+                            }
+                        }
+                    }
+                    if hspan_remaining == 0 {
+                        hspan_owner = None;
+                        hspan_deferred = None;
+                    }
+                } else if !hidden {
+                    if visible_cols >= MAX_COLS {
+                        break;
+                    }
                     cells.push(RenderedCell {
                         covered: true,
                         html: String::new(),
@@ -449,12 +504,17 @@ fn parse_ods_row(
                         colspan: 1,
                         rowspan: 1,
                     });
+                    visible_cols += 1;
                     last_non_empty = cells.len();
                 }
-                raw_col += 1;
             }
             continue;
         }
+
+        // Any new `table:table-cell` ends an unfinished horizontal span.
+        hspan_remaining = 0;
+        hspan_owner = None;
+        hspan_deferred = None;
 
         let style_name = attr_local(node, "style-name");
         let (cell_html, is_number) = render_ods_cell_content(node, package, styles, style_name);
@@ -468,14 +528,17 @@ fn parse_ods_row(
             .clamp(1, MAX_ROWS);
         let is_empty = cell_html.is_empty() && colspan == 1 && rowspan == 1;
 
-        let avail = MAX_COLS.saturating_sub(cells.len());
+        let avail = MAX_COLS.saturating_sub(visible_cols);
         if !is_empty && repeat > avail {
             cols_truncated = true;
         }
+        let max_hidden_ahead = col_hidden.len().saturating_sub(raw_col);
         let capped = if is_empty {
-            repeat.min(avail)
+            repeat.min(avail.saturating_add(max_hidden_ahead))
         } else {
-            repeat.min(MAX_REPEATS).min(avail)
+            repeat
+                .min(MAX_REPEATS)
+                .min(avail.saturating_add(max_hidden_ahead))
         };
 
         let mut css = styles.resolve_css("table-cell", style_name, StylePart::Cell);
@@ -484,24 +547,41 @@ fn parse_ods_row(
         }
         let style_attr = css.attribute();
 
-        for _ in 0..capped {
-            if cells.len() >= MAX_COLS {
+        for rep_i in 0..capped {
+            if visible_cols >= MAX_COLS {
                 break;
             }
             let hidden = col_hidden.get(raw_col).copied().unwrap_or(false);
-            raw_col += colspan;
+            raw_col += 1;
+            let is_last_rep = rep_i + 1 == capped;
             if hidden {
+                if is_last_rep && colspan > 1 {
+                    hspan_remaining = colspan - 1;
+                    hspan_owner = None;
+                    hspan_deferred = Some(DeferredSpan {
+                        html: cell_html.clone(),
+                        style_attr: style_attr.clone(),
+                        rowspan,
+                        is_empty,
+                    });
+                }
                 continue;
             }
             cells.push(RenderedCell {
                 covered: false,
                 html: cell_html.clone(),
                 style_attr: style_attr.clone(),
-                colspan,
+                colspan: 1,
                 rowspan,
             });
+            visible_cols += 1;
             if !is_empty || !style_attr.is_empty() {
                 last_non_empty = cells.len();
+            }
+            if is_last_rep && colspan > 1 {
+                hspan_remaining = colspan - 1;
+                hspan_owner = Some(cells.len() - 1);
+                hspan_deferred = None;
             }
         }
     }
@@ -613,11 +693,9 @@ fn default_cell_value_string(val_type: &str, cell: Node<'_>) -> Option<String> {
                 if (pct - pct.round()).abs() < 1e-6 {
                     format!("{:.0}%", pct.round())
                 } else {
-                    format!("{pct:.2}%")
-                        .trim_end_matches('0')
-                        .trim_end_matches('.')
-                        .to_owned()
-                        + "%"
+                    let formatted = format!("{pct:.2}");
+                    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+                    format!("{trimmed}%")
                 }
             }),
         "date" => attr_local(cell, "date-value").map(str::to_owned),
@@ -1071,5 +1149,60 @@ mod tests {
         }
         assert!(text.contains("1,234 k"), "scaled 1234000 failed: {text}");
         assert!(text.contains("1,235 k"), "scaled 1234567 failed: {text}");
+    }
+
+    #[test]
+    fn ods_colspan_covered_cells_and_non_integer_percentage_format() {
+        let content = br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:body><office:spreadsheet>
+              <table:table table:name="Spans">
+                <table:table-column/>
+                <table:table-column table:visibility="collapse"/>
+                <table:table-column/>
+                <table:table-column/>
+                <table:table-row>
+                  <table:table-cell office:value-type="string" table:number-columns-spanned="3"><text:p>Wide</text:p></table:table-cell>
+                  <table:covered-table-cell table:number-columns-repeated="2"/>
+                  <table:table-cell office:value-type="percentage" office:value="0.125"/>
+                </table:table-row>
+                <table:table-row>
+                  <table:table-cell office:value-type="string"><text:p>A</text:p></table:table-cell>
+                  <table:table-cell office:value-type="string"><text:p>HiddenCol</text:p></table:table-cell>
+                  <table:table-cell office:value-type="string"><text:p>B</text:p></table:table-cell>
+                  <table:table-cell office:value-type="string"><text:p>C</text:p></table:table-cell>
+                </table:table-row>
+              </table:table>
+            </office:spreadsheet></office:body>
+        </office:document-content>"#;
+        let file = zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.spreadsheet",
+            ),
+            ("content.xml", content),
+        ]);
+        let package = Package::open(file, &test_options()).expect("opens package");
+        let doc_xml = package.xml("content.xml").expect("content.xml");
+        let table = doc_xml
+            .root()
+            .and_then(|r| r.child("body"))
+            .and_then(|b| b.child("spreadsheet"))
+            .and_then(|s| s.child("table"))
+            .expect("table");
+        let styles = OdfStyles::default();
+        let (html, col_count) = render_ods_sheet(table, "Spans", &package, &styles, false);
+        assert_eq!(col_count, 3, "expected 3 visible columns, html={html}");
+        assert!(
+            html.contains("<td colspan=\"2\">Wide</td>"),
+            "hidden middle col should shrink colspan 3->2: {html}"
+        );
+        assert!(html.contains(">12.5%</td>"), "single percent sign: {html}");
+        assert!(!html.contains("%%"), "must not emit double percent: {html}");
+        assert!(
+            !html.contains("HiddenCol"),
+            "hidden column must stay hidden: {html}"
+        );
     }
 }

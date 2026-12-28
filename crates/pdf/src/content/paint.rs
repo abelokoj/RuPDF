@@ -107,8 +107,10 @@ impl Shape {
 /// Which colors a glyph description has used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) struct GlyphColors {
-    /// The color of the text.
-    pub(super) inherited: bool,
+    /// The fill color of the text.
+    pub(super) inherited_fill: bool,
+    /// The stroke color or style of the text.
+    pub(super) inherited_stroke: bool,
     /// Colors that the description sets itself.
     pub(super) own: bool,
 }
@@ -264,7 +266,10 @@ impl Interpreter<'_> {
         let color = self.state().color(target).clone();
         let params = self.state().color_params(target);
         if color.is_inherited {
-            self.glyph_colors.inherited = true;
+            match target {
+                PaintTarget::Fill => self.glyph_colors.inherited_fill = true,
+                PaintTarget::Stroke => self.glyph_colors.inherited_stroke = true,
+            }
         } else {
             self.glyph_colors.own = true;
         }

@@ -640,3 +640,168 @@ test("PDFDocument encrypted save, unknown-option rejection, rearrangePages, hone
   assert.equal(ocrTemplateCalled, true);
   tpl.destroy();
 });
+
+test("Device wrappers destroy idempotently without double-freeing owners", async () => {
+  let drawFrees = 0;
+  let dlFrees = 0;
+  let bboxFrees = 0;
+  const makeDev = () => ({
+    close() {},
+    free() {},
+  });
+
+  const mockModule = {
+    DrawDevice: class {
+      asDevice() { return makeDev(); }
+      free() { drawFrees++; }
+    },
+    DisplayListDevice: class {
+      asDevice() { return makeDev(); }
+      finish() { return { free() {} }; }
+      free() { dlFrees++; }
+    },
+    BBoxDevice: class {
+      asDevice() { return makeDev(); }
+      getRect() { return new Float32Array([0, 0, 10, 10]); }
+      free() { bboxFrees++; }
+    },
+  } as unknown as WasmBindingsModule;
+  await rupdf.initRuPdf(mockModule);
+
+  const fakePix = rupdf.Pixmap._fromRaw({ free() {} } as unknown as rupdf.RawPixmap);
+  const drawDev = new rupdf.DrawDevice(fakePix);
+  drawDev.destroy();
+  drawDev.destroy();
+  drawDev[Symbol.dispose]();
+  assert.equal(drawFrees, 1);
+
+  const dlDev = new rupdf.DisplayListDevice();
+  dlDev.destroy();
+  dlDev.destroy();
+  dlDev[Symbol.dispose]();
+  assert.equal(dlFrees, 1);
+
+  const bboxDev = new rupdf.BBoxDevice();
+  bboxDev.destroy();
+  bboxDev.destroy();
+  bboxDev[Symbol.dispose]();
+  assert.equal(bboxFrees, 1);
+  fakePix.destroy();
+});
+
+test("PDFDocument and PDFPage map TRY_LATER errors to TryLaterError", () => {
+  const tryLaterErr = () => {
+    throw new Error("TRY_LATER:1024:4096: bytes 1024..4096 required");
+  };
+  const pdf = rupdf.PDFDocument._fromRaw({
+    free() {},
+    countPages: tryLaterErr,
+    loadPage: tryLaterErr,
+  } as unknown as rupdf.RawPDFDocument);
+
+  assert.throws(() => pdf.countPages(), (err: unknown) => err instanceof TryLaterError && err.start === 1024 && err.end === 4096);
+  assert.throws(() => pdf.loadPage(0), (err: unknown) => err instanceof TryLaterError && err.start === 1024 && err.end === 4096);
+  pdf.destroy();
+
+  const page = rupdf.PDFPage._fromRaw({
+    free() {},
+    toPixmap: tryLaterErr,
+    toDisplayList: tryLaterErr,
+    toStructuredText: tryLaterErr,
+    run: tryLaterErr,
+  } as unknown as rupdf.RawPDFPage);
+
+  const fakeCs = rupdf.ColorSpace._fromRaw({ free() {} } as unknown as rupdf.RawColorSpace);
+  const fakeDev = new rupdf.Device({ close() {}, free() {} } as unknown as rupdf.RawDevice);
+  assert.throws(() => page.toPixmap(Matrix.identity(), fakeCs), (err: unknown) => err instanceof TryLaterError);
+  assert.throws(() => page.toDisplayList(), (err: unknown) => err instanceof TryLaterError);
+  assert.throws(() => page.toStructuredText(), (err: unknown) => err instanceof TryLaterError);
+  assert.throws(() => page.run(fakeDev), (err: unknown) => err instanceof TryLaterError);
+  fakeDev.destroy();
+  fakeCs.destroy();
+  page.destroy();
+});
+
+test("RenderPool rejects init/searchAll errors, forwards WASM URLs, and serializes closeDocument", async () => {
+  const seenInitUrls: Array<{ mod?: string; bin?: string }> = [];
+  const order: string[] = [];
+
+  class ScriptedWorker implements WorkerLike {
+    public onmessage: ((ev: { data: WorkerResponse }) => void) | null = null;
+    public onerror: ((ev: { message?: string }) => void) | null = null;
+    public failInit = false;
+    public failSearch = false;
+
+    public postMessage(msg: WorkerRequest): void {
+      const reply = (resp: WorkerResponse, delayMs = 0) => {
+        setTimeout(() => this.onmessage?.({ data: resp }), delayMs);
+      };
+      if (msg.type === "init") {
+        seenInitUrls.push({ mod: msg.wasmModuleUrl, bin: msg.wasmBinaryUrl });
+        reply(this.failInit ? { id: msg.id, ok: false, error: "init failed" } : { id: msg.id, ok: true, type: "init" });
+      } else if (msg.type === "open") {
+        reply({ id: msg.id, ok: true, type: "open", pageCount: 2, isPdf: true });
+      } else if (msg.type === "renderPage") {
+        order.push("render:start");
+        setTimeout(() => {
+          order.push("render:end");
+          this.onmessage?.({
+            id: msg.id,
+            ok: true,
+            type: "renderPage",
+            pageIndex: msg.pageIndex,
+            width: 1,
+            height: 1,
+            rgba: new Uint8Array(4).buffer,
+          });
+        }, 25);
+      } else if (msg.type === "searchPage") {
+        reply(
+          this.failSearch
+            ? { id: msg.id, ok: false, error: "search boom" }
+            : { id: msg.id, ok: true, type: "searchPage", pageIndex: msg.pageIndex, quads: [] },
+        );
+      } else if (msg.type === "closeDoc") {
+        order.push("closeDoc");
+        reply({ id: msg.id, ok: true, type: "closeDoc" });
+      }
+    }
+
+    public terminate(): void {}
+  }
+
+  // 1. Failing init rejects instead of silently succeeding.
+  const failingWorker = new ScriptedWorker();
+  failingWorker.failInit = true;
+  const badPool = new RenderPool({
+    concurrency: 1,
+    createWorker: () => failingWorker,
+    wasmModuleUrl: "/custom/rupdf_wasm.js",
+    wasmBinaryUrl: "/custom/rupdf_wasm_bg.wasm",
+  });
+  await assert.rejects(() => badPool.init(), /init failed/);
+  assert.deepEqual(seenInitUrls[0], {
+    mod: "/custom/rupdf_wasm.js",
+    bin: "/custom/rupdf_wasm_bg.wasm",
+  });
+  badPool.destroy();
+
+  // 2. Failing searchAll rejects instead of returning partial results, and closeDocument waits for active render.
+  const worker = new ScriptedWorker();
+  const pool = new RenderPool({
+    concurrency: 1,
+    createWorker: () => worker,
+    wasmModuleUrl: "/assets/rupdf.js",
+    wasmBinaryUrl: "/assets/rupdf.wasm",
+  });
+  await pool.init();
+  const opened = await pool.openDocument(new Uint8Array([37, 80, 68, 70]));
+  worker.failSearch = true;
+  await assert.rejects(() => pool.searchAll(opened.docId, "needle"), /search boom/);
+
+  const renderPromise = pool.renderPage(opened.docId, { pageIndex: 0 });
+  const closePromise = pool.closeDocument(opened.docId);
+  await Promise.all([renderPromise, closePromise]);
+  assert.deepEqual(order, ["render:start", "render:end", "closeDoc"]);
+  pool.destroy();
+});

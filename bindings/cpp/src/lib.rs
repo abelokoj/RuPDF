@@ -583,10 +583,12 @@ pub unsafe extern "C" fn rupdf_string_free(ptr: *mut c_char) {
     if ptr.is_null() {
         return;
     }
-    // SAFETY: `ptr` was allocated via `CString::into_raw` by this library.
-    unsafe {
-        let _ = CString::from_raw(ptr);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `ptr` was allocated via `CString::into_raw` by this library.
+        unsafe {
+            let _ = CString::from_raw(ptr);
+        }
+    }));
 }
 
 /// Frees a byte buffer previously returned by a `rupdf_*` API via `(out_data, out_len)`.
@@ -602,11 +604,13 @@ pub unsafe extern "C" fn rupdf_bytes_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    // SAFETY: `(ptr, len)` was allocated via `into_boxed_slice` + `Box::into_raw` in `bytes_into_raw`.
-    unsafe {
-        let slice = ptr::slice_from_raw_parts_mut(ptr, len);
-        let _ = Box::from_raw(slice);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `(ptr, len)` was allocated via `into_boxed_slice` + `Box::into_raw` in `bytes_into_raw`.
+        unsafe {
+            let slice = ptr::slice_from_raw_parts_mut(ptr, len);
+            let _ = Box::from_raw(slice);
+        }
+    }));
 }
 
 /// Allocates an exact-sized byte slice owned by the caller until [`rupdf_bytes_free`].

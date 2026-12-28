@@ -16,6 +16,7 @@ use rupdf_barcode::{
 use rupdf_color::ColorSpace;
 use rupdf_core::{CancelToken, IntRect, Limits, Matrix, Rect};
 use rupdf_display::{FillRule, LineCap, LineJoin, OutlineItem, ReplayOptions};
+use rupdf_font::encoding::BaseEncoding;
 use rupdf_font::{FontFormat, FontLibrary, WritingMode};
 use rupdf_ocr::{
     DEFAULT_DETECTION_MODEL_FILE, DEFAULT_RECOGNITION_MODEL_FILE, LanguageSpec, OcrEngine,
@@ -274,7 +275,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSaveToBytes<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Undo/redo & change-tracking operations (`0`=canUndo, `1`=canRedo, `2`=undo, `3`=redo, `4`=hasUnsavedChanges, `5`=canSaveIncrementally).
+/// Undo/redo & change-tracking operations (`0`=`canUndo`, `1`=`canRedo`, `2`=undo, `3`=redo, `4`=`hasUnsavedChanges`, `5`=`canSaveIncrementally`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfHistoryOp<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -396,7 +397,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfApplyRedactions<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Runs a content processor on all PDF pages (`0`=sanitize, `1`=outlineText, `2`=recolorGray, `3`=recolorRgb, `4`=recolorCmyk).
+/// Runs a content processor on all PDF pages (`0`=sanitize, `1`=`outlineText`, `2`=`recolorGray`, `3`=`recolorRgb`, `4`=`recolorCmyk`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfProcessContents<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -726,6 +727,26 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectKind<'local>(
                 PdfObject::Reference(_) => 9,
             };
             Ok(code)
+        })
+        .resolve::<ThrowRuPdfException>()
+}
+
+/// Returns a `PDFObject` as a 64-bit signed integer without `f64` precision loss.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_rupdf_NativeBridge_pdfObjectAsLong<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> BindingResult<jlong> {
+            let obj = resolve_pdf_object(handle)?;
+            let value = match obj {
+                PdfObject::Int(i) => i,
+                PdfObject::Real(r) => r.value().round() as i64,
+                _ => 0,
+            };
+            Ok(value)
         })
         .resolve::<ThrowRuPdfException>()
 }
@@ -1404,16 +1425,17 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfWidgetSetValue<'local>(
     unowned_env
         .with_env(|env| -> BindingResult<()> {
             let val = read_string(env, &value, "value")?;
-            let info = global_handles()
-                .pdf_annotation(annot_handle)?
-                .lock()
-                .expect("annotation lock poisoned")
-                .clone();
+            let handle_arc = global_handles().pdf_annotation(annot_handle)?;
+            let info = handle_arc.lock().expect("annotation lock poisoned").clone();
             let file = pdf_file_of(info.doc_handle)?;
             let mut edit = Edit::new(&file);
             let id = match info.obj_ref {
                 Some(id) => id,
-                None => make_editable(&mut edit, info.page_index, info.annot_index)?,
+                None => {
+                    let created = make_editable(&mut edit, info.page_index, info.annot_index)?;
+                    handle_arc.lock().expect("annotation lock poisoned").obj_ref = Some(created);
+                    created
+                }
             };
             let mut looks = Appearances::new(LoaderOptions::default());
             FormEdit::new(&mut edit).set_value(
@@ -1437,16 +1459,17 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfWidgetToggle<'local>(
 ) -> jboolean {
     unowned_env
         .with_env(|_env| -> BindingResult<jboolean> {
-            let info = global_handles()
-                .pdf_annotation(annot_handle)?
-                .lock()
-                .expect("annotation lock poisoned")
-                .clone();
+            let handle_arc = global_handles().pdf_annotation(annot_handle)?;
+            let info = handle_arc.lock().expect("annotation lock poisoned").clone();
             let file = pdf_file_of(info.doc_handle)?;
             let mut edit = Edit::new(&file);
             let id = match info.obj_ref {
                 Some(id) => id,
-                None => make_editable(&mut edit, info.page_index, info.annot_index)?,
+                None => {
+                    let created = make_editable(&mut edit, info.page_index, info.annot_index)?;
+                    handle_arc.lock().expect("annotation lock poisoned").obj_ref = Some(created);
+                    created
+                }
             };
             let mut looks = Appearances::new(LoaderOptions::default());
             let state = FormEdit::new(&mut edit).toggle_button(
@@ -1516,7 +1539,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pkcs7SignerNameJson<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Signs a `PDFDocument` incrementally with a `PKCS7Signer` (PAdES B-B / SHA-256).
+/// Signs a `PDFDocument` incrementally with a `PKCS7Signer` (`PAdES` B-B / SHA-256).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSign<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1895,7 +1918,7 @@ impl rupdf_display::Device for BuilderDevice<'_> {
 // Barcode (all 20 1D & 2D symbologies)
 // ---------------------------------------------------------------------------
 
-/// Encodes `payload` as a barcode in `format_name` and returns a crisp sRGB `Pixmap` handle.
+/// Encodes `payload` as a barcode in `format_name` and returns a crisp `sRGB` `Pixmap` handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_barcodeEncodeToPixmap<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -2386,6 +2409,42 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddImage<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
+fn simple_font_encoding_object(enc: &str) -> PdfObject {
+    let custom_base = match enc.trim().to_ascii_lowercase().as_str() {
+        "iso-8859-7" | "greek" | "windows-1253" => Some(BaseEncoding::Iso8859_7),
+        "windows-1251" | "cyrillic" | "iso-8859-5" => Some(BaseEncoding::Windows1251),
+        _ => None,
+    };
+    if let Some(base) = custom_base {
+        let mut differences: Vec<PdfObject> = Vec::new();
+        let mut in_run = false;
+        for code in 0x80_u8..=0xFF_u8 {
+            let target = base.name(code);
+            let win = BaseEncoding::WinAnsi.name(code);
+            if target != win {
+                if let Some(glyph_name) = target {
+                    if !in_run {
+                        differences.push(PdfObject::Int(i64::from(code)));
+                        in_run = true;
+                    }
+                    differences.push(PdfObject::name(glyph_name));
+                } else {
+                    in_run = false;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        let mut dict = Dict::new();
+        dict.set("Type", PdfObject::name("Encoding"));
+        dict.set("BaseEncoding", PdfObject::name("WinAnsiEncoding"));
+        dict.set("Differences", differences);
+        PdfObject::Dict(Arc::new(dict))
+    } else {
+        PdfObject::name(enc)
+    }
+}
+
 /// Embeds a `Font` into `doc_handle` (`mode`: `0`=simple, `1`=CID Type0, `2`=CJK Type0) and returns its `PDFObject` handle.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddFont<'local>(
@@ -2420,7 +2479,8 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddFont<'local>(
                     })?;
                 if let Some(enc) = extra.as_deref().filter(|s| !s.is_empty()) {
                     let mut edit = Edit::new(&updated);
-                    edit.update_dict(fref, |d| d.set("Encoding", PdfObject::name(enc)))?;
+                    let enc_obj = simple_font_encoding_object(enc);
+                    edit.update_dict(fref, |d| d.set("Encoding", enc_obj))?;
                     updated = edit.commit();
                 }
                 let obj = updated.object(fref);
@@ -2513,7 +2573,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddFont<'local>(
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("WinAnsiEncoding");
-                fdict.set("Encoding", PdfObject::name(enc));
+                fdict.set("Encoding", simple_font_encoding_object(enc));
                 edit.add(fdict)
             } else {
                 let ordering = if mode == 2 {
@@ -2524,11 +2584,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfAddFont<'local>(
                 } else {
                     "Identity"
                 };
-                let registry = if ordering == "Identity" {
-                    "Adobe"
-                } else {
-                    "Adobe"
-                };
+                let registry = "Adobe";
                 let mut sys_info = Dict::new();
                 sys_info.set("Registry", PdfString::from_text(registry));
                 sys_info.set("Ordering", PdfString::from_text(ordering));
@@ -2623,7 +2679,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfDocFlags<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Controls journal state (`0`=enableJournal, `1`=disableJournal, `2`=beginImplicitOp, `3`=endImplicitOp).
+/// Controls journal state (`0`=`enableJournal`, `1`=`disableJournal`, `2`=`beginImplicitOp`, `3`=`endImplicitOp`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfJournalControl<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -2716,7 +2772,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfCalculate<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Applies `/Redact` annotations with custom options (`image_mode`: `0`=BlankPixels, `1`=Remove, `2`=Keep).
+/// Applies `/Redact` annotations with custom options (`image_mode`: `0`=`BlankPixels`, `1`=Remove, `2`=Keep).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfRedactWithOptions<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -3184,7 +3240,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfSetCollection<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Embeds a `ZUGFeRD` / Factur-X / `XRechnung` / Order-X XML invoice (`standard_code`: `0`=FacturX, `1`=Zugferd2, `2`=Zugferd1, `3`=XRechnung, `4`=OrderX).
+/// Embeds a `ZUGFeRD` / Factur-X / `XRechnung` / Order-X XML invoice (`standard_code`: `0`=`FacturX`, `1`=Zugferd2, `2`=Zugferd1, `3`=`XRechnung`, `4`=`OrderX`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfEmbedInvoice<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -3972,7 +4028,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageSetBox<'local>(
         .resolve::<ThrowRuPdfException>();
 }
 
-/// Creates a new form widget on `page_handle` (`kind_code`: `1`=PushButton, `2`=CheckBox, `3`=ComboBox, `4`=ListBox, `5`=RadioGroup, `6`=Signature, `7`=Text).
+/// Creates a new form widget on `page_handle` (`kind_code`: `1`=`PushButton`, `2`=`CheckBox`, `3`=`ComboBox`, `4`=`ListBox`, `5`=`RadioGroup`, `6`=Signature, `7`=Text).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_pdfPageCreateWidget<'local>(
     mut unowned_env: EnvUnowned<'local>,

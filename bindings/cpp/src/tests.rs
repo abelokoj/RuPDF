@@ -1020,3 +1020,263 @@ fn encrypted_save_unknown_options_rearrange_and_ocr_model_not_found() {
         rupdf_error_free(err);
     }
 }
+
+fn decode_test_base64(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => panic!("invalid base64 byte in test fixture: {b}"),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    out
+}
+
+const SELF_SIGNED_P12_B64: &str = "\
+MIIEPgIBAzCCA+gGCSqGSIb3DQEHAaCCA9kEggPVMIID0TCCASgGCSqGSIb3DQEHAaCCARkEggEVMIIBETCCAQ0GCyqGSIb3\
+DQEMCgECoIG9MIG6MGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBQcUrVD8SjqmvjX7/lDX4SaSxskqgICJxACASAw\
+DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEPpwnV+pG6C7JySXjLMOBwYEUKBwqoxQj4JTazfh0SbPHqmjSpG8xJMppScM\
+6lfP+LYaHasqWZZXS4rEqv1nZwgZ2dxOd55SmMzqbv1Cj+osWjlodvYqMa4BoSHKllyGCWGwMT4wGQYJKoZIhvcNAQkUMQwe\
+CgByAHUAcABkAGYwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5ODMzNzI5ODU1MDCCAqEGCSqGSIb3DQEHBqCCApIwggKOAgEA\
+MIIChwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBSdkfUW7N5qW3SEMjUqP534PUVq6gICJxAC\
+ASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEEIpqANpda77MY5Pfcx7A5ZqAggIQ+wjDVBYHQqiqH32h9peUcGTo/v6N\
+ATa7/NnnsFbfS6MDf/NMTBivnFkH7Id+0BrPQSmgcvTZVSfkftndO2KQawotJEjS35wSOH+odBJ4onnuySHEaPVwGSB0Fhcz\
+D/Yn2snVkWKTw8BqEp9UctA8I2iTBmgQLXlLBc6+WGKhNngLYBoBBl0LnPU7R0noLUhRvMQxRBePvgw3ybd5Hr/xx16MKfmU\
+ztxSW0zYJ7gglpdApWCc/zbd4bcgW9kWaUXPD6atMclvB3ywneUSGTF8CiE2Xhx7y9z7Xl5fj0oEU0rtTLmBsuokw8L8Cpw3S\
+m+sbw8H+1TWZg212ek1fhV38YJmIcUDwe0HbwCojKEuMjfd5NGkvY2Qlj9knXKxc/WPRKfUUyIElfKgGALdLgkSrluGUW/Ob\
+lfuH+YGnE6iEGCnIH+mRPhlAHOQBRwUDTq+7I8IyE1B8pNXAkXscJodsN1GESZzjUSVl9M1yJyiJUP6qpTLZbbizRB92rONv\
+NXwkCnNJB+Khegs7MhE5Gqh7T0GYa2ATTcK0yyG5mbbMpQa4efJ0REDWrUcH8Vi3CtgIqWOcHXapA2ZxRNAYmoIta5ouIgCI\
+bkhcPCoo7fwIRr9SDY1+H4nTNwH3DgSZ46dr+tAZ27slE6Y4d6L/GsPdlYR+M9N+KH66fcqK/szZpM4HGQAP3s94gpJXF12P\
+U+lME0wMTANBglghkgBZQMEAgEFAAQgpFi+m0UUdJFag66AkRtU6o4EOMFu0xD8P3vq2AhjExYEFBk1Bx7nXiHgbPsOEHwi\
+efhV8zd5AgInEA==";
+
+const SELF_SIGNED_CERT_B64: &str = "\
+MIIBjTCCATKgAwIBAgIIGkGnxvKhCKswCgYIKoZIzj0EAwIwLDEOMAwGA1UEChMFUnVQREYxGjAYBgNVBAMTEVJ1UERGIFRl\
+c3QgU2lnbmVyMCAXDTIwMDEwMTA1MDAwMFoYDzIxMTkxMjA4MDUwMDAwWjAsMQ4wDAYDVQQKEwVSdVBERjEaMBgGA1UEAxMR\
+UnVQREYgVGVzdCBTaWduZXIwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAARyU4eVuPe/UnPe49/DsrR+p0coUFjFxnKzXPYO\
+KTRG0gJlpfkhBRTu2VRK28mf7qRXb+7AeIc4cqWyK6gkezS0ozwwOjAdBgNVHQ4EFgQUZAafamrWYkEEBs906efTKSvvrDcw\
+CwYDVR0PBAQDAgKEMAwGA1UdEwQFMAMBAf8wCgYIKoZIzj0EAwIDSQAwRgIhAIw56uoXN2t2RRJ75pe4cxIQ+1uabbb0f3DJ\
+iNpgyO/bAiEA2SQFARsUdBb0gztljDc9qlsbgThvNCRPD1U0otRqN8Y=";
+
+#[test]
+fn self_merge_and_self_graft_are_sound() {
+    let mut err: *mut RupdfError = ptr::null_mut();
+    // SAFETY: `pdf` is a valid handle owned exclusively by this test.
+    unsafe {
+        let pdf = rupdf_pdf_new();
+        assert!(!pdf.is_null());
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 0, 120.0, 80.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_page_count(pdf), 1);
+
+        // Self-merge (`dst == src`) must not create aliasing `&mut`/`&` UB.
+        assert_eq!(rupdf_pdf_merge_from(pdf, pdf, &mut err), RupdfErrorCode::Ok);
+        assert_eq!(rupdf_pdf_page_count(pdf), 2);
+
+        // Self-graft (`dst == src`) must also succeed cleanly.
+        let src_pages = [0_usize, 1_usize];
+        assert_eq!(
+            rupdf_pdf_graft_pages(pdf, pdf, src_pages.as_ptr(), src_pages.len(), 1, &mut err,),
+            RupdfErrorCode::Ok
+        );
+        assert_eq!(rupdf_pdf_page_count(pdf), 4);
+        rupdf_pdf_free(pdf);
+    }
+}
+
+#[test]
+fn checked_raw_slice_rejects_unaligned_and_overflow() {
+    let mut err: *mut RupdfError = ptr::null_mut();
+    // SAFETY: intentionally passing misaligned/overflowed slice arguments to verify
+    // `raw_slice` rejects them before constructing any Rust slice.
+    unsafe {
+        let pdf = rupdf_pdf_new();
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 0, 100.0, 100.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+
+        // Construct a pointer misaligned for `usize` (`align_of::<usize>() >= 4`).
+        let buf = [0_u8; 32];
+        let base_ptr = buf.as_ptr();
+        let unaligned_ptr = if (base_ptr as usize).is_multiple_of(std::mem::align_of::<usize>()) {
+            base_ptr.add(1)
+        } else {
+            base_ptr
+        }
+        .cast::<usize>();
+        assert!(!unaligned_ptr.is_aligned());
+        assert_eq!(
+            rupdf_pdf_rearrange_pages(pdf, unaligned_ptr, 1, &mut err),
+            RupdfErrorCode::InvalidArgument
+        );
+        assert!(!err.is_null());
+        rupdf_error_free(err);
+        err = ptr::null_mut();
+
+        // Overflowing element count (`usize::MAX`) must return InvalidArgument.
+        let valid_page = [0_usize];
+        assert_eq!(
+            rupdf_pdf_rearrange_pages(pdf, valid_page.as_ptr(), usize::MAX, &mut err),
+            RupdfErrorCode::InvalidArgument
+        );
+        assert!(!err.is_null());
+        rupdf_error_free(err);
+        err = ptr::null_mut();
+
+        // Byte slice length > isize::MAX must return InvalidArgument.
+        let byte = [0_u8; 4];
+        let doc = rupdf_document_open_bytes(
+            ptr::null(),
+            byte.as_ptr(),
+            usize::MAX,
+            ptr::null(),
+            ptr::null(),
+            &mut err,
+        );
+        assert!(doc.is_null());
+        assert!(!err.is_null());
+        assert_eq!(rupdf_error_get_code(err), RupdfErrorCode::InvalidArgument);
+        rupdf_error_free(err);
+
+        rupdf_pdf_free(pdf);
+    }
+}
+
+#[test]
+fn verify_signatures_with_roots_supports_der_and_pem() {
+    let p12 = decode_test_base64(SELF_SIGNED_P12_B64);
+    let cert_der = decode_test_base64(SELF_SIGNED_CERT_B64);
+    let cert_pem =
+        format!("-----BEGIN CERTIFICATE-----\n{SELF_SIGNED_CERT_B64}\n-----END CERTIFICATE-----\n");
+
+    let mut err: *mut RupdfError = ptr::null_mut();
+    // SAFETY: valid handles, byte slices, and NUL-terminated C strings.
+    unsafe {
+        let pdf = rupdf_pdf_new();
+        assert_eq!(
+            rupdf_pdf_insert_blank_page(pdf, 0, 200.0, 100.0, &mut err),
+            RupdfErrorCode::Ok
+        );
+        let pw = CString::new("testpw").expect("cstr");
+        let field = CString::new("Sig1").expect("cstr");
+        let reason = CString::new("Audit").expect("cstr");
+        let location = CString::new("Lab").expect("cstr");
+        assert_eq!(
+            rupdf_pdf_sign_pkcs12(
+                pdf,
+                p12.as_ptr(),
+                p12.len(),
+                pw.as_ptr(),
+                field.as_ptr(),
+                reason.as_ptr(),
+                location.as_ptr(),
+                &mut err,
+            ),
+            RupdfErrorCode::Ok
+        );
+
+        // Without roots: cryptographically valid and intact, but untrusted.
+        let untrusted = rupdf_pdf_verify_signatures(pdf, &mut err);
+        assert!(!untrusted.is_null());
+        assert_eq!(rupdf_signature_report_count(untrusted), 1);
+        assert!(rupdf_signature_report_crypto_valid(untrusted, 0));
+        assert!(rupdf_signature_report_intact(untrusted, 0));
+        assert!(!rupdf_signature_report_chain_trusted(untrusted, 0));
+        assert!(!rupdf_signature_report_is_valid(untrusted, 0));
+        rupdf_signature_report_free(untrusted);
+
+        // With DER root: chain trusted and overall signature valid.
+        let der_ptrs = [cert_der.as_ptr()];
+        let der_lens = [cert_der.len()];
+        let trusted_der = rupdf_pdf_verify_signatures_with_roots(
+            pdf,
+            der_ptrs.as_ptr(),
+            der_lens.as_ptr(),
+            1,
+            &mut err,
+        );
+        assert!(!trusted_der.is_null());
+        assert_eq!(rupdf_signature_report_count(trusted_der), 1);
+        assert!(rupdf_signature_report_chain_trusted(trusted_der, 0));
+        assert!(rupdf_signature_report_is_valid(trusted_der, 0));
+        rupdf_signature_report_free(trusted_der);
+
+        // With PEM root: chain trusted and overall signature valid.
+        let pem_bytes = cert_pem.as_bytes();
+        let pem_ptrs = [pem_bytes.as_ptr()];
+        let pem_lens = [pem_bytes.len()];
+        let trusted_pem = rupdf_pdf_verify_signatures_with_roots(
+            pdf,
+            pem_ptrs.as_ptr(),
+            pem_lens.as_ptr(),
+            1,
+            &mut err,
+        );
+        assert!(!trusted_pem.is_null());
+        assert_eq!(rupdf_signature_report_count(trusted_pem), 1);
+        assert!(rupdf_signature_report_chain_trusted(trusted_pem, 0));
+        assert!(rupdf_signature_report_is_valid(trusted_pem, 0));
+        rupdf_signature_report_free(trusted_pem);
+
+        // Malformed root bytes return a Protect error.
+        let bad = b"not a certificate";
+        let bad_ptrs = [bad.as_ptr()];
+        let bad_lens = [bad.len()];
+        let failed = rupdf_pdf_verify_signatures_with_roots(
+            pdf,
+            bad_ptrs.as_ptr(),
+            bad_lens.as_ptr(),
+            1,
+            &mut err,
+        );
+        assert!(failed.is_null());
+        assert!(!err.is_null());
+        assert_eq!(rupdf_error_get_code(err), RupdfErrorCode::Protect);
+        rupdf_error_free(err);
+
+        rupdf_pdf_free(pdf);
+    }
+}
+
+#[test]
+fn open_options_without_ctx_applies_layout_fields_when_width_is_zero() {
+    let mut err: *mut RupdfError = ptr::null_mut();
+    let css = CString::new("body { font-size: 36pt; }").expect("cstr");
+    let hint = CString::new("sample.html").expect("cstr");
+    let mut opts = rupdf_open_options_default();
+    opts.layout.width = 0.0;
+    opts.layout.font_size = 24.0;
+    opts.layout.user_css = css.as_ptr();
+    opts.layout.document_css = false;
+    // SAFETY: valid HTML bytes, C strings, and stack options struct.
+    unsafe {
+        let doc = rupdf_document_open_bytes(
+            ptr::null(),
+            SAMPLE_HTML.as_ptr(),
+            SAMPLE_HTML.len(),
+            hint.as_ptr(),
+            &opts,
+            &mut err,
+        );
+        assert!(!doc.is_null());
+        assert!(err.is_null());
+        assert!(rupdf_document_page_count(doc, &mut err) >= 1);
+        rupdf_document_free(doc);
+    }
+}

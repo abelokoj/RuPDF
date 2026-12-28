@@ -71,7 +71,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             ..OpenOptions::default()
         },
     )?;
-    let loader = Loader::new(file.clone(), build_loader_options(&parsed)?);
+    let loader = Loader::new(file.clone(), build_loader_options(io, &parsed)?);
     let cancel = CancelToken::new();
 
     let mut extracted: Vec<Value> = Vec::new();

@@ -17,24 +17,25 @@ public sealed class Story : IDisposable
     /// <summary>Creates a new Story from HTML markup and optional CSS/archive.</summary>
     public Story(string html, string? userCss = null, float fontSize = 12f, Archive? archive = null)
     {
-        nint raw = NativeMethods.rupdf_story_new(html, userCss, fontSize, archive?.RawHandle ?? 0, out nint err);
+        using var archiveLease = new SafeHandleLease(archive?.Handle);
+        nint raw = NativeMethods.rupdf_story_new(html, userCss, fontSize, archiveLease.Pointer, out nint err);
         _handle = new SafeStoryHandle(NativeMarshaling.CheckPtr(raw, err));
     }
 
     /// <summary>Whether all content has been placed and advanced.</summary>
-    public bool IsFinished => NativeMethods.rupdf_story_is_finished(_handle.Raw);
+    public bool IsFinished => NativeMethods.rupdf_story_is_finished(_handle);
 
     /// <summary>Appends a DOM element to <c>&lt;body&gt;</c> and restarts layout.</summary>
     public void AppendElement(string tag, string? text = null, string? styleProperty = null, string? styleValue = null)
     {
-        int code = NativeMethods.rupdf_story_append_element(_handle.Raw, tag, text, styleProperty, styleValue, out nint err);
+        int code = NativeMethods.rupdf_story_append_element(_handle, tag, text, styleProperty, styleValue, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Places remaining content into <paramref name="area"/>.</summary>
     public Placement Place(Rect area)
     {
-        int code = NativeMethods.rupdf_story_place(_handle.Raw, area.ToNative(), out var placement, out nint err);
+        int code = NativeMethods.rupdf_story_place(_handle, area.ToNative(), out var placement, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
         return Placement.FromNative(placement);
     }
@@ -42,7 +43,7 @@ public sealed class Story : IDisposable
     /// <summary>Fits remaining content into <paramref name="area"/> by scale (0), width (1), or height (2).</summary>
     public Placement PlaceFitted(Rect area, int fitMode, float minValue, float maxValue)
     {
-        int code = NativeMethods.rupdf_story_place_fitted(_handle.Raw, area.ToNative(), fitMode, minValue, maxValue, out var placement, out nint err);
+        int code = NativeMethods.rupdf_story_place_fitted(_handle, area.ToNative(), fitMode, minValue, maxValue, out var placement, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
         return Placement.FromNative(placement);
     }
@@ -51,7 +52,7 @@ public sealed class Story : IDisposable
     public DisplayList DrawToDisplayList(Rect bounds, Matrix? transform = null)
     {
         var m = (transform ?? Matrix.Identity).ToNative();
-        nint raw = NativeMethods.rupdf_story_draw_to_display_list(_handle.Raw, bounds.ToNative(), m, out nint err);
+        nint raw = NativeMethods.rupdf_story_draw_to_display_list(_handle, bounds.ToNative(), m, out nint err);
         return new DisplayList(NativeMarshaling.CheckPtr(raw, err));
     }
 
@@ -59,20 +60,20 @@ public sealed class Story : IDisposable
     public void DrawToWriter(DocumentWriter writer, Rect pageBounds, Matrix? transform = null)
     {
         var m = (transform ?? Matrix.Identity).ToNative();
-        int code = NativeMethods.rupdf_story_draw_to_writer(_handle.Raw, writer.RawHandle, pageBounds.ToNative(), m, out nint err);
+        int code = NativeMethods.rupdf_story_draw_to_writer(_handle, writer.Handle, pageBounds.ToNative(), m, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Advances past the last placement.</summary>
-    public void Advance() => NativeMethods.rupdf_story_advance(_handle.Raw);
+    public void Advance() => NativeMethods.rupdf_story_advance(_handle);
 
     /// <summary>Restarts pagination from the start of the story.</summary>
-    public void Restart() => NativeMethods.rupdf_story_restart(_handle.Raw);
+    public void Restart() => NativeMethods.rupdf_story_restart(_handle);
 
     /// <summary>Paginates the entire story and returns PDF bytes.</summary>
     public byte[] WritePdfBytes(Rect pageBounds, Rect contentRect)
     {
-        int code = NativeMethods.rupdf_story_write_pdf_bytes(_handle.Raw, pageBounds.ToNative(), contentRect.ToNative(), out nint data, out nuint len, out nint err);
+        int code = NativeMethods.rupdf_story_write_pdf_bytes(_handle, pageBounds.ToNative(), contentRect.ToNative(), out nint data, out nuint len, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
         return NativeMarshaling.TakeBytes(data, len);
     }
@@ -87,7 +88,7 @@ public sealed class DocumentWriter : IDisposable
     private readonly SafeWriterHandle _handle;
 
     private DocumentWriter(nint raw) => _handle = new SafeWriterHandle(raw);
-    internal nint RawHandle => _handle.Raw;
+    internal SafeWriterHandle Handle => _handle;
 
     /// <summary>Creates a writer targeting a filesystem path.</summary>
     public static DocumentWriter ToPath(string path, string? format = null, string? options = null)
@@ -106,28 +107,28 @@ public sealed class DocumentWriter : IDisposable
     /// <summary>Sets document metadata prior to writing pages.</summary>
     public void SetInfo(string? title = null, string? author = null, string? subject = null)
     {
-        int code = NativeMethods.rupdf_writer_set_info(_handle.Raw, title, author, subject, out nint err);
+        int code = NativeMethods.rupdf_writer_set_info(_handle, title, author, subject, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Adds one page represented by <paramref name="displayList"/>.</summary>
     public void AddPage(DisplayList displayList)
     {
-        int code = NativeMethods.rupdf_writer_add_page(_handle.Raw, displayList.RawHandle, out nint err);
+        int code = NativeMethods.rupdf_writer_add_page(_handle, displayList.Handle, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Finalizes and flushes the output file.</summary>
     public void Finish()
     {
-        int code = NativeMethods.rupdf_writer_finish(_handle.Raw, out nint err);
+        int code = NativeMethods.rupdf_writer_finish(_handle, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
     }
 
     /// <summary>Finalizes an in-memory writer and returns all written bytes.</summary>
     public byte[] FinishBytes()
     {
-        int code = NativeMethods.rupdf_writer_finish_bytes(_handle.Raw, out nint data, out nuint len, out nint err);
+        int code = NativeMethods.rupdf_writer_finish_bytes(_handle, out nint data, out nuint len, out nint err);
         NativeMarshaling.ThrowIfError(code, err);
         return NativeMarshaling.TakeBytes(data, len);
     }
@@ -144,17 +145,17 @@ public sealed class ComparisonReport : IDisposable
     internal ComparisonReport(nint raw) => _handle = new SafeComparisonReportHandle(raw);
 
     /// <summary>Whether the two documents matched on all compared pages.</summary>
-    public bool IsEqual => NativeMethods.rupdf_comparison_report_is_equal(_handle.Raw);
+    public bool IsEqual => NativeMethods.rupdf_comparison_report_is_equal(_handle);
 
     /// <summary>Number of pages with detected differences.</summary>
-    public int DifferingPageCount => (int)NativeMethods.rupdf_comparison_report_differing_page_count(_handle.Raw);
+    public int DifferingPageCount => (int)NativeMethods.rupdf_comparison_report_differing_page_count(_handle);
 
     /// <summary>Returns a JSON summary of comparison metrics.</summary>
     public string Summary
     {
         get
         {
-            nint raw = NativeMethods.rupdf_comparison_report_summary(_handle.Raw, out nint err);
+            nint raw = NativeMethods.rupdf_comparison_report_summary(_handle, out nint err);
             return NativeMarshaling.TakeString(raw, err);
         }
     }
@@ -171,10 +172,10 @@ public sealed class ValidationReport : IDisposable
     internal ValidationReport(nint raw) => _handle = new SafeValidationReportHandle(raw);
 
     /// <summary>Whether zero structural or conformance violations were found.</summary>
-    public bool IsValid => NativeMethods.rupdf_validation_report_is_valid(_handle.Raw);
+    public bool IsValid => NativeMethods.rupdf_validation_report_is_valid(_handle);
 
     /// <summary>Number of recorded violations.</summary>
-    public int ViolationCount => (int)NativeMethods.rupdf_validation_report_violation_count(_handle.Raw);
+    public int ViolationCount => (int)NativeMethods.rupdf_validation_report_violation_count(_handle);
 
     /// <summary>Returns all human-readable conformance violation descriptions.</summary>
     public IReadOnlyList<string> GetViolations()
@@ -183,7 +184,7 @@ public sealed class ValidationReport : IDisposable
         var list = new List<string>(count);
         for (int i = 0; i < count; i++)
         {
-            nint raw = NativeMethods.rupdf_validation_report_violation(_handle.Raw, (nuint)i, out nint err);
+            nint raw = NativeMethods.rupdf_validation_report_violation(_handle, (nuint)i, out nint err);
             list.Add(NativeMarshaling.TakeString(raw, err));
         }
         return list;

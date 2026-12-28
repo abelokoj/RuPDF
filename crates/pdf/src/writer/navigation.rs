@@ -497,19 +497,15 @@ pub(super) fn viewer_preferences_dict(prefs: &ViewerPreferences) -> Option<Dict>
 
 /// Builds the trailer `/Info` dictionary synchronized with XMP metadata.
 ///
-/// For PDF/A-4 (ISO 19005-4, 6.1.3), only `/CreationDate` and `/ModDate` are written so `/Info`
-/// stays conformant with PDF 2.0 deprecation rules.
+/// For PDF/A-4 (ISO 19005-4, 6.1.3), the trailer `/Info` dictionary is forbidden unless
+/// `/Catalog /PieceInfo` is present (and even then may contain only `/ModDate`). Because this
+/// writer does not emit `/PieceInfo`, `/Info` is omitted for [`PdfALevel::A4`] and
+/// [`PdfALevel::A4f`].
 pub(super) fn info_dict(meta: &DocumentMetadata, pdf_a: Option<PdfALevel>) -> Option<Dict> {
-    let mut dict = Dict::new();
     if matches!(pdf_a, Some(PdfALevel::A4 | PdfALevel::A4f)) {
-        if let Some(created) = meta.created {
-            dict.set("CreationDate", created.to_pdf_string());
-        }
-        if let Some(modified) = meta.modified {
-            dict.set("ModDate", modified.to_pdf_string());
-        }
-        return (!dict.is_empty()).then_some(dict);
+        return None;
     }
+    let mut dict = Dict::new();
     if let Some(title) = &meta.title {
         dict.set("Title", PdfString::from_text(title));
     }

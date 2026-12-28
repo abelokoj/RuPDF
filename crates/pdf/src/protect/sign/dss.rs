@@ -1,7 +1,7 @@
 //! Document Security Store (`/DSS`) and Validation-Related Information (`/VRI`) for `PAdES`
 //! long-term validation (ISO 32000-2, 12.8.4.3; ETSI EN 319 142-1).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rupdf_codec::crypto::{sha1, sha256};
 use rupdf_codec::encode_flate;
@@ -108,10 +108,11 @@ pub(super) fn read_dss(file: &File) -> DssData {
     let Some(dict) = dss.as_dict() else {
         return DssData::default();
     };
+    let mut reader = BoundedDssReader::new(file);
     let mut data = DssData {
-        certificates: read_cert_streams(file, dict, "Certs"),
-        crls: read_raw_streams(file, dict, "CRLs"),
-        ocsps: read_raw_streams(file, dict, "OCSPs"),
+        certificates: reader.read_cert_streams(dict, "Certs"),
+        crls: reader.read_raw_streams(dict, "CRLs"),
+        ocsps: reader.read_raw_streams(dict, "OCSPs"),
         vri: BTreeMap::new(),
     };
     if let Object::Dict(vri_dict) = file.get(dict, "VRI") {
@@ -120,17 +121,16 @@ pub(super) fn read_dss(file: &File) -> DssData {
             let Some(entry_dict) = resolved.as_dict() else {
                 continue;
             };
-            let timestamp = match file.get(entry_dict, "TS") {
-                Object::Stream(stream) => Some(file.stream_bytes(&stream).data),
-                _ => None,
-            };
+            let timestamp = entry_dict
+                .get("TS")
+                .and_then(|obj| reader.read_single_stream(obj));
             let updated = read::text(file, entry_dict, "TU").and_then(|t| PdfDate::parse(&t));
             data.vri.insert(
                 key.to_text().into_owned(),
                 VriEntry {
-                    certificates: read_cert_streams(file, entry_dict, "Cert"),
-                    crls: read_raw_streams(file, entry_dict, "CRL"),
-                    ocsps: read_raw_streams(file, entry_dict, "OCSP"),
+                    certificates: reader.read_cert_streams(entry_dict, "Cert"),
+                    crls: reader.read_raw_streams(entry_dict, "CRL"),
+                    ocsps: reader.read_raw_streams(entry_dict, "OCSP"),
                     timestamp,
                     updated,
                 },
@@ -383,21 +383,80 @@ fn add_packed_stream(edit: &mut Edit, bytes: &[u8]) -> ObjRef {
     edit.add(stream)
 }
 
-fn read_raw_streams(file: &File, dict: &Dict, key: &str) -> Vec<Vec<u8>> {
-    read::array(file, dict, key)
-        .into_iter()
-        .filter_map(|item| match file.resolve(&item) {
-            Object::Stream(stream) => Some(file.stream_bytes(&stream).data),
-            _ => None,
-        })
-        .collect()
+struct BoundedDssReader<'a> {
+    file: &'a File,
+    remaining_budget: usize,
+    decoded_cache: HashMap<(u32, u16), Option<Vec<u8>>>,
 }
 
-fn read_cert_streams(file: &File, dict: &Dict, key: &str) -> Vec<Certificate> {
-    read_raw_streams(file, dict, key)
-        .into_iter()
-        .filter_map(|bytes| Certificate::from_der(&bytes))
-        .collect()
+impl<'a> BoundedDssReader<'a> {
+    fn new(file: &'a File) -> Self {
+        Self {
+            file,
+            remaining_budget: file.limits().max_decoded_stream,
+            decoded_cache: HashMap::new(),
+        }
+    }
+
+    fn read_single_stream(&mut self, item: &Object) -> Option<Vec<u8>> {
+        if let Some(id) = item.as_reference() {
+            let key = (id.number, id.generation);
+            if let Some(cached) = self.decoded_cache.get(&key) {
+                let bytes = cached.as_ref()?;
+                if bytes.len() > self.remaining_budget {
+                    return None;
+                }
+                self.remaining_budget -= bytes.len();
+                return Some(bytes.clone());
+            }
+            let decoded = match self.file.object(id) {
+                Object::Stream(stream) => {
+                    let data = self.file.stream_bytes(&stream).data;
+                    (data.len() <= self.remaining_budget).then_some(data)
+                }
+                _ => None,
+            };
+            if let Some(bytes) = &decoded {
+                self.remaining_budget = self.remaining_budget.saturating_sub(bytes.len());
+            }
+            self.decoded_cache.insert(key, decoded.clone());
+            return decoded;
+        }
+        match self.file.resolve(item) {
+            Object::Stream(stream) => {
+                let data = self.file.stream_bytes(&stream).data;
+                if data.len() > self.remaining_budget {
+                    return None;
+                }
+                self.remaining_budget -= data.len();
+                Some(data)
+            }
+            _ => None,
+        }
+    }
+
+    fn read_raw_streams(&mut self, dict: &Dict, key: &str) -> Vec<Vec<u8>> {
+        let mut seen_refs: HashSet<(u32, u16)> = HashSet::new();
+        let mut out = Vec::new();
+        for item in read::array(self.file, dict, key) {
+            if let Some(id) = item.as_reference()
+                && !seen_refs.insert((id.number, id.generation))
+            {
+                continue;
+            }
+            if let Some(bytes) = self.read_single_stream(&item) {
+                out.push(bytes);
+            }
+        }
+        out
+    }
+
+    fn read_cert_streams(&mut self, dict: &Dict, key: &str) -> Vec<Certificate> {
+        self.read_raw_streams(dict, key)
+            .into_iter()
+            .filter_map(|bytes| Certificate::from_der(&bytes))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -435,5 +494,41 @@ mod tests {
         assert_eq!(read.ocsps.len(), 1);
         assert!(read.vri.contains_key(&key));
         assert_eq!(read.evidence_for(Some(&key)).responses.len(), 1);
+    }
+
+    #[test]
+    fn dss_deduplicates_repeated_stream_refs_and_enforces_byte_budget() {
+        use rupdf_core::Limits;
+        use std::sync::Arc;
+
+        use crate::syntax::OpenOptions;
+        use crate::syntax::write::{WriteOptions, write};
+
+        let base = page_file("", "", "");
+        let mut edit = Edit::new(&base);
+        let payload = vec![0x42_u8; 4_096];
+        let stream_a = edit.add(Stream::new(Dict::new(), payload.clone()));
+        let stream_b = edit.add(Stream::new(Dict::new(), payload));
+        let mut dss = Dict::new();
+        // Repeat stream_a 50 times in /CRLs and include stream_b once.
+        let mut crls = vec![Object::Reference(stream_a); 50];
+        crls.push(Object::Reference(stream_b));
+        dss.set("CRLs", crls);
+        let dss_id = edit.add(dss);
+        edit.update_root(|root| root.set("DSS", dss_id));
+        let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+
+        // Tight budget (6 KiB): stream_a is deduplicated to 1 copy (4 KiB), and stream_b (4 KiB)
+        // exceeds the remaining 2 KiB budget and is skipped rather than overflowing memory.
+        let mut limits = Limits::default();
+        limits.max_decoded_stream = 6_000;
+        let opts = OpenOptions {
+            limits,
+            ..OpenOptions::default()
+        };
+        let reopened = File::open(Arc::from(bytes), &opts).expect("opens");
+        let parsed = read_dss(&reopened);
+        assert_eq!(parsed.crls.len(), 1);
+        assert_eq!(parsed.crls[0].len(), 4_096);
     }
 }

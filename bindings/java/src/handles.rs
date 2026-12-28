@@ -22,7 +22,7 @@ use rupdf_ocr::OcrEngine;
 use rupdf_pdf::protect::{KeySigner, VerifyOptions};
 use rupdf_pdf::syntax::{File as PdfFile, Graft, ObjRef, Object as PdfObject};
 use rupdf_reflow::html::{Dom, DomError, NodeId as DomNodeId, Story};
-use rupdf_render::{AntiAliasing, Bitmap, Pixmap, RasterDevice};
+use rupdf_render::{AntiAliasing, Bitmap, Pixmap, RasterDevice, RenderOptions};
 use rupdf_stext::TextPage;
 
 use crate::error::{BindingResult, JniBindingError};
@@ -498,8 +498,10 @@ pub enum NativeDeviceKind {
     Draw {
         /// Active raster device.
         device: Option<RasterDevice>,
-        /// Optional pixmap handle to update on `finish()`.
+        /// Optional pixmap handle to update on `flush()` / `close()`.
         target_pixmap: Option<i64>,
+        /// Render options preserved across non-destructive `deviceFlush` calls.
+        options: RenderOptions,
     },
     /// Records events into a [`DisplayListBuilder`] and produces a [`DisplayList`] on `finish()`.
     DisplayList {
@@ -713,9 +715,9 @@ pub enum HandleEntry {
     PdfAnnotation(Arc<Mutex<PdfAnnotationHandle>>),
     /// PDF graft map for cross-document copying.
     PdfGraftMap(Arc<Mutex<GraftSession>>),
-    /// PKCS#7 / PAdES digital signer.
+    /// PKCS#7 / `PAdES` digital signer.
     Pkcs7Signer(Arc<KeySigner>),
-    /// PKCS#7 / PAdES signature verifier configuration.
+    /// PKCS#7 / `PAdES` signature verifier configuration.
     Pkcs7Verifier(Arc<Mutex<VerifyOptions>>),
     /// OCR recognition engine.
     OcrEngine(Arc<dyn OcrEngine>),

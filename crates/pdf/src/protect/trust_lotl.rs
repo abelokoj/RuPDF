@@ -15,6 +15,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -669,18 +670,26 @@ impl<F: HttpFetcher> AiaValidationSource<F> {
     }
 
     fn validate_url(&self, url: &str) -> Result<(), ExternalError> {
-        let rest = if let Some(after) = url.strip_prefix("https://") {
-            after
-        } else if let Some(after) = url.strip_prefix("http://") {
+        if url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err("invalid control or whitespace character in validation URL".into());
+        }
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return Err("unsupported URL scheme for validation fetch".into());
+        };
+        if scheme.eq_ignore_ascii_case("https") {
+            // Permitted under both policies.
+        } else if scheme.eq_ignore_ascii_case("http") {
             if self.config.scheme_policy == HttpSchemePolicy::HttpsOnly {
                 return Err("HTTP URL rejected by HttpsOnly scheme policy".into());
             }
-            after
         } else {
             return Err("unsupported URL scheme for validation fetch".into());
-        };
+        }
 
-        let authority = rest.split('/').next().unwrap_or_default();
+        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
         let host = extract_host(authority);
         if host.is_empty() {
             return Err("missing host in validation URL".into());
@@ -770,43 +779,117 @@ fn extract_host(authority: &str) -> &str {
     let without_user = authority
         .rsplit_once('@')
         .map_or(authority, |(_, right)| right);
-    if let Some(bracketed) = without_user.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or_default()
+    if let Some(after_open) = without_user.strip_prefix('[') {
+        let Some((ipv6, rest)) = after_open.split_once(']') else {
+            return "";
+        };
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return "";
+        }
+        ipv6.split('%').next().unwrap_or_default()
+    } else if without_user.contains(']') {
+        ""
     } else {
         without_user.split(':').next().unwrap_or_default()
     }
 }
 
+fn is_private_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0
+        // Shared Address Space / CGNAT (RFC 6598): 100.64.0.0/10.
+        || (a == 100 && (64..=127).contains(&b))
+        // IETF protocol assignments (192.0.0.0/24) and benchmarking (198.18.0.0/15).
+        || (a == 192 && b == 0)
+        || (a == 198 && matches!(b, 18 | 19))
+        // Reserved future use (240.0.0.0/4).
+        || a >= 240
+}
+
+fn is_private_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_private_ipv4(v4);
+    }
+    let segments = ip.segments();
+    // Deprecated IPv4-compatible IPv6 (::a.b.c.d).
+    if segments[0..6] == [0, 0, 0, 0, 0, 0] && !(segments[6] == 0 && segments[7] <= 1) {
+        let v4 = Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7]));
+        if is_private_ipv4(v4) {
+            return true;
+        }
+    }
+    // 6to4 (2002::/16) embedding a private IPv4 address.
+    if segments[0] == 0x2002 {
+        let v4 = Ipv4Addr::from((u32::from(segments[1]) << 16) | u32::from(segments[2]));
+        if is_private_ipv4(v4) {
+            return true;
+        }
+    }
+    // NAT64 well-known prefix (64:ff9b::/96) embedding a private IPv4 address.
+    if segments[0] == 0x0064 && segments[1] == 0xFF9B && segments[2..6] == [0, 0, 0, 0] {
+        let v4 = Ipv4Addr::from((u32::from(segments[6]) << 16) | u32::from(segments[7]));
+        if is_private_ipv4(v4) {
+            return true;
+        }
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        // Unique local addresses (fc00::/7).
+        || (segments[0] & 0xFE00) == 0xFC00
+        // Link-local unicast (fe80::/10).
+        || (segments[0] & 0xFFC0) == 0xFE80
+        // Deprecated site-local unicast (fec0::/10).
+        || (segments[0] & 0xFFC0) == 0xFEC0
+}
+
+fn is_numeric_ipv4_part(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    if let Some(hex) = part.strip_prefix("0x") {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        part.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_non_canonical_ipv4(host: &str) -> bool {
+    let mut count = 0usize;
+    for part in host.split('.') {
+        count += 1;
+        if count > 4 || !is_numeric_ipv4_part(part) {
+            return false;
+        }
+    }
+    count >= 1
+}
+
 fn is_private_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost"
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
         || lower.ends_with(".localhost")
-        || lower == "::1"
-        || lower == "::"
-        || lower.starts_with("fe80:")
-        || lower.starts_with("fc")
-        || lower.starts_with("fd")
+        || lower == "ip6-localhost"
+        || lower == "ip6-loopback"
     {
         return true;
     }
-    let mut octets = [0u8; 4];
-    let mut parts = lower.split('.');
-    for slot in &mut octets {
-        let Some(part) = parts.next() else {
-            return false;
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_private_ipv4(v4),
+            IpAddr::V6(v6) => is_private_ipv6(v6),
         };
-        let Ok(val) = part.parse::<u8>() else {
-            return false;
-        };
-        *slot = val;
     }
-    if parts.next().is_some() {
-        return false;
-    }
-    matches!(
-        octets,
-        [0, ..] | [10, ..] | [127, ..] | [169, 254, ..] | [172, 16..=31, ..] | [192, 168, ..]
-    )
+    // Reject non-canonical IPv4 forms (integer, hex, octal, short dotted forms like 127.1).
+    is_non_canonical_ipv4(&lower)
 }
 
 /// Builds a minimal `RFC 6960` `DER`-encoded `OCSPRequest` using `SHA-256` `CertID`.
@@ -1116,9 +1199,14 @@ impl Ed25519PublicKey {
     ///
     /// Returns [`ProtectError::InvalidInput`] if `bytes` is not a canonical point on `edwards25519`.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, ProtectError> {
-        EdPoint::from_bytes(&bytes).ok_or(ProtectError::InvalidInput(
+        let point = EdPoint::from_bytes(&bytes).ok_or(ProtectError::InvalidInput(
             "invalid Ed25519 public key encoding",
         ))?;
+        if point.is_small_order() {
+            return Err(ProtectError::InvalidInput(
+                "Ed25519 public key is a small-order torsion point",
+            ));
+        }
         Ok(Self(bytes))
     }
 
@@ -1217,11 +1305,17 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
     let Some(a_point) = EdPoint::from_bytes(public_key) else {
         return false;
     };
+    if a_point.is_small_order() {
+        return false;
+    }
     let mut r_bytes = [0u8; 32];
     r_bytes.copy_from_slice(&signature[..32]);
     let Some(r_point) = EdPoint::from_bytes(&r_bytes) else {
         return false;
     };
+    if r_point.is_small_order() {
+        return false;
+    }
     let mut s_bytes = [0u8; 32];
     s_bytes.copy_from_slice(&signature[32..]);
     if !scalar_is_canonical(&s_bytes) {
@@ -1237,7 +1331,7 @@ pub fn ed25519_verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64
 
     let lhs = curve_constants().base.scalar_mul(&s_bytes);
     let rhs = r_point.add(&a_point.scalar_mul(&k));
-    lhs.mul_by_8().equals(&rhs.mul_by_8())
+    lhs.equals(&rhs)
 }
 
 fn expand_secret(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
@@ -1933,6 +2027,10 @@ impl EdPoint {
         p4.add(&p4)
     }
 
+    fn is_small_order(&self) -> bool {
+        self.mul_by_8().equals(&Self::IDENTITY)
+    }
+
     fn equals(&self, other: &Self) -> bool {
         let x_eq = self.x.mul(other.z).eq_canonical(other.x.mul(self.z));
         let y_eq = self.y.mul(other.z).eq_canonical(other.y.mul(self.z));
@@ -2475,6 +2573,69 @@ mod tests {
         assert!(!ocsp_resp.is_empty());
     }
 
+    #[test]
+    fn aia_ssrf_filter_blocks_bypass_vectors_and_allows_public_hosts() {
+        let fetcher = MockFetcher {
+            get_responses: HashMap::new(),
+            fail_first: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        };
+        let source = AiaValidationSource::new(fetcher);
+
+        let blocked_urls = [
+            "http://127.0.0.1?x=1",
+            "http://127.0.0.1#frag",
+            "http://127.0.0.1\\path",
+            "http://localhost./crl",
+            "http://sub.localhost./crl",
+            "http://[::1]/crl",
+            "http://[0:0:0:0:0:0:0:1]/crl",
+            "http://[::]/crl",
+            "http://[::ffff:127.0.0.1]/crl",
+            "http://[::ffff:169.254.169.254]/latest/meta-data/",
+            "http://[::ffff:7f00:1]/crl",
+            "http://[fe80::1]/crl",
+            "http://[fe90::1]/crl",
+            "http://[fea0::1]/crl",
+            "http://[febf::1]/crl",
+            "http://[fc00::1]/crl",
+            "http://[fd12:3456::1]/crl",
+            "http://[ff02::1]/crl",
+            "http://100.64.0.1/crl",
+            "http://100.127.255.254/crl",
+            "http://224.0.0.1/crl",
+            "http://0.0.0.0/crl",
+            "http://2130706433/crl",
+            "http://0x7f000001/crl",
+            "http://127.1/crl",
+            "http://127.0.1/crl",
+            "http://0177.0.0.1/crl",
+            "http://127.0.0.1./crl",
+            "HTTP://127.0.0.1/crl",
+        ];
+        for url in blocked_urls {
+            assert!(
+                source.validate_url(url).is_err(),
+                "SSRF bypass URL must be blocked: {url}"
+            );
+        }
+
+        let allowed_urls = [
+            "http://ca.example.com/root.cer",
+            "https://ocsp.example.org/status?id=1",
+            "http://8.8.8.8/crl",
+            "http://100.63.0.1/crl",
+            "http://100.128.0.1/crl",
+            "https://[2606:4700:4700::1111]/crl",
+        ];
+        for url in allowed_urls {
+            assert!(
+                source.validate_url(url).is_ok(),
+                "public URL must be allowed: {url}"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------
     // E-56: External Signer Bridge Tests
     // -----------------------------------------------------------------
@@ -2583,6 +2744,43 @@ mod tests {
         let mut tampered = sig3;
         tampered[0] ^= 0x01;
         assert!(!ed25519_verify(&expected_pk3, &[0xAF, 0x82], &tampered));
+    }
+
+    #[test]
+    fn ed25519_rejects_small_order_torsion_points() {
+        // Identity point (0, 1) encoded as [1, 0, ..., 0] with R = identity and S = 0.
+        let mut identity_pk = [0u8; 32];
+        identity_pk[0] = 1;
+        assert!(Ed25519PublicKey::from_bytes(identity_pk).is_err());
+
+        let mut forged_sig = [0u8; 64];
+        forged_sig[0] = 1; // R = identity, S = 0
+        assert!(!ed25519_verify(&identity_pk, b"any message", &forged_sig));
+
+        // Order-2 point (0, -1) = p - 1 = 2^255 - 20.
+        let mut order2_pk = [0xFFu8; 32];
+        order2_pk[0] = 0xEC;
+        order2_pk[31] = 0x7F;
+        assert!(Ed25519PublicKey::from_bytes(order2_pk).is_err());
+        let mut order2_sig = [0u8; 64];
+        order2_sig[..32].copy_from_slice(&order2_pk);
+        assert!(!ed25519_verify(&order2_pk, b"forged", &order2_sig));
+
+        // Order-4 points (+-sqrt(-1), 0): [0; 32] and [0, ..., 0x80].
+        let order4_a = [0u8; 32];
+        let mut order4_b = [0u8; 32];
+        order4_b[31] = 0x80;
+        assert!(Ed25519PublicKey::from_bytes(order4_a).is_err());
+        assert!(Ed25519PublicKey::from_bytes(order4_b).is_err());
+        assert!(!ed25519_verify(&order4_a, b"forged", &[0u8; 64]));
+
+        // Valid public key with small-order R point in signature must also be rejected.
+        let kp = Ed25519Keypair::from_seed([7u8; 32]);
+        assert!(!ed25519_verify(
+            kp.public_key().as_bytes(),
+            b"msg",
+            &forged_sig
+        ));
     }
 
     #[test]

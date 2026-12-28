@@ -201,14 +201,13 @@ fn register_structured_text(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 "line" | "2" => SelectionMode::Line,
                 _ => SelectionMode::Character,
             };
-            let sel = this.0.borrow().select(a, b, mode);
-            let quads = this.0.borrow().highlight(a, b);
+            let page = this.0.borrow();
+            let sel = page.select(a, b, mode);
+            let quads = page.quads(sel.chars.clone());
+            let text = page.copy(sel.chars);
+            drop(page);
             let obj = scope.object()?;
-            scope.set(
-                &obj,
-                "text",
-                &Value::String(this.0.borrow().copy(sel.chars)),
-            )?;
+            scope.set(&obj, "text", &Value::String(text))?;
             scope.set(
                 &obj,
                 "quads",

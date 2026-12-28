@@ -114,6 +114,11 @@ impl DigestAlgorithm {
     }
 
     /// The bytes of a digest.
+    pub(super) const fn output_len(self) -> usize {
+        self.size()
+    }
+
+    /// The bytes of a digest.
     const fn size(self) -> usize {
         match self {
             Self::Sha1 => 20,

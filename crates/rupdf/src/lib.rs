@@ -14,7 +14,8 @@
 //! - [`compare_documents`] diffs two documents in parallel by both text and rendered appearance.
 //! - [`validate_pdf`] checks PDF structure alongside `PDF/A` and `PDF/UA` conformance profiles.
 //! - Submodules ([`core`], [`codec`], [`color`], [`font`], [`display`], [`render`], [`stext`],
-//!   [`output`], [`pdf`], [`reflow`], [`js`]) expose every lower-level crate without version drift.
+//!   [`output`], [`barcode`], [`ocr`], [`pdf`], [`reflow`], [`js`]) expose every lower-level crate
+//!   without version drift.
 
 #![forbid(unsafe_code)]
 
@@ -33,12 +34,14 @@ mod write;
 #[cfg(test)]
 mod tests;
 
+pub use rupdf_barcode as barcode;
 pub use rupdf_codec as codec;
 pub use rupdf_color as color;
 pub use rupdf_core as core;
 pub use rupdf_display as display;
 pub use rupdf_font as font;
 pub use rupdf_js as js;
+pub use rupdf_ocr as ocr;
 pub use rupdf_output as output;
 pub use rupdf_pdf as pdf;
 pub use rupdf_reflow as reflow;

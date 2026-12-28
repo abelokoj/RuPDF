@@ -12,7 +12,7 @@ use rupdf_font::FontLibrary;
 use rupdf_font::cmap::{BundledCMaps, CMapSource};
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::interactive::InteractiveAppearances;
-use rupdf_pdf::resource::LoaderOptions;
+use rupdf_pdf::resource::{JxlFilterPolicy, LoaderOptions};
 use rupdf_pdf::syntax::{Available, File as PdfFile, OpenOptions as PdfOpenOptions, SyntaxError};
 use rupdf_reflow::books::text::LineMode;
 use rupdf_reflow::fixed::svg::Rasterizer;
@@ -74,6 +74,8 @@ pub struct OpenOptions {
     pub svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
     /// Custom SVG filter rasterizer; `None` wires a `rupdf-render`-backed rasterizer.
     pub rasterizer: Option<Arc<dyn Rasterizer>>,
+    /// Opt-in flag permitting non-standard `/JXLDecode` PDF image streams (default `false`).
+    pub jxl_filter: bool,
 }
 
 impl OpenOptions {
@@ -139,6 +141,13 @@ impl OpenOptions {
         self
     }
 
+    /// Enables or disables opt-in decoding of non-standard `/JXLDecode` PDF image streams.
+    #[must_use]
+    pub const fn with_jxl_filter(mut self, allow: bool) -> Self {
+        self.jxl_filter = allow;
+        self
+    }
+
     /// Resolves the [`LoaderOptions`] used for PDF resources and interactive appearances.
     pub(crate) fn pdf_loader_options(&self) -> LoaderOptions {
         let mut options = LoaderOptions::default();
@@ -201,6 +210,7 @@ impl fmt::Debug for OpenOptions {
             .field("available", &self.available)
             .field("has_svg_glyphs", &self.svg_glyphs.is_some())
             .field("has_rasterizer", &self.rasterizer.is_some())
+            .field("jxl_filter", &self.jxl_filter)
             .finish_non_exhaustive()
     }
 }
@@ -220,9 +230,18 @@ fn default_cmaps() -> Arc<dyn CMapSource + Send + Sync> {
 }
 
 /// Builds a [`PdfDocument`] with [`InteractiveAppearances`] wired automatically.
-pub(crate) fn build_pdf_document(file: PdfFile, loader_options: LoaderOptions) -> PdfDocument {
+pub(crate) fn build_pdf_document(
+    file: PdfFile,
+    loader_options: LoaderOptions,
+    jxl_filter: bool,
+) -> PdfDocument {
     let appearances = Arc::new(InteractiveAppearances::new(loader_options.clone()));
-    PdfDocument::new(file, loader_options).with_appearance_builder(appearances)
+    let doc = PdfDocument::new(file, loader_options).with_appearance_builder(appearances);
+    if jxl_filter {
+        doc.with_jxl_filter(JxlFilterPolicy::Enabled)
+    } else {
+        doc
+    }
 }
 
 /// Opens a document from a filesystem path.
@@ -386,13 +405,14 @@ fn open_pdf(
             for warning in options.diagnostics.take() {
                 file.diagnostics().warn(warning);
             }
-            let pdf = build_pdf_document(file, loader_options.clone());
+            let pdf = build_pdf_document(file, loader_options.clone(), options.jxl_filter);
             Ok(Document::from_backend(
                 DocumentFormat::Pdf,
                 Backend::Pdf(Box::new(PdfBackend {
                     doc: pdf,
                     loader_options,
                     available: options.available.clone(),
+                    jxl_filter: options.jxl_filter,
                 })),
                 options,
                 svg_glyphs,
@@ -405,6 +425,7 @@ fn open_pdf(
                 cancel: options.cancel.clone(),
                 available: options.available.clone(),
                 loader_options,
+                jxl_filter: options.jxl_filter,
             });
             Ok(Document::from_backend(
                 DocumentFormat::Pdf,

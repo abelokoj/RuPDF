@@ -3,7 +3,7 @@
 //! annotations, links, structure text (`ActualText`/`Alt`), metadata, and attachments, followed
 //! by a full rewrite without earlier revisions and a post-redaction verification pass.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use rupdf_codec::encode_flate;
@@ -26,8 +26,8 @@ use crate::content::{
 use crate::resource::{Loader, PdfFont};
 use crate::syntax::write::{Garbage, WriteMode, WriteOptions, write};
 use crate::syntax::{
-    Dict, Edit, File, Lexer, ObjRef, Object, OpenOptions, Page, PdfString, Stream, SyntaxError,
-    Token, decode_pdf_doc,
+    Dict, Edit, File, Lexer, Name, ObjRef, Object, OpenOptions, Page, PdfString, Stream,
+    SyntaxError, Token, decode_pdf_doc,
 };
 
 const FLATE_LEVEL: u8 = 6;
@@ -320,6 +320,8 @@ pub fn redact(
     let mut replaced_image_refs: HashSet<ObjRef> = HashSet::new();
     let mut replaced_form_refs: HashSet<ObjRef> = HashSet::new();
     let mut replaced_prop_refs: HashSet<ObjRef> = HashSet::new();
+    let mut replaced_other_refs: HashSet<ObjRef> = HashSet::new();
+    let mut redacted_mcids_by_page: HashMap<u32, HashSet<i64>> = HashMap::new();
     for (&page_index, page_areas) in &by_page {
         cancel.check()?;
         let quads: Vec<Quad> = page_areas
@@ -330,6 +332,11 @@ pub fn redact(
         if quads.is_empty() {
             continue;
         }
+        let page_ref_num = edit
+            .file()
+            .page(page_index)
+            .ok()
+            .and_then(|p| p.id().map(|id| id.number));
         let page_bounds = edit
             .file()
             .page(page_index)
@@ -343,11 +350,21 @@ pub fn redact(
         }
         replaced_image_refs.extend(filter.replaced_images.iter().copied());
         replaced_prop_refs.extend(filter.replaced_properties.iter().copied());
+        replaced_other_refs.extend(filter.unused_resource_refs.iter().copied());
+        if let Some(pg_num) = page_ref_num
+            && !filter.redacted_mcids.is_empty()
+        {
+            redacted_mcids_by_page
+                .entry(pg_num)
+                .or_default()
+                .extend(filter.redacted_mcids.iter().copied());
+        }
         filter.merge_into(&mut report, &mut unredacted_page_text);
     }
 
     // 2. Delete page thumbnails & `/PieceInfo`, remove overlapping annotations/links, & append
     // overlay rectangles in PDF user space.
+    let mut removed_annot_terms: Vec<String> = Vec::new();
     for (&page_index, page_areas) in &by_page {
         cancel.check()?;
         let quads: Vec<Quad> = page_areas
@@ -357,19 +374,25 @@ pub fn redact(
             .collect();
         scrub_redacted_page_artifacts(&mut edit, page_index)?;
         if options.annotations == RedactAnnotations::RemoveOverlapping {
-            report.removed_annotations +=
-                remove_overlapping_annotations(&mut edit, page_index, &quads)?;
+            report.removed_annotations += remove_overlapping_annotations(
+                &mut edit,
+                page_index,
+                &quads,
+                &mut removed_annot_terms,
+            )?;
         }
         draw_overlays(&mut edit, page_index, page_areas, options)?;
     }
 
-    // 2b. Purge replaced/removed image, Form XObject, and /Properties objects from any shared
-    // indirect /Resources or inherited /Pages /Resources when no page still draws them.
+    // 2b. Purge replaced/removed image, Form XObject, Pattern, ExtGState, Font, and /Properties
+    // objects from any shared indirect /Resources or inherited /Pages /Resources when no page
+    // still draws them.
     let mut purgeable_images: HashSet<ObjRef> = HashSet::new();
     let mut purgeable_all: HashSet<ObjRef> = HashSet::new();
     if !replaced_image_refs.is_empty()
         || !replaced_form_refs.is_empty()
         || !replaced_prop_refs.is_empty()
+        || !replaced_other_refs.is_empty()
     {
         let (drawn_on_redacted, drawn_on_unredacted) =
             collect_drawn_resource_refs(edit.file(), &by_page);
@@ -391,12 +414,11 @@ pub fn redact(
                 purgeable_all.insert(id);
             }
         }
-        for id in &replaced_form_refs {
-            if !drawn_on_unredacted.contains(id) && !drawn_on_redacted.contains(id) {
-                purgeable_all.insert(*id);
-            }
-        }
-        for id in &replaced_prop_refs {
+        for id in replaced_form_refs
+            .iter()
+            .chain(replaced_prop_refs.iter())
+            .chain(replaced_other_refs.iter())
+        {
             if !drawn_on_unredacted.contains(id) && !drawn_on_redacted.contains(id) {
                 purgeable_all.insert(*id);
             }
@@ -431,7 +453,7 @@ pub fn redact(
         }
     }
     let folded_kept = fold_for_search(&unredacted_page_text);
-    for run in &report.removed_text {
+    for run in report.removed_text.iter().chain(removed_annot_terms.iter()) {
         let trimmed = run.trim();
         if trimmed.chars().count() >= 4 && !scrub_terms.iter().any(|t| t == trimmed) {
             scrub_terms.push(trimmed.to_owned());
@@ -443,9 +465,10 @@ pub fn redact(
         }
     }
 
-    // 3. Scrub structure tree ActualText / Alt / E / T.
-    if options.scrub_structure && !scrub_terms.is_empty() {
-        report.scrubbed_structure_entries += scrub_structure_tree(&mut edit, &scrub_terms);
+    // 3. Scrub structure tree ActualText / Alt / E / T (by term AND by redacted MCIDs).
+    if options.scrub_structure && (!scrub_terms.is_empty() || !redacted_mcids_by_page.is_empty()) {
+        report.scrubbed_structure_entries +=
+            scrub_structure_tree(&mut edit, &scrub_terms, &redacted_mcids_by_page);
     }
 
     // 4. Scrub metadata (/Info, XMP, page/image /Metadata), outlines, form fields, and JS.
@@ -785,7 +808,7 @@ pub fn verify_text_absent(
             if matches!(obj_type.as_deref(), Some("XRef" | "ObjStm" | "Metadata"))
                 || matches!(
                     subtype.as_deref(),
-                    Some("Image" | "Form" | "Type1C" | "CIDFontType0C" | "OpenType")
+                    Some("Image" | "Type1C" | "CIDFontType0C" | "OpenType")
                 )
                 || stream.dict.contains_key("Length1")
                 || (attachments == AttachmentCheck::Skip
@@ -1145,6 +1168,34 @@ fn collect_embedded_file_stream_offsets(_raw: &[u8], file: &File) -> Vec<u32> {
     ids
 }
 
+fn decode_raw_stream_filters(payload: &[u8], filters: &[String]) -> Option<Vec<u8>> {
+    const STREAM_DECODE_LIMIT: usize = 4 * 1024 * 1024;
+    if filters.is_empty() {
+        return Some(payload.to_vec());
+    }
+    let mut current = payload.to_vec();
+    for filter_name in filters {
+        let filter = match filter_name.as_str() {
+            "FlateDecode" | "Fl" => rupdf_codec::Filter::Flate(rupdf_codec::Predictor::default()),
+            "LZWDecode" | "LZW" => rupdf_codec::Filter::Lzw {
+                early_change: true,
+                predictor: rupdf_codec::Predictor::default(),
+            },
+            "ASCII85Decode" | "A85" => rupdf_codec::Filter::Ascii85,
+            "ASCIIHexDecode" | "AHx" => rupdf_codec::Filter::AsciiHex,
+            "RunLengthDecode" | "RL" => rupdf_codec::Filter::RunLength,
+            "BrotliDecode" => rupdf_codec::Filter::Brotli(rupdf_codec::Predictor::default()),
+            _ => return None,
+        };
+        let decoded = rupdf_codec::decode(&current, &filter, STREAM_DECODE_LIMIT);
+        if decoded.error.is_some() && decoded.data.is_empty() {
+            return None;
+        }
+        current = decoded.data;
+    }
+    Some(current)
+}
+
 fn scan_raw_pdf_bytes(
     raw: &[u8],
     excluded_obj_nums: &[u32],
@@ -1155,8 +1206,9 @@ fn scan_raw_pdf_bytes(
     let mut current_obj_num: Option<u32> = None;
     let mut prev_int1: Option<i64> = None;
     let mut prev_int2: Option<i64> = None;
-    let mut last_dict_flate = false;
+    let mut last_dict_filters: Vec<String> = Vec::new();
     let mut in_dict_depth = 0_usize;
+    let mut in_filter_array = false;
     let mut last_dict_key: Option<String> = None;
     let mut joined_strings = String::new();
 
@@ -1172,20 +1224,39 @@ fn scan_raw_pdf_bytes(
             }
             Token::DictOpen => {
                 if in_dict_depth == 0 {
-                    last_dict_flate = false;
+                    last_dict_filters.clear();
+                    in_filter_array = false;
                 }
                 in_dict_depth += 1;
                 last_dict_key = None;
             }
             Token::DictClose => {
                 in_dict_depth = in_dict_depth.saturating_sub(1);
+                in_filter_array = false;
+                last_dict_key = None;
+            }
+            Token::ArrayOpen => {
+                if in_dict_depth == 1 && last_dict_key.as_deref() == Some("Filter") {
+                    in_filter_array = true;
+                }
+                last_dict_key = None;
+            }
+            Token::ArrayClose => {
+                in_filter_array = false;
                 last_dict_key = None;
             }
             Token::Name(name) => {
-                if in_dict_depth > 0 {
-                    if name == "FlateDecode" {
-                        last_dict_flate = true;
+                if in_dict_depth == 1 {
+                    let name_text = name.to_text().into_owned();
+                    if in_filter_array {
+                        last_dict_filters.push(name_text);
+                    } else if last_dict_key.as_deref() == Some("Filter") {
+                        last_dict_filters.push(name_text);
+                        last_dict_key = None;
+                    } else {
+                        last_dict_key = Some(name_text);
                     }
+                } else if in_dict_depth > 1 {
                     last_dict_key = Some(name.to_text().into_owned());
                 }
             }
@@ -1213,7 +1284,8 @@ fn scan_raw_pdf_bytes(
                         joined_strings.clear();
                     }
                     current_obj_num = None;
-                    last_dict_flate = false;
+                    last_dict_filters.clear();
+                    in_filter_array = false;
                 } else if matches!(kw, b"Tj" | b"TJ" | b"'" | b"\"") {
                     if !joined_strings.is_empty() {
                         check_str("raw file bytes", &joined_strings)?;
@@ -1243,28 +1315,17 @@ fn scan_raw_pdf_bytes(
                         payload = &payload[..payload.len() - 1];
                     }
                     let skip = current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
-                    if !skip {
-                        if last_dict_flate {
-                            let decoded = rupdf_codec::decode(
-                                payload,
-                                &rupdf_codec::Filter::Flate(rupdf_codec::Predictor::default()),
-                                4 * 1024 * 1024,
-                            );
-                            if decoded.error.is_none() && !decoded.data.is_empty() {
-                                scan_pdf_strings_in_bytes(
-                                    &decoded.data,
-                                    true,
-                                    "raw file bytes",
-                                    check_str,
-                                )?;
-                            }
-                        } else {
-                            scan_pdf_strings_in_bytes(payload, true, "raw file bytes", check_str)?;
-                        }
+                    if !skip
+                        && let Some(decoded) =
+                            decode_raw_stream_filters(payload, &last_dict_filters)
+                        && !decoded.is_empty()
+                    {
+                        scan_pdf_strings_in_bytes(&decoded, true, "raw file bytes", check_str)?;
                     }
                     let next_pos = (stream_start + rel_end + 9).min(raw.len());
                     lexer.seek(next_pos);
-                    last_dict_flate = false;
+                    last_dict_filters.clear();
+                    in_filter_array = false;
                 }
                 prev_int1 = None;
                 prev_int2 = None;
@@ -1399,6 +1460,10 @@ struct PageRedactor<'a> {
     /// Per-stream-depth active clip rectangle and `q`/`Q` clip stack in page space.
     active_clips: BTreeMap<usize, Option<Rect>>,
     clip_stacks: BTreeMap<usize, Vec<Option<Rect>>>,
+    /// Per-stream-depth marked-content `/MCID` stack so structure elements linked by redacted
+    /// MCIDs are scrubbed even for short (`< 4` char) or image-only redactions.
+    mcid_stacks: BTreeMap<usize, Vec<Option<i64>>>,
+    redacted_mcids: HashSet<i64>,
     removed_glyphs: usize,
     removed_runs: Vec<String>,
     pending_removed_run: String,
@@ -1410,6 +1475,7 @@ struct PageRedactor<'a> {
     scrubbed_marked: usize,
     replaced_images: HashSet<ObjRef>,
     replaced_properties: HashSet<ObjRef>,
+    unused_resource_refs: HashSet<ObjRef>,
 }
 
 impl<'a> PageRedactor<'a> {
@@ -1421,6 +1487,8 @@ impl<'a> PageRedactor<'a> {
             paths: BTreeMap::new(),
             active_clips: BTreeMap::new(),
             clip_stacks: BTreeMap::new(),
+            mcid_stacks: BTreeMap::new(),
+            redacted_mcids: HashSet::new(),
             removed_glyphs: 0,
             removed_runs: Vec::new(),
             pending_removed_run: String::new(),
@@ -1432,6 +1500,15 @@ impl<'a> PageRedactor<'a> {
             scrubbed_marked: 0,
             replaced_images: HashSet::new(),
             replaced_properties: HashSet::new(),
+            unused_resource_refs: HashSet::new(),
+        }
+    }
+
+    fn record_active_mcids(&mut self, depth: usize) {
+        if let Some(stack) = self.mcid_stacks.get(&depth) {
+            for mcid in stack.iter().flatten() {
+                self.redacted_mcids.insert(*mcid);
+            }
         }
     }
 
@@ -1685,6 +1762,7 @@ impl<'a> PageRedactor<'a> {
         if !any_removed {
             return Step::Keep;
         }
+        self.record_active_mcids(context.depth());
         flush_kept(&mut kept_bytes, &mut out_items);
         flush_skip(&mut pending_skip_dist, text.size, &mut out_items);
 
@@ -1719,6 +1797,7 @@ impl<'a> PageRedactor<'a> {
             RedactImageMode::Keep => Ok(Step::Keep),
             RedactImageMode::Remove => {
                 record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                self.record_active_mcids(context.depth());
                 self.removed_images += 1;
                 Ok(Step::Drop)
             }
@@ -1727,6 +1806,7 @@ impl<'a> PageRedactor<'a> {
                     Ok(Step::Keep)
                 } else {
                     record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                    self.record_active_mcids(context.depth());
                     self.removed_images += 1;
                     Ok(Step::Drop)
                 }
@@ -1735,17 +1815,20 @@ impl<'a> PageRedactor<'a> {
                 // If completely covered by one redaction quad, simply drop the image draw call.
                 if self.covered_by_area(img_bounds) {
                     record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                    self.record_active_mcids(context.depth());
                     self.removed_images += 1;
                     return Ok(Step::Drop);
                 }
                 let Ok(image) = context.loader().image(stream, &context.resources()) else {
                     record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                    self.record_active_mcids(context.depth());
                     self.removed_images += 1;
                     return Ok(Step::Drop);
                 };
                 match blank_image_pixels(stream, &image, ctm, &self.quads, context) {
                     Ok(Some(blanked)) => {
                         record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                        self.record_active_mcids(context.depth());
                         self.blanked_images += 1;
                         if is_inline
                             && !blanked.dict.contains_key("SMask")
@@ -1766,6 +1849,7 @@ impl<'a> PageRedactor<'a> {
                         // Decoding a covered image failed; remove the image draw invocation
                         // rather than aborting the whole redaction.
                         record_replaced_image_refs(&mut self.replaced_images, listed, &stream.dict);
+                        self.record_active_mcids(context.depth());
                         self.removed_images += 1;
                         Ok(Step::Drop)
                     }
@@ -1856,6 +1940,7 @@ impl ContentFilter for PageRedactor<'_> {
                     RedactGraphicsMode::RemoveIfCovered => self.covered_by_area(page_bounds),
                 };
             if remove_paint {
+                self.record_active_mcids(depth);
                 self.removed_paths += 1;
                 if let Some(clip) = buf.clip {
                     // Keep the clip path so later content remains clipped accurately, but do not paint.
@@ -1916,60 +2001,217 @@ impl ContentFilter for PageRedactor<'_> {
                     RedactGraphicsMode::RemoveIfCovered => self.covered_by_area(bounds),
                 };
                 if remove_shading {
+                    self.record_active_mcids(depth);
                     self.removed_paths += 1;
                     return Ok(Step::Drop);
                 }
             }
-            // Strip ActualText / Alt / E from inline or named BDC property dictionaries when
-            // scrubbing structure.
+            Operation::EndMarked => {
+                if let Some(stack) = self.mcid_stacks.get_mut(&depth) {
+                    stack.pop();
+                }
+            }
+            Operation::BeginMarked {
+                tag,
+                properties: None,
+            } => {
+                let _ = tag;
+                self.mcid_stacks.entry(depth).or_default().push(None);
+            }
+            // Track active `/MCID` and strip `ActualText` / `Alt` / `E` from inline or named BDC
+            // property dictionaries when scrubbing structure.
             Operation::BeginMarked {
                 tag,
                 properties: Some(Properties::Inline(dict)),
-            } if self.options.scrub_structure
-                && (dict.contains_key("ActualText")
-                    || dict.contains_key("Alt")
-                    || dict.contains_key("E")) =>
-            {
-                let mut cleaned = Dict::clone(dict);
-                cleaned.remove("ActualText");
-                cleaned.remove("Alt");
-                cleaned.remove("E");
-                self.scrubbed_marked += 1;
-                return Ok(Step::Replace(vec![Operation::BeginMarked {
-                    tag: tag.clone(),
-                    properties: Some(Properties::Inline(Arc::new(cleaned))),
-                }]));
+            } => {
+                let mcid = read::int(context.loader().file(), dict, "MCID");
+                self.mcid_stacks.entry(depth).or_default().push(mcid);
+                if self.options.scrub_structure
+                    && (dict.contains_key("ActualText")
+                        || dict.contains_key("Alt")
+                        || dict.contains_key("E"))
+                {
+                    let mut cleaned = Dict::clone(dict);
+                    cleaned.remove("ActualText");
+                    cleaned.remove("Alt");
+                    cleaned.remove("E");
+                    self.scrubbed_marked += 1;
+                    return Ok(Step::Replace(vec![Operation::BeginMarked {
+                        tag: tag.clone(),
+                        properties: Some(Properties::Inline(Arc::new(cleaned))),
+                    }]));
+                }
             }
             Operation::BeginMarked {
                 tag,
                 properties: Some(Properties::Named(prop_name)),
-            } if self.options.scrub_structure => {
-                if let Some(prop_obj) = context.resource(ResourceKind::Properties, prop_name) {
-                    let file = context.loader().file();
-                    if let Some(dict) = file.resolve(&prop_obj).as_dict()
-                        && (dict.contains_key("ActualText")
-                            || dict.contains_key("Alt")
-                            || dict.contains_key("E"))
-                    {
-                        if let Some(prop_ref) = prop_obj.as_reference() {
-                            self.replaced_properties.insert(prop_ref);
-                        }
-                        let mut cleaned = Dict::clone(dict);
-                        cleaned.remove("ActualText");
-                        cleaned.remove("Alt");
-                        cleaned.remove("E");
-                        self.scrubbed_marked += 1;
-                        return Ok(Step::Replace(vec![Operation::BeginMarked {
-                            tag: tag.clone(),
-                            properties: Some(Properties::Inline(Arc::new(cleaned))),
-                        }]));
+            } => {
+                let file = context.loader().file();
+                let prop_obj = context.resource(ResourceKind::Properties, prop_name);
+                let prop_dict = prop_obj
+                    .as_ref()
+                    .and_then(|o| file.resolve(o).as_dict().cloned());
+                let mcid = prop_dict.as_ref().and_then(|d| read::int(file, d, "MCID"));
+                self.mcid_stacks.entry(depth).or_default().push(mcid);
+                if self.options.scrub_structure
+                    && let Some(dict) = prop_dict
+                    && (dict.contains_key("ActualText")
+                        || dict.contains_key("Alt")
+                        || dict.contains_key("E"))
+                {
+                    if let Some(prop_ref) = prop_obj.as_ref().and_then(Object::as_reference) {
+                        self.replaced_properties.insert(prop_ref);
                     }
+                    let mut cleaned = Dict::clone(&dict);
+                    cleaned.remove("ActualText");
+                    cleaned.remove("Alt");
+                    cleaned.remove("E");
+                    self.scrubbed_marked += 1;
+                    return Ok(Step::Replace(vec![Operation::BeginMarked {
+                        tag: tag.clone(),
+                        properties: Some(Properties::Inline(Arc::new(cleaned))),
+                    }]));
                 }
             }
             _ => {}
         }
 
         Ok(Step::Keep)
+    }
+
+    fn finish(
+        &mut self,
+        operations: Vec<Operation>,
+        context: &mut FilterContext<'_>,
+    ) -> Result<Vec<Operation>, ContentError> {
+        if context.kind() == StreamKind::Glyph {
+            return Ok(operations);
+        }
+        // Only prune dead Pattern / ExtGState / Font selectors after redactions occurred in this
+        // page pass so unredacted streams remain untouched.
+        if self.removed_glyphs == 0
+            && self.removed_paths == 0
+            && self.removed_images == 0
+            && self.blanked_images == 0
+        {
+            return Ok(operations);
+        }
+
+        #[derive(Clone, Default)]
+        struct LiveState {
+            font: Option<Name>,
+            fill_pattern: Option<Name>,
+            stroke_pattern: Option<Name>,
+            ext_gstates: Vec<Name>,
+        }
+
+        let mut stack: Vec<LiveState> = Vec::new();
+        let mut cur = LiveState::default();
+        let mut live_fonts: HashSet<Name> = HashSet::new();
+        let mut live_patterns: HashSet<Name> = HashSet::new();
+        let mut live_extgs: HashSet<Name> = HashSet::new();
+
+        for op in &operations {
+            match op {
+                Operation::Save => stack.push(cur.clone()),
+                Operation::Restore => {
+                    if let Some(prev) = stack.pop() {
+                        cur = prev;
+                    }
+                }
+                Operation::Font { name, .. } => cur.font = Some(name.clone()),
+                Operation::Color {
+                    target: PaintTarget::Fill,
+                    pattern,
+                    ..
+                } => cur.fill_pattern = pattern.clone(),
+                Operation::Color {
+                    target: PaintTarget::Stroke,
+                    pattern,
+                    ..
+                } => cur.stroke_pattern = pattern.clone(),
+                Operation::ColorSpace(PaintTarget::Fill, _) => cur.fill_pattern = None,
+                Operation::ColorSpace(PaintTarget::Stroke, _) => cur.stroke_pattern = None,
+                Operation::ExtGState(name) => cur.ext_gstates.push(name.clone()),
+                op if op.shows_text() => {
+                    if let Some(f) = &cur.font {
+                        live_fonts.insert(f.clone());
+                    }
+                    if let Some(p) = &cur.fill_pattern {
+                        live_patterns.insert(p.clone());
+                    }
+                    if let Some(p) = &cur.stroke_pattern {
+                        live_patterns.insert(p.clone());
+                    }
+                    live_extgs.extend(cur.ext_gstates.iter().cloned());
+                }
+                Operation::PaintPath(p) if *p != PathPainting::Discard => {
+                    if p.fill().is_some()
+                        && let Some(pat) = &cur.fill_pattern
+                    {
+                        live_patterns.insert(pat.clone());
+                    }
+                    if p.strokes()
+                        && let Some(pat) = &cur.stroke_pattern
+                    {
+                        live_patterns.insert(pat.clone());
+                    }
+                    live_extgs.extend(cur.ext_gstates.iter().cloned());
+                }
+                Operation::Shading(_) | Operation::XObject(_) | Operation::InlineImage(_) => {
+                    if let Some(f) = &cur.font {
+                        live_fonts.insert(f.clone());
+                    }
+                    if let Some(p) = &cur.fill_pattern {
+                        live_patterns.insert(p.clone());
+                    }
+                    if let Some(p) = &cur.stroke_pattern {
+                        live_patterns.insert(p.clone());
+                    }
+                    live_extgs.extend(cur.ext_gstates.iter().cloned());
+                }
+                _ => {}
+            }
+        }
+
+        let mut pruned = Vec::with_capacity(operations.len());
+        for op in operations {
+            match &op {
+                Operation::Font { name, .. } if !live_fonts.contains(name) => {
+                    if let Some(obj) = context.resource(ResourceKind::Font, name)
+                        && let Some(id) = obj.as_reference()
+                    {
+                        self.unused_resource_refs.insert(id);
+                    }
+                }
+                Operation::Color {
+                    pattern: Some(name),
+                    ..
+                } if !live_patterns.contains(name) => {
+                    if let Some(obj) = context.resource(ResourceKind::Pattern, name)
+                        && let Some(id) = obj.as_reference()
+                    {
+                        self.unused_resource_refs.insert(id);
+                    }
+                }
+                Operation::ExtGState(name) if !live_extgs.contains(name) => {
+                    if let Some(obj) = context.resource(ResourceKind::ExtGState, name) {
+                        if let Some(id) = obj.as_reference() {
+                            self.unused_resource_refs.insert(id);
+                        }
+                        let file = context.loader().file();
+                        if let Object::Dict(gs) = file.resolve(&obj)
+                            && let Object::Dict(smask) = file.get(&gs, "SMask")
+                            && let Some(g_id) = smask.get("G").and_then(Object::as_reference)
+                        {
+                            self.unused_resource_refs.insert(g_id);
+                        }
+                    }
+                }
+                _ => pruned.push(op),
+            }
+        }
+        Ok(pruned)
     }
 
     fn needs_position(&self) -> bool {
@@ -2606,10 +2848,37 @@ fn scrub_redacted_page_artifacts(edit: &mut Edit, page_index: usize) -> Result<(
     Ok(())
 }
 
+fn collect_annot_or_field_terms(file: &File, dict: &Dict, out: &mut Vec<String>) {
+    for key in [
+        "Contents",
+        "Subj",
+        "RC",
+        "OverlayText",
+        "V",
+        "DV",
+        "RV",
+        "TU",
+    ] {
+        if let Some(text) = read::text(file, dict, key) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !out.iter().any(|t| t == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    for opt in choice_opt_texts(file, dict) {
+        let trimmed = opt.trim();
+        if !trimmed.is_empty() && !out.iter().any(|t| t == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+}
+
 fn remove_overlapping_annotations(
     edit: &mut Edit,
     page_index: usize,
     quads: &[Quad],
+    removed_terms: &mut Vec<String>,
 ) -> Result<usize, ProtectError> {
     let file = edit.file().clone();
     let page = file.page(page_index)?;
@@ -2623,7 +2892,7 @@ fn remove_overlapping_annotations(
     }
     let mut kept = Vec::with_capacity(annots.len());
     let mut removed_ids: HashSet<u32> = HashSet::new();
-    let mut parent_field_ids: HashSet<u32> = HashSet::new();
+    let mut parent_queue: Vec<ObjRef> = Vec::new();
     let mut removed = 0;
 
     for item in annots {
@@ -2644,11 +2913,12 @@ fn remove_overlapping_annotations(
             });
         if rect_overlaps || quad_overlaps {
             removed += 1;
+            collect_annot_or_field_terms(&file, dict, removed_terms);
             let subtype = read::name(&file, dict, "Subtype");
             if subtype.as_deref() == Some("Widget")
                 && let Some(parent_id) = dict.get("Parent").and_then(Object::as_reference)
             {
-                parent_field_ids.insert(parent_id.number);
+                parent_queue.push(parent_id);
             }
             if let Some(id) = item.as_reference() {
                 if subtype.as_deref() == Some("Popup")
@@ -2676,9 +2946,13 @@ fn remove_overlapping_annotations(
                 dict.set("Annots", kept);
             }
         })?;
-        // Prune deleted widget references from parent `/Kids` chains and `/AcroForm /Fields`.
-        for parent_num in parent_field_ids {
-            let parent_ref = ObjRef::new(parent_num, 0);
+        // Walk full multi-level `/Parent` chains up to `/AcroForm /Fields`, scrubbing and pruning
+        // any field node whose `/Kids` have all been removed.
+        let mut seen_parents: HashSet<u32> = HashSet::new();
+        while let Some(parent_ref) = parent_queue.pop() {
+            if !seen_parents.insert(parent_ref.number) || seen_parents.len() > 256 {
+                continue;
+            }
             let snap = edit.file().clone();
             if let Object::Dict(parent_dict) = snap.object(parent_ref) {
                 let kids = read::array(&snap, &parent_dict, "Kids");
@@ -2690,14 +2964,23 @@ fn remove_overlapping_annotations(
                     })
                     .collect();
                 if remaining_kids.is_empty() {
-                    removed_ids.insert(parent_num);
+                    collect_annot_or_field_terms(&snap, &parent_dict, removed_terms);
+                    removed_ids.insert(parent_ref.number);
+                    if let Some(grandparent) =
+                        parent_dict.get("Parent").and_then(Object::as_reference)
+                    {
+                        parent_queue.push(grandparent);
+                    }
                     let _ = edit.update_dict(parent_ref, |d| {
                         d.remove("Kids");
                         d.remove("V");
                         d.remove("DV");
                         d.remove("RV");
+                        d.remove("Opt");
+                        d.remove("TU");
                         d.remove("AP");
                     });
+                    edit.delete(parent_ref);
                 } else {
                     let _ = edit.update_dict(parent_ref, |d| d.set("Kids", remaining_kids));
                 }
@@ -2901,27 +3184,111 @@ fn draw_overlays(
     Ok(())
 }
 
-fn scrub_structure_tree(edit: &mut Edit, terms: &[String]) -> usize {
+struct StructScrubCtx<'a> {
+    terms: &'a [String],
+    redacted_mcids_by_page: &'a HashMap<u32, HashSet<i64>>,
+    visited: HashSet<u32>,
+    count: usize,
+}
+
+fn scrub_structure_tree(
+    edit: &mut Edit,
+    terms: &[String],
+    redacted_mcids_by_page: &HashMap<u32, HashSet<i64>>,
+) -> usize {
     let file = edit.file().clone();
     let root = file.root();
-    let Some(struct_ref) = root.get("StructTreeRoot").and_then(Object::as_reference) else {
+    let Some(struct_entry) = root.get("StructTreeRoot").cloned() else {
         return 0;
     };
-    let mut visited = HashSet::new();
-    let mut count = 0;
-    scrub_struct_object(edit, struct_ref, terms, &mut visited, 0, &mut count);
-    count
+    let mut ctx = StructScrubCtx {
+        terms,
+        redacted_mcids_by_page,
+        visited: HashSet::new(),
+        count: 0,
+    };
+    if let Some(struct_ref) = struct_entry.as_reference() {
+        scrub_struct_object(edit, struct_ref, None, 0, &mut ctx);
+    } else if let Some(struct_dict) = struct_entry.as_dict() {
+        let (updated, modified) = scrub_struct_dict(edit, struct_dict, None, 0, &mut ctx);
+        if modified {
+            edit.update_root(|r| r.set("StructTreeRoot", updated));
+        }
+    }
+    ctx.count
+}
+
+fn struct_dict_matches_redacted_mcid(
+    file: &File,
+    dict: &Dict,
+    inherited_pg: Option<u32>,
+    redacted_mcids_by_page: &HashMap<u32, HashSet<i64>>,
+) -> bool {
+    if redacted_mcids_by_page.is_empty() {
+        return false;
+    }
+    let pg = dict
+        .get("Pg")
+        .and_then(Object::as_reference)
+        .map(|id| id.number)
+        .or(inherited_pg);
+
+    let check_mcid = |page_opt: Option<u32>, mcid: i64| -> bool {
+        match page_opt {
+            Some(page_num) => redacted_mcids_by_page
+                .get(&page_num)
+                .is_some_and(|set| set.contains(&mcid)),
+            None => redacted_mcids_by_page
+                .values()
+                .any(|set| set.contains(&mcid)),
+        }
+    };
+
+    if let Some(mcid) = read::int(file, dict, "MCID")
+        && check_mcid(pg, mcid)
+    {
+        return true;
+    }
+
+    let kids = match file.get(dict, "K") {
+        Object::Array(items) => Vec::clone(&items),
+        other => vec![other],
+    };
+    for kid in kids {
+        match file.resolve(&kid) {
+            Object::Int(mcid) => {
+                if check_mcid(pg, mcid) {
+                    return true;
+                }
+            }
+            Object::Dict(kdict) => {
+                if read::name(file, &kdict, "Type").as_deref() == Some("MCR")
+                    && let Some(mcid) = read::int(file, &kdict, "MCID")
+                {
+                    let mcr_pg = kdict
+                        .get("Pg")
+                        .and_then(Object::as_reference)
+                        .map(|id| id.number)
+                        .or(pg);
+                    if check_mcid(mcr_pg, mcid) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn scrub_struct_object(
     edit: &mut Edit,
     id: ObjRef,
-    terms: &[String],
-    visited: &mut HashSet<u32>,
+    inherited_pg: Option<u32>,
     depth: usize,
-    count: &mut usize,
+    ctx: &mut StructScrubCtx<'_>,
 ) {
-    if depth >= MAX_STRUCT_DEPTH || !visited.insert(id.number) {
+    if depth >= MAX_STRUCT_DEPTH || !ctx.visited.insert(id.number) {
         return;
     }
     let file = edit.file().clone();
@@ -2929,30 +3296,113 @@ fn scrub_struct_object(
     let Some(dict) = obj.as_dict() else {
         return;
     };
+    let (updated, modified) = scrub_struct_dict(edit, dict, inherited_pg, depth, ctx);
+    if modified {
+        edit.set(id, updated);
+    }
+}
+
+fn scrub_struct_dict(
+    edit: &mut Edit,
+    dict: &Dict,
+    inherited_pg: Option<u32>,
+    depth: usize,
+    ctx: &mut StructScrubCtx<'_>,
+) -> (Dict, bool) {
+    if depth >= MAX_STRUCT_DEPTH {
+        return (dict.clone(), false);
+    }
+    let file = edit.file().clone();
+    let current_pg = dict
+        .get("Pg")
+        .and_then(Object::as_reference)
+        .map(|id| id.number)
+        .or(inherited_pg);
+    let mcid_hit =
+        struct_dict_matches_redacted_mcid(&file, dict, current_pg, ctx.redacted_mcids_by_page);
+
     let mut updated = dict.clone();
     let mut modified = false;
     for key in ["ActualText", "Alt", "E", "T"] {
         if let Some(text) = read::text(&file, dict, key)
-            && contains_any_term(&text, terms)
+            && (mcid_hit || contains_any_term(&text, ctx.terms))
         {
             updated.remove(key);
             modified = true;
-            *count += 1;
+            ctx.count += 1;
         }
     }
-    if modified {
-        edit.set(id, updated);
-    }
-    // Recurse into children (/K).
-    let kids = match file.get(dict, "K") {
-        Object::Array(items) => Vec::clone(&items),
-        other => vec![other],
-    };
-    for kid in kids {
-        if let Some(kid_ref) = kid.as_reference() {
-            scrub_struct_object(edit, kid_ref, terms, visited, depth + 1, count);
+
+    // Recurse into both indirect and inline (direct) `/K` children.
+    if let Some(k_entry) = dict.get("K").cloned() {
+        match k_entry {
+            Object::Reference(kid_ref) => {
+                let resolved = file.object(kid_ref);
+                if let Object::Array(items) = resolved {
+                    let mut new_items = Vec::with_capacity(items.len());
+                    let mut arr_modified = false;
+                    for item in items.iter() {
+                        if let Some(item_ref) = item.as_reference() {
+                            scrub_struct_object(edit, item_ref, current_pg, depth + 1, ctx);
+                            new_items.push(item.clone());
+                        } else if let Some(item_dict) = item.as_dict() {
+                            let (child_upd, child_mod) =
+                                scrub_struct_dict(edit, item_dict, current_pg, depth + 1, ctx);
+                            if child_mod {
+                                arr_modified = true;
+                                new_items.push(Object::from(child_upd));
+                            } else {
+                                new_items.push(item.clone());
+                            }
+                        } else {
+                            new_items.push(item.clone());
+                        }
+                    }
+                    if arr_modified {
+                        edit.set(kid_ref, new_items);
+                    }
+                } else {
+                    scrub_struct_object(edit, kid_ref, current_pg, depth + 1, ctx);
+                }
+            }
+            Object::Dict(kid_dict) => {
+                let (child_upd, child_mod) =
+                    scrub_struct_dict(edit, &kid_dict, current_pg, depth + 1, ctx);
+                if child_mod {
+                    updated.set("K", child_upd);
+                    modified = true;
+                }
+            }
+            Object::Array(items) => {
+                let mut new_items = Vec::with_capacity(items.len());
+                let mut arr_modified = false;
+                for item in items.iter() {
+                    if let Some(item_ref) = item.as_reference() {
+                        scrub_struct_object(edit, item_ref, current_pg, depth + 1, ctx);
+                        new_items.push(item.clone());
+                    } else if let Some(item_dict) = item.as_dict() {
+                        let (child_upd, child_mod) =
+                            scrub_struct_dict(edit, item_dict, current_pg, depth + 1, ctx);
+                        if child_mod {
+                            arr_modified = true;
+                            new_items.push(Object::from(child_upd));
+                        } else {
+                            new_items.push(item.clone());
+                        }
+                    } else {
+                        new_items.push(item.clone());
+                    }
+                }
+                if arr_modified {
+                    updated.set("K", new_items);
+                    modified = true;
+                }
+            }
+            _ => {}
         }
     }
+
+    (updated, modified)
 }
 
 fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
@@ -3044,11 +3494,19 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
         }
     }
 
-    // 2. Outlines (bookmarks).
+    // 2. Outlines (bookmarks), supporting both indirect and inline (direct) outline dicts.
     let file = edit.file().clone();
-    if let Some(outline_ref) = file.root().get("Outlines").and_then(Object::as_reference) {
+    if let Some(outline_entry) = file.root().get("Outlines").cloned() {
         let mut seen = HashSet::new();
-        scrub_outline_node(edit, outline_ref, terms, &mut seen, &mut count);
+        if let Some(outline_ref) = outline_entry.as_reference() {
+            scrub_outline_node(edit, outline_ref, terms, &mut seen, 0, &mut count);
+        } else if let Some(outline_dict) = outline_entry.as_dict() {
+            let (updated, modified) =
+                scrub_outline_dict(edit, outline_dict, terms, &mut seen, 0, &mut count);
+            if modified {
+                edit.update_root(|r| r.set("Outlines", updated));
+            }
+        }
     }
 
     // 3. Form field values (/V, /DV, /RV, /TU, choice /Opt), widget /Kids /AP, and /AcroForm /XFA.
@@ -3161,6 +3619,7 @@ fn scrub_outline_node(
     root_id: ObjRef,
     terms: &[String],
     seen: &mut HashSet<u32>,
+    depth: usize,
     count: &mut usize,
 ) {
     let mut stack = vec![root_id];
@@ -3171,23 +3630,91 @@ fn scrub_outline_node(
             let Some(dict) = obj.as_dict() else {
                 break;
             };
+            let mut updated = dict.clone();
+            let mut modified = false;
             if let Some(title) = read::text(&file, dict, "Title")
                 && contains_any_term(&title, terms)
             {
-                let _ = edit.update_dict(cur_id, |d| {
-                    d.set("Title", PdfString::from_text("[Redacted]"));
-                });
+                updated.set("Title", PdfString::from_text("[Redacted]"));
+                modified = true;
                 *count += 1;
             }
-            if let Some(first) = dict.get("First").and_then(Object::as_reference) {
-                stack.push(first);
+            if let Some(first_entry) = dict.get("First").cloned() {
+                if let Some(first_ref) = first_entry.as_reference() {
+                    stack.push(first_ref);
+                } else if let Some(first_dict) = first_entry.as_dict() {
+                    let (child_upd, child_mod) =
+                        scrub_outline_dict(edit, first_dict, terms, seen, depth + 1, count);
+                    if child_mod {
+                        updated.set("First", child_upd);
+                        modified = true;
+                    }
+                }
             }
-            match dict.get("Next").and_then(Object::as_reference) {
+            let next_ref = if let Some(next_entry) = dict.get("Next").cloned() {
+                if let Some(next_id) = next_entry.as_reference() {
+                    Some(next_id)
+                } else if let Some(next_dict) = next_entry.as_dict() {
+                    let (sib_upd, sib_mod) =
+                        scrub_outline_dict(edit, next_dict, terms, seen, depth + 1, count);
+                    if sib_mod {
+                        updated.set("Next", sib_upd);
+                        modified = true;
+                    }
+                    None
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if modified {
+                edit.set(cur_id, updated);
+            }
+            match next_ref {
                 Some(next) => cur_id = next,
                 None => break,
             }
         }
     }
+}
+
+fn scrub_outline_dict(
+    edit: &mut Edit,
+    dict: &Dict,
+    terms: &[String],
+    seen: &mut HashSet<u32>,
+    depth: usize,
+    count: &mut usize,
+) -> (Dict, bool) {
+    if depth >= MAX_STRUCT_DEPTH {
+        return (dict.clone(), false);
+    }
+    let file = edit.file().clone();
+    let mut updated = dict.clone();
+    let mut modified = false;
+    if let Some(title) = read::text(&file, dict, "Title")
+        && contains_any_term(&title, terms)
+    {
+        updated.set("Title", PdfString::from_text("[Redacted]"));
+        modified = true;
+        *count += 1;
+    }
+    for key in ["First", "Next"] {
+        if let Some(child_entry) = dict.get(key).cloned() {
+            if let Some(child_ref) = child_entry.as_reference() {
+                scrub_outline_node(edit, child_ref, terms, seen, depth + 1, count);
+            } else if let Some(child_dict) = child_entry.as_dict() {
+                let (child_upd, child_mod) =
+                    scrub_outline_dict(edit, child_dict, terms, seen, depth + 1, count);
+                if child_mod {
+                    updated.set(key, child_upd);
+                    modified = true;
+                }
+            }
+        }
+    }
+    (updated, modified)
 }
 
 fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
@@ -3418,12 +3945,41 @@ fn extract_stream_text(
     let fonts = read::dict(file, resources, "Font");
     let xobjects = read::dict(file, resources, "XObject");
     let props_res = read::dict(file, resources, "Properties");
+    let patterns = read::dict(file, resources, "Pattern");
+    let extgstates = read::dict(file, resources, "ExtGState");
 
     for op in OperationParser::new(bytes, file.limits().max_depth) {
         match op {
             Operation::Font { name, .. } => {
                 if let Some(font_obj) = fonts.get_bytes(name.as_bytes()) {
                     current_font = loader.font(font_obj).ok();
+                    // Also inspect Type 3 /CharProcs streams if this font is a Type 3 font.
+                    if let Object::Dict(font_dict) = file.resolve(font_obj)
+                        && read::name(file, &font_dict, "Subtype").as_deref() == Some("Type3")
+                        && let Object::Dict(procs) = file.get(&font_dict, "CharProcs")
+                    {
+                        let font_res = match file.get(&font_dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        for (_, proc_val) in procs.iter() {
+                            let ok = proc_val
+                                .as_reference()
+                                .is_none_or(|id| visited_forms.insert(id.number));
+                            if ok && let Object::Stream(stream) = file.resolve(proc_val) {
+                                let decoded = file.stream_bytes(&stream).data;
+                                extract_stream_text(
+                                    file,
+                                    loader,
+                                    &decoded,
+                                    &font_res,
+                                    visited_forms,
+                                    depth + 1,
+                                    out,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             Operation::ShowText(s)
@@ -3490,6 +4046,59 @@ fn extract_stream_text(
                     }
                 }
             }
+            Operation::Color {
+                pattern: Some(name),
+                ..
+            } => {
+                if let Some(obj) = patterns.get_bytes(name.as_bytes()) {
+                    let ok = obj
+                        .as_reference()
+                        .is_none_or(|id| visited_forms.insert(id.number));
+                    if ok && let Object::Stream(stream) = file.resolve(obj) {
+                        let pat_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        let decoded = file.stream_bytes(&stream).data;
+                        extract_stream_text(
+                            file,
+                            loader,
+                            &decoded,
+                            &pat_res,
+                            visited_forms,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
+            Operation::ExtGState(name) => {
+                if let Some(obj) = extgstates.get_bytes(name.as_bytes())
+                    && let Object::Dict(gs) = file.resolve(obj)
+                    && let Object::Dict(smask) = file.get(&gs, "SMask")
+                    && let Some(g_obj) = smask.get("G")
+                {
+                    let ok = g_obj
+                        .as_reference()
+                        .is_none_or(|id| visited_forms.insert(id.number));
+                    if ok && let Object::Stream(stream) = file.resolve(g_obj) {
+                        let g_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        let decoded = file.stream_bytes(&stream).data;
+                        extract_stream_text(
+                            file,
+                            loader,
+                            &decoded,
+                            &g_res,
+                            visited_forms,
+                            depth + 1,
+                            out,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -3514,27 +4123,47 @@ fn check_outline_nodes(
     seen: &mut HashSet<u32>,
     check: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
 ) -> Result<(), ProtectError> {
-    let mut stack = Vec::new();
-    if let Some(first) = parent.get("First").and_then(Object::as_reference) {
-        stack.push(first);
-    }
-    while let Some(mut cur_id) = stack.pop() {
-        while seen.insert(cur_id.number) {
-            let obj = file.object(cur_id);
-            let Some(dict) = obj.as_dict() else {
-                break;
-            };
-            if let Some(title) = read::text(file, dict, "Title") {
-                check("outline title", &title)?;
-            }
-            if let Some(first) = dict.get("First").and_then(Object::as_reference) {
-                stack.push(first);
-            }
-            match dict.get("Next").and_then(Object::as_reference) {
-                Some(next) => cur_id = next,
-                None => break,
-            }
+    fn walk_outline_obj(
+        file: &File,
+        obj: &Object,
+        seen: &mut HashSet<u32>,
+        depth: usize,
+        check: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    ) -> Result<(), ProtectError> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Ok(());
         }
+        let dict = if let Some(id) = obj.as_reference() {
+            if !seen.insert(id.number) {
+                return Ok(());
+            }
+            let resolved = file.object(id);
+            let Some(d) = resolved.as_dict().cloned() else {
+                return Ok(());
+            };
+            d
+        } else if let Some(d) = obj.as_dict() {
+            d.clone()
+        } else {
+            return Ok(());
+        };
+        if let Some(title) = read::text(file, &dict, "Title") {
+            check("outline title", &title)?;
+        }
+        if let Some(first) = dict.get("First") {
+            walk_outline_obj(file, first, seen, depth + 1, check)?;
+        }
+        if let Some(next) = dict.get("Next") {
+            walk_outline_obj(file, next, seen, depth + 1, check)?;
+        }
+        Ok(())
+    }
+
+    if let Some(title) = read::text(file, parent, "Title") {
+        check("outline title", &title)?;
+    }
+    if let Some(first) = parent.get("First") {
+        walk_outline_obj(file, first, seen, 0, check)?;
     }
     Ok(())
 }
@@ -3854,9 +4483,17 @@ fn collect_stream_drawn_refs(
     let props = read::dict(file, resources, "Properties");
     let extgstates = read::dict(file, resources, "ExtGState");
     let patterns = read::dict(file, resources, "Pattern");
+    let fonts = read::dict(file, resources, "Font");
 
     for op in OperationParser::new(bytes, file.limits().max_depth) {
         match op {
+            Operation::Font { name, .. } => {
+                if let Some(obj) = fonts.get_bytes(name.as_bytes())
+                    && let Some(id) = obj.as_reference()
+                {
+                    out.insert(id);
+                }
+            }
             Operation::XObject(name) => {
                 if let Some(obj) = xobjects.get_bytes(name.as_bytes()) {
                     if let Some(id) = obj.as_reference() {
@@ -3906,32 +4543,36 @@ fn collect_stream_drawn_refs(
                 }
             }
             Operation::ExtGState(name) => {
-                if let Some(obj) = extgstates.get_bytes(name.as_bytes())
-                    && let Object::Dict(gs) = file.resolve(obj)
-                    && let Object::Dict(smask) = file.get(&gs, "SMask")
-                    && let Some(g_obj) = smask.get("G")
-                    && let Object::Stream(stream) = file.resolve(g_obj)
-                {
-                    if let Some(id) = g_obj.as_reference() {
+                if let Some(obj) = extgstates.get_bytes(name.as_bytes()) {
+                    if let Some(id) = obj.as_reference() {
                         out.insert(id);
                     }
-                    let proceed = g_obj
-                        .as_reference()
-                        .is_none_or(|id| visited_streams.insert(id.number));
-                    if proceed {
-                        let g_res = match file.get(&stream.dict, "Resources") {
-                            Object::Dict(d) => d,
-                            _ => Arc::clone(resources),
-                        };
-                        let data = file.stream_bytes(&stream).data;
-                        collect_stream_drawn_refs(
-                            file,
-                            &data,
-                            &g_res,
-                            visited_streams,
-                            depth + 1,
-                            out,
-                        );
+                    if let Object::Dict(gs) = file.resolve(obj)
+                        && let Object::Dict(smask) = file.get(&gs, "SMask")
+                        && let Some(g_obj) = smask.get("G")
+                        && let Object::Stream(stream) = file.resolve(g_obj)
+                    {
+                        if let Some(id) = g_obj.as_reference() {
+                            out.insert(id);
+                        }
+                        let proceed = g_obj
+                            .as_reference()
+                            .is_none_or(|id| visited_streams.insert(id.number));
+                        if proceed {
+                            let g_res = match file.get(&stream.dict, "Resources") {
+                                Object::Dict(d) => d,
+                                _ => Arc::clone(resources),
+                            };
+                            let data = file.stream_bytes(&stream).data;
+                            collect_stream_drawn_refs(
+                                file,
+                                &data,
+                                &g_res,
+                                visited_streams,
+                                depth + 1,
+                                out,
+                            );
+                        }
                     }
                 }
             }
@@ -3939,29 +4580,29 @@ fn collect_stream_drawn_refs(
                 pattern: Some(name),
                 ..
             } => {
-                if let Some(obj) = patterns.get_bytes(name.as_bytes())
-                    && let Object::Stream(stream) = file.resolve(obj)
-                {
+                if let Some(obj) = patterns.get_bytes(name.as_bytes()) {
                     if let Some(id) = obj.as_reference() {
                         out.insert(id);
                     }
-                    let proceed = obj
-                        .as_reference()
-                        .is_none_or(|id| visited_streams.insert(id.number));
-                    if proceed {
-                        let pat_res = match file.get(&stream.dict, "Resources") {
-                            Object::Dict(d) => d,
-                            _ => Arc::clone(resources),
-                        };
-                        let data = file.stream_bytes(&stream).data;
-                        collect_stream_drawn_refs(
-                            file,
-                            &data,
-                            &pat_res,
-                            visited_streams,
-                            depth + 1,
-                            out,
-                        );
+                    if let Object::Stream(stream) = file.resolve(obj) {
+                        let proceed = obj
+                            .as_reference()
+                            .is_none_or(|id| visited_streams.insert(id.number));
+                        if proceed {
+                            let pat_res = match file.get(&stream.dict, "Resources") {
+                                Object::Dict(d) => d,
+                                _ => Arc::clone(resources),
+                            };
+                            let data = file.stream_bytes(&stream).data;
+                            collect_stream_drawn_refs(
+                                file,
+                                &data,
+                                &pat_res,
+                                visited_streams,
+                                depth + 1,
+                                out,
+                            );
+                        }
                     }
                 }
             }
@@ -3996,7 +4637,7 @@ fn purge_unused_resource_refs(edit: &mut Edit, purgeable: &HashSet<ObjRef>) {
     ) -> Option<Dict> {
         let mut changed = false;
         let mut updated = res_dict.clone();
-        for category in ["XObject", "Properties"] {
+        for category in ["XObject", "Properties", "Pattern", "ExtGState", "Font"] {
             let Some(entry) = res_dict.get(category) else {
                 continue;
             };
@@ -5065,5 +5706,144 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn redacts_inline_struct_tree_outlines_mcid_linked_short_and_image_alt_and_multi_filter_streams()
+     {
+        // 1. Inline /StructTreeRoot + inline /K + inline /Outlines + short 3-char PIN linked by MCID.
+        let c0 = stream(
+            "",
+            "/P <</MCID 7>> BDC BT /F1 12 Tf 10 50 Td (429) Tj ET EMC",
+        );
+        let file = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R\
+             /StructTreeRoot<</Type/StructTreeRoot/K<</Type/StructElem/S/P/Pg 3 0 R/K 7/Alt(Confidential PIN 429)>>>>\
+             /Outlines<</Type/Outlines/First<</Title(SecretBookmarkTitle)>>>>\
+             >>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Resources<</Font<</F1 5 0 R>>>>/Contents 4 0 R>>endobj \
+             4 0 obj{c0}endobj \
+             5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>endobj"
+        ));
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 80.0, 70.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            extra_terms: vec!["SecretBookmarkTitle".into()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, report) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+        assert!(report.scrubbed_structure_entries >= 1);
+        assert!(report.scrubbed_metadata_entries >= 1);
+        let st_root = clean.get(&clean.root(), "StructTreeRoot");
+        let st_k = clean.get(st_root.as_dict().expect("st dict"), "K");
+        assert!(
+            st_k.as_dict().expect("k dict").get("Alt").is_none(),
+            "MCID-linked inline /Alt must be scrubbed even for 3-char text"
+        );
+        let outlines = clean.get(&clean.root(), "Outlines");
+        let first = clean.get(outlines.as_dict().expect("outlines"), "First");
+        assert_eq!(
+            read::text(&clean, first.as_dict().expect("first"), "Title").as_deref(),
+            Some("[Redacted]")
+        );
+
+        // 2. scan_raw_pdf_bytes decodes ASCIIHexDecode and RunLengthDecode streams.
+        let hex_payload = rupdf_codec::encode_ascii_hex(b"(LeakedSecretHex) Tj");
+        let raw_hex_pdf = format!(
+            "%PDF-1.7\n1 0 obj<</Filter/ASCIIHexDecode/Length {}>>stream\n{}\nendstream endobj\n",
+            hex_payload.len(),
+            String::from_utf8_lossy(&hex_payload)
+        );
+        let terms = vec!["leakedsecrethex".to_owned()];
+        let check = |place: &str, text: &str| -> Result<(), ProtectError> {
+            let folded = fold_for_search(text);
+            if folded.as_str().contains(&terms[0]) {
+                return Err(ProtectError::TextRemains(place.to_owned()));
+            }
+            Ok(())
+        };
+        assert!(matches!(
+            scan_raw_pdf_bytes(raw_hex_pdf.as_bytes(), &[], &check, &CancelToken::default()),
+            Err(ProtectError::TextRemains(_))
+        ));
+
+        let rl_payload = rupdf_codec::encode_run_length(b"(LeakedSecretRL) Tj");
+        let mut raw_rl_pdf = format!(
+            "%PDF-1.7\n1 0 obj<</Filter/RunLengthDecode/Length {}>>stream\n",
+            rl_payload.len()
+        )
+        .into_bytes();
+        raw_rl_pdf.extend_from_slice(&rl_payload);
+        raw_rl_pdf.extend_from_slice(b"\nendstream endobj\n");
+        let check_rl = |place: &str, text: &str| -> Result<(), ProtectError> {
+            let folded = fold_for_search(text);
+            if folded.as_str().contains("leakedsecretrl") {
+                return Err(ProtectError::TextRemains(place.to_owned()));
+            }
+            Ok(())
+        };
+        assert!(matches!(
+            scan_raw_pdf_bytes(&raw_rl_pdf, &[], &check_rl, &CancelToken::default()),
+            Err(ProtectError::TextRemains(_))
+        ));
+    }
+
+    #[test]
+    fn redacting_pattern_path_purges_unreferenced_pattern_and_multi_level_widget_parent() {
+        let pat_stream = stream(
+            "/Type/Pattern/PatternType 1/PaintType 1/TilingType 1/BBox[0 0 50 50]/XStep 50/YStep 50/Resources<</Font<</F1 6 0 R>>>>",
+            "BT /F1 10 Tf 2 20 Td (PatternSecret) Tj ET",
+        );
+        let c0 = stream("", "/Pattern cs /P1 scn 10 10 40 40 re f");
+        let file = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R/AcroForm<</Fields[8 0 R]>>>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 200 200]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Resources<</Pattern<</P1 5 0 R>>>>/Contents 4 0 R/Annots[10 0 R]>>endobj \
+             4 0 obj{c0}endobj \
+             5 0 obj{pat_stream}endobj \
+             6 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>endobj \
+             8 0 obj<</FT/Tx/T(Group)/V(GrandparentSecret)/Kids[9 0 R]>>endobj \
+             9 0 obj<</T(Sub)/Parent 8 0 R/Kids[10 0 R]>>endobj \
+             10 0 obj<</Type/Annot/Subtype/Widget/Parent 9 0 R/Rect[100 100 180 140]/V(WidgetSecret)>>endobj"
+        ));
+        let loader = test_loader(file.clone());
+        let areas = vec![RedactionArea::rect(0, Rect::new(0.0, 0.0, 200.0, 200.0))];
+        let opts = RedactOptions {
+            default_overlay: None,
+            extra_terms: vec![
+                "PatternSecret".into(),
+                "GrandparentSecret".into(),
+                "WidgetSecret".into(),
+            ],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, report) =
+            redact(&file, &loader, &areas, &opts, &CancelToken::default()).expect("redacts");
+        assert!(report.removed_paths >= 1);
+        assert_eq!(report.removed_annotations, 1);
+        assert!(
+            clean.get(&clean.root(), "AcroForm").is_null(),
+            "multi-level parent field chain should be cleaned out of AcroForm"
+        );
+        // Pattern stream must be purged completely from compacted output.
+        let clean_bytes = write(
+            &clean,
+            &WriteOptions {
+                mode: WriteMode::Rewrite,
+                garbage: Garbage::Compact,
+                ..WriteOptions::default()
+            },
+        )
+        .expect("writes");
+        assert!(
+            !clean_bytes
+                .windows(b"PatternSecret".len())
+                .any(|w| w == b"PatternSecret")
+        );
     }
 }

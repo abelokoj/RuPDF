@@ -162,9 +162,10 @@ fn write_exact_html_internal(
             format_real_f32(page_h),
         )?;
 
+        let id_prefix = format!("p{}-", page_idx + 1);
         let bg_svg = match display_list {
-            Some(list) => render_background_layer(list, bounds, scale)?,
-            None => render_text_page_background(page, bounds, scale),
+            Some(list) => render_background_layer(list, bounds, scale, &id_prefix)?,
+            None => render_text_page_background(page, bounds, scale, &id_prefix),
         };
         if let Some(svg) = bg_svg {
             writeln!(out, "{svg}")?;
@@ -327,7 +328,17 @@ fn build_span_css(page: &TextPage, ch: &TextChar, scale: f32) -> String {
         (false, true) => css.push_str("text-decoration:line-through;"),
         (false, false) => {}
     }
-    if ch.color != ColorRgba8::BLACK {
+    if ch.color.a < 255 {
+        let alpha = f32::from(ch.color.a) / 255.0;
+        let _ = write!(
+            css,
+            "color:rgba({},{},{},{});",
+            ch.color.r,
+            ch.color.g,
+            ch.color.b,
+            format_real_f32(alpha),
+        );
+    } else if ch.color != ColorRgba8::BLACK {
         let _ = write!(
             css,
             "color:#{:02x}{:02x}{:02x};",
@@ -1080,5 +1091,141 @@ mod tests {
             "rotated text must anchor at baseline origin (100, 200), got: {line_tag}"
         );
         assert!(line_tag.contains("transform-origin:0 0;transform:rotate(-90deg)"));
+    }
+
+    #[test]
+    fn multi_page_exact_html_emits_globally_unique_svg_ids() {
+        use std::collections::HashSet;
+
+        use rupdf_color::ColorParams;
+        use rupdf_display::FillRule;
+
+        use crate::picture::tests::two_pixels;
+
+        let build_page = || {
+            let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 200.0));
+            let mut clip = rupdf_core::Path::new();
+            clip.rect(Rect::new(10.0, 10.0, 180.0, 180.0));
+            builder.push(Event::ClipPath {
+                path: Arc::new(clip),
+                rule: FillRule::NonZero,
+                transform: Matrix::IDENTITY,
+            });
+            builder.push(Event::FillImage {
+                image: two_pixels(false, None),
+                transform: Matrix::new(40.0, 0.0, 0.0, 20.0, 20.0, 20.0),
+                alpha: 1.0,
+                params: ColorParams::default(),
+            });
+            builder.push(Event::PopClip);
+            let list = builder.finish();
+            let page =
+                TextPage::from_display_list(&list, &StextOptions::semantic(), &CancelToken::new())
+                    .expect("extracts text page");
+            (page, list)
+        };
+
+        let (p1, dl1) = build_page();
+        let (p2, dl2) = build_page();
+
+        let assert_unique_ids = |html: &str| {
+            let mut ids = HashSet::new();
+            let mut rest = html;
+            while let Some(pos) = rest.find("id=\"") {
+                rest = &rest[pos + 4..];
+                let end = rest.find('"').expect("closing quote on id");
+                let id = &rest[..end];
+                assert!(ids.insert(id.to_owned()), "duplicate SVG id {id:?} in HTML");
+                rest = &rest[end + 1..];
+            }
+            assert!(!ids.is_empty(), "expected SVG defs with ids");
+        };
+
+        // 1. DisplayList background path (`render_background_layer`).
+        let mut out_dl = Vec::new();
+        write_exact_html_with_display_lists(
+            &[(&p1, &dl1), (&p2, &dl2)],
+            &ExactHtmlOptions::default(),
+            &mut out_dl,
+        )
+        .expect("writes multi-page exact html with display lists");
+        let html_dl = String::from_utf8(out_dl).expect("utf8");
+        assert!(html_dl.contains("id=\"p1-c"));
+        assert!(html_dl.contains("clip-path=\"url(#p1-c"));
+        assert!(html_dl.contains("id=\"p1-i"));
+        assert!(html_dl.contains("href=\"#p1-i"));
+        assert!(html_dl.contains("id=\"p2-c"));
+        assert!(html_dl.contains("clip-path=\"url(#p2-c"));
+        assert!(html_dl.contains("id=\"p2-i"));
+        assert!(html_dl.contains("href=\"#p2-i"));
+        assert_unique_ids(&html_dl);
+
+        // 2. TextPage-only background path (`render_text_page_background`).
+        let mut out_tp = Vec::new();
+        write_exact_html(&[p1, p2], &ExactHtmlOptions::default(), &mut out_tp)
+            .expect("writes multi-page exact html");
+        let html_tp = String::from_utf8(out_tp).expect("utf8");
+        assert!(html_tp.contains("id=\"p1-i"));
+        assert!(html_tp.contains("href=\"#p1-i"));
+        assert!(html_tp.contains("id=\"p2-i"));
+        assert!(html_tp.contains("href=\"#p2-i"));
+        assert_unique_ids(&html_tp);
+    }
+
+    #[test]
+    fn exact_html_preserves_alpha_channel_on_semi_transparent_text() {
+        let font = proportional(
+            "TestSans",
+            1000.0,
+            " ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        );
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 400.0, 200.0));
+        for &(label, y, paint_rgb, alpha) in &[
+            ("WATERMARK", 40.0_f32, (0.0_f32, 0.0_f32, 0.0_f32), 0.2_f32),
+            ("FADED", 80.0_f32, (1.0_f32, 0.0_f32, 0.0_f32), 0.5_f32),
+            ("OPAQUE", 120.0_f32, (0.0_f32, 0.0_f32, 0.0_f32), 1.0_f32),
+        ] {
+            let mut span = TextSpan::new(
+                TextFont::Font(font.clone()),
+                Matrix::scale(14.0, -14.0),
+                WritingMode::Horizontal,
+            );
+            let mut x = 20.0_f32;
+            for ch in label.chars() {
+                let id = font.glyph_for_char(ch);
+                let adv = id.map_or(0.6, |g| font.advance(g, WritingMode::Horizontal));
+                let mut buf = [0_u8; 4];
+                span.push(
+                    id,
+                    Point::new(x, y),
+                    adv,
+                    u32::from(ch),
+                    ch.encode_utf8(&mut buf),
+                );
+                x += adv * 14.0;
+            }
+            builder.push(Event::FillText {
+                text: Arc::new(Text { spans: vec![span] }),
+                transform: Matrix::IDENTITY,
+                paint: Paint::rgb(paint_rgb.0, paint_rgb.1, paint_rgb.2).with_alpha(alpha),
+            });
+        }
+        let list = builder.finish();
+        let page =
+            TextPage::from_display_list(&list, &StextOptions::semantic(), &CancelToken::new())
+                .expect("extracts text page");
+
+        let mut out = Vec::new();
+        write_exact_html(&[page], &ExactHtmlOptions::default(), &mut out)
+            .expect("writes exact html");
+        let html = String::from_utf8(out).expect("utf8");
+        assert!(
+            html.contains("color:rgba(0,0,0,0.2);"),
+            "semi-transparent black text must emit rgba(0,0,0,0.2), got: {html}"
+        );
+        assert!(
+            html.contains("color:rgba(255,0,0,"),
+            "semi-transparent red text must emit rgba(255,0,0,...), got: {html}"
+        );
     }
 }

@@ -1,16 +1,16 @@
 package org.rupdf;
 
-import java.util.concurrent.atomic.AtomicBoolean;
-
 /**
  * Native library initialization and global RuPDF runtime configuration.
  *
- * <p>Unlike MuPDF's C {@code fz_context}, RuPDF's Rust core is completely thread-safe and requires
- * no thread-local context pinning. {@code Context} preserves MuPDF Java compatibility for native
- * library loading, version inspection, anti-aliasing defaults, and handle-leak diagnostics.
+ * <p>RuPDF's Rust core is completely thread-safe and requires no thread-local context pinning.
+ * {@code Context} handles native library loading, version inspection, anti-aliasing defaults,
+ * ICC color-management configuration, and handle-leak diagnostics.
  */
 public final class Context {
-    private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
+    private static final Object INIT_LOCK = new Object();
+    private static volatile boolean initialized = false;
+    private static boolean nativeLoaded = false;
     private static volatile int aaLevel = 8;
     private static volatile boolean iccEnabled = true;
 
@@ -22,26 +22,29 @@ public final class Context {
      * <p>Applications may override the library path via system property {@code rupdf.library.path}.
      */
     public static void init() {
-        if (INITIALIZED.compareAndSet(false, true)) {
+        if (initialized) {
+            return;
+        }
+        synchronized (INIT_LOCK) {
+            if (initialized || nativeLoaded) {
+                return;
+            }
             String explicitPath = System.getProperty("rupdf.library.path");
             if (explicitPath != null && !explicitPath.isBlank()) {
                 System.load(explicitPath);
             } else {
-                try {
-                    System.loadLibrary("rupdf_java");
-                } catch (UnsatisfiedLinkError e) {
-                    INITIALIZED.set(false);
-                    throw e;
-                }
+                System.loadLibrary("rupdf_java");
             }
+            nativeLoaded = true;
             NativeBridge.contextSetAntiAliasLevel(aaLevel);
             NativeBridge.contextSetIccEnabled(iccEnabled);
+            initialized = true;
         }
     }
 
     /** Returns {@code true} if the native library has been loaded. */
     public static boolean isInitialized() {
-        return INITIALIZED.get();
+        return initialized;
     }
 
     /** Returns the RuPDF JNI binding version string. */
@@ -60,14 +63,14 @@ public final class Context {
     public static void setAntiAliasLevel(int bits) {
         int clamped = Math.max(0, Math.min(8, bits));
         aaLevel = clamped;
-        if (INITIALIZED.get()) {
+        if (initialized) {
             NativeBridge.contextSetAntiAliasLevel(clamped);
         }
     }
 
     /** Returns the active anti-aliasing bits from the Rust renderer. */
     public static int getAntiAliasLevel() {
-        if (INITIALIZED.get()) {
+        if (initialized) {
             return NativeBridge.contextGetAntiAliasLevel();
         }
         return aaLevel;
@@ -76,7 +79,7 @@ public final class Context {
     /** Enables ICC color management in the Rust renderer. */
     public static void enableICC() {
         iccEnabled = true;
-        if (INITIALIZED.get()) {
+        if (initialized) {
             NativeBridge.contextSetIccEnabled(true);
         }
     }
@@ -84,14 +87,14 @@ public final class Context {
     /** Disables ICC color management in the Rust renderer. */
     public static void disableICC() {
         iccEnabled = false;
-        if (INITIALIZED.get()) {
+        if (initialized) {
             NativeBridge.contextSetIccEnabled(false);
         }
     }
 
     /** Returns whether ICC color management is enabled in the Rust renderer. */
     public static boolean isICCEnabled() {
-        if (INITIALIZED.get()) {
+        if (initialized) {
             return NativeBridge.contextIsIccEnabled();
         }
         return iccEnabled;

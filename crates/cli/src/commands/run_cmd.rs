@@ -139,15 +139,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             })?;
     }
 
-    let font_dirs: Vec<PathBuf> = parsed
-        .long_values("font-dir")
+    let font_dirs: Vec<PathBuf> = io
+        .font_dirs
         .iter()
-        .map(PathBuf::from)
+        .cloned()
+        .chain(parsed.long_values("font-dir").iter().map(PathBuf::from))
         .collect();
-    let cmap_dirs: Vec<PathBuf> = parsed
-        .long_values("cmap-dir")
+    let cmap_dirs: Vec<PathBuf> = io
+        .cmap_dirs
         .iter()
-        .map(PathBuf::from)
+        .cloned()
+        .chain(parsed.long_values("cmap-dir").iter().map(PathBuf::from))
         .collect();
 
     let config = ScriptConfig {

@@ -51,7 +51,7 @@ pub(crate) fn levels(visual: &[char]) -> Option<Levels> {
         }
     }
     let levels = if is_rtl {
-        in_rtl_line(&directions)
+        in_rtl_line(visual, &directions)
     } else {
         in_ltr_line(&directions)
     };
@@ -70,18 +70,28 @@ fn direction(c: char) -> Direction {
     }
 }
 
-/// Numbers and left-to-right words are islands. What separates two words is part of their island,
-/// and so is what separates a word from a number after it.
-fn in_rtl_line(directions: &[Direction]) -> Vec<u8> {
+/// Numbers and left-to-right words are islands. What separates two left-to-right words or bridges
+/// a word and a number is part of their island, as is non-whitespace punctuation between numbers;
+/// whitespace between two standalone numbers stays at the surrounding right-to-left level.
+fn in_rtl_line(visual: &[char], directions: &[Direction]) -> Vec<u8> {
     let around = neighbors(directions, |d| (d != Direction::Neutral).then_some(d));
-    directions
+    visual
         .iter()
+        .zip(directions)
         .zip(around)
-        .map(|(direction, sides)| match (direction, sides) {
-            (Direction::Left | Direction::Number, _)
-            | (
+        .map(|((&ch, direction), sides)| match (direction, sides) {
+            (Direction::Left | Direction::Number, _) => 2,
+            (Direction::Neutral, (Some(Direction::Number), Some(Direction::Number)))
+                if ch.is_whitespace() =>
+            {
+                1
+            }
+            (
                 Direction::Neutral,
-                (Some(Direction::Left), Some(Direction::Left | Direction::Number)),
+                (
+                    Some(Direction::Left | Direction::Number),
+                    Some(Direction::Left | Direction::Number),
+                ),
             ) => 2,
             (Direction::Right | Direction::Neutral, _) => 1,
         })
@@ -167,6 +177,21 @@ mod tests {
         assert_eq!(
             read("\u{5D6} the cat \u{5D5}\u{5D4}\u{5D3}\u{5D2}\u{5D1}\u{5D0}"),
             "\u{5D0}\u{5D1}\u{5D2}\u{5D3}\u{5D4}\u{5D5} the cat \u{5D6}"
+        );
+        // Written: "\u{5D0}\u{5D1}\u{5D2}\u{5D3}\u{5D4}\u{5D5} 123 - ABC \u{5D6}".
+        assert_eq!(
+            read("\u{5D6} 123 - ABC \u{5D5}\u{5D4}\u{5D3}\u{5D2}\u{5D1}\u{5D0}"),
+            "\u{5D0}\u{5D1}\u{5D2}\u{5D3}\u{5D4}\u{5D5} 123 - ABC \u{5D6}"
+        );
+        // Standalone numbers separated by whitespace in RTL keep RTL order between the two numbers.
+        assert_eq!(
+            read("\u{5D2} 20 10 \u{5D1}\u{5D0}"),
+            "\u{5D0}\u{5D1} 10 20 \u{5D2}"
+        );
+        // Non-whitespace punctuation bridging two numbers stays in LTR order.
+        assert_eq!(
+            read("\u{5D2} 10+20 \u{5D1}\u{5D0}"),
+            "\u{5D0}\u{5D1} 10+20 \u{5D2}"
         );
     }
 

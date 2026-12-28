@@ -599,23 +599,23 @@ public class PDFAnnotation extends NativeHandle {
     }
 
     public void clearInkList() {
+        pendingInkStroke = null;
         NativeBridge.pdfAnnotSetNumProp(requireHandle(), 11, 0, 0.0f);
     }
 
     public void addInkList(Point[] stroke) {
+        pendingInkStroke = null;
         Point[][] cur = getInkList();
         Point[][] next = Arrays.copyOf(cur, cur.length + 1);
         next[cur.length] = stroke != null ? stroke : new Point[0];
         setInkList(next);
     }
 
-    private final List<Point> pendingInkStroke = new ArrayList<>();
+    private List<Point> pendingInkStroke = null;
 
+    /** Starts a new ink stroke; subsequent {@link #addInkListStrokeVertex} calls append to it. */
     public void addInkListStroke() {
-        if (!pendingInkStroke.isEmpty()) {
-            addInkList(pendingInkStroke.toArray(new Point[0]));
-            pendingInkStroke.clear();
-        }
+        pendingInkStroke = new ArrayList<>();
     }
 
     public void addInkListStrokeVertex(Point vertex) {
@@ -623,18 +623,26 @@ public class PDFAnnotation extends NativeHandle {
     }
 
     public void addInkListStrokeVertex(float x, float y) {
+        Point pt = new Point(x, y);
         Point[][] cur = getInkList();
-        if (cur.length == 0 && pendingInkStroke.isEmpty()) {
-            setInkList(new Point[][] {{new Point(x, y)}});
-            return;
+        if (pendingInkStroke != null) {
+            pendingInkStroke.add(pt);
+            if (pendingInkStroke.size() == 1) {
+                Point[][] next = Arrays.copyOf(cur, cur.length + 1);
+                next[cur.length] = new Point[] {pt};
+                setInkList(next);
+                return;
+            }
         }
-        if (!pendingInkStroke.isEmpty()) {
-            pendingInkStroke.add(new Point(x, y));
+        if (cur.length == 0) {
+            pendingInkStroke = new ArrayList<>();
+            pendingInkStroke.add(pt);
+            setInkList(new Point[][] {{pt}});
             return;
         }
         Point[] last = cur[cur.length - 1];
         Point[] extended = Arrays.copyOf(last, last.length + 1);
-        extended[last.length] = new Point(x, y);
+        extended[last.length] = pt;
         cur[cur.length - 1] = extended;
         setInkList(cur);
     }
