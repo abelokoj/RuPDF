@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rupdf_color::{ColorParams, ColorSpace, Converter};
+use rupdf_color::{ColorParams, ColorSpace, ComponentMask, Converter};
 use rupdf_core::{IntRect, Matrix, Path, Rect};
 use rupdf_display::{
     BlendMode, DeviceError, DisplayList, Event, FillRule, GlyphDrawing, GlyphProgram, Group, Paint,
@@ -12,15 +12,16 @@ use rupdf_display::{
 use rupdf_font::{BitmapPixels, ColorGlyph, Font, GlyphBitmap, GlyphId, PaintNode};
 
 use crate::Depth;
-use crate::cache::{FontKey, GlyphKey, GlyphMask};
+use crate::cache::{FontKey, GlyphKey, GlyphMask, MaskData};
 use crate::clip::{Placed, Source as ClipSource};
 use crate::color_glyph::{GlyphPainter, bitmap_image, paint_bounds};
 use crate::coverage::Coverage;
 use crate::device::{RasterDevice, Shared};
 use crate::error::device_error;
-use crate::geom::{Affine, pixel_bounds};
+use crate::geom::{Affine, pixel_bounds, round_i32};
 use crate::inks::Solid;
 use crate::layer::{Layer, MaskSource, Mixing};
+use crate::raster::{AntiAliasing, DENSE_MAX_PIXELS};
 use crate::sample::Sample;
 use crate::stroke::stroke_path;
 
@@ -108,6 +109,98 @@ impl Source<'_> {
 /// A glyph transform near the origin, its subpixel phase, and its whole-pixel offset.
 type SplitPosition = (Matrix, (u8, u8), (i32, i32));
 
+/// Destination metadata for the hoisted direct 8-bit RGB blitter.
+#[derive(Clone, Copy)]
+pub(crate) struct Rgb8Target {
+    pub(crate) area: IntRect,
+    pub(crate) stride: usize,
+    pub(crate) clip: IntRect,
+}
+
+/// Blits a dense alpha mask in opaque black directly into an opaque 8-bit RGB pixmap.
+#[inline]
+pub(crate) fn blit_dense_rgb8_black(
+    samples: &mut [u8],
+    target: Rgb8Target,
+    mask_area: IntRect,
+    alpha: &[u8],
+    offset: (i32, i32),
+) {
+    let (dx, dy) = offset;
+    let dst = mask_area.translate(dx, dy).intersect(target.clip);
+    if dst.is_empty() {
+        return;
+    }
+    let mask_w = mask_area.width() as usize;
+    let src_x0 = (dst.x0 - dx).abs_diff(mask_area.x0) as usize;
+    let src_y0 = (dst.y0 - dy).abs_diff(mask_area.y0) as usize;
+    let dst_x0 = dst.x0.abs_diff(target.area.x0) as usize * 3;
+    let dst_y0 = dst.y0.abs_diff(target.area.y0) as usize;
+    let span_w = dst.width() as usize;
+    let span_h = dst.height() as usize;
+    let row_bytes = span_w * 3;
+    let last_src = (src_y0 + span_h - 1) * mask_w + src_x0 + span_w;
+    let last_dst = (dst_y0 + span_h - 1) * target.stride + dst_x0 + row_bytes;
+    if last_src > alpha.len() || last_dst > samples.len() {
+        return;
+    }
+    for row in 0..span_h {
+        let src_off = (src_y0 + row) * mask_w + src_x0;
+        let dst_off = (dst_y0 + row) * target.stride + dst_x0;
+        let covs = &alpha[src_off..src_off + span_w];
+        let pixels = &mut samples[dst_off..dst_off + row_bytes];
+        for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs) {
+            let inv = 255 - cov;
+            p[0] = p[0].mul(inv);
+            p[1] = p[1].mul(inv);
+            p[2] = p[2].mul(inv);
+        }
+    }
+}
+
+/// Blits a dense alpha mask in an opaque RGB color directly into an opaque 8-bit RGB pixmap.
+#[inline]
+pub(crate) fn blit_dense_rgb8_color(
+    samples: &mut [u8],
+    target: Rgb8Target,
+    mask_area: IntRect,
+    alpha: &[u8],
+    offset: (i32, i32),
+    rgb: [u8; 3],
+) {
+    let (dx, dy) = offset;
+    let dst = mask_area.translate(dx, dy).intersect(target.clip);
+    if dst.is_empty() {
+        return;
+    }
+    let mask_w = mask_area.width() as usize;
+    let src_x0 = (dst.x0 - dx).abs_diff(mask_area.x0) as usize;
+    let src_y0 = (dst.y0 - dy).abs_diff(mask_area.y0) as usize;
+    let dst_x0 = dst.x0.abs_diff(target.area.x0) as usize * 3;
+    let dst_y0 = dst.y0.abs_diff(target.area.y0) as usize;
+    let span_w = dst.width() as usize;
+    let span_h = dst.height() as usize;
+    let row_bytes = span_w * 3;
+    let last_src = (src_y0 + span_h - 1) * mask_w + src_x0 + span_w;
+    let last_dst = (dst_y0 + span_h - 1) * target.stride + dst_x0 + row_bytes;
+    if last_src > alpha.len() || last_dst > samples.len() {
+        return;
+    }
+    let [r, g, b] = rgb;
+    for row in 0..span_h {
+        let src_off = (src_y0 + row) * mask_w + src_x0;
+        let dst_off = (dst_y0 + row) * target.stride + dst_x0;
+        let covs = &alpha[src_off..src_off + span_w];
+        let pixels = &mut samples[dst_off..dst_off + row_bytes];
+        for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs) {
+            let inv = 255 - cov;
+            p[0] = r.mul(cov).saturating_add(p[0].mul(inv));
+            p[1] = g.mul(cov).saturating_add(p[1].mul(inv));
+            p[2] = b.mul(cov).saturating_add(p[2].mul(inv));
+        }
+    }
+}
+
 /// Splits a glyph matrix into whole pixels and a matrix near the origin.
 ///
 /// Returns `None` for glyphs that cannot be on any page.
@@ -117,8 +210,8 @@ fn split_position(matrix: Matrix) -> Option<SplitPosition> {
         return None;
     }
     let split = |v: f32| {
-        // At most 2^30, so the cast is exact.
-        let steps = (f64::from(v) * f64::from(PHASES)).round() as i32;
+        // At most 2^30, so the inline round is exact.
+        let steps = round_i32(f64::from(v) * f64::from(PHASES));
         (steps.div_euclid(PHASES), steps.rem_euclid(PHASES) as u8)
     };
     let ((x, phase_x), (y, phase_y)) = (split(matrix.e), split(matrix.f));
@@ -194,7 +287,7 @@ impl RasterDevice {
         let nesting = self.programs.len();
         for span in &text.spans {
             let has_color = match &span.font {
-                TextFont::Font(font) => may_have_color(font),
+                TextFont::Font(font) => font.has_color_tables(),
                 TextFont::Program(_) => true,
             };
             if solid.is_none() && !has_color {
@@ -235,6 +328,145 @@ impl RasterDevice {
             );
             let is_plain_outline = matches!(&span.font, TextFont::Font(_)) && !has_color;
 
+            // Hoisted direct RGB8 glyph blitter for opaque solid text on an unmasked plain surface.
+            if is_plain_outline
+                && let Some(solid) = solid
+                && self.clip.is_unmasked()
+                && self.layer.is_plain_surface()
+                && self.layer.depth() == Depth::Eight
+                && self.layer.pixmap.channels() == 3
+                && self.layer.inks.colorants() == 3
+            {
+                let all = ComponentMask::first(3);
+                let color = solid.pixel_8();
+                if solid.written.bits() & all.bits() == all.bits()
+                    && color.len() == 4
+                    && color[3] == 255
+                {
+                    let target = Rgb8Target {
+                        area: self.layer.pixmap.area(),
+                        stride: self.layer.pixmap.stride(),
+                        clip: self.clip.area.intersect(self.layer.area()),
+                    };
+                    let rgb = [color[0], color[1], color[2]];
+                    let is_black = rgb == [0, 0, 0];
+                    for glyph in &span.glyphs {
+                        let Some(id) = glyph.id else {
+                            continue;
+                        };
+                        let (ox, oy) = (f64::from(glyph.origin.x), f64::from(glyph.origin.y));
+                        let e = (ox * ta + oy * tc + te) as f32;
+                        let f = (ox * tb + oy * td + tf) as f32;
+                        if let Some(bbox) = font_bbox_px
+                            && (e + bbox.x1 <= clip_x0
+                                || e + bbox.x0 >= clip_x1
+                                || f + bbox.y1 <= clip_y0
+                                || f + bbox.y0 >= clip_y1)
+                        {
+                            continue;
+                        }
+                        let matrix = Matrix { e, f, ..linear };
+                        let Some((near, phase, (dx, dy))) = split_position(matrix) else {
+                            continue;
+                        };
+                        let key = GlyphKey {
+                            font: font_key,
+                            glyph: id.0,
+                            matrix: matrix_bits,
+                            phase,
+                            mode,
+                            nesting,
+                        };
+                        if let Some(mask) = self.glyph_l1.get(&key) {
+                            match &mask.data {
+                                MaskData::Dense { area, alpha } => {
+                                    if let Some(samples) = self.layer.pixmap.samples_8_mut() {
+                                        if is_black {
+                                            blit_dense_rgb8_black(
+                                                samples,
+                                                target,
+                                                *area,
+                                                alpha,
+                                                (dx, dy),
+                                            );
+                                        } else {
+                                            blit_dense_rgb8_color(
+                                                samples,
+                                                target,
+                                                *area,
+                                                alpha,
+                                                (dx, dy),
+                                                rgb,
+                                            );
+                                        }
+                                    }
+                                }
+                                MaskData::Sparse(coverage) => {
+                                    let placed = Placed::from_mask_data(&mask.data, dx, dy);
+                                    let area = coverage.area().translate(dx, dy);
+                                    let mixing = Mixing {
+                                        mode: BlendMode::Normal,
+                                        written: solid.written,
+                                    };
+                                    self.brush.paint(
+                                        &mut self.layer,
+                                        &self.clip,
+                                        Some(placed),
+                                        area,
+                                        &mut ClipSource::Solid(solid),
+                                        mixing,
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+                        let source = Source {
+                            font: &span.font,
+                            id,
+                        };
+                        if let Some((mask, dx, dy)) = self.glyph_mask_miss(
+                            source,
+                            &Look::Outline,
+                            matrix,
+                            near,
+                            key,
+                            (dx, dy),
+                        )? {
+                            match &mask.data {
+                                MaskData::Dense { area, alpha } => {
+                                    if let Some(samples) = self.layer.pixmap.samples_8_mut() {
+                                        if is_black {
+                                            blit_dense_rgb8_black(
+                                                samples,
+                                                target,
+                                                *area,
+                                                alpha,
+                                                (dx, dy),
+                                            );
+                                        } else {
+                                            blit_dense_rgb8_color(
+                                                samples,
+                                                target,
+                                                *area,
+                                                alpha,
+                                                (dx, dy),
+                                                rgb,
+                                            );
+                                        }
+                                    }
+                                }
+                                MaskData::Sparse(coverage) => {
+                                    let placed = Placed::from_mask_data(&mask.data, dx, dy);
+                                    let area = coverage.area().translate(dx, dy);
+                                    self.paint_solid(solid, Some(placed), area);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
             for glyph in &span.glyphs {
                 let Some(id) = glyph.id else {
                     continue;
@@ -271,12 +503,8 @@ impl RasterDevice {
                         nesting,
                     };
                     if let Some(mask) = self.glyph_l1.get(&key) {
-                        let placed = Placed {
-                            coverage: &mask.coverage,
-                            dx,
-                            dy,
-                        };
-                        let area = mask.coverage.area().translate(dx, dy);
+                        let placed = Placed::from_mask_data(&mask.data, dx, dy);
+                        let area = mask.data.area().translate(dx, dy);
                         let mixing = Mixing {
                             mode: BlendMode::Normal,
                             written: solid.written,
@@ -294,12 +522,8 @@ impl RasterDevice {
                     if let Some((mask, dx, dy)) =
                         self.glyph_mask_miss(source, &Look::Outline, matrix, near, key, (dx, dy))?
                     {
-                        let placed = Placed {
-                            coverage: &mask.coverage,
-                            dx,
-                            dy,
-                        };
-                        let area = mask.coverage.area().translate(dx, dy);
+                        let placed = Placed::from_mask_data(&mask.data, dx, dy);
+                        let area = mask.data.area().translate(dx, dy);
                         self.paint_solid(solid, Some(placed), area);
                     }
                     continue;
@@ -322,12 +546,8 @@ impl RasterDevice {
                             nesting,
                         };
                         if let Some(mask) = self.glyph_l1.get(&key) {
-                            let placed = Placed {
-                                coverage: &mask.coverage,
-                                dx,
-                                dy,
-                            };
-                            let area = mask.coverage.area().translate(dx, dy);
+                            let placed = Placed::from_mask_data(&mask.data, dx, dy);
+                            let area = mask.data.area().translate(dx, dy);
                             let mixing = Mixing {
                                 mode: BlendMode::Normal,
                                 written: solid.written,
@@ -345,12 +565,8 @@ impl RasterDevice {
                         if let Some((mask, dx, dy)) =
                             self.glyph_mask_miss(source, &look, matrix, near, key, (dx, dy))?
                         {
-                            let placed = Placed {
-                                coverage: &mask.coverage,
-                                dx,
-                                dy,
-                            };
-                            let area = mask.coverage.area().translate(dx, dy);
+                            let placed = Placed::from_mask_data(&mask.data, dx, dy);
+                            let area = mask.data.area().translate(dx, dy);
                             self.paint_solid(solid, Some(placed), area);
                         }
                     }
@@ -431,44 +647,42 @@ impl RasterDevice {
         };
         let once = |coverage: Coverage| {
             let mask = GlyphMask {
-                coverage,
+                data: MaskData::Sparse(coverage),
                 _owner: None,
             };
             Some((Arc::new(mask), 0, 0))
         };
         match (look, source.font) {
             (Look::Outline, TextFont::Font(font)) => {
-                let Some(outline) = font.outline(source.id) else {
+                let Some(cached) = font.outline_cached(source.id) else {
                     return Ok(None);
                 };
-                if let Some(area) = cached_area(outline.control_bounds(), near) {
-                    let coverage = self.outline_mask(&outline, near, area)?;
-                    let cost = coverage.bytes() + size_of::<GlyphKey>();
+                let (outline, control_bounds) = &*cached;
+                if let Some(area) = cached_area(*control_bounds, near) {
+                    let data = self.outline_mask_data(outline, near, area)?;
+                    let cost = data.bytes() + size_of::<GlyphKey>();
                     let mask = Arc::new(GlyphMask {
-                        coverage,
+                        data,
                         _owner: owner,
                     });
                     let mask = self.shared.cache.glyphs.insert(key, mask, cost);
                     self.glyph_l1.insert(key, Arc::clone(&mask));
                     return Ok(Some((mask, dx, dy)));
                 }
-                self.outline_mask(&outline, matrix, self.clip.area)
-                    .map(once)
+                self.outline_mask(outline, matrix, self.clip.area).map(once)
             }
             (Look::Shape(list), TextFont::Program(_)) => {
                 let entry = (key.font, key.glyph);
                 if let Some(area) = cached_area(list.bounds(), near) {
                     let (coverage, is_cut) = self.program_mask(entry, list, near, area)?;
+                    let data = MaskData::Sparse(coverage);
                     // What is missing depends on the programs around this one.
                     let mask = if is_cut {
-                        Arc::new(GlyphMask {
-                            coverage,
-                            _owner: None,
-                        })
+                        Arc::new(GlyphMask { data, _owner: None })
                     } else {
-                        let cost = coverage.bytes() + size_of::<GlyphKey>();
+                        let cost = data.bytes() + size_of::<GlyphKey>();
                         let mask = Arc::new(GlyphMask {
-                            coverage,
+                            data,
                             _owner: owner,
                         });
                         let mask = self.shared.cache.glyphs.insert(key, mask, cost);
@@ -482,6 +696,30 @@ impl RasterDevice {
             }
             _ => Ok(None),
         }
+    }
+
+    fn outline_mask_data(
+        &mut self,
+        outline: &Path,
+        matrix: Matrix,
+        area: IntRect,
+    ) -> Result<MaskData, DeviceError> {
+        let mode = self.shared.options.text_anti_aliasing;
+        if area.is_empty() {
+            return Ok(MaskData::Dense {
+                area: IntRect::default(),
+                alpha: Box::default(),
+            });
+        }
+        let pixels = (area.width() as usize).checked_mul(area.height() as usize);
+        if mode != AntiAliasing::AnyPartOfPixel && pixels.is_some_and(|n| n <= DENSE_MAX_PIXELS) {
+            let mut rasterizer = self.rasterizer_dense(area, mode);
+            rasterizer.path(outline, &Affine::from(matrix));
+            let (tight, alpha) = self.finish_dense_alpha(rasterizer, FillRule::NonZero);
+            return Ok(MaskData::Dense { area: tight, alpha });
+        }
+        self.outline_mask(outline, matrix, area)
+            .map(MaskData::Sparse)
     }
 
     fn outline_mask(
@@ -547,7 +785,7 @@ impl RasterDevice {
         };
         for span in &text.spans {
             let has_color = match &span.font {
-                TextFont::Font(font) => glyphs != Glyphs::All && may_have_color(font),
+                TextFont::Font(font) => glyphs != Glyphs::All && font.has_color_tables(),
                 TextFont::Program(_) => true,
             };
             // Outlines of one font turn the same way, so they can share a rasterizer.
@@ -563,9 +801,10 @@ impl RasterDevice {
                 let own = span.glyph_matrix(glyph);
                 match (source.look(&self.shared, glyphs, has_color), source.font) {
                     (Look::Outline, TextFont::Font(font)) => {
-                        let Some(outline) = font.outline(id) else {
+                        let Some(cached) = font.outline_cached(id) else {
                             continue;
                         };
+                        let outline = &cached.0;
                         match style {
                             Some(style) => stroke_path(
                                 &mut outlines,
@@ -574,7 +813,7 @@ impl RasterDevice {
                                 &matrix,
                                 settings,
                             ),
-                            None => outlines.path(&outline, &Affine::from(own).then(&matrix)),
+                            None => outlines.path(outline, &Affine::from(own).then(&matrix)),
                         }
                     }
                     (Look::Shape(list), _) => {
@@ -674,12 +913,6 @@ impl RasterDevice {
         self.defaults = defaults;
         Ok(())
     }
-}
-
-/// Whether a font has any of the tables with colored glyphs.
-fn may_have_color(font: &Font) -> bool {
-    const TABLES: [&[u8; 4]; 5] = [b"COLR", b"sbix", b"CBDT", b"EBDT", b"SVG "];
-    TABLES.iter().any(|tag| font.table(tag).is_some())
 }
 
 fn bitmap_cost(bitmap: &GlyphBitmap) -> usize {

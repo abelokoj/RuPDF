@@ -283,11 +283,259 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Install mutool, qpdf, poppler-utils, and Noto fallback fonts
+      - name: Install qpdf, poppler-utils, and Noto fallback fonts
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            mupdf-tools qpdf poppler-utils fonts-noto-cjk fonts-noto-core
+            qpdf poppler-utils fonts-noto-cjk fonts-noto-core
+      - name: Prepare oracle install directories
+        run: |
+          sudo mkdir -p /opt/mupdf-1.28.7 /opt/pdfium
+          sudo chown -R "$(id -u):$(id -g)" /opt/mupdf-1.28.7 /opt/pdfium
+      - name: Cache MuPDF 1.28.7 mutool binary
+        uses: actions/cache@v4
+        with:
+          path: /opt/mupdf-1.28.7
+          key: mupdf-1.28.7-linux-x64-v1
+      - name: Build and configure MuPDF 1.28.7 oracle
+        run: |
+          set -euo pipefail
+          if [ ! -x /opt/mupdf-1.28.7/mutool ]; then
+            curl -fsSL \
+              "https://github.com/ArtifexSoftware/mupdf-downloads/releases/download/1.28.7/mupdf-1.28.7-source.tar.gz" \
+              -o /tmp/mupdf-1.28.7-source.tar.gz
+            rm -rf /tmp/mupdf-src
+            mkdir -p /tmp/mupdf-src
+            tar -xzf /tmp/mupdf-1.28.7-source.tar.gz -C /tmp/mupdf-src --strip-components=1
+            make -C /tmp/mupdf-src -j"$(nproc)" build=release \
+              HAVE_X11=no HAVE_GLUT=no HAVE_CURL=no build/release/mutool
+            install -m 0755 /tmp/mupdf-src/build/release/mutool /opt/mupdf-1.28.7/mutool
+            rm -rf /tmp/mupdf-src /tmp/mupdf-1.28.7-source.tar.gz
+          fi
+          /opt/mupdf-1.28.7/mutool -v 2>&1
+          echo "MUTOOL_BIN=/opt/mupdf-1.28.7/mutool" >> "$GITHUB_ENV"
+          echo "RUPDF_REQUIRE_MUPDF_1_28_7=1" >> "$GITHUB_ENV"
+      - name: Cache PDFium prebuilt libraries
+        uses: actions/cache@v4
+        with:
+          path: /opt/pdfium
+          key: pdfium-linux-x64-v1
+      - name: Install PDFium and compile pdfium-oracle CLI
+        run: |
+          set -euo pipefail
+          if [ ! -f /opt/pdfium/lib/libpdfium.so ] || [ ! -f /opt/pdfium/include/fpdfview.h ]; then
+            curl -fsSL \
+              "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-linux-x64.tgz" \
+              -o /tmp/pdfium-linux-x64.tgz
+            tar -xzf /tmp/pdfium-linux-x64.tgz -C /opt/pdfium
+            rm -f /tmp/pdfium-linux-x64.tgz
+          fi
+          PDFIUM_VER=$(awk -F= '/^(MAJOR|MINOR|BUILD|PATCH)=/{v[$1]=$2} END{if (v["BUILD"]!="") printf "%s.%s.%s.%s", v["MAJOR"], v["MINOR"], v["BUILD"], v["PATCH"]; else print "unknown"}' /opt/pdfium/VERSION 2>/dev/null || echo "unknown")
+          cat << 'EOF' > /tmp/pdfium_oracle.c
+          #include <math.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <fpdfview.h>
+          #include <fpdf_text.h>
+
+          #ifndef PDFIUM_VERSION
+          #define PDFIUM_VERSION "unknown"
+          #endif
+
+          static void write_utf8_cp(FILE *f, uint32_t cp) {
+              unsigned char out[4];
+              if (cp < 0x80) {
+                  out[0] = (unsigned char)cp;
+                  fwrite(out, 1, 1, f);
+              } else if (cp < 0x800) {
+                  out[0] = (unsigned char)(0xC0 | (cp >> 6));
+                  out[1] = (unsigned char)(0x80 | (cp & 0x3F));
+                  fwrite(out, 1, 2, f);
+              } else if (cp < 0x10000) {
+                  out[0] = (unsigned char)(0xE0 | (cp >> 12));
+                  out[1] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+                  out[2] = (unsigned char)(0x80 | (cp & 0x3F));
+                  fwrite(out, 1, 3, f);
+              } else if (cp <= 0x10FFFF) {
+                  out[0] = (unsigned char)(0xF0 | (cp >> 18));
+                  out[1] = (unsigned char)(0x80 | ((cp >> 12) & 0x3F));
+                  out[2] = (unsigned char)(0x80 | ((cp >> 6) & 0x3F));
+                  out[3] = (unsigned char)(0x80 | (cp & 0x3F));
+                  fwrite(out, 1, 4, f);
+              }
+          }
+
+          static int cmd_pages(const char *pdf, const char *password) {
+              FPDF_DOCUMENT doc = FPDF_LoadDocument(pdf, password);
+              if (!doc) {
+                  fprintf(stderr, "pdfium-oracle: load failed (err=%lu)\n", FPDF_GetLastError());
+                  return 1;
+              }
+              int count = FPDF_GetPageCount(doc);
+              FPDF_CloseDocument(doc);
+              if (count < 0) return 1;
+              printf("%d\n", count);
+              return 0;
+          }
+
+          static int cmd_draw(const char *pdf, double dpi, int max_pages, const char *out_dir, const char *password) {
+              if (!isfinite(dpi) || dpi <= 0.0 || max_pages <= 0) return 2;
+              FPDF_DOCUMENT doc = FPDF_LoadDocument(pdf, password);
+              if (!doc) {
+                  fprintf(stderr, "pdfium-oracle: load failed (err=%lu)\n", FPDF_GetLastError());
+                  return 1;
+              }
+              int count = FPDF_GetPageCount(doc);
+              int limit = count < max_pages ? count : max_pages;
+              int rc = 0;
+              size_t plen = strlen(out_dir) + 32;
+              char *out_path = (char *)malloc(plen);
+              if (!out_path) {
+                  FPDF_CloseDocument(doc);
+                  return 1;
+              }
+              for (int i = 0; i < limit; i++) {
+                  FPDF_PAGE page = FPDF_LoadPage(doc, i);
+                  if (!page) { rc = 1; break; }
+                  double w_pt = FPDF_GetPageWidth(page);
+                  double h_pt = FPDF_GetPageHeight(page);
+                  if (!isfinite(w_pt) || !isfinite(h_pt) || w_pt <= 0.0 || h_pt <= 0.0) {
+                      FPDF_ClosePage(page);
+                      rc = 1;
+                      break;
+                  }
+                  double w_px = w_pt * dpi / 72.0;
+                  double h_px = h_pt * dpi / 72.0;
+                  if (w_px > 16384.0 || h_px > 16384.0) {
+                      FPDF_ClosePage(page);
+                      rc = 1;
+                      break;
+                  }
+                  int w = (int)ceil(w_px - 1e-4);
+                  int h = (int)ceil(h_px - 1e-4);
+                  if (w < 1) w = 1;
+                  if (h < 1) h = 1;
+                  FPDF_BITMAP bmp = FPDFBitmap_Create(w, h, 0);
+                  if (!bmp) { FPDF_ClosePage(page); rc = 1; break; }
+                  FPDFBitmap_FillRect(bmp, 0, 0, w, h, 0xFFFFFFFF);
+                  FPDF_RenderPageBitmap(bmp, page, 0, 0, w, h, 0, FPDF_ANNOT);
+                  int stride = FPDFBitmap_GetStride(bmp);
+                  const unsigned char *buf = (const unsigned char *)FPDFBitmap_GetBuffer(bmp);
+                  snprintf(out_path, plen, "%s/page-%d.ppm", out_dir, i + 1);
+                  FILE *f = fopen(out_path, "wb");
+                  unsigned char *row_rgb = (unsigned char *)malloc((size_t)w * 3);
+                  if (!f || !row_rgb || !buf) {
+                      if (f) fclose(f);
+                      free(row_rgb);
+                      FPDFBitmap_Destroy(bmp);
+                      FPDF_ClosePage(page);
+                      rc = 1;
+                      break;
+                  }
+                  fprintf(f, "P6\n%d %d\n255\n", w, h);
+                  for (int y = 0; y < h; y++) {
+                      const unsigned char *src = buf + (size_t)y * (size_t)stride;
+                      for (int x = 0; x < w; x++) {
+                          row_rgb[x * 3 + 0] = src[x * 4 + 2];
+                          row_rgb[x * 3 + 1] = src[x * 4 + 1];
+                          row_rgb[x * 3 + 2] = src[x * 4 + 0];
+                      }
+                      fwrite(row_rgb, 1, (size_t)w * 3, f);
+                  }
+                  fclose(f);
+                  free(row_rgb);
+                  FPDFBitmap_Destroy(bmp);
+                  FPDF_ClosePage(page);
+              }
+              free(out_path);
+              FPDF_CloseDocument(doc);
+              return rc;
+          }
+
+          static int cmd_text(const char *pdf, int max_pages, const char *out_txt, const char *password) {
+              if (max_pages <= 0) return 2;
+              FPDF_DOCUMENT doc = FPDF_LoadDocument(pdf, password);
+              if (!doc) {
+                  fprintf(stderr, "pdfium-oracle: load failed (err=%lu)\n", FPDF_GetLastError());
+                  return 1;
+              }
+              FILE *f = fopen(out_txt, "wb");
+              if (!f) { FPDF_CloseDocument(doc); return 1; }
+              int count = FPDF_GetPageCount(doc);
+              int limit = count < max_pages ? count : max_pages;
+              for (int i = 0; i < limit; i++) {
+                  if (i > 0) fputc('\f', f);
+                  FPDF_PAGE page = FPDF_LoadPage(doc, i);
+                  if (!page) continue;
+                  FPDF_TEXTPAGE tp = FPDFText_LoadPage(page);
+                  if (tp) {
+                      int n = FPDFText_CountChars(tp);
+                      if (n > 0) {
+                          unsigned short *buf = (unsigned short *)malloc(((size_t)n + 1) * sizeof(unsigned short));
+                          if (buf) {
+                              int got = FPDFText_GetText(tp, 0, n, buf);
+                              int len = got > 0 ? got : 0;
+                              if (len > 0 && buf[len - 1] == 0) len--;
+                              for (int j = 0; j < len; j++) {
+                                  uint32_t u = buf[j];
+                                  if (u == 0) break;
+                                  if (u == '\r') {
+                                      if (j + 1 < len && buf[j + 1] == '\n') continue;
+                                      u = '\n';
+                                  }
+                                  if (u >= 0xD800 && u <= 0xDBFF && j + 1 < len) {
+                                      uint32_t lo = buf[j + 1];
+                                      if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                          u = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00));
+                                          j++;
+                                      } else {
+                                          u = 0xFFFD;
+                                      }
+                                  } else if (u >= 0xD800 && u <= 0xDFFF) {
+                                      u = 0xFFFD;
+                                  }
+                                  write_utf8_cp(f, u);
+                              }
+                              free(buf);
+                          }
+                      }
+                      FPDFText_ClosePage(tp);
+                  }
+                  FPDF_ClosePage(page);
+              }
+              fclose(f);
+              FPDF_CloseDocument(doc);
+              return 0;
+          }
+
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              if (strcmp(argv[1], "version") == 0) {
+                  printf("pdfium %s\n", PDFIUM_VERSION);
+                  return 0;
+              }
+              FPDF_InitLibrary();
+              int rc = 2;
+              if (strcmp(argv[1], "pages") == 0 && argc >= 3) {
+                  rc = cmd_pages(argv[2], argc >= 4 ? argv[3] : NULL);
+              } else if (strcmp(argv[1], "draw") == 0 && argc >= 6) {
+                  rc = cmd_draw(argv[2], atof(argv[3]), atoi(argv[4]), argv[5], argc >= 7 ? argv[6] : NULL);
+              } else if (strcmp(argv[1], "text") == 0 && argc >= 5) {
+                  rc = cmd_text(argv[2], atoi(argv[3]), argv[4], argc >= 6 ? argv[5] : NULL);
+              }
+              FPDF_DestroyLibrary();
+              return rc;
+          }
+          EOF
+          gcc -O2 -Wall -Wextra -DPDFIUM_VERSION="\"${PDFIUM_VER}\"" \
+            -I/opt/pdfium/include /tmp/pdfium_oracle.c \
+            -L/opt/pdfium/lib -Wl,-rpath,/opt/pdfium/lib -lpdfium -lm \
+            -o /opt/pdfium/pdfium-oracle
+          rm -f /tmp/pdfium_oracle.c
+          /opt/pdfium/pdfium-oracle version
+          echo "PDFIUM_BIN=/opt/pdfium/pdfium-oracle" >> "$GITHUB_ENV"
       - name: Cache external public test corpus
         uses: actions/cache@v4
         with:

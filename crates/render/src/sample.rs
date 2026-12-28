@@ -67,17 +67,14 @@ impl Samples {
         self.len() == 0
     }
 
-    /// Makes room for `len` samples, all 0.
-    pub(crate) fn reset(&mut self, len: usize) {
+    /// Sets the sample buffer length to `len` without zeroing existing elements.
+    ///
+    /// Newly grown elements are initialized to 0; elements within the previous length keep their
+    /// prior values and must be overwritten by the caller.
+    pub(crate) fn ensure_len(&mut self, len: usize) {
         match self {
-            Self::Eight(samples) => {
-                samples.clear();
-                samples.resize(len, 0);
-            }
-            Self::Sixteen(samples) => {
-                samples.clear();
-                samples.resize(len, 0);
-            }
+            Self::Eight(samples) => samples.resize(len, 0),
+            Self::Sixteen(samples) => samples.resize(len, 0),
         }
     }
 }
@@ -329,5 +326,22 @@ mod tests {
         assert_eq!(clear, [0, 0, 0]);
         unpremultiply(&mut clear, 2);
         assert_eq!(clear, [0, 0, 0]);
+    }
+
+    #[test]
+    fn ensure_len_resizes_without_zeroing_existing_prefix() {
+        let mut samples = Samples::Eight(vec![7, 8, 9, 10]);
+        samples.ensure_len(2);
+        assert_eq!(u8::of(&samples), &[7, 8]);
+        samples.ensure_len(4);
+        assert_eq!(u8::of(&samples), &[7, 8, 0, 0]);
+        samples.ensure_len(4);
+        assert_eq!(u8::of(&samples), &[7, 8, 0, 0]);
+
+        let mut wide = Samples::Sixteen(vec![100, 200, 300]);
+        wide.ensure_len(2);
+        assert_eq!(u16::of(&wide), &[100, 200]);
+        wide.ensure_len(4);
+        assert_eq!(u16::of(&wide), &[100, 200, 0, 0]);
     }
 }

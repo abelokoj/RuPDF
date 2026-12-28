@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use rupdf_color::{ColorParams, ColorSpace, DefaultColorSpaces};
-use rupdf_core::Cache;
+use rupdf_core::{Cache, IntRect};
 use rupdf_display::{GlyphProgram, Image, ImageFit};
 
 use crate::coverage::Coverage;
@@ -33,8 +33,32 @@ pub(crate) struct GlyphKey {
     pub(crate) nesting: usize,
 }
 
+/// Coverage storage for a cached glyph mask.
+pub(crate) enum MaskData {
+    /// Span-encoded coverage for large glyphs or `AnyPartOfPixel` mode.
+    Sparse(Coverage),
+    /// Tight row-major 8-bit alpha bitmap for small glyphs.
+    Dense { area: IntRect, alpha: Box<[u8]> },
+}
+
+impl MaskData {
+    pub(crate) const fn area(&self) -> IntRect {
+        match self {
+            Self::Sparse(coverage) => coverage.area(),
+            Self::Dense { area, .. } => *area,
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        match self {
+            Self::Sparse(coverage) => coverage.bytes(),
+            Self::Dense { alpha, .. } => size_of::<Self>() + alpha.len(),
+        }
+    }
+}
+
 pub(crate) struct GlyphMask {
-    pub(crate) coverage: Coverage,
+    pub(crate) data: MaskData,
     /// Keeps the address in the key from being used again.
     pub(crate) _owner: Option<Arc<dyn GlyphProgram>>,
 }
@@ -74,7 +98,7 @@ pub(crate) struct Cell {
 }
 
 /// Number of slots in a device-local direct-mapped L1 glyph mask cache.
-const L1_GLYPH_SLOTS: usize = 256;
+const L1_GLYPH_SLOTS: usize = 2048;
 
 /// Small non-locking per-device L1 cache of recently used glyph masks.
 #[derive(Default)]

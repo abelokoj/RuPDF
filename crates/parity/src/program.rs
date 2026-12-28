@@ -1,4 +1,4 @@
-//! Runs `RuPDF` and the reference programs: `MuPDF`, `qpdf`, Poppler, and hayro.
+//! Runs `RuPDF` and the reference programs: `MuPDF`, `PDFium`, `qpdf`, Poppler, and hayro.
 //!
 //! Programs start in the repository root and get relative paths with forward slashes. Windows and
 //! the Linux system inside it (WSL) read those alike, so no path needs translating.
@@ -265,6 +265,72 @@ impl Qpdf {
     }
 }
 
+/// Discovered `PDFium` oracle CLI binary (`PDFIUM_BIN`) and its version string.
+#[derive(Debug, Clone)]
+pub(crate) struct Pdfium {
+    launcher: Launcher,
+    version: String,
+}
+
+impl Pdfium {
+    pub(crate) fn launcher(&self) -> &Launcher {
+        &self.launcher
+    }
+
+    pub(crate) fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// CLI arguments for `pdfium-oracle pages <pdf> [password]`.
+    pub(crate) fn pages_args(pdf: &str, password: Option<&str>) -> Vec<String> {
+        let mut args = vec!["pages".to_owned(), pdf.to_owned()];
+        if let Some(pw) = password {
+            args.push(pw.to_owned());
+        }
+        args
+    }
+
+    /// CLI arguments for `pdfium-oracle draw <pdf> <dpi> <max_pages> <out_dir> [password]`.
+    pub(crate) fn draw_args(
+        pdf: &str,
+        dpi: u32,
+        max_pages: usize,
+        out_dir: &str,
+        password: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "draw".to_owned(),
+            pdf.to_owned(),
+            dpi.to_string(),
+            max_pages.to_string(),
+            out_dir.to_owned(),
+        ];
+        if let Some(pw) = password {
+            args.push(pw.to_owned());
+        }
+        args
+    }
+
+    /// CLI arguments for `pdfium-oracle text <pdf> <max_pages> <out_txt> [password]`.
+    pub(crate) fn text_args(
+        pdf: &str,
+        max_pages: usize,
+        out_txt: &str,
+        password: Option<&str>,
+    ) -> Vec<String> {
+        let mut args = vec![
+            "text".to_owned(),
+            pdf.to_owned(),
+            max_pages.to_string(),
+            out_txt.to_owned(),
+        ];
+        if let Some(pw) = password {
+            args.push(pw.to_owned());
+        }
+        args
+    }
+}
+
 #[derive(Debug)]
 struct Poppler {
     launcher: Launcher,
@@ -515,6 +581,80 @@ pub(crate) fn find_mutool(root: &Path) -> Result<Tool, String> {
     Oracle::find(root)?.mutool(root, "release")
 }
 
+/// Optionally discovers `mutool`, propagating an error only when `RUPDF_REQUIRE_MUPDF_1_28_7=1`.
+pub(crate) fn detect_mutool(root: &Path) -> Result<Option<Tool>, String> {
+    match find_mutool(root) {
+        Ok(tool) => Ok(Some(tool)),
+        Err(err) if env_flag("RUPDF_REQUIRE_MUPDF_1_28_7") => Err(err),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Probes `PDFIUM_BIN` directly on the native host, verifying `version` exits `0`.
+pub(crate) fn detect_pdfium_binary() -> Option<(PathBuf, String)> {
+    let explicit = env::var("PDFIUM_BIN").ok()?;
+    let trimmed = explicit.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let output = Command::new(&path)
+        .arg("version")
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let banner = parse_pdfium_banner(&combined)?;
+    Some((path, banner))
+}
+
+/// Optionally discovers the `PDFium` oracle binary configured via `PDFIUM_BIN`.
+pub(crate) fn detect_pdfium(root: &Path) -> Option<Pdfium> {
+    if let Some((path, banner)) = detect_pdfium_binary() {
+        println!("detected pdfium: {banner}");
+        return Some(Pdfium {
+            launcher: Launcher::native(path.to_string_lossy()),
+            version: banner,
+        });
+    }
+    if cfg!(windows)
+        && let Ok(explicit) = env::var("PDFIUM_BIN")
+        && !explicit.trim().is_empty()
+        && let Ok(oracle) = Oracle::find(root)
+        && let Ok(folder) = work_folder(root, "ask")
+    {
+        let launcher = oracle.launcher(explicit.trim());
+        if let Ok(finished) = launcher.run(
+            root,
+            &["version".to_owned()],
+            &folder.join("pdfium-version"),
+            Duration::from_secs(15),
+        ) && finished.ending == Ending::Succeeded
+        {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&finished.stdout),
+                finished.stderr
+            );
+            if let Some(banner) = parse_pdfium_banner(&combined) {
+                println!("detected pdfium: {banner}");
+                return Some(Pdfium {
+                    launcher,
+                    version: banner,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// Discovers `qpdf` via `QPDF_BIN`, native `PATH`, or WSL.
 pub(crate) fn find_qpdf(root: &Path) -> Result<Qpdf, String> {
     let mut candidates = Vec::new();
@@ -586,6 +726,21 @@ fn parse_mutool_banner(output: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn parse_pdfium_banner(output: &str) -> Option<String> {
+    let first = output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let lower = first.to_ascii_lowercase();
+    if lower.contains("failed to run command") || lower.contains("no such file") {
+        return None;
+    }
+    if !lower.contains("pdfium") {
+        return None;
+    }
+    Some(first.to_owned())
+}
+
 fn rupdf(launcher: Launcher, version: String) -> Tool {
     Tool {
         name: "RuPDF",
@@ -653,6 +808,7 @@ const _: () = {
     assert_send_sync::<PageRequest<'static>>();
     assert_send_sync::<Tool>();
     assert_send_sync::<Qpdf>();
+    assert_send_sync::<Pdfium>();
     assert_send_sync::<Oracle>();
 };
 
@@ -708,5 +864,35 @@ mod tests {
             None
         );
         assert_eq!(parse_mutool_banner(""), None);
+    }
+
+    #[test]
+    fn parses_pdfium_banners_and_formats_cli_arguments() {
+        assert_eq!(
+            parse_pdfium_banner("pdfium 146.0.7680.0\n"),
+            Some("pdfium 146.0.7680.0".to_owned())
+        );
+        assert_eq!(
+            parse_pdfium_banner("pdfium-oracle: No such file or directory\n"),
+            None
+        );
+        assert_eq!(parse_pdfium_banner(""), None);
+
+        assert_eq!(
+            Pdfium::pages_args("doc.pdf", None),
+            vec!["pages", "doc.pdf"]
+        );
+        assert_eq!(
+            Pdfium::pages_args("doc.pdf", Some("secret")),
+            vec!["pages", "doc.pdf", "secret"]
+        );
+        assert_eq!(
+            Pdfium::draw_args("doc.pdf", 150, 3, "out", None),
+            vec!["draw", "doc.pdf", "150", "3", "out"]
+        );
+        assert_eq!(
+            Pdfium::text_args("doc.pdf", 3, "out.txt", Some("pw")),
+            vec!["text", "doc.pdf", "3", "out.txt", "pw"]
+        );
     }
 }

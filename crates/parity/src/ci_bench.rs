@@ -2,9 +2,9 @@
 //!
 //! Synthesizes representative multi-page benchmark PDFs (plus up to 3 real PDFs from
 //! `parity/files` when present) and benchmarks `rupdf` (binary when built, otherwise in-process
-//! `rupdf::Document`) and `mutool` (when available on `PATH`) across `info`, `draw` (`150 DPI`),
-//! text extraction, and `clean`, computing median wall-clock milliseconds over 5 runs and writing
-//! `ci-bench.tsv` to `--out-dir`.
+//! `rupdf::Document`), `mutool` (when available), and optional `PDFium` (`PDFIUM_BIN`) across
+//! `info`, `draw` (`150 DPI`), text extraction, and `clean`, computing median wall-clock
+//! milliseconds over 5 runs and writing `ci-bench.tsv` to `--out-dir`.
 
 use std::env;
 use std::fmt::Write as _;
@@ -21,6 +21,7 @@ use rupdf_font::FontLibrary;
 use rupdf_stext::StextOptions;
 
 use crate::cases::FILES;
+use crate::program::{self, Pdfium};
 use crate::tsv;
 
 /// Default number of measured runs per `(fixture, operation)` cell.
@@ -81,6 +82,7 @@ struct BenchRow {
     runs: usize,
     rupdf_median_ms: f64,
     mutool_median_ms: Option<f64>,
+    pdfium_median_ms: Option<f64>,
 }
 
 /// Runs the CI benchmark suite (`rupdf-parity ci-bench [--out-dir DIR]`).
@@ -169,16 +171,20 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
     let fixtures = prepare_fixtures(root, &work_dir)?;
     let rupdf_runner = detect_rupdf_runner(root);
     let mutool_bin = detect_mutool_binary();
+    let pdfium_bin = program::detect_pdfium_binary();
     let open_opts = OpenOptions::new().with_fonts(Arc::new(FontLibrary::bundled()));
 
     println!(
-        "ci-bench: {} fixture(s), {} run(s)/op, rupdf={}, mutool={}",
+        "ci-bench: {} fixture(s), {} run(s)/op, rupdf={}, mutool={}, pdfium={}",
         fixtures.len(),
         options.runs,
         rupdf_runner.label(),
         mutool_bin
             .as_ref()
-            .map_or("unavailable", |p| p.to_str().unwrap_or("mutool"))
+            .map_or("unavailable", |p| p.to_str().unwrap_or("mutool")),
+        pdfium_bin
+            .as_ref()
+            .map_or("unavailable", |(_, ver)| ver.as_str())
     );
 
     let operations: [(&'static str, BenchOp); 4] = [
@@ -212,6 +218,21 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
                 }
                 None => None,
             };
+            let pdfium_median_ms = match pdfium_bin.as_ref() {
+                Some((bin, _)) => {
+                    match measure_pdfium_tool(bin, fixture, op, &work_dir, options.runs) {
+                        Ok(ms) => ms,
+                        Err(err) => {
+                            eprintln!(
+                                "ci-bench: pdfium failed on {}/{op_name}: {err}",
+                                fixture.name
+                            );
+                            None
+                        }
+                    }
+                }
+                None => None,
+            };
             rows.push(BenchRow {
                 fixture: fixture.name.clone(),
                 operation: op_name,
@@ -219,6 +240,7 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
                 runs: options.runs,
                 rupdf_median_ms,
                 mutool_median_ms,
+                pdfium_median_ms,
             });
         }
     }
@@ -578,7 +600,62 @@ fn measure_in_process(
     Ok(median_ms(&mut samples))
 }
 
-fn median_ms(values: &mut [f64]) -> f64 {
+fn measure_pdfium_tool(
+    binary: &Path,
+    fixture: &BenchFixture,
+    op: BenchOp,
+    work_dir: &Path,
+    runs: usize,
+) -> Result<Option<f64>, String> {
+    let input = fixture.path.to_string_lossy().into_owned();
+    let args = match op {
+        BenchOp::Draw150 => {
+            let out_dir = work_dir.join(format!("pdfium-{}", fixture.name));
+            fs::create_dir_all(&out_dir)
+                .map_err(|err| format!("cannot create {}: {err}", out_dir.display()))?;
+            Pdfium::draw_args(
+                &input,
+                BENCH_DPI,
+                MAX_BENCH_PAGES,
+                &out_dir.to_string_lossy(),
+                None,
+            )
+        }
+        BenchOp::Text => {
+            let txt_out = work_dir
+                .join(format!("pdfium-{}.txt", fixture.name))
+                .to_string_lossy()
+                .into_owned();
+            Pdfium::text_args(&input, MAX_BENCH_PAGES, &txt_out, None)
+        }
+        BenchOp::Info | BenchOp::Clean => return Ok(None),
+    };
+
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let t0 = Instant::now();
+        let status = Command::new(binary)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|err| format!("failed to run {}: {err}", binary.display()))?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if !status.success() {
+            return Err(format!(
+                "{} exited with {:?} on {} ({op:?})",
+                binary.display(),
+                status.code(),
+                fixture.name
+            ));
+        }
+        samples.push(elapsed_ms);
+    }
+    Ok(Some(median_ms(&mut samples)))
+}
+
+pub(crate) fn median_ms(values: &mut [f64]) -> f64 {
     values.sort_by(f64::total_cmp);
     let mid = values.len() / 2;
     match (values.get(mid.wrapping_sub(1)), values.get(mid)) {
@@ -597,9 +674,19 @@ fn write_bench_tsv(path: &Path, rows: &[BenchRow]) -> Result<(), String> {
         "rupdf_median_ms",
         "mutool_median_ms",
         "ratio_rupdf_over_mutool",
+        "pdfium_median_ms",
+        "ratio_rupdf_over_pdfium",
     ];
     let formatted = rows.iter().map(|row| {
         let (mutool_col, ratio_col) = match row.mutool_median_ms {
+            Some(ref_ms) if ref_ms > 0.0 => (
+                format!("{ref_ms:.2}"),
+                format!("{:.3}", row.rupdf_median_ms / ref_ms),
+            ),
+            Some(ref_ms) => (format!("{ref_ms:.2}"), "-".to_owned()),
+            None => ("-".to_owned(), "-".to_owned()),
+        };
+        let (pdfium_col, pdfium_ratio_col) = match row.pdfium_median_ms {
             Some(ref_ms) if ref_ms > 0.0 => (
                 format!("{ref_ms:.2}"),
                 format!("{:.3}", row.rupdf_median_ms / ref_ms),
@@ -615,6 +702,8 @@ fn write_bench_tsv(path: &Path, rows: &[BenchRow]) -> Result<(), String> {
             format!("{:.2}", row.rupdf_median_ms),
             mutool_col,
             ratio_col,
+            pdfium_col,
+            pdfium_ratio_col,
         ]
     });
     tsv::write(path, columns, formatted)
@@ -622,10 +711,11 @@ fn write_bench_tsv(path: &Path, rows: &[BenchRow]) -> Result<(), String> {
 
 fn print_summary_table(rows: &[BenchRow]) -> BenchSummary {
     println!(
-        "{:<24} {:<12} {:>12} {:>12} {:>10}",
-        "fixture", "operation", "rupdf(ms)", "mutool(ms)", "ratio"
+        "{:<24} {:<12} {:>10} {:>11} {:>8} {:>11} {:>9}",
+        "fixture", "operation", "rupdf(ms)", "mutool(ms)", "vs_mu", "pdfium(ms)", "vs_pdfium"
     );
     let mut ratios = Vec::new();
+    let mut pdfium_ratios = Vec::new();
     for row in rows {
         let (mutool_text, ratio_text) = match row.mutool_median_ms {
             Some(ref_ms) if ref_ms > 0.0 => {
@@ -636,9 +726,24 @@ fn print_summary_table(rows: &[BenchRow]) -> BenchSummary {
             Some(ref_ms) => (format!("{ref_ms:.2}"), "-".to_owned()),
             None => ("-".to_owned(), "-".to_owned()),
         };
+        let (pdfium_text, pdfium_ratio_text) = match row.pdfium_median_ms {
+            Some(ref_ms) if ref_ms > 0.0 => {
+                let ratio = row.rupdf_median_ms / ref_ms;
+                pdfium_ratios.push(ratio);
+                (format!("{ref_ms:.2}"), format!("{ratio:.2}x"))
+            }
+            Some(ref_ms) => (format!("{ref_ms:.2}"), "-".to_owned()),
+            None => ("-".to_owned(), "-".to_owned()),
+        };
         println!(
-            "{:<24} {:<12} {:>12.2} {:>12} {:>10}",
-            row.fixture, row.operation, row.rupdf_median_ms, mutool_text, ratio_text
+            "{:<24} {:<12} {:>10.2} {:>11} {:>8} {:>11} {:>9}",
+            row.fixture,
+            row.operation,
+            row.rupdf_median_ms,
+            mutool_text,
+            ratio_text,
+            pdfium_text,
+            pdfium_ratio_text
         );
     }
     let mut per_op_ratios = Vec::new();
@@ -657,6 +762,19 @@ fn print_summary_table(rows: &[BenchRow]) -> BenchSummary {
             println!("  {op_name:<12} median rupdf/mutool ratio: {op_median:.2}x");
             per_op_ratios.push((op_name, op_median));
         }
+        let mut op_pdfium_ratios: Vec<f64> = rows
+            .iter()
+            .filter(|row| row.operation == op_name)
+            .filter_map(|row| {
+                row.pdfium_median_ms
+                    .filter(|&ref_ms| ref_ms > 0.0)
+                    .map(|ref_ms| row.rupdf_median_ms / ref_ms)
+            })
+            .collect();
+        if !op_pdfium_ratios.is_empty() {
+            let op_median = median_ms(&mut op_pdfium_ratios);
+            println!("  {op_name:<12} median rupdf/pdfium ratio: {op_median:.2}x");
+        }
     }
     let overall_ratio = if ratios.is_empty() {
         None
@@ -665,6 +783,10 @@ fn print_summary_table(rows: &[BenchRow]) -> BenchSummary {
         println!("overall median rupdf/mutool ratio: {overall:.2}x");
         Some(overall)
     };
+    if !pdfium_ratios.is_empty() {
+        let overall_pdfium = median_ms(&mut pdfium_ratios);
+        println!("overall median rupdf/pdfium ratio: {overall_pdfium:.2}x");
+    }
     BenchSummary {
         overall_ratio,
         per_op_ratios,
@@ -998,7 +1120,10 @@ mod tests {
         let lines: Vec<&str> = tsv_content.lines().filter(|l| !l.is_empty()).collect();
         // 1 header + 3 synthetic fixtures * 4 operations = 13 lines
         assert_eq!(lines.len(), 13);
-        assert!(lines[0].starts_with("fixture\toperation\trupdf_mode\truns\t"));
+        assert_eq!(
+            lines[0],
+            "fixture\toperation\trupdf_mode\truns\trupdf_median_ms\tmutool_median_ms\tratio_rupdf_over_mutool\tpdfium_median_ms\tratio_rupdf_over_pdfium"
+        );
 
         let _ = fs::remove_dir_all(&temp_root);
     }

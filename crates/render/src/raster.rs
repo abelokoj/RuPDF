@@ -9,10 +9,12 @@ use rupdf_core::{IntRect, Path, PathSegment};
 use rupdf_display::{DeviceError, FillRule};
 
 use crate::coverage::{Coverage, CoverageBuilder};
-use crate::geom::{Affine, Vec2, curve_steps, flatten_curve};
+use crate::geom::{Affine, Vec2, ceil_i32, curve_steps, flatten_curve, floor_i32};
 
 /// Steps per pixel to which edges are rounded where they cross pixel borders.
 pub(crate) const UNIT: i32 = 1024;
+/// Maximum pixel count eligible for the dense small-bbox accumulator.
+pub(crate) const DENSE_MAX_PIXELS: usize = 4096;
 /// Shift corresponding to `FULL = 2 * UNIT * UNIT = 1 << 21`.
 const FULL_SHIFT: u32 = 21;
 /// Twice the area of a pixel, in square steps (`1 << 21`).
@@ -61,16 +63,32 @@ impl Cell {
     }
 }
 
+/// Backing cell accumulation storage for a [`Rasterizer`].
+#[derive(Debug)]
+enum Storage {
+    Sparse {
+        cells: Vec<Cell>,
+        merge_at: usize,
+        max_cells: usize,
+        overflowed: bool,
+    },
+    Dense {
+        /// Row-major `(cover, area)` accumulator with stride `w + 1`.
+        ///
+        /// Column `0` accumulates `cover` for all crossings left of `window.x0`; columns `1..=w`
+        /// correspond to `window.x0..window.x1`.
+        cells: Vec<(i64, i64)>,
+        stride: usize,
+    },
+}
+
 /// Collects the edges of one shape.
 #[derive(Debug)]
 pub(crate) struct Rasterizer {
     window: IntRect,
     mode: AntiAliasing,
     tolerance: f64,
-    cells: Vec<Cell>,
-    merge_at: usize,
-    max_cells: usize,
-    overflowed: bool,
+    storage: Storage,
 }
 
 impl Rasterizer {
@@ -92,11 +110,52 @@ impl Rasterizer {
             window,
             mode,
             tolerance,
-            cells,
-            merge_at: MERGE_AT,
-            max_cells: (limit / size_of::<Cell>()).max(MERGE_AT),
-            overflowed: false,
+            storage: Storage::Sparse {
+                cells,
+                merge_at: MERGE_AT,
+                max_cells: (limit / size_of::<Cell>()).max(MERGE_AT),
+                overflowed: false,
+            },
         }
+    }
+
+    /// Creates a dense small-bbox rasterizer reusing `dense_cells`.
+    ///
+    /// Callers must ensure `!window.is_empty()`, `window.width() * window.height() <=
+    /// DENSE_MAX_PIXELS`, and `mode != AntiAliasing::AnyPartOfPixel`.
+    pub(crate) fn with_dense(
+        window: IntRect,
+        mode: AntiAliasing,
+        tolerance: f64,
+        mut dense_cells: Vec<(i64, i64)>,
+    ) -> Self {
+        debug_assert!(!window.is_empty());
+        debug_assert!(mode != AntiAliasing::AnyPartOfPixel);
+        let w = window.width() as usize;
+        let h = window.height() as usize;
+        let stride = w + 1;
+        let total = stride * h;
+        dense_cells.clear();
+        dense_cells.resize(total, (0, 0));
+        Self {
+            window,
+            mode,
+            tolerance,
+            storage: Storage::Dense {
+                cells: dense_cells,
+                stride,
+            },
+        }
+    }
+
+    fn is_overflowed(&self) -> bool {
+        matches!(
+            self.storage,
+            Storage::Sparse {
+                overflowed: true,
+                ..
+            }
+        )
     }
 
     /// Adds every subpath of `path`, closing open ones.
@@ -157,10 +216,13 @@ impl Rasterizer {
 
     fn curve(&mut self, p: &[Vec2; 4]) {
         // A curve outside the window adds only its height, which its chord has too.
-        let all = |outside: &dyn Fn(&Vec2) -> bool| p.iter().all(outside);
         let (x0, y0) = (f64::from(self.window.x0), f64::from(self.window.y0));
         let (x1, y1) = (f64::from(self.window.x1), f64::from(self.window.y1));
-        if all(&|p| p.x < x0) || all(&|p| p.x > x1) || all(&|p| p.y < y0) || all(&|p| p.y > y1) {
+        if (p[0].x < x0 && p[1].x < x0 && p[2].x < x0 && p[3].x < x0)
+            || (p[0].x > x1 && p[1].x > x1 && p[2].x > x1 && p[3].x > x1)
+            || (p[0].y < y0 && p[1].y < y0 && p[2].y < y0 && p[3].y < y0)
+            || (p[0].y > y1 && p[1].y > y1 && p[2].y > y1 && p[3].y > y1)
+        {
             self.line(p[0], p[3]);
             return;
         }
@@ -190,7 +252,7 @@ impl Rasterizer {
         if bottom.y <= first
             || top.y >= end
             || top.x.min(bottom.x) >= f64::from(self.window.x1)
-            || self.overflowed
+            || self.is_overflowed()
         {
             return;
         }
@@ -207,23 +269,33 @@ impl Rasterizer {
             }
         };
         if self.mode == AntiAliasing::CenterOfPixel {
-            let rows = (top.y - 0.5).ceil().max(first)..(bottom.y - 0.5).ceil().min(end);
-            for row in rows.start as i32..rows.end as i32 {
-                let left = (x_at(f64::from(row) + 0.5) - 0.5).ceil();
-                let x = left.max(f64::from(self.window.x0 - 1));
-                if x < f64::from(self.window.x1) {
-                    self.add(row, x as i32, sign * UNIT, sign * 2 * UNIT * UNIT, false);
+            let row_start = ceil_i32(top.y - 0.5).max(self.window.y0);
+            let row_end = ceil_i32(bottom.y - 0.5).min(self.window.y1);
+            let min_x = self.window.x0 - 1;
+            for row in row_start..row_end {
+                let x = ceil_i32(x_at(f64::from(row) + 0.5) - 0.5).max(min_x);
+                if x < self.window.x1 {
+                    self.add(row, x, sign * UNIT, sign * 2 * UNIT * UNIT, false);
                 }
             }
             return;
         }
-        let rows = top.y.floor().max(first) as i32..bottom.y.ceil().min(end) as i32;
-        for row in rows {
+        let row_start = floor_i32(top.y).max(self.window.y0);
+        let row_end = ceil_i32(bottom.y).min(self.window.y1);
+        if row_start >= row_end {
+            return;
+        }
+        let mut y0 = top.y.max(f64::from(row_start));
+        let mut x0 = x_at(y0);
+        for row in row_start..row_end {
             let base = f64::from(row);
-            let (y0, y1) = (top.y.max(base), bottom.y.min(base + 1.0));
-            let upper = Vec2::new(x_at(y0), y0 - base);
-            let lower = Vec2::new(x_at(y1), y1 - base);
+            let y1 = bottom.y.min(base + 1.0);
+            let x1 = x_at(y1);
+            let upper = Vec2::new(x0, y0 - base);
+            let lower = Vec2::new(x1, y1 - base);
             self.piece(row, upper, lower, sign);
+            y0 = y1;
+            x0 = x1;
         }
     }
 
@@ -235,23 +307,33 @@ impl Rasterizer {
             (lower, upper, -sign)
         };
         let (start, end) = (f64::from(self.window.x0), f64::from(self.window.x1));
+        if left.x >= end {
+            return;
+        }
+        if right.x <= start {
+            let cover = sign * (steps(right.y) - steps(left.y));
+            self.add(row, self.window.x0 - 1, cover, 0, false);
+            return;
+        }
         if left.x == right.x {
             let x = left.x;
             let cover = sign * (steps(right.y) - steps(left.y));
-            if x < start {
-                self.add(row, self.window.x0 - 1, cover, 0, false);
-            } else if x < end {
-                let column = x.floor();
-                let pos = steps(x - column);
-                self.add(
-                    row,
-                    column as i32,
-                    cover,
-                    cover * (2 * UNIT - 2 * pos),
-                    pos > 0,
-                );
-            }
+            let col = floor_i32(x);
+            let pos = steps(x - f64::from(col));
+            self.add(row, col, cover, cover * (2 * UNIT - 2 * pos), pos > 0);
             return;
+        }
+        // Same-column fast path: avoid the `dy_dx` division and loop when the piece stays in one pixel column.
+        if left.x >= start {
+            let col = floor_i32(left.x);
+            let column = f64::from(col);
+            if right.x <= column + 1.0 {
+                let (from, to) = (steps(left.x - column), steps(right.x - column));
+                let cover = sign * (steps(right.y) - steps(left.y));
+                let touches = from > 0 || to > 0;
+                self.add(row, col, cover, cover * (2 * UNIT - from - to), touches);
+                return;
+            }
         }
         let dy_dx = (right.y - left.y) / (right.x - left.x);
         let y_at = |x: f64| {
@@ -273,20 +355,15 @@ impl Rasterizer {
             (x, y) = (next, next_y);
         }
         while x < end {
-            let column = x.floor();
+            let col = floor_i32(x);
+            let column = f64::from(col);
             let next = right.x.min(column + 1.0);
             let next_y = y_at(next);
             let (from, to) = (steps(x - column), steps(next - column));
             let cover = sign * (next_y - y);
             // A piece along the left border of a pixel does not enter it.
             let touches = from > 0 || to > 0;
-            self.add(
-                row,
-                column as i32,
-                cover,
-                cover * (2 * UNIT - from - to),
-                touches,
-            );
+            self.add(row, col, cover, cover * (2 * UNIT - from - to), touches);
             if next >= right.x {
                 return;
             }
@@ -296,45 +373,65 @@ impl Rasterizer {
 
     /// Marks the pixels that a horizontal line enters.
     fn touch_row(&mut self, left: Vec2, right: Vec2) {
-        let row = left.y.floor();
-        let inside = row >= f64::from(self.window.y0) && row < f64::from(self.window.y1);
-        if !inside || row == left.y {
+        let row = floor_i32(left.y);
+        if row < self.window.y0 || row >= self.window.y1 || f64::from(row) == left.y {
             return;
         }
-        let from = left.x.floor().max(f64::from(self.window.x0)) as i32;
-        let to = right.x.ceil().min(f64::from(self.window.x1)) as i32;
+        let from = floor_i32(left.x).max(self.window.x0);
+        let to = ceil_i32(right.x).min(self.window.x1);
         for x in from..to {
-            self.add(row as i32, x, 0, 0, true);
+            self.add(row, x, 0, 0, true);
         }
     }
 
+    #[inline(always)]
     fn add(&mut self, row: i32, x: i32, cover: i32, area: i32, touches: bool) {
-        let touches = touches && self.mode == AntiAliasing::AnyPartOfPixel;
-        if (cover == 0 && !touches) || self.overflowed {
-            return;
+        match &mut self.storage {
+            Storage::Dense { cells, stride } => {
+                if cover == 0
+                    || row < self.window.y0
+                    || row >= self.window.y1
+                    || x >= self.window.x1
+                {
+                    return;
+                }
+                let row_idx = row.abs_diff(self.window.y0) as usize;
+                let row_off = row_idx * *stride;
+                if x < self.window.x0 {
+                    cells[row_off].0 += i64::from(cover);
+                } else {
+                    let col = x.abs_diff(self.window.x0) as usize + 1;
+                    let slot = &mut cells[row_off + col];
+                    slot.0 += i64::from(cover);
+                    slot.1 += i64::from(area);
+                }
+            }
+            Storage::Sparse {
+                cells,
+                merge_at,
+                max_cells,
+                overflowed,
+            } => {
+                let touches = touches && self.mode == AntiAliasing::AnyPartOfPixel;
+                if (cover == 0 && !touches) || *overflowed {
+                    return;
+                }
+                let key = (row.abs_diff(self.window.y0) << 1) | u32::from(touches);
+                let cell = Cell {
+                    key,
+                    x,
+                    cover,
+                    area,
+                };
+                if cells.last_mut().is_some_and(|last| last.merge(&cell)) {
+                    return;
+                }
+                cells.push(cell);
+                if cells.len() >= *merge_at {
+                    merge_sparse(cells, merge_at, *max_cells, overflowed);
+                }
+            }
         }
-        let key = (row.abs_diff(self.window.y0) << 1) | u32::from(touches);
-        let cell = Cell {
-            key,
-            x,
-            cover,
-            area,
-        };
-        if self.cells.last_mut().is_some_and(|last| last.merge(&cell)) {
-            return;
-        }
-        self.cells.push(cell);
-        if self.cells.len() >= self.merge_at {
-            self.merge();
-        }
-    }
-
-    /// Sorts the cells and joins those of the same pixel.
-    fn merge(&mut self) {
-        self.cells.sort_unstable_by_key(Cell::sort_key);
-        self.cells.dedup_by(|next, kept| kept.merge(next));
-        self.merge_at = self.cells.len().saturating_mul(2).max(MERGE_AT);
-        self.overflowed = self.cells.len() > self.max_cells;
     }
 
     /// Returns the pixels inside the edges added so far.
@@ -343,19 +440,22 @@ impl Rasterizer {
     }
 
     /// Returns the coverage and the underlying `cells` buffer for reuse.
-    pub(crate) fn finish_reuse(
-        mut self,
-        rule: FillRule,
-    ) -> (Result<Coverage, DeviceError>, Vec<Cell>) {
-        self.merge();
-        if self.overflowed {
-            return (
-                Err(DeviceError::LimitExceeded("path complexity")),
-                self.cells,
-            );
+    pub(crate) fn finish_reuse(self, rule: FillRule) -> (Result<Coverage, DeviceError>, Vec<Cell>) {
+        let Storage::Sparse {
+            mut cells,
+            mut merge_at,
+            max_cells,
+            mut overflowed,
+        } = self.storage
+        else {
+            return (Ok(Coverage::default()), Vec::new());
+        };
+        merge_sparse(&mut cells, &mut merge_at, max_cells, &mut overflowed);
+        if overflowed {
+            return (Err(DeviceError::LimitExceeded("path complexity")), cells);
         }
-        let Some(first) = self.cells.first().map(Cell::row) else {
-            return (Ok(Coverage::default()), self.cells);
+        let Some(first) = cells.first().map(Cell::row) else {
+            return (Ok(Coverage::default()), cells);
         };
         let shade = Shade {
             rule,
@@ -364,7 +464,7 @@ impl Rasterizer {
         // Rows fit `i32` because the window does.
         let mut builder = CoverageBuilder::new(self.window.y0 + first as i32);
         let mut previous = first;
-        for row in self.cells.chunk_by(|a, b| a.row() == b.row()) {
+        for row in cells.chunk_by(|a, b| a.row() == b.row()) {
             for _ in previous..row[0].row() {
                 builder.end_row();
             }
@@ -391,8 +491,117 @@ impl Rasterizer {
             builder.uniform(x, self.window.x1, rest);
         }
         builder.end_row();
-        (Ok(builder.finish()), self.cells)
+        (Ok(builder.finish()), cells)
     }
+
+    /// Sweeps a dense small-bbox rasterizer into a tight row-major alpha buffer in `out`,
+    /// returning the tight covered [`IntRect`] and the reusable dense cell buffer.
+    pub(crate) fn finish_dense_into(
+        self,
+        rule: FillRule,
+        out: &mut Vec<u8>,
+    ) -> (IntRect, Vec<(i64, i64)>) {
+        let Storage::Dense { cells, stride } = self.storage else {
+            out.clear();
+            return (IntRect::default(), Vec::new());
+        };
+        let w = self.window.width() as usize;
+        let h = self.window.height() as usize;
+        out.clear();
+        out.resize(w * h, 0);
+        let mode = self.mode;
+        let mut min_x = w;
+        let mut max_x = 0;
+        let mut min_y = h;
+        let mut max_y = 0;
+        for ry in 0..h {
+            let row_cells = &cells[ry * stride..(ry + 1) * stride];
+            let row_out = &mut out[ry * w..(ry + 1) * w];
+            let mut height = row_cells[0].0;
+            let mut row_min_x = w;
+            let mut row_max_x = 0;
+            for (rx, (&(cover, area), dst)) in
+                row_cells[1..].iter().zip(row_out.iter_mut()).enumerate()
+            {
+                let cov = if height == 0 && area == 0 {
+                    0
+                } else {
+                    shade_value(rule, mode, height * i64::from(2 * UNIT) + area)
+                };
+                *dst = cov;
+                if cov != 0 {
+                    if row_min_x == w {
+                        row_min_x = rx;
+                    }
+                    row_max_x = rx + 1;
+                }
+                height += cover;
+            }
+            if row_min_x < row_max_x {
+                if min_y == h {
+                    min_y = ry;
+                }
+                max_y = ry + 1;
+                min_x = min_x.min(row_min_x);
+                max_x = max_x.max(row_max_x);
+            }
+        }
+        if min_y >= max_y {
+            out.clear();
+            return (IntRect::default(), cells);
+        }
+        let tw = max_x - min_x;
+        let th = max_y - min_y;
+        if min_x == 0 && max_x == w {
+            if min_y > 0 {
+                out.copy_within(min_y * w..max_y * w, 0);
+            }
+            out.truncate(th * w);
+        } else {
+            for ry in 0..th {
+                let src_start = (min_y + ry) * w + min_x;
+                let dst_start = ry * tw;
+                out.copy_within(src_start..src_start + tw, dst_start);
+            }
+            out.truncate(tw * th);
+        }
+        let tight = IntRect {
+            x0: self.window.x0 + min_x as i32,
+            y0: self.window.y0 + min_y as i32,
+            x1: self.window.x0 + max_x as i32,
+            y1: self.window.y0 + max_y as i32,
+        };
+        (tight, cells)
+    }
+
+    /// Sweeps a dense small-bbox rasterizer directly into a tight owned `Box<[u8]>` alpha bitmap
+    /// and returns the reusable dense cell buffer.
+    pub(crate) fn finish_dense_alpha(
+        self,
+        rule: FillRule,
+        scratch_alpha: &mut Vec<u8>,
+    ) -> (IntRect, Box<[u8]>, Vec<(i64, i64)>) {
+        let (area, cells) = self.finish_dense_into(rule, scratch_alpha);
+        let alpha = if area.is_empty() {
+            Box::default()
+        } else {
+            scratch_alpha.as_slice().into()
+        };
+        (area, alpha, cells)
+    }
+}
+
+/// Sorts sparse cells and merges those belonging to the same pixel.
+fn merge_sparse(
+    cells: &mut Vec<Cell>,
+    merge_at: &mut usize,
+    max_cells: usize,
+    overflowed: &mut bool,
+) {
+    cells.sort_unstable_by_key(Cell::sort_key);
+    cells.dedup_by(|next, kept| kept.merge(next));
+    *merge_at = cells.len().saturating_mul(2).max(MERGE_AT);
+    *overflowed = cells.len() > max_cells;
 }
 
 impl Cell {
@@ -450,8 +659,11 @@ pub(crate) fn shade_value(rule: FillRule, mode: AntiAliasing, area: i64) -> u8 {
 }
 
 /// Rounds a position inside a pixel, from 0 to 1.
+#[inline(always)]
 pub(crate) fn steps(position: f64) -> i32 {
-    (position * f64::from(UNIT)).round() as i32
+    let scaled = (position * f64::from(UNIT)).max(0.0);
+    let t = scaled as i32;
+    t + i32::from(scaled - f64::from(t) >= 0.5)
 }
 
 /// Replaces NaN and pulls in far points, so that later sums and casts are exact.
@@ -593,5 +805,94 @@ mod tests {
         rasterizer.path(&path, &Affine::from(Matrix::scale(1e8, -1e8)));
         let coverage = rasterizer.finish(FillRule::NonZero).expect("few cells");
         assert_eq!(pixels(&coverage, window), [255; 4]);
+    }
+
+    #[test]
+    fn dense_matches_sparse_bit_for_bit() {
+        let whole = IntRect::new(-8, -6, 28, 34);
+        let mut scratch_alpha = Vec::new();
+        let mut dense_cells = Vec::new();
+        for mode in [
+            AntiAliasing::Full,
+            AntiAliasing::Bits(4),
+            AntiAliasing::Off,
+            AntiAliasing::CenterOfPixel,
+        ] {
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                for window in [
+                    whole,
+                    IntRect::new(0, 0, 16, 16),
+                    IntRect::new(4, 5, 19, 23),
+                    IntRect::new(-3, 2, 11, 20),
+                ] {
+                    let mut sparse = Rasterizer::new(window, mode, 0.05, usize::MAX);
+                    sparse.path(&blob(), &Affine::IDENTITY);
+                    let coverage = sparse.finish(rule).expect("small path");
+                    let expected = pixels(&coverage, window);
+
+                    let mut dense = Rasterizer::with_dense(window, mode, 0.05, dense_cells);
+                    dense.path(&blob(), &Affine::IDENTITY);
+                    let (tight, alpha, returned_cells) =
+                        dense.finish_dense_alpha(rule, &mut scratch_alpha);
+                    dense_cells = returned_cells;
+
+                    assert_eq!(tight, coverage.area(), "{mode:?} {rule:?} {window:?}");
+                    let mut got = vec![0_u8; window.width() as usize * window.height() as usize];
+                    if !tight.is_empty() {
+                        let tw = tight.width() as usize;
+                        let ww = window.width() as usize;
+                        for y in tight.y0..tight.y1 {
+                            let sy = y.abs_diff(tight.y0) as usize;
+                            let dy = y.abs_diff(window.y0) as usize;
+                            let dx = tight.x0.abs_diff(window.x0) as usize;
+                            got[dy * ww + dx..dy * ww + dx + tw]
+                                .copy_from_slice(&alpha[sy * tw..(sy + 1) * tw]);
+                        }
+                    }
+                    assert_eq!(got, expected, "{mode:?} {rule:?} {window:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_rounding_helpers_are_bit_exact() {
+        use crate::geom::round_i32;
+
+        let values = [
+            0.0,
+            -0.0,
+            0.5,
+            -0.5,
+            0.499_999_999_999_999_94,
+            -0.499_999_999_999_999_94,
+            0.500_000_000_000_000_1,
+            -0.500_000_000_000_000_1,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            2.5,
+            -2.5,
+            1e-12,
+            -1e-12,
+            123_456.75,
+            -123_456.75,
+            123_456.5,
+            -123_456.5,
+            123_456.25,
+            -123_456.25,
+            1_000_000.0,
+            -1_000_000.0,
+        ];
+        for v in values {
+            assert_eq!(floor_i32(v), v.floor() as i32, "floor {v}");
+            assert_eq!(ceil_i32(v), v.ceil() as i32, "ceil {v}");
+            assert_eq!(round_i32(v), v.round() as i32, "round {v}");
+        }
+        for i in 0..=4096 {
+            let p = f64::from(i) / 4096.0;
+            assert_eq!(steps(p), (p * f64::from(UNIT)).round() as i32, "steps {p}");
+        }
     }
 }

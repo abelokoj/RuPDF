@@ -5,7 +5,8 @@ use std::sync::Arc;
 use rupdf_core::IntRect;
 
 use crate::Depth;
-use crate::coverage::{Cover, Coverage};
+use crate::cache::MaskData;
+use crate::coverage::{Cover, Coverage, scale};
 use crate::inks::Solid;
 use crate::layer::{Colors, Layer, Mixing, RowBuffer, RowSource, Run};
 
@@ -41,6 +42,11 @@ impl Clip {
         self.intersect_area(coverage.area());
         self.opacity = Some(product(self.opacity.as_deref(), coverage));
     }
+
+    /// Whether no non-rectangular clip shape or soft mask is active.
+    pub(crate) const fn is_unmasked(&self) -> bool {
+        self.shape.is_none() && self.opacity.is_none()
+    }
 }
 
 fn product(old: Option<&Coverage>, new: Coverage) -> Arc<Coverage> {
@@ -50,10 +56,17 @@ fn product(old: Option<&Coverage>, new: Coverage) -> Arc<Coverage> {
     })
 }
 
+/// Reference to either a sparse span-encoded [`Coverage`] or a dense row-major alpha bitmap.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MaskRef<'a> {
+    Sparse(&'a Coverage),
+    Dense { area: IntRect, alpha: &'a [u8] },
+}
+
 /// Coverage moved by whole pixels.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Placed<'a> {
-    pub(crate) coverage: &'a Coverage,
+    pub(crate) mask: MaskRef<'a>,
     pub(crate) dx: i32,
     pub(crate) dy: i32,
 }
@@ -61,14 +74,41 @@ pub(crate) struct Placed<'a> {
 impl<'a> Placed<'a> {
     pub(crate) const fn new(coverage: &'a Coverage) -> Self {
         Self {
-            coverage,
+            mask: MaskRef::Sparse(coverage),
             dx: 0,
             dy: 0,
         }
     }
 
+    pub(crate) const fn dense(area: IntRect, alpha: &'a [u8], dx: i32, dy: i32) -> Self {
+        Self {
+            mask: MaskRef::Dense { area, alpha },
+            dx,
+            dy,
+        }
+    }
+
+    pub(crate) fn from_mask_data(data: &'a MaskData, dx: i32, dy: i32) -> Self {
+        match data {
+            MaskData::Sparse(coverage) => Self {
+                mask: MaskRef::Sparse(coverage),
+                dx,
+                dy,
+            },
+            MaskData::Dense { area, alpha } => Self {
+                mask: MaskRef::Dense { area: *area, alpha },
+                dx,
+                dy,
+            },
+        }
+    }
+
     fn area(&self) -> IntRect {
-        self.coverage.area().translate(self.dx, self.dy)
+        let base = match self.mask {
+            MaskRef::Sparse(coverage) => coverage.area(),
+            MaskRef::Dense { area, .. } => area,
+        };
+        base.translate(self.dx, self.dy)
     }
 
     fn spans_within(
@@ -77,11 +117,66 @@ impl<'a> Placed<'a> {
         (x0, x1): (i32, i32),
         mut each: impl FnMut(i32, i32, Cover<'_>),
     ) {
-        let range = (x0 - self.dx, x1 - self.dx);
-        self.coverage
-            .spans_within(y - self.dy, range, |from, to, cover| {
-                each(from + self.dx, to + self.dx, cover);
-            });
+        let ly = y - self.dy;
+        let (lx0, lx1) = (x0 - self.dx, x1 - self.dx);
+        match self.mask {
+            MaskRef::Sparse(coverage) => {
+                coverage.spans_within(ly, (lx0, lx1), |from, to, cover| {
+                    each(from + self.dx, to + self.dx, cover);
+                });
+            }
+            MaskRef::Dense { area, alpha } => {
+                if ly < area.y0 || ly >= area.y1 {
+                    return;
+                }
+                let from = lx0.max(area.x0);
+                let to = lx1.min(area.x1);
+                if from >= to {
+                    return;
+                }
+                let width = area.width() as usize;
+                let row_off = ly.abs_diff(area.y0) as usize * width;
+                let c0 = from.abs_diff(area.x0) as usize;
+                let c1 = to.abs_diff(area.x0) as usize;
+                if let Some(slice) = alpha.get(row_off + c0..row_off + c1) {
+                    each(from + self.dx, to + self.dx, Cover::Values(slice));
+                }
+            }
+        }
+    }
+
+    fn multiply_row(&self, y: i32, x0: i32, out: &mut [u8]) {
+        let ly = y - self.dy;
+        let lx0 = x0 - self.dx;
+        match self.mask {
+            MaskRef::Sparse(coverage) => coverage.multiply_row(ly, lx0, out),
+            MaskRef::Dense { area, alpha } => {
+                if ly < area.y0 || ly >= area.y1 {
+                    out.fill(0);
+                    return;
+                }
+                let end = lx0.saturating_add(i32::try_from(out.len()).unwrap_or(i32::MAX));
+                let from = lx0.max(area.x0);
+                let to = end.min(area.x1);
+                if from >= to {
+                    out.fill(0);
+                    return;
+                }
+                let dst0 = from.abs_diff(lx0) as usize;
+                let dst1 = to.abs_diff(lx0) as usize;
+                out[..dst0].fill(0);
+                let width = area.width() as usize;
+                let row_off = ly.abs_diff(area.y0) as usize * width;
+                let c0 = from.abs_diff(area.x0) as usize;
+                let c1 = to.abs_diff(area.x0) as usize;
+                if let Some(src) = alpha.get(row_off + c0..row_off + c1) {
+                    for (o, &cov) in out[dst0..dst1].iter_mut().zip(src) {
+                        *o = scale(*o, cov);
+                    }
+                }
+                out[dst1..].fill(0);
+            }
+        }
     }
 }
 
@@ -97,6 +192,12 @@ pub(crate) struct Brush {
     buffer: RowBuffer,
     shape: Vec<u8>,
     opacity: Vec<u8>,
+}
+
+impl Default for Brush {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Brush {
@@ -260,7 +361,7 @@ impl Brush {
 }
 
 fn multiply(mask: &Placed<'_>, y: i32, x0: i32, out: &mut [u8]) {
-    mask.coverage.multiply_row(y - mask.dy, x0 - mask.dx, out);
+    mask.multiply_row(y, x0, out);
 }
 
 fn paint_run(
@@ -274,7 +375,9 @@ fn paint_run(
         Source::Solid(solid) => layer.composite(run, Colors::Solid(solid), mixing),
         Source::Rows(rows) => {
             let pixels = run.x1.abs_diff(run.x0) as usize;
-            buffer.samples.reset(pixels * (layer.inks.colorants() + 1));
+            buffer
+                .samples
+                .ensure_len(pixels * (layer.inks.colorants() + 1));
             buffer.shape.clear();
             rows.fill(run.y, run.x0, run.x1, buffer);
             if layer.tracks_shape() && buffer.shape.is_empty() {
@@ -333,7 +436,7 @@ mod tests {
         let clip = Clip::new(IntRect::new(0, 0, 6, 1));
         let object = mask(-1, &[7, 8, 9]);
         let placed = Placed {
-            coverage: &object,
+            mask: MaskRef::Sparse(&object),
             dx: 4,
             dy: 0,
         };

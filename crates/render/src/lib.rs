@@ -34,7 +34,7 @@ mod text;
 mod transition;
 
 pub use bitmap::{Bitmap, Halftone, Screen};
-pub use device::RasterDevice;
+pub use device::{RasterDevice, RenderScratch};
 pub use error::{PixmapError, RenderError};
 pub use options::{
     Dithering, ImageFilter, OverprintMode, Progress, ProgressListener, RenderOptions, Splitting,
@@ -54,6 +54,7 @@ const _: () = {
     assert_shared::<Pixmap>();
     assert_shared::<PixmapError>();
     assert_shared::<RasterDevice>();
+    assert_shared::<RenderScratch>();
     assert_shared::<RenderError>();
     assert_shared::<RenderOptions>();
     assert_shared::<Renderer>();

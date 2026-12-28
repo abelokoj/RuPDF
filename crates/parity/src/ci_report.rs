@@ -1,5 +1,5 @@
-//! Live CI differential parity suite (`rupdf` vs `mutool`) and independent `qpdf --check`
-//! structural PDF validation (`rupdf-parity ci-report`).
+//! Live CI differential parity suite (`rupdf` vs `mutool` and optional `PDFium`) and independent
+//! `qpdf --check` structural PDF validation (`rupdf-parity ci-report`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -12,7 +12,7 @@ use crate::compare::{DEFAULT_COMPARE_DPI, RasterOptions, Rule, compare, compare_
 use crate::make;
 use crate::plant;
 use crate::pnm::{Image, Pages};
-use crate::program::{self, Ending, Finished, Program, Qpdf, Tool};
+use crate::program::{self, Ending, Finished, Pdfium, Program, Qpdf, Tool};
 use crate::run;
 use crate::tsv;
 
@@ -75,6 +75,26 @@ struct ReportRow {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PsnrStats {
+    pub(crate) pages_compared: usize,
+    pub(crate) total_pixels: u64,
+    pub(crate) exact_pixels: u64,
+    pub(crate) max_delta: u8,
+    /// `None` denotes `inf` (zero mean-squared error across all pixels).
+    pub(crate) psnr_db: Option<f64>,
+}
+
+impl PsnrStats {
+    pub(crate) fn exact_pct(&self) -> f64 {
+        if self.total_pixels == 0 {
+            100.0
+        } else {
+            (self.exact_pixels as f64 / self.total_pixels as f64) * 100.0
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 struct RasterStats {
     pages_compared: usize,
     total_pixels: u64,
@@ -87,12 +107,12 @@ struct RasterStats {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-struct TextStats {
-    exact_normalized: bool,
-    char_similarity_pct: f64,
-    word_similarity_pct: f64,
-    rupdf_chars: usize,
-    mutool_chars: usize,
+pub(crate) struct TextStats {
+    pub(crate) exact_normalized: bool,
+    pub(crate) char_similarity_pct: f64,
+    pub(crate) word_similarity_pct: f64,
+    pub(crate) rupdf_chars: usize,
+    pub(crate) mutool_chars: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +161,39 @@ enum MeasuredMetric {
     Text { char_pct: f64, word_pct: f64 },
 }
 
+#[derive(Debug, Clone)]
+struct PdfiumEvalRow {
+    case_id: String,
+    rupdf_pages: usize,
+    mupdf_pages: usize,
+    pdfium_pages: Option<usize>,
+    pdfium_status: String,
+    psnr_rupdf_vs_mupdf: Option<Option<f64>>,
+    psnr_rupdf_vs_pdfium: Option<Option<f64>>,
+    psnr_mupdf_vs_pdfium: Option<Option<f64>>,
+    exact_rupdf_vs_pdfium_pct: Option<f64>,
+    exact_mupdf_vs_pdfium_pct: Option<f64>,
+    text_rupdf_vs_pdfium_char: Option<f64>,
+    text_rupdf_vs_pdfium_word: Option<f64>,
+    text_mupdf_vs_pdfium_char: Option<f64>,
+    text_mupdf_vs_pdfium_word: Option<f64>,
+    assessment: &'static str,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PdfiumAssessmentInput {
+    rupdf_pages: usize,
+    mupdf_pages: usize,
+    pdfium_pages: Option<usize>,
+    psnr_rupdf_vs_mupdf: Option<Option<f64>>,
+    psnr_rupdf_vs_pdfium: Option<Option<f64>>,
+    psnr_mupdf_vs_pdfium: Option<Option<f64>>,
+    word_rupdf_vs_mupdf: Option<f64>,
+    word_rupdf_vs_pdfium: Option<f64>,
+    word_mupdf_vs_pdfium: Option<f64>,
+}
+
 #[derive(Debug, Default)]
 struct DocEvaluation {
     rows: Vec<ReportRow>,
@@ -148,6 +201,7 @@ struct DocEvaluation {
     divergences: Vec<DivergenceRow>,
     measured: Vec<(String, String, MeasuredMetric)>,
     office_row: Option<OfficeSupersetRow>,
+    pdfium_row: Option<PdfiumEvalRow>,
     valid_pdf_pages: Option<(String, usize)>,
     page_agreement: Option<bool>,
     raster_tolerance_ok: Option<bool>,
@@ -199,6 +253,7 @@ struct EvalContext<'a> {
     root: &'a Path,
     ours: &'a Tool,
     mutool: &'a Tool,
+    pdfium: Option<&'a Pdfium>,
     qpdf: &'a Qpdf,
     dpi: u32,
 }
@@ -233,11 +288,13 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
 
     let ours = program::our_tool(root)?;
     let mutool = program::find_mutool(root)?;
+    let pdfium = program::detect_pdfium(root);
     let qpdf = program::find_qpdf(root)?;
     let ctx = EvalContext {
         root,
         ours: &ours,
         mutool: &mutool,
+        pdfium: pdfium.as_ref(),
         qpdf: &qpdf,
         dpi: options.dpi,
     };
@@ -256,6 +313,7 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
     let mut divergences = Vec::new();
     let mut measured_metrics: BTreeMap<(String, String), MeasuredMetric> = BTreeMap::new();
     let mut office_rows = Vec::new();
+    let mut pdfium_rows = Vec::new();
     let mut valid_pdf_page_counts = BTreeMap::new();
 
     let mut page_checks = 0_usize;
@@ -278,6 +336,9 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
         }
         if let Some(office) = eval.office_row {
             office_rows.push(office);
+        }
+        if let Some(pdfium_row) = eval.pdfium_row {
+            pdfium_rows.push(pdfium_row);
         }
         if let Some((rel, pages)) = eval.valid_pdf_pages {
             valid_pdf_page_counts.insert(rel, pages);
@@ -339,10 +400,15 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
         all_rows.push(item.row);
     }
 
-    // Step E -- Write `ci-report.tsv` and `ci-summary.md` before checking hard failures.
+    // Step E -- Write `ci-report.tsv`, optional `pdfium-report.tsv`, and `ci-summary.md`
+    // before checking hard failures.
     let tsv_path = options.out_dir.join("ci-report.tsv");
+    let pdfium_tsv_path = options.out_dir.join("pdfium-report.tsv");
     let summary_path = options.out_dir.join("ci-summary.md");
     write_report_tsv(&tsv_path, &all_rows)?;
+    if pdfium.is_some() && !pdfium_rows.is_empty() {
+        write_pdfium_report_tsv(&pdfium_tsv_path, &pdfium_rows)?;
+    }
 
     let summary_metrics = SummaryMetrics {
         elapsed: started.elapsed(),
@@ -352,6 +418,7 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
         local_count: local_docs.len(),
         rupdf_version: ours.version().to_owned(),
         mutool_version: mutool.version().to_owned(),
+        pdfium_version: pdfium.as_ref().map(|p| p.version().to_owned()),
         qpdf_version: qpdf.version().to_owned(),
         page_agreements,
         page_checks,
@@ -369,17 +436,28 @@ pub(crate) fn run(root: &Path, words: &[&str]) -> Result<(), String> {
         baseline_passed,
         baseline_total: baseline_floors.len(),
         office_rows,
+        pdfium_rows,
         divergences,
         hard_failures: hard_failures.clone(),
     };
     write_summary_markdown(&summary_path, &summary_metrics)?;
 
-    println!(
-        "[Step E] wrote {} ({} rows) and {}",
-        tsv_path.display(),
-        all_rows.len(),
-        summary_path.display()
-    );
+    if pdfium.is_some() {
+        println!(
+            "[Step E] wrote {} ({} rows), {}, and {}",
+            tsv_path.display(),
+            all_rows.len(),
+            pdfium_tsv_path.display(),
+            summary_path.display()
+        );
+    } else {
+        println!(
+            "[Step E] wrote {} ({} rows) and {}",
+            tsv_path.display(),
+            all_rows.len(),
+            summary_path.display()
+        );
+    }
 
     if hard_failures.is_empty() {
         println!(
@@ -1156,7 +1234,199 @@ fn evaluate_pdf_target(
     // 3. Extracted text comparison across pages `1..=common_pages`.
     run_text_comparison(ctx, &work, Some(&range), &mut eval);
 
+    // 4. Optional `PDFium` cross-oracle and inter-oracle (`MuPDF` vs `PDFium`) comparison.
+    if let Some(pdfium) = ctx.pdfium {
+        run_pdfium_comparison(
+            ctx,
+            pdfium,
+            &work,
+            (our_count, ref_count, common_pages),
+            &mut eval,
+        );
+    }
+
     eval
+}
+
+fn run_pdfium_comparison(
+    ctx: &EvalContext<'_>,
+    pdfium: &Pdfium,
+    work: &TargetWork<'_>,
+    page_counts: (usize, usize, usize),
+    eval: &mut DocEvaluation,
+) {
+    let TargetWork {
+        target,
+        folder,
+        work_rel,
+        password,
+    } = *work;
+    let (rupdf_pages, mupdf_pages, common_pages) = page_counts;
+    let t0 = Instant::now();
+    let input_arg = format!("{FILES}/{}", target.rel_file);
+
+    let pdfium_dir = folder.join("pdfium");
+    if fs::create_dir_all(&pdfium_dir).is_err() {
+        return;
+    }
+    remove_numbered_files(&pdfium_dir, "page-", ".ppm", common_pages + 2);
+    let pdfium_txt_path = folder.join("pdfium.txt");
+    let _ = fs::remove_file(&pdfium_txt_path);
+
+    let pages_args = Pdfium::pages_args(&input_arg, password);
+    let pages_done = pdfium
+        .launcher()
+        .run(
+            ctx.root,
+            &pages_args,
+            &folder.join("pdfium-pages"),
+            REF_LIMIT,
+        )
+        .ok();
+    let pdfium_pages = pages_done
+        .as_ref()
+        .filter(|done| done.ending == Ending::Succeeded)
+        .and_then(|done| {
+            String::from_utf8_lossy(&done.stdout)
+                .trim()
+                .parse::<usize>()
+                .ok()
+        });
+    let pdfium_status = match (&pages_done, pdfium_pages) {
+        (Some(done), Some(count)) if done.ending == Ending::Succeeded => format!("ok({count})"),
+        (Some(done), _) => ending_label(done.ending).to_owned(),
+        (None, _) => "spawn-err".to_owned(),
+    };
+
+    let mut psnr_rupdf_vs_pdfium = None;
+    let mut psnr_mupdf_vs_pdfium = None;
+    let mut exact_rupdf_vs_pdfium_pct = None;
+    let mut exact_mupdf_vs_pdfium_pct = None;
+    let mut text_rupdf_vs_pdfium_char = None;
+    let mut text_rupdf_vs_pdfium_word = None;
+    let mut text_mupdf_vs_pdfium_char = None;
+    let mut text_mupdf_vs_pdfium_word = None;
+
+    if pdfium_pages.is_some_and(|n| n > 0) && common_pages > 0 {
+        let pdfium_dir_rel = format!("{work_rel}/pdfium");
+        let draw_args =
+            Pdfium::draw_args(&input_arg, ctx.dpi, common_pages, &pdfium_dir_rel, password);
+        let draw_ok = pdfium
+            .launcher()
+            .run(ctx.root, &draw_args, &folder.join("pdfium-draw"), REF_LIMIT)
+            .is_ok_and(|done| done.ending == Ending::Succeeded);
+        if draw_ok {
+            let pdfium_raw = collect_numbered_raw_bytes(&pdfium_dir, "page-", common_pages);
+            let our_raw = collect_numbered_raw_bytes(folder, "ours-page-", common_pages);
+            let ref_raw = collect_numbered_raw_bytes(folder, "ref-page-", common_pages);
+            if !pdfium_raw.is_empty()
+                && !our_raw.is_empty()
+                && let Ok(stats) = compute_psnr_stats(&our_raw, &pdfium_raw)
+            {
+                psnr_rupdf_vs_pdfium = Some(stats.psnr_db);
+                exact_rupdf_vs_pdfium_pct = Some(stats.exact_pct());
+            }
+            if !pdfium_raw.is_empty()
+                && !ref_raw.is_empty()
+                && let Ok(stats) = compute_psnr_stats(&ref_raw, &pdfium_raw)
+            {
+                psnr_mupdf_vs_pdfium = Some(stats.psnr_db);
+                exact_mupdf_vs_pdfium_pct = Some(stats.exact_pct());
+            }
+        }
+
+        let pdfium_txt_rel = format!("{work_rel}/pdfium.txt");
+        let text_args = Pdfium::text_args(&input_arg, common_pages, &pdfium_txt_rel, password);
+        let text_ok = pdfium
+            .launcher()
+            .run(ctx.root, &text_args, &folder.join("pdfium-txt"), REF_LIMIT)
+            .is_ok_and(|done| done.ending == Ending::Succeeded);
+        if text_ok && let Ok(pdfium_bytes) = fs::read(&pdfium_txt_path) {
+            if let Ok(our_bytes) = fs::read(folder.join("ours.txt")) {
+                let stats = compute_text_stats(&our_bytes, &pdfium_bytes);
+                text_rupdf_vs_pdfium_char = Some(stats.char_similarity_pct);
+                text_rupdf_vs_pdfium_word = Some(stats.word_similarity_pct);
+            }
+            if let Ok(ref_bytes) = fs::read(folder.join("ref.txt")) {
+                let stats = compute_text_stats(&ref_bytes, &pdfium_bytes);
+                text_mupdf_vs_pdfium_char = Some(stats.char_similarity_pct);
+                text_mupdf_vs_pdfium_word = Some(stats.word_similarity_pct);
+            }
+        }
+    }
+
+    let word_rupdf_vs_mupdf = eval.text_similarity.map(|(_, _, word)| word);
+    let assessment = classify_pdfium_assessment(PdfiumAssessmentInput {
+        rupdf_pages,
+        mupdf_pages,
+        pdfium_pages,
+        psnr_rupdf_vs_mupdf: eval.raster_psnr,
+        psnr_rupdf_vs_pdfium,
+        psnr_mupdf_vs_pdfium,
+        word_rupdf_vs_mupdf,
+        word_rupdf_vs_pdfium: text_rupdf_vs_pdfium_word,
+        word_mupdf_vs_pdfium: text_mupdf_vs_pdfium_word,
+    });
+
+    eval.pdfium_row = Some(PdfiumEvalRow {
+        case_id: target.id.clone(),
+        rupdf_pages,
+        mupdf_pages,
+        pdfium_pages,
+        pdfium_status,
+        psnr_rupdf_vs_mupdf: eval.raster_psnr,
+        psnr_rupdf_vs_pdfium,
+        psnr_mupdf_vs_pdfium,
+        exact_rupdf_vs_pdfium_pct,
+        exact_mupdf_vs_pdfium_pct,
+        text_rupdf_vs_pdfium_char,
+        text_rupdf_vs_pdfium_word,
+        text_mupdf_vs_pdfium_char,
+        text_mupdf_vs_pdfium_word,
+        assessment,
+        duration_ms: millis(t0.elapsed()),
+    });
+}
+
+fn classify_pdfium_assessment(input: PdfiumAssessmentInput) -> &'static str {
+    let Some(pdfium_pages) = input.pdfium_pages else {
+        return "pdfium-failed";
+    };
+    if input.rupdf_pages != pdfium_pages && input.mupdf_pages == pdfium_pages {
+        return "page-count-diff";
+    }
+    let psnr_ge = |p: Option<Option<f64>>, t: f64| {
+        matches!(p, Some(None)) || matches!(p, Some(Some(v)) if v >= t)
+    };
+    let psnr_lt = |p: Option<Option<f64>>, t: f64| matches!(p, Some(Some(v)) if v < t);
+
+    if psnr_ge(input.psnr_mupdf_vs_pdfium, 28.0)
+        && psnr_lt(input.psnr_rupdf_vs_mupdf, 22.0)
+        && psnr_lt(input.psnr_rupdf_vs_pdfium, 22.0)
+    {
+        return "visual-gap";
+    }
+    if input.word_mupdf_vs_pdfium.is_some_and(|w| w >= 85.0)
+        && input.word_rupdf_vs_mupdf.is_some_and(|w| w < 65.0)
+        && input.word_rupdf_vs_pdfium.is_some_and(|w| w < 65.0)
+    {
+        return "text-gap";
+    }
+    if psnr_lt(input.psnr_mupdf_vs_pdfium, 28.0)
+        && (psnr_lt(input.psnr_rupdf_vs_mupdf, 28.0) || psnr_lt(input.psnr_rupdf_vs_pdfium, 28.0))
+    {
+        return "oracle-variance";
+    }
+    if input.word_mupdf_vs_pdfium.is_some_and(|w| w < 85.0)
+        && (input.word_rupdf_vs_mupdf.is_some_and(|w| w < 85.0)
+            || input.word_rupdf_vs_pdfium.is_some_and(|w| w < 85.0))
+    {
+        return "oracle-variance";
+    }
+    if input.rupdf_pages != pdfium_pages {
+        return "oracle-variance";
+    }
+    "aligned"
 }
 
 fn evaluate_shared_non_pdf(
@@ -1976,55 +2246,43 @@ fn classify_qpdf_exit(code: Option<i32>, input_had_warnings: bool) -> QpdfVerdic
     }
 }
 
-fn compute_raster_stats(ours: &[u8], reference: &[u8]) -> Result<RasterStats, String> {
-    let our_pages: Vec<Image> = Pages::new(ours)
+pub(crate) fn compute_psnr_stats(lhs: &[u8], rhs: &[u8]) -> Result<PsnrStats, String> {
+    let lhs_pages: Vec<Image> = Pages::new(lhs)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("cannot decode rupdf PPM: {err}"))?;
-    let ref_pages: Vec<Image> = Pages::new(reference)
+        .map_err(|err| format!("cannot decode first PPM: {err}"))?;
+    let rhs_pages: Vec<Image> = Pages::new(rhs)
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("cannot decode mutool PPM: {err}"))?;
-    if our_pages.is_empty() || ref_pages.is_empty() {
+        .map_err(|err| format!("cannot decode second PPM: {err}"))?;
+    if lhs_pages.is_empty() || rhs_pages.is_empty() {
         return Err("empty raster output".to_owned());
     }
 
-    let (tolerance_ok, tolerance_note) =
-        match compare_raster_with(ours, reference, RasterOptions::default()) {
-            Ok(()) => (true, "within tolerance".to_owned()),
-            Err(diff) => (
-                false,
-                format!(
-                    "page {}: {} px cluster up to {} at ({}, {})",
-                    diff.page, diff.pixels, diff.max, diff.x, diff.y
-                ),
-            ),
-        };
-
-    let paired = our_pages.len().min(ref_pages.len());
+    let paired = lhs_pages.len().min(rhs_pages.len());
     let mut total_pixels = 0_u64;
     let mut exact_pixels = 0_u64;
     let mut max_delta = 0_u8;
     let mut sq_error_sum = 0_u128;
     let mut total_samples = 0_u64;
 
-    for (our_img, ref_img) in our_pages.iter().zip(&ref_pages).take(paired) {
-        let our_rgb = our_img.to_rgb();
-        let ref_rgb = ref_img.to_rgb();
-        let common_w = our_img.width.min(ref_img.width) as usize;
-        let common_h = our_img.height.min(ref_img.height) as usize;
-        let our_w = our_img.width as usize;
-        let ref_w = ref_img.width as usize;
+    for (lhs_img, rhs_img) in lhs_pages.iter().zip(&rhs_pages).take(paired) {
+        let lhs_rgb = lhs_img.to_rgb();
+        let rhs_rgb = rhs_img.to_rgb();
+        let common_w = lhs_img.width.min(rhs_img.width) as usize;
+        let common_h = lhs_img.height.min(rhs_img.height) as usize;
+        let lhs_w = lhs_img.width as usize;
+        let rhs_w = rhs_img.width as usize;
 
         for y in 0..common_h {
             for x in 0..common_w {
-                let oi = (y * our_w + x) * 3;
-                let ri = (y * ref_w + x) * 3;
-                let oa = &our_rgb[oi..oi + 3];
-                let ra = &ref_rgb[ri..ri + 3];
+                let li = (y * lhs_w + x) * 3;
+                let ri = (y * rhs_w + x) * 3;
+                let la = &lhs_rgb[li..li + 3];
+                let ra = &rhs_rgb[ri..ri + 3];
                 total_pixels += 1;
-                if oa == ra {
+                if la == ra {
                     exact_pixels += 1;
                 } else {
-                    for (&a, &b) in oa.iter().zip(ra) {
+                    for (&a, &b) in la.iter().zip(ra) {
                         let d = a.abs_diff(b);
                         max_delta = max_delta.max(d);
                         let d_u128 = u128::from(d);
@@ -2035,10 +2293,10 @@ fn compute_raster_stats(ours: &[u8], reference: &[u8]) -> Result<RasterStats, St
             }
         }
 
-        let our_area = u64::from(our_img.width) * u64::from(our_img.height);
-        let ref_area = u64::from(ref_img.width) * u64::from(ref_img.height);
+        let lhs_area = u64::from(lhs_img.width) * u64::from(lhs_img.height);
+        let rhs_area = u64::from(rhs_img.width) * u64::from(rhs_img.height);
         let common_area = (common_w as u64) * (common_h as u64);
-        let extra_pixels = our_area.max(ref_area).saturating_sub(common_area);
+        let extra_pixels = lhs_area.max(rhs_area).saturating_sub(common_area);
         if extra_pixels > 0 {
             total_pixels += extra_pixels;
             total_samples += extra_pixels * 3;
@@ -2047,11 +2305,11 @@ fn compute_raster_stats(ours: &[u8], reference: &[u8]) -> Result<RasterStats, St
         }
     }
 
-    if our_pages.len() != ref_pages.len() {
-        for extra_img in our_pages
+    if lhs_pages.len() != rhs_pages.len() {
+        for extra_img in lhs_pages
             .iter()
             .skip(paired)
-            .chain(ref_pages.iter().skip(paired))
+            .chain(rhs_pages.iter().skip(paired))
         {
             let area = u64::from(extra_img.width) * u64::from(extra_img.height);
             total_pixels += area;
@@ -2068,18 +2326,41 @@ fn compute_raster_stats(ours: &[u8], reference: &[u8]) -> Result<RasterStats, St
         Some(10.0 * ((255.0_f64 * 255.0) / mse).log10())
     };
 
-    Ok(RasterStats {
+    Ok(PsnrStats {
         pages_compared: paired,
         total_pixels,
         exact_pixels,
         max_delta,
         psnr_db,
+    })
+}
+
+fn compute_raster_stats(ours: &[u8], reference: &[u8]) -> Result<RasterStats, String> {
+    let psnr = compute_psnr_stats(ours, reference)?;
+    let (tolerance_ok, tolerance_note) =
+        match compare_raster_with(ours, reference, RasterOptions::default()) {
+            Ok(()) => (true, "within tolerance".to_owned()),
+            Err(diff) => (
+                false,
+                format!(
+                    "page {}: {} px cluster up to {} at ({}, {})",
+                    diff.page, diff.pixels, diff.max, diff.x, diff.y
+                ),
+            ),
+        };
+
+    Ok(RasterStats {
+        pages_compared: psnr.pages_compared,
+        total_pixels: psnr.total_pixels,
+        exact_pixels: psnr.exact_pixels,
+        max_delta: psnr.max_delta,
+        psnr_db: psnr.psnr_db,
         tolerance_ok,
         tolerance_note,
     })
 }
 
-fn compute_text_stats(ours: &[u8], reference: &[u8]) -> TextStats {
+pub(crate) fn compute_text_stats(ours: &[u8], reference: &[u8]) -> TextStats {
     let exact_normalized = compare(Rule::Text, ours, reference).is_ok();
     let our_str = normalize_whitespace(&String::from_utf8_lossy(ours));
     let ref_str = normalize_whitespace(&String::from_utf8_lossy(reference));
@@ -2180,7 +2461,7 @@ fn image_ink_coverage_pct(image: &Image) -> f64 {
     (ink_pixels as f64 / total_pixels as f64) * 100.0
 }
 
-fn parse_xml_page_count(stdout: &[u8]) -> usize {
+pub(crate) fn parse_xml_page_count(stdout: &[u8]) -> usize {
     let text = String::from_utf8_lossy(stdout);
     let xml_count = text.matches("<page pagenum=\"").count();
     if xml_count > 0 {
@@ -2189,7 +2470,7 @@ fn parse_xml_page_count(stdout: &[u8]) -> usize {
     parse_info_pages_line(&text).unwrap_or(0)
 }
 
-fn parse_info_pages_line(text: &str) -> Option<usize> {
+pub(crate) fn parse_info_pages_line(text: &str) -> Option<usize> {
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Pages:") {
@@ -2199,7 +2480,7 @@ fn parse_info_pages_line(text: &str) -> Option<usize> {
     None
 }
 
-fn parse_json_pages(stdout: &[u8]) -> Option<usize> {
+pub(crate) fn parse_json_pages(stdout: &[u8]) -> Option<usize> {
     let value: serde_json::Value = serde_json::from_slice(stdout).ok()?;
     value
         .get("pages")
@@ -2220,7 +2501,7 @@ fn check_rupdf_crash_or_timeout(id: &str, mode: &str, finished: &Finished) -> Op
     }
 }
 
-fn page_range_arg(sampled_pages: usize) -> String {
+pub(crate) fn page_range_arg(sampled_pages: usize) -> String {
     if sampled_pages <= 1 {
         "1".to_owned()
     } else {
@@ -2228,13 +2509,13 @@ fn page_range_arg(sampled_pages: usize) -> String {
     }
 }
 
-fn remove_numbered_files(folder: &Path, prefix: &str, suffix: &str, max_page: usize) {
+pub(crate) fn remove_numbered_files(folder: &Path, prefix: &str, suffix: &str, max_page: usize) {
     for page in 1..=max_page {
         let _ = fs::remove_file(folder.join(format!("{prefix}{page}{suffix}")));
     }
 }
 
-fn collect_numbered_raw_bytes(folder: &Path, prefix: &str, max_page: usize) -> Vec<u8> {
+pub(crate) fn collect_numbered_raw_bytes(folder: &Path, prefix: &str, max_page: usize) -> Vec<u8> {
     let mut combined = Vec::new();
     for page in 1..=max_page {
         let path = folder.join(format!("{prefix}{page}.ppm"));
@@ -2257,7 +2538,7 @@ fn load_numbered_ppms(folder: &Path, prefix: &str, max_page: usize) -> Result<Ve
     }
 }
 
-fn ending_label(ending: Ending) -> &'static str {
+pub(crate) fn ending_label(ending: Ending) -> &'static str {
     match ending {
         Ending::Succeeded => "ok",
         Ending::Failed => "failed",
@@ -2266,18 +2547,18 @@ fn ending_label(ending: Ending) -> &'static str {
     }
 }
 
-fn format_psnr(psnr: Option<f64>) -> String {
+pub(crate) fn format_psnr(psnr: Option<f64>) -> String {
     match psnr {
         None => "inf".to_owned(),
         Some(val) => format!("{val:.2}"),
     }
 }
 
-fn millis(duration: Duration) -> u64 {
+pub(crate) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn first_line(text: &str) -> &str {
+pub(crate) fn first_line(text: &str) -> &str {
     text.lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
@@ -2296,7 +2577,7 @@ fn sanitize_id(raw: &str) -> String {
         .collect()
 }
 
-fn sanitize_tsv(text: &str) -> String {
+pub(crate) fn sanitize_tsv(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
             '\t' | '\r' | '\n' => ' ',
@@ -2453,6 +2734,57 @@ fn write_report_tsv(path: &Path, rows: &[ReportRow]) -> Result<(), String> {
     fs::write(path, out).map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
 
+fn format_opt_psnr(psnr: Option<Option<f64>>) -> String {
+    match psnr {
+        None => "-".to_owned(),
+        Some(inner) => format_psnr(inner),
+    }
+}
+
+fn format_opt_pct(pct: Option<f64>) -> String {
+    match pct {
+        None => "-".to_owned(),
+        Some(val) => format!("{val:.2}"),
+    }
+}
+
+fn write_pdfium_report_tsv(path: &Path, rows: &[PdfiumEvalRow]) -> Result<(), String> {
+    let mut out = String::from(
+        "case_id\trupdf_pages\tmupdf_pages\tpdfium_pages\tpdfium_status\t\
+         psnr_rupdf_vs_mupdf_db\tpsnr_rupdf_vs_pdfium_db\tpsnr_mupdf_vs_pdfium_db\t\
+         exact_rupdf_vs_pdfium_pct\texact_mupdf_vs_pdfium_pct\t\
+         text_char_rupdf_vs_pdfium_pct\ttext_word_rupdf_vs_pdfium_pct\t\
+         text_char_mupdf_vs_pdfium_pct\ttext_word_mupdf_vs_pdfium_pct\t\
+         assessment\tduration_ms\n",
+    );
+    for row in rows {
+        let pf_pages = row
+            .pdfium_pages
+            .map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            sanitize_tsv(&row.case_id),
+            row.rupdf_pages,
+            row.mupdf_pages,
+            pf_pages,
+            sanitize_tsv(&row.pdfium_status),
+            format_opt_psnr(row.psnr_rupdf_vs_mupdf),
+            format_opt_psnr(row.psnr_rupdf_vs_pdfium),
+            format_opt_psnr(row.psnr_mupdf_vs_pdfium),
+            format_opt_pct(row.exact_rupdf_vs_pdfium_pct),
+            format_opt_pct(row.exact_mupdf_vs_pdfium_pct),
+            format_opt_pct(row.text_rupdf_vs_pdfium_char),
+            format_opt_pct(row.text_rupdf_vs_pdfium_word),
+            format_opt_pct(row.text_mupdf_vs_pdfium_char),
+            format_opt_pct(row.text_mupdf_vs_pdfium_word),
+            row.assessment,
+            row.duration_ms,
+        );
+    }
+    fs::write(path, out).map_err(|err| format!("cannot write {}: {err}", path.display()))
+}
+
 struct SummaryMetrics {
     elapsed: Duration,
     dpi: u32,
@@ -2461,6 +2793,7 @@ struct SummaryMetrics {
     local_count: usize,
     rupdf_version: String,
     mutool_version: String,
+    pdfium_version: Option<String>,
     qpdf_version: String,
     page_agreements: usize,
     page_checks: usize,
@@ -2478,6 +2811,7 @@ struct SummaryMetrics {
     baseline_passed: usize,
     baseline_total: usize,
     office_rows: Vec<OfficeSupersetRow>,
+    pdfium_rows: Vec<PdfiumEvalRow>,
     divergences: Vec<DivergenceRow>,
     hard_failures: Vec<String>,
 }
@@ -2529,6 +2863,9 @@ fn write_summary_markdown(path: &Path, m: &SummaryMetrics) -> Result<(), String>
     );
     let _ = writeln!(md, "- **RuPDF:** `{}`", m.rupdf_version);
     let _ = writeln!(md, "- **MuPDF Oracle:** `{}`", m.mutool_version);
+    if let Some(pdfium_ver) = &m.pdfium_version {
+        let _ = writeln!(md, "- **PDFium Oracle:** `{pdfium_ver}`");
+    }
     let _ = writeln!(md, "- **qpdf Validator:** `{}`", m.qpdf_version);
     let _ = writeln!(
         md,
@@ -2609,6 +2946,10 @@ fn write_summary_markdown(path: &Path, m: &SummaryMetrics) -> Result<(), String>
     }
     let _ = writeln!(md);
 
+    if m.pdfium_version.is_some() && !m.pdfium_rows.is_empty() {
+        write_pdfium_summary_section(&mut md, m.dpi, &m.pdfium_rows);
+    }
+
     if !m.office_rows.is_empty() {
         let _ = writeln!(md, "### Office Superset Verification (`RuPDF` vs `mutool`)");
         let _ = writeln!(md);
@@ -2666,6 +3007,154 @@ fn write_summary_markdown(path: &Path, m: &SummaryMetrics) -> Result<(), String>
     }
 
     fs::write(path, md).map_err(|err| format!("cannot write {}: {err}", path.display()))
+}
+
+fn summarize_psnr_series(iter: impl Iterator<Item = Option<f64>>) -> String {
+    let mut exact = 0_usize;
+    let mut finite = Vec::new();
+    for item in iter {
+        match item {
+            None => exact += 1,
+            Some(val) => finite.push(val),
+        }
+    }
+    if finite.is_empty() && exact == 0 {
+        "n/a".to_owned()
+    } else if finite.is_empty() {
+        format!("inf ({exact} bit-exact)")
+    } else {
+        let mean = finite.iter().sum::<f64>() / (finite.len() as f64);
+        format!("{mean:.2} dB ({exact} bit-exact)")
+    }
+}
+
+fn summarize_mean_pct(iter: impl Iterator<Item = f64>) -> String {
+    let vals: Vec<f64> = iter.collect();
+    if vals.is_empty() {
+        "n/a".to_owned()
+    } else {
+        format!("{:.2}%", vals.iter().sum::<f64>() / (vals.len() as f64))
+    }
+}
+
+fn assessment_priority(assessment: &str) -> u8 {
+    match assessment {
+        "page-count-diff" => 0,
+        "visual-gap" => 1,
+        "text-gap" => 2,
+        "oracle-variance" => 3,
+        "pdfium-failed" => 4,
+        _ => 5,
+    }
+}
+
+fn write_pdfium_summary_section(md: &mut String, dpi: u32, rows: &[PdfiumEvalRow]) {
+    let comparable_pages: Vec<&PdfiumEvalRow> =
+        rows.iter().filter(|r| r.pdfium_pages.is_some()).collect();
+    let ru_pf_page_ok = comparable_pages
+        .iter()
+        .filter(|r| r.pdfium_pages == Some(r.rupdf_pages))
+        .count();
+    let mu_pf_page_ok = comparable_pages
+        .iter()
+        .filter(|r| r.pdfium_pages == Some(r.mupdf_pages))
+        .count();
+
+    let ru_pf_psnr = summarize_psnr_series(rows.iter().filter_map(|r| r.psnr_rupdf_vs_pdfium));
+    let mu_pf_psnr = summarize_psnr_series(rows.iter().filter_map(|r| r.psnr_mupdf_vs_pdfium));
+    let ru_pf_exact = summarize_mean_pct(rows.iter().filter_map(|r| r.exact_rupdf_vs_pdfium_pct));
+    let mu_pf_exact = summarize_mean_pct(rows.iter().filter_map(|r| r.exact_mupdf_vs_pdfium_pct));
+    let ru_pf_char = summarize_mean_pct(rows.iter().filter_map(|r| r.text_rupdf_vs_pdfium_char));
+    let ru_pf_word = summarize_mean_pct(rows.iter().filter_map(|r| r.text_rupdf_vs_pdfium_word));
+    let mu_pf_char = summarize_mean_pct(rows.iter().filter_map(|r| r.text_mupdf_vs_pdfium_char));
+    let mu_pf_word = summarize_mean_pct(rows.iter().filter_map(|r| r.text_mupdf_vs_pdfium_word));
+
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in rows {
+        *counts.entry(row.assessment).or_insert(0) += 1;
+    }
+
+    let _ = writeln!(
+        md,
+        "### PDFium Cross-Oracle Verification & Inter-Oracle Agreement"
+    );
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "| Metric ({dpi} DPI) | `RuPDF` vs `PDFium` | `MuPDF` vs `PDFium` (inter-oracle) |"
+    );
+    let _ = writeln!(md, "| --- | --- | --- |");
+    let _ = writeln!(
+        md,
+        "| PDF page-count agreement | {ru_pf_page_ok}/{} ({}) | {mu_pf_page_ok}/{} ({}) |",
+        comparable_pages.len(),
+        pct_str(ru_pf_page_ok, comparable_pages.len()),
+        comparable_pages.len(),
+        pct_str(mu_pf_page_ok, comparable_pages.len())
+    );
+    let _ = writeln!(md, "| Mean raster PSNR | {ru_pf_psnr} | {mu_pf_psnr} |");
+    let _ = writeln!(
+        md,
+        "| Mean exact-pixel match | {ru_pf_exact} | {mu_pf_exact} |"
+    );
+    let _ = writeln!(
+        md,
+        "| Mean text similarity (char / word) | {ru_pf_char} / {ru_pf_word} | {mu_pf_char} / {mu_pf_word} |"
+    );
+    let _ = writeln!(md);
+    let _ = writeln!(
+        md,
+        "- **Cross-Oracle Classification ({} PDFs):** aligned={}, oracle-variance={}, visual-gap={}, text-gap={}, page-count-diff={}, pdfium-failed={}",
+        rows.len(),
+        counts.get("aligned").copied().unwrap_or(0),
+        counts.get("oracle-variance").copied().unwrap_or(0),
+        counts.get("visual-gap").copied().unwrap_or(0),
+        counts.get("text-gap").copied().unwrap_or(0),
+        counts.get("page-count-diff").copied().unwrap_or(0),
+        counts.get("pdfium-failed").copied().unwrap_or(0),
+    );
+    let _ = writeln!(md);
+
+    let mut sorted: Vec<&PdfiumEvalRow> = rows.iter().collect();
+    sorted.sort_by(|a, b| {
+        let pa = assessment_priority(a.assessment);
+        let pb = assessment_priority(b.assessment);
+        pa.cmp(&pb).then_with(|| {
+            let va = a.psnr_rupdf_vs_pdfium.flatten().unwrap_or(f64::INFINITY);
+            let vb = b.psnr_rupdf_vs_pdfium.flatten().unwrap_or(f64::INFINITY);
+            va.total_cmp(&vb)
+        })
+    });
+
+    let _ = writeln!(
+        md,
+        "| Case | Pages (Ru/Mu/Pf) | Ru vs Mu (dB) | Ru vs Pf (dB) | Mu vs Pf (dB) | Word Ru/Pf | Word Mu/Pf | Assessment |"
+    );
+    let _ = writeln!(md, "| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for row in sorted.into_iter().take(25) {
+        let pf_p = row
+            .pdfium_pages
+            .map_or_else(|| "-".to_owned(), |n| n.to_string());
+        let word_ru_pf = row
+            .text_rupdf_vs_pdfium_word
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%"));
+        let word_mu_pf = row
+            .text_mupdf_vs_pdfium_word
+            .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}%"));
+        let _ = writeln!(
+            md,
+            "| `{}` | {}/{}/{} | {} | {} | {} | {word_ru_pf} | {word_mu_pf} | `{}` |",
+            row.case_id,
+            row.rupdf_pages,
+            row.mupdf_pages,
+            pf_p,
+            format_opt_psnr(row.psnr_rupdf_vs_mupdf),
+            format_opt_psnr(row.psnr_rupdf_vs_pdfium),
+            format_opt_psnr(row.psnr_mupdf_vs_pdfium),
+            row.assessment
+        );
+    }
+    let _ = writeln!(md);
 }
 
 #[cfg(test)]
@@ -2833,5 +3322,88 @@ mod tests {
         let (ok_count, errs) = check_baseline(&floors, &regressed);
         assert_eq!(ok_count, 0);
         assert_eq!(errs.len(), 3, "expected 3 ratchet failures: {errs:?}");
+    }
+
+    #[test]
+    fn classifies_pdfium_inter_oracle_assessments() {
+        // Genuine visual gap: MuPDF and PDFium agree (>= 28 dB), RuPDF diverges (< 22 dB) from both.
+        assert_eq!(
+            classify_pdfium_assessment(PdfiumAssessmentInput {
+                rupdf_pages: 1,
+                mupdf_pages: 1,
+                pdfium_pages: Some(1),
+                psnr_rupdf_vs_mupdf: Some(Some(15.0)),
+                psnr_rupdf_vs_pdfium: Some(Some(16.0)),
+                psnr_mupdf_vs_pdfium: Some(Some(32.0)),
+                word_rupdf_vs_mupdf: Some(98.0),
+                word_rupdf_vs_pdfium: Some(97.0),
+                word_mupdf_vs_pdfium: Some(99.0),
+            }),
+            "visual-gap"
+        );
+
+        // Normal inter-oracle font-hinting variance: MuPDF and PDFium also disagree (< 28 dB).
+        assert_eq!(
+            classify_pdfium_assessment(PdfiumAssessmentInput {
+                rupdf_pages: 1,
+                mupdf_pages: 1,
+                pdfium_pages: Some(1),
+                psnr_rupdf_vs_mupdf: Some(Some(20.0)),
+                psnr_rupdf_vs_pdfium: Some(Some(19.5)),
+                psnr_mupdf_vs_pdfium: Some(Some(21.0)),
+                word_rupdf_vs_mupdf: Some(99.0),
+                word_rupdf_vs_pdfium: Some(99.0),
+                word_mupdf_vs_pdfium: Some(99.0),
+            }),
+            "oracle-variance"
+        );
+
+        // Genuine text gap: MuPDF & PDFium agree >= 85%, RuPDF < 65% against both.
+        assert_eq!(
+            classify_pdfium_assessment(PdfiumAssessmentInput {
+                rupdf_pages: 1,
+                mupdf_pages: 1,
+                pdfium_pages: Some(1),
+                psnr_rupdf_vs_mupdf: Some(Some(38.0)),
+                psnr_rupdf_vs_pdfium: Some(Some(36.0)),
+                psnr_mupdf_vs_pdfium: Some(Some(40.0)),
+                word_rupdf_vs_mupdf: Some(40.0),
+                word_rupdf_vs_pdfium: Some(42.0),
+                word_mupdf_vs_pdfium: Some(96.0),
+            }),
+            "text-gap"
+        );
+
+        // Page count difference where both oracles agree.
+        assert_eq!(
+            classify_pdfium_assessment(PdfiumAssessmentInput {
+                rupdf_pages: 2,
+                mupdf_pages: 3,
+                pdfium_pages: Some(3),
+                psnr_rupdf_vs_mupdf: None,
+                psnr_rupdf_vs_pdfium: None,
+                psnr_mupdf_vs_pdfium: None,
+                word_rupdf_vs_mupdf: None,
+                word_rupdf_vs_pdfium: None,
+                word_mupdf_vs_pdfium: None,
+            }),
+            "page-count-diff"
+        );
+
+        // Aligned PDF.
+        assert_eq!(
+            classify_pdfium_assessment(PdfiumAssessmentInput {
+                rupdf_pages: 2,
+                mupdf_pages: 2,
+                pdfium_pages: Some(2),
+                psnr_rupdf_vs_mupdf: Some(Some(42.0)),
+                psnr_rupdf_vs_pdfium: Some(Some(35.0)),
+                psnr_mupdf_vs_pdfium: Some(Some(36.0)),
+                word_rupdf_vs_mupdf: Some(100.0),
+                word_rupdf_vs_pdfium: Some(99.0),
+                word_mupdf_vs_pdfium: Some(99.0),
+            }),
+            "aligned"
+        );
     }
 }

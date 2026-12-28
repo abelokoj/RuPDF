@@ -28,8 +28,21 @@ impl Vec2 {
         self.x * other.y - self.y * other.x
     }
 
+    #[inline(always)]
+    pub(crate) fn length_sq(self) -> f64 {
+        self.x * self.x + self.y * self.y
+    }
+
+    #[inline(always)]
     pub(crate) fn length(self) -> f64 {
-        self.x.hypot(self.y)
+        let sq = self.length_sq();
+        if sq > 1e-300 && sq < 1e300 {
+            sq.sqrt()
+        } else if self.x == 0.0 && self.y == 0.0 {
+            0.0
+        } else {
+            self.x.hypot(self.y)
+        }
     }
 
     /// This vector turned by 90 degrees from the x axis toward the y axis.
@@ -232,11 +245,36 @@ pub(crate) fn curve_point(p: &[Vec2; 4], t: f64) -> Vec2 {
     p[0] * (s * s * s) + p[1] * (3.0 * s * s * t) + p[2] * (3.0 * s * t * t) + p[3] * (t * t * t)
 }
 
+/// Bit-exact inline `floor` to `i32` for finite values inside `[-2^30 - 1, 2^30 + 1]`.
+#[inline(always)]
+pub(crate) fn floor_i32(x: f64) -> i32 {
+    let t = x as i32;
+    t - i32::from(x < f64::from(t))
+}
+
+/// Bit-exact inline `ceil` to `i32` for finite values inside `[-2^30 - 1, 2^30 + 1]`.
+#[inline(always)]
+pub(crate) fn ceil_i32(x: f64) -> i32 {
+    let t = x as i32;
+    t + i32::from(x > f64::from(t))
+}
+
+/// Bit-exact inline round-half-away-from-zero to `i32` for finite values inside `[-2^30, 2^30]`.
+#[inline(always)]
+pub(crate) fn round_i32(x: f64) -> i32 {
+    let t = x as i32;
+    let frac = x - f64::from(t);
+    t + i32::from(frac >= 0.5) - i32::from(frac <= -0.5)
+}
+
 /// Calls `line` with the end of each line of the flattened curve; the last is exactly `p[3]`.
 pub(crate) fn flatten_curve(p: &[Vec2; 4], steps: f64, mut line: impl FnMut(Vec2)) {
     let count = steps as u32;
-    for i in 1..count {
-        line(curve_point(p, f64::from(i) / f64::from(count)));
+    if count > 1 {
+        let dt = 1.0 / f64::from(count);
+        for i in 1..count {
+            line(curve_point(p, f64::from(i) * dt));
+        }
     }
     line(p[3]);
 }

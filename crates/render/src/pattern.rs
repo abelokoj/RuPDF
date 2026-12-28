@@ -523,6 +523,8 @@ impl SnappedRows {
             let part = cell.and_then(|cell| cell.pixmap.part::<S>(y - top, x - left, end - left));
             if let Some(part) = part {
                 own.copy_from_slice(part);
+            } else {
+                own.fill(S::default());
             }
             (x, out) = (end, rest);
         }

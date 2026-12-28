@@ -101,7 +101,7 @@ impl RowBuffer {
 
 /// Computes the colors of pixels when they are needed.
 pub(crate) trait RowSource {
-    /// Fills `out`, whose samples are zero and sized for the pixels `x0..x1` of row `y`.
+    /// Fills `out` for the pixels `x0..x1` of row `y`, overwriting every sample in `out.samples`.
     fn fill(&mut self, y: i32, x0: i32, x1: i32, out: &mut RowBuffer);
 }
 
@@ -206,6 +206,11 @@ impl Layer {
     /// Whether each object replaces the ones before it.
     pub(crate) const fn is_knockout(&self) -> bool {
         self.is_knockout
+    }
+
+    /// Whether normal-mode writes can update `self.pixmap` directly without auxiliary planes.
+    pub(crate) const fn is_plain_surface(&self) -> bool {
+        !self.is_knockout && self.own_alpha.is_none() && self.shape.is_none()
     }
 
     /// Whether painting must keep geometry and soft masks apart.
@@ -536,7 +541,16 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                 if r == g && g == b {
                                     pixels.fill(r);
                                 } else {
-                                    for p in pixels.as_chunks_mut::<3>().0 {
+                                    let tile: [u8; 48] = [
+                                        r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g,
+                                        b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r,
+                                        g, b, r, g, b, r, g, b,
+                                    ];
+                                    let (blocks, tail) = pixels.as_chunks_mut::<48>();
+                                    for block in blocks {
+                                        *block = tile;
+                                    }
+                                    for p in tail.as_chunks_mut::<3>().0 {
                                         p[0] = r;
                                         p[1] = g;
                                         p[2] = b;
@@ -1063,10 +1077,11 @@ impl GroupRows<'_> {
     fn fill_in<S: Sample>(&self, y: i32, x0: i32, x1: i32, out: &mut RowBuffer) {
         let group = self.group;
         let own = group.inks.colorants();
+        let samples = S::of_mut(&mut out.samples);
         let Some(pixels) = group.pixmap.part::<S>(y, x0, x1) else {
+            samples.fill(S::default());
             return;
         };
-        let samples = S::of_mut(&mut out.samples);
         let mut result: Vec<S> = Vec::new();
         let pixels = if let (Some(backdrop), Some(alpha)) = (&group.backdrop, &group.own_alpha) {
             result.extend_from_slice(pixels);
@@ -1088,9 +1103,14 @@ impl GroupRows<'_> {
             for pixel in samples.chunks_exact_mut(self.colorants + 1) {
                 premultiply(pixel, self.colorants);
             }
+        } else if pixels.len() == samples.len() {
+            samples.copy_from_slice(pixels);
         } else {
             for (o, i) in samples.iter_mut().zip(pixels) {
                 *o = *i;
+            }
+            if pixels.len() < samples.len() {
+                samples[pixels.len()..].fill(S::default());
             }
         }
         if self.alpha < 1.0 {
@@ -1221,7 +1241,7 @@ mod tests {
     /// Paints a finished group on `below`.
     fn finish(below: &mut Layer, group: &Layer, alpha: f32, mode: BlendMode) {
         let mut buffer = RowBuffer::new(Depth::Eight);
-        buffer.samples.reset(4 * 2);
+        buffer.samples.ensure_len(4 * 2);
         GroupRows {
             group,
             alpha,

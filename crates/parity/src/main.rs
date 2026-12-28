@@ -24,6 +24,7 @@ mod review;
 mod run;
 mod soak;
 mod tsv;
+mod wild_corpus;
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,9 @@ const USAGE: &str = "usage:
                                                 run live differential parity and qpdf validation
   rupdf-parity ci-bench [--out-dir DIR] [--runs N] [--max-median-ratio FLOAT]
                                                 benchmark RuPDF against reference programs in CI
+  rupdf-parity wild-corpus --dir DIR [--out-dir DIR] [--dpi N] [--sample-pages N]
+                           [--max-files N] [--timeout-secs N] [--jobs N]
+                                                run 3-way real-world PDF corpus differential scan
   rupdf-parity fuzz-smoke [--iterations N]      run deterministic bounded multi-parser fuzz smoke
   rupdf-parity score-known-text [--out-dir DIR] evaluate Gate 6 accuracy across 200 known-text docs
   rupdf-parity soak [--count N] [--out-dir DIR] run stratified multi-format stability soak suite
@@ -85,6 +89,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         ["corpus", "make"] => make::make(&find_root()?),
         ["ci-report", rest @ ..] => ci_report::run(&find_root()?, rest),
         ["ci-bench", rest @ ..] => ci_bench::run(&find_root()?, rest),
+        ["wild-corpus", rest @ ..] => wild_corpus::run(&find_root()?, rest),
         ["fuzz-smoke", rest @ ..] => fuzz_smoke::run(&find_root()?, rest),
         ["score-known-text", rest @ ..] => known_text_eval::score_command(&find_root()?, rest),
         ["soak", rest @ ..] => soak::run(&find_root()?, rest),

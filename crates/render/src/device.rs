@@ -27,11 +27,11 @@ use crate::layer::{GroupKind, GroupRows, Layer, MaskSource, Mixing};
 use crate::options::{OverprintMode, RenderOptions};
 use crate::pattern::Recording;
 use crate::pixmap::MAX_COLORANTS;
-use crate::raster::{AntiAliasing, Cell, Rasterizer, UNIT, shade_value, steps};
+use crate::raster::{AntiAliasing, Cell, DENSE_MAX_PIXELS, Rasterizer, UNIT, shade_value, steps};
 use crate::sample::Sample;
 use crate::shading::{ColorPipe, ShadingRows};
 use crate::stroke::{StrokeSettings, stroke_path};
-use crate::text::Glyphs;
+use crate::text::{Glyphs, Rgb8Target, blit_dense_rgb8_black, blit_dense_rgb8_color};
 use crate::{Depth, Pixmap, PixmapError};
 
 /// Different warnings remembered, so that each is reported once.
@@ -100,6 +100,25 @@ struct LinkSlot {
     link: Link,
 }
 
+/// Reusable per-thread scratch buffers and L1 glyph cache shared across consecutive renders.
+#[derive(Debug, Default)]
+pub struct RenderScratch {
+    glyph_l1: GlyphL1,
+    cells: Vec<Cell>,
+    dense_cells: Vec<(i64, i64)>,
+    dense_alpha: Vec<u8>,
+    brush: Brush,
+    link_cache: Option<LinkSlot>,
+}
+
+impl RenderScratch {
+    /// Creates an empty scratch workspace ready for reuse across pages.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// Draws page events into a [`Pixmap`].
 ///
 /// Events must use the pixels of the pixmap as page space. Use [`Renderer`](crate::Renderer) to
@@ -148,7 +167,10 @@ pub struct RasterDevice {
     pub(crate) brush: Brush,
     pub(crate) glyph_l1: GlyphL1,
     cells: Vec<Cell>,
+    dense_cells: Vec<(i64, i64)>,
+    dense_alpha: Vec<u8>,
     link_cache: Option<LinkSlot>,
+    page_transform: Matrix,
     recording: Option<Recording>,
     /// Glyph programs being drawn, outermost first.
     pub(crate) programs: Vec<(FontKey, u32)>,
@@ -189,7 +211,10 @@ impl RasterDevice {
             brush: Brush::new(),
             glyph_l1: GlyphL1::new(),
             cells: Vec::new(),
+            dense_cells: Vec::new(),
+            dense_alpha: Vec::new(),
             link_cache: None,
+            page_transform: Matrix::IDENTITY,
             recording: None,
             programs: Vec::new(),
             is_cut: Arc::default(),
@@ -240,6 +265,37 @@ impl RasterDevice {
         Ok(())
     }
 
+    /// Sets an affine transform applied to incoming [`Device::event`] calls after each event's own
+    /// transform.
+    pub(crate) const fn set_page_transform(&mut self, transform: Matrix) {
+        self.page_transform = transform;
+    }
+
+    /// Swaps persistent scratch buffers and the L1 glyph cache into this device.
+    pub(crate) fn attach_scratch(&mut self, scratch: &mut RenderScratch) {
+        mem::swap(&mut self.glyph_l1, &mut scratch.glyph_l1);
+        mem::swap(&mut self.cells, &mut scratch.cells);
+        mem::swap(&mut self.dense_cells, &mut scratch.dense_cells);
+        mem::swap(&mut self.dense_alpha, &mut scratch.dense_alpha);
+        mem::swap(&mut self.brush, &mut scratch.brush);
+        mem::swap(&mut self.link_cache, &mut scratch.link_cache);
+    }
+
+    /// Restores scratch buffers and the L1 glyph cache back into `scratch`, capping oversized
+    /// temporary allocations.
+    pub(crate) fn detach_scratch(&mut self, scratch: &mut RenderScratch) {
+        if self.cells.capacity() > 65_536 {
+            self.cells = Vec::new();
+        }
+        if self.dense_cells.capacity() > 16_384 {
+            self.dense_cells = Vec::new();
+        }
+        if self.dense_alpha.capacity() > 8_192 {
+            self.dense_alpha = Vec::new();
+        }
+        self.attach_scratch(scratch);
+    }
+
     /// Draws a whole list, leaving out what cannot touch `area`.
     pub(crate) fn replay(
         &mut self,
@@ -247,12 +303,15 @@ impl RasterDevice {
         transform: Matrix,
         area: Option<Rect>,
     ) -> Result<(), DeviceError> {
+        let saved = mem::replace(&mut self.page_transform, Matrix::IDENTITY);
         let options = ReplayOptions {
             transform,
             area,
             cancel: self.shared.options.cancel.clone(),
         };
-        list.replay(self, &options)
+        let result = list.replay(self, &options);
+        self.page_transform = saved;
+        result
     }
 
     /// Bytes that new layers may take. The page itself does not count.
@@ -417,6 +476,67 @@ impl RasterDevice {
             self.cells = cells;
         }
         result
+    }
+
+    pub(crate) fn rasterizer_dense(&mut self, window: IntRect, mode: AntiAliasing) -> Rasterizer {
+        let tolerance = self.shared.options.tolerance();
+        let dense_cells = mem::take(&mut self.dense_cells);
+        Rasterizer::with_dense(window, mode, tolerance, dense_cells)
+    }
+
+    pub(crate) fn finish_dense_alpha(
+        &mut self,
+        rasterizer: Rasterizer,
+        rule: FillRule,
+    ) -> (IntRect, Box<[u8]>) {
+        let (area, alpha, dense_cells) = rasterizer.finish_dense_alpha(rule, &mut self.dense_alpha);
+        if dense_cells.capacity() <= 16_384 {
+            self.dense_cells = dense_cells;
+        }
+        (area, alpha)
+    }
+
+    fn finish_dense_into(&mut self, rasterizer: Rasterizer, rule: FillRule) -> IntRect {
+        let (area, dense_cells) = rasterizer.finish_dense_into(rule, &mut self.dense_alpha);
+        if dense_cells.capacity() <= 16_384 {
+            self.dense_cells = dense_cells;
+        }
+        area
+    }
+
+    fn paint_dense_solid(&mut self, solid: &Solid, area: IntRect, alpha: &[u8]) {
+        if area.is_empty() {
+            return;
+        }
+        if self.clip.is_unmasked()
+            && self.layer.is_plain_surface()
+            && self.layer.depth() == Depth::Eight
+            && self.layer.pixmap.channels() == 3
+            && self.layer.inks.colorants() == 3
+        {
+            let all = ComponentMask::first(3);
+            let color = solid.pixel_8();
+            if solid.written.bits() & all.bits() == all.bits()
+                && color.len() == 4
+                && color[3] == 255
+            {
+                let target = Rgb8Target {
+                    area: self.layer.pixmap.area(),
+                    stride: self.layer.pixmap.stride(),
+                    clip: self.clip.area.intersect(self.layer.area()),
+                };
+                if let Some(samples) = self.layer.pixmap.samples_8_mut() {
+                    let rgb = [color[0], color[1], color[2]];
+                    if rgb == [0, 0, 0] {
+                        blit_dense_rgb8_black(samples, target, area, alpha, (0, 0));
+                    } else {
+                        blit_dense_rgb8_color(samples, target, area, alpha, (0, 0), rgb);
+                    }
+                    return;
+                }
+            }
+        }
+        self.paint_solid(solid, Some(Placed::dense(area, alpha, 0, 0)), area);
     }
 
     pub(crate) fn stroke_settings(&self) -> StrokeSettings {
@@ -615,6 +735,42 @@ impl RasterDevice {
         if self.fill_rect_fast(path, rule, transform, &solid) {
             return Ok(());
         }
+        let mode = self.shared.options.anti_aliasing;
+        if mode != AntiAliasing::AnyPartOfPixel && transform.is_finite() {
+            let cb = path.control_bounds();
+            if cb.is_valid() {
+                let mapped = transform.transform_rect(cb);
+                if mapped.x0.is_finite()
+                    && mapped.y0.is_finite()
+                    && mapped.x1.is_finite()
+                    && mapped.y1.is_finite()
+                {
+                    let window = mapped
+                        .inset(-1.0, -1.0)
+                        .round_out()
+                        .intersect(self.clip.area);
+                    if window.is_empty() {
+                        return Ok(());
+                    }
+                    if (window.width() as usize)
+                        .checked_mul(window.height() as usize)
+                        .is_some_and(|n| n <= DENSE_MAX_PIXELS)
+                    {
+                        let mut rasterizer = self.rasterizer_dense(window, mode);
+                        rasterizer.path(path, &Affine::from(transform));
+                        let area = self.finish_dense_into(rasterizer, rule);
+                        if !area.is_empty() {
+                            let alpha = mem::take(&mut self.dense_alpha);
+                            self.paint_dense_solid(&solid, area, &alpha);
+                            if alpha.capacity() <= 8_192 {
+                                self.dense_alpha = alpha;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let shape = self.path_shape(path, rule, transform)?;
         self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
         Ok(())
@@ -729,6 +885,33 @@ impl RasterDevice {
             Ok(None) => return Ok(()),
             Err(error) => return self.skip_image(error),
         };
+        let all_rgb = ComponentMask::first(3);
+        if let Some(rect) = placement.rect
+            && self.clip.is_unmasked()
+            && self.layer.is_plain_surface()
+            && self.layer.depth() == Depth::Eight
+            && self.layer.pixmap.channels() == 3
+            && self.layer.inks.colorants() == 3
+            && written.bits() & all_rgb.bits() == all_rgb.bits()
+            && rows.is_opaque_rgb8()
+        {
+            let dst = rect.intersect(self.clip.area).intersect(self.layer.area());
+            if !dst.is_empty() {
+                let area = self.layer.pixmap.area();
+                let stride = self.layer.pixmap.stride();
+                if let Some(samples) = self.layer.pixmap.samples_8_mut() {
+                    let x_off = dst.x0.abs_diff(area.x0) as usize * 3;
+                    let row_bytes = dst.width() as usize * 3;
+                    for y in dst.y0..dst.y1 {
+                        let start = y.abs_diff(area.y0) as usize * stride + x_off;
+                        if let Some(out) = samples.get_mut(start..start + row_bytes) {
+                            rows.sample_opaque_rgb8_row(y, dst.x0, out);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         let shape = self.image_shape(&placement, transform, fit)?;
         let mixing = Mixing {
             mode: BlendMode::Normal,
@@ -1032,21 +1215,36 @@ impl RasterDevice {
 
     /// Draws one event.
     pub(crate) fn draw(&mut self, event: &Event) -> Result<(), DeviceError> {
+        self.draw_with_transform(event, None)
+    }
+
+    /// Draws one event, optionally concatenating `page` after each event's own transform.
+    fn draw_with_transform(
+        &mut self,
+        event: &Event,
+        page: Option<Matrix>,
+    ) -> Result<(), DeviceError> {
         if let Some(recording) = &mut self.recording {
-            if recording.push(event)
-                && let Some(recording) = self.recording.take()
-            {
+            let finished = match page {
+                Some(matrix) => recording.push(&event.transformed(matrix)),
+                None => recording.push(event),
+            };
+            if finished && let Some(recording) = self.recording.take() {
                 self.paint_pattern(&recording)?;
             }
             return Ok(());
         }
+        let map = |transform: Matrix| match page {
+            Some(matrix) => transform.concat(matrix),
+            None => transform,
+        };
         match event {
             Event::FillPath {
                 path,
                 rule,
                 transform,
                 paint,
-            } => self.fill_path(path, *rule, *transform, paint)?,
+            } => self.fill_path(path, *rule, map(*transform), paint)?,
             Event::StrokePath {
                 path,
                 style,
@@ -1054,7 +1252,7 @@ impl RasterDevice {
                 paint,
             } => {
                 if let Some(solid) = self.solid(paint) {
-                    let shape = self.stroke_shape(path, style, *transform)?;
+                    let shape = self.stroke_shape(path, style, map(*transform))?;
                     self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
                 }
             }
@@ -1063,44 +1261,53 @@ impl RasterDevice {
                 rule,
                 transform,
             } => {
-                if let Some(area) = self.whole_pixels(path, *transform) {
+                let transform = map(*transform);
+                if let Some(area) = self.whole_pixels(path, transform) {
                     self.scopes.push(Scope::Clip(self.clip.clone()));
                     self.clip.intersect_area(area);
                 } else {
-                    self.clip_to(|device| device.path_shape(path, *rule, *transform))?;
+                    self.clip_to(|device| device.path_shape(path, *rule, transform))?;
                 }
             }
             Event::ClipStrokePath {
                 path,
                 style,
                 transform,
-            } => self.clip_to(|device| device.stroke_shape(path, style, *transform))?,
+            } => {
+                let transform = map(*transform);
+                self.clip_to(|device| device.stroke_shape(path, style, transform))?;
+            }
             Event::FillText {
                 text,
                 transform,
                 paint,
-            } => self.fill_text(text, *transform, paint)?,
+            } => self.fill_text(text, map(*transform), paint)?,
             Event::StrokeText {
                 text,
                 style,
                 transform,
                 paint,
-            } => self.stroke_text(text, style, *transform, paint)?,
+            } => self.stroke_text(text, style, map(*transform), paint)?,
             Event::ClipText { text, transform } => {
-                self.clip_to(|device| device.text_shape(text, *transform, None, Glyphs::All))?;
+                let transform = map(*transform);
+                self.clip_to(|device| device.text_shape(text, transform, None, Glyphs::All))?;
             }
             Event::ClipStrokeText {
                 text,
                 style,
                 transform,
-            } => self
-                .clip_to(|device| device.text_shape(text, *transform, Some(style), Glyphs::All))?,
+            } => {
+                let transform = map(*transform);
+                self.clip_to(|device| {
+                    device.text_shape(text, transform, Some(style), Glyphs::All)
+                })?;
+            }
             Event::FillShading {
                 shading,
                 transform,
                 alpha,
                 params,
-            } => self.fill_shading(shading, *transform, *alpha, *params)?,
+            } => self.fill_shading(shading, map(*transform), *alpha, *params)?,
             Event::FillImage {
                 image,
                 transform,
@@ -1108,7 +1315,7 @@ impl RasterDevice {
                 params,
             } => {
                 let fit = self.image_fit();
-                self.draw_image(image, *transform, fit, *alpha, *params)?;
+                self.draw_image(image, map(*transform), fit, *alpha, *params)?;
             }
             Event::FillStencil {
                 image,
@@ -1116,17 +1323,42 @@ impl RasterDevice {
                 paint,
             } => {
                 if let Some(solid) = self.solid(paint) {
-                    let shape = self.stencil_shape(image, *transform)?;
+                    let shape = self.stencil_shape(image, map(*transform))?;
                     self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
                 }
             }
             Event::ClipStencil { image, transform } => {
-                self.clip_to(|device| device.stencil_shape(image, *transform))?;
+                let transform = map(*transform);
+                self.clip_to(|device| device.stencil_shape(image, transform))?;
             }
             Event::PopClip | Event::EndMask | Event::EndGroup => self.end_scope(event),
-            Event::BeginMask(mask) => self.begin_mask(mask)?,
-            Event::BeginGroup(group) => self.begin_group(group)?,
-            Event::BeginTile(tile) => self.recording = Some(Recording::new(Arc::clone(tile))),
+            Event::BeginMask(mask) => match page {
+                Some(matrix) => {
+                    let mut mapped = (**mask).clone();
+                    mapped.transform = mapped.transform.concat(matrix);
+                    self.begin_mask(&Arc::new(mapped))?;
+                }
+                None => self.begin_mask(mask)?,
+            },
+            Event::BeginGroup(group) => match page {
+                Some(matrix) => {
+                    let mut mapped = (**group).clone();
+                    mapped.transform = mapped.transform.concat(matrix);
+                    self.begin_group(&Arc::new(mapped))?;
+                }
+                None => self.begin_group(group)?,
+            },
+            Event::BeginTile(tile) => {
+                let tile = match page {
+                    Some(matrix) => {
+                        let mut mapped = (**tile).clone();
+                        mapped.transform = mapped.transform.concat(matrix);
+                        Arc::new(mapped)
+                    }
+                    None => Arc::clone(tile),
+                };
+                self.recording = Some(Recording::new(tile));
+            }
             Event::SetHints(hints) => self.hints = *hints,
             Event::SetDefaultColorSpaces(defaults) => self.defaults = Some(Arc::clone(defaults)),
             // Invisible text, and marks that say what the content means.
@@ -1139,7 +1371,8 @@ impl RasterDevice {
 impl Device for RasterDevice {
     fn event(&mut self, event: &Event) -> Result<(), DeviceError> {
         self.shared.options.cancel.check()?;
-        self.draw(event)
+        let page = (self.page_transform != Matrix::IDENTITY).then_some(self.page_transform);
+        self.draw_with_transform(event, page)
     }
 
     fn finish(&mut self) -> Result<(), DeviceError> {
@@ -1463,5 +1696,155 @@ mod tests {
             assert_eq!(pixmap.row_8(0), Some(&[255, level, 255, 255][..]));
             assert_eq!(diagnostics.take().len(), 1);
         }
+    }
+
+    struct RawRgbImage {
+        width: u32,
+        height: u32,
+        has_alpha: bool,
+        samples: Vec<u8>,
+    }
+
+    impl ImageSource for RawRgbImage {
+        fn decode(
+            &self,
+            _: ImageRequest,
+            _: &CancelToken,
+        ) -> Result<Arc<Raster>, ImageSourceError> {
+            Ok(Arc::new(Raster {
+                width: self.width,
+                height: self.height,
+                components: 3,
+                has_alpha: self.has_alpha,
+                samples: RasterSamples::Eight(self.samples.clone()),
+            }))
+        }
+    }
+
+    #[test]
+    fn direct_opaque_rgb8_image_blit_matches_general_compositing_bit_for_bit() {
+        use crate::coverage::CoverageBuilder;
+        use crate::options::ImageFilter;
+
+        let (src_w, src_h) = (6_u32, 4_u32);
+        let mut rgb = Vec::with_capacity((src_w * src_h * 3) as usize);
+        for y in 0..src_h {
+            for x in 0..src_w {
+                rgb.push(((x * 41 + y * 19 + 13) % 256) as u8);
+                rgb.push(((x * 23 + y * 57 + 71) % 256) as u8);
+                rgb.push(((x * 11 + y * 37 + 193) % 256) as u8);
+            }
+        }
+        let image = Image::new(
+            (src_w, src_h),
+            8,
+            ImageKind::Color(ColorSpace::device_rgb()),
+            Arc::new(RawRgbImage {
+                width: src_w,
+                height: src_h,
+                has_alpha: false,
+                samples: rgb,
+            }),
+        );
+
+        let area = IntRect::new(-2, -1, 18, 13);
+        let mut full_builder = CoverageBuilder::new(area.y0);
+        let full_row = vec![255_u8; area.width() as usize];
+        for _ in area.y0..area.y1 {
+            full_builder.dense(area.x0, &full_row);
+            full_builder.end_row();
+        }
+        let full_shape = full_builder.finish();
+
+        let transforms = [
+            // 1:1 exact copy
+            Matrix::new(6.0, 0.0, 0.0, -4.0, 2.0, 6.0),
+            // Axis-aligned upscale partially clipped on left/top/right/bottom
+            Matrix::new(15.0, 0.0, 0.0, -10.0, -4.0, 10.0),
+            // Axis-aligned downscale
+            Matrix::new(3.0, 0.0, 0.0, -2.0, 4.0, 7.0),
+            // Horizontally and vertically flipped upscale
+            Matrix::new(-12.0, 0.0, 0.0, 8.0, 14.0, 1.0),
+            // 90-degree rotated rectilinear placement
+            Matrix::new(0.0, 12.0, 8.0, 0.0, 3.0, 0.0),
+        ];
+
+        for filter in [
+            ImageFilter::Nearest,
+            ImageFilter::Linear,
+            ImageFilter::Cubic,
+        ] {
+            for transform in transforms {
+                let render_one = |force_general: bool| -> Pixmap {
+                    let options = RenderOptions {
+                        image_filter: filter,
+                        ..RenderOptions::default()
+                    };
+                    let mut pixmap =
+                        Pixmap::new(area, PixelFormat::new(ColorSpace::device_rgb()), 1 << 16)
+                            .expect("small rgb8 pixmap");
+                    pixmap.clear(Background::Paper);
+                    let mut device = RasterDevice::new(pixmap, options).expect("same format");
+                    if force_general {
+                        device.clip.intersect_shape(full_shape.clone());
+                    }
+                    device
+                        .event(&Event::FillImage {
+                            image: image.clone(),
+                            transform,
+                            alpha: 1.0,
+                            params: ColorParams::default(),
+                        })
+                        .expect("draw image");
+                    device.finish().expect("finish");
+                    device.into_pixmap()
+                };
+
+                let direct = render_one(false);
+                let general = render_one(true);
+                assert_eq!(
+                    direct.samples(),
+                    general.samples(),
+                    "direct RGB8 blit differed from general path for filter={filter:?}, \
+                     transform={transform:?}"
+                );
+            }
+        }
+
+        // Source images with decoded alpha must not bypass compositing.
+        let translucent = Image::new(
+            (2, 1),
+            8,
+            ImageKind::Color(ColorSpace::device_rgb()),
+            Arc::new(RawRgbImage {
+                width: 2,
+                height: 1,
+                has_alpha: true,
+                samples: vec![0, 0, 0, 128, 255, 0, 0, 0],
+            }),
+        );
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 2, 1),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            1024,
+        )
+        .expect("small pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        device
+            .event(&Event::FillImage {
+                image: translucent,
+                transform: Matrix::new(2.0, 0.0, 0.0, -1.0, 0.0, 1.0),
+                alpha: 1.0,
+                params: ColorParams::default(),
+            })
+            .expect("draw translucent image");
+        device.finish().expect("finish");
+        let out = device.into_pixmap();
+        assert_eq!(
+            out.row_8(0),
+            Some(&[127, 127, 127, 255, 255, 255][..]),
+            "decoded alpha image must composite over paper"
+        );
     }
 }

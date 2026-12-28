@@ -19,8 +19,8 @@ use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile, SeparationBehavior, Se
 use rupdf_core::options::Options;
 use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Point, Quad, Rect};
 use rupdf_display::{
-    Device, DisplayList, Event, Group, Link, PageOptions, PageParts, PagedDocument, Paint,
-    ReplayOptions, Tile, Usage,
+    Device, DeviceError, DisplayList, Event, Group, Link, PageError, PageOptions, PageParts,
+    PagedDocument, Paint, ReplayOptions, Tile, Usage,
 };
 use rupdf_font::Font;
 use rupdf_ocr::{
@@ -33,7 +33,8 @@ use rupdf_pdf::content::{LayerState, LayerVisibility};
 use rupdf_pdf::{ObjRef, PdfDocument};
 use rupdf_render::{
     AlphaChannel, AntiAliasing, Background, Depth, Dithering, Halftone, OverprintMode, PixelFormat,
-    Pixmap, RasterDevice, RenderOptions, Renderer, Samples, Screen, Splitting, autowarp, deskew,
+    Pixmap, RasterDevice, RenderOptions, RenderScratch, Renderer, Samples, Screen, Splitting,
+    autowarp, deskew,
 };
 use serde_json::{Value, json};
 
@@ -554,36 +555,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             base_render_opts.limits = doc.limits();
 
             type RendererCacheKey = ([u32; 6], Vec<String>);
+            let base_renderer = Renderer::new(base_render_opts.clone());
             let renderer_cache: Mutex<HashMap<RendererCacheKey, Renderer>> =
                 Mutex::new(HashMap::new());
             let pixmap_reuse: Mutex<Option<Pixmap>> = Mutex::new(None);
+            let scratch_reuse: Mutex<Vec<RenderScratch>> = Mutex::new(Vec::new());
 
-            let render_with_list = |(seq, page_idx): (usize, usize),
-                                    list: Arc<DisplayList>,
-                                    t0: Instant|
-             -> CliResult<(usize, PageRenderOutcome)> {
-                let transform = compute_transform(
-                    list.bounds(),
-                    eff_dpi_x,
-                    eff_dpi_y,
-                    eff_rotation,
-                    eff_width,
-                    eff_height,
-                    fit_exact,
-                )
-                .unwrap_or_else(|| {
-                    let s = eff_dpi_x / 72.0;
-                    Matrix::scale(s, s)
-                });
-
-                let (separations, spot_names) = if eff_spots {
-                    let seps = collect_spot_separations(&list);
-                    let names: Vec<String> = seps.spots().map(|s| s.name().to_owned()).collect();
-                    (Some(seps), names)
-                } else {
-                    (None, Vec::new())
-                };
-
+            let get_renderer = |transform: Matrix,
+                                separations: Option<Separations>,
+                                spot_names: Vec<String>|
+             -> Renderer {
                 let cache_key = (
                     [
                         transform.a,
@@ -596,105 +577,29 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     .map(f32::to_bits),
                     spot_names,
                 );
-                let renderer = {
-                    let mut cache = renderer_cache.lock().expect("renderer cache lock poisoned");
-                    if let Some(existing) = cache.get(&cache_key) {
-                        existing.clone()
-                    } else {
-                        if cache.len() >= 16 {
-                            cache.clear();
-                        }
-                        let mut render_opts = base_render_opts.clone();
-                        render_opts.transform = transform;
-                        if let Some(seps) = separations {
-                            render_opts.separations = seps;
-                        }
-                        let created = Renderer::new(render_opts);
-                        cache.insert(cache_key, created.clone());
-                        created
-                    }
-                };
-
-                // Stream bands directly into band encoders when -B is requested without MD5 or
-                // full-page photo/spot post-processing.
-                if let Some(bh) = eff_band
-                    && !show_md5
-                    && !json_mode
-                    && !direct_opts.autowarp
-                    && !direct_opts.deskew
-                    && !eff_spots
-                    && !effective_cs.mono
-                    && !matches!(fmt, OutputFormat::Pbm | OutputFormat::Pkm)
-                    && let Some(band_fmt) = band_format_for(fmt, effective_cs.mono)
-                {
-                    let mut written_path: Option<String> = None;
-                    let mut stdout_bytes: Vec<u8> = Vec::new();
-                    let (width, height, channels, bytes_len, is_color) = if discard_output {
-                        stream_bands_to_writer(
-                            &renderer,
-                            &list,
-                            bh,
-                            band_fmt,
-                            gamma,
-                            invert,
-                            tint,
-                            std::io::sink(),
-                        )?
-                    } else if let Some(ref pat) = pattern {
-                        let dest = pat.page(seq + 1);
-                        if let Some(parent) = dest.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let file_out = BufWriter::new(FsFile::create(&dest)?);
-                        let meta = stream_bands_to_writer(
-                            &renderer, &list, bh, band_fmt, gamma, invert, tint, file_out,
-                        )?;
-                        written_path = Some(dest.display().to_string());
-                        meta
-                    } else {
-                        stream_bands_to_writer(
-                            &renderer,
-                            &list,
-                            bh,
-                            band_fmt,
-                            gamma,
-                            invert,
-                            tint,
-                            &mut stdout_bytes,
-                        )?
-                    };
-                    drop(list);
-
-                    return Ok((
-                        page_idx,
-                        PageRenderOutcome {
-                            width,
-                            height,
-                            channels,
-                            bytes_len,
-                            is_color,
-                            md5: None,
-                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                            written_path,
-                            stdout_bytes,
-                        },
-                    ));
-                }
-
-                let mut pixmap = if no_display_list {
-                    render_direct_to_device(renderer.options(), &list)?
-                } else if let Some(bh) = eff_band {
-                    render_banded_into_pixmap(&renderer, &list, bh)?
+                let mut cache = renderer_cache.lock().expect("renderer cache lock poisoned");
+                if let Some(existing) = cache.get(&cache_key) {
+                    existing.clone()
                 } else {
-                    let mut reuse_slot = pixmap_reuse
-                        .lock()
-                        .expect("pixmap reuse lock poisoned")
-                        .take();
-                    renderer.render_reusing(&list, &mut reuse_slot)?
-                };
-                drop(list);
+                    if cache.len() >= 16 {
+                        cache.clear();
+                    }
+                    let mut render_opts = base_render_opts.clone();
+                    render_opts.transform = transform;
+                    if let Some(seps) = separations {
+                        render_opts.separations = seps;
+                    }
+                    let created = base_renderer.with_options_sharing_cache(render_opts);
+                    cache.insert(cache_key, created.clone());
+                    created
+                }
+            };
+
+            let finalize_pixmap = |(seq, page_idx): (usize, usize),
+                                   mut pixmap: Pixmap,
+                                   renderer: &Renderer,
+                                   t0: Instant|
+             -> CliResult<(usize, PageRenderOutcome)> {
                 if eff_spots
                     && !pixmap.format().spots.is_empty()
                     && !can_stream_spots(fmt, &effective_cs)
@@ -801,9 +706,197 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 ))
             };
 
+            let render_with_list = |(seq, page_idx): (usize, usize),
+                                    list: Arc<DisplayList>,
+                                    t0: Instant|
+             -> CliResult<(usize, PageRenderOutcome)> {
+                let transform = compute_transform(
+                    list.bounds(),
+                    eff_dpi_x,
+                    eff_dpi_y,
+                    eff_rotation,
+                    eff_width,
+                    eff_height,
+                    fit_exact,
+                )
+                .unwrap_or_else(|| {
+                    let s = eff_dpi_x / 72.0;
+                    Matrix::scale(s, s)
+                });
+
+                let (separations, spot_names) = if eff_spots {
+                    let seps = collect_spot_separations(&list);
+                    let names: Vec<String> = seps.spots().map(|s| s.name().to_owned()).collect();
+                    (Some(seps), names)
+                } else {
+                    (None, Vec::new())
+                };
+
+                let renderer = get_renderer(transform, separations, spot_names);
+
+                // Stream bands directly into band encoders when -B is requested without MD5 or
+                // full-page photo/spot post-processing.
+                if let Some(bh) = eff_band
+                    && !show_md5
+                    && !json_mode
+                    && !direct_opts.autowarp
+                    && !direct_opts.deskew
+                    && !eff_spots
+                    && !effective_cs.mono
+                    && !matches!(fmt, OutputFormat::Pbm | OutputFormat::Pkm)
+                    && let Some(band_fmt) = band_format_for(fmt, effective_cs.mono)
+                {
+                    let mut written_path: Option<String> = None;
+                    let mut stdout_bytes: Vec<u8> = Vec::new();
+                    let (width, height, channels, bytes_len, is_color) = if discard_output {
+                        stream_bands_to_writer(
+                            &renderer,
+                            &list,
+                            bh,
+                            band_fmt,
+                            gamma,
+                            invert,
+                            tint,
+                            std::io::sink(),
+                        )?
+                    } else if let Some(ref pat) = pattern {
+                        let dest = pat.page(seq + 1);
+                        if let Some(parent) = dest.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let file_out = BufWriter::new(FsFile::create(&dest)?);
+                        let meta = stream_bands_to_writer(
+                            &renderer, &list, bh, band_fmt, gamma, invert, tint, file_out,
+                        )?;
+                        written_path = Some(dest.display().to_string());
+                        meta
+                    } else {
+                        stream_bands_to_writer(
+                            &renderer,
+                            &list,
+                            bh,
+                            band_fmt,
+                            gamma,
+                            invert,
+                            tint,
+                            &mut stdout_bytes,
+                        )?
+                    };
+                    drop(list);
+
+                    return Ok((
+                        page_idx,
+                        PageRenderOutcome {
+                            width,
+                            height,
+                            channels,
+                            bytes_len,
+                            is_color,
+                            md5: None,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            written_path,
+                            stdout_bytes,
+                        },
+                    ));
+                }
+
+                let pixmap = if no_display_list {
+                    render_direct_to_device(renderer.options(), &list)?
+                } else if let Some(bh) = eff_band {
+                    render_banded_into_pixmap(&renderer, &list, bh)?
+                } else {
+                    let mut reuse_slot = pixmap_reuse
+                        .lock()
+                        .expect("pixmap reuse lock poisoned")
+                        .take();
+                    let mut scratch = scratch_reuse
+                        .lock()
+                        .expect("scratch reuse lock poisoned")
+                        .pop()
+                        .unwrap_or_default();
+                    let rendered =
+                        renderer.render_reusing_with_scratch(&list, &mut scratch, &mut reuse_slot);
+                    scratch_reuse
+                        .lock()
+                        .expect("scratch reuse lock poisoned")
+                        .push(scratch);
+                    rendered?
+                };
+                drop(list);
+                finalize_pixmap((seq, page_idx), pixmap, &renderer, t0)
+            };
+
+            let pdf_direct = custom_pdf.as_ref().or_else(|| doc.as_pdf());
+            let can_stream_pdf = pdf_direct.is_some()
+                && page_box_name.is_none()
+                && clip_rect.is_none()
+                && clip_filter == ClipFilter::None
+                && !disable_icc
+                && eff_band.is_none()
+                && !eff_spots;
+
             let render_fn =
                 |(seq, page_idx): (usize, usize)| -> CliResult<(usize, PageRenderOutcome)> {
                     let t0 = Instant::now();
+                    if can_stream_pdf && let Some(pdf) = pdf_direct {
+                        let file = pdf.file();
+                        let page = file.page(page_idx)?;
+                        let bounds = page.geometry(file).bounds();
+                        let transform = compute_transform(
+                            bounds,
+                            eff_dpi_x,
+                            eff_dpi_y,
+                            eff_rotation,
+                            eff_width,
+                            eff_height,
+                            fit_exact,
+                        )
+                        .unwrap_or_else(|| {
+                            let s = eff_dpi_x / 72.0;
+                            Matrix::scale(s, s)
+                        });
+                        let renderer = get_renderer(transform, None, Vec::new());
+                        if no_display_list || renderer.is_single_tile(bounds) {
+                            let mut page_opts = PageOptions::default();
+                            page_opts.usage = Usage::View;
+                            page_opts.parts = PageParts::All;
+                            page_opts.cancel = doc.cancel_token().clone();
+
+                            let mut reuse_slot = pixmap_reuse
+                                .lock()
+                                .expect("pixmap reuse lock poisoned")
+                                .take();
+                            let mut scratch = scratch_reuse
+                                .lock()
+                                .expect("scratch reuse lock poisoned")
+                                .pop()
+                                .unwrap_or_default();
+                            let rendered = renderer.render_into_reusing(
+                                bounds,
+                                &mut scratch,
+                                &mut reuse_slot,
+                                |device| {
+                                    pdf.interpret_into(page_idx, &page_opts, device).map_err(
+                                        |err| match err {
+                                            PageError::Cancelled => DeviceError::Cancelled,
+                                            PageError::LimitExceeded(what) => {
+                                                DeviceError::LimitExceeded(what)
+                                            }
+                                            other => DeviceError::Other(Box::new(other)),
+                                        },
+                                    )
+                                },
+                            );
+                            scratch_reuse
+                                .lock()
+                                .expect("scratch reuse lock poisoned")
+                                .push(scratch);
+                            let pixmap = rendered?;
+                            return finalize_pixmap((seq, page_idx), pixmap, &renderer, t0);
+                        }
+                    }
                     let list = load_page_list(
                         &doc,
                         custom_pdf.as_ref(),

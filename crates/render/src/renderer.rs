@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use rupdf_color::ColorParams;
-use rupdf_core::{IntRect, Rect};
-use rupdf_display::{Device, DisplayList};
+use rupdf_core::{IntRect, Matrix, Rect};
+use rupdf_display::{Device, DeviceError, DisplayList, ReplayOptions};
 
-use crate::device::{RasterDevice, Shared};
+use crate::device::{RasterDevice, RenderScratch, Shared};
 use crate::geom::pixel_bounds;
 use crate::inks::Inks;
 use crate::layer::Layer;
@@ -88,13 +88,26 @@ impl Renderer {
         &self.shared.options
     }
 
-    /// Returns the pixels that [`Renderer::render`] draws for a page.
+    /// Returns the pixels that [`Renderer::render`] draws for a page with the given bounds.
     #[must_use]
-    pub fn area(&self, page: &DisplayList) -> IntRect {
+    pub fn area_for_bounds(&self, bounds: Rect) -> IntRect {
         let options = self.options();
         options
             .area
-            .unwrap_or_else(|| pixel_bounds(page.bounds(), options.transform, IntRect::INFINITE))
+            .unwrap_or_else(|| pixel_bounds(bounds, options.transform, IntRect::INFINITE))
+    }
+
+    /// Returns whether rendering `bounds` uses a single whole-page tile under the current
+    /// [`Splitting`] setting.
+    #[must_use]
+    pub fn is_single_tile(&self, bounds: Rect) -> bool {
+        tile_count(self.area_for_bounds(bounds), self.tile_side()) <= 1
+    }
+
+    /// Returns the pixels that [`Renderer::render`] draws for a page.
+    #[must_use]
+    pub fn area(&self, page: &DisplayList) -> IntRect {
+        self.area_for_bounds(page.bounds())
     }
 
     /// Draws a page.
@@ -126,8 +139,88 @@ impl Renderer {
             area,
             &self.counter(tile_count(area, self.tile_side())),
             true,
+            None,
             reuse,
         )
+    }
+
+    /// Draws a page, reusing both `scratch` (L1 glyph cache and temporary buffers) and `reuse`'s
+    /// backing [`Pixmap`] allocation when possible.
+    ///
+    /// # Errors
+    ///
+    /// Fails for the same reasons as [`Renderer::render`].
+    pub fn render_reusing_with_scratch(
+        &self,
+        page: &DisplayList,
+        scratch: &mut RenderScratch,
+        reuse: &mut Option<Pixmap>,
+    ) -> Result<Pixmap, RenderError> {
+        let area = self.area(page);
+        self.draw_reusing(
+            page,
+            area,
+            &self.counter(tile_count(area, self.tile_side())),
+            true,
+            Some(scratch),
+            reuse,
+        )
+    }
+
+    /// Draws a page with page-space `bounds` directly by streaming events into a [`RasterDevice`]
+    /// via `draw_fn`, bypassing [`DisplayList`] materialization.
+    ///
+    /// `draw_fn` receives a device pre-configured with [`RenderOptions::transform`] and `scratch`;
+    /// it must emit page-space events and need not call [`Device::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Fails for the same reasons as [`Renderer::render`].
+    pub fn render_into_reusing<F>(
+        &self,
+        bounds: Rect,
+        scratch: &mut RenderScratch,
+        reuse: &mut Option<Pixmap>,
+        draw_fn: F,
+    ) -> Result<Pixmap, RenderError>
+    where
+        F: FnOnce(&mut RasterDevice) -> Result<(), DeviceError>,
+    {
+        let options = self.options();
+        options.cancel.check()?;
+        let area = self.area_for_bounds(bounds);
+        let inks = Arc::new(Inks::new(
+            &options.drawing_space(),
+            options.separations.clone(),
+        )?);
+        let counter = self.counter(1);
+        let format = inks.format(options.alpha, options.depth);
+        let pixmap = if let Some(mut existing) = reuse.take()
+            && existing.reset_cleared(area, &format, options.background)
+        {
+            existing
+        } else {
+            Pixmap::new_cleared(area, format, options.background, options.limits.max_bitmap)?
+        };
+        let layer = Layer::page(pixmap, Arc::clone(&inks));
+        let mut device = RasterDevice::with_layer(Arc::clone(&self.shared), layer);
+        device.set_page_transform(options.transform);
+        device.attach_scratch(scratch);
+        let draw_result = draw_fn(&mut device).and_then(|()| device.finish());
+        device.detach_scratch(scratch);
+        draw_result?;
+        let mut pixmap = device.into_pixmap();
+        if self.is_converted(&inks) {
+            let flat = pixmap.flatten_spots(&options.separations)?;
+            pixmap = if *flat.color_space() == options.space {
+                flat
+            } else {
+                flat.convert(&options.space, ColorParams::default())?
+            };
+        }
+        pixmap.set_resolution(options.resolution);
+        self.advance(&counter);
+        Ok(pixmap)
     }
 
     /// Draws a page in bands of `height` rows from top to bottom, and passes each to `receive`.
@@ -202,7 +295,7 @@ impl Renderer {
         area: IntRect,
         counter: &Counter,
     ) -> Result<Pixmap, RenderError> {
-        self.draw_reusing(page, area, counter, false, &mut None)
+        self.draw_reusing(page, area, counter, false, None, &mut None)
     }
 
     fn draw_reusing(
@@ -211,6 +304,7 @@ impl Renderer {
         area: IntRect,
         counter: &Counter,
         whole_page: bool,
+        scratch: Option<&mut RenderScratch>,
         reuse: &mut Option<Pixmap>,
     ) -> Result<Pixmap, RenderError> {
         let options = self.options();
@@ -219,7 +313,8 @@ impl Renderer {
         let inks = Arc::new(inks);
         let side = self.tile_side();
         if tile_count(area, side) <= 1 {
-            let mut pixmap = self.draw_tile_reusing(page, area, &inks, whole_page, reuse.take())?;
+            let mut pixmap =
+                self.draw_tile_reusing(page, area, &inks, whole_page, scratch, reuse.take())?;
             pixmap.set_resolution(options.resolution);
             self.advance(counter);
             return Ok(pixmap);
@@ -231,7 +326,7 @@ impl Renderer {
         let out = Mutex::new(out);
         let tiles = tiles(area, side.unwrap_or(TILE_SIDE));
         tiles.par_iter().try_for_each(|tile| {
-            let part = self.draw_tile_reusing(page, *tile, &inks, false, None)?;
+            let part = self.draw_tile_reusing(page, *tile, &inks, false, None, None)?;
             out.lock()
                 .expect("rendered output pixmap lock poisoned")
                 .copy_from(&part)?;
@@ -276,6 +371,7 @@ impl Renderer {
         area: IntRect,
         inks: &Arc<Inks>,
         whole_page: bool,
+        mut scratch: Option<&mut RenderScratch>,
         reuse: Option<Pixmap>,
     ) -> Result<Pixmap, RenderError> {
         let options = self.options();
@@ -289,13 +385,31 @@ impl Renderer {
         };
         let layer = Layer::page(pixmap, Arc::clone(inks));
         let mut device = RasterDevice::with_layer(Arc::clone(&self.shared), layer);
-        // Whole-page single-tile renders replay every event without building the spatial grid.
-        let area_filter = (!whole_page).then(|| {
+        if let Some(scratch) = scratch.as_deref_mut() {
+            device.attach_scratch(scratch);
+        }
+        // Whole-page single-tile renders apply `options.transform` directly in the device to avoid
+        // cloning every display-list event or building the spatial grid.
+        let draw_result = if whole_page {
+            device.set_page_transform(options.transform);
+            let replay = ReplayOptions {
+                transform: Matrix::IDENTITY,
+                area: None,
+                cancel: options.cancel.clone(),
+            };
+            page.replay(&mut device, &replay)
+                .and_then(|()| device.finish())
+        } else {
             let margin = 2.0 + options.min_line_width.max(0.0);
-            Rect::from(area).inset(-margin, -margin)
-        });
-        device.replay(page, options.transform, area_filter)?;
-        device.finish()?;
+            let area_filter = Some(Rect::from(area).inset(-margin, -margin));
+            device
+                .replay(page, options.transform, area_filter)
+                .and_then(|()| device.finish())
+        };
+        if let Some(scratch) = scratch.as_deref_mut() {
+            device.detach_scratch(scratch);
+        }
+        draw_result?;
         let pixmap = device.into_pixmap();
         if self.is_converted(inks) {
             let flat = pixmap.flatten_spots(&options.separations)?;
@@ -570,5 +684,27 @@ mod tests {
             .expect("small");
         let row = pixmap.row_8(0).expect("one row");
         assert!(row[0] < 60 && row[1] == 255, "{row:?}");
+    }
+
+    #[test]
+    fn direct_stream_and_scratch_match_display_list_bit_for_bit() {
+        let page = page();
+        let renderer = Renderer::new(options());
+        let expected = renderer.render(&page).expect("small");
+        let mut scratch = RenderScratch::new();
+        let mut reuse = None;
+        let streamed = renderer
+            .render_into_reusing(page.bounds(), &mut scratch, &mut reuse, |device| {
+                for event in page.events() {
+                    device.event(event)?;
+                }
+                Ok(())
+            })
+            .expect("small");
+        assert!(streamed == expected);
+        let reused_dl = renderer
+            .render_reusing_with_scratch(&page, &mut scratch, &mut Some(streamed))
+            .expect("small");
+        assert!(reused_dl == expected);
     }
 }

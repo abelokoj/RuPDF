@@ -40,10 +40,7 @@ pub(crate) fn stroke_path(
     settings: StrokeSettings,
 ) {
     let average = matrix.determinant().abs().sqrt();
-    let largest = matrix
-        .apply_vector(Vec2::new(1.0, 0.0))
-        .length()
-        .hypot(matrix.apply_vector(Vec2::new(0.0, 1.0)).length());
+    let largest = max_scale(matrix);
     let width = f64::from(style.width).abs();
     // This also catches NaN.
     let pixels = if width * average > 0.0 {
@@ -76,6 +73,8 @@ pub(crate) fn stroke_path(
     } else {
         settings.tolerance / largest
     };
+    let ratio = 1.0 + (tolerance * 1.05 / half);
+    let ribbon_min_dot = (2.0 / (ratio * ratio) - 1.0).max(0.9);
     let mut stroker = Stroker {
         style,
         to_pixels,
@@ -83,9 +82,12 @@ pub(crate) fn stroke_path(
         tolerance,
         // The angle at which a chord of the outer border is off by the tolerance.
         arc_step: 2.0 * (1.0 - (tolerance / half).min(1.0)).acos(),
+        ribbon_min_dot,
         dashes: Dashes::new(style, dash_scale),
         pieces: Vec::new(),
+        merged: Vec::new(),
         outline: Vec::new(),
+        ribbon_right: Vec::new(),
     };
     let lines = subpaths(path, &pre, &stroker);
     for mut line in lines {
@@ -93,6 +95,19 @@ pub(crate) fn stroke_path(
             snap(&mut line, half);
         }
         stroker.subpath(out, line);
+    }
+}
+
+/// Exact largest singular value of the linear part of `m`.
+fn max_scale(m: &Affine) -> f64 {
+    let det = m.determinant().abs();
+    let sum_sq = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
+    if sum_sq.is_finite() && det.is_finite() && sum_sq < 1e300 {
+        0.5 * ((sum_sq + 2.0 * det).sqrt() + (sum_sq - 2.0 * det).max(0.0).sqrt())
+    } else {
+        m.apply_vector(Vec2::new(1.0, 0.0))
+            .length()
+            .hypot(m.apply_vector(Vec2::new(0.0, 1.0)).length())
     }
 }
 
@@ -130,13 +145,14 @@ fn subpaths(path: &Path, matrix: &Affine, stroker: &Stroker<'_>) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut line = Line::default();
     let mut drawn = false;
+    let negligible_sq = stroker.negligible_sq();
     let mut finish = |line: &mut Line, drawn: &mut bool, closed: bool| {
         let mut done = mem::take(line);
         done.closed = closed;
         if closed && done.corners.len() > 1 {
             let first = done.corners.first().map(|corner| corner.point);
             if let (Some(first), Some(last)) = (first, done.corners.last())
-                && (last.point - first).length() <= stroker.negligible()
+                && (last.point - first).length_sq() <= negligible_sq
             {
                 done.corners.pop();
             }
@@ -152,20 +168,20 @@ fn subpaths(path: &Path, matrix: &Affine, stroker: &Stroker<'_>) -> Vec<Line> {
                 line.push(matrix.apply_point(point), false, 0.0);
             }
             PathSegment::LineTo(point) => {
-                line.push(matrix.apply_point(point), false, stroker.negligible());
+                line.push(matrix.apply_point(point), false, negligible_sq);
                 drawn = true;
             }
             PathSegment::CurveTo(control1, control2, end) => {
                 let [control1, control2, end] =
                     [control1, control2, end].map(|p| matrix.apply_point(p));
                 let from = line.corners.last().map_or(control1, |corner| corner.point);
-                line.push(from, false, stroker.negligible());
+                line.push(from, false, negligible_sq);
                 let points = [from, control1, control2, end];
                 let steps = stroker.curve_steps(&points);
                 let mut index = 0.0;
                 flatten_curve(&points, steps, |point| {
                     index += 1.0;
-                    line.push(point, index < steps, stroker.negligible());
+                    line.push(point, index < steps, negligible_sq);
                 });
                 drawn = true;
             }
@@ -184,12 +200,12 @@ fn subpaths(path: &Path, matrix: &Affine, stroker: &Stroker<'_>) -> Vec<Line> {
 }
 
 impl Line {
-    fn push(&mut self, point: Vec2, smooth: bool, negligible: f64) {
+    fn push(&mut self, point: Vec2, smooth: bool, negligible_sq: f64) {
         if !(point.x.is_finite() && point.y.is_finite()) {
             return;
         }
         if let Some(last) = self.corners.last_mut()
-            && (point - last.point).length() <= negligible
+            && (point - last.point).length_sq() <= negligible_sq
         {
             // The corner where a curve ends must stay a corner.
             last.smooth &= smooth;
@@ -303,15 +319,20 @@ struct Stroker<'a> {
     half: f64,
     tolerance: f64,
     arc_step: f64,
+    /// Minimum dot product between consecutive directions to merge into a smooth ribbon.
+    ribbon_min_dot: f64,
     dashes: Option<Dashes>,
     pieces: Vec<Piece>,
+    merged: Vec<bool>,
     outline: Vec<Vec2>,
+    ribbon_right: Vec<Vec2>,
 }
 
 impl Stroker<'_> {
-    /// Lines shorter than this are left out.
-    fn negligible(&self) -> f64 {
-        self.tolerance * 1e-3
+    /// Squared length below which segments are left out.
+    fn negligible_sq(&self) -> f64 {
+        let n = self.tolerance * 1e-3;
+        n * n
     }
 
     fn curve_steps(&self, points: &[Vec2; 4]) -> f64 {
@@ -385,7 +406,7 @@ impl Stroker<'_> {
                 position += dashes.left;
                 let point = from + direction * position;
                 if dashes.is_on {
-                    current.push(point, false, self.negligible());
+                    current.push(point, false, self.negligible_sq());
                     let dash = mem::take(&mut current);
                     if is_first && line.closed {
                         first = Some((dash, direction));
@@ -401,7 +422,7 @@ impl Stroker<'_> {
             }
             dashes.left -= length - position;
             if dashes.is_on {
-                current.push(to, pair[1].smooth, self.negligible());
+                current.push(to, pair[1].smooth, self.negligible_sq());
             }
         }
         if dashes.is_on {
@@ -412,7 +433,7 @@ impl Stroker<'_> {
             }
             if let Some((first, _)) = first.take() {
                 for corner in &first.corners {
-                    current.push(corner.point, corner.smooth, self.negligible());
+                    current.push(corner.point, corner.smooth, self.negligible_sq());
                 }
             }
             self.dash(out, &current, direction, cap, end_cap);
@@ -450,6 +471,20 @@ impl Stroker<'_> {
         self.cap(out, point, direction, end_cap);
     }
 
+    /// Whether the smooth interior corner between `before` and `after` can merge into a ribbon.
+    fn can_merge_ribbon(&self, before: &Piece, after: &Piece, smooth: bool) -> bool {
+        if !smooth {
+            return false;
+        }
+        let dot = before.direction.dot(after.direction);
+        if dot < self.ribbon_min_dot {
+            return false;
+        }
+        let cross = before.direction.cross(after.direction);
+        let cut = self.half * cross.abs() / (1.0 + dot);
+        cut <= before.length.min(after.length) * 0.5
+    }
+
     /// Draws a line with at least two corners.
     fn line(&mut self, out: &mut Rasterizer, line: &Line, start_cap: LineCap, end_cap: LineCap) {
         let corners = &line.corners;
@@ -460,16 +495,23 @@ impl Stroker<'_> {
             count - 1
         };
         let mut pieces = mem::take(&mut self.pieces);
+        let mut merged = mem::take(&mut self.merged);
         pieces.clear();
         pieces.extend(
             (0..sides)
                 .map(|i| Piece::new(corners[i].point, corners[(i + 1) % count].point, self.half)),
         );
+        merged.clear();
+        merged.resize(sides, false);
         for next in 1..=sides {
             let corner = corners[next % count];
             if next < sides {
                 let (before, after) = pieces.split_at_mut(next);
-                self.join(out, &mut before[next - 1], &mut after[0], corner.smooth);
+                if self.can_merge_ribbon(&before[next - 1], &after[0], corner.smooth) {
+                    merged[next] = true;
+                } else {
+                    self.join(out, &mut before[next - 1], &mut after[0], corner.smooth);
+                }
             } else if sides == count {
                 // The last side of a closed line joins the first one.
                 let (first, rest) = pieces.split_at_mut(1);
@@ -487,21 +529,53 @@ impl Stroker<'_> {
                 self.cap(out, last.end, last.direction, end_cap);
             }
         }
-        for piece in &pieces {
-            emit_polygon(
-                &self.to_pixels,
-                out,
-                &[
-                    piece.start,
-                    piece.start_left,
-                    piece.end_left,
-                    piece.end,
-                    piece.end_right,
-                    piece.start_right,
-                ],
-            );
+        let mut i = 0;
+        while i < sides {
+            let mut end = i;
+            while end + 1 < sides && merged[end + 1] {
+                end += 1;
+            }
+            if end == i {
+                let piece = &pieces[i];
+                emit_polygon(
+                    &self.to_pixels,
+                    out,
+                    &[
+                        piece.start,
+                        piece.start_left,
+                        piece.end_left,
+                        piece.end,
+                        piece.end_right,
+                        piece.start_right,
+                    ],
+                );
+            } else {
+                self.outline.clear();
+                self.ribbon_right.clear();
+                let first = &pieces[i];
+                let last = &pieces[end];
+                self.outline.push(first.start);
+                self.outline.push(first.start_left);
+                self.ribbon_right.push(first.start_right);
+                for k in i..end {
+                    let before = &pieces[k];
+                    let after = &pieces[k + 1];
+                    let dot = before.direction.dot(after.direction);
+                    let miter = (before.direction.turned() + after.direction.turned())
+                        * (self.half / (1.0 + dot));
+                    self.outline.push(before.end + miter);
+                    self.ribbon_right.push(before.end - miter);
+                }
+                self.outline.push(last.end_left);
+                self.outline.push(last.end);
+                self.outline.push(last.end_right);
+                self.outline.extend(self.ribbon_right.iter().rev().copied());
+                emit_polygon(&self.to_pixels, out, &self.outline);
+            }
+            i = end + 1;
         }
         self.pieces = pieces;
+        self.merged = merged;
     }
 
     /// Draws the two turning points of a line that runs back over itself.
@@ -932,5 +1006,56 @@ mod tests {
             64
         );
         assert_eq!(draw(&path, &style, Matrix::IDENTITY, window).len(), 64);
+    }
+
+    #[test]
+    fn smooth_ribbon_curves_match_expected_stroke_area() {
+        // Semicircle of radius 40 approximated by two cubics: arc length = 40 * pi.
+        let k = 40.0 * 0.552_284_8;
+        let mut arc = Path::new();
+        arc.move_to(Point::new(10.0, 60.0))
+            .curve_to(
+                Point::new(10.0, 60.0 - k),
+                Point::new(50.0 - k, 20.0),
+                Point::new(50.0, 20.0),
+            )
+            .curve_to(
+                Point::new(50.0 + k, 20.0),
+                Point::new(90.0, 60.0 - k),
+                Point::new(90.0, 60.0),
+            );
+        for (width, cap) in [
+            (2.0, LineCap::Butt),
+            (6.0, LineCap::Round),
+            (10.0, LineCap::Square),
+        ] {
+            let style = capped(width, cap);
+            let got = area(&arc, &style);
+            let arc_len = 40.0 * PI;
+            let cap_area = match cap {
+                LineCap::Butt => 0.0,
+                LineCap::Round => PI * f64::from(width) * f64::from(width) * 0.25,
+                LineCap::Square => f64::from(width) * f64::from(width),
+                LineCap::Triangle => f64::from(width) * f64::from(width) * 0.5,
+            };
+            let expected = arc_len * f64::from(width) + cap_area;
+            assert!(
+                (got - expected).abs() < 2.5,
+                "width={width} cap={cap:?}: got={got}, expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn max_scale_is_exact_singular_value() {
+        let uniform = Affine::from(Matrix::scale(2.5, 2.5));
+        assert!((max_scale(&uniform) - 2.5).abs() < 1e-12);
+        let rotated = Affine::from(Matrix::rotate(37.0).concat(Matrix::scale(3.0, 3.0)));
+        assert!((max_scale(&rotated) - 3.0).abs() < 1e-6);
+        let aniso = Affine::from(Matrix::scale(2.0, 7.0));
+        assert!((max_scale(&aniso) - 7.0).abs() < 1e-12);
+        let shear = Affine::from(Matrix::shear(1.0, 0.0));
+        let phi = (1.0 + 5.0_f64.sqrt()) * 0.5;
+        assert!((max_scale(&shear) - phi).abs() < 1e-12);
     }
 }

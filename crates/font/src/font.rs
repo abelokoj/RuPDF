@@ -1,5 +1,6 @@
 //! Font faces: loading, names, metrics, and outlines.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -82,6 +83,103 @@ pub struct Font {
 
 /// Maximum glyph count that uses a direct-indexed lock-free [`OnceLock`] table for bounds.
 const DENSE_BOUNDS_LIMIT: usize = 4096;
+/// Maximum glyph count that uses a direct-indexed lock-free [`OnceLock`] table for outlines.
+const DENSE_OUTLINE_LIMIT: usize = 4096;
+/// Maximum cached outlines kept in the sparse fallback map for huge faces.
+const SPARSE_OUTLINE_LIMIT: usize = 4096;
+
+/// Cached glyph outline paired with its control-point bounding box.
+type CachedOutline = Option<Arc<(Path, Rect)>>;
+
+thread_local! {
+    static DRAW_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a reusable thread-local working buffer for outline decoding.
+fn with_draw_buffer<R>(needed: usize, f: impl FnOnce(DrawMemory<'_>) -> R) -> R {
+    if needed == 0 {
+        return f(DrawMemory::Buffer(&mut []));
+    }
+    DRAW_SCRATCH.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            if buf.len() < needed {
+                buf.resize(needed, 0);
+            }
+            let result = f(DrawMemory::Buffer(&mut buf[..needed]));
+            if buf.capacity() > 65_536 {
+                buf.clear();
+                buf.shrink_to(16_384);
+            }
+            result
+        } else {
+            f(DrawMemory::Scratch)
+        }
+    })
+}
+
+/// Per-face cache for decoded glyph outlines and their control bounds.
+enum GlyphOutlineCache {
+    /// Lazily allocated direct-indexed cache for faces with at most [`DENSE_OUTLINE_LIMIT`] glyphs.
+    Dense {
+        len: usize,
+        slots: OnceLock<Box<[OnceLock<CachedOutline>]>>,
+    },
+    /// Bounded map fallback for large (e.g. CJK) faces.
+    Sparse(RwLock<HashMap<u32, CachedOutline>>),
+}
+
+impl GlyphOutlineCache {
+    fn new(glyph_count: u32) -> Self {
+        let len = glyph_count as usize;
+        if len <= DENSE_OUTLINE_LIMIT {
+            Self::Dense {
+                len,
+                slots: OnceLock::new(),
+            }
+        } else {
+            Self::Sparse(RwLock::new(HashMap::new()))
+        }
+    }
+
+    fn get_or_init(
+        &self,
+        glyph: GlyphId,
+        compute: impl FnOnce(GlyphId) -> CachedOutline,
+    ) -> CachedOutline {
+        match self {
+            Self::Dense { len, slots } => {
+                let index = glyph.0 as usize;
+                if index < *len {
+                    let table = slots.get_or_init(|| {
+                        (0..*len)
+                            .map(|_| OnceLock::new())
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice()
+                    });
+                    table[index].get_or_init(|| compute(glyph)).clone()
+                } else {
+                    compute(glyph)
+                }
+            }
+            Self::Sparse(map) => {
+                if let Some(entry) = map
+                    .read()
+                    .expect("glyph outline cache lock poisoned")
+                    .get(&glyph.0)
+                {
+                    return entry.clone();
+                }
+                let entry = compute(glyph);
+                let mut guard = map.write().expect("glyph outline cache lock poisoned");
+                if guard.len() >= SPARSE_OUTLINE_LIMIT {
+                    guard.clear();
+                }
+                guard.insert(glyph.0, entry.clone());
+                entry
+            }
+        }
+    }
+}
 
 /// Per-face cache for exact glyph bounding boxes.
 enum GlyphBoundsCache {
@@ -148,6 +246,7 @@ struct Inner {
     traits: Traits,
     chars: OnceLock<HashMap<u32, char>>,
     glyph_bounds: GlyphBoundsCache,
+    glyph_outlines: GlyphOutlineCache,
 }
 
 /// What [`Font::from_bytes`] works out once.
@@ -209,16 +308,18 @@ impl ModelFace {
     fn draw(&self, glyph: GlyphId, sink: &mut PathBuilder) -> Option<DrawnMetrics> {
         let raw = RawGlyphId::new(glyph.0);
         if let Some(outline) = self.hinter.as_ref().and_then(|hinter| hinter.outline(raw)) {
-            if let Ok(metrics) = outline.draw(DrawMemory::Scratch, sink) {
+            let needed = outline.required_memory_size();
+            if let Ok(metrics) = with_draw_buffer(needed, |mem| outline.draw(mem, sink)) {
                 return Some(metrics);
             }
             sink.path = Path::new();
         }
         let outlines = self.font.outline_glyphs();
         match outlines.get(raw) {
-            Some(outline) => outline
-                .draw(&DrawOptions::new(), DrawMemory::Scratch, sink)
-                .ok(),
+            Some(outline) => {
+                let needed = outline.required_memory_size();
+                with_draw_buffer(needed, |mem| outline.draw(&DrawOptions::new(), mem, sink)).ok()
+            }
             // A glyph without contours, such as a space.
             None => (!outlines.is_empty() && glyph.0 < self.font.num_glyphs())
                 .then(DrawnMetrics::default),
@@ -335,6 +436,7 @@ impl Font {
                 traits,
                 chars: OnceLock::new(),
                 glyph_bounds: GlyphBoundsCache::new(glyph_count),
+                glyph_outlines: GlyphOutlineCache::new(glyph_count),
             }),
         }
     }
@@ -705,8 +807,21 @@ impl Font {
     /// cannot be read, or consists of a bitmap only.
     #[must_use]
     pub fn outline(&self, glyph: GlyphId) -> Option<Path> {
-        let path = self.design_outline(glyph)?;
-        Some(self.inner.synthetic.apply(path))
+        self.outline_cached(glyph).map(|entry| entry.0.clone())
+    }
+
+    /// Returns a cached outline of a glyph together with its control-point bounding box.
+    ///
+    /// Repeated lookups for the same glyph reuse the decoded [`Path`] and its
+    /// [`Path::control_bounds`] across threads without re-decoding the font table.
+    #[must_use]
+    pub fn outline_cached(&self, glyph: GlyphId) -> Option<Arc<(Path, Rect)>> {
+        self.inner.glyph_outlines.get_or_init(glyph, |id| {
+            let path = self.design_outline(id)?;
+            let path = self.inner.synthetic.apply(path);
+            let control_bounds = path.control_bounds();
+            Some(Arc::new((path, control_bounds)))
+        })
     }
 
     /// Returns the outline without synthetic styles.
@@ -826,8 +941,8 @@ impl Font {
 
     fn compute_glyph_bounds(&self, glyph: GlyphId) -> Rect {
         let bounds = self
-            .outline(glyph)
-            .map_or(Rect::INVALID, |path| path.bounds());
+            .outline_cached(glyph)
+            .map_or(Rect::INVALID, |entry| entry.0.bounds());
         if bounds.is_valid() {
             return bounds;
         }

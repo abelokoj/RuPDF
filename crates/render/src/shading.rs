@@ -461,7 +461,10 @@ impl<'a> ShadingRows<'a> {
             let (color, unit_alpha, pixel_alpha) = match (cov, &self.background) {
                 (FULL_COVERAGE, _) => (color, self.alpha, full_alpha),
                 (0, Some(background)) => (background.as_slice(), self.alpha, full_alpha),
-                (0, None) => continue,
+                (0, None) => {
+                    pixel.fill(S::default());
+                    continue;
+                }
                 (partial, _) => {
                     let ua = self.alpha * (f32::from(partial) / f32::from(FULL_COVERAGE));
                     (color, ua, S::from_unit(ua))
@@ -485,6 +488,10 @@ impl<'a> ShadingRows<'a> {
             if let Some(last) = pixel.last_mut() {
                 *last = pixel_alpha;
             }
+        }
+        let written = coverage.len().min(colors.len() / colorants) * (colorants + 1);
+        if written < out.len() {
+            out[written..].fill(S::default());
         }
     }
 }
@@ -640,7 +647,9 @@ mod tests {
         .expect("no limits")
         .expect("visible");
         let mut buffer = RowBuffer::new(Depth::Eight);
-        buffer.samples.reset(20);
+        buffer.samples.ensure_len(20);
+        // Pre-fill with non-zero bytes to confirm uncovered pixels are explicitly cleared.
+        u8::of_mut(&mut buffer.samples).fill(0xAA);
         rows.fill(0, 0, 10, &mut buffer);
         u8::of(&buffer.samples)
             .as_chunks::<2>()

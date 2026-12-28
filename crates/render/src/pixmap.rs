@@ -429,6 +429,13 @@ impl Pixmap {
         S::of_mut(&mut self.samples).get_mut(start..start + len)
     }
 
+    pub(crate) fn samples_8_mut(&mut self) -> Option<&mut [u8]> {
+        match &mut self.samples {
+            Samples::Eight(samples) => Some(samples),
+            Samples::Sixteen(_) => None,
+        }
+    }
+
     /// The samples of the pixels `x0..x1` of a row, which must lie inside.
     pub(crate) fn part<S: Sample>(&self, y: i32, x0: i32, x1: i32) -> Option<&[S]> {
         let channels = self.channels();

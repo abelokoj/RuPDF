@@ -2,6 +2,7 @@
 //! (ISO 32000-2, 9.6).
 
 use std::collections::HashMap;
+use std::iter;
 
 use rupdf_core::{Matrix, Point, Rect};
 use rupdf_font::encoding::{
@@ -136,21 +137,32 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             .as_ref()
             .and_then(|cmap| cmap.unicode(code.into()));
         let found = finder.glyph(code, glyph_name, stated.as_deref());
-        let own_text = || {
-            [
-                encoding.unicode(code),
-                found
-                    .and_then(|glyph| font?.char_for_glyph(glyph))
-                    .map(String::from),
-                // Subset fonts without names mostly keep the codes of the original text.
-                BaseEncoding::WinAnsi
-                    .unicode(code)
-                    .filter(|_| is_embedded && (0x20..0x7f).contains(&code)),
-            ]
-        };
         let text = match stated {
             Some(text) if is_readable(&text) => text.as_str().into(),
-            stated => best_text([stated].into_iter().chain(own_text())),
+            mut stated => {
+                let mut step = 0_u8;
+                let candidates = iter::from_fn(|| {
+                    let next = match step {
+                        0 => Some(stated.take()),
+                        1 => Some(encoding.unicode(code)),
+                        2 => Some(
+                            found
+                                .and_then(|glyph| font?.char_for_glyph(glyph))
+                                .map(String::from),
+                        ),
+                        // Subset fonts without names mostly keep the codes of the original text.
+                        3 => Some(
+                            BaseEncoding::WinAnsi
+                                .unicode(code)
+                                .filter(|_| is_embedded && (0x20..0x7f).contains(&code)),
+                        ),
+                        _ => None,
+                    };
+                    step = step.saturating_add(1);
+                    next
+                });
+                best_text(candidates)
+            }
         };
         let is_blank = glyph_name.is_none() && !is_embedded
             || glyph_name == Some(".notdef")
@@ -826,5 +838,35 @@ mod tests {
         let simsun = object("<< /Type /Font /Subtype /TrueType /BaseFont /SimSun >>");
         let ss_font = loader.font(&simsun).expect("SimSun font");
         assert_eq!(text(&ss_font, &[0xC4, 0xBF]), "目");
+    }
+
+    #[test]
+    fn lazy_text_fallback_preserves_precedence_across_all_sources() {
+        // Glyph 1 -> 'Z' (0x5A) in font cmap; glyph 2 has no cmap entry.
+        let program = truetype(3, &[(3, 1, &[(0x005A, 1)])]);
+        let cmap = b"1 begincodespacerange <00> <ff> endcodespacerange \
+                     3 beginbfchar <41> <0007> <42> <0007> <43> <0058> endbfchar";
+        let file = Object::Stream(stream("<< >>", &program));
+        let cmap = Object::Stream(stream("<< >>", cmap));
+        let (loader, [file, cmap]) = loader_with([file, cmap]);
+        // Code 0x41 ('A'): unreadable ToUnicode (U+0007), WinAnsi encoding gives "A" (readable).
+        // Code 0x42 ('B'): unreadable ToUnicode (U+0007), Differences maps to /.notdef so
+        // encoding.unicode is None and found is None, embedded WinAnsi fallback gives "B".
+        // Code 0x43 ('C'): readable ToUnicode gives "X".
+        // Code 0x01: no ToUnicode, no encoding name, direct glyph 1 in cmap gives 'Z' via
+        // font.char_for_glyph.
+        let font = object(&format!(
+            "<< /Subtype /TrueType /ToUnicode {cmap} \
+             /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [66 /.notdef] >> \
+             /FontDescriptor << /Flags 32 /FontFile2 {file} >> >>"
+        ));
+        let font = loader.font(&font).expect("font");
+        assert_eq!(text(&font, &[0x41, 0x42, 0x43]), "ABX");
+
+        // Embedded symbolic font without /Encoding: code 1 resolves via (3,0) 0xF001 to glyph 1
+        // and maps to 'Z' via the lazy font.char_for_glyph fallback when encoding.unicode is None.
+        let sym_program = truetype(3, &[(3, 0, &[(0xf001, 1)]), (3, 1, &[(0x005A, 1)])]);
+        let sym = embedded(&sym_program, 4, "");
+        assert_eq!(text(&sym, &[0x01]), "Z");
     }
 }

@@ -13,7 +13,7 @@ use rupdf_display::{
 use crate::Depth;
 use crate::cache::{ImageKey, RenderCache};
 use crate::coverage::{Coverage, CoverageBuilder};
-use crate::geom::{Affine, Vec2};
+use crate::geom::{Affine, Vec2, floor_i32};
 use crate::inks::{Inks, Link};
 use crate::layer::{RowBuffer, RowSource};
 use crate::options::{ImageFilter, RenderOptions};
@@ -26,10 +26,33 @@ pub(crate) const UNIT_SQUARE: Rect = Rect {
     x1: 1.0,
     y1: 1.0,
 };
-/// Image pixels this many times larger than page pixels are meant to be seen, as in bar codes.
-const SHARP_FROM: f64 = 6.0;
+/// Magnification at or above which 1-bit images and stencils switch to sharp nearest sampling,
+/// preserving crisp pixel boundaries for bar codes and bilevel masks.
+const SHARP_FROM_BILEVEL: f64 = 6.0;
+/// Magnification at or above which multi-bit continuous-tone images switch to sharp nearest
+/// sampling under [`Interpolation::Automatic`], keeping moderate upscales smooth while retaining
+/// crisp synthetic tiles at extreme enlargement.
+const SHARP_FROM_CONTINUOUS: f64 = 10.0;
 /// Most halvings asked of a decoder.
 const MAX_REDUCE: u8 = 7;
+/// Fractional bits in the 32.32 fixed-point DDA used for axis-aligned 8-bit image rows.
+const DDA_FRAC_BITS: u32 = 32;
+/// Fixed-point 1.0 scale (`2^32`) for converting `f64` image coordinates into 32.32 `i64`.
+const DDA_SCALE: f64 = (1_u64 << DDA_FRAC_BITS) as f64;
+/// Maximum absolute per-pixel horizontal step accepted by the 32.32 fixed-point DDA path.
+const DDA_MAX_STEP: f64 = 1e6;
+/// Maximum absolute coordinate (in image pixels) accepted by the 32.32 fixed-point DDA and
+/// inline `floor_i32` paths, keeping shifted `i64` intermediates well below `i64::MAX`.
+const DDA_MAX_COORD: f64 = (1_i64 << 29) as f64;
+/// Fixed-point half-pixel step (`0.5` in 32.32), below which nearest sampling upscales each
+/// source pixel across multiple output pixels.
+const DDA_HALF_STEP: i64 = 1_i64 << (DDA_FRAC_BITS - 1);
+/// Subpixel weight precision bits for 8-bit bilinear interpolation (`1 / 2048` steps).
+const LINEAR_SHIFT: u32 = 11;
+/// Unit weight (`1 << LINEAR_SHIFT`) for 8-bit bilinear interpolation.
+const LINEAR_ONE: u32 = 1 << LINEAR_SHIFT;
+/// Rounding bias (`0.5` in `2 * LINEAR_SHIFT` fixed point) for 8-bit bilinear accumulation.
+const LINEAR_HALF: u32 = 1 << (2 * LINEAR_SHIFT - 1);
 
 /// An image resized and converted for one use.
 pub(crate) struct Prepared {
@@ -37,6 +60,8 @@ pub(crate) struct Prepared {
     height: usize,
     /// Samples per pixel: premultiplied colorants and alpha, or one coverage value.
     channels: usize,
+    /// Whether every pixel in `samples` has full opacity (no decoded alpha channel).
+    is_opaque: bool,
     samples: Samples,
     /// Keeps the image alive, whose address is part of the cache key.
     _image: Image,
@@ -191,11 +216,16 @@ impl Placement {
         let (width, height) = (prepared.width as f64, prepared.height as f64);
         let enlarged = (self.lengths.0 / width).max(self.lengths.1 / height);
         let is_exact = self.rect.is_some() && self.lengths == (width, height);
+        let sharp_from = if image.bits_per_component() <= 1 || image.color_space().is_none() {
+            SHARP_FROM_BILEVEL
+        } else {
+            SHARP_FROM_CONTINUOUS
+        };
         let filter = match (image.interpolation(), filter) {
             _ if is_exact => ImageFilter::Nearest,
             (Interpolation::Nearest, _) => ImageFilter::Nearest,
             (Interpolation::Smooth, ImageFilter::Nearest) => ImageFilter::Linear,
-            (Interpolation::Automatic, _) if enlarged >= SHARP_FROM => ImageFilter::Nearest,
+            (Interpolation::Automatic, _) if enlarged >= sharp_from => ImageFilter::Nearest,
             (_, filter) => filter,
         };
         Some(Sampler {
@@ -325,6 +355,7 @@ impl Loader<'_> {
             width: target.0,
             height: target.1,
             channels: 1,
+            is_opaque: false,
             samples: Samples::Eight(samples.into_owned()),
             _image: image.clone(),
         };
@@ -437,6 +468,7 @@ impl Loader<'_> {
             width: target.0,
             height: target.1,
             channels: colorants + 1,
+            is_opaque: !raster.has_alpha,
             samples: S::store(converted),
             _image: image.clone(),
         })
@@ -633,6 +665,238 @@ fn average_row<S: Sample>(row: &[S], channels: usize, columns: &[Reach], line: &
     }
 }
 
+/// 32.32 fixed-point horizontal stepper for axis-aligned 8-bit image rows.
+#[derive(Clone, Copy)]
+struct RowDda {
+    u: i64,
+    step: i64,
+}
+
+impl RowDda {
+    /// Builds a 32.32 fixed-point stepper for `x0..x0 + count` when step and endpoints stay
+    /// safely within `i32` range.
+    #[inline(always)]
+    fn new(x0: i32, count: usize, a: f64, e: f64, offset: f64, img_w: usize) -> Option<Self> {
+        if !a.is_finite() || !e.is_finite() || a.abs() >= DDA_MAX_STEP || img_w > (1 << 29) {
+            return None;
+        }
+        let u0 = (f64::from(x0) + 0.5) * a + e + offset;
+        let u_end = (f64::from(x0) + count as f64 + 0.5) * a + e + offset;
+        if !u0.is_finite()
+            || !u_end.is_finite()
+            || u0.abs() >= DDA_MAX_COORD
+            || u_end.abs() >= DDA_MAX_COORD
+        {
+            return None;
+        }
+        Some(Self {
+            u: (u0 * DDA_SCALE).round() as i64,
+            step: (a * DDA_SCALE).round() as i64,
+        })
+    }
+}
+
+/// Returns `(v.floor() as usize).min(max)` without calling `libm::floor`.
+#[inline(always)]
+fn clamp_floor_index(v: f64, max: usize) -> usize {
+    if v <= 0.0 || v.is_nan() {
+        0
+    } else if v >= max as f64 {
+        max
+    } else {
+        v as usize
+    }
+}
+
+/// Resolves bilinear vertical row indices `(y0, y1)` and 11-bit weight `wy` without `libm::floor`.
+#[inline(always)]
+fn linear_axis_y(py: f64, max_y: usize) -> (usize, usize, u32) {
+    if !py.is_finite() || py <= -1.0 {
+        (0, 0, 0)
+    } else if py >= max_y as f64 {
+        (max_y, max_y, 0)
+    } else if max_y < (1 << 29) {
+        let top = floor_i32(py);
+        let ty = (py - f64::from(top)) as f32;
+        let wy = ((ty * LINEAR_ONE as f32 + 0.5) as u32).min(LINEAR_ONE);
+        let y0 = top.clamp(0, max_y as i32) as usize;
+        let y1 = (top + 1).clamp(0, max_y as i32) as usize;
+        (y0, y1, wy)
+    } else {
+        let top = py.floor();
+        let ty = (py - top) as f32;
+        let wy = ((ty * LINEAR_ONE as f32 + 0.5) as u32).min(LINEAR_ONE);
+        (
+            (top as usize).min(max_y),
+            ((top + 1.0) as usize).min(max_y),
+            wy,
+        )
+    }
+}
+
+/// Axis-aligned 8-bit nearest sampling using a 32.32 fixed-point DDA along `x`.
+///
+/// When upscaling (`|step| < 0.5`), each source pixel is loaded once and written across its
+/// full horizontal run before advancing to the next source column.
+#[inline]
+fn nearest_row_fp<const DST: usize, const SRC: usize>(
+    src_row: &[u8],
+    max_x: usize,
+    dda: RowDda,
+    out: &mut [[u8; DST]],
+) {
+    let max_x_i64 = max_x as i64;
+    let load = |sx: usize| -> [u8; DST] {
+        let base = sx * SRC;
+        let mut px = [0_u8; DST];
+        px.copy_from_slice(&src_row[base..base + DST]);
+        px
+    };
+
+    let mut u_fp = dda.u;
+    let du_fp = dda.step;
+    if max_x == 0 || du_fp == 0 {
+        let sx = (u_fp >> DDA_FRAC_BITS).clamp(0, max_x_i64) as usize;
+        out.fill(load(sx));
+        return;
+    }
+
+    if du_fp > 0 && du_fp < DDA_HALF_STEP {
+        let mut idx = 0;
+        while idx < out.len() {
+            let sx_i64 = u_fp >> DDA_FRAC_BITS;
+            let px = load(sx_i64.clamp(0, max_x_i64) as usize);
+            if sx_i64 >= max_x_i64 {
+                out[idx..].fill(px);
+                break;
+            }
+            let next_edge = if sx_i64 < 0 {
+                1_i64 << DDA_FRAC_BITS
+            } else {
+                (sx_i64 + 1) << DDA_FRAC_BITS
+            };
+            while idx < out.len() && u_fp < next_edge {
+                out[idx] = px;
+                idx += 1;
+                u_fp = u_fp.wrapping_add(du_fp);
+            }
+        }
+        return;
+    }
+
+    if du_fp < 0 && du_fp > -DDA_HALF_STEP {
+        let mut idx = 0;
+        while idx < out.len() {
+            let sx_i64 = u_fp >> DDA_FRAC_BITS;
+            let px = load(sx_i64.clamp(0, max_x_i64) as usize);
+            if sx_i64 <= 0 {
+                out[idx..].fill(px);
+                break;
+            }
+            let next_edge = sx_i64.min(max_x_i64) << DDA_FRAC_BITS;
+            while idx < out.len() && u_fp >= next_edge {
+                out[idx] = px;
+                idx += 1;
+                u_fp = u_fp.wrapping_add(du_fp);
+            }
+        }
+        return;
+    }
+
+    for pixel in out {
+        let sx = (u_fp >> DDA_FRAC_BITS).clamp(0, max_x_i64) as usize;
+        u_fp = u_fp.wrapping_add(du_fp);
+        let base = sx * SRC;
+        pixel.copy_from_slice(&src_row[base..base + DST]);
+    }
+}
+
+/// Axis-aligned 8-bit bilinear sampling using a 32.32 fixed-point DDA along `x`.
+#[inline]
+fn linear_row_fp<const DST: usize, const SRC: usize>(
+    row0: &[u8],
+    row1: &[u8],
+    max_x: usize,
+    (iy, wy): (u32, u32),
+    dda: RowDda,
+    out: &mut [[u8; DST]],
+) {
+    const FRAC_SHIFT: u32 = DDA_FRAC_BITS - LINEAR_SHIFT;
+    const FRAC_ROUND: u64 = 1_u64 << (FRAC_SHIFT - 1);
+
+    let max_x_i64 = max_x as i64;
+    let mut u_fp = dda.u;
+    let du_fp = dda.step;
+    for pixel in out {
+        let left = u_fp >> DDA_FRAC_BITS;
+        let wx = ((u64::from(u_fp as u32) + FRAC_ROUND) >> FRAC_SHIFT) as u32;
+        u_fp = u_fp.wrapping_add(du_fp);
+        let ix = LINEAR_ONE - wx;
+        let x0_idx = left.clamp(0, max_x_i64) as usize * SRC;
+        let x1_idx = (left + 1).clamp(0, max_x_i64) as usize * SRC;
+        let w00 = ix * iy;
+        let w10 = wx * iy;
+        let w01 = ix * wy;
+        let w11 = wx * wy;
+        let p00 = &row0[x0_idx..x0_idx + DST];
+        let p10 = &row0[x1_idx..x1_idx + DST];
+        let p01 = &row1[x0_idx..x0_idx + DST];
+        let p11 = &row1[x1_idx..x1_idx + DST];
+        for c in 0..DST {
+            let sum = w00 * u32::from(p00[c])
+                + w10 * u32::from(p10[c])
+                + w01 * u32::from(p01[c])
+                + w11 * u32::from(p11[c]);
+            pixel[c] = ((sum + LINEAR_HALF) >> (2 * LINEAR_SHIFT)) as u8;
+        }
+    }
+}
+
+/// General (rotated or sheared) 8-bit bilinear sampling along one destination row.
+#[inline]
+fn linear_general_8<const DST: usize, const SRC: usize>(
+    samples: &[u8],
+    (max_x, max_y): (usize, usize),
+    row_stride: usize,
+    matrix: &Affine,
+    (y, x0): (i32, i32),
+    out: &mut [[u8; DST]],
+) {
+    let py_base = f64::from(y) + 0.5;
+    for (offset, pixel) in out.iter_mut().enumerate() {
+        let x = f64::from(x0) + offset as f64 + 0.5;
+        let at = matrix.apply(Vec2::new(x, py_base));
+        let (px, py) = (at.x - 0.5, at.y - 0.5);
+        let (left, top) = if px.abs() < DDA_MAX_COORD && py.abs() < DDA_MAX_COORD {
+            (f64::from(floor_i32(px)), f64::from(floor_i32(py)))
+        } else {
+            (px.floor(), py.floor())
+        };
+        let wx = ((((px - left) as f32) * LINEAR_ONE as f32 + 0.5) as u32).min(LINEAR_ONE);
+        let wy = ((((py - top) as f32) * LINEAR_ONE as f32 + 0.5) as u32).min(LINEAR_ONE);
+        let (ix, iy) = (LINEAR_ONE - wx, LINEAR_ONE - wy);
+        let x0_idx = (left as usize).min(max_x) * SRC;
+        let x1_idx = ((left + 1.0) as usize).min(max_x) * SRC;
+        let y0_off = (top as usize).min(max_y) * row_stride;
+        let y1_off = ((top + 1.0) as usize).min(max_y) * row_stride;
+        let w00 = ix * iy;
+        let w10 = wx * iy;
+        let w01 = ix * wy;
+        let w11 = wx * wy;
+        let p00 = &samples[y0_off + x0_idx..y0_off + x0_idx + DST];
+        let p10 = &samples[y0_off + x1_idx..y0_off + x1_idx + DST];
+        let p01 = &samples[y1_off + x0_idx..y1_off + x0_idx + DST];
+        let p11 = &samples[y1_off + x1_idx..y1_off + x1_idx + DST];
+        for c in 0..DST {
+            let sum = w00 * u32::from(p00[c])
+                + w10 * u32::from(p10[c])
+                + w01 * u32::from(p01[c])
+                + w11 * u32::from(p11[c]);
+            pixel[c] = ((sum + LINEAR_HALF) >> (2 * LINEAR_SHIFT)) as u8;
+        }
+    }
+}
+
 /// Reads an image at any position.
 #[derive(Clone)]
 struct Sampler {
@@ -643,12 +907,12 @@ struct Sampler {
 }
 
 impl Sampler {
-    /// Writes 8-bit pixels from `x0` on, with specialized axis-aligned and 2x2 bilinear paths.
+    /// Writes 8-bit pixels from `x0` on, with specialized 32.32 fixed-point DDA axis-aligned and
+    /// 2x2 bilinear paths.
     fn row_8(&self, y: i32, x0: i32, channels: usize, out: &mut [u8]) {
-        const SHIFT: u32 = 11;
-        const ONE: u32 = 1 << SHIFT;
-        const HALF: u32 = 1 << (2 * SHIFT - 1);
-
+        if channels == 0 || out.is_empty() {
+            return;
+        }
         let samples = u8::of(&self.image.samples);
         let img_w = self.image.width;
         let img_h = self.image.height;
@@ -660,25 +924,45 @@ impl Sampler {
             || row_stride == 0
             || samples.len() < img_h.saturating_mul(row_stride)
         {
+            out.fill(0);
+            return;
+        }
+        let n_px = out.len() / channels;
+        if n_px == 0 {
             return;
         }
         let center = |x: i32| {
             self.matrix
                 .apply(Vec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5))
         };
-        let is_copy = self.filter == ImageFilter::Nearest
-            && self.matrix.a == 1.0
-            && self.matrix.b == 0.0
-            && channels == img_ch;
-        if is_copy {
+        if self.filter == ImageFilter::Nearest && self.matrix.a == 1.0 && self.matrix.b == 0.0 {
             let start = center(x0);
             if start.x >= 0.0 && start.y >= 0.0 && start.y < img_h as f64 {
-                let first = start.y as usize * img_w + start.x as usize;
-                let source = samples.get(first * channels..first * channels + out.len());
-                let fits = start.x as usize + out.len() / channels <= img_w;
-                if let (Some(source), true) = (source, fits) {
-                    out.copy_from_slice(source);
-                    return;
+                let sx = start.x as usize;
+                let sy = start.y as usize;
+                if sx + n_px <= img_w {
+                    if channels == img_ch {
+                        let first = (sy * img_w + sx) * channels;
+                        if let Some(source) = samples.get(first..first + out.len()) {
+                            out.copy_from_slice(source);
+                            return;
+                        }
+                    } else if channels == 3 && img_ch == 4 {
+                        let first = (sy * img_w + sx) * 4;
+                        if let Some(source) = samples.get(first..first + n_px * 4) {
+                            for (dst, src) in out
+                                .as_chunks_mut::<3>()
+                                .0
+                                .iter_mut()
+                                .zip(source.as_chunks::<4>().0)
+                            {
+                                dst[0] = src[0];
+                                dst[1] = src[1];
+                                dst[2] = src[2];
+                            }
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -692,102 +976,165 @@ impl Sampler {
             let e = self.matrix.e;
             match self.filter {
                 ImageFilter::Nearest => {
-                    let sy = (at_y.floor() as usize).min(max_y);
+                    let sy = clamp_floor_index(at_y, max_y);
                     let src_row = &samples[sy * row_stride..(sy + 1) * row_stride];
-                    if channels == 4 && img_ch == 4 {
-                        for (x, pixel) in (x0..).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
-                            let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
-                            let base = sx * 4;
-                            pixel.copy_from_slice(&src_row[base..base + 4]);
+                    if let Some(dda) = RowDda::new(x0, n_px, a, e, 0.0, img_w) {
+                        match (channels, img_ch) {
+                            (4, 4) => nearest_row_fp::<4, 4>(
+                                src_row,
+                                max_x,
+                                dda,
+                                out.as_chunks_mut::<4>().0,
+                            ),
+                            (3, 4) => nearest_row_fp::<3, 4>(
+                                src_row,
+                                max_x,
+                                dda,
+                                out.as_chunks_mut::<3>().0,
+                            ),
+                            (3, 3) => nearest_row_fp::<3, 3>(
+                                src_row,
+                                max_x,
+                                dda,
+                                out.as_chunks_mut::<3>().0,
+                            ),
+                            (1, 1) => nearest_row_fp::<1, 1>(
+                                src_row,
+                                max_x,
+                                dda,
+                                out.as_chunks_mut::<1>().0,
+                            ),
+                            _ => {
+                                let max_x_i64 = max_x as i64;
+                                let copy_ch = channels.min(img_ch);
+                                let mut u_fp = dda.u;
+                                for pixel in out.chunks_exact_mut(channels) {
+                                    let sx = (u_fp >> DDA_FRAC_BITS).clamp(0, max_x_i64) as usize;
+                                    u_fp = u_fp.wrapping_add(dda.step);
+                                    let base = sx * img_ch;
+                                    pixel[..copy_ch]
+                                        .copy_from_slice(&src_row[base..base + copy_ch]);
+                                    if copy_ch < channels {
+                                        pixel[copy_ch..].fill(0);
+                                    }
+                                }
+                            }
                         }
-                    } else if channels == 1 && img_ch == 1 {
-                        for (x, pixel) in (x0..).zip(out.iter_mut()) {
-                            let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
-                            *pixel = src_row[sx];
-                        }
-                    } else {
-                        let copy_ch = channels.min(img_ch);
-                        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
-                            let sx = (((f64::from(x) + 0.5) * a + e).floor() as usize).min(max_x);
-                            let base = sx * img_ch;
-                            pixel[..copy_ch].copy_from_slice(&src_row[base..base + copy_ch]);
+                        return;
+                    }
+                    let copy_ch = channels.min(img_ch);
+                    for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
+                        let sx = clamp_floor_index((f64::from(x) + 0.5) * a + e, max_x);
+                        let base = sx * img_ch;
+                        pixel[..copy_ch].copy_from_slice(&src_row[base..base + copy_ch]);
+                        if copy_ch < channels {
+                            pixel[copy_ch..].fill(0);
                         }
                     }
                     return;
                 }
                 ImageFilter::Linear => {
-                    let py = at_y - 0.5;
-                    let top = py.floor();
-                    let ty = (py - top) as f32;
-                    let wy = ((ty * ONE as f32 + 0.5) as u32).min(ONE);
-                    let iy = ONE - wy;
-                    let y0 = (top as usize).min(max_y);
-                    let y1 = ((top + 1.0) as usize).min(max_y);
+                    let (y0, y1, wy) = linear_axis_y(at_y - 0.5, max_y);
+                    let iy = LINEAR_ONE - wy;
                     let row0 = &samples[y0 * row_stride..(y0 + 1) * row_stride];
                     let row1 = &samples[y1 * row_stride..(y1 + 1) * row_stride];
-                    if channels == 4 && img_ch == 4 {
-                        for (x, pixel) in (x0..).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
-                            let px = (f64::from(x) + 0.5) * a + e - 0.5;
-                            let left = px.floor();
-                            let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
-                            let ix = ONE - wx;
-                            let x0_idx = (left as usize).min(max_x) * 4;
-                            let x1_idx = ((left + 1.0) as usize).min(max_x) * 4;
-                            let w00 = ix * iy;
-                            let w10 = wx * iy;
-                            let w01 = ix * wy;
-                            let w11 = wx * wy;
-                            let p00 = &row0[x0_idx..x0_idx + 4];
-                            let p10 = &row0[x1_idx..x1_idx + 4];
-                            let p01 = &row1[x0_idx..x0_idx + 4];
-                            let p11 = &row1[x1_idx..x1_idx + 4];
-                            for c in 0..4 {
-                                let sum = w00 * u32::from(p00[c])
-                                    + w10 * u32::from(p10[c])
-                                    + w01 * u32::from(p01[c])
-                                    + w11 * u32::from(p11[c]);
-                                pixel[c] = ((sum + HALF) >> (2 * SHIFT)) as u8;
+                    if let Some(dda) = RowDda::new(x0, n_px, a, e, -0.5, img_w) {
+                        match (channels, img_ch) {
+                            (4, 4) => linear_row_fp::<4, 4>(
+                                row0,
+                                row1,
+                                max_x,
+                                (iy, wy),
+                                dda,
+                                out.as_chunks_mut::<4>().0,
+                            ),
+                            (3, 4) => linear_row_fp::<3, 4>(
+                                row0,
+                                row1,
+                                max_x,
+                                (iy, wy),
+                                dda,
+                                out.as_chunks_mut::<3>().0,
+                            ),
+                            (3, 3) => linear_row_fp::<3, 3>(
+                                row0,
+                                row1,
+                                max_x,
+                                (iy, wy),
+                                dda,
+                                out.as_chunks_mut::<3>().0,
+                            ),
+                            (1, 1) => linear_row_fp::<1, 1>(
+                                row0,
+                                row1,
+                                max_x,
+                                (iy, wy),
+                                dda,
+                                out.as_chunks_mut::<1>().0,
+                            ),
+                            _ => {
+                                const FRAC_SHIFT: u32 = DDA_FRAC_BITS - LINEAR_SHIFT;
+                                const FRAC_ROUND: u64 = 1_u64 << (FRAC_SHIFT - 1);
+                                let max_x_i64 = max_x as i64;
+                                let copy_ch = channels.min(img_ch);
+                                let mut u_fp = dda.u;
+                                for pixel in out.chunks_exact_mut(channels) {
+                                    let left = u_fp >> DDA_FRAC_BITS;
+                                    let wx = ((u64::from(u_fp as u32) + FRAC_ROUND) >> FRAC_SHIFT)
+                                        as u32;
+                                    u_fp = u_fp.wrapping_add(dda.step);
+                                    let ix = LINEAR_ONE - wx;
+                                    let x0_idx = left.clamp(0, max_x_i64) as usize * img_ch;
+                                    let x1_idx = (left + 1).clamp(0, max_x_i64) as usize * img_ch;
+                                    let w00 = ix * iy;
+                                    let w10 = wx * iy;
+                                    let w01 = ix * wy;
+                                    let w11 = wx * wy;
+                                    let p00 = &row0[x0_idx..x0_idx + copy_ch];
+                                    let p10 = &row0[x1_idx..x1_idx + copy_ch];
+                                    let p01 = &row1[x0_idx..x0_idx + copy_ch];
+                                    let p11 = &row1[x1_idx..x1_idx + copy_ch];
+                                    for (c, sample) in pixel.iter_mut().take(copy_ch).enumerate() {
+                                        let sum = w00 * u32::from(p00[c])
+                                            + w10 * u32::from(p10[c])
+                                            + w01 * u32::from(p01[c])
+                                            + w11 * u32::from(p11[c]);
+                                        *sample = ((sum + LINEAR_HALF) >> (2 * LINEAR_SHIFT)) as u8;
+                                    }
+                                    if copy_ch < channels {
+                                        pixel[copy_ch..].fill(0);
+                                    }
+                                }
                             }
                         }
                         return;
                     }
-                    if channels == 1 && img_ch == 1 {
-                        for (x, pixel) in (x0..).zip(out.iter_mut()) {
-                            let px = (f64::from(x) + 0.5) * a + e - 0.5;
-                            let left = px.floor();
-                            let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
-                            let ix = ONE - wx;
-                            let x0_idx = (left as usize).min(max_x);
-                            let x1_idx = ((left + 1.0) as usize).min(max_x);
-                            let sum = (ix * iy) * u32::from(row0[x0_idx])
-                                + (wx * iy) * u32::from(row0[x1_idx])
-                                + (ix * wy) * u32::from(row1[x0_idx])
-                                + (wx * wy) * u32::from(row1[x1_idx]);
-                            *pixel = ((sum + HALF) >> (2 * SHIFT)) as u8;
-                        }
-                        return;
-                    }
+                    let copy_ch = channels.min(img_ch);
                     for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
                         let px = (f64::from(x) + 0.5) * a + e - 0.5;
                         let left = px.floor();
-                        let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
-                        let ix = ONE - wx;
+                        let wx = ((((px - left) as f32) * LINEAR_ONE as f32 + 0.5) as u32)
+                            .min(LINEAR_ONE);
+                        let ix = LINEAR_ONE - wx;
                         let x0_idx = (left as usize).min(max_x) * img_ch;
                         let x1_idx = ((left + 1.0) as usize).min(max_x) * img_ch;
                         let w00 = ix * iy;
                         let w10 = wx * iy;
                         let w01 = ix * wy;
                         let w11 = wx * wy;
-                        let p00 = &row0[x0_idx..x0_idx + img_ch];
-                        let p10 = &row0[x1_idx..x1_idx + img_ch];
-                        let p01 = &row1[x0_idx..x0_idx + img_ch];
-                        let p11 = &row1[x1_idx..x1_idx + img_ch];
-                        for (c, sample) in pixel.iter_mut().take(img_ch).enumerate() {
+                        let p00 = &row0[x0_idx..x0_idx + copy_ch];
+                        let p10 = &row0[x1_idx..x1_idx + copy_ch];
+                        let p01 = &row1[x0_idx..x0_idx + copy_ch];
+                        let p11 = &row1[x1_idx..x1_idx + copy_ch];
+                        for (c, sample) in pixel.iter_mut().take(copy_ch).enumerate() {
                             let sum = w00 * u32::from(p00[c])
                                 + w10 * u32::from(p10[c])
                                 + w01 * u32::from(p01[c])
                                 + w11 * u32::from(p11[c]);
-                            *sample = ((sum + HALF) >> (2 * SHIFT)) as u8;
+                            *sample = ((sum + LINEAR_HALF) >> (2 * LINEAR_SHIFT)) as u8;
+                        }
+                        if copy_ch < channels {
+                            pixel[copy_ch..].fill(0);
                         }
                     }
                     return;
@@ -796,42 +1143,57 @@ impl Sampler {
             }
         }
 
-        if self.filter == ImageFilter::Linear && channels == 4 && img_ch == 4 {
-            for (x, pixel) in (x0..).zip(out.as_chunks_mut::<4>().0.iter_mut()) {
-                let at = center(x);
-                let (px, py) = (at.x - 0.5, at.y - 0.5);
-                let (left, top) = (px.floor(), py.floor());
-                let wx = ((((px - left) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
-                let wy = ((((py - top) as f32) * ONE as f32 + 0.5) as u32).min(ONE);
-                let (ix, iy) = (ONE - wx, ONE - wy);
-                let x0_idx = (left as usize).min(max_x) * 4;
-                let x1_idx = ((left + 1.0) as usize).min(max_x) * 4;
-                let y0_off = (top as usize).min(max_y) * row_stride;
-                let y1_off = ((top + 1.0) as usize).min(max_y) * row_stride;
-                let w00 = ix * iy;
-                let w10 = wx * iy;
-                let w01 = ix * wy;
-                let w11 = wx * wy;
-                let p00 = &samples[y0_off + x0_idx..y0_off + x0_idx + 4];
-                let p10 = &samples[y0_off + x1_idx..y0_off + x1_idx + 4];
-                let p01 = &samples[y1_off + x0_idx..y1_off + x0_idx + 4];
-                let p11 = &samples[y1_off + x1_idx..y1_off + x1_idx + 4];
-                for c in 0..4 {
-                    let sum = w00 * u32::from(p00[c])
-                        + w10 * u32::from(p10[c])
-                        + w01 * u32::from(p01[c])
-                        + w11 * u32::from(p11[c]);
-                    pixel[c] = ((sum + HALF) >> (2 * SHIFT)) as u8;
+        if self.filter == ImageFilter::Linear {
+            match (channels, img_ch) {
+                (4, 4) => {
+                    linear_general_8::<4, 4>(
+                        samples,
+                        (max_x, max_y),
+                        row_stride,
+                        &self.matrix,
+                        (y, x0),
+                        out.as_chunks_mut::<4>().0,
+                    );
+                    return;
                 }
+                (3, 4) => {
+                    linear_general_8::<3, 4>(
+                        samples,
+                        (max_x, max_y),
+                        row_stride,
+                        &self.matrix,
+                        (y, x0),
+                        out.as_chunks_mut::<3>().0,
+                    );
+                    return;
+                }
+                (3, 3) => {
+                    linear_general_8::<3, 3>(
+                        samples,
+                        (max_x, max_y),
+                        row_stride,
+                        &self.matrix,
+                        (y, x0),
+                        out.as_chunks_mut::<3>().0,
+                    );
+                    return;
+                }
+                _ => {}
             }
-            return;
         }
         self.row(y, x0, channels, out);
     }
 
     /// Writes the pixels from `x0` on; only the first `channels` samples of each are written.
     fn row<S: Sample>(&self, y: i32, x0: i32, channels: usize, out: &mut [S]) {
+        if channels == 0 || out.is_empty() {
+            return;
+        }
         let samples = S::of(&self.image.samples);
+        if samples.is_empty() || self.image.width == 0 || self.image.height == 0 {
+            out.fill(S::default());
+            return;
+        }
         let center = |x: i32| {
             self.matrix
                 .apply(Vec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5))
@@ -855,23 +1217,23 @@ impl Sampler {
         if self.filter == ImageFilter::Nearest
             && self.matrix.b == 0.0
             && self.matrix.c == 0.0
-            && !samples.is_empty()
-            && self.image.width > 0
-            && self.image.height > 0
             && samples.len() >= self.image.width * self.image.height * self.image.channels
         {
             let at_y = (f64::from(y) + 0.5) * self.matrix.d + self.matrix.f;
-            let sy = (at_y.floor() as usize).min(self.image.height - 1);
+            let sy = clamp_floor_index(at_y, self.image.height - 1);
             let img_ch = self.image.channels;
             let row_stride = self.image.width * img_ch;
             let src_row = &samples[sy * row_stride..(sy + 1) * row_stride];
             let max_x = self.image.width - 1;
             let copy_ch = channels.min(img_ch);
             for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
-                let sx = (((f64::from(x) + 0.5) * self.matrix.a + self.matrix.e).floor() as usize)
-                    .min(max_x);
+                let sx =
+                    clamp_floor_index((f64::from(x) + 0.5) * self.matrix.a + self.matrix.e, max_x);
                 let base = sx * img_ch;
                 pixel[..copy_ch].copy_from_slice(&src_row[base..base + copy_ch]);
+                if copy_ch < channels {
+                    pixel[copy_ch..].fill(S::default());
+                }
             }
             return;
         }
@@ -880,8 +1242,10 @@ impl Sampler {
             match self.filter {
                 ImageFilter::Nearest => {
                     let from = self.pixel(samples, at.x.floor(), at.y.floor());
-                    for (o, i) in pixel.iter_mut().zip(from) {
-                        *o = *i;
+                    let copy_ch = pixel.len().min(from.len());
+                    pixel[..copy_ch].copy_from_slice(&from[..copy_ch]);
+                    if copy_ch < pixel.len() {
+                        pixel[copy_ch..].fill(S::default());
                     }
                 }
                 ImageFilter::Linear => self.mix_linear(samples, at, pixel),
@@ -912,7 +1276,9 @@ impl Sampler {
                 + p11[channel].to_unit() * w11;
             *sample = S::from_unit(sum);
         }
-        if let Some((alpha, colors)) = out.split_last_mut() {
+        if out.len() == self.image.channels
+            && let Some((alpha, colors)) = out.split_last_mut()
+        {
             for color in colors {
                 if color.to_u16() > alpha.to_u16() {
                     *color = *alpha;
@@ -971,7 +1337,9 @@ impl Sampler {
             }
             *sample = S::from_unit(sum);
         }
-        if let Some((alpha, colors)) = out.split_last_mut() {
+        if out.len() == self.image.channels
+            && let Some((alpha, colors)) = out.split_last_mut()
+        {
             for color in colors {
                 if color.to_u16() > alpha.to_u16() {
                     *color = *alpha;
@@ -1009,6 +1377,21 @@ impl RowSource for ImageRows {
 }
 
 impl ImageRows {
+    /// Whether this image produces fully opaque 8-bit RGB pixels with no soft mask or global
+    /// alpha attenuation, allowing direct writes into an opaque 3-channel RGB8 pixmap.
+    pub(crate) fn is_opaque_rgb8(&self) -> bool {
+        self.mask.is_none()
+            && u8::from_unit(self.alpha) == u8::MAX
+            && self.colors.image.is_opaque
+            && self.colors.image.channels == 4
+            && self.colors.image.samples.depth() == Depth::Eight
+    }
+
+    /// Writes one opaque 8-bit RGB row directly into `out`, starting at `x0`.
+    pub(crate) fn sample_opaque_rgb8_row(&self, y: i32, x0: i32, out: &mut [u8]) {
+        self.colors.row_8(y, x0, 3, out);
+    }
+
     fn fill_in_8(&mut self, y: i32, x0: i32, out: &mut [u8]) {
         let channels = self.colors.image.channels;
         self.colors.row_8(y, x0, channels, out);
@@ -1097,7 +1480,7 @@ mod tests {
         let mut out = Vec::new();
         for y in window.y0..window.y1 {
             let mut buffer = RowBuffer::new(Depth::Eight);
-            buffer.samples.reset(window.width() as usize * 2);
+            buffer.samples.ensure_len(window.width() as usize * 2);
             rows.fill(y, window.x0, window.x1, &mut buffer);
             out.extend(
                 u8::of(&buffer.samples)
@@ -1198,5 +1581,227 @@ mod tests {
             depth: Depth::Eight,
         };
         assert!(loader.mask(&gray(9, 9, &[1, 2]), (9, 9)).is_err());
+    }
+
+    #[test]
+    fn continuous_tone_enlargement_uses_higher_sharp_threshold_than_bilevel() {
+        let continuous = gray(2, 1, &[0, 100]);
+        // 7x enlargement is between SHARP_FROM_BILEVEL (6.0) and SHARP_FROM_CONTINUOUS (10.0),
+        // so 8-bit continuous-tone images stay smooth under Automatic interpolation.
+        let smooth_7x = draw(&continuous, upright(14.0, 1.0), IntRect::new(0, 0, 14, 1));
+        assert!(
+            smooth_7x.iter().any(|&v| v > 0 && v < 100),
+            "expected smooth interpolation at 7x, got {smooth_7x:?}"
+        );
+        // 12x enlargement exceeds SHARP_FROM_CONTINUOUS (10.0) and switches to Nearest.
+        let sharp_12x = draw(&continuous, upright(24.0, 1.0), IntRect::new(0, 0, 24, 1));
+        assert!(
+            sharp_12x.iter().all(|&v| v == 0 || v == 100),
+            "expected nearest interpolation at 12x, got {sharp_12x:?}"
+        );
+
+        // 1-bit bilevel image switches to Nearest at 7x (>= SHARP_FROM_BILEVEL = 6.0).
+        let bilevel_raster = Raster {
+            width: 2,
+            height: 1,
+            components: 1,
+            has_alpha: false,
+            samples: RasterSamples::Eight(vec![0, 255]),
+        };
+        let bilevel = Image::new(
+            (2, 1),
+            1,
+            ImageKind::Color(ColorSpace::device_gray()),
+            Arc::new(Fixed(bilevel_raster)),
+        );
+        let sharp_bilevel_7x = draw(&bilevel, upright(14.0, 1.0), IntRect::new(0, 0, 14, 1));
+        assert!(
+            sharp_bilevel_7x.iter().all(|&v| v == 0 || v == 255),
+            "expected nearest interpolation for 1-bit image at 7x, got {sharp_bilevel_7x:?}"
+        );
+
+        // Explicit Interpolation::Nearest and Interpolation::Smooth override automatic thresholds.
+        let explicit_nearest = continuous
+            .clone()
+            .with_interpolation(Interpolation::Nearest);
+        let nearest_7x = draw(
+            &explicit_nearest,
+            upright(14.0, 1.0),
+            IntRect::new(0, 0, 14, 1),
+        );
+        assert!(nearest_7x.iter().all(|&v| v == 0 || v == 100));
+
+        let explicit_smooth = continuous.with_interpolation(Interpolation::Smooth);
+        let smooth_12x = draw(
+            &explicit_smooth,
+            upright(24.0, 1.0),
+            IntRect::new(0, 0, 24, 1),
+        );
+        assert!(smooth_12x.iter().any(|&v| v > 0 && v < 100));
+    }
+
+    fn ref_nearest_row_8(
+        samples: &[u8],
+        (img_w, img_h, img_ch): (usize, usize, usize),
+        matrix: Affine,
+        (y, x0): (i32, i32),
+        channels: usize,
+        out: &mut [u8],
+    ) {
+        let row_stride = img_w * img_ch;
+        let max_x = img_w - 1;
+        let max_y = img_h - 1;
+        let at_y = (f64::from(y) + 0.5) * matrix.d + matrix.f;
+        let sy = (at_y.floor() as usize).min(max_y);
+        let src_row = &samples[sy * row_stride..(sy + 1) * row_stride];
+        let copy_ch = channels.min(img_ch);
+        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
+            let sx = (((f64::from(x) + 0.5) * matrix.a + matrix.e).floor() as usize).min(max_x);
+            let base = sx * img_ch;
+            pixel[..copy_ch].copy_from_slice(&src_row[base..base + copy_ch]);
+        }
+    }
+
+    fn ref_linear_row_8(
+        samples: &[u8],
+        (img_w, img_h, img_ch): (usize, usize, usize),
+        matrix: Affine,
+        (y, x0): (i32, i32),
+        channels: usize,
+        out: &mut [u8],
+    ) {
+        let row_stride = img_w * img_ch;
+        let max_x = img_w - 1;
+        let max_y = img_h - 1;
+        let at_y = (f64::from(y) + 0.5) * matrix.d + matrix.f;
+        let py = at_y - 0.5;
+        let top = py.floor();
+        let wy = ((((py - top) as f32) * LINEAR_ONE as f32 + 0.5) as u32).min(LINEAR_ONE);
+        let iy = LINEAR_ONE - wy;
+        let y0 = (top as usize).min(max_y);
+        let y1 = ((top + 1.0) as usize).min(max_y);
+        let row0 = &samples[y0 * row_stride..(y0 + 1) * row_stride];
+        let row1 = &samples[y1 * row_stride..(y1 + 1) * row_stride];
+        let copy_ch = channels.min(img_ch);
+        for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
+            let px = (f64::from(x) + 0.5) * matrix.a + matrix.e - 0.5;
+            let left = px.floor();
+            let wx = ((((px - left) as f32) * LINEAR_ONE as f32 + 0.5) as u32).min(LINEAR_ONE);
+            let ix = LINEAR_ONE - wx;
+            let x0_idx = (left as usize).min(max_x) * img_ch;
+            let x1_idx = ((left + 1.0) as usize).min(max_x) * img_ch;
+            let w00 = ix * iy;
+            let w10 = wx * iy;
+            let w01 = ix * wy;
+            let w11 = wx * wy;
+            let p00 = &row0[x0_idx..x0_idx + copy_ch];
+            let p10 = &row0[x1_idx..x1_idx + copy_ch];
+            let p01 = &row1[x0_idx..x0_idx + copy_ch];
+            let p11 = &row1[x1_idx..x1_idx + copy_ch];
+            for (c, sample) in pixel.iter_mut().take(copy_ch).enumerate() {
+                let sum = w00 * u32::from(p00[c])
+                    + w10 * u32::from(p10[c])
+                    + w01 * u32::from(p01[c])
+                    + w11 * u32::from(p11[c]);
+                *sample = ((sum + LINEAR_HALF) >> (2 * LINEAR_SHIFT)) as u8;
+            }
+        }
+    }
+
+    #[test]
+    fn dda_row_8_matches_f64_reference_across_scales_flips_and_offsets() {
+        let (img_w, img_h) = (16_usize, 8_usize);
+        let cases = [
+            // (a, e, d, f, x0, y)
+            (1.0, 0.0, 1.0, 0.0, 0, 2),         // 1:1 copy
+            (0.25, 0.0, 0.5, 0.0, 0, 3),        // dyadic upscale
+            (0.125, 0.375, 0.25, 0.125, -4, 5), // upscale + fractional offset + negative x0
+            (0.3, 0.0, 0.7, 0.25, 0, 1),        // non-dyadic upscale
+            (1.5, 0.25, 1.25, 0.5, 0, 2),       // dyadic downscale + fractional offset
+            (2.3, 0.125, 1.7, 0.375, -2, 1),    // non-dyadic downscale + negative x0
+            (-0.25, 12.5, -0.5, 6.25, -3, 2),   // flipped upscale + clamping
+            (-0.3, 10.125, -0.7, 5.5, 0, 1),    // flipped non-dyadic upscale
+            (-1.75, 20.375, -1.25, 9.0, -2, 2), // flipped downscale + fractional offset
+            (0.0, 3.25, 0.0, 2.75, 0, 0),       // degenerate zero step
+        ];
+        let dummy = gray(1, 1, &[0]);
+
+        for (channels, img_ch) in [(4_usize, 4_usize), (3, 4), (3, 3), (1, 1), (2, 2)] {
+            let mut raw = Vec::with_capacity(img_w * img_h * img_ch);
+            for y in 0..img_h {
+                for x in 0..img_w {
+                    for c in 0..img_ch {
+                        let v = if c + 1 == img_ch && img_ch == 4 {
+                            255_u8
+                        } else {
+                            ((x * 17 + y * 31 + c * 53 + 7) % 256) as u8
+                        };
+                        raw.push(v);
+                    }
+                }
+            }
+            let prepared = Arc::new(Prepared {
+                width: img_w,
+                height: img_h,
+                channels: img_ch,
+                is_opaque: true,
+                samples: Samples::Eight(raw.clone()),
+                _image: dummy.clone(),
+            });
+
+            for filter in [ImageFilter::Nearest, ImageFilter::Linear] {
+                for &(a, e, d, f, x0, y) in &cases {
+                    let matrix = Affine {
+                        a,
+                        b: 0.0,
+                        c: 0.0,
+                        d,
+                        e,
+                        f,
+                    };
+                    let sampler = Sampler {
+                        image: Arc::clone(&prepared),
+                        matrix,
+                        filter,
+                    };
+                    let width = if a == 1.0 && e == 0.0 {
+                        img_w - 2
+                    } else {
+                        40_usize
+                    };
+                    let mut got = vec![0xCC_u8; width * channels];
+                    let mut want = vec![0_u8; width * channels];
+                    sampler.row_8(y, x0, channels, &mut got);
+                    match filter {
+                        ImageFilter::Nearest => {
+                            ref_nearest_row_8(
+                                &raw,
+                                (img_w, img_h, img_ch),
+                                matrix,
+                                (y, x0),
+                                channels,
+                                &mut want,
+                            );
+                        }
+                        ImageFilter::Linear => {
+                            ref_linear_row_8(
+                                &raw,
+                                (img_w, img_h, img_ch),
+                                matrix,
+                                (y, x0),
+                                channels,
+                                &mut want,
+                            );
+                        }
+                        ImageFilter::Cubic => unreachable!(),
+                    }
+                    assert_eq!(
+                        got, want,
+                        "mismatch for filter={filter:?}, ch=({channels},{img_ch}), \
+                         a={a}, e={e}, d={d}, f={f}, x0={x0}, y={y}"
+                    );
+                }
+            }
+        }
     }
 }
