@@ -4,7 +4,7 @@
 //! `rupdf-ocr` implements Phase 12 of `RuPDF` with `#![forbid(unsafe_code)]`, zero C/C++ FFI,
 //! and zero automatic network downloads:
 //!
-//! - **Language & script registry ([`lang`]):** Parses `MuPDF`/Tesseract language strings
+//! - **Language & script registry ([`lang`]):** Parses Tesseract language strings
 //!   (`eng`, `eng+deu`, `chi_sim`, `jpn_vert`, `ara`), ISO 639/BCP 47 codes, and ISO 15924
 //!   script tags.
 //! - **Local model store & `Safetensors` reader ([`model`]):** Verifies `SHA-256` checksums and

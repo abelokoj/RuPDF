@@ -1,4 +1,4 @@
-//! Splitting pages into tiled poster grids (like `mutool poster`).
+//! Splitting pages into tiled poster grids.
 
 use std::collections::HashSet;
 

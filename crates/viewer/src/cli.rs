@@ -1,6 +1,6 @@
 //! Command-line argument parsing and startup configuration (`ViewerConfig`).
 //!
-//! Covers every `mupdf-gl` 1.28.7 and `mupdf-curl` flag plus `RuPDF` superset options
+//! Covers standard local and HTTP(S) viewer flags plus `RuPDF` extended options
 //! (`--dark-mode`, `--ui-scale`, `--keymap`, `--tabs`).
 
 use std::fmt;
@@ -12,10 +12,10 @@ use rupdf_render::AntiAliasing;
 
 use crate::error::ViewerError;
 
-/// Default black-end tint color matching `mupdf-gl` (`#303030`).
+/// Default black-end tint color (`#303030`).
 pub const DEFAULT_BLACK_TINT: ColorRgba8 = ColorRgba8::rgb(0x30, 0x30, 0x30);
 
-/// Default white-end tint color matching `mupdf-gl` (`#FFFFF0`, warm ivory).
+/// Default white-end tint color (`#FFFFF0`, warm ivory).
 pub const DEFAULT_WHITE_TINT: ColorRgba8 = ColorRgba8::rgb(0xFF, 0xFF, 0xF0);
 
 /// Default rendering resolution in DPI.
@@ -321,7 +321,7 @@ impl ViewerConfig {
                     config.initial_zoom = parse_zoom_mode(&value)?;
                 }
                 "-Y" => {
-                    // `-Y <factor>` sets UI scale (`mupdf-gl`); bare `-Y` enables photo-preserving
+                    // `-Y <factor>` sets UI scale; bare `-Y` enables photo-preserving
                     // dark mode (invert luminance).
                     if let Some(next) = items.get(index + 1)
                         && let Ok(factor) = next.parse::<f32>()
@@ -476,7 +476,7 @@ fn parse_non_negative_f32(flag: &str, value: &str) -> Result<f32, ViewerError> {
     Ok(parsed)
 }
 
-/// Parses a `mupdf-gl` `-A <level>` anti-aliasing specification.
+/// Parses an `-A <level>` anti-aliasing specification.
 ///
 /// # Errors
 ///
@@ -544,7 +544,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_mupdf_and_superset_flags() {
+    fn parses_all_standard_and_superset_flags() {
         let cfg = ViewerConfig::parse_args([
             "-p",
             "secret",

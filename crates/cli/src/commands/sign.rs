@@ -523,7 +523,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let input_path = &parsed.positionals()[0];
     let field_args = &parsed.positionals()[1..];
-    // Match `mutool sign`: `-p` (or `--doc-password`) is the PDF document password, and `-P` / `-w`
+    // `-p` (or `--doc-password`) is the PDF document password, and `-P` / `-w`
     // (or `--cert-password`) is the PKCS#12 certificate password.
     let doc_password = parsed
         .value('p')
@@ -893,7 +893,7 @@ fn run_clear(
     json_mode: bool,
     io: &mut RunIo<'_>,
 ) -> CliResult<()> {
-    // Match `mutool sign`: default to `"out.pdf"` when `-o` is omitted so `input_path` is never
+    // Default to `"out.pdf"` when `-o` is omitted so `input_path` is never
     // silently overwritten unless `-o <input_path>` is explicitly given.
     let output_path = parsed.value('o').unwrap_or("out.pdf");
     let targets: Vec<String> = if field_args.is_empty() {
@@ -1113,7 +1113,7 @@ fn run_sign_with_signer(
         }
     }
 
-    // Match `mutool sign`: default output path to `"out.pdf"` when `-o` is omitted!
+    // Default output path to `"out.pdf"` when `-o` is omitted.
     let output_path = parsed.value('o').unwrap_or("out.pdf");
     replace_file(Path::new(output_path), signed.source().as_ref())?;
 

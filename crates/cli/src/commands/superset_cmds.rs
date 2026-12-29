@@ -1,4 +1,4 @@
-//! `RuPDF` superset commands beyond `MuPDF`: `compare` and `validate`.
+//! Extended `RuPDF` document commands: `compare` and `validate`.
 
 use std::fs;
 use std::path::Path;

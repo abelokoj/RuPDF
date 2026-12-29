@@ -112,7 +112,7 @@ pub(crate) fn run_barcode(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
                 .iter()
                 .map(|f| {
                     json!({
-                        "name": f.mutool_name(),
+                        "name": f.cli_name(),
                         "canonical": f.canonical_name(),
                         "is_2d": f.is_two_dimensional(),
                         "default_quiet_zone": f.default_quiet_zone(),
@@ -128,7 +128,7 @@ pub(crate) fn run_barcode(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> 
                 writeln!(
                     io.stdout,
                     "{:<18} {:<24} {}",
-                    f.mutool_name(),
+                    f.cli_name(),
                     f.canonical_name(),
                     if f.is_two_dimensional() { "2D" } else { "1D" }
                 )?;
@@ -328,7 +328,7 @@ fn run_barcode_encode(
         io.write_json(&json!({
             "command": "barcode",
             "mode": "encode",
-            "format": symbol.format().mutool_name(),
+            "format": symbol.format().cli_name(),
             "canonical_format": symbol.format().canonical_name(),
             "payload": symbol.payload_text(),
             "width_modules": symbol.width(),
@@ -450,7 +450,7 @@ fn run_barcode_decode(parsed: &ParsedArgs, json_mode: bool, io: &mut RunIo<'_>) 
             .map(|(page, b)| {
                 json!({
                     "page": page,
-                    "format": b.format.mutool_name(),
+                    "format": b.format.cli_name(),
                     "canonical_format": b.format.canonical_name(),
                     "text": b.text,
                     "orientation_degrees": b.orientation.degrees(),
@@ -479,7 +479,7 @@ fn run_barcode_decode(parsed: &ParsedArgs, json_mode: bool, io: &mut RunIo<'_>) 
             writeln!(
                 io.stdout,
                 "page {page}: {} ({:.0}deg): {}",
-                b.format.mutool_name(),
+                b.format.cli_name(),
                 b.orientation.degrees(),
                 b.text
             )?;

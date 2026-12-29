@@ -462,15 +462,15 @@ pub(crate) enum LineHeight {
     Points(f32),
 }
 
-/// Line leading override from `-mupdf-leading`.
+/// Line leading override from `-rupdf-leading`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) enum Leading {
     /// Standard CSS `line-height` half-leading.
     #[default]
     Auto,
-    /// Exact font ascent + descent with zero extra leading (`-mupdf-leading: exact`).
+    /// Exact font ascent + descent with zero extra leading (`-rupdf-leading: exact`).
     Exact,
-    /// Explicit line height from `-mupdf-leading`.
+    /// Explicit line height from `-rupdf-leading`.
     Height(LineHeight),
 }
 

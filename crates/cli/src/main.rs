@@ -1,4 +1,4 @@
-//! `rupdf` (and `mutool`-compatible) command-line interface binary.
+//! `rupdf` command-line interface binary.
 
 #![forbid(unsafe_code)]
 

@@ -33,7 +33,7 @@ const MERGE_LONG: &[LongFlag] = &[
 
 /// Runs the `merge` command.
 ///
-/// Arguments follow `mutool merge -o out.pdf file1.pdf [pages] file2.pdf [pages] ...`.
+/// Arguments follow `rupdf merge -o out.pdf file1.pdf [pages] file2.pdf [pages] ...`.
 ///
 /// # Errors
 ///

@@ -108,7 +108,7 @@ impl Barcode {
         let dtos: Vec<BarcodeDto> = found
             .into_iter()
             .map(|b| BarcodeDto {
-                format: b.format.mutool_name(),
+                format: b.format.cli_name(),
                 text: b.text,
                 quad: quad_to_array(b.quad),
                 orientation_degrees: b.orientation.degrees(),
@@ -129,7 +129,7 @@ impl Barcode {
         let dtos: Vec<BarcodeDto> = found
             .into_iter()
             .map(|b| BarcodeDto {
-                format: b.format.mutool_name(),
+                format: b.format.cli_name(),
                 text: b.text,
                 quad: quad_to_array(b.quad),
                 orientation_degrees: b.orientation.degrees(),

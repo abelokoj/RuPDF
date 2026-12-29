@@ -647,7 +647,7 @@ impl Viewport {
         self.sync_current_page_from_scroll();
     }
 
-    /// `mupdf-gl`-compatible left pan: pans left if wider than viewport, otherwise jumps to the
+    /// Standard left pan: pans left if wider than viewport, otherwise jumps to the
     /// previous page.
     pub fn pan_left_or_prev_page(&mut self) {
         let (content_w, _) = self.content_extent(self.target_dpi);
@@ -658,7 +658,7 @@ impl Viewport {
         }
     }
 
-    /// `mupdf-gl`-compatible right pan: pans right if wider than viewport, otherwise jumps to the
+    /// Standard right pan: pans right if wider than viewport, otherwise jumps to the
     /// next page.
     pub fn pan_right_or_next_page(&mut self) {
         let (content_w, _) = self.content_extent(self.target_dpi);

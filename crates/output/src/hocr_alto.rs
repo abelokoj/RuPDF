@@ -11,7 +11,7 @@ use rupdf_stext::{Block, BlockContent, Line, Style, TextPage};
 
 use crate::OutputError;
 
-/// Writes a `Poppler`/`Tesseract`-compatible tab-separated word layout table (`E-34`).
+/// Writes a tab-separated word layout table (`E-34`).
 ///
 /// Emits header
 /// `level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext`
@@ -102,7 +102,7 @@ pub fn write_tsv_words(pages: &[TextPage], out: &mut impl Write) -> Result<(), O
     Ok(())
 }
 
-/// Writes `Poppler` `-bbox-layout` compatible `XHTML` (`E-34`) containing `<doc>`, `<page>`,
+/// Writes `-bbox-layout` `XHTML` (`E-34`) containing `<doc>`, `<page>`,
 /// `<flow>`, `<block>`, `<line>`, and `<word xMin yMin xMax yMax>` elements.
 ///
 /// # Errors
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn tsv_words_emits_poppler_compatible_columns() {
+    fn tsv_words_emits_standard_layout_columns() {
         let page = sample_page();
         let mut buf = Vec::new();
         write_tsv_words(&[page], &mut buf).expect("writes tsv");

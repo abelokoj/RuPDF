@@ -239,7 +239,7 @@ pub unsafe extern "C" fn rupdf_barcode_result_format(
             let item = r.items.get(index).ok_or_else(|| {
                 FfiError::invalid_arg(format!("barcode result index {index} out of range"))
             })?;
-            Ok(Some(item.format.mutool_name().to_owned()))
+            Ok(Some(item.format.cli_name().to_owned()))
         })
     }
 }

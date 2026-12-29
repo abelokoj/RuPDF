@@ -1,6 +1,6 @@
 //! Selective OCR analysis: skips already-searchable pages or targets only textless image regions.
 //!
-//! Goes beyond `MuPDF`'s unconditional full-page OCR by inspecting each page's [`DisplayList`]
+//! Avoids unnecessary full-page OCR by inspecting each page's [`DisplayList`]
 //! through [`rupdf_stext::TextPage`] before rasterizing or invoking an OCR engine.
 
 use rupdf_core::{CancelToken, Rect};

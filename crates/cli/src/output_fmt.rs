@@ -29,7 +29,7 @@ pub struct RunIo<'a> {
     pub stdout: &'a mut dyn Write,
     /// Standard error sink.
     pub stderr: &'a mut dyn Write,
-    /// Program name reported in usage and error messages (`"rupdf"` or `"mutool"`).
+    /// Program name reported in usage and error messages (e.g. `"rupdf"` or `"rupdf-raster"`).
     pub program: String,
     /// Global `--json` mode enabled before the subcommand.
     pub global_json: bool,
@@ -80,7 +80,7 @@ pub(crate) struct ParsedColorSpace {
     pub(crate) mono: bool,
 }
 
-/// Parses a `MuPDF`-compatible `-c` colorspace string (`mono`, `gray`, `grayalpha`, `rgb`,
+/// Parses a `-c` colorspace string (`mono`, `gray`, `grayalpha`, `rgb`,
 /// `rgbalpha`, `bgr`, `bgralpha`, `cmyk`, `cmykalpha`, or `icc:<path>`).
 ///
 /// # Errors

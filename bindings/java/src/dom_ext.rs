@@ -702,7 +702,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_barcodeEncodeInfoJson<'local>
             let symbol = encode_bytes(fmt, &raw, &BarcodeEncodeOptions::default())?;
             let unit = scale.max(1) as f32;
             let dto = EncodedInfoDto {
-                format: symbol.format().mutool_name(),
+                format: symbol.format().cli_name(),
                 text: symbol.payload_text().to_owned(),
                 width: (symbol.total_width() as f32) * unit,
                 height: (symbol.total_height() as f32) * unit,
@@ -836,7 +836,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_barcodeDecodeFullJson<'local>
                 .map(|b| {
                     let bounds = rect_to_array(b.quad.bounds());
                     BarcodeFullDto {
-                        format: b.format.mutool_name(),
+                        format: b.format.cli_name(),
                         text: b.text,
                         raw_bytes: b.raw_bytes,
                         eci: b.eci.and_then(|v| i32::try_from(v).ok()).unwrap_or(-1),

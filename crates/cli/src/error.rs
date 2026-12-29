@@ -1,4 +1,4 @@
-//! Error types and stable process exit codes for `rupdf` and `muraster`.
+//! Error types and stable process exit codes for `rupdf` and `rupdf-raster`.
 
 use std::error::Error as StdError;
 use std::process::ExitCode;

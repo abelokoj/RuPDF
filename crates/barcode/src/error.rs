@@ -108,7 +108,7 @@ impl fmt::Display for BarcodeError {
                     f,
                     "{} ({}) barcode format is not supported",
                     format.canonical_name(),
-                    format.mutool_name()
+                    format.cli_name()
                 )
             }
             Self::InvalidInput { format, detail } => {

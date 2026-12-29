@@ -154,7 +154,7 @@ longhands! {
     "font-kerning" Inherited font_kerning = font_kerning;
     "font-feature-settings" Inherited font_features = font_features;
     "line-height" Inherited line_height = line_height;
-    "-mupdf-leading" Inherited leading = mupdf_leading;
+    "-rupdf-leading" Inherited leading = rupdf_leading;
     "letter-spacing" Inherited letter_spacing = spacing;
     "word-spacing" Inherited word_spacing = spacing;
     "text-align" Inherited text_align = TextAlign::parse;
@@ -1352,7 +1352,7 @@ fn font_stretch(tokens: &[Token], units: &Units) -> Option<f32> {
     }
 }
 
-fn mupdf_leading(tokens: &[Token], units: &Units) -> Option<Leading> {
+fn rupdf_leading(tokens: &[Token], units: &Units) -> Option<Leading> {
     if let [Token::Ident(word)] = tokens {
         match word.to_ascii_lowercase().as_str() {
             "auto" => return Some(Leading::Auto),

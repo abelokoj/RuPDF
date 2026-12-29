@@ -1,4 +1,4 @@
-//! `rupdf run`: `MuPDF`-compatible `JavaScript` scripting runtime (`mutool run`).
+//! `rupdf run`: `JavaScript` scripting runtime.
 
 use std::fs;
 use std::io;
@@ -214,7 +214,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            or: {} run [options] -e '<javascript>' [-- scriptArgs...]\n\
            or: {} run -i [options] [script.js]\n\
          \n\
-         Run MuPDF-compatible JavaScript scripts with configurable sandboxing and limits.\n\
+         Run JavaScript scripts with configurable sandboxing and limits.\n\
          \n\
          Options:\n\
            -i / --interactive Start interactive JavaScript REPL (after optional script)\n\

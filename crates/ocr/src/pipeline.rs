@@ -117,7 +117,7 @@ impl OcrOutputFormat {
         )))
     }
 
-    /// Returns the canonical `MuPDF`-compatible format name.
+    /// Returns the canonical OCR output format name.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {

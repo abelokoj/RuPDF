@@ -276,7 +276,7 @@ pub(crate) struct CjkFontDirective {
     pub(crate) serif: bool,
 }
 
-/// Parsed representation of a `mutool create` page content file.
+/// Parsed representation of a `rupdf create` page content file.
 #[derive(Debug, Clone)]
 pub(crate) struct PageScript {
     /// Page media box `[x0, y0, x1, y1]` (default US Letter `[0, 0, 612, 792]`).

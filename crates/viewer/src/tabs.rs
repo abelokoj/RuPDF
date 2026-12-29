@@ -1423,7 +1423,7 @@ impl ViewerApp {
     /// Creates an empty [`ViewerApp`] configured from `config`.
     #[must_use]
     pub fn new(mut config: ViewerConfig) -> Self {
-        let mut keymap = Keymap::mupdf_defaults();
+        let mut keymap = Keymap::standard_defaults();
         let mut startup_status = String::from("Ready");
 
         if let Some(css_path) = &config.user_css_path {
@@ -4045,7 +4045,7 @@ impl ViewerApp {
                         cmds.extend(self.handle_left_canvas_down(vp_pt, click_count));
                     }
                     PointerButton::Right => {
-                        // Right-button drag selects text and copies immediately on release (mupdf-gl).
+                        // Right-button drag selects text and copies immediately on release.
                         if let Some(tab) = self.active_tab_mut()
                             && let Some((page, page_pt)) = tab.viewport.viewport_to_page(vp_pt)
                         {

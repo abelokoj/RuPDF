@@ -2490,7 +2490,7 @@ sign	command	8	done	rupdf_cli::commands::sign::run
 trim	command	8	done	rupdf_cli::commands::protect_cmds::run_trim	
 run	command	11	done	rupdf_cli::commands::run_cmd::run	
 barcode	command	12	done	rupdf_cli::commands::phase12_cmds::run_barcode	
-muraster	program	7	done	rupdf_cli::muraster::run	
+muraster	program	7	done	rupdf_cli::raster::run	
 PDF	input format	5	done	rupdf_core::DocumentFormat::Pdf	
 XPS	input format	9	done	rupdf_core::DocumentFormat::Xps	
 SVG	input format	9	done	rupdf_core::DocumentFormat::Svg	
@@ -2684,23 +2684,23 @@ output.c	cmapdump flag	3	done	rupdf_cli::commands::inspect_cmds::run_cmapdump
 -U	convert flag	10	done	rupdf_cli::commands::convert::run	
 -X	convert flag	10	done	rupdf_cli::commands::convert::run	
 -L	convert flag	7	done	rupdf_cli::commands::convert::run	
--o	muraster flag	7	done	rupdf_cli::muraster::run	
--F	muraster flag	7	done	rupdf_cli::muraster::run	
--r	muraster flag	7	done	rupdf_cli::muraster::run	
--w	muraster flag	7	done	rupdf_cli::muraster::run	
--h	muraster flag	7	done	rupdf_cli::muraster::run	
--c	muraster flag	7	done	rupdf_cli::muraster::run	
--A	muraster flag	7	done	rupdf_cli::muraster::run	
--B	muraster flag	7	done	rupdf_cli::muraster::run	
--T	muraster flag	7	done	rupdf_cli::muraster::run	
--p	muraster flag	7	done	rupdf_cli::muraster::run	
--G	muraster flag	7	done	rupdf_cli::muraster::run	
--I	muraster flag	7	done	rupdf_cli::muraster::run	
--R	muraster flag	7	done	rupdf_cli::muraster::run	
--O	muraster flag	7	done	rupdf_cli::muraster::run	
--P	muraster flag	7	done	rupdf_cli::muraster::run	
--N	muraster flag	7	done	rupdf_cli::muraster::run	
--m	muraster flag	7	done	rupdf_cli::muraster::run	
+-o	muraster flag	7	done	rupdf_cli::raster::run	
+-F	muraster flag	7	done	rupdf_cli::raster::run	
+-r	muraster flag	7	done	rupdf_cli::raster::run	
+-w	muraster flag	7	done	rupdf_cli::raster::run	
+-h	muraster flag	7	done	rupdf_cli::raster::run	
+-c	muraster flag	7	done	rupdf_cli::raster::run	
+-A	muraster flag	7	done	rupdf_cli::raster::run	
+-B	muraster flag	7	done	rupdf_cli::raster::run	
+-T	muraster flag	7	done	rupdf_cli::raster::run	
+-p	muraster flag	7	done	rupdf_cli::raster::run	
+-G	muraster flag	7	done	rupdf_cli::raster::run	
+-I	muraster flag	7	done	rupdf_cli::raster::run	
+-R	muraster flag	7	done	rupdf_cli::raster::run	
+-O	muraster flag	7	done	rupdf_cli::raster::run	
+-P	muraster flag	7	done	rupdf_cli::raster::run	
+-N	muraster flag	7	done	rupdf_cli::raster::run	
+-m	muraster flag	7	done	rupdf_cli::raster::run	
 -p	audit flag	8	done	rupdf_cli::commands::protect_cmds::run_audit	
 -o	audit flag	8	done	rupdf_cli::commands::protect_cmds::run_audit	
 -p	bake flag	8	done	rupdf_cli::commands::protect_cmds::run_bake	

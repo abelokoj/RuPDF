@@ -1,6 +1,6 @@
 [package]
 name = "rupdf-cli"
-description = "MuPDF-compatible and superset command-line tools (rupdf and muraster) with JavaScript scripting"
+description = "Command-line tools (rupdf and rupdf-raster) with JavaScript scripting"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,8 +17,8 @@ name = "rupdf"
 path = "src/main.rs"
 
 [[bin]]
-name = "muraster"
-path = "src/bin/muraster.rs"
+name = "rupdf-raster"
+path = "src/bin/rupdf_raster.rs"
 
 [dependencies]
 rayon = "1.12"

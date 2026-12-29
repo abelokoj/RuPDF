@@ -116,9 +116,9 @@ impl StextOptions {
 
     /// Reads an option string; also returns warnings about unknown options.
     ///
-    /// The names are those of `MuPDF`, plus `reading-order`, which is `auto`, `stream`, `layout`,
-    /// or `tags`. The option `lazy-vectors` is accepted without effect, because vectors never
-    /// split a line here.
+    /// Standard structured-text option names, plus `reading-order`, which is `auto`, `stream`,
+    /// `layout`, or `tags`. The option `lazy-vectors` is accepted without effect, because vectors
+    /// never split a line here.
     ///
     /// # Errors
     ///
@@ -257,7 +257,7 @@ pub struct SearchOptions {
 impl SearchOptions {
     /// Reads an option string; also returns warnings about unknown options.
     ///
-    /// The names are those of `MuPDF`, plus `whole-words`.
+    /// Standard structured-text search option names, plus `whole-words`.
     ///
     /// # Errors
     ///

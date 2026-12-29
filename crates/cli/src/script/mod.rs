@@ -1,4 +1,4 @@
-//! `MuPDF`-compatible `JavaScript` scripting runtime (`rupdf run` / `mutool run`) built on `rupdf-js`.
+//! `RuPDF` `JavaScript` scripting runtime (`rupdf run`) built on `rupdf-js`.
 
 pub(crate) mod archive_ext;
 pub(crate) mod dom;
@@ -103,8 +103,8 @@ impl ScriptHost for CliScriptHost {
     }
 }
 
-/// All class constructors mirrored onto both the global object and the `mupdf` namespace.
-pub(crate) const MUPDF_CLASSES: &[&str] = &[
+/// All class constructors mirrored onto both the global object and the `rupdf` namespace.
+pub(crate) const RUPDF_CLASSES: &[&str] = &[
     "Buffer",
     "Matrix",
     "Rect",
@@ -144,8 +144,8 @@ pub(crate) const MUPDF_CLASSES: &[&str] = &[
     "PDFPKCS7Signer",
 ];
 
-/// Global utility functions mirrored onto the `mupdf` namespace as well as global scope.
-const MUPDF_FUNCTIONS: &[&str] = &[
+/// Global utility functions mirrored onto the `rupdf` namespace as well as global scope.
+const RUPDF_FUNCTIONS: &[&str] = &[
     "validate",
     "enableICC",
     "isICCEnabled",
@@ -163,7 +163,7 @@ const MUPDF_FUNCTIONS: &[&str] = &[
     "gc",
 ];
 
-/// Executes a `MuPDF`-compatible `JavaScript` script on a dedicated 8 MiB stack worker thread.
+/// Executes a `JavaScript` script on a dedicated 8 MiB stack worker thread.
 ///
 /// # Errors
 ///
@@ -650,7 +650,7 @@ fn install_globals_and_namespace(
             Ok(Value::Undefined)
         })?;
 
-        // `repr(value)` helper (matches MuPDF's REPL/run helper)
+        // `repr(value)` REPL/script formatting helper.
         set_fn(scope, &global, "repr", 1, |scope, args| {
             let j = js_value_to_json(scope, arg(args, 0), 0);
             let s = serde_json::to_string_pretty(&j).unwrap_or_else(|_| "null".to_owned());
@@ -684,7 +684,7 @@ fn install_globals_and_namespace(
             Ok(Value::Object(scope.create(JsBuffer::new(bytes))?))
         })?;
 
-        // `write(data, filename)` writes `data` bytes to `filename` (matching `mutool run`).
+        // `write(data, filename)` writes `data` bytes to `filename`.
         let write_state = Rc::clone(&state);
         set_fn(scope, &global, "write", 2, move |scope, args| {
             if args.len() < 2 {
@@ -723,7 +723,7 @@ fn install_globals_and_namespace(
             scope.evaluate(&path, &code)
         })?;
 
-        // `gc()` deterministic hook matching `mutool run`.
+        // `gc()` deterministic garbage-collection hook.
         set_fn(scope, &global, "gc", 0, |_, _| Ok(Value::Undefined))?;
 
         // `enableICC(enabled?)` / `isICCEnabled()`
@@ -859,27 +859,27 @@ fn install_globals_and_namespace(
         scope.set(&console, "error", &log_fn)?;
         scope.set(&global, "console", &Value::Object(console))?;
 
-        // `mupdf` namespace mirroring every registered class & utility function
-        let mupdf_ns = scope.object()?;
-        for &name in MUPDF_CLASSES {
+        // `rupdf` namespace mirroring every registered class & utility function
+        let rupdf_ns = scope.object()?;
+        for &name in RUPDF_CLASSES {
             let val = scope.get(&global, name)?;
             if !val.is_nullish() {
-                scope.set(&mupdf_ns, name, &val)?;
+                scope.set(&rupdf_ns, name, &val)?;
             }
         }
-        for &fn_name in MUPDF_FUNCTIONS {
+        for &fn_name in RUPDF_FUNCTIONS {
             let val = scope.get(&global, fn_name)?;
             if !val.is_nullish() {
-                scope.set(&mupdf_ns, fn_name, &val)?;
+                scope.set(&rupdf_ns, fn_name, &val)?;
             }
         }
-        scope.set(&mupdf_ns, "Version", &Value::String(VERSION.to_owned()))?;
-        scope.set(&mupdf_ns, "version", &Value::String(VERSION.to_owned()))?;
+        scope.set(&rupdf_ns, "Version", &Value::String(VERSION.to_owned()))?;
+        scope.set(&rupdf_ns, "version", &Value::String(VERSION.to_owned()))?;
         if let Value::Object(doc_ctor) = scope.get(&global, "Document")? {
             let open_fn = scope.get(&doc_ctor, "openDocument")?;
-            scope.set(&mupdf_ns, "openDocument", &open_fn)?;
+            scope.set(&rupdf_ns, "openDocument", &open_fn)?;
         }
-        scope.set(&global, "mupdf", &Value::Object(mupdf_ns))?;
+        scope.set(&global, "rupdf", &Value::Object(rupdf_ns))?;
         Ok(())
     })
 }
@@ -1028,7 +1028,7 @@ fn js_encode_barcode(
             scope.set(
                 &pm_obj,
                 "format",
-                &Value::String(symbol.format().mutool_name().to_owned()),
+                &Value::String(symbol.format().cli_name().to_owned()),
             )?;
             scope.set(
                 &pm_obj,
@@ -1191,7 +1191,7 @@ fn js_decode_barcode(
         scope.set(
             &obj,
             "format",
-            &Value::String(item.format.mutool_name().to_owned()),
+            &Value::String(item.format.cli_name().to_owned()),
         )?;
         scope.set(
             &obj,

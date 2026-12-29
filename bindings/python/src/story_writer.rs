@@ -401,7 +401,7 @@ pub(crate) struct PyBarcodeResult {
 impl PyBarcodeResult {
     #[getter]
     fn format(&self) -> &'static str {
-        self.inner.format.mutool_name()
+        self.inner.format.cli_name()
     }
 
     #[getter]

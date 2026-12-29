@@ -1,4 +1,4 @@
-//! `rupdf draw` -- full `MuPDF`-compatible multi-format renderer, text extractor, and OCR runner.
+//! `rupdf draw` -- multi-format renderer, text extractor, and OCR runner.
 
 use std::collections::HashMap;
 use std::fs::{self, File as FsFile};

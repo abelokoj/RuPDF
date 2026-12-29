@@ -24,7 +24,7 @@ pub(crate) enum FormatStyle {
     Compact,
     /// Multi-line indented PDF syntax.
     Pretty,
-    /// Single-line `mutool show -g` grep-friendly syntax.
+    /// Single-line `rupdf show -g` grep-friendly syntax.
     Grep,
 }
 
@@ -161,7 +161,7 @@ fn write_string(out: &mut String, s: &PdfString, ascii: bool) {
     out.push(')');
 }
 
-/// Resolves a `mutool show` path selector such as `trailer`, `trailer/Root/Pages/Kids/0`, or
+/// Resolves a `rupdf show` path selector such as `trailer`, `trailer/Root/Pages/Kids/0`, or
 /// `12/Resources/Font` into its target object (and optional indirect object ID).
 ///
 /// # Errors

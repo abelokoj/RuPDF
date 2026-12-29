@@ -1491,7 +1491,7 @@ mod tests {
     #[test]
     fn webkit_text_stroke_fill_and_leading_apply() {
         let html = "<div style='-webkit-text-fill-color: rgb(200, 10, 20); \
-            -webkit-text-stroke: 2pt rgb(10, 180, 30); -mupdf-leading: 20pt'>\
+            -webkit-text-stroke: 2pt rgb(10, 180, 30); -rupdf-leading: 20pt'>\
             <div>one</div><div>two</div></div>";
         let rendered = book(html, 220.0, 120.0);
         let found = page_text(&rendered, 0);

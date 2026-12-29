@@ -186,7 +186,7 @@ pub fn decode_page(
     Ok(found)
 }
 
-/// Alias for [`decode_page`] matching `fz_decode_barcode_from_display_list`.
+/// Alias for [`decode_page`].
 ///
 /// # Errors
 ///

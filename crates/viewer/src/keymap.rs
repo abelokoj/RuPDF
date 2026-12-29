@@ -256,7 +256,7 @@ struct KeymapFile {
     bindings: Vec<BindingRecord>,
 }
 
-/// Customizable keyboard binding map defaulting to full `mupdf-gl` `F1` parity.
+/// Customizable keyboard binding map defaulting to the standard viewer shortcuts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     bindings: BTreeMap<KeyChord, Action>,
@@ -264,14 +264,14 @@ pub struct Keymap {
 
 impl Default for Keymap {
     fn default() -> Self {
-        Self::mupdf_defaults()
+        Self::standard_defaults()
     }
 }
 
 impl Keymap {
-    /// Builds the complete default keymap matching every shortcut in `parity/viewer.md`.
+    /// Builds the complete default keymap covering all standard viewer shortcuts.
     #[must_use]
-    pub fn mupdf_defaults() -> Self {
+    pub fn standard_defaults() -> Self {
         let mut map = BTreeMap::new();
         let entries: &[(KeyChord, Action)] = &[
             // 2.1 General, File & Dialog Controls
@@ -413,9 +413,9 @@ impl Keymap {
         Self { bindings: map }
     }
 
-    /// Resets all bindings back to [`Self::mupdf_defaults`].
+    /// Resets all bindings back to [`Self::standard_defaults`].
     pub fn reset_defaults(&mut self) {
-        *self = Self::mupdf_defaults();
+        *self = Self::standard_defaults();
     }
 
     /// Looks up the [`Action`] bound to `chord`.
@@ -455,7 +455,7 @@ impl Keymap {
                 bindings: BTreeMap::new(),
             }
         } else {
-            Self::mupdf_defaults()
+            Self::standard_defaults()
         };
         let mut seen_in_file: BTreeMap<KeyChord, Action> = BTreeMap::new();
         let mut conflicts = Vec::new();
@@ -653,8 +653,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_cover_mupdf_gl_shortcuts() {
-        let map = Keymap::mupdf_defaults();
+    fn defaults_cover_standard_viewer_shortcuts() {
+        let map = Keymap::standard_defaults();
         assert_eq!(
             map.lookup(KeyChord::bare(KeyCode::F1)),
             Some(Action::ToggleHelp)
@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn prefix_and_bookmark_chords_work() {
-        let map = Keymap::mupdf_defaults();
+        let map = Keymap::standard_defaults();
         let mut prefix = PrefixState::new();
 
         assert_eq!(
@@ -739,7 +739,7 @@ mod tests {
 
     #[test]
     fn json_roundtrip_and_conflict_detection() {
-        let mut map = Keymap::mupdf_defaults();
+        let mut map = Keymap::standard_defaults();
         map.bind(KeyChord::char('x'), Action::Quit);
         let json = map.to_json().expect("serializes");
         let (loaded, conflicts) = Keymap::from_json(&json).expect("deserializes");

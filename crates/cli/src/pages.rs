@@ -1,8 +1,8 @@
-//! `MuPDF`-compatible page range parser (`1-5,odd,even,N-1,r1,all`).
+//! Page range parser (`1-5,odd,even,N-1,r1,all`).
 
 use crate::error::{CliError, CliResult};
 
-/// Parses one or more `MuPDF`-style page-range specifications into 0-based page indices.
+/// Parses one or more page-range specifications into 0-based page indices.
 ///
 /// Supported syntax (comma-separated terms, 1-based page numbers):
 /// - Single page: `1`, `N` (last page), `r1` (last page), `r2` (second-to-last)
@@ -145,7 +145,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_standard_mupdf_page_ranges() {
+    fn parses_standard_page_ranges() {
         assert_eq!(parse_page_range("1-3", 5).expect("range"), vec![0, 1, 2]);
         assert_eq!(parse_page_range("N-1", 4).expect("rev"), vec![3, 2, 1, 0]);
         assert_eq!(parse_page_range("odd", 5).expect("odd"), vec![0, 2, 4]);

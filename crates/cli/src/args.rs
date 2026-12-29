@@ -1,4 +1,4 @@
-//! Deterministic `MuPDF`-compatible getopt flag parser with long-flag and `--json` support.
+//! Deterministic getopt-style flag parser with long-flag and `--json` support.
 //!
 //! Supports:
 //! - Clustered short boolean flags and counted repeats (`-gggg`, `-KK`, `-zfa`).

@@ -1,6 +1,6 @@
 //! Language specifications, ISO 639/15924 normalization, and script/direction classification.
 //!
-//! Accepts `MuPDF` / Tesseract-style specifications such as `"eng"`, `"eng+deu"`, `"chi_sim"`,
+//! Accepts Tesseract-style specifications such as `"eng"`, `"eng+deu"`, `"chi_sim"`,
 //! `"jpn_vert"`, or `"ara"`, as well as ISO 639-1 (`"en"`, `"zh"`), BCP 47 (`"zh-Hans"`,
 //! `"en-US"`), and ISO 15924 script tags (`"Latn"`, `"Arab"`, `"Hans"`).
 
@@ -191,7 +191,7 @@ impl WritingDirection {
 /// Metadata for a single recognized language or script entry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LanguageCode {
-    /// Canonical Tesseract / `MuPDF`-style code (e.g. `"eng"`, `"chi_sim"`, `"jpn_vert"`).
+    /// Canonical Tesseract-style code (e.g. `"eng"`, `"chi_sim"`, `"jpn_vert"`).
     canonical: String,
     /// Normalized BCP 47 tag (e.g. `"en"`, `"zh-Hans"`, `"ja"`).
     bcp47: String,
@@ -324,7 +324,7 @@ impl LanguageCode {
         Err(OcrError::InvalidLanguage(raw.to_owned()))
     }
 
-    /// Returns the canonical Tesseract / `MuPDF` code (such as `"eng"` or `"chi_sim"`).
+    /// Returns the canonical Tesseract language code (such as `"eng"` or `"chi_sim"`).
     #[must_use]
     pub fn canonical(&self) -> &str {
         &self.canonical
@@ -389,7 +389,7 @@ impl LanguageSpec {
         }
     }
 
-    /// Parses a `MuPDF` / Tesseract language specification such as `"eng"`, `"eng+deu"`, or
+    /// Parses a Tesseract language specification such as `"eng"`, `"eng+deu"`, or
     /// `"chi_sim+eng"`.
     ///
     /// Also accepts comma-separated lists (`"en,fr"`). Duplicate entries are removed while
@@ -1090,7 +1090,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_mupdf_and_bcp47_language_specs() {
+    fn parses_tesseract_and_bcp47_language_specs() {
         let spec = LanguageSpec::parse("eng+deu+eng").expect("valid multi-lang");
         assert_eq!(spec.canonical_string(), "eng+deu");
         assert_eq!(spec.primary().bcp47(), "en");

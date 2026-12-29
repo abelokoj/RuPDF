@@ -1,4 +1,4 @@
-//! Phase 7 dedicated streaming/banded printer rasterizer CLI (`muraster`).
+//! Dedicated streaming/banded printer rasterizer CLI (`rupdf-raster`).
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
@@ -26,8 +26,8 @@ use crate::output_fmt::{
 };
 use crate::pages::parse_page_ranges;
 
-const MURASTER_SHORT: &str = "p:o:F:r:w:h:fc:A:B:M:R:T:LG:PO:s:qviW:H:S:U:X";
-const MURASTER_LONG: &[LongFlag] = &[
+const RASTER_SHORT: &str = "p:o:F:r:w:h:fc:A:B:M:R:T:LG:PO:s:qviW:H:S:U:X";
+const RASTER_LONG: &[LongFlag] = &[
     LongFlag::value("overprint"),
     LongFlag::switch("version"),
     LongFlag::value("output"),
@@ -277,7 +277,10 @@ struct StdoutStage(Arc<Mutex<Vec<u8>>>);
 
 impl StdoutStage {
     fn drain_to(&self, out: &mut dyn Write) -> io::Result<()> {
-        let mut guard = self.0.lock().expect("muraster stdout stage lock poisoned");
+        let mut guard = self
+            .0
+            .lock()
+            .expect("rupdf-raster stdout stage lock poisoned");
         if !guard.is_empty() {
             out.write_all(&guard)?;
             guard.clear();
@@ -291,7 +294,10 @@ impl StdoutStage {
 
 impl Write for StdoutStage {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut guard = self.0.lock().expect("muraster stdout stage lock poisoned");
+        let mut guard = self
+            .0
+            .lock()
+            .expect("rupdf-raster stdout stage lock poisoned");
         guard.extend_from_slice(buf);
         Ok(buf.len())
     }
@@ -316,7 +322,10 @@ impl<W: Write> Write for CountingHashWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.inner.write(buf)?;
         if n > 0 {
-            let mut m = self.metrics.lock().expect("muraster metrics lock poisoned");
+            let mut m = self
+                .metrics
+                .lock()
+                .expect("rupdf-raster metrics lock poisoned");
             m.bytes_written = m.bytes_written.saturating_add(n);
             if let Some(ref mut h) = m.hasher {
                 h.update(&buf[..n]);
@@ -386,15 +395,15 @@ impl ImageSource for GammaBandSource {
     }
 }
 
-/// Runs the `muraster` printer rasterizer CLI.
+/// Runs the `rupdf-raster` printer rasterizer CLI.
 pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     if args.is_empty() {
         write_help(io)?;
         return Ok(EXIT_OK);
     }
     let spec = FlagSpec {
-        short: MURASTER_SHORT,
-        long: MURASTER_LONG,
+        short: RASTER_SHORT,
+        long: RASTER_LONG,
         stop_at_first_positional: false,
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
@@ -407,14 +416,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     if parsed.has('v') || parsed.has_long("version") {
         writeln!(
             io.stdout,
-            "muraster version {} (RuPDF)",
+            "rupdf-raster version {} (RuPDF)",
             crate::commands::VERSION
         )?;
         return Ok(EXIT_OK);
     }
     if parsed.positionals().is_empty() {
         return Err(CliError::usage(
-            "muraster requires an input file (pass --help for usage)",
+            "rupdf-raster requires an input file (pass --help for usage)",
         ));
     }
 
@@ -534,7 +543,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     }
     let mut aa_level_for_gamma = AntiAliasing::Full;
     if let Some(aa) = parsed.value('A') {
-        let (graphics_aa, text_aa) = parse_muraster_aa(aa)?;
+        let (graphics_aa, text_aa) = parse_raster_aa(aa)?;
         if graphics_aa == "aa0" {
             aa_level_for_gamma = AntiAliasing::Off;
         }
@@ -822,7 +831,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let (mut written_bytes, mut digest_hex) = {
-        let mut m = metrics.lock().expect("muraster metrics lock poisoned");
+        let mut m = metrics.lock().expect("rupdf-raster metrics lock poisoned");
         let bytes = Some(m.bytes_written);
         let digest = m.hasher.take().map(|h| hex_lower(&h.finalize()));
         (bytes, digest)
@@ -853,7 +862,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     if want_time && !quiet {
         writeln!(
             io.stderr,
-            "muraster: {} page(s) in {:.2} ms ({:.2} ms/page)",
+            "rupdf-raster: {} page(s) in {:.2} ms ({:.2} ms/page)",
             pages_rendered,
             elapsed_ms,
             elapsed_ms / (pages_rendered.max(1) as f64)
@@ -862,7 +871,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     if want_mem && !quiet {
         writeln!(
             io.stderr,
-            "muraster memory: bpp={} band_rows={} peak_band_bytes={} bands={} output_bytes={}",
+            "rupdf-raster memory: bpp={} band_rows={} peak_band_bytes={} bands={} output_bytes={}",
             bytes_per_pixel,
             band_height.unwrap_or(0),
             peak_band_bytes,
@@ -878,7 +887,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
 
     if json_mode {
         let report: Value = json!({
-            "command": "muraster",
+            "command": "rupdf-raster",
             "input": input,
             "output": output_path,
             "format": format.name(),
@@ -1369,7 +1378,7 @@ fn wrap_display_list_with_gamma_bands(
 }
 
 /// Parses a `-A <bits>` or `-A <graphics>/<text>` flag into writer `aa0..aa8` tokens.
-pub(crate) fn parse_muraster_aa(raw: &str) -> CliResult<(String, Option<String>)> {
+pub(crate) fn parse_raster_aa(raw: &str) -> CliResult<(String, Option<String>)> {
     let parse_component = |part: &str| -> CliResult<String> {
         let token = part.trim().to_ascii_lowercase();
         match token.as_str() {
@@ -1422,7 +1431,7 @@ fn parse_printer_format(raw: &str) -> CliResult<OutputFormat> {
         "tif" | "tiff" => OutputFormat::Tiff,
         "jpg" | "jpeg" => OutputFormat::Jpeg,
         _ => OutputFormat::from_name(&lower)
-            .map_err(|_| CliError::usage(format!("unknown muraster format {raw:?}")))?,
+            .map_err(|_| CliError::usage(format!("unknown rupdf-raster format {raw:?}")))?,
     };
     Ok(fmt)
 }
@@ -1493,23 +1502,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn muraster_aa_maps_bits_and_split_graphics_text() {
-        assert_eq!(parse_muraster_aa("8").expect("8"), ("aa8".to_owned(), None));
-        assert_eq!(parse_muraster_aa("0").expect("0"), ("aa0".to_owned(), None));
+    fn raster_aa_maps_bits_and_split_graphics_text() {
+        assert_eq!(parse_raster_aa("8").expect("8"), ("aa8".to_owned(), None));
+        assert_eq!(parse_raster_aa("0").expect("0"), ("aa0".to_owned(), None));
         assert_eq!(
-            parse_muraster_aa("12").expect("clamped"),
+            parse_raster_aa("12").expect("clamped"),
             ("aa8".to_owned(), None)
         );
         assert_eq!(
-            parse_muraster_aa("4/8").expect("4/8"),
+            parse_raster_aa("4/8").expect("4/8"),
             ("aa4".to_owned(), Some("aa8".to_owned()))
         );
         assert_eq!(
-            parse_muraster_aa("0/6").expect("0/6"),
+            parse_raster_aa("0/6").expect("0/6"),
             ("aa0".to_owned(), Some("aa6".to_owned()))
         );
-        assert!(parse_muraster_aa("invalid").is_err());
-        assert!(parse_muraster_aa("4/8/2").is_err());
+        assert!(parse_raster_aa("invalid").is_err());
+        assert!(parse_raster_aa("4/8/2").is_err());
     }
 
     #[test]

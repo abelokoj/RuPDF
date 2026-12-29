@@ -360,7 +360,7 @@ fn register_multi_archive(
         .method("mount", 2, move |this, scope, args| {
             let a0 = arg(args, 0);
             let a1 = arg(args, 1);
-            // Support both `mount(archive, prefix?)` (MuPDF JS order) and `mount(prefix, archive)`.
+            // Support both `mount(archive, prefix?)` and `mount(prefix, archive)`.
             let second_is_archive_obj = matches!(a1, Value::Object(obj) if {
                 scope.host_value::<JsArchive>(obj).is_some()
                     || scope.host_value::<JsTreeArchive>(obj).is_some()

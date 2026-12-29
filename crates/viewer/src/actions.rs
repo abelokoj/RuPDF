@@ -75,8 +75,8 @@ impl PanelKind {
     ];
 }
 
-/// Complete set of bindable viewer commands covering all `mupdf-gl` `F1` shortcuts and `RuPDF`
-/// superset capabilities.
+/// Complete set of bindable viewer commands covering all standard `F1` shortcuts and `RuPDF`
+/// extended capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {

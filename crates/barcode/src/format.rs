@@ -103,7 +103,7 @@ impl BarcodeFormat {
         true
     }
 
-    /// Parses a barcode format name, accepting all `mutool barcode` names and standard aliases.
+    /// Parses a barcode format name, accepting all canonical CLI names and standard aliases.
     ///
     /// Matching is case-insensitive and ignores ASCII spaces, hyphens, and underscores.
     #[must_use]
@@ -151,9 +151,9 @@ impl BarcodeFormat {
         }
     }
 
-    /// Returns the canonical `mutool barcode` lowercase format identifier.
+    /// Returns the canonical lowercase CLI format identifier.
     #[must_use]
-    pub const fn mutool_name(self) -> &'static str {
+    pub const fn cli_name(self) -> &'static str {
         match self {
             Self::Codabar => "codabar",
             Self::Code39 => "code39",
@@ -266,7 +266,7 @@ impl BarcodeFormat {
 
 impl fmt::Display for BarcodeFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.mutool_name())
+        f.write_str(self.cli_name())
     }
 }
 
@@ -286,11 +286,11 @@ mod tests {
     fn all_formats_round_trip_names() {
         assert_eq!(BarcodeFormat::ALL.len(), 21);
         for format in BarcodeFormat::ALL {
-            let name = format.mutool_name();
+            let name = format.cli_name();
             assert_eq!(
                 BarcodeFormat::from_name(name),
                 Some(format),
-                "mutool name {name}"
+                "CLI name {name}"
             );
             assert_eq!(
                 BarcodeFormat::from_name(format.canonical_name()),

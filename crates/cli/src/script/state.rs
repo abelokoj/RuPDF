@@ -25,7 +25,7 @@ use crate::script::pdf::JsPdfObject;
 /// Host filesystem permission policy for `rupdf run`.
 #[derive(Debug, Clone, Default)]
 pub enum FileAccess {
-    /// Full access to local files (default `mutool run` compatibility).
+    /// Full access to local files (default `rupdf run` behavior).
     #[default]
     Unrestricted,
     /// Only allow reads and writes inside these canonicalized directories.
@@ -427,7 +427,7 @@ pub(crate) fn val_to_matrix(scope: &mut Scope<'_>, v: &Value) -> Result<Matrix, 
     }
 }
 
-/// Converts [`Matrix`] to a JS `[a, b, c, d, e, f]` array (`MuPDF` standard representation).
+/// Converts [`Matrix`] to a JS `[a, b, c, d, e, f]` array.
 #[must_use]
 pub(crate) fn matrix_to_js_array(m: Matrix) -> Value {
     Value::Array(vec![
@@ -860,7 +860,7 @@ pub(crate) fn aa_from_level(level: i32) -> Result<AntiAliasing, ScriptError> {
     }
 }
 
-/// Maps [`AntiAliasing`] back to its numeric `MuPDF` level (`0..=10`).
+/// Maps [`AntiAliasing`] back to its numeric level (`0..=10`).
 #[must_use]
 pub(crate) const fn aa_to_level(aa: AntiAliasing) -> i32 {
     match aa {

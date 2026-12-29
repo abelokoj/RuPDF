@@ -178,7 +178,7 @@ impl OcrOptions {
         })
     }
 
-    /// Parses a `MuPDF`-compatible OCR option string (comma-separated, query string, or JSON).
+    /// Parses an OCR option string (comma-separated, query string, or JSON).
     ///
     /// Supported keys: `engine` (or `ocr-engine`: `auto`, `ocrs`, `neural`, `template`),
     /// `language` (or `ocr-language`), `dpi` (or `resolution`), `deskew`, `orientation`,
@@ -1678,7 +1678,7 @@ mod tests {
     };
 
     #[test]
-    fn options_parse_mupdf_style_strings() {
+    fn options_parse_option_strings() {
         let (opts, warns) = OcrOptions::parse(
             "engine=ocrs,language=eng+deu,dpi=200,deskew=no,orientation=no,binarize=sauvola,ctc-beam=4,\
              min-confidence=0.25,scope=textless-regions,ignore-invisible=yes,min-existing-chars=8",

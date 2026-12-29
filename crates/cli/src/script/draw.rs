@@ -3166,7 +3166,7 @@ fn build_begin_tile(scope: &mut Scope<'_>, args: &[Value]) -> Result<Event, Scri
     })))
 }
 
-/// Parses `MuPDF`-style `toStructuredText(options)` comma string into [`StextOptions`].
+/// Parses a `toStructuredText(options)` comma-separated string into [`StextOptions`].
 pub(crate) fn parse_stext_options(
     scope: &mut Scope<'_>,
     v: &Value,

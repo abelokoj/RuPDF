@@ -1,22 +1,22 @@
-//! `MuPDF`-compatible and superset command-line tools (`rupdf` and `muraster`) plus the
-//! `mutool run` `JavaScript` scripting host.
+//! `RuPDF` command-line tools (`rupdf` and `rupdf-raster`) plus the
+//! `rupdf run` `JavaScript` scripting host.
 //!
-//! All 20 `MuPDF` `mutool` subcommands (`draw`, `convert`, `clean`, `extract`, `info`, `pages`,
+//! Core document subcommands (`draw`, `convert`, `clean`, `extract`, `info`, `pages`,
 //! `poster`, `show`, `create`, `merge`, `sign`, `audit`, `bake`, `recolor`, `trim`, `trace`,
-//! `grep`, `cmapdump`, `barcode`, `run`) and 5 `RuPDF` superset subcommands (`compare`,
-//! `validate`, `ocr`, `form`, `attach`) are exposed through [`run_cli`] and [`run_cli_with_io`],
-//! while the streaming/banded printer rasterizer is exposed through [`run_muraster`] and
-//! [`run_muraster_with_io`].
+//! `grep`, `cmapdump`, `barcode`, `run`) and extended subcommands (`compare`,
+//! `validate`, `ocr`, `form`, `attach`, and more) are exposed through [`run_cli`] and
+//! [`run_cli_with_io`], while the streaming/banded printer rasterizer is exposed through
+//! [`run_raster`] and [`run_raster_with_io`].
 
 #![forbid(unsafe_code)]
 
 mod args;
 mod commands;
 mod error;
-mod muraster;
 mod output_fmt;
 mod pages;
 mod pdf_fmt;
+mod raster;
 pub mod script;
 
 use std::env;
@@ -27,10 +27,7 @@ use std::process::ExitCode;
 pub use error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
 pub use output_fmt::RunIo;
 
-/// Process entry point for the `rupdf` (or `mutool`) binary.
-///
-/// Recognizes `argv[0]` ending in `mutool` (or `mutool.exe`) seamlessly so symlinking or renaming
-/// the executable works identically to `MuPDF`'s `mutool`.
+/// Process entry point for the `rupdf` binary.
 pub fn run_process() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
     let program = detect_program_name(raw_args.first().map(String::as_str));
@@ -43,14 +40,14 @@ pub fn run_process() -> ExitCode {
     ExitCode::from(run_cli_with_io(tail, &mut io_streams))
 }
 
-/// Process entry point for the `muraster` printer rasterizer binary.
-pub fn run_muraster_process() -> ExitCode {
+/// Process entry point for the `rupdf-raster` printer rasterizer binary.
+pub fn run_raster_process() -> ExitCode {
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut io_streams = RunIo::new(&mut stdout, &mut stderr, "muraster");
+    let mut io_streams = RunIo::new(&mut stdout, &mut stderr, "rupdf-raster");
 
-    ExitCode::from(run_muraster_with_io(&raw_args, &mut io_streams))
+    ExitCode::from(run_raster_with_io(&raw_args, &mut io_streams))
 }
 
 /// Runs the `rupdf` CLI with explicit arguments and returns the exit code (`0..=255`).
@@ -127,18 +124,18 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
     }
 }
 
-/// Runs the `muraster` CLI with explicit arguments and returns the exit code (`0..=255`).
+/// Runs the `rupdf-raster` CLI with explicit arguments and returns the exit code (`0..=255`).
 #[must_use]
-pub fn run_muraster(args: &[String]) -> u8 {
+pub fn run_raster(args: &[String]) -> u8 {
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut io_streams = RunIo::new(&mut stdout, &mut stderr, "muraster");
-    run_muraster_with_io(args, &mut io_streams)
+    let mut io_streams = RunIo::new(&mut stdout, &mut stderr, "rupdf-raster");
+    run_raster_with_io(args, &mut io_streams)
 }
 
-/// Runs the `muraster` CLI against caller-provided stdout/stderr streams and returns the exit code.
-pub fn run_muraster_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
-    match muraster::run(args, io) {
+/// Runs the `rupdf-raster` CLI against caller-provided stdout/stderr streams and returns the exit code.
+pub fn run_raster_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
+    match raster::run(args, io) {
         Ok(code) => code,
         Err(err) => {
             let _ = writeln!(io.stderr, "error: {err}");
@@ -147,22 +144,9 @@ pub fn run_muraster_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
     }
 }
 
-/// Normalizes `argv[0]` so invocations as `mutool` or `mutool.exe` present themselves as `mutool`.
-fn detect_program_name(argv0: Option<&str>) -> String {
-    let Some(raw) = argv0 else {
-        return "rupdf".to_owned();
-    };
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let stem = match base.rfind('.') {
-        Some(dot) if dot > 0 => &base[..dot],
-        _ => base,
-    };
-    if stem.eq_ignore_ascii_case("mutool") {
-        "mutool".to_owned()
-    } else {
-        "rupdf".to_owned()
-    }
+/// Normalizes `argv[0]` to the canonical `rupdf` program name.
+fn detect_program_name(_argv0: Option<&str>) -> String {
+    "rupdf".to_owned()
 }
 
 #[cfg(test)]
@@ -221,13 +205,13 @@ mod tests {
         )
     }
 
-    fn exec_muraster(args: &[&str]) -> (u8, String, String) {
+    fn exec_raster(args: &[&str]) -> (u8, String, String) {
         let owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
         let mut out = Vec::new();
         let mut err = Vec::new();
         let code = {
-            let mut io = RunIo::new(&mut out, &mut err, "muraster");
-            run_muraster_with_io(&owned, &mut io)
+            let mut io = RunIo::new(&mut out, &mut err, "rupdf-raster");
+            run_raster_with_io(&owned, &mut io)
         };
         (
             code,
@@ -237,16 +221,15 @@ mod tests {
     }
 
     #[test]
-    fn argv0_recognizes_mutool_alias() {
-        assert_eq!(detect_program_name(Some("/usr/local/bin/mutool")), "mutool");
-        assert_eq!(detect_program_name(Some(r"C:\tools\mutool.exe")), "mutool");
-        assert_eq!(
-            detect_program_name(Some(r"C:\Program Files\Tools\MUTOOL.EXE")),
-            "mutool"
-        );
-        assert_eq!(detect_program_name(Some(r"..\bin\mutool")), "mutool");
-        assert_eq!(detect_program_name(Some("rupdf.exe")), "rupdf");
+    fn argv0_normalizes_paths_to_rupdf() {
+        assert_eq!(detect_program_name(Some("/usr/local/bin/rupdf")), "rupdf");
         assert_eq!(detect_program_name(Some(r"C:\tools\rupdf.exe")), "rupdf");
+        assert_eq!(
+            detect_program_name(Some(r"C:\Program Files\Tools\RUPDF.EXE")),
+            "rupdf"
+        );
+        assert_eq!(detect_program_name(Some(r"..\bin\rupdf")), "rupdf");
+        assert_eq!(detect_program_name(Some("rupdf.exe")), "rupdf");
         assert_eq!(detect_program_name(None), "rupdf");
     }
 
@@ -380,14 +363,14 @@ mod tests {
         let (code, _, _) = exec(&["validate", "--pdfa", "2u", "--json", &pdf_a]);
         assert_eq!(code, EXIT_CHECK_FAILED);
 
-        // 12. muraster banded PWG output
+        // 12. rupdf-raster banded PWG output
         let pwg_out = tmp.file("out.pwg");
-        let (code, out, err) = exec_muraster(&[
+        let (code, out, err) = exec_raster(&[
             "-r", "72", "-B", "64", "-F", "pwg", "-s", "5", "--json", "-o", &pwg_out, &pdf_a,
         ]);
-        assert_eq!(code, EXIT_OK, "muraster stderr: {err}");
-        let j: Value = serde_json::from_str(&out).expect("muraster json");
-        assert_eq!(j["command"], "muraster");
+        assert_eq!(code, EXIT_OK, "rupdf-raster stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("rupdf-raster json");
+        assert_eq!(j["command"], "rupdf-raster");
         assert_eq!(j["pages_rendered"], 1);
         assert!(fs::metadata(&pwg_out).expect("pwg exists").len() > 0);
     }
@@ -791,8 +774,8 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
     }
 
     #[test]
-    fn muraster_accepts_aa_single_and_split_levels() {
-        let tmp = TempDir::new("muraster_aa");
+    fn raster_accepts_aa_single_and_split_levels() {
+        let tmp = TempDir::new("raster_aa");
         let markup = tmp.file("page.txt");
         let pdf = tmp.file("in.pdf");
         let pwg_a8 = tmp.file("a8.pwg");
@@ -810,13 +793,13 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert_eq!(code, EXIT_OK, "create stderr: {err}");
 
         let (code, _, err) =
-            exec_muraster(&["-r", "72", "-A", "8", "-F", "pwg", "-o", &pwg_a8, &pdf]);
-        assert_eq!(code, EXIT_OK, "muraster -A 8 stderr: {err}");
+            exec_raster(&["-r", "72", "-A", "8", "-F", "pwg", "-o", &pwg_a8, &pdf]);
+        assert_eq!(code, EXIT_OK, "rupdf-raster -A 8 stderr: {err}");
         assert!(fs::metadata(&pwg_a8).expect("pwg_a8").len() > 0);
 
         let (code, _, err) =
-            exec_muraster(&["-r", "72", "-A", "4/8", "-F", "pwg", "-o", &pwg_split, &pdf]);
-        assert_eq!(code, EXIT_OK, "muraster -A 4/8 stderr: {err}");
+            exec_raster(&["-r", "72", "-A", "4/8", "-F", "pwg", "-o", &pwg_split, &pdf]);
+        assert_eq!(code, EXIT_OK, "rupdf-raster -A 4/8 stderr: {err}");
         assert!(fs::metadata(&pwg_split).expect("pwg_split").len() > 0);
     }
 
@@ -1322,13 +1305,13 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert!(fs::metadata(tmp.file("band-01.png")).is_ok());
         assert!(fs::metadata(tmp.file("band-02.png")).is_ok());
 
-        // 3. Clockwise 90-degree rotation parity across `draw`, `draw -B`, `convert`, and `muraster`:
+        // 3. Clockwise 90-degree rotation parity across `draw`, `draw -B`, `convert`, and `rupdf-raster`:
         // rotating a 40x20 page with a black left half 90 degrees clockwise yields a 20x40 image
         // whose top half is black (0) and bottom half is white (255).
         let rot_draw = tmp.file("rot_draw.png");
         let rot_band = tmp.file("rot_band.png");
         let rot_conv = tmp.file("rot_conv.png");
-        let rot_mur = tmp.file("rot_mur.png");
+        let rot_raster = tmp.file("rot_raster.png");
 
         let (code, _, err) = exec(&[
             "draw", "-r", "72", "-R", "90", "-c", "gray", "-o", &rot_draw, &pdf, "1",
@@ -1351,16 +1334,27 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         ]);
         assert_eq!(code, EXIT_OK, "convert rotate=90 stderr: {err}");
 
-        let (code, _, err) = exec_muraster(&[
-            "-r", "72", "-R", "90", "-c", "gray", "-F", "png", "-o", &rot_mur, &pdf, "1",
+        let (code, _, err) = exec_raster(&[
+            "-r",
+            "72",
+            "-R",
+            "90",
+            "-c",
+            "gray",
+            "-F",
+            "png",
+            "-o",
+            &rot_raster,
+            &pdf,
+            "1",
         ]);
-        assert_eq!(code, EXIT_OK, "muraster -R 90 stderr: {err}");
+        assert_eq!(code, EXIT_OK, "rupdf-raster -R 90 stderr: {err}");
 
         for (label, path) in [
             ("draw", &rot_draw),
             ("draw -B", &rot_band),
             ("convert", &rot_conv),
-            ("muraster", &rot_mur),
+            ("rupdf-raster", &rot_raster),
         ] {
             let decoded = decode_image(&fs::read(path).expect("read"), &DecodeOptions::default())
                 .expect("decode");
@@ -1434,7 +1428,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "code128",
             "-o",
             &bc_png,
-            "MUTOOL-128",
+            "RUPDF-128",
         ]);
         assert_eq!(code, EXIT_OK, "barcode -c -q -t stderr: {err}");
         assert!(fs::read(&bc_png).expect("bc png").starts_with(b"\x89PNG"));
@@ -1631,7 +1625,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
     }
 
     #[test]
-    fn js_runtime_exposes_550_plus_functions_and_mirrors_mupdf_namespace() {
+    fn js_runtime_exposes_550_plus_functions_and_mirrors_rupdf_namespace() {
         let script = r#"
             var classes = [
                 "Buffer", "Matrix", "Rect", "Quad", "ColorSpace", "DefaultColorSpaces",
@@ -1647,7 +1641,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             for (var i = 0; i < classes.length; i++) {
                 var name = classes[i];
                 var ctor = globalThis[name];
-                if (typeof ctor !== "function" || mupdf[name] !== ctor) {
+                if (typeof ctor !== "function" || rupdf[name] !== ctor) {
                     missingNamespace.push(name);
                     continue;
                 }
@@ -1700,7 +1694,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         let count = outcome.last_value.as_i64().expect("numeric function count");
         assert!(
             count >= 550,
-            "expected >= 550 MuPDF-compatible JS functions, got {count} ({})",
+            "expected >= 550 RuPDF JS functions, got {count} ({})",
             outcome.stdout
         );
     }
@@ -2020,7 +2014,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
     }
 
     #[test]
-    fn cli_draw_options_aa_pbm_diagnostics_muraster_grep_index_and_wrt15() {
+    fn cli_draw_options_aa_pbm_diagnostics_raster_grep_index_and_wrt15() {
         use rupdf_pdf::interactive::{Appearances, FieldKind, FieldValue, FormEdit, WritePolicy};
         use rupdf_pdf::syntax::write::{WriteOptions, save};
         use rupdf_pdf::syntax::{Dict, Edit, File, Object, Stream};
@@ -2160,8 +2154,8 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
                 .contains("width=\"240pt\"")
         );
 
-        // 5. Unknown-option diagnostics emitted to stderr across `draw`, `convert`, and `muraster` (`OUT-10`),
-        //    plus `muraster -G 1.8 --overprint 0 -P` forwarding (`OUT-11`).
+        // 5. Unknown-option diagnostics emitted to stderr across `draw`, `convert`, and `rupdf-raster` (`OUT-10`),
+        //    plus `rupdf-raster -G 1.8 --overprint 0 -P` forwarding (`OUT-11`).
         let typo_jpg = tmp.file("typo.jpg");
         let (code, _, draw_warn) = exec(&["draw", "-O", "qualty=50", "-o", &typo_jpg, &pdf, "1"]);
         assert_eq!(code, EXIT_OK, "draw typo stderr: {draw_warn}");
@@ -2188,8 +2182,8 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "expected typo suggestion on convert stderr, got: {conv_warn:?}"
         );
 
-        let mur_out = tmp.file("mur.pwg");
-        let (code, _, mur_clean_err) = exec_muraster(&[
+        let raster_out = tmp.file("raster.pwg");
+        let (code, _, raster_clean_err) = exec_raster(&[
             "-r",
             "72",
             "-G",
@@ -2200,20 +2194,20 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "-F",
             "pwg",
             "-o",
-            &mur_out,
+            &raster_out,
             &pdf,
         ]);
         assert_eq!(
             code, EXIT_OK,
-            "muraster -G --overprint -P stderr: {mur_clean_err}"
+            "rupdf-raster -G --overprint -P stderr: {raster_clean_err}"
         );
         assert!(
-            !mur_clean_err.contains("unknown option"),
-            "muraster flags must not emit unknown option warnings: {mur_clean_err:?}"
+            !raster_clean_err.contains("unknown option"),
+            "rupdf-raster flags must not emit unknown option warnings: {raster_clean_err:?}"
         );
 
-        let mur_typo = tmp.file("mur_typo.jpg");
-        let (code, _, mur_warn) = exec_muraster(&[
+        let raster_typo = tmp.file("raster_typo.jpg");
+        let (code, _, raster_warn) = exec_raster(&[
             "-r",
             "72",
             "-F",
@@ -2221,14 +2215,14 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "-O",
             "qualty=60",
             "-o",
-            &mur_typo,
+            &raster_typo,
             &pdf,
             "1",
         ]);
-        assert_eq!(code, EXIT_OK, "muraster typo stderr: {mur_warn}");
+        assert_eq!(code, EXIT_OK, "rupdf-raster typo stderr: {raster_warn}");
         assert!(
-            mur_warn.contains("warning:") && mur_warn.contains("quality"),
-            "expected typo suggestion on muraster stderr, got: {mur_warn:?}"
+            raster_warn.contains("warning:") && raster_warn.contains("quality"),
+            "expected typo suggestion on rupdf-raster stderr, got: {raster_warn:?}"
         );
 
         // 6. `grep --index <file>` + `--keep-lines` / `--keep-paragraphs` / `--keep-hyphens` (`TXT-02`, `TXT-04`).
