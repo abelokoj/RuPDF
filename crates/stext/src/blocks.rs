@@ -37,6 +37,70 @@ struct Growing {
     leading: Option<f32>,
 }
 
+/// Groups lines into blocks in content-stream painting order without reordering across
+/// interleaved lines.
+pub(crate) fn build_stream(mut lines: Vec<RawLine>, tuning: &Tuning) -> Vec<RawBlock> {
+    lines.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then_with(|| a.v.total_cmp(&b.v))
+            .then_with(|| a.u0.total_cmp(&b.u0))
+    });
+    let limit = (tuning.default_leading * tuning.leading_slack).min(tuning.max_leading);
+    let mut blocks: Vec<RawBlock> = Vec::new();
+    let mut current: Option<Growing> = None;
+    for line in lines {
+        let join_frame = current.as_ref().and_then(|block| {
+            let prev = block.lines.last()?;
+            if prev.node != line.node
+                || prev.is_vertical != line.is_vertical
+                || !prev
+                    .frame
+                    .is_parallel(line.frame, tuning.block_direction_sine)
+            {
+                return None;
+            }
+            let min_size = block.size.min(line.size);
+            if min_size <= 0.0 || block.size.max(line.size) / min_size > tuning.block_size_ratio {
+                return None;
+            }
+            let frame = block.lines[0].frame;
+            let (u0, u1, v) = place_coords(&line, frame);
+            let distance = (v - block.v) / block.size.max(line.size);
+            if !(0.5..=limit).contains(&distance) {
+                return None;
+            }
+            let fits_leading = block
+                .leading
+                .is_none_or(|leading| v - block.v <= leading * tuning.leading_slack);
+            let width = (block.last.1 - block.last.0).min(u1 - u0);
+            let overlap = shared(block.last, (u0, u1));
+            (fits_leading && overlap >= tuning.block_overlap * width).then_some(frame)
+        });
+        if let (Some(block), Some(frame)) = (current.as_mut(), join_frame) {
+            block.push(place(line, frame));
+        } else {
+            if let Some(finished) = current.take() {
+                blocks.push(RawBlock::text(finished.lines, TextRole::Body));
+            }
+            let frame = line.frame;
+            let placed = place(line, frame);
+            current = Some(Growing {
+                all: (placed.u0, placed.u1),
+                last: (placed.u0, placed.u1),
+                v: placed.v,
+                size: placed.line.size,
+                leading: None,
+                lines: vec![placed.line],
+            });
+        }
+    }
+    if let Some(finished) = current {
+        blocks.push(RawBlock::text(finished.lines, TextRole::Body));
+    }
+    blocks
+}
+
 /// Groups lines into blocks.
 pub(crate) fn build(lines: Vec<RawLine>, tuning: &Tuning) -> Vec<RawBlock> {
     let mut blocks = Vec::new();
@@ -70,15 +134,19 @@ fn by_direction(lines: Vec<RawLine>, tuning: &Tuning) -> Vec<(Frame, bool, Vec<R
     groups
 }
 
-fn place(line: RawLine, frame: Frame) -> Placed {
+fn place_coords(line: &RawLine, frame: Frame) -> (f32, f32, f32) {
     let start = line.frame.point(line.u0, line.v);
     let end = line.frame.point(line.u1, line.v);
-    Placed {
-        u0: frame.u(start).min(frame.u(end)),
-        u1: frame.u(start).max(frame.u(end)),
-        v: f32::midpoint(frame.v(start), frame.v(end)),
-        line,
-    }
+    (
+        frame.u(start).min(frame.u(end)),
+        frame.u(start).max(frame.u(end)),
+        f32::midpoint(frame.v(start), frame.v(end)),
+    )
+}
+
+fn place(line: RawLine, frame: Frame) -> Placed {
+    let (u0, u1, v) = place_coords(&line, frame);
+    Placed { line, u0, u1, v }
 }
 
 /// Returns the distance between baselines, in em, that most lines have to the line below them.

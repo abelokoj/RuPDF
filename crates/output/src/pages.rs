@@ -284,7 +284,8 @@ pub fn create_writer(
         | OutputFormat::Urf
         | OutputFormat::Pcl
         | OutputFormat::Pclm
-        | OutputFormat::PostScript => print::writer,
+        | OutputFormat::PostScript
+        | OutputFormat::Eps => print::writer,
         OutputFormat::Cbz => cbz::writer,
         OutputFormat::Svg => svg::writer,
         OutputFormat::Text

@@ -141,11 +141,18 @@ fn build_content_xml(tables: &[SheetTable], detect_numbers: bool, one_sheet: boo
          <number:currency-style style:name=\"NCurrency\">\
            <number:number number:decimal-places=\"2\" number:min-integer-digits=\"1\" number:grouping=\"true\"/>\
          </number:currency-style>\n\
+         <number:date-style style:name=\"NDate\">\
+           <number:year number:style=\"long\"/><number:text>-</number:text>\
+           <number:month number:style=\"long\"/><number:text>-</number:text>\
+           <number:day number:style=\"long\"/>\
+         </number:date-style>\n\
          <style:style style:name=\"ceHeader\" style:family=\"table-cell\">\
+           <style:table-cell-properties fo:background-color=\"#e8eef5\"/>\
            <style:text-properties fo:font-weight=\"bold\"/>\
          </style:style>\n\
          <style:style style:name=\"cePercent\" style:family=\"table-cell\" style:data-style-name=\"NPercent\"/>\n\
-         <style:style style:name=\"ceCurrency\" style:family=\"table-cell\" style:data-style-name=\"NCurrency\"/>\n",
+         <style:style style:name=\"ceCurrency\" style:family=\"table-cell\" style:data-style-name=\"NCurrency\"/>\n\
+         <style:style style:name=\"ceDate\" style:family=\"table-cell\" style:data-style-name=\"NDate\"/>\n",
     );
     for (style, width) in &col_styles {
         let _ = writeln!(
@@ -270,6 +277,15 @@ fn write_table_rows(
                                  office:value-type=\"currency\"{curr} office:value=\"{val_str}\">\
                                  <text:p>{}</text:p></table:table-cell>",
                                 escape_text(cell.text.trim()),
+                            );
+                        }
+                        CellValue::Date { year, month, day } => {
+                            let iso = format!("{year:04}-{month:02}-{day:02}");
+                            let _ = write!(
+                                out,
+                                "<table:table-cell{span_attrs} table:style-name=\"ceDate\" \
+                                 office:value-type=\"date\" office:date-value=\"{iso}\">\
+                                 <text:p>{iso}</text:p></table:table-cell>"
                             );
                         }
                         CellValue::Bool(flag) => {
@@ -446,5 +462,9 @@ mod tests {
             "{content}"
         );
         assert!(content.contains("office:value=\"99.5\""), "{content}");
+        assert!(
+            content.contains("fo:background-color=\"#e8eef5\""),
+            "{content}"
+        );
     }
 }

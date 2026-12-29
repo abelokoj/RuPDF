@@ -42,8 +42,9 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options, hex_lower,
-    is_null_output, merged_resource_dirs, parse_byte_size, parse_colorspace, parse_hex_rgb,
-    pixmap_image_header, pixmap_into_image_data,
+    is_avif_file, is_null_output, is_pixmap_blank, is_stext_backed_format, merged_resource_dirs,
+    parse_byte_size, parse_colorspace, parse_hex_rgb, parse_reading_order_arg, pixmap_image_header,
+    pixmap_into_image_data,
 };
 use crate::pages::parse_page_ranges;
 
@@ -72,7 +73,52 @@ const DRAW_LONG: &[LongFlag] = &[
     LongFlag::switch("include-hidden"),
     LongFlag::value("separations"),
     LongFlag::value("clip"),
+    LongFlag::value("order"),
+    LongFlag::switch("strict-warnings"),
 ];
+
+/// Returns `true` when `raw_path` contains a printf-style `%d` / `%0Nd` page placeholder.
+pub(crate) fn path_has_page_pattern(pattern: &PagePattern, raw_path: &str) -> bool {
+    pattern.page(1) != Path::new(raw_path)
+}
+
+/// Resolves the output path for a rendered page (`F-09`).
+///
+/// When `raw_path` contains a `%d` / `%0Nd` placeholder, formats the actual 1-based document page
+/// number (`page_idx + 1`), matching MuPDF (`38-39` writes `38` and `39`). When no placeholder is
+/// present and only one page is rendered, writes directly to `raw_path`.
+pub(crate) fn resolve_draw_page_path(
+    pattern: &PagePattern,
+    raw_path: &str,
+    seq_idx: usize,
+    page_idx: usize,
+    total_selected: usize,
+) -> PathBuf {
+    if path_has_page_pattern(pattern, raw_path) {
+        pattern.page(page_idx + 1)
+    } else if total_selected <= 1 {
+        PathBuf::from(raw_path)
+    } else {
+        pattern.page(seq_idx + 1)
+    }
+}
+
+fn record_draw_warning(
+    io: &mut RunIo<'_>,
+    warnings: &mut Vec<String>,
+    quiet: bool,
+    msg: impl Into<String>,
+) -> CliResult<()> {
+    let msg = msg.into();
+    if !warnings.iter().any(|existing| existing == &msg) {
+        warnings.push(msg.clone());
+        io.record_warning(msg.clone());
+        if !quiet {
+            writeln!(io.stderr, "warning: {msg}")?;
+        }
+    }
+    Ok(())
+}
 
 /// Runs the `draw` command.
 ///
@@ -87,6 +133,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
     let json_mode = parsed.json || io.global_json;
+    if parsed.has_long("strict-warnings") {
+        io.strict_warnings = true;
+    }
 
     if parsed.help || parsed.positionals().is_empty() {
         write_help(io)?;
@@ -104,6 +153,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let save_alpha = parsed.has('a') || parsed.has_long("alpha");
     let no_display_list = parsed.has('D');
     let parallel_interpret = parsed.has('P');
+    let reading_order = parsed
+        .long_value("order")
+        .map(parse_reading_order_arg)
+        .transpose()?;
 
     let memory_limit = parsed.value('m').map(parse_byte_size).transpose()?;
     let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
@@ -123,6 +176,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         tracked_changes: parsed.long_value("tracked-changes"),
         include_comments: parsed.has_long("include-comments"),
         include_hidden: parsed.has_long("include-hidden"),
+        cancel: Some(io.cancel_token()),
     })?;
 
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -132,14 +186,41 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ));
     }
 
+    let mut warnings: Vec<String> = Vec::new();
+    let doc_repaired = doc.as_pdf().is_some_and(|pdf| pdf.file().was_repaired());
+    let is_avif_input =
+        doc.format() == rupdf_core::DocumentFormat::Image && is_avif_file(input_path);
+    if is_avif_input {
+        record_draw_warning(
+            io,
+            &mut warnings,
+            quiet,
+            "AVIF still-picture pixel decoding is not supported in the pure-Rust build; rendered page(s) will be blank",
+        )?;
+    }
+    for w in doc.take_warnings() {
+        record_draw_warning(io, &mut warnings, quiet, w)?;
+    }
+
     // Configure PDF optional content layers (-y, -Y, -z, -Z).
     let custom_pdf = configure_pdf_layers(&doc, &parsed, io, quiet)?;
 
     let page_count = doc.try_page_count(doc.cancel_token())?;
+    if page_count == 0 {
+        record_draw_warning(io, &mut warnings, quiet, "document contains 0 pages")?;
+    }
     let selected_pages = parse_page_ranges(page_specs, page_count)?;
 
     let output_path = parsed.value('o');
     let target = TargetFormat::resolve(parsed.value('F'), output_path, OutputFormat::Png)?;
+    if reading_order.is_some()
+        && !matches!(target, TargetFormat::Standard(fmt) if is_stext_backed_format(fmt))
+    {
+        return Err(CliError::usage(format!(
+            "--order is only supported for text and office output formats, not {}",
+            target.name()
+        )));
+    }
 
     let (dpi_x, dpi_y) = parse_resolution(parsed.value('r'))?;
     let rotation = parsed.parse_f32('R')?.unwrap_or(0.0);
@@ -385,11 +466,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     match target {
         TargetFormat::Ocr(ocr_fmt) => {
             let mut ocr_opts = if !extra_writer_opts.is_empty() {
-                let (opts, warnings) = OcrOptions::parse(&extra_writer_opts)?;
-                if !quiet {
-                    for w in warnings {
-                        writeln!(io.stderr, "warning: {w}")?;
-                    }
+                let (opts, opt_warnings) = OcrOptions::parse(&extra_writer_opts)?;
+                for w in opt_warnings {
+                    record_draw_warning(io, &mut warnings, quiet, w)?;
                 }
                 opts
             } else {
@@ -402,6 +481,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 ocr_opts.dpi = dpi_x;
             }
             ocr_opts.limits = doc.limits();
+            ocr_opts.cancel = doc.cancel_token().clone();
             if let Some(skew) = parsed.value('k') {
                 ocr_opts.deskew = match skew.to_ascii_lowercase().as_str() {
                     "0" | "off" | "none" | "false" => DeskewMode::Off,
@@ -455,10 +535,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     .collect::<CliResult<Vec<_>>>()
             })?;
 
-            let mut warnings = ocr_opts.diagnostics.take();
+            let mut ocr_warnings = ocr_opts.diagnostics.take();
             for page in &ocr_pages {
                 if let Some(ref res) = page.result {
-                    warnings.extend(res.warnings.iter().cloned());
+                    ocr_warnings.extend(res.warnings.iter().cloned());
                 }
                 page_reports.push(json!({
                     "page": page.page_index + 1,
@@ -467,9 +547,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     "text_length": page.result.as_ref().map_or(0_usize, |r| r.plain_text().len()),
                 }));
             }
+            for w in &ocr_warnings {
+                record_draw_warning(io, &mut warnings, quiet, w.clone())?;
+            }
+            for w in doc.take_warnings() {
+                record_draw_warning(io, &mut warnings, quiet, w)?;
+            }
             let doc_result = OcrDocumentResult {
                 pages: ocr_pages,
-                warnings,
+                warnings: ocr_warnings,
             };
             let mut write_opts = OcrWriteOptions::default();
             write_opts.layer_font = custom_font;
@@ -481,10 +567,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         {
             let (direct_opts, direct_warnings) =
                 DirectRasterExtraOpts::parse(&extra_writer_opts, fmt, colorspace.mono)?;
-            if !quiet {
-                for warning in direct_warnings {
-                    writeln!(io.stderr, "warning: {warning}")?;
-                }
+            for warning in direct_warnings {
+                record_draw_warning(io, &mut warnings, quiet, warning)?;
             }
             let effective_cs = if let Some(ref override_cs) = direct_opts.colorspace {
                 override_cs.clone()
@@ -525,12 +609,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
             let pattern = output_path
                 .filter(|p| *p != "-" && !is_null_output(p))
-                .map(PagePattern::new);
+                .map(|p| (p, PagePattern::new(p)));
             let discard_output = output_path.is_some_and(is_null_output)
                 || (output_path.is_none() && (show_md5 || show_timing || json_mode));
 
             let indexed_pages: Vec<(usize, usize)> =
                 selected_pages.iter().copied().enumerate().collect();
+            let total_selected = selected_pages.len();
             let use_parallel = indexed_pages.len() > 1 && threads != Some(1) && !parallel_interpret;
             let force_whole = low_memory || threads == Some(1) || use_parallel;
 
@@ -553,6 +638,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             }
             base_render_opts.resolution = (eff_dpi_x, eff_dpi_y);
             base_render_opts.limits = doc.limits();
+            base_render_opts.cancel = doc.cancel_token().clone();
+            let render_diagnostics = base_render_opts.diagnostics.clone();
 
             type RendererCacheKey = ([u32; 6], Vec<String>);
             let base_renderer = Renderer::new(base_render_opts.clone());
@@ -628,6 +715,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     pixmap.color_space().kind(),
                     ColorSpaceKind::Gray | ColorSpaceKind::CalGray
                 );
+                let is_blank = is_pixmap_blank(&pixmap);
                 let width = pixmap.width();
                 let height = pixmap.height();
                 let channels = pixmap.channels();
@@ -645,8 +733,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 let mut stdout_bytes: Vec<u8> = Vec::new();
                 if discard_output {
                     *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(pixmap);
-                } else if let Some(ref pat) = pattern {
-                    let dest = pat.page(seq + 1);
+                } else if let Some((raw_out, ref pat)) = pattern {
+                    let dest = resolve_draw_page_path(pat, raw_out, seq, page_idx, total_selected);
                     if let Some(parent) = dest.parent()
                         && !parent.as_os_str().is_empty()
                     {
@@ -698,6 +786,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         channels,
                         bytes_len,
                         is_color,
+                        is_blank,
                         md5: digest,
                         elapsed_ms,
                         written_path,
@@ -759,8 +848,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             tint,
                             std::io::sink(),
                         )?
-                    } else if let Some(ref pat) = pattern {
-                        let dest = pat.page(seq + 1);
+                    } else if let Some((raw_out, ref pat)) = pattern {
+                        let dest =
+                            resolve_draw_page_path(pat, raw_out, seq, page_idx, total_selected);
                         if let Some(parent) = dest.parent()
                             && !parent.as_os_str().is_empty()
                         {
@@ -784,6 +874,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             &mut stdout_bytes,
                         )?
                     };
+                    let list_empty = list.is_empty();
                     drop(list);
 
                     return Ok((
@@ -794,6 +885,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             channels,
                             bytes_len,
                             is_color,
+                            is_blank: list_empty,
                             md5: None,
                             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                             written_path,
@@ -909,18 +1001,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     render_with_list((seq, page_idx), list, t0)
                 };
 
+            let mut blank_pages: Vec<usize> = Vec::new();
             let mut handle_outcome =
                 |page_idx: usize, res: Result<PageRenderOutcome, CliError>| -> CliResult<()> {
                     let outcome = match res {
                         Ok(o) => o,
                         Err(err) if ignore_errors => {
-                            if !quiet {
-                                writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
-                            }
+                            record_draw_warning(
+                                io,
+                                &mut warnings,
+                                quiet,
+                                format!("page {}: {err}", page_idx + 1),
+                            )?;
                             return Ok(());
                         }
                         Err(err) => return Err(err),
                     };
+
+                    if outcome.is_blank {
+                        blank_pages.push(page_idx);
+                    }
 
                     if !outcome.stdout_bytes.is_empty() && !json_mode {
                         io.stdout.write_all(&outcome.stdout_bytes)?;
@@ -1031,11 +1131,30 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     handle_outcome(idx, res)?;
                 }
             }
+            for w in render_diagnostics.take() {
+                record_draw_warning(io, &mut warnings, quiet, w)?;
+            }
+            for w in doc.take_warnings() {
+                record_draw_warning(io, &mut warnings, quiet, w)?;
+            }
+            if doc_repaired || is_avif_input || !warnings.is_empty() {
+                for page_idx in blank_pages {
+                    record_draw_warning(
+                        io,
+                        &mut warnings,
+                        quiet,
+                        format!(
+                            "page {} rendered blank (unsupported decoder or damaged/empty page content)",
+                            page_idx + 1
+                        ),
+                    )?;
+                }
+            }
         }
         TargetFormat::Standard(fmt) => {
-            // Streaming DocumentWriter path: banded/-O raster formats plus PDF, SVG, PCL, PCLm,
-            // PWG, URF, PS, CBZ, Text, HTML, XHTML, StextXml, StextJson, Markdown, CSV, Trace,
-            // DOCX, ODT, XLSX, ODS, PPTX, EPUB.
+            // Streaming DocumentWriter path: banded/-O raster formats plus PDF, SVG, EPS, PCL,
+            // PCLm, PWG, URF, PS, CBZ, Text, HTML, XHTML, StextXml, StextJson, Markdown, CSV,
+            // Trace, DOCX, ODT, XLSX, ODS, PPTX, EPUB.
             let mut opt_parts: Vec<String> = Vec::new();
             if is_printer_or_cbz_format(fmt) || is_direct_raster_format(fmt) {
                 if parsed.value('r').is_some() {
@@ -1076,6 +1195,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if !extra_writer_opts.is_empty() {
                 opt_parts.push(extra_writer_opts);
             }
+            if let Some((order_tok, _)) = reading_order {
+                opt_parts.push(format!("reading-order={order_tok}"));
+            }
             let merged_opts = opt_parts.join(",");
             let mut writer_opts = if merged_opts.is_empty() {
                 WriterOptions::default()
@@ -1083,12 +1205,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 WriterOptions::from(Options::parse(&merged_opts)?)
             };
             writer_opts.limits = doc.limits();
+            writer_opts.cancel = doc.cancel_token().clone();
             let writer_diagnostics = writer_opts.diagnostics.clone();
 
             let apply_vector_page_transform =
                 matches!(
                     fmt,
                     OutputFormat::Svg
+                        | OutputFormat::Eps
                         | OutputFormat::Pdf
                         | OutputFormat::Docx
                         | OutputFormat::Odt
@@ -1102,15 +1226,27 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 && output_path.is_none()
                 && (show_timing || show_memory || show_features || json_mode);
             let file_pattern = output_path
-                .filter(|p| is_direct_raster_format(fmt) && *p != "-" && !is_null_output(p))
-                .map(PagePattern::new);
+                .filter(|p| {
+                    (is_direct_raster_format(fmt)
+                        || matches!(fmt, OutputFormat::Svg | OutputFormat::Eps))
+                        && *p != "-"
+                        && !is_null_output(p)
+                })
+                .map(|p| (p, PagePattern::new(p)));
+            let per_page_pattern = file_pattern
+                .as_ref()
+                .filter(|(raw, pat)| path_has_page_pattern(pat, raw))
+                .cloned();
+            let total_selected = selected_pages.len();
 
             enum CollectedBuf {
                 Facade(rupdf::SharedBuffer),
                 Output(rupdf_output::SharedBuffer),
             }
 
-            let (mut writer, mem_buf) = if fmt == OutputFormat::Pdf {
+            let (mut shared_writer, mem_buf) = if per_page_pattern.is_some() {
+                (None, None)
+            } else if fmt == OutputFormat::Pdf {
                 let (sink, buf) = match output_path {
                     Some(p) if is_null_output(p) => (rupdf::Sink::stream(std::io::sink()), None),
                     Some("-") | None => {
@@ -1119,7 +1255,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     }
                     Some(path) => (rupdf::Sink::path(PathBuf::from(path)), None),
                 };
-                (rupdf::create_writer(fmt, writer_opts, sink)?, buf)
+                (
+                    Some(rupdf::create_writer(fmt, writer_opts.clone(), sink)?),
+                    buf,
+                )
             } else {
                 let (sink, buf) = match output_path {
                     Some(p) if is_null_output(p) => (Sink::discard(), None),
@@ -1130,9 +1269,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     }
                     Some(path) => (Sink::path(PathBuf::from(path)), None),
                 };
-                (create_writer(fmt, writer_opts, sink)?, buf)
+                (Some(create_writer(fmt, writer_opts.clone(), sink)?), buf)
             };
             let mut written_seq = 0_usize;
+            let mut empty_pages: Vec<usize> = Vec::new();
             let mut consume_stream_page = |page_idx: usize,
                                            list_res: CliResult<Arc<DisplayList>>,
                                            t0: Instant|
@@ -1140,13 +1280,19 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 let raw_list = match list_res {
                     Ok(list) => list,
                     Err(err) if ignore_errors => {
-                        if !quiet {
-                            writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
-                        }
+                        record_draw_warning(
+                            io,
+                            &mut warnings,
+                            quiet,
+                            format!("page {}: {err}", page_idx + 1),
+                        )?;
                         return Ok(());
                     }
                     Err(err) => return Err(err),
                 };
+                if raw_list.is_empty() {
+                    empty_pages.push(page_idx);
+                }
                 let mut extras = PageExtras::default();
                 if format_uses_links(fmt) {
                     extras.links = doc
@@ -1166,19 +1312,60 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 } else {
                     raw_list
                 };
-                if let Err(err) = writer.add_page_with(&list, &extras) {
-                    if ignore_errors {
-                        if !quiet {
-                            writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
-                        }
-                        return Ok(());
+                let written_path = if let Some((raw_out, ref pat)) = per_page_pattern {
+                    let dest =
+                        resolve_draw_page_path(pat, raw_out, written_seq, page_idx, total_selected);
+                    if let Some(parent) = dest.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        fs::create_dir_all(parent)?;
                     }
-                    return Err(err.into());
-                }
-                written_seq += 1;
-                let written_path = file_pattern
-                    .as_ref()
-                    .map(|pat| pat.page(written_seq).display().to_string());
+                    let mut single_writer =
+                        create_writer(fmt, writer_opts.clone(), Sink::path(dest.clone()))?;
+                    if let Err(err) = single_writer.add_page_with(&list, &extras) {
+                        if ignore_errors {
+                            record_draw_warning(
+                                io,
+                                &mut warnings,
+                                quiet,
+                                format!("page {}: {err}", page_idx + 1),
+                            )?;
+                            return Ok(());
+                        }
+                        return Err(err.into());
+                    }
+                    single_writer.finish()?;
+                    written_seq += 1;
+                    Some(dest.display().to_string())
+                } else {
+                    let Some(writer) = shared_writer.as_mut() else {
+                        return Err(CliError::runtime("missing output document writer"));
+                    };
+                    if let Err(err) = writer.add_page_with(&list, &extras) {
+                        if ignore_errors {
+                            record_draw_warning(
+                                io,
+                                &mut warnings,
+                                quiet,
+                                format!("page {}: {err}", page_idx + 1),
+                            )?;
+                            return Ok(());
+                        }
+                        return Err(err.into());
+                    }
+                    written_seq += 1;
+                    file_pattern.as_ref().map(|(raw_out, pat)| {
+                        resolve_draw_page_path(
+                            pat,
+                            raw_out,
+                            written_seq - 1,
+                            page_idx,
+                            total_selected,
+                        )
+                        .display()
+                        .to_string()
+                    })
+                };
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 if !json_mode && !quiet {
                     if show_timing {
@@ -1261,10 +1448,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     consume_stream_page(page_idx, res, t0)?;
                 }
             }
-            writer.finish()?;
-            if !quiet {
-                for warning in writer_diagnostics.take() {
-                    writeln!(io.stderr, "warning: {warning}")?;
+            if let Some(writer) = shared_writer {
+                writer.finish()?;
+            }
+            for warning in writer_diagnostics.take() {
+                record_draw_warning(io, &mut warnings, quiet, warning)?;
+            }
+            for warning in doc.take_warnings() {
+                record_draw_warning(io, &mut warnings, quiet, warning)?;
+            }
+            if doc_repaired || is_avif_input || !warnings.is_empty() {
+                for page_idx in empty_pages {
+                    record_draw_warning(
+                        io,
+                        &mut warnings,
+                        quiet,
+                        format!(
+                            "page {} is blank/empty (unsupported decoder or damaged/empty page content)",
+                            page_idx + 1
+                        ),
+                    )?;
                 }
             }
 
@@ -1290,6 +1493,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "total_pages": page_count,
             "rendered_pages": page_reports.len(),
             "elapsed_ms": started_total.elapsed().as_secs_f64() * 1000.0,
+            "warnings": warnings,
             "pages": page_reports,
         }))?;
     } else if show_timing && !quiet {
@@ -1317,6 +1521,7 @@ struct PageRenderOutcome {
     channels: usize,
     bytes_len: usize,
     is_color: bool,
+    is_blank: bool,
     md5: Option<String>,
     elapsed_ms: f64,
     written_path: Option<String>,
@@ -3168,9 +3373,9 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
          Render pages to raster, print, vector, office, text, or OCR formats.\n\
          \n\
          Options:\n\
-           -o <path>      Output file path (supports %d/%03d patterns or '-' for stdout)\n\
+           -o <path>      Output file path (%d/%03d uses 1-based document page number, or '-' for stdout)\n\
            -F <format>    Output format (png, pnm, pgm, ppm, pam, pbm, pkm, psd, jpeg, jp2,\n\
-                          tiff, pwg, urf, pcl, pclm, ps, svg, pdf, cbz, txt, flat, html, xhtml,\n\
+                          tiff, pwg, urf, pcl, pclm, ps, eps, svg, pdf, cbz, txt, flat, html, xhtml,\n\
                           stext, stext.json, md, csv, trace, docx, odt, xlsx, ods, pptx, epub,\n\
                           ocr.txt, ocr.html, ocr.xhtml, ocr.stext, ocr.stext.json, ocr.trace, ocr.pdf)\n\
            -p <password>  Password for encrypted PDF documents\n\
@@ -3215,6 +3420,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -d <dir>       Local OCR model directory (aliases: --model-dir, --models)\n\
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            -k <mode>      OCR deskew mode (auto, 0=off)\n\
+           --order <mode> Text reading order for text/office outputs: auto, stream, layout, visual, tags\n\
+           --strict-warnings Exit non-zero (3) when any warning is emitted\n\
            -i             Ignore per-page errors and continue\n\
            -q / -v        Quiet / verbose output\n\
            --json         Emit machine-readable JSON summary to stdout",
@@ -3326,5 +3533,33 @@ mod tests {
             }
             assert_eq!(hasher.finalize(), md5(&data), "mismatch at len={len}");
         }
+    }
+
+    #[test]
+    fn resolve_draw_page_path_uses_actual_document_page_numbers_for_patterns() {
+        let pat = PagePattern::new("out/page-%d.png");
+        assert!(path_has_page_pattern(&pat, "out/page-%d.png"));
+        assert_eq!(
+            resolve_draw_page_path(&pat, "out/page-%d.png", 0, 37, 2),
+            PathBuf::from("out/page-38.png")
+        );
+        assert_eq!(
+            resolve_draw_page_path(&pat, "out/page-%d.png", 1, 38, 2),
+            PathBuf::from("out/page-39.png")
+        );
+
+        let padded = PagePattern::new("band-%03d.png");
+        assert_eq!(
+            resolve_draw_page_path(&padded, "band-%03d.png", 0, 37, 1),
+            PathBuf::from("band-038.png")
+        );
+
+        // Non-pattern path for a single selected page writes to the exact requested path.
+        let literal = PagePattern::new("single.png");
+        assert!(!path_has_page_pattern(&literal, "single.png"));
+        assert_eq!(
+            resolve_draw_page_path(&literal, "single.png", 0, 37, 1),
+            PathBuf::from("single.png")
+        );
     }
 }

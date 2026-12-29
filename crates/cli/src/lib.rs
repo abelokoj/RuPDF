@@ -23,21 +23,120 @@ use std::env;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rupdf_core::CancelToken;
 
 pub use error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK, EXIT_RUNTIME, EXIT_USAGE};
 pub use output_fmt::RunIo;
 
-/// Process entry point for the `rupdf` binary.
+/// Maximum `--timeout` value accepted in seconds (365 days), preventing [`Duration`] overflow.
+const MAX_TIMEOUT_SECS: f64 = 365.0 * 86_400.0;
+
+/// RAII watchdog cancelling a [`CancelToken`] after a wall-clock duration without busy-waiting.
+struct TimeoutGuard {
+    state: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl TimeoutGuard {
+    fn start(duration: Duration, cancel: CancelToken, timed_out: Arc<AtomicBool>) -> Self {
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let bg_state = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("rupdf-timeout".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*bg_state;
+                let mut done = lock.lock().expect("timeout watchdog lock poisoned");
+                let Some(deadline) = Instant::now().checked_add(duration) else {
+                    return;
+                };
+                while !*done {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        timed_out.store(true, Ordering::Relaxed);
+                        cancel.cancel();
+                        return;
+                    };
+                    if remaining.is_zero() {
+                        timed_out.store(true, Ordering::Relaxed);
+                        cancel.cancel();
+                        return;
+                    }
+                    let (guard, wait_res) = cvar
+                        .wait_timeout(done, remaining)
+                        .expect("timeout watchdog condvar poisoned");
+                    done = guard;
+                    if !*done && wait_res.timed_out() {
+                        timed_out.store(true, Ordering::Relaxed);
+                        cancel.cancel();
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self { state, handle }
+    }
+}
+
+impl Drop for TimeoutGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn parse_timeout_secs(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let secs: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("invalid '--timeout' value {raw:?}; expected positive seconds"))?;
+    if !secs.is_finite() || secs <= 0.0 || secs > MAX_TIMEOUT_SECS {
+        return Err(format!(
+            "invalid '--timeout' value {raw:?}; expected a finite number > 0 and <= {MAX_TIMEOUT_SECS}"
+        ));
+    }
+    Ok(secs)
+}
+
+/// Process entry point for the `rupdf` multicall binary.
+///
+/// When invoked through a binary or symlink whose filename stem is `rupdf-raster`, dispatches
+/// directly to [`run_raster_with_io`]; otherwise runs the standard `rupdf` CLI.
 pub fn run_process() -> ExitCode {
     let raw_args: Vec<String> = env::args().collect();
-    let program = detect_program_name(raw_args.first().map(String::as_str));
+    let argv0 = raw_args.first().map(String::as_str);
+    let program = detect_program_name(argv0);
     let tail = raw_args.get(1..).unwrap_or(&[]);
 
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
     let mut io_streams = RunIo::new(&mut stdout, &mut stderr, program);
 
-    ExitCode::from(run_cli_with_io(tail, &mut io_streams))
+    ExitCode::from(run_multicall_with_io(argv0, tail, &mut io_streams))
+}
+
+/// Dispatches `args` according to `argv0` multicall detection (`rupdf-raster` vs `rupdf`).
+pub(crate) fn run_multicall_with_io(
+    argv0: Option<&str>,
+    args: &[String],
+    io: &mut RunIo<'_>,
+) -> u8 {
+    let program = detect_program_name(argv0);
+    io.program = program.clone();
+    if program == "rupdf-raster" {
+        run_raster_with_io(args, io)
+    } else {
+        run_cli_with_io(args, io)
+    }
 }
 
 /// Process entry point for the `rupdf-raster` printer rasterizer binary.
@@ -61,10 +160,40 @@ pub fn run_cli(args: &[String]) -> u8 {
 
 /// Runs the `rupdf` CLI against caller-provided stdout/stderr streams and returns the exit code.
 pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
+    let mut timeout_secs: Option<f64> = None;
+    let mut job_path_opt: Option<&str> = None;
     let mut slice = args;
     while let Some((first, rest)) = slice.split_first() {
         if first == "--json" {
             io.global_json = true;
+            slice = rest;
+        } else if first == "--strict-warnings" {
+            io.strict_warnings = true;
+            slice = rest;
+        } else if first == "--timeout" {
+            let Some((val, after)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: option '--timeout' requires a duration in seconds"
+                );
+                return EXIT_USAGE;
+            };
+            match parse_timeout_secs(val) {
+                Ok(secs) => timeout_secs = Some(secs),
+                Err(msg) => {
+                    let _ = writeln!(io.stderr, "error: {msg}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = after;
+        } else if let Some(val) = first.strip_prefix("--timeout=") {
+            match parse_timeout_secs(val) {
+                Ok(secs) => timeout_secs = Some(secs),
+                Err(msg) => {
+                    let _ = writeln!(io.stderr, "error: {msg}");
+                    return EXIT_USAGE;
+                }
+            }
             slice = rest;
         } else if first == "--font-dir" {
             let Some((val, after)) = rest.split_first() else {
@@ -91,34 +220,54 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
                 let _ = writeln!(io.stderr, "error: option '--job' requires a file path");
                 return EXIT_USAGE;
             };
-            return match commands::automation::run_job_json(job_path, io) {
-                Ok(code) => code,
-                Err(err) => {
-                    let _ = writeln!(io.stderr, "error: {err}");
-                    err.exit_code()
-                }
-            };
+            job_path_opt = Some(job_path);
+            break;
         } else if let Some(job_path) = first.strip_prefix("--job=") {
-            return match commands::automation::run_job_json(job_path, io) {
-                Ok(code) => code,
-                Err(err) => {
-                    let _ = writeln!(io.stderr, "error: {err}");
-                    err.exit_code()
-                }
-            };
+            job_path_opt = Some(job_path);
+            break;
         } else {
             break;
         }
     }
 
-    let Some((first, rest)) = slice.split_first() else {
-        let _ = write!(io.stdout, "{}", commands::top_level_usage(&io.program));
-        return EXIT_USAGE;
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_guard = timeout_secs.map(|secs| {
+        TimeoutGuard::start(
+            Duration::from_secs_f64(secs),
+            io.cancel.clone(),
+            Arc::clone(&timed_out),
+        )
+    });
+
+    let outcome = if let Some(job_path) = job_path_opt {
+        commands::automation::run_job_json(job_path, io)
+    } else {
+        let Some((first, rest)) = slice.split_first() else {
+            drop(timeout_guard);
+            let _ = write!(io.stdout, "{}", commands::top_level_usage(&io.program));
+            return EXIT_USAGE;
+        };
+        commands::dispatch(first, rest, io)
     };
-    match commands::dispatch(first, rest, io) {
-        Ok(code) => code,
+
+    drop(timeout_guard);
+
+    match outcome {
+        Ok(code) => {
+            if code == EXIT_OK && io.strict_warnings && io.has_warnings() {
+                EXIT_CHECK_FAILED
+            } else {
+                code
+            }
+        }
         Err(err) => {
-            let _ = writeln!(io.stderr, "error: {err}");
+            if timed_out.load(Ordering::Relaxed)
+                && let Some(secs) = timeout_secs
+            {
+                let _ = writeln!(io.stderr, "error: command timed out after {secs}s");
+            } else {
+                let _ = writeln!(io.stderr, "error: {err}");
+            }
             err.exit_code()
         }
     }
@@ -135,18 +284,88 @@ pub fn run_raster(args: &[String]) -> u8 {
 
 /// Runs the `rupdf-raster` CLI against caller-provided stdout/stderr streams and returns the exit code.
 pub fn run_raster_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
-    match raster::run(args, io) {
-        Ok(code) => code,
+    let mut timeout_secs: Option<f64> = None;
+    let mut slice = args;
+    while let Some((first, rest)) = slice.split_first() {
+        if first == "--strict-warnings" {
+            io.strict_warnings = true;
+            slice = rest;
+        } else if first == "--timeout" {
+            let Some((val, after)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: option '--timeout' requires a duration in seconds"
+                );
+                return EXIT_USAGE;
+            };
+            match parse_timeout_secs(val) {
+                Ok(secs) => timeout_secs = Some(secs),
+                Err(msg) => {
+                    let _ = writeln!(io.stderr, "error: {msg}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = after;
+        } else if let Some(val) = first.strip_prefix("--timeout=") {
+            match parse_timeout_secs(val) {
+                Ok(secs) => timeout_secs = Some(secs),
+                Err(msg) => {
+                    let _ = writeln!(io.stderr, "error: {msg}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_guard = timeout_secs.map(|secs| {
+        TimeoutGuard::start(
+            Duration::from_secs_f64(secs),
+            io.cancel.clone(),
+            Arc::clone(&timed_out),
+        )
+    });
+
+    let outcome = raster::run(slice, io);
+    drop(timeout_guard);
+
+    match outcome {
+        Ok(code) => {
+            if code == EXIT_OK && io.strict_warnings && io.has_warnings() {
+                EXIT_CHECK_FAILED
+            } else {
+                code
+            }
+        }
         Err(err) => {
-            let _ = writeln!(io.stderr, "error: {err}");
+            if timed_out.load(Ordering::Relaxed)
+                && let Some(secs) = timeout_secs
+            {
+                let _ = writeln!(io.stderr, "error: command timed out after {secs}s");
+            } else {
+                let _ = writeln!(io.stderr, "error: {err}");
+            }
             err.exit_code()
         }
     }
 }
 
-/// Normalizes `argv[0]` to the canonical `rupdf` program name.
-fn detect_program_name(_argv0: Option<&str>) -> String {
-    "rupdf".to_owned()
+/// Detects the canonical CLI persona (`"rupdf"` or `"rupdf-raster"`) from `argv[0]`.
+fn detect_program_name(argv0: Option<&str>) -> String {
+    let Some(raw) = argv0 else {
+        return "rupdf".to_owned();
+    };
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let lower = basename.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "rupdf-raster" || stem == "rupdf_raster" {
+        "rupdf-raster".to_owned()
+    } else {
+        "rupdf".to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -3130,6 +3349,561 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             outcome.stdout.contains("ALL_JS_OK"),
             "stdout: {}",
             outcome.stdout
+        );
+    }
+
+    #[test]
+    fn redact_warns_uninspected_attachments_scrubs_and_normalizes_quotes_and_dashes() {
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, FileSpec, Object as PdfObj, Stream};
+
+        let tmp = TempDir::new("audit_f03_f04_redact");
+        let src_pdf = tmp.file("src.pdf");
+        let out_miss = tmp.file("miss.pdf");
+        let out_allow = tmp.file("allow.pdf");
+        let out_uninspected = tmp.file("uninspected.pdf");
+        let out_scrubbed = tmp.file("scrubbed.pdf");
+
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut font = Dict::new();
+        font.set("Type", PdfObj::name("Font"));
+        font.set("Subtype", PdfObj::name("Type1"));
+        font.set("BaseFont", PdfObj::name("Helvetica"));
+        font.set("Encoding", PdfObj::name("WinAnsiEncoding"));
+        let font_ref = edit.add(font);
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut resources = Dict::new();
+        resources.set("Font", fonts);
+
+        // WinAnsi octal escapes: \222 = U+2019 (’), \223/\224 = U+201C/U+201D (“/”), \226 = U+2013 (–).
+        let stream_bytes = b"BT /F1 12 Tf 20 80 Td (O\\222Neil) Tj \
+            0 -20 Td (\\223Classified\\224) Tj \
+            0 -20 Td (alpha\\226beta) Tj ET"
+            .to_vec();
+        let content_ref = edit.add(Stream::new(Dict::new(), stream_bytes));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(300),
+                PdfObj::Int(120),
+            ],
+        );
+        page.set("Resources", resources);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("insert page");
+
+        let mut att_spec = FileSpec::default();
+        att_spec.name = "notes.txt".to_owned();
+        att_spec.mime_type = Some("text/plain".to_owned());
+        let _ = edit.attach_file(&att_spec, b"Confidential memo about O'Neil.");
+        save(&edit.commit(), &src_pdf, &WriteOptions::default()).expect("save src");
+
+        // 1. F-04: zero matches returns EXIT_CHECK_FAILED (3) unless --allow-empty is passed.
+        let (code, out, err) = exec(&[
+            "redact",
+            "--text",
+            "NoSuchPerson",
+            "--json",
+            "-o",
+            &out_miss,
+            &src_pdf,
+        ]);
+        assert_eq!(
+            code, EXIT_CHECK_FAILED,
+            "expected exit 3 on 0 matches: {err}"
+        );
+        assert!(
+            err.contains("warning:"),
+            "expected warning on stderr: {err}"
+        );
+        assert!(!fs::exists(&out_miss).unwrap_or(false));
+        let j: Value = serde_json::from_str(&out).expect("0-match json");
+        assert_eq!(j["matches"], 0);
+        assert_eq!(j["written"], false);
+        assert_eq!(
+            j["uninspected_attachments"],
+            serde_json::json!(["notes.txt"])
+        );
+
+        // 2. F-04 typographic normalization + F-03 uninspected attachment warning & exit code 3.
+        let (code, out, err) = exec(&[
+            "redact",
+            "--text",
+            "O'Neil",
+            "--text",
+            "\"Classified\"",
+            "--text",
+            "alpha-beta",
+            "--json",
+            "-o",
+            &out_uninspected,
+            &src_pdf,
+        ]);
+        assert_eq!(
+            code, EXIT_CHECK_FAILED,
+            "uninspected attachments must return exit 3: {err}"
+        );
+        assert!(
+            err.contains("notes.txt"),
+            "stderr must list uninspected attachment: {err}"
+        );
+        let j: Value = serde_json::from_str(&out).expect("uninspected json");
+        assert!(
+            j["matches"].as_u64().unwrap_or(0) >= 3,
+            "straight apostrophe/quotes/dash must match curly/en-dash variants: {out}"
+        );
+        assert_eq!(
+            j["uninspected_attachments"],
+            serde_json::json!(["notes.txt"])
+        );
+        assert!(
+            !j["warnings"].as_array().expect("warnings array").is_empty(),
+            "JSON warnings must include uninspected attachment warning"
+        );
+
+        // 3. F-03: --scrub-attachments removes text attachment containing redacted term and exits 0.
+        let (code, out, err) = exec(&[
+            "redact",
+            "--text",
+            "O'Neil",
+            "--scrub-attachments",
+            "--json",
+            "-o",
+            &out_scrubbed,
+            &src_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "scrubbed redact stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("scrubbed json");
+        assert_eq!(j["removed_attachments"], 1);
+        assert_eq!(j["uninspected_attachments"], serde_json::json!([]));
+
+        // 3b. Attachment-only --scrub-attachments still scrubs and writes when 0 page matches exist.
+        let out_att_only = tmp.file("att_only.pdf");
+        let (code, out, err) = exec(&[
+            "redact",
+            "--text",
+            "Confidential memo",
+            "--scrub-attachments",
+            "--json",
+            "-o",
+            &out_att_only,
+            &src_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "attachment-only scrub stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("attachment-only json");
+        assert_eq!(j["written"], true);
+        assert_eq!(j["removed_attachments"], 1);
+        assert_eq!(j["uninspected_attachments"], serde_json::json!([]));
+
+        // 4. --allow-empty exits 0 on a file with 0 matches and no uninspected attachments.
+        let (code, _, err) = exec(&[
+            "redact",
+            "--text",
+            "StillMissing",
+            "--allow-empty",
+            "-o",
+            &out_allow,
+            &out_scrubbed,
+        ]);
+        assert_eq!(code, EXIT_OK, "allow-empty stderr: {err}");
+        assert!(fs::metadata(&out_allow).expect("allow-empty output").len() > 0);
+    }
+
+    #[test]
+    fn clean_defaults_to_aes256_when_password_given_without_method_and_docs_gcm() {
+        let tmp = TempDir::new("audit_f08_f16_clean");
+        let markup = tmp.file("page.txt");
+        let src = tmp.file("plain.pdf");
+        let enc_u = tmp.file("enc_u.pdf");
+        let enc_o = tmp.file("enc_o.pdf");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 200 100\n%%Font F1 Helvetica\nBT /F1 12 Tf 10 50 Td (Secret) Tj ET\n",
+        )
+        .expect("write markup");
+        assert_eq!(exec(&["create", "-o", &src, &markup]).0, EXIT_OK);
+
+        // F-08: `-U secret` without `-E` automatically encrypts with aes-256.
+        let (code, out, err) = exec(&["clean", "-U", "secret", "--json", &src, &enc_u]);
+        assert_eq!(code, EXIT_OK, "clean -U stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("clean json");
+        assert_eq!(j["encryption_method"], "aes-256");
+        assert_eq!(j["encryption_defaulted"], true);
+
+        let locked = rupdf::Document::open(&enc_u).expect("open encrypted header");
+        assert!(
+            locked.needs_password(),
+            "clean -U without -E must produce a password-protected PDF"
+        );
+        let unlocked = rupdf_pdf::syntax::File::open(
+            std::sync::Arc::from(fs::read(&enc_u).expect("read enc_u")),
+            &rupdf_pdf::syntax::OpenOptions {
+                password: Some("secret".to_owned()),
+                ..rupdf_pdf::syntax::OpenOptions::default()
+            },
+        )
+        .expect("unlock with user password");
+        assert!(unlocked.is_encrypted());
+
+        // `-O ownerpw` without `-E` also defaults to aes-256 and logs note in verbose mode.
+        let (code, _, err) = exec(&["clean", "-O", "ownerpw", "-v", &src, &enc_o]);
+        assert_eq!(code, EXIT_OK, "clean -O stderr: {err}");
+        assert!(
+            err.contains("aes-256"),
+            "verbose stderr must note defaulted aes-256: {err}"
+        );
+        let opened_o = rupdf_pdf::syntax::File::open(
+            std::sync::Arc::from(fs::read(&enc_o).expect("read enc_o")),
+            &rupdf_pdf::syntax::OpenOptions::default(),
+        )
+        .expect("open owner-encrypted pdf");
+        assert!(opened_o.is_encrypted());
+
+        // F-16: `clean -h` documents aes-256-gcm interop limitation and recommends aes-256.
+        let (hcode, help, _) = exec(&["clean", "-h"]);
+        assert_eq!(hcode, EXIT_OK);
+        assert!(help.contains("aes-256-gcm"));
+        assert!(help.contains("experimental"));
+        assert!(help.contains("interoperability"));
+    }
+
+    fn build_minimal_avif_bytes() -> Vec<u8> {
+        fn make_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let len = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn make_full_box(kind: &[u8; 4], ver: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.push(ver);
+            body.push(((flags >> 16) & 0xFF) as u8);
+            body.push(((flags >> 8) & 0xFF) as u8);
+            body.push((flags & 0xFF) as u8);
+            body.extend_from_slice(payload);
+            make_box(kind, &body)
+        }
+
+        let ftyp = make_box(b"ftyp", b"avif\0\0\0\0mif1avif");
+        let mut hdlr_body = vec![0_u8; 4];
+        hdlr_body.extend_from_slice(b"pict");
+        hdlr_body.extend_from_slice(&[0_u8; 13]);
+        let hdlr = make_full_box(b"hdlr", 0, 0, &hdlr_body);
+        let pitm = make_full_box(b"pitm", 0, 0, &1_u16.to_be_bytes());
+
+        let mut infe_body = Vec::new();
+        infe_body.extend_from_slice(&1_u16.to_be_bytes());
+        infe_body.extend_from_slice(&0_u16.to_be_bytes());
+        infe_body.extend_from_slice(b"av01");
+        infe_body.push(0);
+        let infe = make_full_box(b"infe", 2, 0, &infe_body);
+        let mut iinf_body = 1_u16.to_be_bytes().to_vec();
+        iinf_body.extend(infe);
+        let iinf = make_full_box(b"iinf", 0, 0, &iinf_body);
+
+        let mut ispe_body = Vec::new();
+        ispe_body.extend_from_slice(&16_u32.to_be_bytes());
+        ispe_body.extend_from_slice(&16_u32.to_be_bytes());
+        let ispe = make_full_box(b"ispe", 0, 0, &ispe_body);
+        let pixi = make_full_box(b"pixi", 0, 0, &[3, 8, 8, 8]);
+        let av1c = make_box(b"av1C", &[0x81, 0x00, 0x00, 0x00]);
+        let mut ipco_body = Vec::new();
+        ipco_body.extend(ispe);
+        ipco_body.extend(pixi);
+        ipco_body.extend(av1c);
+        let ipco = make_box(b"ipco", &ipco_body);
+
+        let mut ipma_body = Vec::new();
+        ipma_body.extend_from_slice(&1_u32.to_be_bytes());
+        ipma_body.extend_from_slice(&1_u16.to_be_bytes());
+        ipma_body.extend_from_slice(&[3, 1, 2, 3]);
+        let ipma = make_full_box(b"ipma", 0, 0, &ipma_body);
+
+        let mut iprp_body = ipco;
+        iprp_body.extend(ipma);
+        let iprp = make_box(b"iprp", &iprp_body);
+
+        let payload = [0x0A, 0x00, 0x00, 0x00];
+        let idat = make_box(b"idat", &payload);
+        let mut iloc_body = vec![0x44, 0x00];
+        iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+        iloc_body.extend_from_slice(&0_u32.to_be_bytes());
+        iloc_body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let iloc = make_full_box(b"iloc", 1, 0, &iloc_body);
+
+        let mut meta_children = Vec::new();
+        meta_children.extend(hdlr);
+        meta_children.extend(pitm);
+        meta_children.extend(iinf);
+        meta_children.extend(iloc);
+        meta_children.extend(iprp);
+        meta_children.extend(idat);
+        let meta = make_full_box(b"meta", 0, 0, &meta_children);
+
+        let mut file = ftyp;
+        file.extend(meta);
+        file
+    }
+
+    #[test]
+    fn draw_and_convert_warn_on_avif_and_enforce_strict_warnings() {
+        let tmp = TempDir::new("audit_f07_warnings");
+        let avif_path = tmp.file("sample.avif");
+        let out_png = tmp.file("out.png");
+        let conv_png = tmp.file("conv.png");
+        fs::write(&avif_path, build_minimal_avif_bytes()).expect("write avif");
+
+        let (code, out, err) = exec(&["draw", "--json", "-o", &out_png, &avif_path]);
+        assert_eq!(code, EXIT_OK, "default draw on AVIF stderr: {err}");
+        assert!(
+            err.contains("warning:") && err.contains("AVIF"),
+            "expected AVIF warning on stderr, got: {err}"
+        );
+        let j: Value = serde_json::from_str(&out).expect("draw avif json");
+        assert!(
+            !j["warnings"].as_array().expect("warnings").is_empty(),
+            "JSON warnings array must not be empty for AVIF"
+        );
+
+        let (strict_code, _, strict_err) =
+            exec(&["--strict-warnings", "draw", "-o", &out_png, &avif_path]);
+        assert_eq!(
+            strict_code, EXIT_CHECK_FAILED,
+            "--strict-warnings must fail on AVIF warning: {strict_err}"
+        );
+
+        let (conv_code, _, conv_err) =
+            exec(&["--strict-warnings", "convert", "-o", &conv_png, &avif_path]);
+        assert_eq!(
+            conv_code, EXIT_CHECK_FAILED,
+            "--strict-warnings convert must fail on AVIF warning: {conv_err}"
+        );
+        assert!(conv_err.contains("AVIF"));
+    }
+
+    #[test]
+    fn draw_percent_d_uses_document_page_numbers_and_clamps_ranges() {
+        let tmp = TempDir::new("audit_f09_draw_pages");
+        let mut markups = Vec::new();
+        for idx in 1..=4 {
+            let m = tmp.file(&format!("p{idx}.txt"));
+            fs::write(
+                &m,
+                format!(
+                    "%%MediaBox 0 0 100 60\n%%Font F1 Helvetica\nBT /F1 12 Tf 10 30 Td (Page {idx}) Tj ET\n"
+                ),
+            )
+            .expect("write markup");
+            markups.push(m);
+        }
+        let pdf = tmp.file("four.pdf");
+        let mut create_args: Vec<&str> = vec!["create", "-o", &pdf];
+        for m in &markups {
+            create_args.push(m.as_str());
+        }
+        assert_eq!(exec(&create_args).0, EXIT_OK);
+
+        // Direct raster path: pages 3-4 write page-3.png and page-4.png (NOT 1 and 2).
+        let pat_png = tmp.file("page-%d.png");
+        let (code, _, err) = exec(&["draw", "-o", &pat_png, &pdf, "3-4"]);
+        assert_eq!(code, EXIT_OK, "draw 3-4 stderr: {err}");
+        assert!(fs::metadata(tmp.file("page-3.png")).is_ok());
+        assert!(fs::metadata(tmp.file("page-4.png")).is_ok());
+        assert!(fs::metadata(tmp.file("page-1.png")).is_err());
+
+        // Streaming banded path: pages 3-4 write band-03.png and band-04.png.
+        let pat_band = tmp.file("band-%02d.png");
+        let (code, _, err) = exec(&["draw", "-B", "16", "-o", &pat_band, &pdf, "3-4"]);
+        assert_eq!(code, EXIT_OK, "draw -B 3-4 stderr: {err}");
+        assert!(fs::metadata(tmp.file("band-03.png")).is_ok());
+        assert!(fs::metadata(tmp.file("band-04.png")).is_ok());
+        assert!(fs::metadata(tmp.file("band-01.png")).is_err());
+
+        // Vector SVG path: pages 3-4 write vec-3.svg and vec-4.svg.
+        let pat_svg = tmp.file("vec-%d.svg");
+        let (code, _, err) = exec(&["draw", "-F", "svg", "-o", &pat_svg, &pdf, "3-4"]);
+        assert_eq!(code, EXIT_OK, "draw svg 3-4 stderr: {err}");
+        assert!(fs::metadata(tmp.file("vec-3.svg")).is_ok());
+        assert!(fs::metadata(tmp.file("vec-4.svg")).is_ok());
+        assert!(fs::metadata(tmp.file("vec-1.svg")).is_err());
+
+        // Single non-pattern page output writes exact filename.
+        let single_png = tmp.file("single.png");
+        let (code, _, err) = exec(&["draw", "-o", &single_png, &pdf, "3"]);
+        assert_eq!(code, EXIT_OK, "draw single page 3 stderr: {err}");
+        assert!(fs::metadata(&single_png).is_ok());
+
+        // Clamped range `2-9999` renders pages 2, 3, 4 without erroring.
+        let pat_clamped = tmp.file("clamped-%d.png");
+        let (code, out, err) = exec(&["draw", "--json", "-o", &pat_clamped, &pdf, "2-9999"]);
+        assert_eq!(code, EXIT_OK, "draw clamped 2-9999 stderr: {err}");
+        let j: Value = serde_json::from_str(&out).expect("clamped json");
+        assert_eq!(j["rendered_pages"], 3);
+        assert!(fs::metadata(tmp.file("clamped-2.png")).is_ok());
+        assert!(fs::metadata(tmp.file("clamped-4.png")).is_ok());
+    }
+
+    #[test]
+    fn timeout_watchdog_cancels_token_and_validates_cli_flag() {
+        // 1. Watchdog fires cleanly and sets CancelToken + timed_out flag.
+        let cancel = CancelToken::new();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let guard = TimeoutGuard::start(
+            Duration::from_millis(25),
+            cancel.clone(),
+            Arc::clone(&timed_out),
+        );
+        thread::sleep(Duration::from_millis(80));
+        drop(guard);
+        assert!(cancel.is_cancelled());
+        assert!(timed_out.load(Ordering::Relaxed));
+
+        // 2. Early drop stops a long watchdog immediately without cancelling.
+        let cancel2 = CancelToken::new();
+        let timed_out2 = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let guard2 = TimeoutGuard::start(
+            Duration::from_secs(60),
+            cancel2.clone(),
+            Arc::clone(&timed_out2),
+        );
+        drop(guard2);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!cancel2.is_cancelled());
+        assert!(!timed_out2.load(Ordering::Relaxed));
+
+        // 3. CLI `--timeout` argument validation and normal success path.
+        assert_eq!(exec(&["--timeout", "0", "version"]).0, EXIT_USAGE);
+        assert_eq!(exec(&["--timeout=-2", "version"]).0, EXIT_USAGE);
+        assert_eq!(exec(&["--timeout", "abc", "version"]).0, EXIT_USAGE);
+        assert_eq!(exec(&["--timeout", "10", "version"]).0, EXIT_OK);
+        assert_eq!(exec(&["--timeout=10", "version"]).0, EXIT_OK);
+    }
+
+    #[test]
+    fn multicall_raster_presets_and_reading_order_work_end_to_end() {
+        let tmp = TempDir::new("audit_multicall_presets_order");
+        let markup = tmp.file("doc.txt");
+        let pdf = tmp.file("doc.pdf");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 240 160\n\
+             %%Font F1 Helvetica\n\
+             BT /F1 14 Tf 20 120 Td (Heading One) Tj 0 -24 Td (Body paragraph text.) Tj ET\n",
+        )
+        .expect("write markup");
+        assert_eq!(exec(&["create", "-o", &pdf, &markup]).0, EXIT_OK);
+
+        // 1. Multicall argv[0] detection and dispatch.
+        assert_eq!(
+            detect_program_name(Some("/usr/local/bin/rupdf-raster")),
+            "rupdf-raster"
+        );
+        assert_eq!(
+            detect_program_name(Some(r"C:\bin\RUPDF-RASTER.EXE")),
+            "rupdf-raster"
+        );
+        let pwg_multi = tmp.file("multi.pwg");
+        let multi_args: Vec<String> = ["-r", "72", "-F", "pwg", "-o", &pwg_multi, &pdf]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mcode = {
+            let mut io = RunIo::new(&mut out, &mut err, "rupdf");
+            run_multicall_with_io(Some("/usr/bin/rupdf-raster"), &multi_args, &mut io)
+        };
+        assert_eq!(
+            mcode,
+            EXIT_OK,
+            "multicall stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(fs::metadata(&pwg_multi).expect("pwg exists").len() > 0);
+
+        // 2. `rupdf raster` subcommand.
+        let pwg_sub = tmp.file("sub.pwg");
+        let (code, _, err) = exec(&["raster", "-r", "72", "-F", "pwg", "-o", &pwg_sub, &pdf]);
+        assert_eq!(code, EXIT_OK, "rupdf raster stderr: {err}");
+        assert!(fs::metadata(&pwg_sub).expect("sub pwg").len() > 0);
+
+        // 3. `convert --preset <archive|print|web|rag|editable>`.
+        let arch_pdf = tmp.file("arch.pdf");
+        let (code, jout, err) = exec(&[
+            "convert", "--preset", "archive", "--json", "-o", &arch_pdf, &pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "preset archive stderr: {err}");
+        let j: Value = serde_json::from_str(&jout).expect("archive json");
+        assert_eq!(j["preset"], "archive");
+
+        let web_pdf = tmp.file("web.pdf");
+        let (code, _, err) = exec(&["convert", "--preset", "web", "-o", &web_pdf, &pdf]);
+        assert_eq!(code, EXIT_OK, "preset web stderr: {err}");
+        let web_bytes = fs::read(&web_pdf).expect("read web pdf");
+        assert!(
+            web_bytes
+                .windows(b"/Linearized".len())
+                .any(|w| w == b"/Linearized"),
+            "web preset PDF must be linearized"
+        );
+
+        let rag_jsonl = tmp.file("chunks.jsonl");
+        let (code, _, err) = exec(&["convert", "--preset", "rag", "-o", &rag_jsonl, &pdf]);
+        assert_eq!(code, EXIT_OK, "preset rag jsonl stderr: {err}");
+        let jsonl_text = fs::read_to_string(&rag_jsonl).expect("read jsonl");
+        assert!(!jsonl_text.trim().is_empty());
+        for line in jsonl_text.lines() {
+            let chunk: Value = serde_json::from_str(line).expect("valid jsonl chunk");
+            assert!(chunk["text"].is_string());
+        }
+
+        let edit_docx = tmp.file("editable.docx");
+        let (code, _, err) = exec(&["convert", "--preset", "editable", "-o", &edit_docx, &pdf]);
+        assert_eq!(code, EXIT_OK, "preset editable stderr: {err}");
+        assert!(fs::read(&edit_docx).expect("read docx").starts_with(b"PK"));
+
+        let print_tif = tmp.file("print.tif");
+        let (code, _, err) = exec(&["convert", "--preset", "print", "-o", &print_tif, &pdf]);
+        assert_eq!(code, EXIT_OK, "preset print stderr: {err}");
+        assert!(fs::metadata(&print_tif).expect("tif").len() > 0);
+
+        // 4. F-10 `--order <auto|stream|layout|visual>` on `draw`.
+        for mode in ["auto", "stream", "layout", "visual"] {
+            let (code, txt, err) = exec(&["draw", "-F", "txt", "--order", mode, &pdf]);
+            assert_eq!(code, EXIT_OK, "draw --order {mode} stderr: {err}");
+            assert!(
+                txt.contains("Heading One"),
+                "draw --order {mode} output: {txt:?}"
+            );
+        }
+        assert_eq!(
+            exec(&["draw", "-F", "txt", "--order", "sideways", &pdf]).0,
+            EXIT_USAGE
+        );
+        assert_eq!(
+            exec(&[
+                "draw",
+                "-F",
+                "png",
+                "--order",
+                "stream",
+                "-o",
+                &tmp.file("x.png"),
+                &pdf
+            ])
+            .0,
+            EXIT_USAGE
         );
     }
 }

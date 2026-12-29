@@ -15,7 +15,7 @@
     <Authors>abelokoj</Authors>
     <Description>Pure-Rust multi-format document engine (.NET 8 bindings for PDF, XPS, SVG, EPUB, HTML, Office, Barcodes, and OCR)</Description>
     <PackageLicenseExpression>AGPL-3.0-or-later</PackageLicenseExpression>
-    <RepositoryUrl>https://github.com/abelokoj/rs-lab-2026</RepositoryUrl>
+    <RepositoryUrl>https://github.com/abelokoj/RuPDF</RepositoryUrl>
     <DefaultItemExcludes>$(DefaultItemExcludes);tests/**</DefaultItemExcludes>
   </PropertyGroup>
 

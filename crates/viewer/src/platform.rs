@@ -538,12 +538,18 @@ impl DesktopRunner {
                 }
                 PlatformCommand::PrintDocument => {
                     let spooler = crate::print_job::SystemCommandSpooler::system_default();
-                    let cfg = crate::print_job::PrintJobConfig::new(self.app.window_title());
-                    match self.app.print_active_tab(&cfg, &spooler) {
+                    let result = self
+                        .app
+                        .build_print_job_config()
+                        .and_then(|cfg| self.app.print_active_tab(&cfg, &spooler));
+                    match result {
                         Ok(summary) => {
                             self.app.announce(format!(
-                                "Submitted print job {} ({} page(s), {} bytes)",
-                                summary.job_id, summary.pages_printed, summary.bytes_spooled
+                                "Submitted print job {} ({} impression(s), {} cop(y/ies), {} bytes)",
+                                summary.job_id,
+                                summary.pages_printed,
+                                summary.copies,
+                                summary.bytes_spooled
                             ));
                         }
                         Err(err) => self.app.announce(format!("Print failed: {err}")),

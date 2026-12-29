@@ -11,8 +11,8 @@ use rupdf_display::DisplayList;
 use rupdf_stext::StextOptions;
 
 use super::common::{
-    CellValue, NumberFormat, SheetTable, TableCollector, col_letters, doc_title, extract_page,
-    modified_timestamp, parse_cell_value, take_semantic_stext,
+    CellValue, NumberFormat, SheetTable, TableCollector, col_letters, doc_title, excel_date_serial,
+    extract_page, modified_timestamp, parse_cell_value, take_semantic_stext,
 };
 use crate::pages::{Context, DocumentInfo, PageExtras, PageWriter};
 use crate::{OutputError, Sink, ZipMethod, ZipWriter};
@@ -29,6 +29,7 @@ const STYLE_CURRENCY_EUR: u32 = 4;
 const STYLE_CURRENCY_GBP: u32 = 5;
 const STYLE_CURRENCY_JPY: u32 = 6;
 const STYLE_CURRENCY_GENERIC: u32 = 7;
+const STYLE_DATE: u32 = 8;
 
 /// Deduplicated shared strings table in deterministic insertion order.
 #[derive(Default)]
@@ -289,6 +290,14 @@ fn append_sheet_rows(
                         format_real(value)
                     );
                 }
+                CellValue::Date { year, month, day } => {
+                    let serial = excel_date_serial(year, month, day);
+                    let _ = write!(
+                        xml,
+                        "<c r=\"{col_ref}\" s=\"{STYLE_DATE}\"><v>{}</v></c>",
+                        format_real(serial)
+                    );
+                }
                 CellValue::Bool(flag) => {
                     let _ = write!(
                         xml,
@@ -334,19 +343,21 @@ const ROOT_RELS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"y
 
 const STYLES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n\
-<numFmts count=\"4\">\n\
+<numFmts count=\"5\">\n\
   <numFmt numFmtId=\"164\" formatCode=\"&quot;$&quot;#,##0.00\"/>\n\
   <numFmt numFmtId=\"165\" formatCode=\"&quot;\u{20AC}&quot;#,##0.00\"/>\n\
   <numFmt numFmtId=\"166\" formatCode=\"&quot;\u{00A3}&quot;#,##0.00\"/>\n\
   <numFmt numFmtId=\"167\" formatCode=\"&quot;\u{00A5}&quot;#,##0.00\"/>\n\
+  <numFmt numFmtId=\"168\" formatCode=\"yyyy-mm-dd\"/>\n\
 </numFmts>\n\
 <fonts count=\"2\">\n\
   <font><sz val=\"11\"/><name val=\"Calibri\"/></font>\n\
   <font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font>\n\
 </fonts>\n\
-<fills count=\"2\">\n\
+<fills count=\"3\">\n\
   <fill><patternFill patternType=\"none\"/></fill>\n\
   <fill><patternFill patternType=\"gray125\"/></fill>\n\
+  <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE8EEF5\"/></patternFill></fill>\n\
 </fills>\n\
 <borders count=\"1\">\n\
   <border><left/><right/><top/><bottom/><diagonal/></border>\n\
@@ -354,15 +365,16 @@ const STYLES_XML: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"
 <cellStyleXfs count=\"1\">\n\
   <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\n\
 </cellStyleXfs>\n\
-<cellXfs count=\"8\">\n\
+<cellXfs count=\"9\">\n\
   <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\n\
-  <xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>\n\
+  <xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\"/>\n\
   <xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
   <xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
   <xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
   <xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
   <xf numFmtId=\"167\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
   <xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
+  <xf numFmtId=\"168\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>\n\
 </cellXfs>\n\
 </styleSheet>\n";
 
@@ -619,5 +631,27 @@ mod tests {
             sst.contains(">(1)</t>") && sst.contains(">(2)</t>"),
             "{sst}"
         );
+    }
+
+    #[test]
+    fn xlsx_writes_typed_iso_date_cells() {
+        let p = table_page(&[
+            ("Event", "Date", "Status"),
+            ("Launch", "2024-01-15", "TRUE"),
+        ]);
+        let (sink, buffer) = Sink::memory();
+        let mut writer =
+            create_writer(OutputFormat::Xlsx, WriterOptions::default(), sink).expect("writer");
+        writer.add_page(&p).expect("page");
+        writer.finish().expect("finish");
+
+        let zip = archive::open(buffer.take().into()).expect("ZIP");
+        let sheet = String::from_utf8(
+            zip.read("xl/worksheets/sheet1.xml", 4 << 20)
+                .expect("sheet"),
+        )
+        .expect("UTF-8");
+        assert!(sheet.contains("r=\"B2\" s=\"8\"><v>45306</v>"), "{sheet}");
+        assert!(sheet.contains("r=\"C2\" t=\"b\"><v>1</v>"), "{sheet}");
     }
 }

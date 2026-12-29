@@ -15,8 +15,10 @@ use crate::{ReadingOrder, StextOptions, Style, TextRole, Tuning};
 const MAX_DEPTH: usize = 64;
 /// Pages with more blocks than this get no search for footnotes, which compares all of them.
 const MAX_COMPARED: usize = 4096;
-/// Footnotes start below this share of the page height.
-const FOOTNOTE_TOP: f32 = 0.4;
+/// Footnotes without a separator rule start below this share of the page height.
+const FOOTNOTE_TOP: f32 = 0.65;
+/// Footnotes below a short separator rule may start below this share of the page height.
+const FOOTNOTE_RULE_TOP: f32 = 0.4;
 /// Share of the page width that the line above footnotes covers at most.
 const FOOTNOTE_RULE_WIDTH: f32 = 0.6;
 /// Lowest heading level.
@@ -257,6 +259,7 @@ fn is_background(slot: &Slot, page: &Page<'_>) -> bool {
 fn find_footnotes(slots: &mut [Slot], blocks: &[RawBlock], page: &Page<'_>, body_size: f32) {
     let tuning = &page.options.tuning;
     let top = page.bounds.y0 + FOOTNOTE_TOP * page.bounds.height();
+    let rule_top = page.bounds.y0 + FOOTNOTE_RULE_TOP * page.bounds.height();
     let widest = FOOTNOTE_RULE_WIDTH * page.bounds.width();
     let mut rules: Vec<&Rule> = page
         .rules
@@ -283,7 +286,7 @@ fn find_footnotes(slots: &mut [Slot], blocks: &[RawBlock], page: &Page<'_>, body
     };
     let mut candidates: Vec<Slot> = slots
         .iter()
-        .filter(|slot| slot.part == Part::Body && slot.area.y0 >= top && is_small(slot))
+        .filter(|slot| slot.part == Part::Body && slot.area.y0 >= rule_top && is_small(slot))
         .copied()
         .collect();
     candidates.sort_by(|a, b| a.area.y0.total_cmp(&b.area.y0));
@@ -319,7 +322,9 @@ fn find_footnotes(slots: &mut [Slot], blocks: &[RawBlock], page: &Page<'_>, body
             .get(slot.index)
             .and_then(RawBlock::as_text)
             .is_some_and(starts_with_mark);
-        if !has_content_below && (continues || has_mark || is_below_rule(&slot)) {
+        let below_rule = is_below_rule(&slot);
+        let in_footnote_zone = slot.area.y0 >= top;
+        if !has_content_below && (below_rule || (in_footnote_zone && (continues || has_mark))) {
             if slot.area.x0 < slot.area.x1 {
                 found_cover.add(Span::new(slot.area.x0, slot.area.x1), 0.0);
             }
@@ -361,13 +366,15 @@ fn starts_with_mark(text: &RawText) -> bool {
         )
         || ((1..=MAX_DIGITS).contains(&digits)
             && line.letters().nth(digits).is_some_and(char::is_whitespace))
-        || list_marker(line.letters()).is_some()
 }
 
 /// Bands of the page that share their columns.
 struct Group {
     slots: Vec<Slot>,
     cover: Cover,
+    /// Vertical extent of all slots in the group.
+    top: f32,
+    bottom: f32,
     /// Whether text stands side by side.
     has_columns: bool,
 }
@@ -399,13 +406,20 @@ impl Layout<'_> {
         let mut body = Vec::new();
         self.divide(of_part(Part::Body), 0, &mut body, cancel)?;
         if let Some(tags) = page.tags {
-            let mut slots: Vec<Slot> = body.into_iter().flat_map(|(_, slots)| slots).collect();
+            let slots: Vec<Slot> = body.into_iter().flat_map(|(_, slots)| slots).collect();
+            let (mut tagged, extras): (Vec<Slot>, Vec<Slot>) = slots
+                .into_iter()
+                .partition(|slot| slot.node != 0 && !tags.is_artifact(slot.node));
             // The sort is stable, so parts of one element stay in the order found above.
-            slots.sort_by_key(|slot| {
-                let is_extra = slot.node == 0 || tags.is_artifact(slot.node);
-                (is_extra, if is_extra { 0 } else { tags.rank(slot.node) })
-            });
-            body = vec![(Part::Body, slots)];
+            tagged.sort_by_key(|slot| tags.rank(slot.node));
+            let merged = if extras.is_empty() {
+                tagged
+            } else if tagged.is_empty() {
+                extras
+            } else {
+                merge_extras_visually(tagged, extras, self.is_rtl)
+            };
+            body = vec![(Part::Body, merged)];
         }
         let mut notes = Vec::new();
         self.divide(of_part(Part::Footnotes), 0, &mut notes, cancel)?;
@@ -539,16 +553,25 @@ impl Layout<'_> {
         let mut groups: Vec<Group> = Vec::new();
         for band in self.bands(slots) {
             cancel.check()?;
+            let (top, bottom) = band
+                .iter()
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), slot| {
+                    (t.min(slot.area.y0), b.max(slot.area.y1))
+                });
             let cover = self.cover(&band);
             let next = Group {
                 has_columns: self.columns(&cover).len() >= 2,
                 slots: band,
                 cover,
+                top,
+                bottom,
             };
             let joined = groups.last().and_then(|last| self.join(last, &next));
             match (groups.last_mut(), joined) {
                 (Some(last), Some(cover)) => {
                     last.cover = cover;
+                    last.top = last.top.min(next.top);
+                    last.bottom = last.bottom.max(next.bottom);
                     last.has_columns |= next.has_columns;
                     last.slots.extend(next.slots);
                 }
@@ -563,6 +586,12 @@ impl Layout<'_> {
         let cover = last.cover.union(&next.cover, self.min_gap());
         if !last.has_columns && !next.has_columns {
             return Some(cover);
+        }
+        // Keep standalone single-column headers, dates, or notes apart from a multi-column region
+        // when separated by a distinct vertical gap.
+        let vertical_gap = next.top - last.bottom;
+        if (!last.has_columns || !next.has_columns) && vertical_gap > 2.5 * self.size {
+            return None;
         }
         // Lines that are set apart from each other, as in a letterhead, start no columns.
         let can_start = last.has_columns || last.cover.spans().len() == 1;
@@ -613,7 +642,7 @@ impl Layout<'_> {
                 cover.add(Span::new(slot.area.x0, slot.area.x1), 0.0);
             }
             let count = cover.spans().len();
-            row.sort_by_key(|slot| {
+            let stack_of = |slot: &Slot| {
                 let stack = cover
                     .spans()
                     .partition_point(|span| span.end < slot.area.x1);
@@ -622,10 +651,99 @@ impl Layout<'_> {
                 } else {
                     stack
                 }
-            });
+            };
+            row.sort_by_key(stack_of);
+            // Within each stack, horizontally adjacent blocks that share vertical extent (e.g.
+            // slightly touching bounding boxes on the same visual line) still sort across the line.
+            for group in row.chunk_by_mut(|a, b| stack_of(a) == stack_of(b)) {
+                if group.len() < 2 {
+                    continue;
+                }
+                let mut start = 0;
+                while start < group.len() {
+                    let extent = (group[start].area.y0, group[start].area.y1);
+                    let mut end = start + 1;
+                    while end < group.len() {
+                        let own = (group[end].area.y0, group[end].area.y1);
+                        let smaller = group[end].area.height().min(extent.1 - extent.0);
+                        if smaller > 0.0 && shared(extent, own) >= 0.5 * smaller {
+                            end += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if end - start > 1 {
+                        if self.is_rtl {
+                            group[start..end].sort_by(|a, b| b.area.x1.total_cmp(&a.area.x1));
+                        } else {
+                            group[start..end].sort_by(|a, b| a.area.x0.total_cmp(&b.area.x0));
+                        }
+                    }
+                    start = end;
+                }
+            }
         }
         sorted.append(row);
     }
+}
+
+/// Interleaves untagged and artifact slots into `tagged` near their visual positions so top page
+/// numbers, banners, and untagged elements are not pushed to the end of a tagged page.
+fn merge_extras_visually(tagged: Vec<Slot>, extras: Vec<Slot>, is_rtl: bool) -> Vec<Slot> {
+    let min_y0 = tagged
+        .iter()
+        .map(|slot| slot.area.y0)
+        .fold(f32::INFINITY, f32::min);
+    let max_y1 = tagged
+        .iter()
+        .map(|slot| slot.area.y1)
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    let mut placements: Vec<(usize, usize, Slot)> = Vec::with_capacity(extras.len());
+    for (order_idx, extra) in extras.into_iter().enumerate() {
+        let half_line = 0.5 * extra.size.max(1.0);
+        let insert_at = if extra.area.y1 <= min_y0 + half_line || extra.area.y0 < min_y0 - half_line
+        {
+            0
+        } else if extra.area.y0 >= max_y1 - half_line {
+            tagged.len()
+        } else {
+            let is_after = |t: &Slot| {
+                let min_h = t.area.height().min(extra.area.height());
+                let same_row = min_h > 0.0
+                    && shared((t.area.y0, t.area.y1), (extra.area.y0, extra.area.y1))
+                        >= 0.5 * min_h;
+                if same_row {
+                    if is_rtl {
+                        t.area.x1 < extra.area.x1
+                    } else {
+                        t.area.x0 > extra.area.x0
+                    }
+                } else {
+                    t.area.y0 > extra.area.y0 + half_line
+                }
+            };
+            let same_col = tagged.iter().position(|t| {
+                shared((t.area.x0, t.area.x1), (extra.area.x0, extra.area.x1)) > 0.0 && is_after(t)
+            });
+            same_col
+                .or_else(|| tagged.iter().position(is_after))
+                .unwrap_or(tagged.len())
+        };
+        placements.push((insert_at, order_idx, extra));
+    }
+    placements.sort_by_key(|(pos, order_idx, _)| (*pos, *order_idx));
+
+    let mut merged = Vec::with_capacity(tagged.len() + placements.len());
+    let mut extras_iter = placements.into_iter().peekable();
+    for (idx, slot) in tagged.into_iter().enumerate() {
+        while let Some((_, _, extra)) = extras_iter.next_if(|(pos, _, _)| *pos <= idx) {
+            merged.push(extra);
+        }
+        merged.push(slot);
+    }
+    merged.extend(extras_iter.map(|(_, _, extra)| extra));
+    merged
 }
 
 /// Decides for each block of text what it is.
@@ -930,5 +1048,32 @@ mod tests {
             .map(|region| region.blocks.iter().map(|block| block.seq).collect())
             .collect();
         assert_eq!(order, [vec![1, 4, 2], vec![5, 8, 9]]);
+    }
+
+    #[test]
+    fn top_right_date_above_two_columns_precedes_both_columns() {
+        let slots = [
+            text_slot(0, 420.0, 40.0, 550.0, 52.0),
+            text_slot(1, 50.0, 100.0, 280.0, 400.0),
+            text_slot(2, 310.0, 100.0, 550.0, 400.0),
+        ];
+        assert_eq!(
+            order(&slots, false),
+            [
+                (Part::Body, vec![0]),
+                (Part::Body, vec![1]),
+                (Part::Body, vec![2]),
+            ]
+        );
+    }
+
+    #[test]
+    fn touching_blocks_on_same_row_sort_left_to_right() {
+        let slots = [
+            // Right block sits 0.5 pt higher than left block and touches at x = 200.
+            text_slot(0, 200.0, 100.0, 350.0, 112.0),
+            text_slot(1, 50.0, 100.5, 200.0, 112.5),
+        ];
+        assert_eq!(order(&slots, false), [(Part::Body, vec![1, 0])]);
     }
 }

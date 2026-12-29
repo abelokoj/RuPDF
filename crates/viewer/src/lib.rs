@@ -75,13 +75,14 @@ pub use panels::{
 pub use platform::run_desktop;
 pub use print_job::{
     CollationMode, DEFAULT_PRINT_DPI, LETTER_HEIGHT_PT, LETTER_WIDTH_PT, MemorySpooler,
-    PrintColorMode, PrintDuplex, PrintJobConfig, PrintJobSummary, PrintOrientation, PrintPageRange,
-    PrintPageRaster, PrintScalingMode, PrintSpooler, RecordedPrintJob, SystemCommandSpooler,
-    execute_print_job,
+    PrintColorMode, PrintDuplex, PrintJobConfig, PrintJobSummary, PrintOptions, PrintOrientation,
+    PrintPageRange, PrintPageRaster, PrintScalingMode, PrintSpooler, RecordedPrintJob,
+    SystemCommandSpooler, execute_print_job,
 };
 pub use synctex::{SyncTeXIndex, SyncTeXNodeKind, SyncTeXSourceLocation, SyncTeXTarget};
 pub use tabs::{
-    DocumentSource, DocumentTab, ModalDialog, PendingHttpLoad, TabId, TextSelectionState, ViewerApp,
+    DocumentSource, DocumentTab, ModalDialog, PendingHttpLoad, PrintDialogField, TabId,
+    TextSelectionState, ViewerApp,
 };
 pub use tiles::{
     AsyncTileWorker, DEFAULT_PREVIEW_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES,
@@ -163,6 +164,8 @@ const _: () = {
     assert_send_sync::<PrintColorMode>();
     assert_send_sync::<CollationMode>();
     assert_send_sync::<PrintJobConfig>();
+    assert_send_sync::<PrintOptions>();
+    assert_send_sync::<PrintDialogField>();
     assert_send_sync::<PrintPageRaster>();
     assert_send_sync::<PrintJobSummary>();
     assert_send_sync::<RecordedPrintJob>();

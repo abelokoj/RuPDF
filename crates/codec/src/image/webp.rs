@@ -6,7 +6,8 @@ use image_webp::{DecodingError, WebPDecoder};
 
 use super::exif::Exif;
 use super::{
-    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome, SampleModel,
+    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
+    SampleModel, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -37,6 +38,8 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     } else {
         AlphaMode::None
     };
+    let samples = 3 + usize::from(alpha != AlphaMode::None);
+    validate_decode_dimensions(width, height, samples, 8, data.len(), options.limit, 0)?;
     let mut image = ImageData::new(width, height, 8, SampleModel::Rgb, alpha, options.limit)?;
     let result = if reader.is_animated() {
         // The crate keeps a canvas of four bytes per pixel, and counts them in 32 bits.

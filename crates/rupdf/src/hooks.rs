@@ -49,14 +49,14 @@ impl SvgGlyphs for SvgGlyphRenderer {
 pub(crate) struct SvgFilterRasterizer {
     limits: Limits,
     diagnostics: Diagnostics,
-    svg_glyphs: Arc<dyn SvgGlyphs>,
+    svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
 }
 
 impl SvgFilterRasterizer {
     pub(crate) fn new(
         limits: Limits,
         diagnostics: Diagnostics,
-        svg_glyphs: Arc<dyn SvgGlyphs>,
+        svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
     ) -> Self {
         Self {
             limits,
@@ -91,7 +91,7 @@ impl Rasterizer for SvgFilterRasterizer {
         options.limits = self.limits;
         options.cancel = cancel.clone();
         options.diagnostics = self.diagnostics.clone();
-        options.svg_glyphs = Some(Arc::clone(&self.svg_glyphs));
+        options.svg_glyphs = self.svg_glyphs.clone();
 
         let pixmap = Renderer::new(options).render(list).ok()?;
         if pixmap.width() != size.0 || pixmap.height() != size.1 || pixmap.channels() != 4 {

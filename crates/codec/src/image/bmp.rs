@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::bytes::{Endian, linear_to_srgb, samples};
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, checked_size, jpeg, packed_stride, png,
+    SampleModel, checked_size, jpeg, packed_stride, png, validate_decode_dimensions,
 };
 use crate::{CcittParams, CodecError, Filter};
 
@@ -118,6 +118,18 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
             png::decode(header.pixels, &options)?
         }
     } else {
+        let model = header.model();
+        let alpha = header.alpha();
+        let samples = model.components() + usize::from(alpha != AlphaMode::None);
+        validate_decode_dimensions(
+            header.width,
+            header.height,
+            samples,
+            header.depth(),
+            data.len(),
+            options.limit,
+            0,
+        )?;
         header.decode(options.limit)?
     };
     let image = &mut decoded.image;

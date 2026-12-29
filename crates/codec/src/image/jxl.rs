@@ -7,7 +7,8 @@ use jxl_oxide::{AllocTracker, AuxBoxData, InitializeResult, JxlImage, JxlThreadP
 
 use super::exif::Exif;
 use super::{
-    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome, SampleModel,
+    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
+    SampleModel, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -39,6 +40,16 @@ pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
 pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     let (mut reader, damage) = open(data, options.limit)?;
     let (bits, model, alpha) = layout(&reader);
+    let samples = model.components() + usize::from(alpha != AlphaMode::None);
+    validate_decode_dimensions(
+        reader.width(),
+        reader.height(),
+        samples,
+        bits,
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let mut image = ImageData::new(
         reader.width(),
         reader.height(),

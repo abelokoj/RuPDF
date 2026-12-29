@@ -27,8 +27,8 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/abelokoj/rs-lab-2026"
-Repository = "https://github.com/abelokoj/rs-lab-2026"
+Homepage = "https://github.com/abelokoj/RuPDF"
+Repository = "https://github.com/abelokoj/RuPDF"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "mypy>=1.10"]

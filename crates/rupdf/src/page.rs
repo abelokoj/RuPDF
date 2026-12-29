@@ -5,7 +5,9 @@ use std::sync::{Arc, OnceLock};
 use rupdf_color::{ColorSpace, Separations};
 use rupdf_core::{CancelToken, Diagnostics, IntRect, Limits, Matrix, Rect};
 use rupdf_display::{DisplayList, Link, PageOptions, PageParts, Usage};
+#[cfg(feature = "pdf")]
 use rupdf_pdf::content::{PageChange, Presentation, Transition as PdfTransition};
+#[cfg(feature = "pdf")]
 use rupdf_pdf::interactive::{Annotation, annotations as pdf_annotations};
 use rupdf_render::{
     AlphaChannel, AntiAliasing, Background, Depth, Dithering, ImageFilter, OverprintMode, Pixmap,
@@ -231,7 +233,7 @@ impl RenderConfig {
         default_limits: Limits,
         cancel: &CancelToken,
         diagnostics: &Diagnostics,
-        default_svg_glyphs: &Arc<dyn SvgGlyphs>,
+        default_svg_glyphs: Option<&Arc<dyn SvgGlyphs>>,
     ) -> RenderOptions {
         let dpi = if self.dpi.is_finite() && self.dpi > 0.0 {
             self.dpi
@@ -281,11 +283,10 @@ impl RenderConfig {
         options.cancel = cancel.clone();
         options.diagnostics = diagnostics.clone();
         options.progress = self.progress.clone();
-        options.svg_glyphs = Some(
-            self.svg_glyphs
-                .clone()
-                .unwrap_or_else(|| Arc::clone(default_svg_glyphs)),
-        );
+        options.svg_glyphs = self
+            .svg_glyphs
+            .clone()
+            .or_else(|| default_svg_glyphs.cloned());
         options
     }
 }
@@ -494,6 +495,7 @@ impl Page {
     /// # Errors
     ///
     /// Returns [`Error`] if reading annotations from the PDF fails.
+    #[cfg(feature = "pdf")]
     pub fn annotations(&self) -> Result<Vec<Annotation>, Error> {
         match self.document.pdf_file() {
             Some(file) => Ok(pdf_annotations(file, self.index)?),
@@ -508,6 +510,7 @@ impl Page {
     /// # Errors
     ///
     /// Returns [`Error`] if the page cannot be read.
+    #[cfg(feature = "pdf")]
     pub fn transition(&self) -> Result<Option<PdfTransition>, Error> {
         Ok(self.presentation()?.transition)
     }
@@ -519,6 +522,7 @@ impl Page {
     /// # Errors
     ///
     /// Returns [`Error`] if the page cannot be read.
+    #[cfg(feature = "pdf")]
     pub fn presentation(&self) -> Result<Presentation, Error> {
         match self.document.as_pdf() {
             Some(pdf) => pdf
@@ -533,6 +537,7 @@ impl Page {
     /// # Errors
     ///
     /// Returns [`Error`] if either snapshot is locked or the page cannot be inspected.
+    #[cfg(feature = "pdf")]
     pub fn page_change_since(
         &self,
         earlier: &Document,

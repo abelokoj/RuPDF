@@ -11,7 +11,7 @@ use super::bytes::Endian;
 use super::exif::Exif;
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, only_frame, packed_stride,
+    SampleModel, only_frame, packed_stride, validate_decode_dimensions,
 };
 use crate::{CodecError, decode_packbits};
 
@@ -68,6 +68,16 @@ pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
 pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     only_frame(options)?;
     let header = Header::read(data)?;
+    let samples = header.model.components() + usize::from(header.alpha != AlphaMode::None);
+    validate_decode_dimensions(
+        header.width,
+        header.height,
+        samples,
+        header.depth,
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let mut image = ImageData::new(
         header.width,
         header.height,

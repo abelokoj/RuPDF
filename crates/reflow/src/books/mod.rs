@@ -24,7 +24,7 @@ use std::sync::Arc;
 use rupdf_core::DocumentFormat;
 use rupdf_display::PagedDocument;
 
-use crate::fixed::{self, comics, djvu, gunzip, images, is_gzip, ofd, svg, xps};
+use crate::fixed::{self, comics, djvu, eps, gunzip, images, is_gzip, ofd, svg, xps};
 use crate::{OpenOptions, ReflowError, html};
 
 pub use office::{NotesPlacement, docx, hwpx, legacy, odp, ods, odt, pptx, xlsx};
@@ -91,6 +91,7 @@ pub fn open_as(
         DocumentFormat::Xls => legacy::open_legacy_xls(data, options),
         DocumentFormat::Ppt => legacy::open_legacy_ppt(data, options),
         DocumentFormat::Svg => svg::open(data, options),
+        DocumentFormat::Eps => eps::open(data, options),
         DocumentFormat::Xps => xps::open(data, options),
         DocumentFormat::Cbz => comics::open(data, options),
         DocumentFormat::Image => images::open(data, options),

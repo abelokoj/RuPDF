@@ -780,7 +780,7 @@ fn best_text(candidates: impl IntoIterator<Item = Option<String>>) -> CharText {
     let mut has_replacement = false;
     for text in candidates.into_iter().flatten() {
         if is_readable(&text) {
-            return text.as_str().into();
+            return normalize_readable_text(&text);
         }
         if second_best.is_none() && !text.chars().all(|c| matches!(c, '\0' | '\u{fffd}')) {
             second_best = Some(text);
@@ -797,10 +797,34 @@ fn best_text(candidates: impl IntoIterator<Item = Option<String>>) -> CharText {
     }
 }
 
-/// Whether text has more than control characters, private ones, and signs of a failed conversion.
+/// Whether a character is readable whitespace that `/ToUnicode` tables sometimes emit for spaces
+/// (notably Apple Quartz `PDFContext` mapping space glyphs to U+0009 TAB).
+const fn is_readable_whitespace(character: char) -> bool {
+    matches!(character, '\t' | '\n' | '\r' | '\u{00a0}')
+}
+
+/// Normalizes readable whitespace characters (`\t`, `\n`, `\r`, `\u{00a0}`) to ASCII spaces.
+fn normalize_readable_text(text: &str) -> CharText {
+    if text == "\r\n" {
+        return " ".into();
+    }
+    if text.chars().any(is_readable_whitespace) {
+        let normalized: String = text
+            .chars()
+            .map(|ch| if is_readable_whitespace(ch) { ' ' } else { ch })
+            .collect();
+        normalized.as_str().into()
+    } else {
+        text.into()
+    }
+}
+
+/// Whether text has readable characters (including tab, line feed, carriage return, and no-break
+/// space) rather than only control characters, private-use code points, or signs of a failed
+/// conversion.
 fn is_readable(text: &str) -> bool {
     text.chars().any(|character| {
-        !character.is_control()
+        (is_readable_whitespace(character) || !character.is_control())
             && !matches!(
                 character,
                 '\u{fffd}'
@@ -932,6 +956,29 @@ mod tests {
         assert_eq!(best(&["\u{fffd}", ""]), "\u{fffd}");
         assert_eq!(best(&["\0", ""]), "");
         assert_eq!(best(&["B", "A"]), "B");
+        assert_eq!(best(&["\x07", "A"]), "A");
+    }
+
+    #[test]
+    fn readable_whitespace_from_to_unicode_maps_to_space() {
+        let best = |texts: &[&str]| {
+            let texts = texts.iter().map(|text| Some((*text).to_owned()));
+            best_text(texts.chain([None])).as_str().to_owned()
+        };
+        // Apple Quartz PDFContext emits U+0009 (TAB) in /ToUnicode for spaces whose raw code is
+        // '%', '$', or '&'; it must normalize to ' ' instead of falling back to the raw byte.
+        assert_eq!(best(&["\t", "%"]), " ");
+        assert_eq!(best(&["\n", "$"]), " ");
+        assert_eq!(best(&["\r", "&"]), " ");
+        assert_eq!(best(&["\r\n", "&"]), " ");
+        assert_eq!(best(&["\u{00a0}", "%"]), " ");
+        assert_eq!(best(&["a\tb", "%"]), "a b");
+        assert!(is_readable("\t"));
+        assert!(is_readable("\n"));
+        assert!(is_readable("\r"));
+        assert!(is_readable("\u{00a0}"));
+        assert!(!is_readable("\x07"));
+        assert!(!is_readable("\0"));
     }
 
     #[test]

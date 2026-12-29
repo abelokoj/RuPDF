@@ -4,6 +4,15 @@
   "description": "Pure-Rust WebAssembly PDF & multi-format document engine with TypeScript wrappers and Web Worker parallel render pool",
   "type": "module",
   "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/abelokoj/RuPDF",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/abelokoj/RuPDF.git",
+    "directory": "bindings/wasm"
+  },
+  "bugs": {
+    "url": "https://github.com/abelokoj/RuPDF/issues"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

@@ -12,7 +12,7 @@ use super::bytes::{half_to_f32, samples};
 use super::jpeg::Transform;
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, checked_size, packed_stride,
+    SampleModel, checked_size, packed_stride, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -121,6 +121,16 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
         .ok_or(CodecError::Corrupt("no such frame"))?;
     let directory = Directory::read(file, at)?;
     let page = Page::new(&directory)?;
+    let samples = page.model.components() + usize::from(page.alpha != AlphaMode::None);
+    validate_decode_dimensions(
+        page.size.width,
+        page.size.height,
+        samples,
+        page.depth(),
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let mut image = ImageData::new(
         page.size.width,
         page.size.height,

@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use rupdf_codec::encode_zlib_optimal;
 use rupdf_codec::image::encode::Jpeg2000Quality;
-use rupdf_core::CancelToken;
 use rupdf_pdf::content::{Sanitizer, rewrite_pages};
 use rupdf_pdf::interactive::{Appearances, annotations};
 use rupdf_pdf::protect::{
@@ -105,11 +104,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let copy_enc_path = parsed.long_value("copy-encryption");
     let pubsec_certs = parsed.long_values("pubsec-cert");
     let pubsec_key_path = parsed.long_value("pubsec-key");
-    let has_encrypt = parsed.value('E').is_some() || copy_enc_path.is_some();
+    let explicit_encrypt_method = parsed.value('E');
+    let decrypt_requested =
+        parsed.has('D') || parsed.has_long("decrypt") || parsed.has_long("remove-restrictions");
+    let has_explicit_password = parsed.value('U').is_some()
+        || parsed.value('u').is_some()
+        || parsed.long_value("user-password").is_some()
+        || parsed.value('O').is_some()
+        || parsed.long_value("owner-password").is_some();
+    let has_explicit_encrypt = explicit_encrypt_method.is_some() || copy_enc_path.is_some();
+    let defaulted_encryption = explicit_encrypt_method.is_none()
+        && copy_enc_path.is_none()
+        && pubsec_certs.is_empty()
+        && !decrypt_requested
+        && has_explicit_password;
     let preserve_metadata = parsed.has('m');
     let preserve_structure = parsed.has_long("structure");
 
-    if !pubsec_certs.is_empty() && (has_encrypt || parsed.has('D') || parsed.has_long("decrypt")) {
+    if !pubsec_certs.is_empty()
+        && (has_explicit_encrypt || parsed.has('D') || parsed.has_long("decrypt"))
+    {
         return Err(CliError::usage(
             "--pubsec-cert cannot be combined with -E, --copy-encryption, or -D / --decrypt",
         ));
@@ -135,16 +149,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
 
     // Determine output path: positional[1] (unless omitted, defaulting to `out.pdf`), or `-o`
-    // when encryption is not active.
+    // when `-E` / `--copy-encryption` is not explicitly set.
     let (output_path, page_specs): (String, &[String]) =
         if let Some(pos_out) = parsed.positionals().get(1) {
             (pos_out.clone(), &parsed.positionals()[2..])
-        } else if !has_encrypt && let Some(o_val) = parsed.value('o') {
+        } else if !has_explicit_encrypt && let Some(o_val) = parsed.value('o') {
             (o_val.to_owned(), &[])
         } else {
             ("out.pdf".to_owned(), &[])
         };
 
+    let cancel = io.cancel_token();
     let raw_bytes: Arc<[u8]> = fs::read(input_path)?.into();
     let input_len = raw_bytes.len();
     let opened = if let Some(key_path) = pubsec_key_path {
@@ -158,6 +173,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     } else {
         let open_opts = OpenOptions {
             password: parsed.value('p').map(str::to_owned),
+            cancel: cancel.clone(),
             ..OpenOptions::default()
         };
         File::open(raw_bytes, &open_opts)?
@@ -178,8 +194,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         edit.rearrange_pages(&selected)?;
         file = edit.commit();
     }
-
-    let cancel = CancelToken::new();
 
     // Optional annotation & form widget appearance regeneration (`-A` missing only, `-AA` all).
     let appearance_count = parsed.count('A');
@@ -301,6 +315,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         Compression::Flate(effort_level)
     };
 
+    let mut effective_encryption_method: Option<&'static str> = None;
     let encryption = if parsed.has('D') || parsed.has_long("decrypt") || removed_restrictions {
         EncryptionChange::Remove
     } else if let Some(src_path) = copy_enc_path {
@@ -309,6 +324,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             src_bytes,
             &OpenOptions {
                 password: parsed.value('p').map(str::to_owned),
+                cancel: cancel.clone(),
                 ..OpenOptions::default()
             },
         )?;
@@ -334,21 +350,32 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         if let Some(p_str) = parsed.value('P') {
             settings.permissions = parse_permissions(p_str)?;
         }
+        effective_encryption_method = Some(encryption_method_label(settings.method));
         EncryptionChange::Set(settings)
-    } else if let Some(enc_name) = parsed.value('E') {
-        let method = parse_encryption_method(enc_name)?;
+    } else if explicit_encrypt_method.is_some() || defaulted_encryption {
+        let method = match explicit_encrypt_method {
+            Some(enc_name) => parse_encryption_method(enc_name)?,
+            None => EncryptionMethod::Aes256,
+        };
+        effective_encryption_method = Some(encryption_method_label(method));
         let user_pw = parsed
             .value('U')
             .or_else(|| parsed.value('u'))
             .or_else(|| parsed.long_value("user-password"))
             .unwrap_or("")
             .to_owned();
-        let owner_pw = parsed
-            .value('O')
-            .or_else(|| parsed.value('o'))
-            .or_else(|| parsed.long_value("owner-password"))
-            .unwrap_or("")
-            .to_owned();
+        let owner_pw = if explicit_encrypt_method.is_some() {
+            parsed
+                .value('O')
+                .or_else(|| parsed.value('o'))
+                .or_else(|| parsed.long_value("owner-password"))
+        } else {
+            parsed
+                .value('O')
+                .or_else(|| parsed.long_value("owner-password"))
+        }
+        .unwrap_or("")
+        .to_owned();
         let permissions = match parsed.value('P') {
             Some(p_str) => parse_permissions(p_str)?,
             None => Permissions::ALL,
@@ -418,6 +445,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let output_len = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
 
     if verbose && !json_mode {
+        if defaulted_encryption {
+            writeln!(
+                io.stderr,
+                "clean: password specified without -E; defaulted encryption method to aes-256"
+            )?;
+        }
         writeln!(
             io.stderr,
             "clean: {input_path} -> {output_path} ({input_len} -> {output_len} bytes, {} pages, zopfli_streams={zopfli_streams_optimized})",
@@ -445,6 +478,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "removed_restrictions": removed_restrictions,
             "preserve_metadata": preserve_metadata,
             "preserve_structure": preserve_structure,
+            "encryption_method": effective_encryption_method,
+            "encryption_defaulted": defaulted_encryption,
             "pubsec_encrypted": !pubsec_certs.is_empty(),
             "pubsec_decrypted": pubsec_key_path.is_some(),
         }))?;
@@ -764,6 +799,17 @@ fn parse_image_compression(
     }
 }
 
+const fn encryption_method_label(method: EncryptionMethod) -> &'static str {
+    match method {
+        EncryptionMethod::Rc4Bits40 => "rc4-40",
+        EncryptionMethod::Rc4Bits128 => "rc4-128",
+        EncryptionMethod::Aes128 => "aes-128",
+        EncryptionMethod::Aes256 => "aes-256",
+        EncryptionMethod::Aes256Gcm => "aes-256-gcm",
+        _ => "unknown",
+    }
+}
+
 fn parse_encryption_method(name: &str) -> CliResult<EncryptionMethod> {
     match name.trim().to_ascii_lowercase().as_str() {
         "rc4-40" | "rc440" => Ok(EncryptionMethod::Rc4Bits40),
@@ -844,9 +890,12 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -l             Linearize output PDF for fast web view\n\
            -I             Incremental update save (alias: --incremental)\n\
            -D             Decrypt (remove encryption; alias: --decrypt)\n\
-           -E <method>    Encrypt: rc4-40, rc4-128, aes-128, aes-256, aes-256-gcm\n\
-           -U <password>  User password when encrypting (aliases: -u, --user-password)\n\
-           -O <password>  Owner password when encrypting (also -o when -E is set)\n\
+           -E <method>    Encrypt: rc4-40, rc4-128, aes-128, aes-256 (recommended), aes-256-gcm\n\
+                          Note: aes-256-gcm (ISO/TS 32003) is an experimental PDF 2.0 extension with\n\
+                          limited third-party viewer interoperability (qpdf, PDFium, MuPDF, and most\n\
+                          viewers cannot open it yet); use aes-256 for maximum compatibility.\n\
+           -U <password>  User password when encrypting (aliases: -u, --user-password; defaults -E to aes-256)\n\
+           -O <password>  Owner password when encrypting (also -o when -E is set; defaults -E to aes-256)\n\
            -P <perms>     Permission bitmask or names (print,copy,modify,annotate,forms,assemble)\n\
            -t             Compact object formatting\n\
            --object-streams  Compress objects into PDF 1.5 object streams (alias: --objstms)\n\

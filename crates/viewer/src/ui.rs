@@ -16,8 +16,10 @@ use rupdf_pdf::syntax::ObjRef;
 use crate::actions::{Action, PanelKind, PlatformCommand};
 use crate::canvas_tools::CanvasTool;
 use crate::panels::{JsConsentState, SignaturesPanel};
+use crate::print_job::{PrintColorMode, PrintDuplex, PrintOrientation};
 use crate::tabs::{
-    ModalDialog, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT, TabId, ViewerApp,
+    ModalDialog, PrintDialogField, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT, TabId,
+    ViewerApp,
 };
 use crate::tiles::{PreviewKey, ThumbnailKey, TileBitmap, visible_tile_specs};
 
@@ -3364,6 +3366,72 @@ impl UiCompositor {
                 }
                 ("PKCS#12 Certificate Password", lines)
             }
+            ModalDialog::PrintDialog {
+                options,
+                active_field,
+                error,
+            } => {
+                let marker = |field: PrintDialogField| {
+                    if *active_field == field { "> " } else { "  " }
+                };
+                let printer = options
+                    .printer_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(System Default)");
+                let pages = options
+                    .page_range
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("all");
+                let duplex = match options.duplex {
+                    PrintDuplex::Simplex => "Single-sided",
+                    PrintDuplex::LongEdge => "Two-sided (Long Edge)",
+                    PrintDuplex::ShortEdge => "Two-sided (Short Edge)",
+                };
+                let orientation = match options.orientation {
+                    PrintOrientation::Auto => "Auto",
+                    PrintOrientation::Portrait => "Portrait",
+                    PrintOrientation::Landscape => "Landscape",
+                };
+                let scaling = if options.fit_to_page {
+                    "Fit to Page"
+                } else {
+                    "Actual Size (100%)"
+                };
+                let color = match options.color_mode {
+                    PrintColorMode::Color => "Color",
+                    PrintColorMode::Grayscale => "Grayscale",
+                };
+                let mut lines = vec![
+                    format!("{}Printer:     {printer}", marker(PrintDialogField::Printer)),
+                    format!("{}Pages:       {pages}", marker(PrintDialogField::PageRange)),
+                    format!(
+                        "{}Copies:      {}",
+                        marker(PrintDialogField::Copies),
+                        options.copies
+                    ),
+                    format!("{}Duplex:      {duplex}", marker(PrintDialogField::Duplex)),
+                    format!(
+                        "{}Orientation: {orientation}",
+                        marker(PrintDialogField::Orientation)
+                    ),
+                    format!(
+                        "{}Scaling:     {scaling}",
+                        marker(PrintDialogField::FitToPage)
+                    ),
+                    format!(
+                        "{}Color:       {color}",
+                        marker(PrintDialogField::ColorMode)
+                    ),
+                    "Tab/Up/Down: field | Left/Right/Space: toggle | Enter: Print | Esc: Cancel"
+                        .to_owned(),
+                ];
+                if let Some(err) = error {
+                    lines.push(format!("Error: {err}"));
+                }
+                ("Print Document Options", lines)
+            }
         };
 
         self.draw_str(fb, x0 + 16, y, title, font_scale, x1 - 16, theme.text);
@@ -3424,7 +3492,13 @@ impl UiCompositor {
         } else {
             theme.accent_bg
         };
-        let ok_label = if is_unsaved_guard { "Discard" } else { "OK" };
+        let ok_label = if is_unsaved_guard {
+            "Discard"
+        } else if matches!(modal, ModalDialog::PrintDialog { .. }) {
+            "Print"
+        } else {
+            "OK"
+        };
         fb.fill_rect(ok_x, footer_y, ok_x + btn_w, footer_y + btn_h, ok_bg);
         self.draw_str(
             fb,

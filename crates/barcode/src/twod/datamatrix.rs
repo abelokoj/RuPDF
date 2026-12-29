@@ -1230,18 +1230,28 @@ pub(crate) fn detect_and_decode(
     let regions = matrix.candidate_regions(&options.cancel)?;
     let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
 
-    // Always include tight dark bounding box of the whole image first.
+    // Always include tight dark bounding box of the whole image first, plus a noise-trimmed
+    // bounding box so stray quiet-zone dots do not shift the sampling quad off the L-finder.
     if let Some(bb) = tight_dark_bounds(matrix, 0, 0, matrix.width, matrix.height) {
         boxes.push(bb);
     }
+    if let Some(bb) = trimmed_dark_bounds(matrix, 0, 0, matrix.width, matrix.height)
+        && !boxes.contains(&bb)
+    {
+        boxes.push(bb);
+    }
     for r in regions {
-        if let Some(bb) = tight_dark_bounds(
-            matrix,
-            r.x0.floor().max(0.0) as u32,
-            r.y0.floor().max(0.0) as u32,
-            r.x1.ceil().min(matrix.width as f32) as u32,
-            r.y1.ceil().min(matrix.height as f32) as u32,
-        ) && !boxes.contains(&bb)
+        let rx0 = r.x0.floor().max(0.0) as u32;
+        let ry0 = r.y0.floor().max(0.0) as u32;
+        let rx1 = r.x1.ceil().min(matrix.width as f32) as u32;
+        let ry1 = r.y1.ceil().min(matrix.height as f32) as u32;
+        if let Some(bb) = tight_dark_bounds(matrix, rx0, ry0, rx1, ry1)
+            && !boxes.contains(&bb)
+        {
+            boxes.push(bb);
+        }
+        if let Some(bb) = trimmed_dark_bounds(matrix, rx0, ry0, rx1, ry1)
+            && !boxes.contains(&bb)
         {
             boxes.push(bb);
         }
@@ -1385,6 +1395,57 @@ fn tight_dark_bounds(
     } else {
         None
     }
+}
+
+/// Computes a noise-resistant bounding box by trimming sparse outer rows and columns whose dark
+/// pixel count is below 20% of the peak row/column dark count, isolating a Data Matrix symbol
+/// even when random noise dots appear in its quiet zone.
+fn trimmed_dark_bounds(
+    matrix: &BitMatrix,
+    rx0: u32,
+    ry0: u32,
+    rx1: u32,
+    ry1: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let x_end = rx1.min(matrix.width);
+    let y_end = ry1.min(matrix.height);
+    if x_end <= rx0 + 8 || y_end <= ry0 + 8 {
+        return None;
+    }
+    let w = (x_end - rx0) as usize;
+    let h = (y_end - ry0) as usize;
+    let mut row_counts = vec![0_u32; h];
+    let mut col_counts = vec![0_u32; w];
+    for y in 0..h {
+        let mut rc = 0_u32;
+        for x in 0..w {
+            if matrix.get(rx0 + x as u32, ry0 + y as u32) {
+                rc += 1;
+                col_counts[x] += 1;
+            }
+        }
+        row_counts[y] = rc;
+    }
+    let max_row = row_counts.iter().copied().max().unwrap_or(0);
+    let max_col = col_counts.iter().copied().max().unwrap_or(0);
+    if max_row < 6 || max_col < 6 {
+        return None;
+    }
+    let row_thresh = (max_row / 5).max(3);
+    let col_thresh = (max_col / 5).max(3);
+    let y0 = row_counts.iter().position(|&c| c >= row_thresh)?;
+    let y1 = row_counts.iter().rposition(|&c| c >= row_thresh)? + 1;
+    let x0 = col_counts.iter().position(|&c| c >= col_thresh)?;
+    let x1 = col_counts.iter().rposition(|&c| c >= col_thresh)? + 1;
+    if x1 <= x0 + 7 || y1 <= y0 + 7 {
+        return None;
+    }
+    Some((
+        rx0 + x0 as u32,
+        ry0 + y0 as u32,
+        rx0 + x1 as u32,
+        ry0 + y1 as u32,
+    ))
 }
 
 fn count_transitions_horiz(matrix: &BitMatrix, x0: u32, x1: u32, y: u32) -> u32 {

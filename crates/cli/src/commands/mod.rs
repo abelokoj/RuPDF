@@ -55,6 +55,7 @@ Core document commands:
 \tgrep      -- search text/regex across pages and multiple documents in parallel
 \tcmapdump  -- compile Adobe CMap files into Rust or binary lookup tables
 \tbarcode   -- decode and encode 21 1D/2D barcode symbologies
+\traster    -- streaming/banded printer rasterizer (same interface as rupdf-raster)
 \trun       -- run JavaScript document scripts with sandbox controls
 
 Extended document commands:
@@ -80,6 +81,13 @@ Extended document commands:
 \tpdfx      -- prepare and validate PDF/X-1a, PDF/X-3, or PDF/X-4 prepress output
 \tintel     -- run document intelligence (layout, chart-to-table, key-value, MathML)
 \txfa       -- list, export datasets XML from, or render XFA forms to HTML/PDF
+
+Global options (before <command>):
+\t--json              Emit machine-readable JSON output on stdout
+\t--strict-warnings   Exit with code 3 when any warning is emitted
+\t--timeout <secs>    Cancel the command cooperatively after <secs> seconds
+\t--font-dir <dir>    Add external font search directory (repeatable)
+\t--cmap-dir <dir>    Add external CMap search directory (repeatable)
 
 Global notes:
 \tPass --json on any command for machine-readable output.
@@ -113,6 +121,7 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
         "grep" => inspect_cmds::run_grep(args, io).map(|()| EXIT_OK),
         "cmapdump" => inspect_cmds::run_cmapdump(args, io).map(|()| EXIT_OK),
         "barcode" => phase12_cmds::run_barcode(args, io).map(|()| EXIT_OK),
+        "raster" => crate::raster::run(args, io),
         "run" => run_cmd::run(args, io),
         "compare" => superset_cmds::run_compare(args, io),
         "validate" => superset_cmds::run_validate(args, io),
@@ -120,7 +129,7 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
         "assemble" => assemble_cmds::run_assemble(args, io).map(|()| EXIT_OK),
         "split" => assemble_cmds::run_split(args, io).map(|()| EXIT_OK),
         "stamp" => assemble_cmds::run_stamp(args, io).map(|()| EXIT_OK),
-        "redact" => phase19_20_cmds::run_redact(args, io).map(|()| EXIT_OK),
+        "redact" => phase19_20_cmds::run_redact(args, io),
         "pdfa-convert" | "pdfa" => phase19_20_cmds::run_pdfa_convert(args, io),
         "tag" => phase19_20_cmds::run_tag(args, io).map(|()| EXIT_OK),
         "json" => automation::run_json_cmd(args, io),
@@ -139,7 +148,7 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
                 io.write_json(&json!({
                     "program": io.program,
                     "version": VERSION,
-                    "commands": 42,
+                    "commands": 43,
                 }))?;
             } else {
                 writeln!(

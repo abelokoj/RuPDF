@@ -13,8 +13,18 @@ use super::object::{Dict, ObjRef, Object, Stream, int};
 use super::serialize::write_dict;
 use super::write::{BodyWriter, for_each_reference, plain_body, table_line};
 
-/// Entries that lead from a page's objects back to the page or to the whole document.
-const UPWARD_KEYS: [&str; 3] = ["Parent", "P", "StructParent"];
+/// Entries skipped on top-level page dictionaries when computing page object closures
+/// (ISO 32000-2, F.3.6): `/Parent` points up into the `/Pages` tree, and `/Thumb` belongs to
+/// its own thumbnail user group in part 9 rather than the page section.
+const PAGE_DICT_SKIP_KEYS: [&str; 2] = ["Parent", "Thumb"];
+
+/// Stream dictionary keys that are always rewritten directly and therefore must never pull an
+/// indirect object into a page or shared section.
+const STREAM_SKIP_KEYS: [&str; 1] = ["Length"];
+
+/// Trailer keys handled explicitly by the linearization layout rather than as general document
+/// users.
+const TRAILER_LAYOUT_KEYS: [&str; 6] = ["Root", "Size", "Prev", "XRefStm", "ID", "Encrypt"];
 
 /// Objects counted over all pages. Pages that share very many objects make the hints huge.
 const MAX_USES: usize = 50_000_000;
@@ -69,6 +79,29 @@ pub(crate) fn arrange(
     let page_set: HashSet<u32> = page_numbers.iter().copied().collect();
     let real = |number: u32| aliases.get(&number).copied().unwrap_or(number);
 
+    // Collect every `/Pages` tree node and `/Catalog` object so page closures and non-page user
+    // walks never leak across the page tree or back into document-level structure.
+    let mut pages_tree_set: HashSet<u32> = HashSet::new();
+    for entry in &index.entries {
+        let mut node = entry.parent.as_deref();
+        while let Some(found) = node {
+            if let Some(id) = found.id {
+                pages_tree_set.insert(real(id.number));
+            }
+            node = found.parent.as_deref();
+        }
+    }
+    let mut catalog_set: HashSet<u32> = HashSet::new();
+    for (&number, object) in objects {
+        if let Some(dict) = object.as_dict() {
+            if dict.is_type("Pages") {
+                pages_tree_set.insert(real(number));
+            } else if dict.is_type("Catalog") {
+                catalog_set.insert(real(number));
+            }
+        }
+    }
+
     let mut document = Vec::new();
     let mut placed = HashSet::new();
     let mut place = |number: u32| {
@@ -78,6 +111,7 @@ pub(crate) fn arrange(
         }
     };
     if let Some(id) = file.trailer().get("Root").and_then(Object::as_reference) {
+        catalog_set.insert(real(id.number));
         place(id.number);
     }
     let root = file.root();
@@ -98,6 +132,13 @@ pub(crate) fn arrange(
         node = found.parent.as_deref();
     }
 
+    let is_excluded = |number: u32| -> bool {
+        page_set.contains(&number)
+            || pages_tree_set.contains(&number)
+            || catalog_set.contains(&number)
+            || placed.contains(&number)
+    };
+
     let closures: Vec<Vec<u32>> = page_numbers
         .par_iter()
         .map(|page| {
@@ -105,15 +146,16 @@ pub(crate) fn arrange(
             let mut found = vec![*page];
             let mut seen = HashSet::from([*page]);
             let mut next = 0;
-            while let Some(object) = found.get(next).map(|number| objects.get(number)) {
+            while let Some(&current) = found.get(next) {
+                let is_page_dict = next == 0;
                 next += 1;
-                let Some(object) = object else {
+                let Some(object) = objects.get(&current) else {
                     continue;
                 };
-                for_each_reference(object, &UPWARD_KEYS, &mut |number| {
+                visit_linearized_refs(object, is_page_dict, &mut |number| {
                     let number = real(number);
-                    let elsewhere = page_set.contains(&number) || placed.contains(&number);
-                    if !elsewhere && objects.contains_key(&number) && seen.insert(number) {
+                    if !is_excluded(number) && objects.contains_key(&number) && seen.insert(number)
+                    {
                         found.push(number);
                     }
                 });
@@ -125,6 +167,60 @@ pub(crate) fn arrange(
         return Err(SyntaxError::LimitExceeded(
             "the pages share too many objects to linearize the file",
         ));
+    }
+
+    // Collect objects reachable from non-page users (catalog entries other than `/Pages`,
+    // non-layout trailer entries such as `/Info`, and page `/Thumb` thumbnails). Any object used
+    // by both a later page and a non-page user belongs in part 8 (`shared`) rather than part 7,
+    // matching ISO 32000-2 F.3.8 and `qpdf --check-linearization`.
+    let mut non_page_used: HashSet<u32> = HashSet::new();
+    let mut non_page_queue: Vec<u32> = Vec::new();
+    let mut enqueue_non_page = |value: &Object| {
+        for_each_reference(value, &[], &mut |number| {
+            let number = real(number);
+            if !page_set.contains(&number)
+                && !pages_tree_set.contains(&number)
+                && !catalog_set.contains(&number)
+                && objects.contains_key(&number)
+                && non_page_used.insert(number)
+            {
+                non_page_queue.push(number);
+            }
+        });
+    };
+    for (key, value) in root.iter() {
+        if *key != "Pages" {
+            enqueue_non_page(value);
+        }
+    }
+    for (key, value) in file.trailer().iter() {
+        if !TRAILER_LAYOUT_KEYS.iter().any(|&skipped| *key == skipped) {
+            enqueue_non_page(value);
+        }
+    }
+    for &page_num in &page_numbers {
+        if let Some(thumb) = objects
+            .get(&page_num)
+            .and_then(Object::as_dict)
+            .and_then(|dict| dict.get("Thumb"))
+        {
+            enqueue_non_page(thumb);
+        }
+    }
+    while let Some(current) = non_page_queue.pop() {
+        if let Some(object) = objects.get(&current) {
+            visit_linearized_refs(object, false, &mut |number| {
+                let number = real(number);
+                if !page_set.contains(&number)
+                    && !pages_tree_set.contains(&number)
+                    && !catalog_set.contains(&number)
+                    && objects.contains_key(&number)
+                    && non_page_used.insert(number)
+                {
+                    non_page_queue.push(number);
+                }
+            });
+        }
     }
 
     let mut closures = closures.into_iter();
@@ -142,7 +238,10 @@ pub(crate) fn arrange(
     let mut shared = Vec::new();
     let mut next = u32::try_from(first_page.len()).unwrap_or(u32::MAX);
     for number in later.iter().flatten() {
-        if counts.get(number).is_some_and(|count| *count > 1) && !hints.contains_key(number) {
+        let is_shared = !page_set.contains(number)
+            && (counts.get(number).is_some_and(|count| *count > 1)
+                || non_page_used.contains(number));
+        if is_shared && !hints.contains_key(number) {
             hints.insert(*number, next);
             next = next.saturating_add(1);
             shared.push(*number);
@@ -350,12 +449,12 @@ impl Arrangement {
         bits.put(u64::from(count_bits), 16);
         bits.put_32(least_length)?;
         bits.put(u64::from(length_bits), 16);
-        // Contents are not told apart from the other objects of a page: they start with the page
-        // and are as long as it.
+        // Items 6–9 (content stream offset and length) are obsolete in ISO 32000-2 Table F.3 and
+        // must be zero so Table F.4 items 6–7 carry 0 bits per page.
         bits.put_32(0)?;
         bits.put(0, 16);
-        bits.put_32(least_length)?;
-        bits.put(u64::from(length_bits), 16);
+        bits.put_32(0)?;
+        bits.put(0, 16);
         bits.put(u64::from(use_bits), 16);
         bits.put(u64::from(position_bits), 16);
         // Where in the page's contents each shared object is needed is not recorded: the
@@ -373,10 +472,6 @@ impl Arrangement {
         bits.put_column(
             self.uses.iter().flatten().map(|at| *at as usize),
             position_bits,
-        );
-        bits.put_column(
-            lengths.iter().map(|length| length - least_length),
-            length_bits,
         );
 
         let shared_table = bits.bytes.len();
@@ -412,6 +507,28 @@ struct Hints {
     data: Vec<u8>,
     /// Where in `data` the shared object table starts.
     shared_at: usize,
+}
+
+/// Visits every indirect reference inside `object` that survives serialization in a linearized
+/// file. Top-level page dicts skip `/Parent` and `/Thumb`; stream dicts skip `/Length`.
+fn visit_linearized_refs(object: &Object, is_page_dict: bool, visit: &mut dyn FnMut(u32)) {
+    match object {
+        Object::Dict(dict) if is_page_dict => {
+            for (key, value) in dict.iter() {
+                if !PAGE_DICT_SKIP_KEYS.iter().any(|&skipped| *key == skipped) {
+                    for_each_reference(value, &[], visit);
+                }
+            }
+        }
+        Object::Stream(stream) => {
+            for (key, value) in stream.dict.iter() {
+                if !STREAM_SKIP_KEYS.iter().any(|&skipped| *key == skipped) {
+                    for_each_reference(value, &[], visit);
+                }
+            }
+        }
+        other => for_each_reference(other, &[], visit),
+    }
 }
 
 /// Returns the object number `count` places after 0, plus one.
@@ -699,5 +816,131 @@ mod tests {
         bits.put(0x8001, 16);
         assert_eq!(bits.bytes, [0b0010_1001, 0b1000_0000, 0x80, 0x01]);
         assert_eq!((bits_for(0), bits_for(1), bits_for(256)), (0, 1, 9));
+    }
+
+    /// Parses page-offset hint counts from a linearized PDF's primary hint stream.
+    fn parsed_page_object_counts(file: &File) -> Vec<usize> {
+        let lin = file.linearization().expect("linearized");
+        let stream_obj = file.object_at(lin.hints.start).expect("hint stream obj");
+        let stream = stream_obj.as_stream().expect("hint stream");
+        let data = file.stream_bytes(stream).data;
+        let mut bits = BitReader::new(&data);
+        let least_count = usize::try_from(bits.read_bits(32).expect("item 1")).expect("usize");
+        let _first_page_at = bits.read_bits(32).expect("item 2");
+        let count_bits = bits.read_bits(16).expect("item 3");
+        let _least_length = bits.read_bits(32).expect("item 4");
+        let _length_bits = bits.read_bits(16).expect("item 5");
+        // Obsolete items 6–9 must be zero per ISO 32000-2 Table F.3.
+        assert_eq!(bits.read_bits(32), Some(0), "item 6");
+        assert_eq!(bits.read_bits(16), Some(0), "item 7");
+        assert_eq!(bits.read_bits(32), Some(0), "item 8");
+        assert_eq!(bits.read_bits(16), Some(0), "item 9");
+        let _use_bits = bits.read_bits(16).expect("item 10");
+        let _pos_bits = bits.read_bits(16).expect("item 11");
+        let _num_bits = bits.read_bits(16).expect("item 12");
+        let denom = bits.read_bits(16).expect("item 13");
+        assert!(denom > 0, "item 13 denominator must be non-zero");
+        (0..lin.page_count)
+            .map(|_| {
+                least_count
+                    + usize::try_from(bits.read_bits(count_bits).expect("delta")).expect("usize")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn indirect_stream_lengths_and_filters_do_not_inflate_page_object_counts() {
+        // Reproduces the 800627.pdf failure mode: streams carrying indirect `/Length N 0 R` and
+        // `/Filter M 0 R` objects when linearized without garbage collection (`clean -l`).
+        let mut edit = Edit::new(&File::empty());
+        for page_idx in 0..2 {
+            let text = format!("BT /F1 12 Tf (page {page_idx}) Tj ET");
+            let len_ref = edit.add(int(text.len()));
+            let filter_ref = edit.add(Object::Array(vec![]));
+            let mut stream_dict = Dict::new();
+            stream_dict.set("Length", len_ref);
+            stream_dict.set("Filter", filter_ref);
+            let contents = edit.add(Stream::new(stream_dict, text.into_bytes()));
+            let mut page = Dict::new();
+            page.set("Contents", contents);
+            edit.insert_page(page_idx, page).expect("inserts page");
+        }
+        let doc = edit.commit();
+        let bytes = linearized(&doc, EncryptionChange::Keep);
+        let opened = File::open(Arc::from(&bytes[..]), &OpenOptions::default()).expect("opens");
+        // Each page consists of exactly 2 objects (the page dict and its content stream); the
+        // indirect `/Length` and `/Filter` objects must not be counted inside page sections.
+        assert_eq!(parsed_page_object_counts(&opened), vec![2, 2]);
+        for idx in 0..2 {
+            let range = opened
+                .page_byte_range(idx)
+                .expect("complete")
+                .expect("hints");
+            let slice = &bytes[range];
+            let obj_count =
+                slice.windows(b" endobj".len()).count() + slice.windows(b"\nendobj".len()).count();
+            assert_eq!(obj_count, 2, "page {idx} physical object count");
+        }
+    }
+
+    #[test]
+    fn thumbnails_and_catalog_shared_objects_are_classified_out_of_private_pages() {
+        let mut edit = Edit::new(&File::empty());
+        let shared_ocg = edit.add({
+            let mut d = Dict::new();
+            d.set("Type", Object::name("OCG"));
+            d
+        });
+        let thumb_0 = edit.add(Stream::new(Dict::new(), vec![0_u8; 4]));
+        let thumb_1 = edit.add(Stream::new(Dict::new(), vec![1_u8; 4]));
+        let parent_field = edit.add({
+            let mut d = Dict::new();
+            d.set("FT", Object::name("Tx"));
+            d
+        });
+        let widget_0 = edit.add({
+            let mut d = Dict::new();
+            d.set("Type", Object::name("Annot"));
+            d.set("Subtype", Object::name("Widget"));
+            d.set("Parent", parent_field);
+            d
+        });
+
+        let c0 = edit.add(Stream::new(Dict::new(), b"q Q".to_vec()));
+        let mut p0 = Dict::new();
+        p0.set("Contents", c0);
+        p0.set("Thumb", thumb_0);
+        p0.set("Annots", Object::Array(vec![Object::Reference(widget_0)]));
+        edit.insert_page(0, p0).expect("page 0");
+
+        let c1 = edit.add(Stream::new(Dict::new(), b"q Q".to_vec()));
+        let mut p1 = Dict::new();
+        p1.set("Contents", c1);
+        p1.set("Thumb", thumb_1);
+        // References `shared_ocg`, which is also referenced by catalog `/OCProperties`.
+        p1.set("Properties", Object::Reference(shared_ocg));
+        edit.insert_page(1, p1).expect("page 1");
+
+        // Attach `/OCProperties` to catalog.
+        let mut oc_props = Dict::new();
+        oc_props.set("OCGs", Object::Array(vec![Object::Reference(shared_ocg)]));
+        let oc_ref = edit.add(oc_props);
+        let root_ref = edit
+            .file()
+            .trailer()
+            .get("Root")
+            .and_then(Object::as_reference)
+            .expect("root");
+        let mut root = edit.file().root();
+        root.set("OCProperties", oc_ref);
+        edit.set(root_ref, root);
+
+        let doc = edit.commit();
+        let bytes = linearized(&doc, EncryptionChange::Keep);
+        let opened = File::open(Arc::from(&bytes[..]), &OpenOptions::default()).expect("opens");
+        // Page 0 owns: page0 + c0 + widget_0 + parent_field = 4 objects (NOT thumb_0!).
+        // Page 1 owns: page1 + c1 = 2 objects (NOT thumb_1 and NOT shared_ocg, which moves to
+        // Part 8 shared objects because catalog `/OCProperties` also references it!).
+        assert_eq!(parsed_page_object_counts(&opened), vec![4, 2]);
     }
 }

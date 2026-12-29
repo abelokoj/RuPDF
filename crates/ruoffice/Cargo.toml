@@ -1,0 +1,29 @@
+[package]
+name = "ruoffice"
+description = "Pure-Rust Office document engine (DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX, legacy DOC/XLS/PPT, RTF)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["pdf-export"]
+# Exporting Office documents directly to PDF, PDF/A, and PDF/UA.
+pdf-export = ["dep:rupdf-pdf"]
+
+[dependencies]
+rupdf-codec.workspace = true
+rupdf-color.workspace = true
+rupdf-core.workspace = true
+rupdf-display.workspace = true
+rupdf-font.workspace = true
+rupdf-output.workspace = true
+rupdf-pdf = { workspace = true, optional = true }
+rupdf-reflow.workspace = true
+rupdf-render.workspace = true
+rupdf-stext.workspace = true
+
+[lints]
+workspace = true

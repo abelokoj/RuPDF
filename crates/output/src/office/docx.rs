@@ -286,6 +286,9 @@ impl DocxWriter {
                 }
             }
             TextRole::Caption => ppr.push_str("<w:pStyle w:val=\"Caption\"/>"),
+            TextRole::Header => ppr.push_str("<w:pStyle w:val=\"Header\"/>"),
+            TextRole::Footer => ppr.push_str("<w:pStyle w:val=\"Footer\"/>"),
+            TextRole::Footnote => ppr.push_str("<w:pStyle w:val=\"FootnoteText\"/>"),
             _ => {}
         }
         if rtl {
@@ -424,8 +427,19 @@ impl DocxWriter {
         let rel_id = self.rel_for_image(&stored);
         let draw_id = self.next_drawing_id;
         self.next_drawing_id += 1;
-        let cx = pt_to_emu(stored.width_pt).max(1);
-        let cy = pt_to_emu(stored.height_pt).max(1);
+        let (draw_w_pt, draw_h_pt) = if self.mode == LayoutMode::Flow && !in_table {
+            let max_w = (page_bounds.width() - 72.0).max(72.0);
+            if stored.width_pt > max_w {
+                let scale = max_w / stored.width_pt;
+                (max_w, (stored.height_pt * scale).max(1.0))
+            } else {
+                (stored.width_pt, stored.height_pt)
+            }
+        } else {
+            (stored.width_pt, stored.height_pt)
+        };
+        let cx = pt_to_emu(draw_w_pt).max(1);
+        let cy = pt_to_emu(draw_h_pt).max(1);
         let descr = escape_attribute(block.alternate.as_deref().unwrap_or(""));
         let graphic = format!(
             "<a:graphic><a:graphicData uri=\"{PIC_NS}\">\
@@ -507,7 +521,11 @@ impl DocxWriter {
                <w:right w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>\
                <w:insideH w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>\
                <w:insideV w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"BFBFBF\"/>\
-             </w:tblBorders></w:tblPr><w:tblGrid>"
+             </w:tblBorders>\
+             <w:tblCellMar>\
+               <w:top w:w=\"60\" w:type=\"dxa\"/><w:left w:w=\"90\" w:type=\"dxa\"/>\
+               <w:bottom w:w=\"60\" w:type=\"dxa\"/><w:right w:w=\"90\" w:type=\"dxa\"/>\
+             </w:tblCellMar></w:tblPr><w:tblGrid>"
         )?;
         for width in &col_widths {
             write!(self.document, "<w:gridCol w:w=\"{width}\"/>")?;
@@ -547,8 +565,14 @@ impl DocxWriter {
         }
 
         for (r, row_slots) in grid.iter().enumerate() {
-            let header = if r < table.header_rows as usize {
+            let is_header = r < table.header_rows as usize;
+            let header = if is_header {
                 "<w:trPr><w:tblHeader/></w:trPr>"
+            } else {
+                ""
+            };
+            let header_shd = if is_header {
+                "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"E8EEF5\"/>"
             } else {
                 ""
             };
@@ -560,7 +584,7 @@ impl DocxWriter {
                         let w = col_widths.get(c).copied().unwrap_or(720);
                         write!(
                             self.document,
-                            "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/></w:tcPr><w:p/></w:tc>"
+                            "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{header_shd}</w:tcPr><w:p/></w:tc>"
                         )?;
                     }
                     Slot::VerticalContinue { col_span } => {
@@ -578,7 +602,7 @@ impl DocxWriter {
                         write!(
                             self.document,
                             "<w:tc><w:tcPr><w:tcW w:w=\"{w}\" w:type=\"dxa\"/>{span_xml}\
-                             <w:vMerge/></w:tcPr><w:p/></w:tc>"
+                             <w:vMerge/>{header_shd}</w:tcPr><w:p/></w:tc>"
                         )?;
                     }
                     Slot::Origin(cell_idx) => {
@@ -601,6 +625,7 @@ impl DocxWriter {
                         if rs > 1 {
                             self.document.write_all(b"<w:vMerge w:val=\"restart\"/>")?;
                         }
+                        self.document.write_all(header_shd.as_bytes())?;
                         self.document.write_all(b"</w:tcPr>")?;
                         let wrote = self.write_blocks(page, &cell.blocks, links, true)?;
                         if !wrote {
@@ -795,6 +820,18 @@ fn styles_xml(info: &DocumentInfo) -> String {
          <w:style w:type=\"paragraph\" w:styleId=\"Caption\">\
            <w:name w:val=\"Caption\"/><w:basedOn w:val=\"Normal\"/>\
            <w:rPr><w:i/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>\
+         </w:style>\n\
+         <w:style w:type=\"paragraph\" w:styleId=\"Header\">\
+           <w:name w:val=\"header\"/><w:basedOn w:val=\"Normal\"/>\
+           <w:rPr><w:color w:val=\"595959\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>\
+         </w:style>\n\
+         <w:style w:type=\"paragraph\" w:styleId=\"Footer\">\
+           <w:name w:val=\"footer\"/><w:basedOn w:val=\"Normal\"/>\
+           <w:rPr><w:color w:val=\"595959\"/><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>\
+         </w:style>\n\
+         <w:style w:type=\"paragraph\" w:styleId=\"FootnoteText\">\
+           <w:name w:val=\"footnote text\"/><w:basedOn w:val=\"Normal\"/>\
+           <w:rPr><w:sz w:val=\"18\"/><w:szCs w:val=\"18\"/></w:rPr>\
          </w:style>\n\
          <w:style w:type=\"table\" w:styleId=\"TableGrid\">\
            <w:name w:val=\"Table Grid\"/>\

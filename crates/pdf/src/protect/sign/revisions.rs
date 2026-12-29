@@ -21,6 +21,12 @@ const MAX_COMPARE_DEPTH: usize = 64;
 /// Maximum object pairs visited in one deep semantic equality check.
 const MAX_COMPARE_PAIRS: usize = 50_000;
 
+/// Maximum indirect objects visited when checking full trailer reachability.
+const MAX_REACHABLE_WALK_OBJECTS: usize = 200_000;
+
+/// Maximum nesting depth visited when collecting direct/indirect references in an object.
+const MAX_REACHABLE_WALK_DEPTH: usize = 128;
+
 /// One saved revision in a PDF file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -80,6 +86,12 @@ pub enum RevisionChange {
     },
     /// An indirect object changed that is not classified above.
     OtherObjectChanged {
+        /// Indirect object number.
+        number: u32,
+    },
+    /// A newly added indirect object is completely unreferenced from the document trailer graph
+    /// and was not referenced by the older revision.
+    UnusedObjectAdded {
         /// Indirect object number.
         number: u32,
     },
@@ -550,6 +562,7 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
             .is_some_and(|dict| dict.is_type("XRef") || dict.is_type("ObjStm"))
     });
     let mut changed_objects = Vec::new();
+    let mut trailer_refs: Option<(Option<BTreeSet<u32>>, Option<BTreeSet<u32>>)> = None;
     for number in all_numbers {
         let old_gen = old_gens.get(&number).copied();
         let new_gen = new_gens.get(&number).copied();
@@ -566,6 +579,24 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                 // Only report OtherObjectChanged if not already covered by a page/field/DSS/etc.
                 let is_page_tree = b.as_dict().is_some_and(|dict| dict.is_type("Pages"));
                 if !is_page_tree {
+                    if old_gen.is_none() && new_gen.is_some() {
+                        let (new_refs, old_refs) = trailer_refs.get_or_insert_with(|| {
+                            (
+                                collect_all_trailer_referenced_numbers(newer),
+                                collect_all_trailer_referenced_numbers(older),
+                            )
+                        });
+                        let is_strictly_unused = new_refs
+                            .as_ref()
+                            .is_some_and(|refs| !refs.contains(&number))
+                            && old_refs
+                                .as_ref()
+                                .is_some_and(|refs| !refs.contains(&number));
+                        if is_strictly_unused {
+                            changes.push(RevisionChange::UnusedObjectAdded { number });
+                            continue;
+                        }
+                    }
                     changes.push(RevisionChange::OtherObjectChanged { number });
                 }
             }
@@ -576,6 +607,65 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
         changes,
         changed_objects,
     }
+}
+
+/// Collects every object number referenced transitively from `file.trailer()` (including dangling
+/// references). Returns `None` if safety caps are exceeded so callers fail closed.
+fn collect_all_trailer_referenced_numbers(file: &File) -> Option<BTreeSet<u32>> {
+    let mut referenced = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut queue = Vec::new();
+    for (_, value) in file.trailer().iter() {
+        collect_direct_ref_numbers(value, 0, &mut referenced, &mut queue)?;
+    }
+    while let Some(id) = queue.pop() {
+        if !visited.insert((id.number, id.generation)) {
+            continue;
+        }
+        if visited.len() > MAX_REACHABLE_WALK_OBJECTS {
+            return None;
+        }
+        let object = file.object(id);
+        collect_direct_ref_numbers(&object, 0, &mut referenced, &mut queue)?;
+    }
+    Some(referenced)
+}
+
+fn collect_direct_ref_numbers(
+    object: &Object,
+    depth: usize,
+    referenced: &mut BTreeSet<u32>,
+    queue: &mut Vec<ObjRef>,
+) -> Option<()> {
+    if depth > MAX_REACHABLE_WALK_DEPTH {
+        return None;
+    }
+    match object {
+        Object::Reference(id) => {
+            referenced.insert(id.number);
+            if referenced.len() > MAX_REACHABLE_WALK_OBJECTS {
+                return None;
+            }
+            queue.push(*id);
+        }
+        Object::Array(items) => {
+            for item in items {
+                collect_direct_ref_numbers(item, depth + 1, referenced, queue)?;
+            }
+        }
+        Object::Dict(dict) => {
+            for (_, value) in dict.iter() {
+                collect_direct_ref_numbers(value, depth + 1, referenced, queue)?;
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, value) in stream.dict.iter() {
+                collect_direct_ref_numbers(value, depth + 1, referenced, queue)?;
+            }
+        }
+        _ => {}
+    }
+    Some(())
 }
 
 /// Finds the byte end of every `startxref ... %%EOF` section in `source`.
@@ -2110,6 +2200,79 @@ mod tests {
                 .changes
                 .contains(&RevisionChange::OtherObjectChanged { number: 5 }),
             "expected OtherObjectChanged(5) for generation-2 object: {diff_gen:?}"
+        );
+    }
+
+    #[test]
+    fn distinguishes_unused_added_object_from_dangling_ref_shadow_attack() {
+        use crate::protect::testing::open_text;
+        use crate::syntax::Stream;
+
+        let inc_save = |file: &File| -> File {
+            let bytes = write(
+                file,
+                &WriteOptions {
+                    mode: WriteMode::Incremental,
+                    ..WriteOptions::default()
+                },
+            )
+            .expect("writes incremental");
+            File::open(Arc::from(bytes), &OpenOptions::default()).expect("opens")
+        };
+
+        // 1. Adding a strictly new unreferenced object emits UnusedObjectAdded, not OtherObjectChanged.
+        let base = open_text(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R>>endobj",
+        );
+        let v1_bytes = write(&base, &WriteOptions::default()).expect("v1");
+        let v1 = File::open(Arc::from(v1_bytes), &OpenOptions::default()).expect("opens v1");
+        let mut add_unused = Edit::new(&v1);
+        let unused_ref = add_unused.add({
+            let mut d = Dict::new();
+            d.set("Note", PdfString::from_text("unused trailing object"));
+            d
+        });
+        let v2 = inc_save(&add_unused.commit());
+        let diff = diff_revisions(&v1, &v2);
+        assert_eq!(
+            diff.changes,
+            vec![RevisionChange::UnusedObjectAdded {
+                number: unused_ref.number
+            }],
+            "expected only UnusedObjectAdded, got {diff:?}"
+        );
+        assert!(diff.changed_objects.contains(&unused_ref.number));
+
+        // 2. Filling a previously dangling reference in a reachable page is NOT unused and must
+        // remain flagged as tampering (PageContentChanged / OtherObjectChanged).
+        let dangling_base = open_text(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Contents 9 0 R>>endobj",
+        );
+        let d1_bytes = write(&dangling_base, &WriteOptions::default()).expect("d1");
+        let d1 = File::open(Arc::from(d1_bytes), &OpenOptions::default()).expect("opens d1");
+        let mut fill_dangling = Edit::new(&d1);
+        fill_dangling.set(
+            ObjRef::new(9, 0),
+            Stream::new(Dict::new(), b"q 1 0 0 rg 0 0 100 100 re f Q".to_vec()),
+        );
+        let d2 = inc_save(&fill_dangling.commit());
+        let diff_dangling = diff_revisions(&d1, &d2);
+        assert!(
+            !diff_dangling
+                .changes
+                .iter()
+                .any(|c| matches!(c, RevisionChange::UnusedObjectAdded { .. })),
+            "dangling-ref fill must never be classified as UnusedObjectAdded: {diff_dangling:?}"
+        );
+        assert!(
+            diff_dangling
+                .changes
+                .contains(&RevisionChange::PageContentChanged { page: 0 }),
+            "dangling-ref fill must flag PageContentChanged: {diff_dangling:?}"
         );
     }
 }

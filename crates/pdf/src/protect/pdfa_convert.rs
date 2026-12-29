@@ -321,6 +321,38 @@ pub enum ConversionAction {
     },
     /// Removed encryption so the archival output is unencrypted.
     RemovedEncryption,
+    /// Re-encoded a forbidden `/LZWDecode` stream as `/FlateDecode`.
+    ReencodedLzwStream {
+        /// Indirect stream object re-encoded.
+        object: ObjRef,
+    },
+    /// Disabled `/Interpolate true` on Image `XObject`s.
+    DisabledImageInterpolation {
+        /// Number of image streams updated to `/Interpolate false`.
+        count: usize,
+    },
+    /// Stripped forbidden `/TR`, non-Default `/TR2`, or halftone `/TransferFunction` entries.
+    StrippedTransferFunctions {
+        /// Number of transfer function entries removed.
+        count: usize,
+    },
+    /// Repaired annotation `/F` flags and/or synthesized missing `/AP` normal appearance streams.
+    RepairedAnnotations {
+        /// Number of annotations whose `/F` flags were added or repaired.
+        flags_fixed: usize,
+        /// Number of annotations given a synthesized `/AP` appearance stream or `/AS` state.
+        appearances_added: usize,
+    },
+    /// Removed (PDF/A-2/3/4) or rebuilt (PDF/A-1) `/CIDSet` streams on `CIDFont` descriptors.
+    RepairedCidSet {
+        /// Number of `CIDFont` descriptors repaired.
+        count: usize,
+    },
+    /// Stripped undeclared custom XMP properties outside predefined PDF/A schemas.
+    StrippedUndeclaredXmpProperties {
+        /// Number of undeclared XMP properties removed.
+        count: usize,
+    },
 }
 
 /// One unresolved issue that prevented full `PDF/A` conformance.
@@ -341,7 +373,10 @@ pub struct ConversionBlocker {
 pub struct ConversionReport {
     /// Target `PDF/A` profile requested.
     pub target: ExtendedPdfAProfile,
-    /// `true` when post-conversion validation found zero violations.
+    /// `true` when post-conversion built-in checks detected no remaining violations or blockers.
+    ///
+    /// Passing `RuPDF`'s built-in checks does not replace full external verification (such as
+    /// `veraPDF`).
     pub converted: bool,
     /// All automated remediation actions performed during conversion.
     pub actions_taken: Vec<ConversionAction>,
@@ -484,6 +519,18 @@ pub fn convert_to_pdfa(
         strip_forbidden_actions(&mut edit, &mut actions_taken);
     }
 
+    // 4b. Re-encode forbidden /LZWDecode streams as /FlateDecode.
+    reencode_lzw_streams(&mut edit, &mut actions_taken);
+
+    // 4c. Disable /Interpolate true on Image XObjects.
+    disable_image_interpolation(&mut edit, &mut actions_taken);
+
+    // 4d. Strip forbidden /TR, non-Default /TR2, and halftone /TransferFunction entries.
+    strip_transfer_functions(&mut edit, &mut actions_taken);
+
+    // 4e. Repair annotation /F flags and missing /AP appearance streams.
+    repair_annotations_for_pdfa(&mut edit, target, &mut actions_taken);
+
     // 5. Try to embed unembedded fonts when a FontLibrary is provided.
     let mut extra_blockers: Vec<ConversionBlocker> = Vec::new();
     if let Some(lib) = &options.font_library {
@@ -495,6 +542,9 @@ pub fn convert_to_pdfa(
             &mut extra_blockers,
         );
     }
+
+    // 5b. Remove (PDF/A-2/3/4) or rebuild (PDF/A-1) incomplete /CIDSet streams on CIDFonts.
+    repair_cid_sets(&mut edit, target, &mut actions_taken);
 
     // 6. Ensure /AFRelationship, MIME /Subtype, and catalog /AF for PDF/A-3 / PDF/A-4e / PDF/A-4f.
     if target.allows_arbitrary_attachments() {
@@ -695,7 +745,9 @@ fn evaluate_policy_rule(file: &File, rule: &PolicyRule) -> PolicyFinding {
                         PolicyFinding {
                             rule: rule.clone(),
                             passed: true,
-                            message: format!("document satisfies claimed {profile}"),
+                            message: format!(
+                                "no issues detected by RuPDF's built-in checks for claimed {profile}"
+                            ),
                         }
                     } else {
                         PolicyFinding {
@@ -717,7 +769,7 @@ fn evaluate_policy_rule(file: &File, rule: &PolicyRule) -> PolicyFinding {
                 PolicyFinding {
                     rule: rule.clone(),
                     passed: true,
-                    message: format!("document conforms to {profile}"),
+                    message: format!("no issues detected by RuPDF's built-in checks for {profile}"),
                 }
             } else {
                 PolicyFinding {
@@ -2372,6 +2424,14 @@ fn sync_info_and_xmp_for_pdfa(
     let meta = read_metadata(&snap);
     let mut xmp = XmpPacket::from_file(&snap).unwrap_or_default();
 
+    // Strip undeclared custom XMP properties outside predefined PDF/A schemas so converted
+    // files never leak unregistered extension properties.
+    if !xmp.custom.is_empty() {
+        let count = xmp.custom.len();
+        xmp.custom.clear();
+        actions_taken.push(ConversionAction::StrippedUndeclaredXmpProperties { count });
+    }
+
     let title = options
         .title
         .as_deref()
@@ -2396,11 +2456,22 @@ fn sync_info_and_xmp_for_pdfa(
     xmp.producer = Some(meta.producer.clone().unwrap_or_else(|| "RuPDF".to_owned()));
     if let Some(created) = meta.creation_date {
         xmp.create_date = Some(format_iso8601(created));
+    } else if let Some(raw) = xmp.create_date.clone() {
+        xmp.create_date = parse_lenient_date(&raw).map(format_iso8601);
     }
     if let Some(modified) = meta.modification_date {
         xmp.modify_date = Some(format_iso8601(modified));
+    } else if let Some(raw) = xmp.modify_date.clone() {
+        xmp.modify_date = parse_lenient_date(&raw).map(format_iso8601);
     }
-    if let Some(trapped) = meta.trapped {
+    if let Some(raw) = xmp.metadata_date.clone() {
+        xmp.metadata_date = parse_lenient_date(&raw).map(format_iso8601);
+    }
+    if target.part() == 1 {
+        // XMP 2004 (PDF/A-1) does not define pdf:Trapped or xmpMM:InstanceID.
+        xmp.trapped = None;
+        xmp.instance_id = None;
+    } else if let Some(trapped) = meta.trapped {
         xmp.trapped = Some(match trapped {
             ProtectTrapped::True => WriterTrapped::True,
             ProtectTrapped::False => WriterTrapped::False,
@@ -2424,7 +2495,7 @@ fn sync_info_and_xmp_for_pdfa(
 
     // Update or clean /Info depending on PDF/A part.
     if target.part() == 4 {
-        let has_piece_info = !snap.get(&snap.root(), "PieceInfo").is_null();
+        let has_piece_info = has_any_piece_info(&snap);
         let mut clean_info = Dict::new();
         let mut removed_keys = Vec::new();
         if let Object::Dict(existing_info) = snap.get(snap.trailer(), "Info") {
@@ -2459,8 +2530,14 @@ fn sync_info_and_xmp_for_pdfa(
         if let Some(t) = &title {
             info.set("Title", PdfString::from_text(t));
         }
+        if !xmp.creators.is_empty() && !info.contains_key("Author") {
+            info.set("Author", PdfString::from_text(&xmp.creators.join("; ")));
+        }
         if let Some(s) = &xmp.description {
             info.set("Subject", PdfString::from_text(s));
+        }
+        if let Some(k) = &xmp.keywords {
+            info.set("Keywords", PdfString::from_text(k));
         }
         if let Some(c) = &xmp.creator_tool {
             info.set("Creator", PdfString::from_text(c));
@@ -2474,6 +2551,11 @@ fn sync_info_and_xmp_for_pdfa(
         if let Some(d) = meta.modification_date {
             info.set("ModDate", d.to_pdf_string());
         }
+        if target.part() >= 2
+            && let Some(trapped) = xmp.trapped.and_then(WriterTrapped::xmp_value)
+        {
+            info.set("Trapped", Object::name(trapped));
+        }
         if !info.is_empty() {
             let info_ref = edit.add(info);
             edit.set_trailer_entry("Info", Some(info_ref.into()));
@@ -2482,6 +2564,560 @@ fn sync_info_and_xmp_for_pdfa(
 
     xmp.write_to_edit(edit);
     actions_taken.push(ConversionAction::SynchronizedXmpAndInfo);
+}
+
+fn has_any_piece_info(file: &File) -> bool {
+    if !file.get(&file.root(), "PieceInfo").is_null() {
+        return true;
+    }
+    for page_idx in 0..file.page_count() {
+        if let Ok(page) = file.page(page_idx)
+            && !file.get(page.dict(), "PieceInfo").is_null()
+        {
+            return true;
+        }
+    }
+    for id in file.object_ids().into_iter().take(MAX_WALK) {
+        if let Object::Stream(stream) = file.object(id)
+            && stream
+                .dict
+                .get("Subtype")
+                .and_then(Object::as_name)
+                .is_some_and(|n| *n == "Form")
+            && !file.get(&stream.dict, "PieceInfo").is_null()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Re-encodes every `/LZWDecode` stream as `/FlateDecode`, preserving any downstream filters
+/// (such as `/DCTDecode`) and stream dictionary metadata.
+fn reencode_lzw_streams(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+    let snap = edit.file().clone();
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let Object::Stream(stream) = snap.object(id) else {
+            continue;
+        };
+        let filters = snap.stream_filters(&stream);
+        let Some(lzw_idx) = filters.iter().rposition(|f| f.name == "LZWDecode") else {
+            continue;
+        };
+
+        // Decode the filter prefix up through the last LZWDecode stage.
+        let mut prefix_dict = Dict::new();
+        apply_filter_list(&mut prefix_dict, &filters[..=lzw_idx]);
+        let mut temp_stream = Stream::clone(&stream);
+        temp_stream.dict = prefix_dict;
+        let decoded = snap.stream_bytes(&temp_stream);
+        if decoded.error.is_some() {
+            continue;
+        }
+
+        let compressed = encode_flate(&decoded.data, FLATE_LEVEL);
+        let mut updated_dict = stream.dict.clone();
+        updated_dict.remove("Length");
+
+        let mut replacement_names: Vec<Name> = Vec::with_capacity(1 + filters.len() - lzw_idx - 1);
+        let mut replacement_params: Vec<Dict> = Vec::with_capacity(replacement_names.capacity());
+        replacement_names.push(Name::new("FlateDecode"));
+        replacement_params.push(Dict::new());
+        for tail in &filters[lzw_idx + 1..] {
+            replacement_names.push(tail.name.clone());
+            replacement_params.push(tail.params.clone());
+        }
+        write_filter_and_parms(&mut updated_dict, &replacement_names, &replacement_params);
+
+        edit.set(id, Stream::new(updated_dict, compressed));
+        actions_taken.push(ConversionAction::ReencodedLzwStream { object: id });
+    }
+}
+
+fn apply_filter_list(dict: &mut Dict, filters: &[crate::syntax::StreamFilter]) {
+    let names: Vec<Name> = filters.iter().map(|f| f.name.clone()).collect();
+    let params: Vec<Dict> = filters.iter().map(|f| f.params.clone()).collect();
+    write_filter_and_parms(dict, &names, &params);
+}
+
+fn write_filter_and_parms(dict: &mut Dict, names: &[Name], params: &[Dict]) {
+    dict.remove("Filter");
+    dict.remove("DecodeParms");
+    match names {
+        [] => {}
+        [only] => {
+            dict.set("Filter", Object::Name(only.clone()));
+            if let Some(p) = params.first()
+                && !p.is_empty()
+            {
+                dict.set("DecodeParms", p.clone());
+            }
+        }
+        many => {
+            dict.set(
+                "Filter",
+                Object::Array(many.iter().cloned().map(Object::Name).collect()),
+            );
+            if params.iter().any(|p| !p.is_empty()) {
+                let objs: Vec<Object> = params
+                    .iter()
+                    .map(|p| {
+                        if p.is_empty() {
+                            Object::Null
+                        } else {
+                            Object::from(p.clone())
+                        }
+                    })
+                    .collect();
+                dict.set("DecodeParms", Object::Array(objs));
+            }
+        }
+    }
+}
+
+/// Sets `/Interpolate false` on all Image `XObject`s that specify `/Interpolate true`.
+fn disable_image_interpolation(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+    let snap = edit.file().clone();
+    let mut count = 0usize;
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let Object::Stream(stream) = snap.object(id) else {
+            continue;
+        };
+        if stream
+            .dict
+            .get("Subtype")
+            .and_then(Object::as_name)
+            .is_some_and(|n| *n == "Image")
+            && snap.get(&stream.dict, "Interpolate").as_bool() == Some(true)
+        {
+            let mut updated = Stream::clone(&stream);
+            updated.dict.set("Interpolate", false);
+            edit.set(id, updated);
+            count += 1;
+        }
+    }
+    if count > 0 {
+        actions_taken.push(ConversionAction::DisabledImageInterpolation { count });
+    }
+}
+
+/// Strips forbidden `/TR`, non-Default `/TR2`, and non-Default halftone `/TransferFunction`
+/// entries from indirect and inline graphics state dictionaries.
+fn strip_transfer_functions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+    let snap = edit.file().clone();
+    let mut count = 0usize;
+
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        match snap.object(id) {
+            Object::Dict(dict) => {
+                let mut updated = Dict::clone(&dict);
+                let removed = scrub_transfer_in_container(&snap, &mut updated);
+                if removed > 0 {
+                    edit.set(id, updated);
+                    count += removed;
+                }
+            }
+            Object::Stream(stream) => {
+                let mut updated_dict = stream.dict.clone();
+                let removed = scrub_transfer_in_container(&snap, &mut updated_dict);
+                if removed > 0 {
+                    let mut updated = Stream::clone(&stream);
+                    updated.dict = updated_dict;
+                    edit.set(id, updated);
+                    count += removed;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if count > 0 {
+        actions_taken.push(ConversionAction::StrippedTransferFunctions { count });
+    }
+}
+
+fn scrub_transfer_in_container(snap: &File, dict: &mut Dict) -> usize {
+    let mut removed = 0usize;
+    if dict.is_type("ExtGState") || dict.contains_key("TR") || dict.contains_key("TR2") {
+        removed += scrub_transfer_in_gs(snap, dict);
+    }
+    if dict.is_type("Halftone")
+        && let Some(tf) = dict.get("TransferFunction")
+        && snap.resolve(tf).as_name().is_none_or(|n| *n != "Default")
+    {
+        dict.remove("TransferFunction");
+        removed += 1;
+    }
+    // Inline `/ExtGState` subdictionary directly inside a `/Resources` dict.
+    if let Some(Object::Dict(ext_gs)) = dict.get("ExtGState").cloned() {
+        let mut new_ext_gs = Dict::clone(&ext_gs);
+        let mut changed = false;
+        let keys: Vec<Name> = new_ext_gs.iter().map(|(k, _)| k.clone()).collect();
+        for key in keys {
+            if let Some(Object::Dict(inline_gs)) = new_ext_gs.get_bytes(key.as_bytes()).cloned() {
+                let mut cleaned = Dict::clone(&inline_gs);
+                let r = scrub_transfer_in_gs(snap, &mut cleaned);
+                if r > 0 {
+                    new_ext_gs.insert(key, Object::from(cleaned));
+                    removed += r;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            dict.set("ExtGState", new_ext_gs);
+        }
+    }
+    // Inline `/Resources` inside a Page, Form XObject, Pattern, or Type 3 font.
+    if let Some(Object::Dict(res)) = dict.get("Resources").cloned() {
+        let mut new_res = Dict::clone(&res);
+        let r = scrub_transfer_in_container(snap, &mut new_res);
+        if r > 0 {
+            dict.set("Resources", new_res);
+            removed += r;
+        }
+    }
+    removed
+}
+
+fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict) -> usize {
+    let mut removed = 0usize;
+    if gs.remove("TR").is_some() {
+        removed += 1;
+    }
+    if let Some(tr2) = gs.get("TR2") {
+        let resolved = snap.resolve(tr2);
+        if !resolved.is_null() && resolved.as_name().is_none_or(|n| *n != "Default") {
+            gs.remove("TR2");
+            removed += 1;
+        }
+    }
+    if let Some(Object::Dict(ht)) = gs.get("HT").cloned()
+        && let Some(tf) = ht.get("TransferFunction")
+        && snap.resolve(tf).as_name().is_none_or(|n| *n != "Default")
+    {
+        let mut new_ht = Dict::clone(&ht);
+        new_ht.remove("TransferFunction");
+        gs.set("HT", new_ht);
+        removed += 1;
+    }
+    removed
+}
+
+/// Repairs annotation `/F` flags and synthesizes missing `/AP` appearance streams for PDF/A.
+fn repair_annotations_for_pdfa(
+    edit: &mut Edit,
+    target: ExtendedPdfAProfile,
+    actions_taken: &mut Vec<ConversionAction>,
+) {
+    let snap = edit.file().clone();
+    let forbidden_mask: i64 = if target.part() == 1 {
+        1 | 2 | 32
+    } else {
+        1 | 2 | 32 | 256
+    };
+    let mut flags_fixed = 0usize;
+    let mut appearances_added = 0usize;
+    let mut seen_annot_ids: HashSet<u32> = HashSet::new();
+
+    for page_idx in 0..snap.page_count() {
+        let Ok(page) = snap.page(page_idx) else {
+            continue;
+        };
+        let Some(page_id) = page.id() else {
+            continue;
+        };
+        let Some(annots_entry) = page.dict().get("Annots").cloned() else {
+            continue;
+        };
+        let annots_ref = annots_entry.as_reference();
+        let Object::Array(annots) = snap.resolve(&annots_entry) else {
+            continue;
+        };
+
+        let mut updated_annots = Vec::clone(&annots);
+        let mut array_changed = false;
+
+        for item in &mut updated_annots {
+            let annot_ref = item.as_reference();
+            if let Some(aid) = annot_ref
+                && !seen_annot_ids.insert(aid.number)
+            {
+                continue;
+            }
+            let resolved = snap.resolve(item);
+            let Object::Dict(orig_dict) = resolved else {
+                continue;
+            };
+            let mut adict = Dict::clone(&orig_dict);
+            let mut modified = false;
+
+            let subtype = snap
+                .get(&adict, "Subtype")
+                .as_name()
+                .map(|n| n.to_text().into_owned())
+                .unwrap_or_default();
+            let is_popup = subtype == "Popup";
+
+            // 1. Repair /F flags.
+            let old_flags = snap.get(&adict, "F").as_i64();
+            if is_popup {
+                if let Some(f) = old_flags {
+                    let cleaned = f & !forbidden_mask;
+                    if cleaned != f {
+                        adict.set("F", cleaned);
+                        modified = true;
+                        flags_fixed += 1;
+                    }
+                } else if target.part() == 1 {
+                    adict.set("F", 0);
+                    modified = true;
+                    flags_fixed += 1;
+                }
+            } else {
+                let desired = (old_flags.unwrap_or(0) & !forbidden_mask) | 4;
+                if old_flags != Some(desired) {
+                    adict.set("F", desired);
+                    modified = true;
+                    flags_fixed += 1;
+                }
+            }
+
+            // 2. Repair /AP appearance dictionary.
+            let (rect_w, rect_h) = annot_rect_size(&snap, &adict);
+            let zero_area = rect_w <= 1e-6 || rect_h <= 1e-6;
+            let ap_entry = adict.get("AP").cloned();
+            let ap_ref = ap_entry.as_ref().and_then(Object::as_reference);
+            let mut ap_dict = ap_entry.as_ref().and_then(|o| match snap.resolve(o) {
+                Object::Dict(d) => Some(Dict::clone(&d)),
+                _ => None,
+            });
+            let mut ap_changed = false;
+
+            if target.part() == 1
+                && let Some(ap) = ap_dict.as_mut()
+            {
+                if ap.remove("R").is_some() {
+                    ap_changed = true;
+                }
+                if ap.remove("D").is_some() {
+                    ap_changed = true;
+                }
+            }
+
+            let needs_normal = !is_popup && subtype != "Link" && !zero_area;
+            let missing_normal = ap_dict.as_ref().is_none_or(|ap| !ap.contains_key("N"));
+            if needs_normal && missing_normal {
+                let mut form_dict = Dict::new();
+                form_dict.set("Type", Object::name("XObject"));
+                form_dict.set("Subtype", Object::name("Form"));
+                form_dict.set("FormType", 1);
+                form_dict.set(
+                    "BBox",
+                    vec![
+                        Object::Int(0),
+                        Object::Int(0),
+                        read::number(rect_w.max(1.0)),
+                        read::number(rect_h.max(1.0)),
+                    ],
+                );
+                form_dict.set("Resources", Dict::new());
+                let form_ref = edit.add(Stream::new(form_dict, Vec::new()));
+                let ap = ap_dict.get_or_insert_with(Dict::new);
+                ap.set("N", form_ref);
+                ap_changed = true;
+                appearances_added += 1;
+            }
+
+            // Ensure /AS matches a key when /AP /N is a state subdictionary.
+            if let Some(ap) = ap_dict.as_ref()
+                && let Object::Dict(n_subdict) = snap.get(ap, "N")
+                && !zero_area
+                && !is_popup
+            {
+                let has_valid_as = snap
+                    .get(&adict, "AS")
+                    .as_name()
+                    .is_some_and(|n| n_subdict.contains_key(&n.to_text()));
+                if !has_valid_as {
+                    let chosen = if n_subdict.contains_key("Off") {
+                        Some(Name::new("Off"))
+                    } else {
+                        n_subdict.iter().next().map(|(k, _)| k.clone())
+                    };
+                    if let Some(state_name) = chosen {
+                        adict.set("AS", Object::Name(state_name));
+                        modified = true;
+                        appearances_added += 1;
+                    }
+                }
+            }
+
+            if ap_changed && let Some(ap) = ap_dict {
+                match ap_ref {
+                    Some(id) => edit.set(id, ap),
+                    None => {
+                        adict.set("AP", ap);
+                        modified = true;
+                    }
+                }
+            }
+
+            if modified {
+                match annot_ref {
+                    Some(aid) => edit.set(aid, adict),
+                    None => {
+                        *item = Object::from(adict);
+                        array_changed = true;
+                    }
+                }
+            }
+        }
+
+        if array_changed {
+            match annots_ref {
+                Some(aref) => edit.set(aref, Object::Array(updated_annots)),
+                None => {
+                    let _ = edit.update_dict(page_id, |d| {
+                        d.set("Annots", Object::Array(updated_annots));
+                    });
+                }
+            }
+        }
+    }
+
+    if flags_fixed > 0 || appearances_added > 0 {
+        actions_taken.push(ConversionAction::RepairedAnnotations {
+            flags_fixed,
+            appearances_added,
+        });
+    }
+}
+
+fn annot_rect_size(file: &File, annot: &Dict) -> (f32, f32) {
+    let Object::Array(rect) = file.get(annot, "Rect") else {
+        return (10.0, 10.0);
+    };
+    let vals: Vec<f32> = rect
+        .iter()
+        .take(4)
+        .filter_map(|v| file.resolve(v).as_f64().map(|n| n as f32))
+        .collect();
+    if vals.len() < 4 {
+        return (10.0, 10.0);
+    }
+    ((vals[2] - vals[0]).abs(), (vals[3] - vals[1]).abs())
+}
+
+/// Repairs incomplete `/CIDSet` streams on `CIDFont` descriptors: removes the optional `/CIDSet`
+/// entry for PDF/A-2/3/4 (recommended by ISO 19005-2 6.2.11.4.2), or rebuilds a complete
+/// `/CIDSet` bitset from the embedded font program for PDF/A-1.
+fn repair_cid_sets(
+    edit: &mut Edit,
+    target: ExtendedPdfAProfile,
+    actions_taken: &mut Vec<ConversionAction>,
+) {
+    let snap = edit.file().clone();
+    let mut repaired = 0usize;
+    let mut seen_fds: HashSet<u32> = HashSet::new();
+
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let Object::Dict(font_dict) = snap.object(id) else {
+            continue;
+        };
+        if !font_dict.is_type("Font") {
+            continue;
+        }
+        let is_cid = snap
+            .get(&font_dict, "Subtype")
+            .as_name()
+            .is_some_and(|n| matches!(n.as_bytes(), b"CIDFontType0" | b"CIDFontType2"));
+        if !is_cid {
+            continue;
+        }
+        let Some(fd_entry) = font_dict.get("FontDescriptor").cloned() else {
+            continue;
+        };
+        let fd_ref = fd_entry.as_reference();
+        if let Some(fid) = fd_ref
+            && !seen_fds.insert(fid.number)
+        {
+            continue;
+        }
+        let Object::Dict(fd_orig) = snap.resolve(&fd_entry) else {
+            continue;
+        };
+        if !fd_orig.contains_key("CIDSet") {
+            continue;
+        }
+
+        let mut fd = Dict::clone(&fd_orig);
+        if target.part() >= 2 {
+            fd.remove("CIDSet");
+        } else if let Some(cidset_bytes) = build_complete_cidset_bytes(&snap, &font_dict, &fd) {
+            let mut cs_dict = Dict::new();
+            cs_dict.set("Filter", Object::name("FlateDecode"));
+            let cs_ref = edit.add(Stream::new(
+                cs_dict,
+                encode_flate(&cidset_bytes, FLATE_LEVEL),
+            ));
+            fd.set("CIDSet", cs_ref);
+        } else {
+            fd.remove("CIDSet");
+        }
+
+        match fd_ref {
+            Some(fid) => edit.set(fid, fd),
+            None => {
+                let mut updated_font = Dict::clone(&font_dict);
+                updated_font.set("FontDescriptor", fd);
+                edit.set(id, updated_font);
+            }
+        }
+        repaired += 1;
+    }
+
+    if repaired > 0 {
+        actions_taken.push(ConversionAction::RepairedCidSet { count: repaired });
+    }
+}
+
+fn build_complete_cidset_bytes(file: &File, font_dict: &Dict, fd: &Dict) -> Option<Vec<u8>> {
+    let font_stream = match file.get(fd, "FontFile2") {
+        Object::Stream(s) => Some(s),
+        _ => match file.get(fd, "FontFile3") {
+            Object::Stream(s) => Some(s),
+            _ => None,
+        },
+    }?;
+    let font_bytes = file.stream_bytes(&font_stream).data;
+    let font = Font::from_bytes(Arc::from(font_bytes), 0).ok()?;
+    let glyph_count = font.glyph_count() as usize;
+    if glyph_count == 0 {
+        return None;
+    }
+
+    let mut present_cids: Vec<usize> = vec![0];
+    match file.get(font_dict, "CIDToGIDMap") {
+        Object::Stream(map_stream) => {
+            let map_bytes = file.stream_bytes(&map_stream).data;
+            for (cid, pair) in map_bytes.chunks_exact(2).enumerate() {
+                let gid = usize::from(u16::from_be_bytes([pair[0], pair[1]]));
+                if gid > 0 && gid < glyph_count {
+                    present_cids.push(cid);
+                }
+            }
+        }
+        _ => {
+            present_cids.extend(1..glyph_count.min(65_536));
+        }
+    }
+    let max_cid = present_cids.iter().copied().max().unwrap_or(0);
+    let mut bits = vec![0_u8; (max_cid / 8) + 1];
+    for cid in present_cids {
+        bits[cid / 8] |= 0x80_u8 >> (cid % 8);
+    }
+    Some(bits)
 }
 
 fn object_has_javascript(file: &File, obj: &Object, depth: usize) -> bool {
@@ -2815,5 +3451,159 @@ mod tests {
             a4_report.remaining_violations
         );
         assert!(a4.get(a4.trailer(), "Info").is_null());
+    }
+
+    #[test]
+    fn converts_lzw_interpolate_transfer_annot_cidset_and_undeclared_xmp_cleanly() {
+        let base = page_file("", "0 g 0 0 10 10 re f", "");
+        let mut edit = Edit::new(&base);
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+
+        // 1. LZW-encoded content stream (valid LZW stream for `0 g 0 0 10 10 re f`).
+        // Valid 9-bit MSB-first LZW stream: Clear (256), literal `q` (113), ` ` (32), `Q` (81), EOD (257).
+        // 256 = 1_0000_0000, 113 = 0_0111_0001, 32 = 0_0010_0000, 81 = 0_0101_0001, 257 = 1_0000_0001
+        // Bits: 10000000 00011100 01000100 00000101 00011000 00001000
+        let lzw_bytes = vec![0x80, 0x1C, 0x44, 0x05, 0x18, 0x08];
+        let mut lzw_dict = Dict::new();
+        lzw_dict.set("Filter", Object::name("LZWDecode"));
+        let lzw_ref = edit.add(Stream::new(lzw_dict, lzw_bytes));
+
+        // 2. Image with /Interpolate true.
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 1);
+        img_dict.set("Height", 1);
+        img_dict.set("ColorSpace", Object::name("DeviceGray"));
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("Interpolate", true);
+        let img_ref = edit.add(Stream::new(img_dict, vec![200]));
+
+        // 3. ExtGState with /TR /Identity and /TR2 /Identity.
+        let mut gs = Dict::new();
+        gs.set("Type", Object::name("ExtGState"));
+        gs.set("TR", Object::name("Identity"));
+        gs.set("TR2", Object::name("Identity"));
+        let gs_ref = edit.add(gs);
+
+        // 4. Text annotation missing /F and /AP.
+        let mut annot = Dict::new();
+        annot.set("Type", Object::name("Annot"));
+        annot.set("Subtype", Object::name("Text"));
+        annot.set(
+            "Rect",
+            vec![
+                Object::Int(10),
+                Object::Int(10),
+                Object::Int(40),
+                Object::Int(40),
+            ],
+        );
+        let annot_ref = edit.add(annot);
+
+        // 5. CIDFont with incomplete /CIDSet.
+        let cidset_ref = edit.add(Stream::new(Dict::new(), vec![0x00]));
+        let font_file_ref = edit.add(Stream::new(Dict::new(), vec![0x00, 0x01, 0x00, 0x00]));
+        let mut fd = Dict::new();
+        fd.set("Type", Object::name("FontDescriptor"));
+        fd.set("FontName", Object::name("TestCID"));
+        fd.set("FontFile2", font_file_ref);
+        fd.set("CIDSet", cidset_ref);
+        let fd_ref = edit.add(fd);
+        let mut cid_font = Dict::new();
+        cid_font.set("Type", Object::name("Font"));
+        cid_font.set("Subtype", Object::name("CIDFontType2"));
+        cid_font.set("BaseFont", Object::name("TestCID"));
+        cid_font.set("CIDToGIDMap", Object::name("Identity"));
+        cid_font.set("FontDescriptor", fd_ref);
+        let cid_ref = edit.add(cid_font);
+        let mut type0 = Dict::new();
+        type0.set("Type", Object::name("Font"));
+        type0.set("Subtype", Object::name("Type0"));
+        type0.set("BaseFont", Object::name("TestCID"));
+        type0.set("Encoding", Object::name("Identity-H"));
+        type0.set("DescendantFonts", vec![Object::Reference(cid_ref)]);
+        let type0_ref = edit.add(type0);
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Im0", img_ref);
+        let mut gstates = Dict::new();
+        gstates.set("GS0", gs_ref);
+        let mut fonts = Dict::new();
+        fonts.set("F0", type0_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        res.set("ExtGState", gstates);
+        res.set("Font", fonts);
+        edit.update_dict(page_id, |d| {
+            d.set("Contents", lzw_ref);
+            d.set("Resources", res);
+            d.set("Annots", vec![Object::Reference(annot_ref)]);
+        })
+        .expect("updates page");
+
+        // 6. Undeclared custom XMP property.
+        let mut xmp = XmpPacket::new();
+        xmp.custom.insert(
+            (
+                "http://example.org/acme/".to_owned(),
+                "acme".to_owned(),
+                "customProp".to_owned(),
+            ),
+            "secret".to_owned(),
+        );
+        xmp.write_to_edit(&mut edit);
+
+        let dirty = edit.commit();
+        let (converted, report) =
+            convert_to_pdfa(&dirty, &PdfAConvertOptions::new(ExtendedPdfAProfile::A2b))
+                .expect("converts dirty PDF to PDF/A-2b");
+        assert!(
+            report.converted,
+            "expected clean conversion, remaining violations: {:?}",
+            report.remaining_violations
+        );
+        assert!(
+            report
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::ReencodedLzwStream { .. }))
+        );
+        assert!(
+            report
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::DisabledImageInterpolation { count: 1 }))
+        );
+        assert!(
+            report
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::StrippedTransferFunctions { count: 2 }))
+        );
+        assert!(report.actions_taken.iter().any(|a| matches!(
+            a,
+            ConversionAction::RepairedAnnotations {
+                flags_fixed: 1,
+                appearances_added: 1
+            }
+        )));
+        assert!(
+            report
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::RepairedCidSet { count: 1 }))
+        );
+        assert!(report.actions_taken.iter().any(|a| matches!(
+            a,
+            ConversionAction::StrippedUndeclaredXmpProperties { count: 1 }
+        )));
+
+        // Verify the re-encoded LZW stream decodes cleanly back to `q Q`.
+        let page0 = converted.page(0).expect("page 0");
+        let Object::Stream(content_stm) = converted.get(page0.dict(), "Contents") else {
+            panic!("expected stream Contents");
+        };
+        assert_eq!(converted.stream_bytes(&content_stm).data, b"q Q");
     }
 }

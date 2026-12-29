@@ -12,9 +12,13 @@ use rupdf_core::options::OptionError;
 use rupdf_display::{DeviceError, PageError};
 use rupdf_font::FontError;
 use rupdf_output::OutputError;
+#[cfg(feature = "pdf")]
 use rupdf_pdf::interactive::InteractiveError;
+#[cfg(feature = "pdf")]
 use rupdf_pdf::syntax::SyntaxError;
+#[cfg(feature = "pdf")]
 use rupdf_pdf::writer::WritePdfError;
+#[cfg(any(feature = "ebooks", feature = "office"))]
 use rupdf_reflow::ReflowError;
 use rupdf_render::{PixmapError, RenderError};
 use rupdf_stext::SearchError;
@@ -27,6 +31,8 @@ pub enum Error {
     Io(io::Error),
     /// Byte signature and hint did not match any supported [`DocumentFormat`](rupdf_core::DocumentFormat).
     UnrecognizedFormat,
+    /// Requested format or operation requires a Cargo feature that was not enabled at compile time.
+    FeatureDisabled(&'static str),
     /// Document is encrypted and requires a password before pages can be accessed.
     PasswordRequired,
     /// Supplied password was rejected by the document's security handler.
@@ -49,8 +55,10 @@ pub enum Error {
     /// A caller-supplied option value or combination is invalid.
     InvalidOption(String),
     /// PDF syntax, repair, or writing error.
+    #[cfg(feature = "pdf")]
     Syntax(SyntaxError),
     /// Reflowable or fixed non-PDF reader error.
+    #[cfg(any(feature = "ebooks", feature = "office"))]
     Reflow(ReflowError),
     /// Page loading or interpretation error.
     Page(PageError),
@@ -65,8 +73,10 @@ pub enum Error {
     /// Non-PDF output writer error.
     Output(OutputError),
     /// PDF writer or conformance error.
+    #[cfg(feature = "pdf")]
     WritePdf(WritePdfError),
     /// PDF annotation or form interaction error.
+    #[cfg(feature = "pdf")]
     Interactive(InteractiveError),
     /// Option-string syntax or value error.
     Option(OptionError),
@@ -108,6 +118,9 @@ impl fmt::Display for Error {
         match self {
             Self::Io(err) => write!(f, "I/O error: {err}"),
             Self::UnrecognizedFormat => f.write_str("unrecognized document format"),
+            Self::FeatureDisabled(feature) => {
+                write!(f, "operation requires the `{feature}` Cargo feature")
+            }
             Self::PasswordRequired => f.write_str("document requires a password"),
             Self::WrongPassword => f.write_str("wrong password"),
             Self::NotPdf => f.write_str("operation requires a PDF document"),
@@ -123,7 +136,9 @@ impl fmt::Display for Error {
                 write!(f, "bytes {}..{} are missing", range.start, range.end)
             }
             Self::InvalidOption(msg) => write!(f, "invalid option: {msg}"),
+            #[cfg(feature = "pdf")]
             Self::Syntax(err) => write!(f, "PDF syntax error: {err}"),
+            #[cfg(any(feature = "ebooks", feature = "office"))]
             Self::Reflow(err) => write!(f, "document reader error: {err}"),
             Self::Page(err) => write!(f, "page error: {err}"),
             Self::Render(err) => write!(f, "render error: {err}"),
@@ -131,7 +146,9 @@ impl fmt::Display for Error {
             Self::Device(err) => write!(f, "device error: {err}"),
             Self::Search(err) => write!(f, "search error: {err}"),
             Self::Output(err) => write!(f, "output error: {err}"),
+            #[cfg(feature = "pdf")]
             Self::WritePdf(err) => write!(f, "PDF write error: {err}"),
+            #[cfg(feature = "pdf")]
             Self::Interactive(err) => write!(f, "interactive PDF error: {err}"),
             Self::Option(err) => write!(f, "option error: {err}"),
             Self::Archive(err) => write!(f, "archive error: {err}"),
@@ -146,7 +163,9 @@ impl StdError for Error {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            #[cfg(feature = "pdf")]
             Self::Syntax(err) => Some(err),
+            #[cfg(any(feature = "ebooks", feature = "office"))]
             Self::Reflow(err) => Some(err),
             Self::Page(err) => Some(err),
             Self::Render(err) => Some(err),
@@ -154,7 +173,9 @@ impl StdError for Error {
             Self::Device(err) => Some(err),
             Self::Search(err) => Some(err),
             Self::Output(err) => Some(err),
+            #[cfg(feature = "pdf")]
             Self::WritePdf(err) => Some(err),
+            #[cfg(feature = "pdf")]
             Self::Interactive(err) => Some(err),
             Self::Option(err) => Some(err),
             Self::Archive(err) => Some(err),
@@ -162,6 +183,7 @@ impl StdError for Error {
             Self::Color(err) => Some(err),
             Self::Font(err) => Some(err),
             Self::UnrecognizedFormat
+            | Self::FeatureDisabled(_)
             | Self::PasswordRequired
             | Self::WrongPassword
             | Self::NotPdf
@@ -186,6 +208,7 @@ impl From<Cancelled> for Error {
     }
 }
 
+#[cfg(feature = "pdf")]
 impl From<SyntaxError> for Error {
     fn from(value: SyntaxError) -> Self {
         match value {
@@ -203,6 +226,7 @@ impl From<SyntaxError> for Error {
     }
 }
 
+#[cfg(any(feature = "ebooks", feature = "office"))]
 impl From<ReflowError> for Error {
     fn from(value: ReflowError) -> Self {
         match value {
@@ -270,6 +294,7 @@ impl From<OutputError> for Error {
     }
 }
 
+#[cfg(feature = "pdf")]
 impl From<WritePdfError> for Error {
     fn from(value: WritePdfError) -> Self {
         match value {
@@ -283,6 +308,7 @@ impl From<WritePdfError> for Error {
     }
 }
 
+#[cfg(feature = "pdf")]
 impl From<InteractiveError> for Error {
     fn from(value: InteractiveError) -> Self {
         Self::Interactive(value)

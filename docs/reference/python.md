@@ -1,0 +1,107 @@
+# Python Bindings (`rupdf`)
+
+The native Python package (`bindings/python`, built with PyO3 `abi3-py39` and Maturin) ships complete PEP 484 type stubs (`py.typed` + `__init__.pyi`) and **releases the Python GIL** across all heavy operations (opening, rendering, text extraction, parallel search, format conversion, saving, OCR, barcode decoding, comparison, and validation) so `ThreadPoolExecutor` workloads scale linearly across CPU cores.
+
+---
+
+## Top-Level Functions
+
+| Function | Signature | Description |
+|---|---|---|
+| `rupdf.version()` | `() -> str` | Library version string (also `rupdf.__version__`). |
+| `rupdf.open(...)` | `(path=None, *, stream=None, filetype=None, password=None, width=None, height=None, font_size=None, user_css=None, max_memory=None, cancel=None) -> Document` | Open a document from disk (`PathLike`), bytes (`stream`), or create an empty PDF if both are omitted. |
+| `rupdf.open_bytes(...)` | `(data, hint=None, *, password=None, cancel=None) -> Document` | Open a document directly from `bytes` with optional filename/extension/MIME hint. |
+| `rupdf.compare_documents(...)` | `(left, right, mode="both", dpi=150.0) -> ComparisonReport` | Parallel text and/or visual comparison (`mode`: `"text"`, `"visual"`, `"both"`). |
+| `rupdf.validate_pdf(...)` | `(doc, pdf_a=None, pdf_ua=None) -> ValidationReport` | Structural plus optional PDF/A (`"1b"`, `"2b"`, `"2u"`, `"3b"`, `"4"`, `"4f"`) and PDF/UA (`"1"`, `"2"`) validation. |
+| `rupdf.reflow_document(...)` | `(doc, width=420.0, height=595.0, font_size=12.0, continuous=False) -> Document` | Convert a fixed-layout document into a reflowable HTML book. |
+
+---
+
+## Exception Hierarchy
+
+All exceptions inherit from `rupdf.RuPdfError(Exception)`:
+
+- `PasswordRequiredError` — Encrypted PDF accessed before authentication.
+- `WrongPasswordError` — Authentication failed with an incorrect password.
+- `CancelledError` — Operation aborted via `CancelToken.cancel()`.
+- `LimitExceededError` — Document exceeded a configured resource limit (`max_memory`, stream size, depth).
+- `UnsupportedFormatError` — Format unrecognized or unsupported for the operation.
+
+---
+
+## Core Classes
+
+### Document, Page & Pixmap
+
+- **`Document`** — Context manager (`with rupdf.open(...) as doc:`), supports `len(doc)`, indexing `doc[0]` / negative indices `doc[-1]`, slicing `doc[0:3]`, and iteration `for page in doc:`. Key members: `format`, `page_count`, `needs_password`, `is_encrypted`, `is_reflowable`, `is_pdf`, `permissions`, `metadata`, `authenticate(pw)`, `layout(...)`, `reflow(...)`, `outline()`, `get_toc()`, `page_label(i)`, `load_page(i)`, `search_all(needle, options=None, cancel=None)`, `convert_to_file(...)`, `convert_to_bytes(...)`, `save(...)`, `tobytes(...)`, `as_pdf()`, `validate_pdf(...)`, `compare(...)`, `take_warnings()`.
+- **`Page`** — `number`/`index`, `rect`/`bounds`, `width`, `height`, `display_list()`, `render(dpi=72.0, rotation=0.0, matrix=None, colorspace=None, alpha=False, transparent=False, clip=None, anti_aliasing=8, bits_per_sample=8, cancel=None)`, `get_pixmap(...)`, `get_textpage(preserve_whitespace=False, tables=True, cancel=None)`, `get_text(format="text", ...)`, `search_for(needle, options=None)`, `get_links()`.
+- **`Pixmap`** — `width`, `height`, `n`, `stride`, `samples` (`bytes`), `samples_mv` (zero-copy `memoryview`), `colorspace`, `resolution`, `pixel(x, y)`, `clear()`, `invert()`, `invert_luminance()`, `gamma(g)`, `tint(black, white)`, `convert(cs)`, `to_opaque()`, `crop(irect)`, `subsample(shift)`, `deskew()`, `autowarp()`, `to_png()`, `to_jpeg(quality=85)`, `tobytes(output="png", quality=85)`, `save(path, quality=85)`.
+
+### Text, Tables & Search
+
+- **`TextPage`** — `bounds`, `extract(format="text")`, `extract_text()`, `extract_markdown()`, `extract_html()`, `extract_json()`, `lines()`, `blocks()`, `tables() -> list[Table]`, `copy_selection(a, b, mode="char")`, `highlight(a, b)`, `search(needle, options=None)`.
+- **`Table`** — `rows`, `columns`, `header_rows`, `kind`, `column_edges`, `row_edges`, `bbox`, `to_csv()`, `extract() -> list[list[str]]`, `cell(row, col)`.
+- **`SearchHit`** — `page`, `needle`, `quads`, `rect`.
+
+### PDF Editing, Forms, Redaction & Signing (`PdfDocument`)
+
+- **`PdfDocument`** — Mutable PDF editor with snapshot undo/redo (`undo()`, `redo()`, `can_undo`, `can_redo`), page operations (`insert_blank_page`, `delete_page`, `move_page`, `rearrange_pages`, `merge_pdf`, `graft_pages`), low-level `PdfObject` & `PdfGraftMap`, `Annotation` (`annotations`, `create_annotation`, `delete_annotation`), `Widget` (`widgets`, `find_widget`, `create_widget`, `set_widget_value`), `export_xfdf`/`import_xfdf`, `export_fdf`/`import_fdf`, `sign_pkcs12`, `verify_signatures`, `clear_signatures`, `bake`, `redact`, `rewrite_images`, `subset_fonts`, `deduplicate`, `recolor`, `trim`, `poster`, `audit`, `layers`/`set_layer_visible`, `embedded_files`/`add_embedded_file`/`extract_embedded_file`/`delete_embedded_file`, `set_collection`, `embed_invoice`/`extract_invoice`, `set_outline`, `add_ocr_layer`, `save`, `tobytes`.
+
+### Layout, Writers, Barcodes, OCR & Geometry
+
+- **`Story`** & **`Placement`** — Paginate HTML/CSS (`place`, `place_fitted`, `draw_to_display_list`, `draw_to_writer`, `advance`, `restart`, `write_pdf_bytes`).
+- **`DocumentWriter`** — Context-managed streaming writer to any `OutputFormat` (`add_page`, `set_info`, `finish`, `finish_bytes`).
+- **`OfficeDocument`** — Dedicated Office opener with `layout()`, `to_pdf_bytes()`, `save_pdf()`.
+- **`Barcode`** & **`BarcodeResult`** — `Barcode.encode(fmt, payload)`, `decode_pixmap`, `decode_page`, `to_pixmap`, `to_svg`, `to_display_list`.
+- **`OcrEngine`** & **`OcrResult`** — `OcrEngine.from_dir(model_dir, language="eng")`, `from_bytes(...)`, `neural(...)`, `template()`, `recognize(pixmap)`.
+- **Geometry & Graphics:** `Point`, `Rect`, `IRect`, `Quad`, `Matrix` (with `*`, `~`, `|`, `&`, `in` operators), `ColorSpace`, `Path`, `StrokeState`, `Font`, `Image`, `Shade`, `Text`, `DisplayList`, `Device`, `DrawDevice`, `Archive`, `CancelToken`.
+
+---
+
+## End-to-End Python Examples
+
+### Render Pages in Parallel with `ThreadPoolExecutor`
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+import rupdf
+
+with rupdf.open("large-manual.pdf") as doc:
+    def render_one(idx: int) -> tuple[int, bytes]:
+        # GIL is released inside render() and to_png()
+        return idx, doc[idx].render(dpi=150.0).to_png()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(render_one, range(len(doc))))
+
+for idx, png in results:
+    with open(f"page-{idx + 1:03d}.png", "wb") as f:
+        f.write(png)
+```
+
+### Extract Tables, Edit Forms, Redact & Validate
+
+```python
+import rupdf
+
+with rupdf.open("statement.pdf") as doc:
+    # Extract every detected table as CSV
+    for page in doc:
+        for i, table in enumerate(page.get_textpage().tables()):
+            print(f"Page {page.index + 1} Table {i + 1}:\n{table.to_csv()}")
+
+    # Edit, redact a sensitive area, and save compressed + encrypted
+    pdf = doc.as_pdf()
+    pdf.redact(0, rupdf.Rect(50, 120, 260, 145), overlay_text="[REDACTED]")
+    pdf.save(
+        "statement-redacted.pdf",
+        garbage=4,
+        compress=True,
+        encrypt="aes-256",
+        user_password="view",
+        owner_password="admin",
+    )
+
+    report = rupdf.validate_pdf(doc, pdf_a="2b")
+    print("Valid PDF/A-2b:", report.is_valid, report.violations)
+```

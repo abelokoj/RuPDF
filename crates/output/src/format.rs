@@ -42,6 +42,8 @@ pub enum OutputFormat {
     Pclm,
     /// PostScript with each page as an image.
     PostScript,
+    /// Encapsulated `PostScript` (`EPSF-3.0`), single-page vector and image output.
+    Eps,
     /// Comic book archive with an image of each page.
     Cbz,
     /// SVG.
@@ -98,7 +100,7 @@ const fn names(
     }
 }
 
-static FORMATS: [Names; 34] = [
+static FORMATS: [Names; 35] = [
     names(OutputFormat::Pdf, &["pdf"], "application/pdf"),
     names(OutputFormat::Png, &["png"], "image/png"),
     names(OutputFormat::Jpeg, &["jpeg", "jpg", "jpe"], "image/jpeg"),
@@ -124,6 +126,7 @@ static FORMATS: [Names; 34] = [
         &["ps", "postscript"],
         "application/postscript",
     ),
+    names(OutputFormat::Eps, &["eps", "epsf", "epsi"], "image/x-eps"),
     names(OutputFormat::Cbz, &["cbz"], "application/vnd.comicbook+zip"),
     names(OutputFormat::Svg, &["svg"], "image/svg+xml"),
     names(OutputFormat::Text, &["text", "txt"], "text/plain"),

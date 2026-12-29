@@ -1,6 +1,6 @@
 [package]
 name = "rupdf"
-description = "Pure-Rust multi-format document library (PDF, XPS, SVG, EPUB, HTML, Office, comics, images)"
+description = "Pure-Rust multi-format document library (PDF, XPS, SVG, EPS, EPUB, HTML, Office, comics, images)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,23 +9,35 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["sevenz"]
+default = ["pdf", "ebooks", "office", "ocr", "barcode", "js", "sevenz"]
+# Native PDF reading, editing, validation, and PDF/A / PDF/UA writing.
+pdf = ["dep:rupdf-pdf"]
+# Reflowable e-books, markup, and fixed non-PDF formats (EPUB, MOBI, FB2, HTML, XPS, SVG, EPS, comics, images).
+ebooks = ["dep:rupdf-reflow"]
+# Office document reading (DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX, legacy DOC/XLS/PPT, RTF).
+office = ["dep:rupdf-reflow"]
+# Pure-Rust optical character recognition (OCR).
+ocr = ["dep:rupdf-ocr"]
+# 1D/2D barcode decoding and encoding.
+barcode = ["dep:rupdf-barcode"]
+# Embedded JavaScript engine for AcroForm actions.
+js = ["dep:rupdf-js"]
 # Reading 7z archives.
-sevenz = ["rupdf-core/sevenz"]
+sevenz = ["rupdf-core/sevenz", "rupdf-reflow?/sevenz"]
 
 [dependencies]
 rayon = "1.12"
-rupdf-barcode.workspace = true
+rupdf-barcode = { workspace = true, optional = true }
 rupdf-codec.workspace = true
 rupdf-color.workspace = true
 rupdf-core.workspace = true
 rupdf-display.workspace = true
 rupdf-font.workspace = true
-rupdf-js.workspace = true
-rupdf-ocr.workspace = true
+rupdf-js = { workspace = true, optional = true }
+rupdf-ocr = { workspace = true, optional = true }
 rupdf-output.workspace = true
-rupdf-pdf.workspace = true
-rupdf-reflow.workspace = true
+rupdf-pdf = { workspace = true, optional = true }
+rupdf-reflow = { workspace = true, optional = true }
 rupdf-render.workspace = true
 rupdf-stext.workspace = true
 

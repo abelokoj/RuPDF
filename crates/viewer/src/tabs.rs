@@ -44,7 +44,10 @@ use crate::panels::{
     OutlinePanel, RedactionPanel, SearchPanel, SignaturesPanel, SnapshotHistory, ThumbnailPanel,
     page_rect_to_pdf_rect, pdf_rect_to_page_rect, with_disabled_script_engine,
 };
-use crate::print_job::{PrintJobConfig, PrintJobSummary, PrintSpooler, execute_print_job};
+use crate::print_job::{
+    PrintColorMode, PrintDuplex, PrintJobConfig, PrintJobSummary, PrintOptions, PrintOrientation,
+    PrintSpooler, execute_print_job,
+};
 use crate::synctex::{SyncTeXIndex, SyncTeXSourceLocation};
 use crate::tiles::{
     AsyncTileWorker, PreviewKey, RenderOutput, ThumbnailKey, TileCache, build_page_display_list,
@@ -218,6 +221,67 @@ pub enum ModalDialog {
         /// Error message if unlocking failed.
         error: Option<String>,
     },
+    /// Interactive print options dialog (`F-17`) allowing choice of printer, page range, copies,
+    /// duplex, orientation, fit-to-page scaling, and color mode before spooling.
+    PrintDialog {
+        /// Working print options edited inside the modal.
+        options: PrintOptions,
+        /// Currently focused dialog field.
+        active_field: PrintDialogField,
+        /// Validation error message (e.g. out-of-range page spec), if any.
+        error: Option<String>,
+    },
+}
+
+/// Focusable field inside [`ModalDialog::PrintDialog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum PrintDialogField {
+    /// Target OS printer queue name.
+    #[default]
+    Printer,
+    /// 1-based page range specification (e.g. `"all"`, `"1-3, 5"`).
+    PageRange,
+    /// Number of copies (`1..=999`).
+    Copies,
+    /// Duplex binding mode (`Simplex`, `LongEdge`, `ShortEdge`).
+    Duplex,
+    /// Orientation policy (`Auto`, `Portrait`, `Landscape`).
+    Orientation,
+    /// Fit-to-page vs actual-size scaling toggle.
+    FitToPage,
+    /// Color vs grayscale mode.
+    ColorMode,
+}
+
+impl PrintDialogField {
+    /// Advances focus to the next print dialog field, wrapping around.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Printer => Self::PageRange,
+            Self::PageRange => Self::Copies,
+            Self::Copies => Self::Duplex,
+            Self::Duplex => Self::Orientation,
+            Self::Orientation => Self::FitToPage,
+            Self::FitToPage => Self::ColorMode,
+            Self::ColorMode => Self::Printer,
+        }
+    }
+
+    /// Moves focus to the previous print dialog field, wrapping around.
+    #[must_use]
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Printer => Self::ColorMode,
+            Self::PageRange => Self::Printer,
+            Self::Copies => Self::PageRange,
+            Self::Duplex => Self::Copies,
+            Self::Orientation => Self::Duplex,
+            Self::FitToPage => Self::Orientation,
+            Self::ColorMode => Self::FitToPage,
+        }
+    }
 }
 
 /// State of an in-flight non-blocking background HTTP document download.
@@ -1387,6 +1451,8 @@ pub struct ViewerApp {
     pub sidebar_width: f32,
     /// Active modal dialog overlay, if any.
     pub modal: Option<ModalDialog>,
+    /// User print dialog options persisted across print invocations (`F-17`).
+    pub print_options: PrintOptions,
     /// Active window fullscreen state.
     pub fullscreen: FullscreenState,
     /// High-contrast UI theme toggle for accessibility.
@@ -1465,6 +1531,7 @@ impl ViewerApp {
             active_panel: None,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             modal: None,
+            print_options: PrintOptions::default(),
             fullscreen,
             high_contrast: false,
             ui_scale,
@@ -2616,6 +2683,38 @@ impl ViewerApp {
                     *error = None;
                     return vec![PlatformCommand::RequestRedraw];
                 }
+                ModalDialog::PrintDialog {
+                    options,
+                    active_field,
+                    error,
+                } => {
+                    match active_field {
+                        PrintDialogField::Printer => {
+                            let buf = options.printer_name.get_or_insert_with(String::new);
+                            buf.push_str(text);
+                            *error = None;
+                        }
+                        PrintDialogField::PageRange => {
+                            let buf = options.page_range.get_or_insert_with(String::new);
+                            buf.push_str(text);
+                            *error = None;
+                        }
+                        PrintDialogField::Copies => {
+                            for ch in text.chars().filter(char::is_ascii_digit) {
+                                let digit = u16::from((ch as u8) - b'0');
+                                let next = options
+                                    .copies
+                                    .saturating_mul(10)
+                                    .saturating_add(digit)
+                                    .clamp(1, 999);
+                                options.copies = next;
+                            }
+                            *error = None;
+                        }
+                        _ => {}
+                    }
+                    return vec![PlatformCommand::RequestRedraw];
+                }
                 _ => return Vec::new(),
             }
         }
@@ -2720,14 +2819,130 @@ impl ViewerApp {
             {
                 self.confirm_modal()
             }
-            KeyCode::Backspace => {
-                if let Some(
-                    ModalDialog::PasswordPrompt { input, error }
-                    | ModalDialog::Pkcs12PasswordPrompt { input, error, .. },
-                ) = &mut self.modal
+            KeyCode::Tab | KeyCode::Down
+                if matches!(self.modal, Some(ModalDialog::PrintDialog { .. })) =>
+            {
+                if let Some(ModalDialog::PrintDialog { active_field, .. }) = &mut self.modal {
+                    *active_field = if chord.modifiers.shift {
+                        active_field.prev()
+                    } else {
+                        active_field.next()
+                    };
+                }
+                vec![PlatformCommand::RequestRedraw]
+            }
+            KeyCode::Up if matches!(self.modal, Some(ModalDialog::PrintDialog { .. })) => {
+                if let Some(ModalDialog::PrintDialog { active_field, .. }) = &mut self.modal {
+                    *active_field = active_field.prev();
+                }
+                vec![PlatformCommand::RequestRedraw]
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Space
+                if matches!(self.modal, Some(ModalDialog::PrintDialog { .. })) =>
+            {
+                let forward = chord.key != KeyCode::Left;
+                if let Some(ModalDialog::PrintDialog {
+                    options,
+                    active_field,
+                    error,
+                }) = &mut self.modal
                 {
-                    input.pop();
+                    match active_field {
+                        PrintDialogField::Copies => {
+                            if forward {
+                                options.copies = options.copies.saturating_add(1).min(999);
+                            } else {
+                                options.copies = options.copies.saturating_sub(1).max(1);
+                            }
+                        }
+                        PrintDialogField::Duplex => {
+                            options.duplex =
+                                match (options.duplex, forward) {
+                                    (PrintDuplex::Simplex, true)
+                                    | (PrintDuplex::ShortEdge, false) => PrintDuplex::LongEdge,
+                                    (PrintDuplex::LongEdge, true)
+                                    | (PrintDuplex::Simplex, false) => PrintDuplex::ShortEdge,
+                                    (PrintDuplex::ShortEdge, true)
+                                    | (PrintDuplex::LongEdge, false) => PrintDuplex::Simplex,
+                                };
+                        }
+                        PrintDialogField::Orientation => {
+                            options.orientation = match (options.orientation, forward) {
+                                (PrintOrientation::Auto, true)
+                                | (PrintOrientation::Landscape, false) => {
+                                    PrintOrientation::Portrait
+                                }
+                                (PrintOrientation::Portrait, true)
+                                | (PrintOrientation::Auto, false) => PrintOrientation::Landscape,
+                                (PrintOrientation::Landscape, true)
+                                | (PrintOrientation::Portrait, false) => PrintOrientation::Auto,
+                            };
+                        }
+                        PrintDialogField::FitToPage => {
+                            options.fit_to_page = !options.fit_to_page;
+                        }
+                        PrintDialogField::ColorMode => {
+                            options.color_mode = match options.color_mode {
+                                PrintColorMode::Color => PrintColorMode::Grayscale,
+                                PrintColorMode::Grayscale => PrintColorMode::Color,
+                            };
+                        }
+                        PrintDialogField::Printer => {
+                            if chord.key == KeyCode::Space {
+                                let buf = options.printer_name.get_or_insert_with(String::new);
+                                buf.push(' ');
+                            }
+                        }
+                        PrintDialogField::PageRange => {
+                            if chord.key == KeyCode::Space {
+                                let buf = options.page_range.get_or_insert_with(String::new);
+                                buf.push(' ');
+                            }
+                        }
+                    }
                     *error = None;
+                }
+                vec![PlatformCommand::RequestRedraw]
+            }
+            KeyCode::Backspace => {
+                match &mut self.modal {
+                    Some(
+                        ModalDialog::PasswordPrompt { input, error }
+                        | ModalDialog::Pkcs12PasswordPrompt { input, error, .. },
+                    ) => {
+                        input.pop();
+                        *error = None;
+                    }
+                    Some(ModalDialog::PrintDialog {
+                        options,
+                        active_field,
+                        error,
+                    }) => {
+                        match active_field {
+                            PrintDialogField::Printer => {
+                                if let Some(buf) = &mut options.printer_name {
+                                    buf.pop();
+                                    if buf.is_empty() {
+                                        options.printer_name = None;
+                                    }
+                                }
+                            }
+                            PrintDialogField::PageRange => {
+                                if let Some(buf) = &mut options.page_range {
+                                    buf.pop();
+                                    if buf.is_empty() {
+                                        options.page_range = None;
+                                    }
+                                }
+                            }
+                            PrintDialogField::Copies => {
+                                options.copies = (options.copies / 10).max(1);
+                            }
+                            _ => {}
+                        }
+                        *error = None;
+                    }
+                    _ => {}
                 }
                 vec![PlatformCommand::RequestRedraw]
             }
@@ -2901,6 +3116,34 @@ impl ViewerApp {
                         vec![PlatformCommand::RequestRedraw]
                     }
                     None => Vec::new(),
+                }
+            }
+            ModalDialog::PrintDialog {
+                options,
+                active_field,
+                ..
+            } => {
+                let page_count = self.active_tab().map_or(0, |tab| tab.document.page_count());
+                match options.to_job_config(self.window_title(), page_count) {
+                    Ok(_) => {
+                        self.print_options = options;
+                        vec![
+                            PlatformCommand::PrintDocument,
+                            PlatformCommand::RefreshAccessibility,
+                            PlatformCommand::RequestRedraw,
+                        ]
+                    }
+                    Err(err) => {
+                        self.modal = Some(ModalDialog::PrintDialog {
+                            options,
+                            active_field,
+                            error: Some(err.to_string()),
+                        });
+                        vec![
+                            PlatformCommand::RefreshAccessibility,
+                            PlatformCommand::RequestRedraw,
+                        ]
+                    }
                 }
             }
         }
@@ -3700,7 +3943,18 @@ impl ViewerApp {
             }
             Action::ToggleMediaPanel => self.toggle_panel(PanelKind::Media, &mut cmds),
             Action::Print => {
-                cmds.push(PlatformCommand::PrintDocument);
+                if self.active_tab().is_some() {
+                    self.modal = Some(ModalDialog::PrintDialog {
+                        options: self.print_options.clone(),
+                        active_field: PrintDialogField::Printer,
+                        error: None,
+                    });
+                    cmds.push(PlatformCommand::RefreshAccessibility);
+                    cmds.push(PlatformCommand::RequestRedraw);
+                } else {
+                    self.announce("No active document to print");
+                    cmds.push(PlatformCommand::RequestRedraw);
+                }
             }
             Action::ReadAloudToggle => {
                 let backend = Arc::clone(&self.speech_backend.0);
@@ -5754,6 +6008,31 @@ impl ViewerApp {
         }
     }
 
+    /// Returns the currently configured [`PrintOptions`] for the print dialog (`F-17`).
+    #[must_use]
+    pub const fn print_options(&self) -> &PrintOptions {
+        &self.print_options
+    }
+
+    /// Updates the [`PrintOptions`] used when dispatching print jobs from the viewer (`F-17`).
+    pub fn set_print_options(&mut self, options: PrintOptions) {
+        self.print_options = options;
+    }
+
+    /// Builds a validated [`PrintJobConfig`] for the active tab using [`Self::print_options`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError::InvalidState`] if no tab is active or [`Self::print_options`]
+    /// contains an invalid page range or copy count.
+    pub fn build_print_job_config(&self) -> Result<PrintJobConfig, ViewerError> {
+        let tab = self
+            .active_tab()
+            .ok_or_else(|| ViewerError::InvalidState("no active document to print".to_owned()))?;
+        self.print_options
+            .to_job_config(self.window_title(), tab.document.page_count())
+    }
+
     /// Executes a print job for the active document tab through `spooler`, respecting
     /// cooperative cancellation (`E-64`).
     ///
@@ -6909,5 +7188,89 @@ mod tests {
             (area_sq_pt - 20_000.0).abs() < 250.0,
             "expected ~20000 sq pt rectangular drag area, got {area_sq_pt}"
         );
+    }
+
+    #[test]
+    fn print_dialog_edits_options_validates_pages_and_builds_job_config() {
+        let mut app = ViewerApp::new(ViewerConfig::default());
+        app.open_bytes("print_opts.pdf", make_pdf_bytes(3), None)
+            .expect("open 3-page pdf");
+
+        let open_cmds = app.handle_action(Action::Print, None);
+        assert!(
+            !open_cmds
+                .iter()
+                .any(|c| matches!(c, PlatformCommand::PrintDocument)),
+            "Action::Print must open the print options modal before spooling"
+        );
+        assert!(matches!(app.modal, Some(ModalDialog::PrintDialog { .. })));
+
+        let plain = |key: KeyCode| KeyChord {
+            key,
+            modifiers: crate::keymap::Modifiers {
+                ctrl: false,
+                shift: false,
+                alt: false,
+            },
+        };
+
+        // 1. Type printer name.
+        app.handle_text_input("LabPrinter");
+        // 2. Tab to PageRange, enter invalid out-of-range page and confirm -> stays open with error.
+        app.handle_key_chord(plain(KeyCode::Tab));
+        app.handle_text_input("99");
+        let bad_cmds = app.handle_key_chord(plain(KeyCode::Enter));
+        assert!(
+            !bad_cmds
+                .iter()
+                .any(|c| matches!(c, PlatformCommand::PrintDocument)),
+            "invalid page range must not submit print job"
+        );
+        assert!(matches!(
+            app.modal,
+            Some(ModalDialog::PrintDialog { error: Some(_), .. })
+        ));
+
+        // Fix page range to "1-2".
+        app.handle_key_chord(plain(KeyCode::Backspace));
+        app.handle_key_chord(plain(KeyCode::Backspace));
+        app.handle_text_input("1-2");
+        // 3. Tab to Copies, increment to 2.
+        app.handle_key_chord(plain(KeyCode::Tab));
+        app.handle_key_chord(plain(KeyCode::Right));
+        // 4. Tab to Duplex, select LongEdge.
+        app.handle_key_chord(plain(KeyCode::Tab));
+        app.handle_key_chord(plain(KeyCode::Right));
+        // 5. Tab to Orientation, cycle Auto -> Portrait -> Landscape.
+        app.handle_key_chord(plain(KeyCode::Tab));
+        app.handle_key_chord(plain(KeyCode::Right));
+        app.handle_key_chord(plain(KeyCode::Right));
+        // 6. Tab to FitToPage, toggle to ActualSize (false).
+        app.handle_key_chord(plain(KeyCode::Tab));
+        app.handle_key_chord(plain(KeyCode::Space));
+        // 7. Tab to ColorMode, toggle to Grayscale.
+        app.handle_key_chord(plain(KeyCode::Tab));
+        app.handle_key_chord(plain(KeyCode::Space));
+
+        let submit_cmds = app.handle_key_chord(plain(KeyCode::Enter));
+        assert!(
+            submit_cmds
+                .iter()
+                .any(|c| matches!(c, PlatformCommand::PrintDocument)),
+            "confirming valid print dialog must emit PrintDocument"
+        );
+        assert!(app.modal.is_none());
+
+        let cfg = app.build_print_job_config().expect("build print config");
+        assert_eq!(cfg.printer_name.as_deref(), Some("LabPrinter"));
+        assert_eq!(
+            cfg.page_range,
+            crate::print_job::PrintPageRange::Range(vec![0, 1])
+        );
+        assert_eq!(cfg.copies, 2);
+        assert_eq!(cfg.duplex, PrintDuplex::LongEdge);
+        assert_eq!(cfg.orientation, PrintOrientation::Landscape);
+        assert_eq!(cfg.scaling, crate::print_job::PrintScalingMode::ActualSize);
+        assert_eq!(cfg.color_mode, PrintColorMode::Grayscale);
     }
 }

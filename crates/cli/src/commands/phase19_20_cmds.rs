@@ -42,17 +42,140 @@ use crate::output_fmt::{RunIo, build_loader_options};
 
 const PROCESS_PLATES: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
 
+/// Single-quote and apostrophe variants treated as equivalent in `redact --text` matching (F-04).
+const SINGLE_QUOTE_VARIANTS: &[char] = &[
+    '\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}', '\u{02BC}',
+];
+/// Double-quote variants treated as equivalent in `redact --text` matching (F-04).
+const DOUBLE_QUOTE_VARIANTS: &[char] = &['"', '\u{201C}', '\u{201D}', '\u{201E}', '\u{201F}'];
+/// Dash and hyphen variants treated as equivalent in `redact --text` matching (F-04).
+const DASH_VARIANTS: &[char] = &[
+    '-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}',
+];
+
+/// Builds a [`RedactionQuery`] from a `--text` literal, normalizing straight/curly quotes,
+/// apostrophes, and dash variants so searching `O'Neil` matches `O’Neil` (F-04).
+pub(crate) fn build_redact_text_query(literal: &str) -> RedactionQuery {
+    let trimmed = literal.trim();
+    let has_typographic = trimmed.chars().any(|ch| {
+        SINGLE_QUOTE_VARIANTS.contains(&ch)
+            || DOUBLE_QUOTE_VARIANTS.contains(&ch)
+            || DASH_VARIANTS.contains(&ch)
+    });
+    if has_typographic && !trimmed.is_empty() {
+        RedactionQuery::Regex(literal_to_typographic_regex(trimmed))
+    } else {
+        RedactionQuery::Literal(literal.to_owned())
+    }
+}
+
+/// Converts a literal phrase into a case-insensitive NFA regex that matches straight/curly
+/// apostrophes, double quotes, and Unicode dash/hyphen variants interchangeably.
+pub(crate) fn literal_to_typographic_regex(literal: &str) -> String {
+    let trimmed = literal.trim();
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    out.push_str("(?i)");
+    let mut in_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !in_space {
+                out.push_str(r"\s+");
+                in_space = true;
+            }
+            continue;
+        }
+        in_space = false;
+        if SINGLE_QUOTE_VARIANTS.contains(&ch) {
+            out.push_str("['\u{2018}\u{2019}\u{201A}\u{201B}\u{02BC}]");
+        } else if DOUBLE_QUOTE_VARIANTS.contains(&ch) {
+            out.push_str("[\"\u{201C}\u{201D}\u{201E}\u{201F}]");
+        } else if DASH_VARIANTS.contains(&ch) {
+            out.push_str("[\\-\u{2010}\u{2011}\u{2012}\u{2013}\u{2014}\u{2015}\u{2212}]");
+        } else if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Collects names of embedded files and `/FileAttachment` annotations in `file`.
+fn collect_file_attachment_names(file: &File) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut push_unique = |label: String| {
+        let display = if label.trim().is_empty() {
+            "<unnamed attachment>".to_owned()
+        } else {
+            label
+        };
+        if !names.contains(&display) {
+            names.push(display);
+        }
+    };
+    for (tree_name, spec) in file.attachments() {
+        let label = if !spec.name.is_empty() {
+            spec.name.clone()
+        } else {
+            tree_name
+        };
+        push_unique(label);
+    }
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        let annots = file.get(page.dict(), "Annots");
+        let Some(items) = annots.as_array() else {
+            continue;
+        };
+        for item in items {
+            let resolved = file.resolve(item);
+            let Some(dict) = resolved.as_dict() else {
+                continue;
+            };
+            let is_file_att = file
+                .get(dict, "Subtype")
+                .as_name()
+                .is_some_and(|n| n.as_bytes() == b"FileAttachment");
+            if !is_file_att {
+                continue;
+            }
+            let fs_name = file
+                .get(dict, "FS")
+                .as_dict()
+                .and_then(|fs_dict| {
+                    file.get(fs_dict, "UF")
+                        .as_string()
+                        .or_else(|| file.get(fs_dict, "F").as_string())
+                        .map(|s| s.to_text())
+                })
+                .or_else(|| file.get(dict, "T").as_string().map(|s| s.to_text()))
+                .unwrap_or_else(|| format!("page {} attachment", page_index + 1));
+            push_unique(fs_name);
+        }
+    }
+    names
+}
+
 // =========================================================================
 // redact (E-62)
 // =========================================================================
 
 /// Runs the `redact` subcommand supporting literal text, regex, built-in `PII` patterns,
-/// explicit page rectangles, dry-run `--preview`, and overlay labels.
+/// explicit page rectangles, attachment scrubbing, dry-run `--preview`, and overlay labels.
+///
+/// Returns [`EXIT_CHECK_FAILED`] (`3`) when `0` matches are found (unless `--allow-empty` is
+/// passed) or when uninspected embedded attachments remain in the output PDF.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] if flags are invalid, the `PDF` cannot be opened, or redaction fails.
-pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
+pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let spec = FlagSpec {
         short: "p:o:",
         long: &[
@@ -62,6 +185,8 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             LongFlag::value("regex"),
             LongFlag::value("pii"),
             LongFlag::switch("preview"),
+            LongFlag::switch("scrub-attachments"),
+            LongFlag::switch("allow-empty"),
             LongFlag::value("rect"),
             LongFlag::value("overlay"),
             LongFlag::value("font-dir"),
@@ -78,20 +203,25 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "Usage: {} redact [options] <input.pdf>\n\
              \n\
              Permanently redact text, regex matches, PII patterns, or rectangles from a PDF.\n\
+             Exits with code {EXIT_CHECK_FAILED} if 0 matches are found (without --allow-empty)\n\
+             or if uninspected attachments remain after redaction.\n\
              \n\
              Options:\n\
-               --text <literal>           Case-insensitive text to redact (repeatable)\n\
+               --text <literal>           Case-insensitive text to redact (repeatable; normalizes\n\
+                                          straight/curly quotes, apostrophes, and dash variants)\n\
                --regex <pattern>          Regular expression to redact (repeatable)\n\
                --pii <list>               Comma-separated PII rules: email,card,ssn,phone,iban,ipv4,all\n\
                --rect <page:x0,y0,x1,y1>  Explicit 1-based page rectangle in points (repeatable)\n\
                --overlay <label>          Text drawn on top of black redaction boxes\n\
+               --scrub-attachments        Remove text attachments containing redacted terms\n\
+               --allow-empty              Allow exit code 0 when 0 matches are found\n\
                --preview                  Report matched regions without modifying the PDF\n\
                -o, --output <out.pdf>     Output PDF path (default: redacted.pdf)\n\
                -p, --password <pw>        Password for encrypted PDFs\n\
                --json                     Emit machine-readable JSON output",
             io.program
         )?;
-        return Ok(());
+        return Ok(EXIT_OK);
     }
 
     let input_path = &parsed.positionals()[0];
@@ -100,10 +230,12 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .value('o')
         .or_else(|| parsed.long_value("output"))
         .unwrap_or("redacted.pdf");
+    let scrub_attachments = parsed.has_long("scrub-attachments");
+    let allow_empty = parsed.has_long("allow-empty");
 
     let mut queries: Vec<RedactionQuery> = Vec::new();
     for literal in parsed.long_values("text") {
-        queries.push(RedactionQuery::Literal(literal.clone()));
+        queries.push(build_redact_text_query(literal));
     }
     for pattern in parsed.long_values("regex") {
         queries.push(RedactionQuery::Regex(pattern.clone()));
@@ -146,17 +278,18 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ));
     }
 
+    let cancel = io.cancel_token();
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let file = File::open(
         raw,
         &OpenOptions {
             password: password.map(str::to_owned),
+            cancel: cancel.clone(),
             ..OpenOptions::default()
         },
     )?;
     let loader_opts = build_loader_options(io, &parsed)?;
     let loader = Loader::new(file.clone(), loader_opts);
-    let cancel = CancelToken::new();
 
     let preview_matches = if queries.is_empty() {
         Vec::new()
@@ -165,11 +298,26 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
 
     if parsed.has_long("preview") {
-        return emit_redact_preview(io, input_path, &preview_matches, &explicit_areas, json_mode);
+        let uninspected = collect_file_attachment_names(&file);
+        emit_redact_preview(
+            io,
+            input_path,
+            &preview_matches,
+            &explicit_areas,
+            &uninspected,
+            json_mode,
+        )?;
+        let no_matches = preview_matches.is_empty() && explicit_areas.is_empty();
+        return Ok(if no_matches && !allow_empty {
+            EXIT_CHECK_FAILED
+        } else {
+            EXIT_OK
+        });
     }
 
     let mut redact_opts = RedactOptions::default();
     redact_opts.password = password.map(str::to_owned);
+    redact_opts.scrub_attachments = scrub_attachments;
     if let Some(label) = parsed.long_value("overlay") {
         redact_opts.default_overlay = Some(RedactOverlay::with_text(
             [0.0, 0.0, 0.0],
@@ -185,19 +333,70 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             redact_opts.extra_terms.push(hit.matched_text.clone());
         }
     }
+    if scrub_attachments {
+        for literal in parsed.long_values("text") {
+            let trimmed = literal.trim();
+            if !trimmed.is_empty() && !redact_opts.extra_terms.iter().any(|t| t == trimmed) {
+                redact_opts.extra_terms.push(trimmed.to_owned());
+            }
+        }
+    }
 
-    let (redacted_file, report) = if all_areas.is_empty() {
-        (file, rupdf_pdf::protect::RedactionReport::default())
-    } else {
-        redact(&file, &loader, &all_areas, &redact_opts, &cancel)?
-    };
+    let initial_attachments = collect_file_attachment_names(&file);
+    let can_scrub_attachments_only =
+        scrub_attachments && !redact_opts.extra_terms.is_empty() && !initial_attachments.is_empty();
+    if all_areas.is_empty() && !allow_empty && !can_scrub_attachments_only {
+        return emit_redact_no_matches(
+            io,
+            input_path,
+            output_path,
+            &initial_attachments,
+            scrub_attachments,
+            json_mode,
+        );
+    }
+
+    let (redacted_file, report) = redact(&file, &loader, &all_areas, &redact_opts, &cancel)?;
+    if all_areas.is_empty() && report.removed_attachments == 0 && !allow_empty {
+        return emit_redact_no_matches(
+            io,
+            input_path,
+            output_path,
+            &report.uninspected_attachments,
+            scrub_attachments,
+            json_mode,
+        );
+    }
     save(&redacted_file, output_path, &WriteOptions::default())?;
+
+    let mut warnings = report.warnings.clone();
+    if !report.uninspected_attachments.is_empty() {
+        let hint = if scrub_attachments {
+            "binary or embedded PDF attachments require separate inspection"
+        } else {
+            "re-run with --scrub-attachments or inspect separately"
+        };
+        warnings.push(format!(
+            "uninspected attachment(s) remain in {output_path} and may still contain sensitive data ({hint}): {}",
+            report.uninspected_attachments.join(", ")
+        ));
+    }
+    for warning in &warnings {
+        io.emit_warning(warning.clone())?;
+    }
+
+    let exit_code = if !report.uninspected_attachments.is_empty() {
+        EXIT_CHECK_FAILED
+    } else {
+        EXIT_OK
+    };
 
     if json_mode {
         io.write_json(&json!({
             "command": "redact",
             "input": input_path,
             "output": output_path,
+            "written": true,
             "matches": preview_matches.len(),
             "areas_applied": all_areas.len(),
             "removed_glyphs": report.removed_glyphs,
@@ -205,20 +404,77 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "removed_images": report.removed_images,
             "removed_paths": report.removed_paths,
             "removed_annotations": report.removed_annotations,
+            "removed_attachments": report.removed_attachments,
+            "uninspected_attachments": report.uninspected_attachments,
+            "warnings": warnings,
         }))?;
-        return Ok(());
+        return Ok(exit_code);
     }
 
     writeln!(
         io.stdout,
-        "Redacted {} match(es) / {} area(s) -> {output_path} (glyphs removed: {}, images blanked: {}, paths removed: {})",
+        "Redacted {} match(es) / {} area(s) -> {output_path} (glyphs removed: {}, images blanked: {}, paths removed: {}, attachments removed: {}, uninspected attachments: {})",
         preview_matches.len(),
         all_areas.len(),
         report.removed_glyphs,
         report.blanked_images,
-        report.removed_paths
+        report.removed_paths,
+        report.removed_attachments,
+        report.uninspected_attachments.len()
     )?;
-    Ok(())
+    Ok(exit_code)
+}
+
+fn emit_redact_no_matches(
+    io: &mut RunIo<'_>,
+    input_path: &str,
+    output_path: &str,
+    uninspected: &[String],
+    scrub_attachments: bool,
+    json_mode: bool,
+) -> CliResult<u8> {
+    let mut warnings = vec![
+        "redact found 0 matches; no areas redacted (pass --allow-empty to allow an unchanged output PDF)"
+            .to_owned(),
+    ];
+    if !uninspected.is_empty() {
+        let hint = if scrub_attachments {
+            "binary or embedded PDF attachments require separate inspection"
+        } else {
+            "pass --scrub-attachments or inspect separately"
+        };
+        warnings.push(format!(
+            "uninspected attachment(s) present in input and may contain sensitive data ({hint}): {}",
+            uninspected.join(", ")
+        ));
+    }
+    for warning in &warnings {
+        io.emit_warning(warning.clone())?;
+    }
+    if json_mode {
+        io.write_json(&json!({
+            "command": "redact",
+            "input": input_path,
+            "output": output_path,
+            "written": false,
+            "matches": 0,
+            "areas_applied": 0,
+            "removed_glyphs": 0,
+            "blanked_images": 0,
+            "removed_images": 0,
+            "removed_paths": 0,
+            "removed_annotations": 0,
+            "removed_attachments": 0,
+            "uninspected_attachments": uninspected,
+            "warnings": warnings,
+        }))?;
+    } else {
+        writeln!(
+            io.stdout,
+            "Redacted 0 match(es) / 0 area(s) -> not written (use --allow-empty to permit zero matches)"
+        )?;
+    }
+    Ok(EXIT_CHECK_FAILED)
 }
 
 fn emit_redact_preview(
@@ -226,8 +482,18 @@ fn emit_redact_preview(
     input_path: &str,
     matches: &[RedactionPreviewMatch],
     explicit_areas: &[RedactionArea],
+    uninspected_attachments: &[String],
     json_mode: bool,
 ) -> CliResult<()> {
+    let mut warnings = Vec::new();
+    if !uninspected_attachments.is_empty() {
+        let msg = format!(
+            "input contains attachment(s) not covered by page-content preview (pass --scrub-attachments when applying redactions): {}",
+            uninspected_attachments.join(", ")
+        );
+        io.emit_warning(msg.clone())?;
+        warnings.push(msg);
+    }
     if json_mode {
         let items: Vec<Value> = matches
             .iter()
@@ -255,6 +521,8 @@ fn emit_redact_preview(
             "match_count": matches.len(),
             "explicit_rect_count": explicit_areas.len(),
             "matches": items,
+            "uninspected_attachments": uninspected_attachments,
+            "warnings": warnings,
         }))?;
         return Ok(());
     }
@@ -1059,5 +1327,33 @@ mod tests {
         assert_eq!(sanitize_plate_filename("PANTONE 485 C"), "pantone_485_c");
         assert_eq!(sanitize_plate_filename("Cyan"), "cyan");
         assert_eq!(sanitize_plate_filename("///"), "spot");
+    }
+
+    #[test]
+    fn typographic_redact_query_normalizes_quotes_apostrophes_and_dashes() {
+        assert!(matches!(
+            build_redact_text_query("CONFIDENTIAL"),
+            RedactionQuery::Literal(_)
+        ));
+        let RedactionQuery::Regex(pat) = build_redact_text_query("O'Neil") else {
+            panic!("expected regex for apostrophe literal");
+        };
+        assert!(pat.starts_with("(?i)O["));
+        assert!(pat.contains('\u{2019}'));
+        assert!(pat.contains('\u{2018}'));
+
+        let RedactionQuery::Regex(dash_pat) = build_redact_text_query("alpha-beta") else {
+            panic!("expected regex for dash literal");
+        };
+        assert!(dash_pat.contains('\u{2013}'));
+        assert!(dash_pat.contains('\u{2014}'));
+        assert!(dash_pat.contains('\u{2010}'));
+
+        let RedactionQuery::Regex(quote_pat) = build_redact_text_query("\"secret\" (v1.0)") else {
+            panic!("expected regex for quoted literal");
+        };
+        assert!(quote_pat.contains('\u{201C}'));
+        assert!(quote_pat.contains('\u{201D}'));
+        assert!(quote_pat.contains(r"\(v1\.0\)"));
     }
 }

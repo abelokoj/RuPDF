@@ -1,0 +1,47 @@
+# Winget singleton manifest template for RuPDF CLI & MCP Server
+# Update PackageVersion, InstallerUrl tags, and InstallerSha256 values from SHA256SUMS.txt
+# before submitting to microsoft/winget-pkgs.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.9.0.schema.json
+PackageIdentifier: RuPDF.RuPDF
+PackageVersion: 0.1.0-beta.1
+PackageLocale: en-US
+Publisher: RuPDF
+PublisherUrl: https://github.com/abelokoj/RuPDF
+PublisherSupportUrl: https://github.com/abelokoj/RuPDF/issues
+PackageName: RuPDF
+PackageUrl: https://github.com/abelokoj/RuPDF
+License: AGPL-3.0-or-later
+LicenseUrl: https://github.com/abelokoj/RuPDF/blob/main/LICENSE
+ShortDescription: Pure-Rust multi-format document engine CLI and MCP server
+Description: >-
+  RuPDF is a pure-Rust multi-format document engine supporting PDF, EPUB, XPS,
+  CBZ, SVG, HTML, and Office formats. Installs the rupdf CLI (with rupdf-raster
+  multicall shim) and rupdf-mcp server.
+Moniker: rupdf
+Tags:
+  - pdf
+  - epub
+  - xps
+  - office
+  - cli
+  - rust
+  - mcp
+Commands:
+  - rupdf
+  - rupdf-raster
+  - rupdf-mcp
+InstallerType: wix
+Scope: machine
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.1/rupdf-v0.1.0-beta.1-windows-x64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: x86
+    InstallerUrl: https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.1/rupdf-v0.1.0-beta.1-windows-x86.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerUrl: https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.1/rupdf-v0.1.0-beta.1-windows-arm64.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.9.0

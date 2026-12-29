@@ -114,16 +114,16 @@ impl<'a> ArithmeticDecoder<'a> {
         let next = self.byte(self.position + 1);
         if self.byte(self.position) != 0xFF {
             self.position += 1;
-            self.code += next << 8;
+            self.code = self.code.wrapping_add(next << 8);
             self.shifts = 8;
         } else if next <= 0x8F {
             // After 0xFF the encoder adds a zero bit, to absorb carries.
             self.position += 1;
-            self.code += next << 9;
+            self.code = self.code.wrapping_add(next << 9);
             self.shifts = 7;
         } else {
             // A marker: the end of the data.
-            self.code += 0xFF00;
+            self.code = self.code.wrapping_add(0xFF00);
             self.shifts = 8;
             self.overrun = self.overrun.saturating_add(1);
         }
@@ -287,5 +287,45 @@ mod tests {
             decoder.bit(&mut 0);
         }
         assert!(decoder.check().is_err());
+    }
+
+    #[test]
+    fn stripped_eof_marker_and_trailing_ff7f_decode_identically() {
+        // T.88 annex H.2 stream without its trailing `0xFF 0xAC` marker must decode bit-for-bit
+        // identically because past-EOF bytes implicitly continue with 0xFF padding.
+        let encoded_without_marker = [
+            0x84, 0xC7, 0x3B, 0xFC, 0xE1, 0xA1, 0x43, 0x04, 0x02, 0x20, 0x00, 0x00, 0x41, 0x0D,
+            0xBB, 0x86, 0xF4, 0x31, 0x7F, 0xFF, 0x88, 0xFF, 0x37, 0x47, 0x1A, 0xDB, 0x6A, 0xDF,
+        ];
+        let expected = [
+            0x00, 0x02, 0x00, 0x51, 0x00, 0x00, 0x00, 0xC0, 0x03, 0x52, 0x87, 0x2A, 0xAA, 0xAA,
+            0xAA, 0xAA, 0x82, 0xC0, 0x20, 0x00, 0xFC, 0xD7, 0x9E, 0xF6, 0xBF, 0x7F, 0xED, 0x90,
+            0x4F, 0x46, 0xA3, 0xBF,
+        ];
+        let mut decoder = ArithmeticDecoder::new(&encoded_without_marker);
+        let mut context = 0;
+        for (i, byte) in expected.into_iter().enumerate() {
+            let decoded = (0..8).fold(0, |byte, _| (byte << 1) | decoder.bit(&mut context));
+            assert_eq!(decoded, byte, "byte {i}");
+        }
+
+        // Streams whose trailing `0xFF 0x7F` pairs and `0xFF 0xAC` marker were stripped down to
+        // a single byte or empty slice must decode identically to the unstripped form.
+        for (full, stripped) in [
+            (&[0xAB_u8, 0xFF, 0x7F, 0xFF, 0xAC][..], &[0xAB_u8][..]),
+            (&[0xAB_u8, 0xFF, 0x7F, 0xFF, 0xAC][..], &[0xAB_u8, 0xFF][..]),
+            (&[0xFF_u8, 0x7F, 0xFF, 0xAC][..], &[][..]),
+        ] {
+            let mut full_dec = ArithmeticDecoder::new(full);
+            let mut stripped_dec = ArithmeticDecoder::new(stripped);
+            let (mut full_cx, mut stripped_cx) = (0, 0);
+            for bit_idx in 0..4096 {
+                assert_eq!(
+                    full_dec.bit(&mut full_cx),
+                    stripped_dec.bit(&mut stripped_cx),
+                    "mismatch at bit {bit_idx} for stripped={stripped:02x?}"
+                );
+            }
+        }
     }
 }

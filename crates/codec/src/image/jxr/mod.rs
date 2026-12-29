@@ -16,7 +16,10 @@ use self::output::{Decoded, Target};
 use self::plane::{Place, Plane, Tile};
 use self::transform::Region;
 use super::bytes::{Bits, Endian};
-use super::{DecodeOptions, DecodedImage, ImageFormat, ImageInfo, Outcome, only_frame};
+use super::{
+    DecodeOptions, DecodedImage, ImageFormat, ImageInfo, Outcome, only_frame,
+    validate_decode_dimensions,
+};
 use crate::CodecError;
 
 /// Most images looked for in one file.
@@ -58,6 +61,19 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
         find_frame(data, options.frame)?
     };
     let stream = header::parse(frame.codestream)?;
+    let has_alpha = stream.alpha.is_some() || frame.alpha.is_some();
+    let bits = output::bits(&stream.header, has_alpha);
+    let model = output::model(&stream.header, &stream.primary);
+    let samples = model.components() + usize::from(has_alpha);
+    validate_decode_dimensions(
+        stream.header.width,
+        stream.header.height,
+        samples,
+        bits,
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let (planes, mut error) = decode_planes(&stream, frame.codestream, options.limit)?;
     let mut planes = planes.iter();
     let colors = Decoded {

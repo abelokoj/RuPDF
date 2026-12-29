@@ -1,16 +1,22 @@
-//! `rupdf convert` -- batch multi-format document conversion.
+//! `rupdf convert` -- batch multi-format document conversion with task presets.
 
 use std::fs::File as FsFile;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use rupdf::{Document, Sink, convert_document};
+use rupdf::{ConversionPreset, Document, Sink, convert_document};
 use rupdf_core::options::Options;
 use rupdf_ocr::{
     LanguageSpec, OcrEngineKind, OcrOptions, OcrScope, OcrWriteOptions, ocr_document,
     write_ocr_output,
 };
-use rupdf_output::{OutputFormat, WriterOptions};
+use rupdf_output::{
+    ChunkOptions, OutputFormat, WriterOptions, extract_rag_chunks, write_chunks_json,
+};
+use rupdf_pdf::syntax::write::{WriteOptions as PdfSyntaxWriteOptions, write as write_pdf_bytes};
+use rupdf_pdf::syntax::{File as PdfFile, OpenOptions as PdfOpenOptions};
+use rupdf_stext::StextOptions;
 use serde_json::json;
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -19,7 +25,8 @@ use crate::commands::draw::{
 };
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_null_output, merged_resource_dirs,
+    OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_avif_file, is_null_output,
+    is_stext_backed_format, merged_resource_dirs, parse_reading_order_arg, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -33,6 +40,9 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("font"),
     LongFlag::value("pdfa"),
     LongFlag::value("pdfua"),
+    LongFlag::value("preset"),
+    LongFlag::value("order"),
+    LongFlag::switch("strict-warnings"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
     LongFlag::value("notes"),
@@ -40,6 +50,55 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::switch("include-comments"),
     LongFlag::switch("include-hidden"),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RagChunkFormat {
+    Jsonl,
+    Json,
+}
+
+fn parse_convert_preset(raw: &str) -> CliResult<ConversionPreset> {
+    ConversionPreset::from_name(raw).map_err(|err| CliError::usage(err.to_string()))
+}
+
+fn detect_rag_chunk_format(
+    preset: Option<ConversionPreset>,
+    explicit_fmt: Option<&str>,
+    output_path: Option<&str>,
+) -> Option<RagChunkFormat> {
+    if let Some(fmt) = explicit_fmt {
+        return match fmt.trim().to_ascii_lowercase().as_str() {
+            "jsonl" => Some(RagChunkFormat::Jsonl),
+            "rag" => Some(RagChunkFormat::Json),
+            _ => None,
+        };
+    }
+    if preset == Some(ConversionPreset::Rag)
+        && let Some(path) = output_path
+    {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".jsonl") {
+            return Some(RagChunkFormat::Jsonl);
+        }
+        if lower.ends_with(".json") && !lower.ends_with(".stext.json") {
+            return Some(RagChunkFormat::Json);
+        }
+    }
+    None
+}
+
+fn record_convert_warning(
+    io: &mut RunIo<'_>,
+    warnings: &mut Vec<String>,
+    msg: impl Into<String>,
+) -> CliResult<()> {
+    let msg = msg.into();
+    if !warnings.iter().any(|existing| existing == &msg) {
+        warnings.push(msg.clone());
+        io.emit_warning(msg)?;
+    }
+    Ok(())
+}
 
 /// Runs the `convert` command.
 ///
@@ -54,6 +113,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
     let json_mode = parsed.json || io.global_json;
+    if parsed.has_long("strict-warnings") {
+        io.strict_warnings = true;
+    }
 
     if parsed.help || parsed.positionals().is_empty() {
         write_help(io)?;
@@ -63,7 +125,36 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let input_path = &parsed.positionals()[0];
     let page_specs = &parsed.positionals()[1..];
     let output_path = parsed.value('o');
-    let target = TargetFormat::resolve(parsed.value('F'), output_path, OutputFormat::Pdf)?;
+    let preset = parsed
+        .long_value("preset")
+        .map(parse_convert_preset)
+        .transpose()?;
+    let reading_order = parsed
+        .long_value("order")
+        .map(parse_reading_order_arg)
+        .transpose()?;
+
+    let rag_chunk_fmt = detect_rag_chunk_format(preset, parsed.value('F'), output_path);
+    let default_fmt = preset.map_or(OutputFormat::Pdf, ConversionPreset::default_format);
+    let target = if rag_chunk_fmt.is_some() {
+        None
+    } else {
+        Some(TargetFormat::resolve(
+            parsed.value('F'),
+            output_path,
+            default_fmt,
+        )?)
+    };
+
+    if reading_order.is_some()
+        && rag_chunk_fmt.is_none()
+        && !matches!(target, Some(TargetFormat::Standard(fmt)) if is_stext_backed_format(fmt))
+    {
+        let fmt_name = target.map_or("unknown", TargetFormat::name);
+        return Err(CliError::usage(format!(
+            "--order is only supported for text, office, or RAG chunk outputs, not {fmt_name}"
+        )));
+    }
 
     let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
     let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
@@ -82,6 +173,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         tracked_changes: parsed.long_value("tracked-changes"),
         include_comments: parsed.has_long("include-comments"),
         include_hidden: parsed.has_long("include-hidden"),
+        cancel: Some(io.cancel_token()),
     })?;
 
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -90,105 +182,240 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "document is encrypted; provide password with -p <password>",
         ));
     }
+
+    let mut warnings: Vec<String> = Vec::new();
+    let doc_repaired = doc.as_pdf().is_some_and(|pdf| pdf.file().was_repaired());
+    if doc.format() == rupdf_core::DocumentFormat::Image && is_avif_file(input_path) {
+        record_convert_warning(
+            io,
+            &mut warnings,
+            "AVIF still-picture pixel decoding is not supported in the pure-Rust build; converted page(s) will be blank",
+        )?;
+    }
+    for w in doc.take_warnings() {
+        record_convert_warning(io, &mut warnings, w)?;
+    }
+
     let total_pages = doc.try_page_count(doc.cancel_token())?;
+    if total_pages == 0 {
+        record_convert_warning(io, &mut warnings, "document contains 0 pages")?;
+    }
     let selected = parse_page_ranges(page_specs, total_pages)?;
 
-    match target {
-        TargetFormat::Ocr(ocr_fmt) => {
-            let opt_str = parsed.values('O').join(",");
-            let mut ocr_opts = if !opt_str.is_empty() {
-                let (opts, warnings) = OcrOptions::parse(&opt_str)?;
-                for w in warnings {
-                    writeln!(io.stderr, "warning: {w}")?;
+    let format_label: &str = if let Some(chunk_fmt) = rag_chunk_fmt {
+        let mut stext_opts = StextOptions::semantic();
+        if let Some((_, order)) = reading_order {
+            stext_opts.reading_order = order;
+        }
+        let cancel = doc.cancel_token().clone();
+        let mut text_pages = Vec::with_capacity(selected.len());
+        for &page_idx in &selected {
+            text_pages.push(doc.page(page_idx)?.text_with(&stext_opts, &cancel)?);
+        }
+        let chunks = extract_rag_chunks(&text_pages, &ChunkOptions::default());
+        let mut out_bytes = Vec::new();
+        match chunk_fmt {
+            RagChunkFormat::Jsonl => {
+                for chunk in &chunks {
+                    let bboxes: Vec<serde_json::Value> = chunk
+                        .bboxes
+                        .iter()
+                        .map(|b| {
+                            json!({
+                                "page": b.page,
+                                "bbox": [b.bbox.x0, b.bbox.y0, b.bbox.x1, b.bbox.y1],
+                            })
+                        })
+                        .collect();
+                    let line = serde_json::to_string(&json!({
+                        "id": chunk.id,
+                        "page_start": chunk.page_start,
+                        "page_end": chunk.page_end,
+                        "heading_path": chunk.heading_path,
+                        "text": chunk.text,
+                        "token_estimate": chunk.token_estimate,
+                        "bboxes": bboxes,
+                    }))?;
+                    out_bytes.extend_from_slice(line.as_bytes());
+                    out_bytes.push(b'\n');
                 }
-                opts
-            } else {
-                OcrOptions::default()
-            };
-            if let Some(lang) = parsed.value('l') {
-                ocr_opts.language = LanguageSpec::parse(lang)?;
             }
-            ocr_opts.limits = doc.limits();
-            if let Some(scope_name) = parsed.long_value("scope") {
-                ocr_opts.selective.scope = OcrScope::parse(scope_name)?;
+            RagChunkFormat::Json => {
+                write_chunks_json(&chunks, &mut out_bytes)?;
             }
-            if let Some(eng_name) = parsed.long_value("engine") {
-                ocr_opts.engine = OcrEngineKind::parse(eng_name)
-                    .map_err(|err| CliError::usage(err.to_string()))?;
+        }
+        if !output_path.is_some_and(is_null_output) && (output_path.is_some() || !json_mode) {
+            write_output_bytes(io, output_path, &out_bytes)?;
+        }
+        match chunk_fmt {
+            RagChunkFormat::Jsonl => "jsonl",
+            RagChunkFormat::Json => "rag-json",
+        }
+    } else {
+        let target = target.ok_or_else(|| CliError::runtime("missing target output format"))?;
+        match target {
+            TargetFormat::Ocr(ocr_fmt) => {
+                let opt_str = parsed.values('O').join(",");
+                let mut ocr_opts = if !opt_str.is_empty() {
+                    let (opts, opt_warnings) = OcrOptions::parse(&opt_str)?;
+                    for w in opt_warnings {
+                        record_convert_warning(io, &mut warnings, w)?;
+                    }
+                    opts
+                } else {
+                    OcrOptions::default()
+                };
+                if let Some(lang) = parsed.value('l') {
+                    ocr_opts.language = LanguageSpec::parse(lang)?;
+                }
+                ocr_opts.limits = doc.limits();
+                ocr_opts.cancel = doc.cancel_token().clone();
+                if let Some(scope_name) = parsed.long_value("scope") {
+                    ocr_opts.selective.scope = OcrScope::parse(scope_name)?;
+                }
+                if let Some(eng_name) = parsed.long_value("engine") {
+                    ocr_opts.engine = OcrEngineKind::parse(eng_name)
+                        .map_err(|err| CliError::usage(err.to_string()))?;
+                }
+                let explicit_template = parsed.has_long("template-ocr");
+                if explicit_template {
+                    ocr_opts.engine = OcrEngineKind::Template;
+                }
+                let custom_font = load_optional_ocr_font(parsed.long_value("font"))?;
+                let model_dirs = resolve_ocr_model_dirs(&parsed);
+                let (engine, _engine_kind) = build_ocr_engine(&CliOcrEngineRequest {
+                    model_dirs: &model_dirs,
+                    language: &ocr_opts.language,
+                    engine_kind: ocr_opts.engine,
+                    explicit_template,
+                    custom_font: custom_font.as_ref(),
+                    limits: &ocr_opts.limits,
+                })?;
+                let result = ocr_document(
+                    &doc,
+                    Some(&selected),
+                    engine.as_ref(),
+                    &ocr_opts,
+                    custom_font.as_ref(),
+                )?;
+                for w in &result.warnings {
+                    record_convert_warning(io, &mut warnings, w.clone())?;
+                }
+                let mut write_opts = OcrWriteOptions::default();
+                write_opts.layer_font = custom_font;
+                let bytes = write_ocr_output(&result, ocr_fmt, Vec::new(), &write_opts)?;
+                match output_path {
+                    Some(p) if is_null_output(p) => {}
+                    Some("-") | None => {
+                        if !json_mode {
+                            io.stdout.write_all(&bytes)?;
+                            io.stdout.flush()?;
+                        }
+                    }
+                    Some(path) => {
+                        let mut out = BufWriter::new(FsFile::create(path)?);
+                        out.write_all(&bytes)?;
+                        out.flush()?;
+                    }
+                }
             }
-            let explicit_template = parsed.has_long("template-ocr");
-            if explicit_template {
-                ocr_opts.engine = OcrEngineKind::Template;
-            }
-            let custom_font = load_optional_ocr_font(parsed.long_value("font"))?;
-            let model_dirs = resolve_ocr_model_dirs(&parsed);
-            let (engine, _engine_kind) = build_ocr_engine(&CliOcrEngineRequest {
-                model_dirs: &model_dirs,
-                language: &ocr_opts.language,
-                engine_kind: ocr_opts.engine,
-                explicit_template,
-                custom_font: custom_font.as_ref(),
-                limits: &ocr_opts.limits,
-            })?;
-            let result = ocr_document(
-                &doc,
-                Some(&selected),
-                engine.as_ref(),
-                &ocr_opts,
-                custom_font.as_ref(),
-            )?;
-            let mut write_opts = OcrWriteOptions::default();
-            write_opts.layer_font = custom_font;
-            let bytes = write_ocr_output(&result, ocr_fmt, Vec::new(), &write_opts)?;
-            match output_path {
-                Some(p) if is_null_output(p) => {}
-                Some("-") | None => {
-                    if !json_mode {
-                        io.stdout.write_all(&bytes)?;
+            TargetFormat::Standard(fmt) => {
+                let mut opt_parts: Vec<String> = Vec::new();
+                if let Some(spec) = preset
+                    .map(|p| p.writer_option_string(fmt))
+                    .filter(|s| !s.is_empty())
+                {
+                    opt_parts.push(spec.to_owned());
+                }
+                opt_parts.extend(parsed.values('O').iter().cloned());
+                if let Some(pdfa) = parsed.long_value("pdfa") {
+                    opt_parts.push(format!("pdfa={pdfa}"));
+                }
+                if let Some(pdfua) = parsed.long_value("pdfua") {
+                    opt_parts.push(format!("pdfua={pdfua}"));
+                }
+                if let Some((order_tok, _)) = reading_order {
+                    opt_parts.push(format!("reading-order={order_tok}"));
+                }
+                let joined = opt_parts.join(",");
+                let mut writer_opts = if joined.is_empty() {
+                    WriterOptions::default()
+                } else {
+                    WriterOptions::from(Options::parse(&joined)?)
+                };
+                writer_opts.limits = doc.limits();
+                writer_opts.cancel = doc.cancel_token().clone();
+                let writer_diagnostics = writer_opts.diagnostics.clone();
+
+                let linearize_web_pdf =
+                    preset == Some(ConversionPreset::Web) && fmt == OutputFormat::Pdf;
+                if linearize_web_pdf {
+                    let (sink, mem_buf) = Sink::memory();
+                    convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
+                    let raw_pdf: Arc<[u8]> = mem_buf.take().into();
+                    let pdf_file = PdfFile::open(
+                        raw_pdf,
+                        &PdfOpenOptions {
+                            cancel: doc.cancel_token().clone(),
+                            ..PdfOpenOptions::default()
+                        },
+                    )?;
+                    let linearized = write_pdf_bytes(
+                        &pdf_file,
+                        &PdfSyntaxWriteOptions {
+                            linearize: true,
+                            object_streams: false,
+                            ..PdfSyntaxWriteOptions::default()
+                        },
+                    )?;
+                    if !output_path.is_some_and(is_null_output)
+                        && (output_path.is_some() || !json_mode)
+                    {
+                        write_output_bytes(io, output_path, &linearized)?;
+                    }
+                } else {
+                    let (sink, mem_buf) = match output_path {
+                        Some(p) if is_null_output(p) => (Sink::stream(std::io::sink()), None),
+                        Some("-") | None => {
+                            let (s, b) = Sink::memory();
+                            (s, Some(b))
+                        }
+                        Some(path) => (Sink::path(PathBuf::from(path)), None),
+                    };
+                    convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
+                    if let Some(buf) = mem_buf
+                        && !json_mode
+                    {
+                        io.stdout.write_all(&buf.take())?;
                         io.stdout.flush()?;
                     }
                 }
-                Some(path) => {
-                    let mut out = BufWriter::new(FsFile::create(path)?);
-                    out.write_all(&bytes)?;
-                    out.flush()?;
+
+                for warning in writer_diagnostics.take() {
+                    record_convert_warning(io, &mut warnings, warning)?;
                 }
             }
         }
-        TargetFormat::Standard(fmt) => {
-            let mut opt_parts: Vec<String> = parsed.values('O').to_vec();
-            if let Some(pdfa) = parsed.long_value("pdfa") {
-                opt_parts.push(format!("pdfa={pdfa}"));
-            }
-            if let Some(pdfua) = parsed.long_value("pdfua") {
-                opt_parts.push(format!("pdfua={pdfua}"));
-            }
-            let joined = opt_parts.join(",");
-            let mut writer_opts = if joined.is_empty() {
-                WriterOptions::default()
-            } else {
-                WriterOptions::from(Options::parse(&joined)?)
-            };
-            writer_opts.limits = doc.limits();
-            let writer_diagnostics = writer_opts.diagnostics.clone();
+        target.name()
+    };
 
-            let (sink, mem_buf) = match output_path {
-                Some(p) if is_null_output(p) => (Sink::stream(std::io::sink()), None),
-                Some("-") | None => {
-                    let (s, b) = Sink::memory();
-                    (s, Some(b))
-                }
-                Some(path) => (Sink::path(PathBuf::from(path)), None),
-            };
-            convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
-            for warning in writer_diagnostics.take() {
-                writeln!(io.stderr, "warning: {warning}")?;
-            }
-            if let Some(buf) = mem_buf
-                && !json_mode
+    for w in doc.take_warnings() {
+        record_convert_warning(io, &mut warnings, w)?;
+    }
+    if doc_repaired {
+        for &page_idx in &selected {
+            if let Ok(page) = doc.page(page_idx)
+                && let Ok(list) = page.display_list()
+                && list.is_empty()
             {
-                io.stdout.write_all(&buf.take())?;
-                io.stdout.flush()?;
+                record_convert_warning(
+                    io,
+                    &mut warnings,
+                    format!(
+                        "page {} is blank/empty in repaired document (content stream may be missing or unreadable)",
+                        page_idx + 1
+                    ),
+                )?;
             }
         }
     }
@@ -198,9 +425,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "command": "convert",
             "input": input_path,
             "output": output_path,
-            "format": target.name(),
+            "format": format_label,
+            "preset": preset.map(ConversionPreset::name),
+            "order": reading_order.map(|(tok, _)| tok),
             "total_pages": total_pages,
             "converted_pages": selected.len(),
+            "warnings": warnings,
         }))?;
     }
 
@@ -212,13 +442,17 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
         io.stdout,
         "Usage: {} convert [options] <file> [pages...]\n\
          \n\
-         Convert documents between PDF (including PDF/A and PDF/UA), raster, print, vector,\n\
-         text, office (DOCX/ODT/XLSX/ODS/PPTX/EPUB), and OCR formats.\n\
+         Convert documents between PDF (including PDF/A and PDF/UA), raster, print, vector\n\
+         (SVG/EPS), text, office (DOCX/ODT/XLSX/ODS/PPTX/EPUB), and OCR formats.\n\
          \n\
          Options:\n\
            -o <path>      Output file path (supports %d patterns or '-' for stdout)\n\
            -F <format>    Explicit output format (inferred from -o extension if omitted)\n\
-           -O <options>   Format options (comma, ?query, or JSON)\n\
+           --preset <p>   Conversion preset: archive (PDF/A-2b), print (lossless PDF / 300 DPI CMYK),\n\
+                          web (linearized compressed PDF / HTML), rag (Markdown / JSONL chunks),\n\
+                          editable (DOCX / XLSX / PPTX / ODT / ODS)\n\
+           --order <mode> Text reading order for text/office/RAG outputs: auto, stream, layout, visual, tags\n\
+           -O <options>   Format options (comma, ?query, or JSON; overrides preset defaults)\n\
            -p <password>  Password for encrypted PDFs\n\
            -W <pt>        Reflowable page width in points\n\
            -H <pt>        Reflowable page height in points\n\
@@ -235,8 +469,75 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --tracked-changes <m>  Office tracked changes: accept, reject, or markup\n\
            --include-comments     Include Office document comments\n\
            --include-hidden       Include hidden Office slides/sheets/text\n\
+           --strict-warnings      Exit non-zero (3) when any warning is emitted\n\
            --json         Emit JSON summary",
         io.program
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_parsing_formats_and_defaults_are_well_defined() {
+        assert_eq!(
+            parse_convert_preset("archive").expect("archive"),
+            ConversionPreset::Archive
+        );
+        assert_eq!(
+            parse_convert_preset("PRINT").expect("print"),
+            ConversionPreset::Print
+        );
+        assert_eq!(
+            parse_convert_preset("web").expect("web"),
+            ConversionPreset::Web
+        );
+        assert_eq!(
+            parse_convert_preset("rag").expect("rag"),
+            ConversionPreset::Rag
+        );
+        assert_eq!(
+            parse_convert_preset("editable").expect("editable"),
+            ConversionPreset::Editable
+        );
+        assert!(parse_convert_preset("bogus").is_err());
+
+        assert_eq!(
+            ConversionPreset::Archive.default_format(),
+            OutputFormat::Pdf
+        );
+        assert!(
+            ConversionPreset::Archive
+                .writer_option_string(OutputFormat::Pdf)
+                .contains("pdfa=2b")
+        );
+        assert!(
+            ConversionPreset::Print
+                .writer_option_string(OutputFormat::Tiff)
+                .contains("colorspace=cmyk")
+        );
+        assert!(
+            ConversionPreset::Print
+                .writer_option_string(OutputFormat::Tiff)
+                .contains("resolution=300")
+        );
+        assert_eq!(
+            ConversionPreset::Rag.default_format(),
+            OutputFormat::Markdown
+        );
+        assert_eq!(
+            ConversionPreset::Editable.default_format(),
+            OutputFormat::Docx
+        );
+        assert_eq!(
+            detect_rag_chunk_format(Some(ConversionPreset::Rag), None, Some("chunks.jsonl")),
+            Some(RagChunkFormat::Jsonl)
+        );
+        assert_eq!(
+            detect_rag_chunk_format(Some(ConversionPreset::Rag), None, Some("out.md")),
+            None
+        );
+    }
 }

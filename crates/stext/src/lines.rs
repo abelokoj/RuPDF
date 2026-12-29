@@ -307,6 +307,15 @@ fn split_layers(mut row: Vec<Run>, tuning: &Tuning) -> Vec<Vec<Run>> {
     layers
 }
 
+/// Returns `true` for repeated leader characters (periods, middle dots, ellipses) used to join
+/// entries with page numbers or prices in tables of contents and price lists.
+const fn is_leader_char(c: char) -> bool {
+    matches!(
+        c,
+        '.' | '\u{00B7}' | '\u{2024}' | '\u{2025}' | '\u{2026}' | '\u{2219}' | '\u{22C5}'
+    )
+}
+
 /// Sorts the characters of a layer, splits it at wide gaps, and adds the lines.
 fn add_lines(
     chars: &[RawChar],
@@ -342,11 +351,24 @@ fn add_lines(
     let mut spaces: Vec<Cluster> = Vec::new();
     // End of the last cluster that is not a space.
     let mut end: Option<(f32, f32)> = None;
+    // Number of consecutive non-space leader characters at the end of `piece`.
+    let mut trailing_leaders = 0_usize;
     let mut finish = |piece: &mut Vec<Cluster>| {
         lines.extend(make_line(chars, piece, *frame, node, rules, scratch));
         piece.clear();
     };
-    for cluster in clusters {
+    let next_is_leader: Vec<bool> = {
+        let mut flags = vec![false; clusters.len()];
+        let mut next_leader = false;
+        for (idx, cluster) in clusters.iter().enumerate().rev() {
+            flags[idx] = next_leader;
+            if !cluster.is_space() {
+                next_leader = is_leader_char(cluster.first);
+            }
+        }
+        flags
+    };
+    for (cluster, next_leader) in clusters.into_iter().zip(next_is_leader) {
         if cluster.is_space() {
             if end.is_some() {
                 spaces.push(cluster);
@@ -355,14 +377,21 @@ fn add_lines(
         }
         if let Some((u1, size)) = end {
             let gap = cluster.u0 - u1;
-            let limit = if spaces.is_empty() {
-                tuning.line_gap
-            } else {
+            let current_is_leader = is_leader_char(cluster.first);
+            // Keep spaced dot leaders (e.g. `Item . . . . 15`) on one line without bridging
+            // unrelated prose columns that happen to end with a single sentence period.
+            let leader_bridge = (trailing_leaders >= 1 && current_is_leader)
+                || (current_is_leader && next_leader)
+                || trailing_leaders >= 2;
+            let limit = if !spaces.is_empty() || leader_bridge {
                 tuning.line_gap_with_space
+            } else {
+                tuning.line_gap
             };
             if gap > limit * size.max(cluster.size) {
                 finish(&mut piece);
                 spaces.clear();
+                trailing_leaders = 0;
             } else if rules.options.preserve_whitespace {
                 piece.append(&mut spaces);
             } else if let Some(space) = spaces.drain(..).next() {
@@ -376,6 +405,11 @@ fn add_lines(
                     piece.push(space);
                 }
             }
+        }
+        if is_leader_char(cluster.first) {
+            trailing_leaders += 1;
+        } else {
+            trailing_leaders = 0;
         }
         end = Some((
             end.filter(|_| !piece.is_empty())

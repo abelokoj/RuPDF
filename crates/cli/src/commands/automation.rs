@@ -11,7 +11,7 @@ use std::sync::Arc;
 use rupdf::Document;
 use rupdf_codec::image::encode::png;
 use rupdf_color::ColorSpace;
-use rupdf_core::{CancelToken, Matrix, Rect};
+use rupdf_core::{Matrix, Rect};
 use rupdf_display::DisplayList;
 use rupdf_output::{
     ChunkBoundary, ChunkOptions, ExactHtmlOptions, extract_rag_chunks, write_alto_v4,
@@ -38,7 +38,7 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK};
 use crate::output_fmt::{
     OpenOptionFlags, RunIo, build_loader_options, build_open_options, merged_resource_dirs,
-    pixmap_to_image_data, write_output_bytes,
+    parse_reading_order_arg, pixmap_to_image_data, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -96,6 +96,10 @@ const ALL_SUBCOMMANDS: &[(&str, &str)] = &[
         "Compile Adobe CMap files into Rust or binary lookup tables",
     ),
     ("barcode", "Decode and encode 1D/2D barcode symbologies"),
+    (
+        "raster",
+        "Streaming/banded printer rasterizer (same interface as rupdf-raster)",
+    ),
     ("run", "Run sandboxed JavaScript document scripts"),
     (
         "compare",
@@ -276,6 +280,8 @@ pub(crate) fn run_job_json(job_path: &str, io: &mut RunIo<'_>) -> CliResult<u8> 
             let mut step_io = RunIo::new(&mut step_out, &mut step_err, io.program.clone());
             step_io.font_dirs = io.font_dirs.clone();
             step_io.cmap_dirs = io.cmap_dirs.clone();
+            step_io.strict_warnings = io.strict_warnings;
+            step_io.cancel = io.cancel_token();
             crate::run_cli_with_io(&argv, &mut step_io)
         };
 
@@ -874,6 +880,7 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
             LongFlag::switch("fixed-size"),
             LongFlag::switch("strip-headers"),
             LongFlag::value("clip"),
+            LongFlag::value("order"),
             LongFlag::value("font-dir"),
             LongFlag::value("cmap-dir"),
         ],
@@ -893,6 +900,7 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
                --fixed-size          Pack chunks strictly by token count rather than heading boundaries\n\
                --strip-headers       Detect and strip running headers and footers across pages\n\
                --clip <x0,y0,x1,y1>  Restrict extraction to rectangle in points\n\
+               --order <mode>        Text reading order: auto, stream, layout, visual, tags\n\
                -o <path>             Write output to file (defaults to stdout)\n\
                -p <password>         Password for encrypted documents",
             io.program
@@ -902,6 +910,10 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
 
     let input_path = &parsed.positionals()[0];
     let page_specs = &parsed.positionals()[1..];
+    let reading_order = parsed
+        .long_value("order")
+        .map(parse_reading_order_arg)
+        .transpose()?;
 
     let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
     let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
@@ -909,6 +921,7 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
         password: parsed.value('p'),
         font_dirs: &font_dirs,
         cmap_dirs: &cmap_dirs,
+        cancel: Some(io.cancel_token()),
         ..OpenOptionFlags::default()
     })?;
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -925,8 +938,11 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
     if let Some(clip_spec) = parsed.long_value("clip") {
         stext_opts.clip_rect = Some(parse_clip_rect(clip_spec)?);
     }
+    if let Some((_, order)) = reading_order {
+        stext_opts.reading_order = order;
+    }
 
-    let cancel = CancelToken::new();
+    let cancel = io.cancel_token();
     let mut text_pages = Vec::with_capacity(selected.len());
     for page_idx in selected {
         text_pages.push(doc.page(page_idx)?.text_with(&stext_opts, &cancel)?);
@@ -1123,6 +1139,7 @@ pub(crate) fn run_debug_layout_cmd(args: &[String], io: &mut RunIo<'_>) -> CliRe
         password: parsed.value('p'),
         font_dirs: &font_dirs,
         cmap_dirs: &cmap_dirs,
+        cancel: Some(io.cancel_token()),
         ..OpenOptionFlags::default()
     })?;
     let doc = Document::open_with(input_path, &open_opts)?;
@@ -1142,7 +1159,7 @@ pub(crate) fn run_debug_layout_cmd(args: &[String], io: &mut RunIo<'_>) -> CliRe
 
     let page = doc.page(page_index)?;
     let list = page.display_list()?;
-    let stext = TextPage::from_display_list(&list, &StextOptions::semantic(), &CancelToken::new())?;
+    let stext = TextPage::from_display_list(&list, &StextOptions::semantic(), &io.cancel_token())?;
     let overlaid = render_debug_layout_overlay(&list, &stext, dpi)?;
     let width = overlaid.width();
     let height = overlaid.height();
@@ -1285,7 +1302,7 @@ mod tests {
     use std::env;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rupdf_core::Path as CorePath;
+    use rupdf_core::{CancelToken, Path as CorePath};
     use rupdf_display::{Event, FillRule, Paint};
 
     use super::*;

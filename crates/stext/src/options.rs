@@ -1,7 +1,7 @@
 //! Options for extraction, tables, flattening, and search.
 
-use rupdf_core::Rect;
 use rupdf_core::options::{OptionError, Options};
+use rupdf_core::{Limits, Rect};
 
 use crate::Tuning;
 
@@ -97,6 +97,8 @@ pub struct StextOptions {
     pub reading_order: ReadingOrder,
     /// Thresholds.
     pub tuning: Tuning,
+    /// Resource bounds respected during extraction.
+    pub limits: Limits,
 }
 
 impl StextOptions {
@@ -116,9 +118,9 @@ impl StextOptions {
 
     /// Reads an option string; also returns warnings about unknown options.
     ///
-    /// Standard structured-text option names, plus `reading-order`, which is `auto`, `stream`,
-    /// `layout`, or `tags`. The option `lazy-vectors` is accepted without effect, because vectors
-    /// never split a line here.
+    /// Standard structured-text option names, plus `reading-order` (`auto`, `stream`, `layout`,
+    /// `visual`, or `tags`), `max-characters`, and `max-containers`. The option `lazy-vectors` is
+    /// accepted without effect, because vectors never split a line here.
     ///
     /// # Errors
     ///
@@ -183,20 +185,41 @@ impl StextOptions {
             Some(value) => match value.as_str() {
                 "auto" => ReadingOrder::Automatic,
                 "stream" => ReadingOrder::Stream,
-                "layout" => ReadingOrder::Layout,
+                "layout" | "visual" => ReadingOrder::Layout,
                 "tags" => ReadingOrder::Tags,
                 _ => {
                     return Err(OptionError::InvalidValue {
                         name: "reading-order".to_owned(),
                         value,
-                        expected: "auto, stream, layout, or tags",
+                        expected: "auto, stream, layout, visual, or tags",
                     });
                 }
             },
         };
+        if let Some(max_chars) = take_usize(options, "max-characters")? {
+            parsed.tuning.max_characters = max_chars;
+        }
+        if let Some(max_containers) = take_usize(options, "max-containers")? {
+            parsed.tuning.max_containers = max_containers;
+        }
         parsed.tables = TableOptions::take(options)?;
         Ok(parsed)
     }
+}
+
+/// Reads a non-negative integer option.
+fn take_usize(options: &mut Options, name: &str) -> Result<Option<usize>, OptionError> {
+    let Some(value) = options.take_number(name)? else {
+        return Ok(None);
+    };
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > usize::MAX as f64 {
+        return Err(OptionError::InvalidValue {
+            name: name.to_owned(),
+            value: value.to_string(),
+            expected: "a non-negative integer",
+        });
+    }
+    Ok(Some(value as usize))
 }
 
 /// Reads `x0:y0:x1:y1`.
@@ -319,9 +342,26 @@ mod tests {
 
     #[test]
     fn bad_values_are_errors() {
-        for text in ["clip-rect=1:2:3", "clip-rect=1:2:x:3:4", "reading-order=up"] {
+        for text in [
+            "clip-rect=1:2:3",
+            "clip-rect=1:2:x:3:4",
+            "reading-order=up",
+            "max-characters=-5",
+            "max-containers=1.5",
+        ] {
             assert!(StextOptions::parse(text).is_err(), "options {text:?}");
         }
+    }
+
+    #[test]
+    fn visual_order_and_resource_limit_options_parse() {
+        let (options, warnings) =
+            StextOptions::parse("reading-order=visual,max-characters=5000,max-containers=256")
+                .expect("valid options");
+        assert!(warnings.is_empty());
+        assert_eq!(options.reading_order, ReadingOrder::Layout);
+        assert_eq!(options.tuning.max_characters, 5000);
+        assert_eq!(options.tuning.max_containers, 256);
     }
 
     #[test]

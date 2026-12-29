@@ -3,7 +3,7 @@
 use super::bytes::{Endian, linear_to_srgb};
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, packed_stride,
+    SampleModel, packed_stride, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -75,6 +75,16 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     for _ in 0..options.frame {
         header = next_image(data, header.end(data)).ok_or(CodecError::Corrupt("no such frame"))?;
     }
+    let samples = header.model.components() + usize::from(header.alpha != AlphaMode::None);
+    validate_decode_dimensions(
+        header.width,
+        header.height,
+        samples,
+        header.depth(),
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let mut image = ImageData::new(
         header.width,
         header.height,

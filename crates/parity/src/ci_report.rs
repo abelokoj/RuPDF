@@ -209,6 +209,12 @@ struct DocEvaluation {
     text_similarity: Option<(bool, f64, f64)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QpdfCheckKind {
+    Standard,
+    Linearized,
+}
+
 #[derive(Debug, Clone)]
 struct PdfTransformJob {
     id: String,
@@ -217,6 +223,7 @@ struct PdfTransformJob {
     out_rel: String,
     input_had_qpdf_warnings: bool,
     input_opened_in_mutool: bool,
+    check_kind: QpdfCheckKind,
 }
 
 #[derive(Debug)]
@@ -1923,6 +1930,7 @@ fn build_pdf_transform_jobs(
                     out_rel,
                     input_had_qpdf_warnings: had_warn,
                     input_opened_in_mutool: true,
+                    check_kind: QpdfCheckKind::Standard,
                 });
             }
             DocKind::ValidPdf => {
@@ -1940,6 +1948,7 @@ fn build_pdf_transform_jobs(
                         out_rel,
                         input_had_qpdf_warnings: had_warn,
                         input_opened_in_mutool: opened,
+                        check_kind: QpdfCheckKind::Standard,
                     });
                 }
                 // 2. `clean -gggg -z`
@@ -1959,6 +1968,26 @@ fn build_pdf_transform_jobs(
                         out_rel,
                         input_had_qpdf_warnings: had_warn,
                         input_opened_in_mutool: opened,
+                        check_kind: QpdfCheckKind::Standard,
+                    });
+                }
+                // 2b. `clean -l` (linearized output validated with `qpdf --check-linearization`).
+                if pages >= 1 {
+                    let id = format!("{}-clean-l", target.id);
+                    let out_rel = format!("{}/out.pdf", program::work_path(&format!("ci-xf-{id}")));
+                    jobs.push(PdfTransformJob {
+                        id,
+                        mode: "clean-l",
+                        arguments: vec![
+                            "clean".to_owned(),
+                            "-l".to_owned(),
+                            input_arg.clone(),
+                            out_rel.clone(),
+                        ],
+                        out_rel,
+                        input_had_qpdf_warnings: had_warn,
+                        input_opened_in_mutool: opened,
+                        check_kind: QpdfCheckKind::Linearized,
                     });
                 }
                 // 3. `bake` on documents up to 30 pages (covers all external corpus + annotations).
@@ -1972,6 +2001,7 @@ fn build_pdf_transform_jobs(
                         out_rel,
                         input_had_qpdf_warnings: had_warn,
                         input_opened_in_mutool: opened,
+                        check_kind: QpdfCheckKind::Standard,
                     });
                 }
                 // 4. `poster` & `trim` on documents up to 15 pages.
@@ -1996,6 +2026,7 @@ fn build_pdf_transform_jobs(
                         out_rel: poster_out,
                         input_had_qpdf_warnings: had_warn,
                         input_opened_in_mutool: opened,
+                        check_kind: QpdfCheckKind::Standard,
                     });
 
                     let trim_id = format!("{}-trim", target.id);
@@ -2010,6 +2041,7 @@ fn build_pdf_transform_jobs(
                         out_rel: trim_out,
                         input_had_qpdf_warnings: had_warn,
                         input_opened_in_mutool: opened,
+                        check_kind: QpdfCheckKind::Standard,
                     });
                 }
             }
@@ -2065,6 +2097,7 @@ fn build_pdf_transform_jobs(
                 out_rel,
                 input_had_qpdf_warnings: warn_a || warn_b,
                 input_opened_in_mutool: true,
+                check_kind: QpdfCheckKind::Standard,
             });
         }
     }
@@ -2204,7 +2237,7 @@ fn evaluate_pdf_transform(ctx: &EvalContext<'_>, job: &PdfTransformJob) -> Trans
     } else {
         qpdf_done.stderr
     };
-    let hard_failure = (!verdict.is_pass()).then(|| {
+    let mut hard_failure = (!verdict.is_pass()).then(|| {
         format!(
             "{}: qpdf --check reported {} (exit {:?}) on rupdf {} output: {}",
             job.id,
@@ -2214,6 +2247,54 @@ fn evaluate_pdf_transform(ctx: &EvalContext<'_>, job: &PdfTransformJob) -> Trans
             first_line(&qpdf_detail)
         )
     });
+    let mut qpdf_status = verdict.label().to_owned();
+    let mut notes = format!(
+        "bytes={out_bytes}, qpdf_exit={:?}, {}",
+        qpdf_done.exit_code,
+        first_line(&qpdf_detail)
+    );
+    let mut passed_qpdf = verdict.is_pass();
+
+    if job.check_kind == QpdfCheckKind::Linearized {
+        let lin_args = vec!["--check-linearization".to_owned(), job.out_rel.clone()];
+        match ctx
+            .qpdf
+            .launcher()
+            .run(ctx.root, &lin_args, &folder.join("qpdf-lin"), REF_LIMIT)
+        {
+            Ok(lin_done) => {
+                if let Err(lin_err) = classify_qpdf_linearization(
+                    lin_done.exit_code,
+                    &lin_done.stdout,
+                    &lin_done.stderr,
+                    job.input_had_qpdf_warnings,
+                ) {
+                    passed_qpdf = false;
+                    qpdf_status = "linearization-err".to_owned();
+                    notes = format!("bytes={out_bytes}, {lin_err}");
+                    if hard_failure.is_none() {
+                        hard_failure = Some(format!(
+                            "{}: qpdf --check-linearization failed on rupdf {} output: {lin_err}",
+                            job.id, job.mode
+                        ));
+                    }
+                } else {
+                    notes.push_str(", linearization=ok");
+                }
+            }
+            Err(err) => {
+                passed_qpdf = false;
+                qpdf_status = "qpdf-lin-spawn-err".to_owned();
+                notes = format!("bytes={out_bytes}, cannot run qpdf --check-linearization: {err}");
+                if hard_failure.is_none() {
+                    hard_failure = Some(format!(
+                        "{}: cannot run qpdf --check-linearization: {err}",
+                        job.id
+                    ));
+                }
+            }
+        }
+    }
 
     TransformEvaluation {
         row: ReportRow {
@@ -2224,15 +2305,11 @@ fn evaluate_pdf_transform(ctx: &EvalContext<'_>, job: &PdfTransformJob) -> Trans
             mutool_status: "-".to_owned(),
             psnr_db: "-".to_owned(),
             text_match_pct: "-".to_owned(),
-            qpdf_status: verdict.label().to_owned(),
+            qpdf_status,
             duration_ms: millis(t0.elapsed()),
-            notes: sanitize_tsv(&format!(
-                "bytes={out_bytes}, qpdf_exit={:?}, {}",
-                qpdf_done.exit_code,
-                first_line(&qpdf_detail)
-            )),
+            notes: sanitize_tsv(&notes),
         },
-        passed_qpdf: verdict.is_pass(),
+        passed_qpdf,
         hard_failure,
     }
 }
@@ -2244,6 +2321,26 @@ fn classify_qpdf_exit(code: Option<i32>, input_had_warnings: bool) -> QpdfVerdic
         Some(3) => QpdfVerdict::WarnNew,
         _ => QpdfVerdict::Error,
     }
+}
+
+fn classify_qpdf_linearization(
+    code: Option<i32>,
+    stdout: &[u8],
+    stderr: &str,
+    input_had_warnings: bool,
+) -> Result<(), String> {
+    let stdout_text = String::from_utf8_lossy(stdout);
+    let lin_clean = stdout_text.contains("no linearization errors");
+    let exit_ok = matches!(code, Some(0)) || (matches!(code, Some(3)) && input_had_warnings);
+    if lin_clean && exit_ok {
+        return Ok(());
+    }
+    let detail = if !stderr.trim().is_empty() {
+        first_line(stderr)
+    } else {
+        first_line(&stdout_text)
+    };
+    Err(format!("exit={code:?}, {detail}"))
 }
 
 pub(crate) fn compute_psnr_stats(lhs: &[u8], rhs: &[u8]) -> Result<PsnrStats, String> {
@@ -3404,6 +3501,41 @@ mod tests {
                 word_mupdf_vs_pdfium: Some(99.0),
             }),
             "aligned"
+        );
+    }
+
+    #[test]
+    fn classifies_qpdf_linearization_results() {
+        assert!(
+            classify_qpdf_linearization(Some(0), b"out.pdf: no linearization errors\n", "", false,)
+                .is_ok()
+        );
+        assert!(
+            classify_qpdf_linearization(
+                Some(3),
+                b"out.pdf: no linearization errors\n",
+                "WARNING: out.pdf: minor inherited warning",
+                true,
+            )
+            .is_ok()
+        );
+        assert!(
+            classify_qpdf_linearization(
+                Some(3),
+                b"WARNING: out.pdf: page 0 hint table: object count mismatch (expected 26, got 18)\n",
+                "",
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            classify_qpdf_linearization(
+                Some(2),
+                b"",
+                "ERROR: out.pdf: file is not linearized",
+                false
+            )
+            .is_err()
         );
     }
 }

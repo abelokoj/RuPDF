@@ -279,6 +279,144 @@ impl PrintJobConfig {
     }
 }
 
+/// User-selectable print dialog options forwarded to page rendering and OS print spoolers (`F-17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PrintOptions {
+    /// Target OS printer queue name (`None` or blank selects the system default printer).
+    pub printer_name: Option<String>,
+    /// 1-based page range specification (e.g. `"all"`, `"1-3, 5"`); `None` or blank prints all pages.
+    pub page_range: Option<String>,
+    /// Number of copies to print (`>= 1`).
+    pub copies: u16,
+    /// Duplex (single-sided or double-sided) binding mode.
+    pub duplex: PrintDuplex,
+    /// Page orientation policy.
+    pub orientation: PrintOrientation,
+    /// Scales pages to fit the printable sheet when `true`, or prints at actual size when `false`.
+    pub fit_to_page: bool,
+    /// Color or grayscale print output mode.
+    pub color_mode: PrintColorMode,
+}
+
+impl Default for PrintOptions {
+    fn default() -> Self {
+        Self {
+            printer_name: None,
+            page_range: None,
+            copies: 1,
+            duplex: PrintDuplex::Simplex,
+            orientation: PrintOrientation::Auto,
+            fit_to_page: true,
+            color_mode: PrintColorMode::Color,
+        }
+    }
+}
+
+impl PrintOptions {
+    /// Creates default print options (`default printer`, `all pages`, `1 copy`, `simplex`, `auto`,
+    /// `fit-to-page`, `color`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Derives [`PrintOptions`] from an existing [`PrintJobConfig`].
+    #[must_use]
+    pub fn from_config(config: &PrintJobConfig) -> Self {
+        Self {
+            printer_name: config.printer_name.clone(),
+            page_range: Self::format_page_range(&config.page_range),
+            copies: config.copies.max(1),
+            duplex: config.duplex,
+            orientation: config.orientation,
+            fit_to_page: matches!(
+                config.scaling,
+                PrintScalingMode::Fit | PrintScalingMode::ShrinkToFit
+            ),
+            color_mode: config.color_mode,
+        }
+    }
+
+    /// Converts these user options into a validated [`PrintJobConfig`] for a document with
+    /// `page_count` pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ViewerError::InvalidState`] if `copies == 0` or `page_range` is invalid or out
+    /// of bounds for `page_count`.
+    pub fn to_job_config(
+        &self,
+        job_name: impl Into<String>,
+        page_count: usize,
+    ) -> Result<PrintJobConfig, ViewerError> {
+        if self.copies == 0 {
+            return Err(ViewerError::InvalidState(
+                "print copy count must be at least 1".to_owned(),
+            ));
+        }
+        let page_range = match self.page_range.as_deref().map(str::trim) {
+            None | Some("") => PrintPageRange::All,
+            Some(spec) => PrintPageRange::parse_spec(spec, page_count)?,
+        };
+        let printer_name = self
+            .printer_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut cfg = PrintJobConfig::new(job_name);
+        cfg.printer_name = printer_name;
+        cfg.page_range = page_range;
+        cfg.copies = self.copies;
+        cfg.duplex = self.duplex;
+        cfg.orientation = self.orientation;
+        cfg.scaling = if self.fit_to_page {
+            PrintScalingMode::Fit
+        } else {
+            PrintScalingMode::ActualSize
+        };
+        cfg.color_mode = self.color_mode;
+        Ok(cfg)
+    }
+
+    /// Formats a [`PrintPageRange`] into a compact 1-based CUPS/spooler range string (such as
+    /// `"1-3,5"`), or returns `None` for [`PrintPageRange::All`].
+    #[must_use]
+    pub fn format_page_range(range: &PrintPageRange) -> Option<String> {
+        match range {
+            PrintPageRange::All => None,
+            PrintPageRange::Current(page) => Some((page + 1).to_string()),
+            PrintPageRange::Range(pages) if pages.is_empty() => None,
+            PrintPageRange::Range(pages) => {
+                let mut parts: Vec<String> = Vec::new();
+                let mut run_start = pages[0] + 1;
+                let mut run_end = run_start;
+                for &p in &pages[1..] {
+                    let p1 = p + 1;
+                    if p1 == run_end + 1 {
+                        run_end = p1;
+                    } else {
+                        if run_start == run_end {
+                            parts.push(run_start.to_string());
+                        } else {
+                            parts.push(format!("{run_start}-{run_end}"));
+                        }
+                        run_start = p1;
+                        run_end = p1;
+                    }
+                }
+                if run_start == run_end {
+                    parts.push(run_start.to_string());
+                } else {
+                    parts.push(format!("{run_start}-{run_end}"));
+                }
+                Some(parts.join(","))
+            }
+        }
+    }
+}
+
 /// One rasterized page delivered to a [`PrintSpooler`].
 #[derive(Debug, Clone)]
 pub struct PrintPageRaster {
@@ -829,7 +967,8 @@ impl SystemCommandSpooler {
     }
 
     /// Builds sanitized `CUPS` `lp` command arguments for dispatching a staged PWG/PDF spool file
-    /// to an OS print queue.
+    /// to an OS print queue, forwarding printer name, job title, duplex, orientation, fit-to-page
+    /// scaling, and color mode options.
     #[must_use]
     pub fn build_cups_args(config: &PrintJobConfig, spool_path: &Path) -> Vec<String> {
         let mut args = Vec::new();
@@ -845,18 +984,207 @@ impl SystemCommandSpooler {
         // request 1 copy from CUPS to avoid multiplying by `copies` a second time.
         args.push("-n".to_owned());
         args.push("1".to_owned());
-        let sides = match config.duplex {
-            PrintDuplex::Simplex => "one-sided",
-            PrintDuplex::LongEdge => "two-sided-long-edge",
-            PrintDuplex::ShortEdge => "two-sided-short-edge",
-        };
-        args.push("-o".to_owned());
-        args.push(format!("sides={sides}"));
+        push_cups_job_options(
+            &mut args,
+            config.duplex,
+            config.orientation,
+            config.scaling,
+            config.color_mode,
+        );
         args.push("-o".to_owned());
         args.push("document-format=image/pwg-raster".to_owned());
         args.push("--".to_owned());
         args.push(spool_path.display().to_string());
         args
+    }
+
+    /// Builds sanitized BSD `lpr` command arguments for dispatching a staged PWG spool file when
+    /// `lp` is unavailable, preserving printer, title, duplex, orientation, scaling, and color.
+    #[must_use]
+    pub fn build_lpr_args(config: &PrintJobConfig, spool_path: &Path) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(printer) = &config.printer_name
+            && !printer.trim().is_empty()
+        {
+            args.push("-P".to_owned());
+            args.push(printer.trim().to_owned());
+        }
+        args.push("-T".to_owned());
+        args.push(config.job_name.clone());
+        args.push("-#".to_owned());
+        args.push("1".to_owned());
+        push_cups_job_options(
+            &mut args,
+            config.duplex,
+            config.orientation,
+            config.scaling,
+            config.color_mode,
+        );
+        args.push("-o".to_owned());
+        args.push("document-format=image/pwg-raster".to_owned());
+        args.push("--".to_owned());
+        args.push(spool_path.display().to_string());
+        args
+    }
+
+    /// Builds sanitized `CUPS` `lp` command arguments directly from [`PrintOptions`] for
+    /// submitting a source document where the spooler applies page ranges and copy counts.
+    #[must_use]
+    pub fn build_lp_options_args(
+        options: &PrintOptions,
+        job_name: &str,
+        doc_path: &Path,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(printer) = &options.printer_name
+            && !printer.trim().is_empty()
+        {
+            args.push("-d".to_owned());
+            args.push(printer.trim().to_owned());
+        }
+        args.push("-t".to_owned());
+        args.push(job_name.to_owned());
+        args.push("-n".to_owned());
+        args.push(options.copies.max(1).to_string());
+        if let Some(range) = options.page_range.as_deref().map(str::trim)
+            && !range.is_empty()
+            && !range.eq_ignore_ascii_case("all")
+        {
+            args.push("-P".to_owned());
+            args.push(range.to_owned());
+        }
+        let scaling = if options.fit_to_page {
+            PrintScalingMode::Fit
+        } else {
+            PrintScalingMode::ActualSize
+        };
+        push_cups_job_options(
+            &mut args,
+            options.duplex,
+            options.orientation,
+            scaling,
+            options.color_mode,
+        );
+        args.push("--".to_owned());
+        args.push(doc_path.display().to_string());
+        args
+    }
+
+    /// Builds sanitized Windows PowerShell print dispatch arguments and environment variables.
+    ///
+    /// All user-supplied values (spool path, printer name, job name, duplex, orientation, copies,
+    /// scaling, and page range) are passed strictly via `RUPDF_PRINT_*` environment variables so
+    /// no shell interpolation or command injection is possible.
+    #[must_use]
+    pub fn build_windows_print_command(
+        config: &PrintJobConfig,
+        spool_path: &Path,
+    ) -> (Vec<String>, Vec<(String, String)>) {
+        let duplex_mode = match config.duplex {
+            PrintDuplex::Simplex => "OneSided",
+            PrintDuplex::LongEdge => "TwoSidedLongEdge",
+            PrintDuplex::ShortEdge => "TwoSidedShortEdge",
+        };
+        let orientation = match config.orientation {
+            PrintOrientation::Auto => "Auto",
+            PrintOrientation::Portrait => "Portrait",
+            PrintOrientation::Landscape => "Landscape",
+        };
+        let fit_to_page = matches!(
+            config.scaling,
+            PrintScalingMode::Fit | PrintScalingMode::ShrinkToFit
+        );
+        let color_bool = config.color_mode == PrintColorMode::Color;
+
+        let mut env_vars = vec![
+            (
+                "RUPDF_PRINT_FILE".to_owned(),
+                spool_path.display().to_string(),
+            ),
+            ("RUPDF_PRINT_JOB_NAME".to_owned(), config.job_name.clone()),
+            (
+                "RUPDF_PRINT_COPIES".to_owned(),
+                config.copies.max(1).to_string(),
+            ),
+            ("RUPDF_PRINT_DUPLEX".to_owned(), duplex_mode.to_owned()),
+            ("RUPDF_PRINT_ORIENTATION".to_owned(), orientation.to_owned()),
+            (
+                "RUPDF_PRINT_FIT".to_owned(),
+                if fit_to_page { "1" } else { "0" }.to_owned(),
+            ),
+            (
+                "RUPDF_PRINT_COLOR".to_owned(),
+                if color_bool { "true" } else { "false" }.to_owned(),
+            ),
+        ];
+        if let Some(pages) = PrintOptions::format_page_range(&config.page_range) {
+            env_vars.push(("RUPDF_PRINT_PAGES".to_owned(), pages));
+        }
+
+        let script = if let Some(printer) = &config.printer_name
+            && !printer.trim().is_empty()
+        {
+            env_vars.push(("RUPDF_PRINT_PRINTER".to_owned(), printer.trim().to_owned()));
+            "try { Set-PrintConfiguration -PrinterName $env:RUPDF_PRINT_PRINTER \
+             -DuplexingMode $env:RUPDF_PRINT_DUPLEX \
+             -Color ([System.Convert]::ToBoolean($env:RUPDF_PRINT_COLOR)) \
+             -ErrorAction SilentlyContinue } catch {}; \
+             Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb PrintTo \
+             -ArgumentList $env:RUPDF_PRINT_PRINTER -Wait"
+                .to_owned()
+        } else {
+            "Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb Print -Wait".to_owned()
+        };
+
+        let args = vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            script,
+        ];
+        (args, env_vars)
+    }
+}
+
+fn push_cups_job_options(
+    args: &mut Vec<String>,
+    duplex: PrintDuplex,
+    orientation: PrintOrientation,
+    scaling: PrintScalingMode,
+    color_mode: PrintColorMode,
+) {
+    let sides = match duplex {
+        PrintDuplex::Simplex => "one-sided",
+        PrintDuplex::LongEdge => "two-sided-long-edge",
+        PrintDuplex::ShortEdge => "two-sided-short-edge",
+    };
+    args.push("-o".to_owned());
+    args.push(format!("sides={sides}"));
+    match orientation {
+        PrintOrientation::Auto => {}
+        PrintOrientation::Portrait => {
+            args.push("-o".to_owned());
+            args.push("orientation-requested=3".to_owned());
+        }
+        PrintOrientation::Landscape => {
+            args.push("-o".to_owned());
+            args.push("orientation-requested=4".to_owned());
+        }
+    }
+    match scaling {
+        PrintScalingMode::Fit | PrintScalingMode::ShrinkToFit => {
+            args.push("-o".to_owned());
+            args.push("fit-to-page".to_owned());
+        }
+        PrintScalingMode::ActualSize => {
+            args.push("-o".to_owned());
+            args.push("print-scaling=none".to_owned());
+        }
+        PrintScalingMode::CustomPercent(_) => {}
+    }
+    if color_mode == PrintColorMode::Grayscale {
+        args.push("-o".to_owned());
+        args.push("ColorModel=Gray".to_owned());
     }
 }
 
@@ -1014,17 +1342,7 @@ fn dispatch_spool_file(
                 )))
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut lpr_args = Vec::new();
-                if let Some(printer) = &config.printer_name
-                    && !printer.trim().is_empty()
-                {
-                    lpr_args.push("-P".to_owned());
-                    lpr_args.push(printer.trim().to_owned());
-                }
-                lpr_args.push("-#".to_owned());
-                lpr_args.push("1".to_owned());
-                lpr_args.push("--".to_owned());
-                lpr_args.push(spool_path.display().to_string());
+                let lpr_args = SystemCommandSpooler::build_lpr_args(config, spool_path);
                 let output = Command::new("lpr").args(&lpr_args).output().map_err(|e| {
                     ViewerError::Platform(format!(
                         "no OS print spooler available (`lp` and `lpr` not found): {e}"
@@ -1052,19 +1370,13 @@ fn dispatch_spool_file(
 
     #[cfg(target_os = "windows")]
     {
+        let (ps_args, env_vars) =
+            SystemCommandSpooler::build_windows_print_command(config, spool_path);
         let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command"]);
-        if let Some(printer) = &config.printer_name
-            && !printer.trim().is_empty()
-        {
-            cmd.arg(
-                "Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb PrintTo -ArgumentList $env:RUPDF_PRINT_PRINTER -Wait",
-            );
-            cmd.env("RUPDF_PRINT_PRINTER", printer.trim());
-        } else {
-            cmd.arg("Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb Print -Wait");
+        cmd.args(&ps_args);
+        for (key, val) in env_vars {
+            cmd.env(key, val);
         }
-        cmd.env("RUPDF_PRINT_FILE", spool_path);
         let output = cmd.output().map_err(|err| {
             ViewerError::Platform(format!("Windows print spooler unavailable: {err}"))
         })?;
@@ -1539,5 +1851,98 @@ mod tests {
             page.width,
             page.height
         );
+    }
+
+    #[test]
+    fn print_options_build_cups_lpr_lp_and_windows_spooler_arguments() {
+        let mut opts = PrintOptions::new();
+        opts.printer_name = Some("StudioLaser".to_owned());
+        opts.page_range = Some("1-2, 4".to_owned());
+        opts.copies = 3;
+        opts.duplex = PrintDuplex::LongEdge;
+        opts.orientation = PrintOrientation::Landscape;
+        opts.fit_to_page = true;
+        opts.color_mode = PrintColorMode::Grayscale;
+
+        let cfg = opts
+            .to_job_config("Quarterly Report", 5)
+            .expect("valid cfg");
+        assert_eq!(cfg.printer_name.as_deref(), Some("StudioLaser"));
+        assert_eq!(cfg.page_range, PrintPageRange::Range(vec![0, 1, 3]));
+        assert_eq!(cfg.copies, 3);
+        assert_eq!(cfg.duplex, PrintDuplex::LongEdge);
+        assert_eq!(cfg.orientation, PrintOrientation::Landscape);
+        assert_eq!(cfg.scaling, PrintScalingMode::Fit);
+        assert_eq!(cfg.color_mode, PrintColorMode::Grayscale);
+        assert_eq!(
+            PrintOptions::format_page_range(&cfg.page_range).as_deref(),
+            Some("1-2,4")
+        );
+
+        let cups = SystemCommandSpooler::build_cups_args(&cfg, Path::new("/tmp/job.pwg"));
+        assert!(cups.windows(2).any(|w| w == ["-d", "StudioLaser"]));
+        assert!(cups.windows(2).any(|w| w == ["-t", "Quarterly Report"]));
+        assert!(cups.contains(&"sides=two-sided-long-edge".to_owned()));
+        assert!(cups.contains(&"orientation-requested=4".to_owned()));
+        assert!(cups.contains(&"fit-to-page".to_owned()));
+        assert!(cups.contains(&"ColorModel=Gray".to_owned()));
+
+        let lpr = SystemCommandSpooler::build_lpr_args(&cfg, Path::new("/tmp/job.pwg"));
+        assert!(lpr.windows(2).any(|w| w == ["-P", "StudioLaser"]));
+        assert!(lpr.windows(2).any(|w| w == ["-T", "Quarterly Report"]));
+        assert!(lpr.contains(&"sides=two-sided-long-edge".to_owned()));
+        assert!(lpr.contains(&"orientation-requested=4".to_owned()));
+        assert!(lpr.contains(&"fit-to-page".to_owned()));
+        assert!(lpr.contains(&"ColorModel=Gray".to_owned()));
+
+        let direct_lp = SystemCommandSpooler::build_lp_options_args(
+            &opts,
+            "Quarterly Report",
+            Path::new("report.pdf"),
+        );
+        assert!(direct_lp.windows(2).any(|w| w == ["-n", "3"]));
+        assert!(direct_lp.windows(2).any(|w| w == ["-P", "1-2, 4"]));
+        assert!(direct_lp.contains(&"fit-to-page".to_owned()));
+
+        let (win_args, win_env) =
+            SystemCommandSpooler::build_windows_print_command(&cfg, Path::new(r"C:\tmp\job.pdf"));
+        assert!(win_args.iter().any(|a| a.contains("-Verb PrintTo")));
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("Set-PrintConfiguration"))
+        );
+        // Never interpolate user-controlled strings directly into PowerShell script text.
+        assert!(!win_args.iter().any(|a| a.contains("StudioLaser")));
+        assert!(win_env.contains(&("RUPDF_PRINT_PRINTER".to_owned(), "StudioLaser".to_owned())));
+        assert!(win_env.contains(&("RUPDF_PRINT_COPIES".to_owned(), "3".to_owned())));
+        assert!(win_env.contains(&(
+            "RUPDF_PRINT_DUPLEX".to_owned(),
+            "TwoSidedLongEdge".to_owned()
+        )));
+        assert!(win_env.contains(&("RUPDF_PRINT_ORIENTATION".to_owned(), "Landscape".to_owned())));
+        assert!(win_env.contains(&("RUPDF_PRINT_FIT".to_owned(), "1".to_owned())));
+        assert!(win_env.contains(&("RUPDF_PRINT_PAGES".to_owned(), "1-2,4".to_owned())));
+
+        // Actual-size mode emits `print-scaling=none` and `RUPDF_PRINT_FIT=0`.
+        let mut actual_opts = opts.clone();
+        actual_opts.fit_to_page = false;
+        actual_opts.orientation = PrintOrientation::Portrait;
+        let actual_cfg = actual_opts.to_job_config("Actual", 5).expect("actual cfg");
+        let actual_cups = SystemCommandSpooler::build_cups_args(&actual_cfg, Path::new("a.pwg"));
+        assert!(actual_cups.contains(&"print-scaling=none".to_owned()));
+        assert!(actual_cups.contains(&"orientation-requested=3".to_owned()));
+        let (_, actual_env) =
+            SystemCommandSpooler::build_windows_print_command(&actual_cfg, Path::new("a.pdf"));
+        assert!(actual_env.contains(&("RUPDF_PRINT_FIT".to_owned(), "0".to_owned())));
+
+        // Invalid options are rejected cleanly.
+        let mut bad_copies = PrintOptions::new();
+        bad_copies.copies = 0;
+        assert!(bad_copies.to_job_config("Bad", 5).is_err());
+
+        let mut bad_pages = PrintOptions::new();
+        bad_pages.page_range = Some("1-99".to_owned());
+        assert!(bad_pages.to_job_config("Bad", 5).is_err());
     }
 }

@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-preview.1)'
+        description: 'Release tag name (e.g. v0.1.0-beta.1)'
         type: string
         required: true
-        default: 'v0.1.0-preview.1'
+        default: 'v0.1.0-beta.1'
       draft:
         description: 'Create as a private Draft Release'
         type: boolean
@@ -135,10 +135,29 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --release --target ${{ matrix.target }} -p rupdf-cli -p rupdf-mcp -p rupdf-viewer
+          $env:CARGO_PROFILE_RELEASE_PANIC = 'abort'
+          try {
+            cargo build --release --target ${{ matrix.target }} -p rupdf-cli --bin rupdf
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo build --release --target ${{ matrix.target }} -p rupdf-mcp -p rupdf-viewer
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:CARGO_PROFILE_RELEASE_PANIC -ErrorAction SilentlyContinue
+          }
+
+          cargo rustc --release --target ${{ matrix.target }} --manifest-path bindings/cpp/Cargo.toml --lib --crate-type cdylib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --target ${{ matrix.target }} --manifest-path bindings/cpp/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $env:CARGO_PROFILE_RELEASE_LTO = 'false'
+          $env:RUSTFLAGS = '-C embed-bitcode=no'
+          try {
+            cargo rustc --release --target ${{ matrix.target }} --manifest-path bindings/cpp/Cargo.toml --lib --crate-type staticlib
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item Env:CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue
+            Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          }
+
           cargo build --release --target ${{ matrix.target }} --manifest-path bindings/java/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -150,10 +169,10 @@ jobs:
           $binDir = "target/${{ matrix.target }}/release"
           & "$binDir/rupdf.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$binDir/rupdf-raster.exe" --version
+          & "$binDir/rupdf.exe" raster --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package ZIP, MSI installer, and C/C++ SDK
+      - name: Package CLI/Viewer ZIPs, MSI installers, and split C/C++ SDKs
         shell: pwsh
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -161,20 +180,43 @@ jobs:
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
           WIX_PF: ${{ matrix.wix_pf }}
+          CAN_RUN: ${{ matrix.can_run }}
         run: |
           $ErrorActionPreference = 'Stop'
           $binSrc = "target/$env:TARGET/release"
           $cppSrc = "bindings/cpp/target/$env:TARGET/release"
 
-          New-Item -ItemType Directory -Force -Path out, stage/bin, stage/zip, stage/c-sdk/include | Out-Null
+          New-Item -ItemType Directory -Force -Path `
+            out, `
+            stage/cli-bin, `
+            stage/cli-zip, `
+            stage/viewer-bin, `
+            stage/viewer-zip, `
+            stage/c-sdk/include, `
+            stage/c-static/include | Out-Null
 
-          foreach ($exe in @('rupdf.exe', 'rupdf-raster.exe', 'rupdf-mcp.exe', 'rupdf-viewer.exe')) {
-            Copy-Item "$binSrc/$exe" "stage/bin/$exe"
-            Copy-Item "$binSrc/$exe" "stage/zip/$exe"
+          foreach ($exe in @('rupdf.exe', 'rupdf-mcp.exe')) {
+            Copy-Item "$binSrc/$exe" "stage/cli-bin/$exe"
+            Copy-Item "$binSrc/$exe" "stage/cli-zip/$exe"
           }
-          Copy-Item "LICENSE" "stage/zip/LICENSE"
 
-          Compress-Archive -Path "stage/zip/*" -DestinationPath "out/rupdf-$env:TAG-windows-$env:ARCH.zip" -Force
+          $rasterShim = "@echo off`r`n`"%~dp0rupdf.exe`" raster %*`r`nexit /b %ERRORLEVEL%`r`n"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "stage/cli-bin").Path "rupdf-raster.cmd"), $rasterShim, [System.Text.Encoding]::ASCII)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "stage/cli-zip").Path "rupdf-raster.cmd"), $rasterShim, [System.Text.Encoding]::ASCII)
+          Copy-Item "LICENSE" "stage/cli-zip/LICENSE"
+
+          if ($env:CAN_RUN -eq 'true') {
+            & "stage/cli-bin/rupdf-raster.cmd" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          Compress-Archive -Path "stage/cli-zip/*" -DestinationPath "out/rupdf-$env:TAG-windows-$env:ARCH.zip" -Force
+
+          Copy-Item "$binSrc/rupdf-viewer.exe" "stage/viewer-bin/rupdf-viewer.exe"
+          Copy-Item "$binSrc/rupdf-viewer.exe" "stage/viewer-zip/rupdf-viewer.exe"
+          Copy-Item "LICENSE" "stage/viewer-zip/LICENSE"
+
+          Compress-Archive -Path "stage/viewer-zip/*" -DestinationPath "out/RuPDF-Viewer-$env:TAG-windows-$env:ARCH.zip" -Force
 
           dotnet tool install --global wix --version 5.0.2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -182,33 +224,54 @@ jobs:
           wix --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $binAbs = (Resolve-Path "stage/bin").Path
+          $cliBinAbs = (Resolve-Path "stage/cli-bin").Path
+          $viewerBinAbs = (Resolve-Path "stage/viewer-bin").Path
           $licAbs = (Resolve-Path "LICENSE").Path
+
           wix build packaging/windows/rupdf.wxs `
             -arch $env:ARCH `
             -d "Version=$env:SEMVER" `
-            -d "BinDir=$binAbs" `
+            -d "BinDir=$cliBinAbs" `
             -d "LicenseFile=$licAbs" `
             -d "ProgramFilesFolder=$env:WIX_PF" `
             -o "out/rupdf-$env:TAG-windows-$env:ARCH.msi"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          wix build packaging/windows/rupdf-viewer.wxs `
+            -arch $env:ARCH `
+            -d "Version=$env:SEMVER" `
+            -d "BinDir=$viewerBinAbs" `
+            -d "LicenseFile=$licAbs" `
+            -d "ProgramFilesFolder=$env:WIX_PF" `
+            -o "out/RuPDF-Viewer-$env:TAG-windows-$env:ARCH.msi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Remove-Item -Force -ErrorAction SilentlyContinue "out/*.wixpdb"
+
           Copy-Item "$cppSrc/rupdf_c.dll" "stage/c-sdk/rupdf_c.dll"
           Copy-Item "$cppSrc/rupdf_c.dll.lib" "stage/c-sdk/rupdf_c.dll.lib"
-          Copy-Item "$cppSrc/rupdf_c.lib" "stage/c-sdk/rupdf_c.lib"
           Copy-Item "bindings/cpp/include/rupdf.h" "stage/c-sdk/include/rupdf.h"
           Copy-Item "bindings/cpp/include/rupdf.hpp" "stage/c-sdk/include/rupdf.hpp"
           Copy-Item "bindings/cpp/CMakeLists.txt" "stage/c-sdk/CMakeLists.txt"
           Copy-Item "LICENSE" "stage/c-sdk/LICENSE"
-
           Compress-Archive -Path "stage/c-sdk/*" -DestinationPath "out/rupdf-c-sdk-$env:TAG-windows-$env:ARCH.zip" -Force
+
+          Copy-Item "$cppSrc/rupdf_c.lib" "stage/c-static/rupdf_c.lib"
+          Copy-Item "bindings/cpp/include/rupdf.h" "stage/c-static/include/rupdf.h"
+          Copy-Item "bindings/cpp/include/rupdf.hpp" "stage/c-static/include/rupdf.hpp"
+          Copy-Item "bindings/cpp/CMakeLists.txt" "stage/c-static/CMakeLists.txt"
+          Copy-Item "LICENSE" "stage/c-static/LICENSE"
+          Compress-Archive -Path "stage/c-static/*" -DestinationPath "out/rupdf-c-static-$env:TAG-windows-$env:ARCH.zip" -Force
+
           Get-ChildItem out
 
       - name: Upload Windows release assets
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-${{ matrix.arch }}
-          path: out/*
+          path: |
+            out/*.zip
+            out/*.msi
           if-no-files-found: error
 
       - name: Upload Windows C native library for NuGet
@@ -249,8 +312,11 @@ jobs:
         run: |
           set -euo pipefail
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --target "${target}" -p rupdf-cli -p rupdf-mcp -p rupdf-viewer
-            cargo build --release --target "${target}" --manifest-path bindings/cpp/Cargo.toml
+            CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --target "${target}" -p rupdf-cli --bin rupdf
+            CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --target "${target}" -p rupdf-mcp -p rupdf-viewer
+            cargo rustc --release --target "${target}" --manifest-path bindings/cpp/Cargo.toml --lib --crate-type cdylib
+            CARGO_PROFILE_RELEASE_LTO=false RUSTFLAGS="-C embed-bitcode=no" \
+              cargo rustc --release --target "${target}" --manifest-path bindings/cpp/Cargo.toml --lib --crate-type staticlib
             cargo build --release --target "${target}" --manifest-path bindings/java/Cargo.toml
           done
 
@@ -259,9 +325,9 @@ jobs:
         run: |
           set -euo pipefail
           target/aarch64-apple-darwin/release/rupdf --version
-          target/aarch64-apple-darwin/release/rupdf-raster --version
+          target/aarch64-apple-darwin/release/rupdf raster --version
 
-      - name: Create Universal2 binaries, tarballs, DMG installers, and C/C++ SDKs
+      - name: Create Universal2 binaries, CLI tarballs, Viewer DMGs, and split C/C++ SDKs
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -270,7 +336,7 @@ jobs:
           set -euo pipefail
           mkdir -p out stage/universal
 
-          for bin in rupdf rupdf-raster rupdf-mcp rupdf-viewer; do
+          for bin in rupdf rupdf-mcp rupdf-viewer; do
             lipo -create \
               "target/aarch64-apple-darwin/release/${bin}" \
               "target/x86_64-apple-darwin/release/${bin}" \
@@ -284,10 +350,14 @@ jobs:
             local stage_dir="stage/tar-${arch}"
             rm -rf "${stage_dir}"
             mkdir -p "${stage_dir}"
-            for bin in rupdf rupdf-raster rupdf-mcp rupdf-viewer; do
+            for bin in rupdf rupdf-mcp; do
               install -m 0755 "${src_dir}/${bin}" "${stage_dir}/${bin}"
             done
+            ln -s rupdf "${stage_dir}/rupdf-raster"
             cp LICENSE "${stage_dir}/LICENSE"
+            if [ "${arch}" = "arm64" ]; then
+              "${stage_dir}/rupdf-raster" --version
+            fi
             tar -C "${stage_dir}" -czf "out/rupdf-${TAG}-macos-${arch}.tar.gz" .
           }
 
@@ -326,12 +396,25 @@ jobs:
             rm -rf "${sdk_stage}"
             mkdir -p "${sdk_stage}/include"
             cp "bindings/cpp/target/${target}/release/librupdf_c.dylib" "${sdk_stage}/librupdf_c.dylib"
-            cp "bindings/cpp/target/${target}/release/librupdf_c.a" "${sdk_stage}/librupdf_c.a"
             cp bindings/cpp/include/rupdf.h "${sdk_stage}/include/rupdf.h"
             cp bindings/cpp/include/rupdf.hpp "${sdk_stage}/include/rupdf.hpp"
             cp bindings/cpp/CMakeLists.txt "${sdk_stage}/CMakeLists.txt"
             cp LICENSE "${sdk_stage}/LICENSE"
             tar -C "${sdk_stage}" -czf "out/rupdf-c-sdk-${TAG}-macos-${arch}.tar.gz" .
+          }
+
+          package_c_static() {
+            local arch="$1"
+            local target="$2"
+            local static_stage="stage/c-static-${arch}"
+            rm -rf "${static_stage}"
+            mkdir -p "${static_stage}/include"
+            cp "bindings/cpp/target/${target}/release/librupdf_c.a" "${static_stage}/librupdf_c.a"
+            cp bindings/cpp/include/rupdf.h "${static_stage}/include/rupdf.h"
+            cp bindings/cpp/include/rupdf.hpp "${static_stage}/include/rupdf.hpp"
+            cp bindings/cpp/CMakeLists.txt "${static_stage}/CMakeLists.txt"
+            cp LICENSE "${static_stage}/LICENSE"
+            tar -C "${static_stage}" -czf "out/rupdf-c-static-${TAG}-macos-${arch}.tar.gz" .
           }
 
           package_tarball arm64 target/aarch64-apple-darwin/release
@@ -344,6 +427,8 @@ jobs:
 
           package_c_sdk arm64 aarch64-apple-darwin
           package_c_sdk x86_64 x86_64-apple-darwin
+          package_c_static arm64 aarch64-apple-darwin
+          package_c_static x86_64 x86_64-apple-darwin
 
           ls -lh out/
 
@@ -408,6 +493,7 @@ jobs:
         env:
           IPHONEOS_DEPLOYMENT_TARGET: "14.0"
           MACOSX_DEPLOYMENT_TARGET: "12.0"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
         run: |
           set -euo pipefail
           for target in \
@@ -613,14 +699,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --target "${{ matrix.target }}" -p rupdf-cli --bin rupdf
           if [ "${{ matrix.with_viewer }}" = "true" ]; then
-            cargo build --release --target "${{ matrix.target }}" -p rupdf-cli -p rupdf-mcp -p rupdf-viewer
+            CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --target "${{ matrix.target }}" -p rupdf-mcp -p rupdf-viewer
           else
-            cargo build --release --target "${{ matrix.target }}" -p rupdf-cli -p rupdf-mcp
+            CARGO_PROFILE_RELEASE_PANIC=abort cargo build --release --target "${{ matrix.target }}" -p rupdf-mcp
           fi
 
           if [ "${{ matrix.with_c_java }}" = "true" ]; then
-            cargo build --release --target "${{ matrix.target }}" --manifest-path bindings/cpp/Cargo.toml
+            cargo rustc --release --target "${{ matrix.target }}" --manifest-path bindings/cpp/Cargo.toml --lib --crate-type cdylib
+            STATIC_RUSTFLAGS="-C embed-bitcode=no"
+            if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
+              STATIC_RUSTFLAGS="-C link-arg=-m32 -C embed-bitcode=no"
+            fi
+            CARGO_PROFILE_RELEASE_LTO=false RUSTFLAGS="${STATIC_RUSTFLAGS}" \
+              cargo rustc --release --target "${{ matrix.target }}" --manifest-path bindings/cpp/Cargo.toml --lib --crate-type staticlib
             cargo build --release --target "${{ matrix.target }}" --manifest-path bindings/java/Cargo.toml
           fi
 
@@ -630,9 +723,9 @@ jobs:
         run: |
           set -euo pipefail
           "target/${{ matrix.target }}/release/rupdf" --version
-          "target/${{ matrix.target }}/release/rupdf-raster" --version
+          "target/${{ matrix.target }}/release/rupdf" raster --version
 
-      - name: Package tarball, DEB, RPM, and C/C++ SDK
+      - name: Package CLI/Viewer tarballs, DEB, RPM, and split C/C++ SDKs
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -643,6 +736,7 @@ jobs:
           RPM_ARCH: ${{ matrix.rpm_arch }}
           WITH_VIEWER: ${{ matrix.with_viewer }}
           WITH_C_JAVA: ${{ matrix.with_c_java }}
+          CAN_RUN: ${{ matrix.can_run }}
         run: |
           set -euo pipefail
           BIN_SRC="target/${TARGET}/release"
@@ -650,32 +744,36 @@ jobs:
           rm -rf stage out
           mkdir -p out "${STAGE_BIN}" stage/tarball
 
-          BINS=(rupdf rupdf-raster rupdf-mcp)
-          HAS_VIEWER=0
-          if [ "${WITH_VIEWER}" = "true" ]; then
-            BINS+=(rupdf-viewer)
-            HAS_VIEWER=1
-          fi
-
-          for bin in "${BINS[@]}"; do
+          for bin in rupdf rupdf-mcp; do
             install -m 0755 "${BIN_SRC}/${bin}" "${STAGE_BIN}/${bin}"
             install -m 0755 "${BIN_SRC}/${bin}" "stage/tarball/${bin}"
           done
+          ln -s rupdf stage/tarball/rupdf-raster
           cp LICENSE stage/tarball/LICENSE
 
+          if [ "${CAN_RUN}" = "true" ]; then
+            stage/tarball/rupdf-raster --version
+          fi
+
           tar -C stage/tarball -czf "out/rupdf-${TAG}-linux-${ARCH}.tar.gz" .
+
+          HAS_VIEWER=0
+          if [ "${WITH_VIEWER}" = "true" ]; then
+            HAS_VIEWER=1
+            install -m 0755 "${BIN_SRC}/rupdf-viewer" "${STAGE_BIN}/rupdf-viewer"
+            mkdir -p stage/viewer-tarball
+            install -m 0755 "${BIN_SRC}/rupdf-viewer" stage/viewer-tarball/rupdf-viewer
+            install -m 0644 packaging/linux/rupdf-viewer.desktop stage/viewer-tarball/rupdf-viewer.desktop
+            cp LICENSE stage/viewer-tarball/LICENSE
+            tar -C stage/viewer-tarball -czf "out/rupdf-viewer-${TAG}-linux-${ARCH}.tar.gz" .
+          fi
 
           if [ -n "${DEB_ARCH}" ]; then
             DEB_STAGE="stage/deb"
             mkdir -p "${DEB_STAGE}/DEBIAN" "${DEB_STAGE}/usr/bin" "${DEB_STAGE}/usr/share/doc/rupdf"
-            for bin in "${BINS[@]}"; do
-              install -m 0755 "${STAGE_BIN}/${bin}" "${DEB_STAGE}/usr/bin/${bin}"
-            done
-            if [ "${WITH_VIEWER}" = "true" ]; then
-              mkdir -p "${DEB_STAGE}/usr/share/applications"
-              install -m 0644 packaging/linux/rupdf-viewer.desktop \
-                "${DEB_STAGE}/usr/share/applications/rupdf-viewer.desktop"
-            fi
+            install -m 0755 "${STAGE_BIN}/rupdf" "${DEB_STAGE}/usr/bin/rupdf"
+            ln -s rupdf "${DEB_STAGE}/usr/bin/rupdf-raster"
+            install -m 0755 "${STAGE_BIN}/rupdf-mcp" "${DEB_STAGE}/usr/bin/rupdf-mcp"
             install -m 0644 LICENSE "${DEB_STAGE}/usr/share/doc/rupdf/copyright"
             cat << EOF > "${DEB_STAGE}/DEBIAN/control"
           Package: rupdf
@@ -683,15 +781,41 @@ jobs:
           Section: utils
           Priority: optional
           Architecture: ${DEB_ARCH}
-          Maintainer: RuPDF Maintainers <https://github.com/abelokoj/rs-lab-2026>
-          Description: Pure-Rust multi-format document engine, CLI, MCP server, and viewer
-           RuPDF provides CLI tools (rupdf, rupdf-raster), an MCP server (rupdf-mcp),
-           and an optional desktop viewer (rupdf-viewer) for PDF, XPS, EPUB, SVG,
-           HTML, and Office documents.
+          Homepage: https://github.com/abelokoj/RuPDF
+          Maintainer: RuPDF Maintainers <https://github.com/abelokoj/RuPDF>
+          Description: Pure-Rust multi-format document engine CLI and MCP server
+           RuPDF provides the rupdf CLI (including the rupdf-raster multicall
+           entry point) and rupdf-mcp server for PDF, XPS, EPUB, SVG, HTML,
+           and Office documents.
           EOF
             chmod 0755 "${DEB_STAGE}/DEBIAN"
             chmod 0644 "${DEB_STAGE}/DEBIAN/control"
             dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${VER}_${DEB_ARCH}.deb"
+
+            if [ "${WITH_VIEWER}" = "true" ]; then
+              VIEWER_DEB="stage/deb-viewer"
+              mkdir -p "${VIEWER_DEB}/DEBIAN" "${VIEWER_DEB}/usr/bin" \
+                "${VIEWER_DEB}/usr/share/applications" "${VIEWER_DEB}/usr/share/doc/rupdf-viewer"
+              install -m 0755 "${STAGE_BIN}/rupdf-viewer" "${VIEWER_DEB}/usr/bin/rupdf-viewer"
+              install -m 0644 packaging/linux/rupdf-viewer.desktop \
+                "${VIEWER_DEB}/usr/share/applications/rupdf-viewer.desktop"
+              install -m 0644 LICENSE "${VIEWER_DEB}/usr/share/doc/rupdf-viewer/copyright"
+              cat << EOF > "${VIEWER_DEB}/DEBIAN/control"
+          Package: rupdf-viewer
+          Version: ${VER}
+          Section: graphics
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Homepage: https://github.com/abelokoj/RuPDF
+          Maintainer: RuPDF Maintainers <https://github.com/abelokoj/RuPDF>
+          Description: Pure-Rust multi-format desktop document viewer
+           RuPDF Viewer is a native desktop viewer for PDF, XPS, EPUB, CBZ,
+           SVG, HTML, and Office documents.
+          EOF
+              chmod 0755 "${VIEWER_DEB}/DEBIAN"
+              chmod 0644 "${VIEWER_DEB}/DEBIAN/control"
+              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${VER}_${DEB_ARCH}.deb"
+            fi
           fi
 
           if [ -n "${RPM_ARCH}" ]; then
@@ -711,12 +835,20 @@ jobs:
             SDK_STAGE="stage/c-sdk"
             mkdir -p "${SDK_STAGE}/include"
             cp "bindings/cpp/target/${TARGET}/release/librupdf_c.so" "${SDK_STAGE}/librupdf_c.so"
-            cp "bindings/cpp/target/${TARGET}/release/librupdf_c.a" "${SDK_STAGE}/librupdf_c.a"
             cp bindings/cpp/include/rupdf.h "${SDK_STAGE}/include/rupdf.h"
             cp bindings/cpp/include/rupdf.hpp "${SDK_STAGE}/include/rupdf.hpp"
             cp bindings/cpp/CMakeLists.txt "${SDK_STAGE}/CMakeLists.txt"
             cp LICENSE "${SDK_STAGE}/LICENSE"
             tar -C "${SDK_STAGE}" -czf "out/rupdf-c-sdk-${TAG}-linux-${ARCH}.tar.gz" .
+
+            STATIC_STAGE="stage/c-static"
+            mkdir -p "${STATIC_STAGE}/include"
+            cp "bindings/cpp/target/${TARGET}/release/librupdf_c.a" "${STATIC_STAGE}/librupdf_c.a"
+            cp bindings/cpp/include/rupdf.h "${STATIC_STAGE}/include/rupdf.h"
+            cp bindings/cpp/include/rupdf.hpp "${STATIC_STAGE}/include/rupdf.hpp"
+            cp bindings/cpp/CMakeLists.txt "${STATIC_STAGE}/CMakeLists.txt"
+            cp LICENSE "${STATIC_STAGE}/LICENSE"
+            tar -C "${STATIC_STAGE}" -czf "out/rupdf-c-static-${TAG}-linux-${ARCH}.tar.gz" .
           fi
 
           ls -lh out/
@@ -771,6 +903,8 @@ jobs:
 
       - name: Build Android JNI libraries for all 4 ABIs
         shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "s"
         run: |
           set -euo pipefail
           NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
@@ -1190,6 +1324,10 @@ jobs:
 
           mkdir -p out
           cp bindings/java/build/libs/*.jar out/
+          if unzip -l out/*-sources.jar | grep -q 'META-INF/native/'; then
+            echo "ERROR: sourcesJar must not bundle META-INF/native binaries" >&2
+            exit 1
+          fi
           tar -C bindings/java/src/main/resources/META-INF/native \
             -czf "out/rupdf-java-natives-${TAG}.tar.gz" .
           ls -lh out/
@@ -1270,20 +1408,32 @@ jobs:
           cat << EOF > /tmp/release-notes.txt
           RuPDF ${TAG} prebuilt binaries, installers, mobile SDKs, and language packages.
 
-          ## Desktop & CLI Binaries and Installers
-          - **Windows** (x64, 32-bit x86, ARM64): ZIP archives, MSI installers, and C/C++ SDKs
-          - **macOS** (Apple Silicon arm64, Intel x86_64, Universal2): tar.gz archives, RuPDF Viewer.app DMG images, and C/C++ SDKs
-          - **Linux** (x86_64, aarch64, static musl x86_64 and aarch64, 32-bit i686, 32-bit ARMv7): tar.gz archives, DEB packages (amd64, arm64, i386, armhf), RPM packages (x86_64, aarch64), and C/C++ SDKs
+          - Repository: https://github.com/abelokoj/RuPDF
+          - Documentation: https://rupdf.readthedocs.io/
+
+          ## Desktop CLI & Dedicated GUI Viewer
+          - **Windows** (x64, 32-bit x86, ARM64):
+            - CLI & MCP Server: \`rupdf-${TAG}-windows-<arch>.zip\` and \`rupdf-${TAG}-windows-<arch>.msi\` (multicall \`rupdf.exe\` + \`rupdf-raster.cmd\` shim + \`rupdf-mcp.exe\`)
+            - Dedicated GUI Viewer: \`RuPDF-Viewer-${TAG}-windows-<arch>.zip\` and \`RuPDF-Viewer-${TAG}-windows-<arch>.msi\`
+            - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-windows-<arch>.zip\` and separate static \`rupdf-c-static-${TAG}-windows-<arch>.zip\`
+          - **macOS** (Apple Silicon arm64, Intel x86_64, Universal2):
+            - CLI & MCP Server: \`rupdf-${TAG}-macos-<arch>.tar.gz\` (multicall \`rupdf\` + \`rupdf-raster\` symlink + \`rupdf-mcp\`)
+            - Dedicated GUI Viewer: \`RuPDF-Viewer-${TAG}-macos-<arch>.dmg\`
+            - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-macos-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-macos-<arch>.tar.gz\`
+          - **Linux** (x86_64, aarch64, static musl x86_64 & aarch64, 32-bit i686, 32-bit ARMv7):
+            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_*.deb\`, and \`rupdf-*.rpm\`
+            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_*.deb\`, and \`rupdf-viewer-*.rpm\`
+            - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-linux-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-linux-<arch>.tar.gz\`
 
           ## Mobile SDKs
-          - **Apple (iOS, iOS Simulator, macOS)**: RuPDF.xcframework Swift Package archive
-          - **Android**: AAR library bundling arm64-v8a, armeabi-v7a, x86_64, and x86 JNI libraries
+          - **Apple (iOS, iOS Simulator, macOS)**: \`rupdf-${TAG}-apple-xcframework.zip\` (size-optimized Swift Package archive)
+          - **Android**: \`rupdf-${TAG}-android.aar\` (size-optimized 4-ABI AAR: arm64-v8a, armeabi-v7a, x86_64, x86)
 
           ## Language Packages
           - **Python**: cp39-abi3 wheels for Linux (manylinux x86_64, aarch64, x86, armv7; musllinux x86_64), Windows (x64, x86, arm64), macOS (arm64, x86_64), plus sdist
-          - **WebAssembly / TypeScript**: web, bundler, and nodejs targets with TypeScript declarations
-          - **.NET / C#**: Multi-RID NuGet package (win-x64, win-x86, win-arm64, linux-x64, linux-arm64, linux-arm, osx-x64, osx-arm64)
-          - **Java (JVM)**: JAR, sources JAR, Javadoc JAR, and multi-platform JNI native archive
+          - **WebAssembly / TypeScript**: \`rupdf-wasm-${TAG}.tar.gz\` (web, bundler, and nodejs targets with TypeScript declarations and Web Worker \`RenderPool\`)
+          - **.NET / C#**: Multi-RID NuGet package (\`RuPDF.<semver>.nupkg\` covering win-x64, win-x86, win-arm64, linux-x64, linux-arm64, linux-arm, osx-x64, osx-arm64)
+          - **Java (JVM)**: JAR, sources JAR (Java source only), Javadoc JAR, and multi-platform JNI native archive
 
           ## Checksums
           Verify downloaded files against \`SHA256SUMS.txt\`.

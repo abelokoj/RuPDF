@@ -616,6 +616,12 @@ fn write_slide_table(
     }
 
     for (r, row_slots) in grid.iter().enumerate() {
+        let is_header = r < table.header_rows as usize;
+        let tc_pr = if is_header {
+            "<a:tcPr><a:solidFill><a:srgbClr val=\"E8EEF5\"/></a:solidFill></a:tcPr>"
+        } else {
+            "<a:tcPr/>"
+        };
         let row_h = table
             .row_edges
             .get(r..=r + 1)
@@ -624,18 +630,28 @@ fn write_slide_table(
         for &slot in row_slots {
             match slot {
                 Slot::Empty => {
-                    out.push_str(
-                        "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>",
+                    let _ = write!(
+                        out,
+                        "<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>{tc_pr}</a:tc>"
                     );
                 }
                 Slot::HMerge => {
-                    out.push_str("<a:tc hMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>");
+                    let _ = write!(
+                        out,
+                        "<a:tc hMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>{tc_pr}</a:tc>"
+                    );
                 }
                 Slot::VMerge => {
-                    out.push_str("<a:tc vMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>");
+                    let _ = write!(
+                        out,
+                        "<a:tc vMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>{tc_pr}</a:tc>"
+                    );
                 }
                 Slot::BothMerge => {
-                    out.push_str("<a:tc hMerge=\"1\" vMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>");
+                    let _ = write!(
+                        out,
+                        "<a:tc hMerge=\"1\" vMerge=\"1\"><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>{tc_pr}</a:tc>"
+                    );
                 }
                 Slot::Origin(idx) => {
                     let cell = &table.cells[idx];
@@ -647,27 +663,64 @@ fn write_slide_table(
                         let _ = write!(out, " rowSpan=\"{}\"", cell.row_span);
                     }
                     out.push_str("><a:txBody><a:bodyPr/><a:lstStyle/>");
-                    let mut wrote = false;
-                    for block in &cell.blocks {
-                        if let BlockContent::Text(tb) = &block.content {
-                            let chars = running_chars(page, page.block_lines(tb));
-                            let runs = build_runs(page, &chars, links, page_map);
-                            out.push_str("<a:p>");
-                            write_drawingml_runs(&runs, lang, out, rels);
-                            out.push_str("</a:p>");
-                            wrote = true;
-                        }
-                    }
+                    let wrote = write_slide_cell_blocks(
+                        page,
+                        &cell.blocks,
+                        links,
+                        page_map,
+                        lang,
+                        out,
+                        rels,
+                    );
                     if !wrote {
                         out.push_str("<a:p/>");
                     }
-                    out.push_str("</a:txBody><a:tcPr/></a:tc>");
+                    let _ = write!(out, "</a:txBody>{tc_pr}</a:tc>");
                 }
             }
         }
         out.push_str("</a:tr>\n");
     }
     out.push_str("</a:tbl></a:graphicData></a:graphic></p:graphicFrame>\n");
+}
+
+fn write_slide_cell_blocks(
+    page: &TextPage,
+    blocks: &[Block],
+    links: &[Link],
+    page_map: Option<&[usize]>,
+    lang: &str,
+    out: &mut String,
+    rels: &mut Vec<SlideRel>,
+) -> bool {
+    let mut wrote = false;
+    for block in blocks {
+        match &block.content {
+            BlockContent::Text(tb) => {
+                let chars = running_chars(page, page.block_lines(tb));
+                let runs = build_runs(page, &chars, links, page_map);
+                out.push_str("<a:p>");
+                write_drawingml_runs(&runs, lang, out, rels);
+                out.push_str("</a:p>");
+                wrote = true;
+            }
+            BlockContent::Structure(structure) => {
+                if write_slide_cell_blocks(
+                    page,
+                    &structure.children,
+                    links,
+                    page_map,
+                    lang,
+                    out,
+                    rels,
+                ) {
+                    wrote = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    wrote
 }
 
 fn slide_rels_xml(rels: &[SlideRel]) -> String {

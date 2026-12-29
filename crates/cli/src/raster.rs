@@ -505,7 +505,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     if parsed.has('X') {
         layout.document_css = false;
     }
-    open_opts = open_opts.with_layout(layout);
+    let cancel = io.cancel_token();
+    open_opts = open_opts.with_layout(layout).with_cancel(cancel.clone());
     open_opts = apply_parsed_resource_dirs(open_opts, io, &parsed)?;
 
     let doc = Document::open_with(input, &open_opts)?;
@@ -514,7 +515,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             "document {input:?} requires a password (pass -p)"
         )));
     }
-    let cancel = CancelToken::new();
     let page_count = doc.try_page_count(&cancel)?;
     let pages = parse_page_ranges(page_specs, page_count)?;
 
@@ -823,8 +823,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     if let Some(ref stage) = stdout_stage {
         stage.drain_to(io.stdout)?;
     }
-    if !quiet {
-        for warning in writer_diagnostics.take() {
+    for warning in writer_diagnostics
+        .take()
+        .into_iter()
+        .chain(doc.take_warnings())
+    {
+        io.record_warning(warning.clone());
+        if !quiet {
             writeln!(io.stderr, "warning: {warning}")?;
         }
     }

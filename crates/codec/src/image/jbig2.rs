@@ -4,7 +4,8 @@
 
 use super::bytes::Endian;
 use super::{
-    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome, SampleModel,
+    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, MAX_DECODE_PIXELS,
+    Outcome, SampleModel, validate_decode_dimensions,
 };
 use crate::CodecError;
 use crate::jbig2::decode_file;
@@ -56,6 +57,16 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     let page = pages
         .get(options.frame)
         .ok_or(CodecError::Corrupt("no such frame"))?;
+    if page.width == 0 {
+        return Err(CodecError::Corrupt("JBIG2 page"));
+    }
+    if page.height == UNKNOWN {
+        if u64::from(page.width) > MAX_DECODE_PIXELS {
+            return Err(CodecError::LimitExceeded);
+        }
+    } else {
+        validate_decode_dimensions(page.width, page.height, 1, 1, data.len(), options.limit, 0)?;
+    }
     let drawn = decode_file(data, page.number, options.limit);
     if drawn.width == 0 || drawn.height == 0 {
         return Err(drawn.error.unwrap_or(CodecError::Corrupt("JBIG2 page")));

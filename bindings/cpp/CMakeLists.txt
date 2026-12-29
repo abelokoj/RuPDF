@@ -1,11 +1,34 @@
 cmake_minimum_required(VERSION 3.20)
 project(RuPDF_CPP VERSION 0.1.0 LANGUAGES C CXX)
 
+set(_rupdf_has_local_shared OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/rupdf_c.dll"
+   OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/librupdf_c.so"
+   OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/librupdf_c.dylib")
+    set(_rupdf_has_local_shared ON)
+endif()
+
+set(_rupdf_has_local_static OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/rupdf_c.lib"
+   OR EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/librupdf_c.a")
+    set(_rupdf_has_local_static ON)
+endif()
+
+set(_rupdf_default_link_static OFF)
+if(_rupdf_has_local_static AND NOT _rupdf_has_local_shared)
+    set(_rupdf_default_link_static ON)
+endif()
+
 option(RUPDF_BUILD_EXAMPLES "Build C11 and C++20 example programs" ON)
-option(RUPDF_LINK_STATIC "Link against static librupdf_c instead of shared library" OFF)
+option(RUPDF_LINK_STATIC "Link against static librupdf_c instead of shared library" ${_rupdf_default_link_static})
 
 set(RUPDF_RUST_PROFILE "release" CACHE STRING "Cargo build profile (debug or release)")
-set(RUPDF_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target/${RUPDF_RUST_PROFILE}"
+if(_rupdf_has_local_shared OR _rupdf_has_local_static)
+    set(_rupdf_default_lib_dir "${CMAKE_CURRENT_SOURCE_DIR}")
+else()
+    set(_rupdf_default_lib_dir "${CMAKE_CURRENT_SOURCE_DIR}/target/${RUPDF_RUST_PROFILE}")
+endif()
+set(RUPDF_LIB_DIR "${_rupdf_default_lib_dir}"
     CACHE PATH "Directory containing compiled rupdf_c library")
 
 if(RUPDF_LINK_STATIC)
@@ -57,7 +80,7 @@ target_include_directories(rupdf_cpp INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/incl
 target_link_libraries(rupdf_cpp INTERFACE rupdf_c)
 add_library(RuPDF::rupdf_cpp ALIAS rupdf_cpp)
 
-if(RUPDF_BUILD_EXAMPLES)
+if(RUPDF_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/render_and_extract.c")
     add_executable(render_and_extract examples/render_and_extract.c)
     set_target_properties(render_and_extract PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
     target_link_libraries(render_and_extract PRIVATE RuPDF::rupdf_c)

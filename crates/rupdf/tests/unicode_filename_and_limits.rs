@@ -1,5 +1,7 @@
 //! Unicode filename round-trip and end-to-end hostile PDF dimension limit tests.
 
+#![cfg(feature = "pdf")]
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;

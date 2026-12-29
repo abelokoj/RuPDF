@@ -531,6 +531,7 @@ impl ImageSource for FileImage {
         let kind = match self.format {
             // Programs disagree about which way around the inks of CMYK files are.
             ImageFormat::Jpeg if !self.space.is_cmyk() => EncodedKind::Jpeg,
+            ImageFormat::Jpeg2000 if !self.space.is_cmyk() => EncodedKind::Jpeg2000,
             ImageFormat::Png => EncodedKind::Png,
             _ => return None,
         };

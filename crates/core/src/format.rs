@@ -73,6 +73,8 @@ pub enum DocumentFormat {
     Xls,
     /// Legacy binary Microsoft `PowerPoint` presentation (`.ppt`, `CFB`).
     Ppt,
+    /// Encapsulated `PostScript` (`EPS`, `EPSF`, `EPSI`).
+    Eps,
     /// Gzip data around another document.
     Gzip,
 }
@@ -187,6 +189,11 @@ fn from_mime_type(mime: &str) -> Option<DocumentFormat> {
         "application/msword" => Some(DocumentFormat::Doc),
         "application/vnd.ms-excel" => Some(DocumentFormat::Xls),
         "application/vnd.ms-powerpoint" => Some(DocumentFormat::Ppt),
+        "application/postscript"
+        | "image/x-eps"
+        | "image/eps"
+        | "application/eps"
+        | "application/x-eps" => Some(DocumentFormat::Eps),
         "application/gzip" | "application/x-gzip" => Some(DocumentFormat::Gzip),
         _ => mime.starts_with("image/").then_some(DocumentFormat::Image),
     }
@@ -220,6 +227,7 @@ fn from_extension(extension: &str) -> Option<DocumentFormat> {
         "doc" => DocumentFormat::Doc,
         "xls" => DocumentFormat::Xls,
         "ppt" => DocumentFormat::Ppt,
+        "eps" | "epsi" | "epsf" => DocumentFormat::Eps,
         "gz" | "gzip" | "svgz" | "tgz" => DocumentFormat::Gzip,
         _ if is_image_extension(extension) => DocumentFormat::Image,
         _ => return None,
@@ -294,6 +302,9 @@ fn detect_signature(bytes: &[u8]) -> Option<DocumentFormat> {
     if bytes.starts_with(b"%PDF-") {
         return Some(DocumentFormat::Pdf);
     }
+    if is_eps_signature(bytes) {
+        return Some(DocumentFormat::Eps);
+    }
     if bytes.starts_with(b"AT&TFORM") {
         return Some(DocumentFormat::DjVu);
     }
@@ -330,6 +341,25 @@ fn detect_signature(bytes: &[u8]) -> Option<DocumentFormat> {
 
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.starts_with(b"RIFF") && bytes.get(8..12).is_some_and(|tag| tag == b"WEBP")
+}
+
+/// Recognizes ASCII `EPSF` (`%!PS-Adobe-... EPSF-...`) and binary DOS `EPSF` (`C5 D0 D3 C6`).
+fn is_eps_signature(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\xC5\xD0\xD3\xC6") && bytes.len() >= 30 {
+        let ps_offset = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let ps_length = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        return ps_offset >= 30 && ps_length > 0;
+    }
+    let head = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if !head.starts_with(b"%!PS-Adobe-") {
+        return false;
+    }
+    let line_end = head
+        .iter()
+        .take(256)
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or_else(|| head.len().min(256));
+    find(&head[..line_end], b"EPSF").is_some()
 }
 
 fn is_avif_signature(bytes: &[u8]) -> bool {
@@ -842,9 +872,44 @@ mod tests {
             ),
             ("exe", None),
             ("", None),
+            (".eps", Some(DocumentFormat::Eps)),
+            ("figure.EPSF", Some(DocumentFormat::Eps)),
+            ("diagram.epsi", Some(DocumentFormat::Eps)),
+            ("image/x-eps", Some(DocumentFormat::Eps)),
+            ("application/postscript", Some(DocumentFormat::Eps)),
         ];
         for (hint, want) in cases {
             assert_eq!(DocumentFormat::from_hint(hint), want, "{hint}");
         }
+    }
+
+    #[test]
+    fn eps_ascii_and_binary_dos_headers_are_recognized() {
+        assert_eq!(
+            detect(b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n"),
+            Some(DocumentFormat::Eps)
+        );
+        assert_eq!(
+            detect(b"%!PS-Adobe-2.0 EPSF-2.0\r\n%%BoundingBox: 0 0 50 50\r\n"),
+            Some(DocumentFormat::Eps)
+        );
+        // Plain PostScript without EPSF requires a hint.
+        assert_ne!(
+            detect(b"%!PS-Adobe-3.0\n%%Pages: 1\n"),
+            Some(DocumentFormat::Eps)
+        );
+        assert_eq!(
+            DocumentFormat::detect(b"%!PS-Adobe-3.0\n", Some("plot.eps")),
+            Some(DocumentFormat::Eps)
+        );
+        // Binary DOS EPSF header (30 bytes) + embedded PostScript section.
+        let ps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n";
+        let mut dos_eps = Vec::with_capacity(30 + ps.len());
+        dos_eps.extend_from_slice(b"\xC5\xD0\xD3\xC6");
+        dos_eps.extend_from_slice(&30_u32.to_le_bytes());
+        dos_eps.extend_from_slice(&(ps.len() as u32).to_le_bytes());
+        dos_eps.extend_from_slice(&[0_u8; 18]);
+        dos_eps.extend_from_slice(ps);
+        assert_eq!(detect(&dos_eps), Some(DocumentFormat::Eps));
     }
 }

@@ -495,11 +495,12 @@ pub(super) enum NumberFormat {
 pub(super) enum CellValue {
     Empty,
     Number(f64, NumberFormat),
+    Date { year: i32, month: u32, day: u32 },
     Bool(bool),
     Text(String),
 }
 
-/// Detects numbers, percentages, currencies, and booleans in cell text.
+/// Detects numbers, ISO dates (`YYYY-MM-DD`), percentages, currencies, and booleans in cell text.
 pub(super) fn parse_cell_value(raw: &str, detect_numbers: bool) -> CellValue {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -514,10 +515,55 @@ pub(super) fn parse_cell_value(raw: &str, detect_numbers: bool) -> CellValue {
     if trimmed.eq_ignore_ascii_case("false") {
         return CellValue::Bool(false);
     }
+    if let Some((year, month, day)) = parse_iso_date(trimmed) {
+        return CellValue::Date { year, month, day };
+    }
     if let Some((value, format)) = parse_numeric(trimmed) {
         return CellValue::Number(value, format);
     }
     CellValue::Text(trimmed.to_owned())
+}
+
+/// Parses an unambiguous ISO 8601 calendar date (`YYYY-MM-DD`).
+fn parse_iso_date(text: &str) -> Option<(i32, u32, u32)> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i32 = text[0..4].parse().ok()?;
+    let month: u32 = text[5..7].parse().ok()?;
+    let day: u32 = text[8..10].parse().ok()?;
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let y = year as u32;
+            let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400);
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    (1..=max_day).contains(&day).then_some((year, month, day))
+}
+
+/// Converts a Gregorian calendar date into an Excel 1900 serial date number (`1970-01-01` = 25569).
+pub(super) fn excel_date_serial(year: i32, month: u32, day: u32) -> f64 {
+    // Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let unix_days = era * 146_097 + doe as i64 - 719_468;
+    // Account for Excel's fictional 1900-02-29 (serial day 60).
+    let raw = unix_days + 25_568;
+    let serial = if raw >= 60 { raw + 1 } else { raw };
+    serial as f64
 }
 
 fn parse_numeric(text: &str) -> Option<(f64, NumberFormat)> {
@@ -969,6 +1015,21 @@ mod tests {
         assert_eq!(
             parse_cell_value("(12.50)", true),
             CellValue::Number(-12.5, NumberFormat::Plain)
+        );
+        // ISO calendar dates parse as typed dates, while invalid dates stay text.
+        assert_eq!(
+            parse_cell_value("2024-01-15", true),
+            CellValue::Date {
+                year: 2024,
+                month: 1,
+                day: 15,
+            }
+        );
+        assert_eq!(excel_date_serial(2024, 1, 15), 45_306.0);
+        assert_eq!(excel_date_serial(1970, 1, 1), 25_569.0);
+        assert_eq!(
+            parse_cell_value("2025-02-29", true),
+            CellValue::Text("2025-02-29".to_owned())
         );
     }
 }

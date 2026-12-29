@@ -1,0 +1,210 @@
+/* ==========================================================================
+   RuPDF Brand Palette & Layout Enhancements for Material for MkDocs
+   Brand colors: RuPDF Crimson (#D92B2B) + Carbon Obsidian (#111111)
+   ========================================================================== */
+
+:root {
+  --rupdf-red: #D92B2B;
+  --rupdf-red-dark: #B51F1F;
+  --rupdf-red-soft: rgba(217, 43, 43, 0.10);
+  --rupdf-black: #111111;
+  --rupdf-charcoal: #1B1D21;
+  --rupdf-border-light: rgba(17, 17, 17, 0.10);
+  --rupdf-border-dark: rgba(255, 255, 255, 0.11);
+}
+
+/* Light scheme: obsidian top bar with crimson accents */
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #111111;
+  --md-primary-fg-color--light: #262930;
+  --md-primary-fg-color--dark: #09090B;
+  --md-primary-bg-color: #FFFFFF;
+  --md-accent-fg-color: #D92B2B;
+  --md-accent-fg-color--transparent: rgba(217, 43, 43, 0.10);
+  --md-typeset-a-color: #C22222;
+}
+
+/* Dark scheme: deep carbon slate with bright crimson accents */
+[data-md-color-scheme="slate"] {
+  --md-default-bg-color: #111317;
+  --md-default-bg-color--light: #181B20;
+  --md-default-bg-color--lighter: #20242B;
+  --md-primary-fg-color: #0D0E11;
+  --md-primary-fg-color--light: #191C22;
+  --md-primary-fg-color--dark: #07080A;
+  --md-accent-fg-color: #F04848;
+  --md-accent-fg-color--transparent: rgba(240, 72, 72, 0.14);
+  --md-typeset-a-color: #FF6B6B;
+  --md-code-bg-color: #171A20;
+}
+
+/* Crisp crimson brand accent line under navigation tabs */
+.md-tabs {
+  border-bottom: 2px solid var(--rupdf-red);
+}
+
+.md-tabs__link--active,
+.md-tabs__link:hover {
+  color: #FFFFFF;
+}
+
+/* Hero banner on landing page */
+.rupdf-hero {
+  position: relative;
+  padding: 2.2rem 2rem;
+  margin: 0 0 2rem 0;
+  border-radius: 0.75rem;
+  background: linear-gradient(135deg, #111111 0%, #1D1F25 60%, #2C1214 100%);
+  color: #F8F9FA;
+  border: 1px solid rgba(217, 43, 43, 0.35);
+  overflow: hidden;
+}
+
+.rupdf-hero h1 {
+  margin: 0 0 0.65rem 0;
+  color: #FFFFFF;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.rupdf-hero .rupdf-tagline {
+  font-size: 1.08rem;
+  line-height: 1.6;
+  color: rgba(255, 255, 255, 0.88);
+  max-width: 52rem;
+  margin: 0 0 1.35rem 0;
+}
+
+.rupdf-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 1.4rem;
+}
+
+.rupdf-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.24rem 0.68rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #F3F4F6;
+}
+
+.rupdf-badge--accent {
+  background: rgba(217, 43, 43, 0.22);
+  border-color: rgba(240, 72, 72, 0.55);
+  color: #FFD6D6;
+}
+
+.rupdf-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+
+.rupdf-hero .md-button {
+  border-radius: 0.45rem;
+  font-weight: 600;
+}
+
+.rupdf-hero .md-button--primary {
+  background-color: var(--rupdf-red);
+  border-color: var(--rupdf-red);
+  color: #FFFFFF;
+}
+
+.rupdf-hero .md-button--primary:hover {
+  background-color: var(--rupdf-red-dark);
+  border-color: var(--rupdf-red-dark);
+}
+
+.rupdf-hero .md-button:not(.md-button--primary) {
+  color: #FFFFFF;
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.rupdf-hero .md-button:not(.md-button--primary):hover {
+  background-color: rgba(255, 255, 255, 0.10);
+  border-color: #FFFFFF;
+}
+
+/* KPI stat strip (used on Home & Benchmarks) */
+.rupdf-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  gap: 0.9rem;
+  margin: 1.4rem 0 2rem 0;
+}
+
+.rupdf-stat-card {
+  padding: 1rem 1.1rem;
+  border-radius: 0.6rem;
+  border: 1px solid var(--rupdf-border-light);
+  background: var(--md-default-bg-color);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+}
+
+[data-md-color-scheme="slate"] .rupdf-stat-card {
+  border-color: var(--rupdf-border-dark);
+  background: #171A20;
+}
+
+.rupdf-stat-value {
+  display: block;
+  font-size: 1.55rem;
+  font-weight: 800;
+  line-height: 1.15;
+  color: var(--rupdf-red);
+  letter-spacing: -0.02em;
+}
+
+[data-md-color-scheme="slate"] .rupdf-stat-value {
+  color: #FF6B6B;
+}
+
+.rupdf-stat-label {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: var(--md-default-fg-color--light);
+}
+
+/* Feature cards grid */
+.md-typeset .grid.cards > ul > li,
+.md-typeset .grid.cards > ol > li {
+  border-radius: 0.6rem;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.md-typeset .grid.cards > ul > li:hover,
+.md-typeset .grid.cards > ol > li:hover {
+  border-color: var(--rupdf-red);
+  transform: translateY(-1px);
+}
+
+/* Highlighted benchmark winner cells */
+.rupdf-win {
+  font-weight: 700;
+  color: #15803D;
+}
+
+[data-md-color-scheme="slate"] .rupdf-win {
+  color: #4ADE80;
+}
+
+/* Tables: tighter horizontal padding for dense CLI/benchmark matrices */
+.md-typeset table:not([class]) th {
+  background-color: var(--rupdf-red-soft);
+  font-weight: 700;
+}
+
+.md-typeset table:not([class]) code {
+  white-space: nowrap;
+}

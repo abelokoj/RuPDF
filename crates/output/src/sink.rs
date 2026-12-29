@@ -81,6 +81,11 @@ impl Sink {
     pub(crate) fn has_files(&self) -> bool {
         matches!(self.0, Kind::Files(_) | Kind::Discard)
     }
+
+    /// Returns `true` when this sink targets a `%d` per-page filename pattern.
+    pub(crate) fn is_pattern(&self) -> bool {
+        matches!(&self.0, Kind::Files(pattern) if pattern.parts.is_some())
+    }
 }
 
 fn create(path: &Path) -> io::Result<BufWriter<File>> {

@@ -1,5 +1,6 @@
 //! Formats that printers read. All of them hold pages as pixels.
 
+mod eps;
 mod pcl;
 mod pclm;
 mod postscript;
@@ -22,6 +23,7 @@ pub(crate) fn writer(
         OutputFormat::Pcl => pcl::writer(options, &context, sink),
         OutputFormat::Pclm => pclm::writer(options, &context, sink),
         OutputFormat::PostScript => postscript::writer(options, &context, sink),
+        OutputFormat::Eps => eps::writer(options, context, sink),
         OutputFormat::Urf => pwg::urf_writer(options, &context, sink),
         _ => pwg::pwg_writer(options, &context, sink),
     }

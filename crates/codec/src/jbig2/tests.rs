@@ -215,3 +215,73 @@ fn huge_pages_are_refused() {
     assert_eq!(page.error, Some(CodecError::LimitExceeded));
     assert!(page.data.is_empty());
 }
+
+#[test]
+fn generic_region_with_stripped_eof_marker_and_unknown_length_decodes_cleanly() {
+    // Take the "unknown length" test stream and strip its `0xFF 0xAC` marker + 4-byte row count.
+    // The decoder must still decode the exact 24x16 page without reading compressed data as rows.
+    let (_, stream_hex, expected_hex) = PAGES
+        .iter()
+        .find(|(name, _, _)| *name == "unknown length")
+        .expect("unknown length fixture");
+    let mut stream = hex(stream_hex);
+    assert_eq!(&stream[stream.len() - 6..], &[0xFF, 0xAC, 0, 0, 0, 16]);
+    stream.truncate(stream.len() - 6);
+    let page = decode_embedded(&stream, None, 1 << 20);
+    assert_eq!(page.error, None);
+    assert_eq!((page.width, page.height), (24, 16));
+    assert_eq!(page.data, hex(expected_hex));
+
+    // Immediate lossless generic region (kind 39) with unknown length (0xFFFFFFFF) is also valid.
+    let mut lossless = hex(stream_hex);
+    // Second segment header starts at byte 30; byte 34 holds segment flags/kind (38 -> 39).
+    assert_eq!(lossless[34] & 0x3F, 38);
+    lossless[34] = (lossless[34] & !0x3F) | 39;
+    let page = decode_embedded(&lossless, None, 1 << 20);
+    assert_eq!(page.error, None);
+    assert_eq!(page.data, hex(expected_hex));
+}
+
+#[test]
+fn large_generic_bitmap_with_stripped_tail_does_not_hit_overrun_limit() {
+    // A 256x256 region whose trailing `0xFF 0x7F 0xFF 0xAC` bytes were stripped down to `0xAB`
+    // must decode completely without aborting at MAX_OVERRUN and match the unstripped stream.
+    let build_stream = |arith_data: &[u8]| -> Vec<u8> {
+        let mut stream = Vec::new();
+        // Segment 0: page information (kind 48, 256x256).
+        stream.extend_from_slice(&[
+            0, 0, 0, 0, 48, 0, 1, 0, 0, 0, 19, // header
+            0, 0, 1, 0, // width = 256
+            0, 0, 1, 0, // height = 256
+            0, 0, 0, 0, 0, 0, 0, 0, // resolution
+            0, 0, 0, // flags + striping
+        ]);
+        // Segment 1: immediate generic region (kind 38, template 3, AT=(2,-1)).
+        let mut payload = vec![
+            0, 0, 1, 0, // width = 256
+            0, 0, 1, 0, // height = 256
+            0, 0, 0, 0, // x = 0
+            0, 0, 0, 0, // y = 0
+            0, // operator = OR
+            6, // template = 3, arithmetic, no TPGDON
+            2, 0xFF, // AT offset (2, -1)
+        ];
+        payload.extend_from_slice(arith_data);
+        stream.extend_from_slice(&[0, 0, 0, 1, 38, 0, 1]);
+        stream.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        stream.extend_from_slice(&payload);
+        stream
+    };
+
+    let full = decode_embedded(
+        &build_stream(&[0xAB, 0xFF, 0x7F, 0xFF, 0xAC]),
+        None,
+        1 << 20,
+    );
+    let stripped = decode_embedded(&build_stream(&[0xAB]), None, 1 << 20);
+    assert_eq!(full.error, None);
+    assert_eq!(stripped.error, None);
+    assert_eq!((stripped.width, stripped.height), (256, 256));
+    assert_eq!(stripped.data.len(), 256 * 32);
+    assert_eq!(stripped.data, full.data);
+}

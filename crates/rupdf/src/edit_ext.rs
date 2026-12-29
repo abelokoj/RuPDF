@@ -1,22 +1,25 @@
 //! High-level one-call editing helpers for existing [`PdfFile`] documents.
 //!
 //! - [`insert_text`]: inserts single- or multi-line wrapped text onto an existing page.
-//! - [`insert_htmlbox`]: lays out an `HTML` + `CSS` fragment via [`Story`] into a target box and
+//! - `insert_htmlbox`: lays out an `HTML` + `CSS` fragment via `Story` into a target box and
 //!   grafts it onto an existing page as a Form `XObject`.
 //! - [`insert_image`]: places encoded image bytes (`PNG`, `JPEG`, `BMP`, `TIFF`, `WebP`, etc.)
 //!   into a page rectangle.
 //! - [`add_detected_web_links`]: scans every page with [`detect_web_links`] and adds clickable
 //!   `/Link` `URI` annotations where no existing link overlaps.
 
+#[cfg(any(feature = "ebooks", feature = "office"))]
 use std::sync::Arc;
 
 use rupdf_codec::encode_flate;
 use rupdf_core::number::format_real_f32;
 use rupdf_core::{CancelToken, Matrix, Point, Quad, Rect};
-use rupdf_display::{
-    Device, DeviceError, DisplayList, DisplayListBuilder, Event, PageOptions, PagedDocument, Paint,
-};
-use rupdf_font::{Font, FontLibrary, WritingMode};
+#[cfg(any(feature = "ebooks", feature = "office"))]
+use rupdf_display::{Device, DeviceError, DisplayList, DisplayListBuilder, Event};
+use rupdf_display::{PageOptions, PagedDocument, Paint};
+#[cfg(any(feature = "ebooks", feature = "office"))]
+use rupdf_font::FontLibrary;
+use rupdf_font::{Font, WritingMode};
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::content::{
     ContentError, InsertTextSpec, Operation, PageEditor, PageObjectColor, write_operations,
@@ -26,7 +29,9 @@ use rupdf_pdf::syntax::{
     Dict, Edit, File as PdfFile, Graft, Name, Object, PdfString, Real, Stream,
 };
 use rupdf_pdf::writer::{PdfBuilder, StandardFont};
+#[cfg(any(feature = "ebooks", feature = "office"))]
 use rupdf_reflow::OpenOptions as ReflowOpenOptions;
+#[cfg(any(feature = "ebooks", feature = "office"))]
 use rupdf_reflow::html::{HtmlSource, Story, StoryError};
 use rupdf_stext::{StextOptions, TextPage, detect_web_links};
 
@@ -192,13 +197,14 @@ pub fn insert_text(
 }
 
 /// Lays out an `HTML` fragment (with optional `CSS` stylesheet) into `rect` (page space) using
-/// [`Story`] and grafts the rendered content as a Form `XObject` onto 0-based `page_index` of
+/// `Story` and grafts the rendered content as a Form `XObject` onto 0-based `page_index` of
 /// `file`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::PageOutOfRange`] if `page_index` does not exist, [`Error::InvalidOption`] if
 /// `rect` is invalid or empty, or another [`Error`] if layout or `PDF` writing fails.
+#[cfg(any(feature = "ebooks", feature = "office"))]
 pub fn insert_htmlbox(
     file: &PdfFile,
     page_index: usize,
@@ -398,8 +404,10 @@ pub fn add_detected_web_links(file: &PdfFile) -> Result<(PdfFile, usize), Error>
     Ok((edit.commit(), added_total))
 }
 
+#[cfg(any(feature = "ebooks", feature = "office"))]
 struct DisplayListRecorder(DisplayListBuilder);
 
+#[cfg(any(feature = "ebooks", feature = "office"))]
 impl Device for DisplayListRecorder {
     fn event(&mut self, event: &Event) -> Result<(), DeviceError> {
         self.0.push(event.clone());
@@ -641,6 +649,7 @@ fn map_content_error(error: ContentError) -> Error {
     }
 }
 
+#[cfg(any(feature = "ebooks", feature = "office"))]
 fn map_story_error(error: StoryError) -> Error {
     match error {
         StoryError::InvalidArea => Error::InvalidOption("invalid HTML box area".to_owned()),
@@ -662,7 +671,7 @@ const _: () = {
 mod tests {
     use rupdf_codec::image::encode::jpeg as encode_jpeg;
     use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
-    use rupdf_display::LinkTarget;
+    use rupdf_display::{Event, LinkTarget};
     use rupdf_stext::FlattenOptions;
 
     use super::*;
@@ -717,33 +726,44 @@ mod tests {
         let text_out = extract_page_text(&with_text, 0);
         assert!(text_out.contains("Hello Facade"), "got: {text_out:?}");
 
-        // 2. Insert HTML box below it.
-        let with_html = insert_htmlbox(
-            &with_text,
-            0,
-            Rect::new(24.0, 70.0, 360.0, 220.0),
-            "<h2>Box Title</h2><p>Styled paragraph inside box.</p>",
-            Some("h2 { color: #224488; font-size: 14pt; } p { font-size: 11pt; }"),
-        )
-        .expect("inserts htmlbox");
-        let html_text = extract_page_text(&with_html, 0);
-        assert!(
-            html_text.contains("Hello Facade"),
-            "existing text kept: {html_text:?}"
-        );
-        assert!(
-            html_text.contains("Box Title"),
-            "html heading rendered: {html_text:?}"
-        );
-        assert!(
-            html_text.contains("Styled paragraph"),
-            "html paragraph rendered: {html_text:?}"
-        );
+        // 2. Insert HTML box below it (when reflow engine is enabled).
+        #[cfg(any(feature = "ebooks", feature = "office"))]
+        let base_for_image = {
+            let with_html = insert_htmlbox(
+                &with_text,
+                0,
+                Rect::new(24.0, 70.0, 360.0, 220.0),
+                "<h2>Box Title</h2><p>Styled paragraph inside box.</p>",
+                Some("h2 { color: #224488; font-size: 14pt; } p { font-size: 11pt; }"),
+            )
+            .expect("inserts htmlbox");
+            let html_text = extract_page_text(&with_html, 0);
+            assert!(
+                html_text.contains("Hello Facade"),
+                "existing text kept: {html_text:?}"
+            );
+            assert!(
+                html_text.contains("Box Title"),
+                "html heading rendered: {html_text:?}"
+            );
+            assert!(
+                html_text.contains("Styled paragraph"),
+                "html paragraph rendered: {html_text:?}"
+            );
+            with_html
+        };
+        #[cfg(not(any(feature = "ebooks", feature = "office")))]
+        let base_for_image = with_text;
 
         // 3. Insert image below the HTML box.
         let jpeg = make_jpeg(8, 8);
-        let with_image = insert_image(&with_html, 0, Rect::new(24.0, 250.0, 124.0, 350.0), &jpeg)
-            .expect("inserts image");
+        let with_image = insert_image(
+            &base_for_image,
+            0,
+            Rect::new(24.0, 250.0, 124.0, 350.0),
+            &jpeg,
+        )
+        .expect("inserts image");
         let doc = PdfDocument::new(with_image, LoaderOptions::default());
         let list = doc
             .display_list(0, &PageOptions::default())

@@ -123,6 +123,18 @@ pub(crate) fn writer(
     context: Context,
     sink: Sink,
 ) -> Result<Box<dyn PageWriter>, OutputError> {
+    if format == OutputFormat::Tiff {
+        let multipage = options.take_bool("multipage")?;
+        let use_multipage = multipage.unwrap_or(!sink.is_pattern());
+        if use_multipage {
+            return Ok(Box::new(MultiPageTiffWriter {
+                drawing: Drawing::take(options, &context, abilities(format))?,
+                out: sink.into_single()?,
+                written: 0,
+                pending: None,
+            }));
+        }
+    }
     Ok(Box::new(ImageWriter {
         encoding: take_encoding(format, options)?,
         drawing: Drawing::take(options, &context, abilities(format))?,
@@ -138,6 +150,168 @@ pub(crate) fn writer(
             _ => Repeat::Refused,
         },
     }))
+}
+
+/// Streams multi-page Classic TIFF 6.0 output with O(1) page buffering by chaining IFDs.
+struct MultiPageTiffWriter {
+    drawing: Drawing,
+    out: Box<dyn Write + Send>,
+    written: u32,
+    pending: Option<PendingTiffPage>,
+}
+
+struct PendingTiffPage {
+    bytes: Vec<u8>,
+    is_first: bool,
+    next_ifd_slot: usize,
+}
+
+impl PageWriter for MultiPageTiffWriter {
+    fn page(&mut self, page: &DisplayList, _extras: &PageExtras) -> Result<(), OutputError> {
+        let job = self.drawing.prepare(page)?;
+        let mut encoded = tiff(&job.image(page)?)?;
+        if !encoded.len().is_multiple_of(2) {
+            encoded.push(0);
+        }
+
+        if let Some(mut prev) = self.pending.take() {
+            let base = self.written;
+            let delta = base
+                .checked_sub(8)
+                .ok_or(OutputError::LimitExceeded("TIFF header offset"))?;
+            let (new_ifd, next_slot) = relocate_tiff_page(&mut encoded, delta)?;
+            prev.bytes[prev.next_ifd_slot..prev.next_ifd_slot + 4]
+                .copy_from_slice(&new_ifd.to_le_bytes());
+            let slice = if prev.is_first {
+                &prev.bytes[..]
+            } else {
+                &prev.bytes[8..]
+            };
+            self.out.write_all(slice)?;
+            let added = u32::try_from(encoded.len() - 8)
+                .map_err(|_| OutputError::LimitExceeded("TIFF file size"))?;
+            self.written = base
+                .checked_add(added)
+                .ok_or(OutputError::LimitExceeded("TIFF file size"))?;
+            self.pending = Some(PendingTiffPage {
+                bytes: encoded,
+                is_first: false,
+                next_ifd_slot: next_slot,
+            });
+        } else {
+            let (_, next_slot) = relocate_tiff_page(&mut encoded, 0)?;
+            self.written = u32::try_from(encoded.len())
+                .map_err(|_| OutputError::LimitExceeded("TIFF file size"))?;
+            self.pending = Some(PendingTiffPage {
+                bytes: encoded,
+                is_first: true,
+                next_ifd_slot: next_slot,
+            });
+        }
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), OutputError> {
+        if let Some(last) = self.pending.take() {
+            let slice = if last.is_first {
+                &last.bytes[..]
+            } else {
+                &last.bytes[8..]
+            };
+            self.out.write_all(slice)?;
+        }
+        Ok(self.out.flush()?)
+    }
+}
+
+/// Relocates all file offsets inside a little-endian Classic TIFF page by `delta`, returning
+/// `(relocated_ifd_offset, next_ifd_slot_index_in_page)`.
+fn relocate_tiff_page(page: &mut [u8], delta: u32) -> Result<(u32, usize), OutputError> {
+    if page.len() < 14 || &page[..4] != b"II\x2a\0" {
+        return Err(OutputError::Unsupported("non-classic TIFF page layout"));
+    }
+    let orig_ifd = u32::from_le_bytes([page[4], page[5], page[6], page[7]]);
+    let ifd_idx = orig_ifd as usize;
+    if ifd_idx + 2 > page.len() {
+        return Err(OutputError::Unsupported("truncated TIFF IFD"));
+    }
+    let count = usize::from(u16::from_le_bytes([page[ifd_idx], page[ifd_idx + 1]]));
+    let next_ifd_slot = ifd_idx + 2 + count * 12;
+    if next_ifd_slot + 4 > page.len() {
+        return Err(OutputError::Unsupported("truncated TIFF IFD entries"));
+    }
+
+    if delta > 0 {
+        for i in 0..count {
+            let entry = ifd_idx + 2 + i * 12;
+            let tag = u16::from_le_bytes([page[entry], page[entry + 1]]);
+            let kind = u16::from_le_bytes([page[entry + 2], page[entry + 3]]);
+            let val_count = u32::from_le_bytes([
+                page[entry + 4],
+                page[entry + 5],
+                page[entry + 6],
+                page[entry + 7],
+            ]) as usize;
+            let total_bytes = tiff_field_type_size(kind).saturating_mul(val_count);
+            if total_bytes > 4 {
+                let old_off = u32::from_le_bytes([
+                    page[entry + 8],
+                    page[entry + 9],
+                    page[entry + 10],
+                    page[entry + 11],
+                ]);
+                let new_off = old_off
+                    .checked_add(delta)
+                    .ok_or(OutputError::LimitExceeded("TIFF file size"))?;
+                page[entry + 8..entry + 12].copy_from_slice(&new_off.to_le_bytes());
+                // Also relocate every element of StripOffsets (273) and TileOffsets (324).
+                if matches!(tag, 273 | 324) && kind == 4 {
+                    let arr_start = old_off as usize;
+                    for s in 0..val_count {
+                        let pos = arr_start + s * 4;
+                        if pos + 4 <= page.len() {
+                            let old_strip = u32::from_le_bytes([
+                                page[pos],
+                                page[pos + 1],
+                                page[pos + 2],
+                                page[pos + 3],
+                            ]);
+                            let new_strip = old_strip
+                                .checked_add(delta)
+                                .ok_or(OutputError::LimitExceeded("TIFF file size"))?;
+                            page[pos..pos + 4].copy_from_slice(&new_strip.to_le_bytes());
+                        }
+                    }
+                }
+            } else if matches!(tag, 273 | 324) && kind == 4 && val_count == 1 {
+                let old_strip = u32::from_le_bytes([
+                    page[entry + 8],
+                    page[entry + 9],
+                    page[entry + 10],
+                    page[entry + 11],
+                ]);
+                let new_strip = old_strip
+                    .checked_add(delta)
+                    .ok_or(OutputError::LimitExceeded("TIFF file size"))?;
+                page[entry + 8..entry + 12].copy_from_slice(&new_strip.to_le_bytes());
+            }
+        }
+    }
+
+    let relocated_ifd = orig_ifd
+        .checked_add(delta)
+        .ok_or(OutputError::LimitExceeded("TIFF file size"))?;
+    Ok((relocated_ifd, next_ifd_slot))
+}
+
+const fn tiff_field_type_size(kind: u16) -> usize {
+    match kind {
+        1 | 2 | 6 | 7 => 1,
+        3 | 8 => 2,
+        4 | 9 | 11 => 4,
+        5 | 10 | 12 => 8,
+        _ => 1,
+    }
 }
 
 impl PageWriter for ImageWriter {
@@ -235,5 +409,50 @@ mod tests {
             writer.add_page(&page).expect("first page");
             assert_eq!(writer.add_page(&page).is_ok(), fits, "{format:?}");
         }
+    }
+
+    #[test]
+    fn multipage_tiff_writes_all_pages_into_one_file() {
+        let (sink, buffer) = Sink::memory();
+        let options = WriterOptions::parse("resolution=72,colorspace=rgb").expect("valid");
+        let mut writer = create_writer(OutputFormat::Tiff, options, sink).expect("tiff writer");
+        writer.add_page(&half_black(20.0, 10.0)).expect("page 1");
+        writer.add_page(&half_black(32.0, 16.0)).expect("page 2");
+        writer.add_page(&half_black(12.0, 24.0)).expect("page 3");
+        writer.finish().expect("finish");
+
+        let bytes = buffer.take();
+        let header = rupdf_codec::image::info(&bytes).expect("tiff info");
+        assert_eq!(header.format, ImageFormat::Tiff);
+        assert_eq!(header.frames, 3);
+
+        for (frame, expected_size) in [(0, (20, 10)), (1, (32, 16)), (2, (12, 24))] {
+            let decoded = decode_image_checked(
+                &bytes,
+                &DecodeOptions {
+                    frame,
+                    ..DecodeOptions::default()
+                },
+            )
+            .expect("decode tiff frame");
+            assert_eq!(decoded.error, None);
+            assert_eq!(
+                (decoded.image.width, decoded.image.height),
+                expected_size,
+                "frame {frame}"
+            );
+        }
+
+        // Explicit `multipage=no` enforces single-page-per-stream.
+        let (sink2, _) = Sink::memory();
+        let single_opts = WriterOptions::parse("multipage=no").expect("single opts");
+        let mut single =
+            create_writer(OutputFormat::Tiff, single_opts, sink2).expect("single tiff");
+        let page = half_black(8.0, 8.0);
+        single.add_page(&page).expect("first");
+        assert!(matches!(
+            single.add_page(&page),
+            Err(OutputError::OnePagePerFile)
+        ));
     }
 }

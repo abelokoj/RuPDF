@@ -14,7 +14,7 @@ use super::super::loader::{Scope, number};
 use super::program::Descriptor;
 use super::{
     CharCode, CharText, FontKind, PdfFont, VerticalMetrics, base_font, best_text, fit, is_readable,
-    load_cmap, to_unicode,
+    load_cmap, normalize_readable_text, to_unicode,
 };
 use crate::syntax::{Dict, Object};
 
@@ -628,7 +628,7 @@ impl CompositeFont {
             .and_then(|cid| self.embedded_glyph(cid));
         let non_notdef_font = raw_of_font.filter(|&g| g != GlyphId::NOTDEF);
         let text: CharText = match stated {
-            Some(text) if is_readable(&text) => text.as_str().into(),
+            Some(text) if is_readable(&text) => normalize_readable_text(&text),
             stated => best_text([
                 stated,
                 code.character.map(String::from),
@@ -1049,5 +1049,36 @@ mod tests {
             .map(|c| c.text.as_str().to_owned())
             .collect();
         assert_eq!(texts, ["\u{FFFD}", "\u{FFFD}", "\u{FFFD}"]);
+    }
+
+    #[test]
+    fn composite_to_unicode_whitespace_codes_decode_as_spaces() {
+        let program = truetype(4, &[]);
+        let cmap = b"1 begincodespacerange <0000> <FFFF> endcodespacerange \
+                     5 beginbfchar \
+                     <0001> <0041> \
+                     <0002> <0009> \
+                     <0003> <000A> \
+                     <0004> <000D> \
+                     <0005> <00A0> \
+                     endbfchar";
+        let file = Object::Stream(stream("<< >>", &program));
+        let cmap = Object::Stream(stream("<< >>", cmap));
+        let (loader, [file, cmap]) = loader_with([file, cmap]);
+        let font = object(&format!(
+            "<< /Subtype /Type0 /BaseFont /Test /Encoding /Identity-H /ToUnicode {cmap} \
+             /DescendantFonts [<< /Subtype /CIDFontType2 /BaseFont /Test \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /FontDescriptor << /Flags 4 /FontFile2 {file} >> >>] >>"
+        ));
+        let font = loader.font(&font).expect("Type0 font");
+        let text: String = font
+            .decode(&[
+                0x00, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00, 0x03, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01,
+                0x00, 0x05, 0x00, 0x01,
+            ])
+            .map(|c| c.text.as_str().to_owned())
+            .collect();
+        assert_eq!(text, "A A A A A");
     }
 }

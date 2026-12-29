@@ -12,6 +12,13 @@ pub struct Tuning {
     pub max_characters: usize,
     /// Greatest number of straight lines, and of boxes, kept per page.
     pub max_rules: usize,
+    /// Greatest number of container scopes (Form `XObject` clips, transparency groups, masks,
+    /// tiles) processed per page; excess nested expansions stop cleanly with a warning.
+    pub max_containers: usize,
+    /// Greatest nesting depth of clip, group, mask, or tile scopes tracked per page.
+    pub max_scope_depth: usize,
+    /// Greatest number of drawing events processed per page before stopping with a warning.
+    pub max_events: usize,
 
     /// Characters are parallel when the sine of the angle between them is at most this.
     pub direction_sine: f32,
@@ -146,8 +153,11 @@ pub struct Tuning {
 impl Tuning {
     /// The values used unless the caller changes them.
     pub const DEFAULT: Self = Self {
-        max_characters: 4_000_000,
+        max_characters: 2_000_000,
         max_rules: 100_000,
+        max_containers: 65_536,
+        max_scope_depth: 256,
+        max_events: 2_000_000,
 
         direction_sine: 0.005,
         duplicate_distance: 0.1,

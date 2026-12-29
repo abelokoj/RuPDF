@@ -717,7 +717,11 @@ fn rewrite(file: &File, options: &WriteOptions) -> Result<Vec<u8>, SyntaxError> 
         }
     };
 
-    let mut objects = load_objects(file, options.garbage >= Garbage::Unused)?;
+    let mut objects = load_objects(
+        file,
+        options.garbage >= Garbage::Unused || options.linearize,
+        options.linearize,
+    )?;
     let mut trailer = file.trailer().clone();
     trailer.remove("Encrypt");
     trailer.remove("ID");
@@ -1079,6 +1083,7 @@ fn file_id(
 fn load_objects(
     file: &File,
     remove_stream_length: bool,
+    inline_stream_filters: bool,
 ) -> Result<BTreeMap<u32, Object>, SyntaxError> {
     // The parts that describe the old file's layout are written anew.
     let hints = file.linearization().map(|found| found.hints.start);
@@ -1107,11 +1112,18 @@ fn load_objects(
                 {
                     return Ok(None);
                 }
-                Object::Stream(mut stream)
-                    if remove_stream_length && stream.dict.contains_key("Length") =>
-                {
-                    // It is written directly, so an object that holds it becomes unused.
-                    Arc::make_mut(&mut stream).dict.remove("Length");
+                Object::Stream(mut stream) => {
+                    if remove_stream_length && stream.dict.contains_key("Length") {
+                        // It is written directly, so an object that holds it becomes unused.
+                        Arc::make_mut(&mut stream).dict.remove("Length");
+                    }
+                    if inline_stream_filters {
+                        // Stream compression or re-encoding rewrites `/Filter` and `/DecodeParms`
+                        // directly; resolving indirect outer filter entries up front prevents
+                        // linearized page/shared sections from counting objects that become
+                        // orphaned when the stream body is serialized.
+                        inline_indirect_filter_entries(file, &mut stream);
+                    }
                     Object::Stream(stream)
                 }
                 object => object,
@@ -1125,6 +1137,52 @@ fn load_objects(
             Err(SyntaxError::LimitExceeded("too many objects"))
         }
         _ => Ok(objects),
+    }
+}
+
+/// Resolves outer indirect `/Filter` and `/DecodeParms` references on `stream` in place while
+/// preserving nested stream references such as `/JBIG2Globals`.
+fn inline_indirect_filter_entries(file: &File, stream: &mut Arc<Stream>) {
+    let filter_is_ref = stream
+        .dict
+        .get("Filter")
+        .is_some_and(|obj| matches!(obj, Object::Reference(_)));
+    let parms_needs_inline = match stream.dict.get("DecodeParms") {
+        Some(Object::Reference(_)) => true,
+        Some(Object::Array(items)) => items
+            .iter()
+            .any(|item| matches!(item, Object::Reference(_))),
+        _ => false,
+    };
+    if !filter_is_ref && !parms_needs_inline {
+        return;
+    }
+    let dict = &mut Arc::make_mut(stream).dict;
+    if filter_is_ref && let Some(filter) = dict.get("Filter").cloned() {
+        let resolved = file.resolve(&filter);
+        if matches!(resolved, Object::Name(_) | Object::Array(_)) {
+            dict.set("Filter", resolved);
+        }
+    }
+    if parms_needs_inline && let Some(parms) = dict.get("DecodeParms").cloned() {
+        let resolved = match file.resolve(&parms) {
+            Object::Array(items) => Object::Array(
+                items
+                    .iter()
+                    .map(|item| {
+                        if matches!(item, Object::Reference(_)) {
+                            file.resolve(item)
+                        } else {
+                            item.clone()
+                        }
+                    })
+                    .collect(),
+            ),
+            other => other,
+        };
+        if matches!(resolved, Object::Dict(_) | Object::Array(_) | Object::Null) {
+            dict.set("DecodeParms", resolved);
+        }
     }
 }
 

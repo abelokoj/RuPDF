@@ -1,0 +1,24 @@
+{
+  "name": "@rupdf/webviewer",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Zero-framework interactive browser PDF and multi-format document viewer powered by @rupdf/wasm and RenderPool Web Workers",
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/abelokoj/RuPDF",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/abelokoj/RuPDF.git",
+    "directory": "apps/webviewer"
+  },
+  "dependencies": {
+    "@rupdf/wasm": "file:../../bindings/wasm"
+  },
+  "scripts": {
+    "start": "node --input-type=module -e \"import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path'; const root = path.resolve('../..'); const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.wasm': 'application/wasm', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' }; const srv = http.createServer((req, res) => { const rawUrl = (req.url || '/').split('?')[0]; if (rawUrl === '/' || rawUrl === '/apps/webviewer') { res.writeHead(302, { Location: '/apps/webviewer/' }); res.end(); return; } const rel = rawUrl.endsWith('/') ? rawUrl + 'index.html' : rawUrl; const file = path.resolve(root, '.' + rel); if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) { res.writeHead(404); res.end('Not found'); return; } res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'application/octet-stream', 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' }); fs.createReadStream(file).pipe(res); }); srv.listen(4173, '127.0.0.1', () => console.log('RuPDF WebViewer running at http://127.0.0.1:4173/apps/webviewer/'));\"",
+    "build:wasm": "npm --prefix ../../bindings/wasm run build"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

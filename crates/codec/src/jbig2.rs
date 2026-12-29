@@ -191,9 +191,9 @@ impl Decoder {
         bits: &mut Bits<'_>,
         page: Option<u32>,
     ) -> Result<(), CodecError> {
-        let data = header.take_data(bits)?;
+        let (data, has_row_count) = header.take_data(bits)?;
         if page.is_none_or(|page| header.page == 0 || header.page == page) {
-            let result = self.segment(header, data);
+            let result = self.segment(header, data, has_row_count);
             self.note(result);
         }
         if header.length.is_some_and(|length| length > data.len()) {
@@ -202,7 +202,12 @@ impl Decoder {
         Ok(())
     }
 
-    fn segment(&mut self, header: &SegmentHeader, data: &[u8]) -> Result<(), CodecError> {
+    fn segment(
+        &mut self,
+        header: &SegmentHeader,
+        data: &[u8],
+        has_row_count: bool,
+    ) -> Result<(), CodecError> {
         let mut bits = Bits::new(data);
         let bits = &mut bits;
         match header.kind {
@@ -210,14 +215,14 @@ impl Decoder {
                 let dictionary = self.symbol_dictionary(header, bits)?;
                 self.store(header, Stored::Symbols(dictionary))
             }
-            4 | 6 | 7 => self.region(header, bits, Self::text_region),
+            4 | 6 | 7 => self.region(header, data, false, Self::text_region),
             16 => {
                 let patterns = self.pattern_dictionary(bits)?;
                 self.store(header, Stored::Patterns(patterns))
             }
-            20 | 22 | 23 => self.region(header, bits, Self::halftone_region),
-            36 | 38 | 39 => self.region(header, bits, Self::generic_region),
-            40 | 42 | 43 => self.region(header, bits, Self::refinement_region),
+            20 | 22 | 23 => self.region(header, data, false, Self::halftone_region),
+            36 | 38 | 39 => self.region(header, data, has_row_count, Self::generic_region),
+            40 | 42 | 43 => self.region(header, data, false, Self::refinement_region),
             48 => self.start_page(bits),
             50 => {
                 let last_row = number(bits, 4)?;
@@ -281,7 +286,8 @@ impl Decoder {
     fn region(
         &mut self,
         header: &SegmentHeader,
-        bits: &mut Bits<'_>,
+        data: &[u8],
+        has_row_count: bool,
         decode: impl FnOnce(
             &mut Self,
             &SegmentHeader,
@@ -290,16 +296,22 @@ impl Decoder {
             &mut Bitmap,
         ) -> Result<(), CodecError>,
     ) -> Result<(), CodecError> {
-        let mut info = RegionInfo::parse(bits)?;
-        if header.length.is_none() {
+        let (payload, trailing_rows) = if has_row_count {
+            match data.split_last_chunk::<4>() {
+                Some((payload, rows)) => (payload, Some(u32::from_be_bytes(*rows))),
+                None => (data, None),
+            }
+        } else {
+            (data, None)
+        };
+        let mut bits = Bits::new(payload);
+        let mut info = RegionInfo::parse(&mut bits)?;
+        if let Some(rows) = trailing_rows {
             // The number of rows was not known until the end of the data.
-            let rows = bits.clone().rest().last_chunk().copied();
-            info.height = info
-                .height
-                .min(rows.map_or(info.height, u32::from_be_bytes));
+            info.height = info.height.min(rows);
         }
         let mut bitmap = self.budget.bitmap(info.width, info.height)?;
-        let result = decode(self, header, bits, &info, &mut bitmap);
+        let result = decode(self, header, &mut bits, &info, &mut bitmap);
         let is_intermediate = matches!(header.kind, 4 | 20 | 36 | 40);
         if is_intermediate {
             self.store(header, Stored::Region(bitmap))?;

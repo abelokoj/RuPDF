@@ -811,6 +811,7 @@ impl AccessibilityTreeBuilder {
             | ModalDialog::ConfirmQuitUnsaved { .. } => "Unsaved Changes",
             ModalDialog::JsConsentPrompt => "Enable Document JavaScript",
             ModalDialog::Pkcs12PasswordPrompt { .. } => "Certificate Password Required",
+            ModalDialog::PrintDialog { .. } => "Print Options",
         };
         dialog.set_label(title);
 

@@ -24,6 +24,7 @@ mod review;
 mod run;
 mod soak;
 mod tsv;
+mod verapdf_accuracy;
 mod wild_corpus;
 
 use std::env;
@@ -52,6 +53,9 @@ const USAGE: &str = "usage:
   rupdf-parity fuzz-smoke [--iterations N]      run deterministic bounded multi-parser fuzz smoke
   rupdf-parity score-known-text [--out-dir DIR] evaluate Gate 6 accuracy across 200 known-text docs
   rupdf-parity soak [--count N] [--out-dir DIR] run stratified multi-format stability soak suite
+  rupdf-parity verapdf-accuracy [--dir DIR] [--out-dir DIR] [--min-recall FLOAT]
+                                [--max-fp-rate FLOAT]
+                                                score PDF/A & PDF/UA validator precision/recall
   rupdf-parity generate-known-text [--out DIR]  emit the 200 known-text Typst sources + ground truth
   rupdf-parity probe <file>                     answer the questions in a probe file
   rupdf-parity probe draw [--format FMT] [--dpi N] <file> <output>
@@ -93,6 +97,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         ["fuzz-smoke", rest @ ..] => fuzz_smoke::run(&find_root()?, rest),
         ["score-known-text", rest @ ..] => known_text_eval::score_command(&find_root()?, rest),
         ["soak", rest @ ..] => soak::run(&find_root()?, rest),
+        ["verapdf-accuracy", rest @ ..] => verapdf_accuracy::run(&find_root()?, rest),
         ["generate-known-text", rest @ ..] => known_text::generate_command(&find_root()?, rest),
         ["probe", rest @ ..] => probe::probe(rest),
         _ => Err(USAGE.to_owned()),

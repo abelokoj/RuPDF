@@ -1443,6 +1443,22 @@ fn verify_one(
     }
 
     let later_changes = analyze_later_changes(file, sig, &coverage, options.password.as_deref());
+    let unused_added: Vec<u32> = later_changes
+        .changes
+        .iter()
+        .filter_map(|change| match change {
+            RevisionChange::UnusedObjectAdded { number } => Some(*number),
+            _ => None,
+        })
+        .collect();
+    if !unused_added.is_empty() {
+        let list: Vec<String> = unused_added.iter().map(u32::to_string).collect();
+        warnings.push(format!(
+            "later incremental update added unused unreferenced object(s) ({}); \
+             reachable document content is unchanged",
+            list.join(", ")
+        ));
+    }
 
     SignatureReport {
         field_name: sig.field_name.clone(),
@@ -1629,8 +1645,11 @@ fn check_change_against_locks(
     field_lock: Option<&FieldLock>,
 ) -> Option<String> {
     match change {
-        // Adding validation data (DSS/VRI) or a document time stamp is always permitted.
-        RevisionChange::DssAndVri | RevisionChange::DocumentTimestampAdded { .. } => None,
+        // Adding validation data (DSS/VRI), a document time stamp, or strictly unreferenced
+        // trailing objects that leave the reachable document graph unchanged is permitted.
+        RevisionChange::DssAndVri
+        | RevisionChange::DocumentTimestampAdded { .. }
+        | RevisionChange::UnusedObjectAdded { .. } => None,
 
         RevisionChange::SignatureAdded { field } => {
             if certification == Some(Certification::NoChanges) {
@@ -2481,5 +2500,115 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].signature_check, SignatureCheck::Invalid);
         assert!(!reports[0].digest_matches);
+    }
+
+    #[test]
+    fn unused_trailing_object_after_signing_remains_valid_while_overlay_attack_fails() {
+        let doc = page_file("", "BT /F1 12 Tf (Original) Tj ET", "");
+        let signer = testing::signer();
+        let root = test_root();
+        let signed = sign_document(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                certification: Some(Certification::NoChanges),
+                signing_time: Some(testing::NOW),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs");
+
+        // 1. Append a harmless incremental update containing ONLY a new unreferenced object.
+        let mut harmless_edit = Edit::new(&signed);
+        let unused_id = harmless_edit.add({
+            let mut d = Dict::new();
+            d.set("Note", PdfString::from_text("unused trailing object"));
+            d
+        });
+        let with_unused_bytes = write(
+            &harmless_edit.commit(),
+            &WriteOptions {
+                mode: WriteMode::Incremental,
+                ..WriteOptions::default()
+            },
+        )
+        .expect("writes incremental");
+        let with_unused =
+            File::open(Arc::from(with_unused_bytes), &OpenOptions::default()).expect("opens");
+        let reports = verify(
+            &with_unused,
+            &VerifyOptions {
+                roots: vec![root.clone()],
+                validation_time: Some(testing::NOW),
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].signature_check, SignatureCheck::Valid);
+        assert!(reports[0].digest_matches);
+        assert!(
+            reports[0].later_changes.allowed_by_locks,
+            "unused trailing object must remain allowed: {:?}",
+            reports[0].later_changes
+        );
+        assert_eq!(
+            reports[0].later_changes.changes,
+            vec![RevisionChange::UnusedObjectAdded {
+                number: unused_id.number
+            }]
+        );
+        assert!(
+            reports[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("unused unreferenced object")),
+            "expected informational warning, got {:?}",
+            reports[0].warnings
+        );
+
+        // 2. Append a malicious incremental overlay modifying page 0's content stream.
+        let mut attack_edit = Edit::new(&signed);
+        let overlay = attack_edit.add(Stream::new(
+            Dict::new(),
+            b"q 1 1 1 rg 0 0 612 792 re f Q".to_vec(),
+        ));
+        let page0 = signed.page(0).expect("page 0");
+        let page0_id = page0.id().expect("page 0 id");
+        let existing_contents = page0.dict().get("Contents").cloned().expect("contents");
+        attack_edit
+            .update_dict(page0_id, |d| {
+                d.set(
+                    "Contents",
+                    Object::Array(vec![existing_contents, Object::Reference(overlay)]),
+                );
+            })
+            .expect("updates page 0");
+        let attacked_bytes = write(
+            &attack_edit.commit(),
+            &WriteOptions {
+                mode: WriteMode::Incremental,
+                ..WriteOptions::default()
+            },
+        )
+        .expect("writes attack");
+        let attacked =
+            File::open(Arc::from(attacked_bytes), &OpenOptions::default()).expect("opens");
+        let attack_reports = verify(
+            &attacked,
+            &VerifyOptions {
+                roots: vec![root],
+                validation_time: Some(testing::NOW),
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies attack");
+        assert_eq!(attack_reports.len(), 1);
+        assert!(
+            !attack_reports[0].later_changes.allowed_by_locks,
+            "overlay attack must be rejected: {:?}",
+            attack_reports[0].later_changes
+        );
     }
 }

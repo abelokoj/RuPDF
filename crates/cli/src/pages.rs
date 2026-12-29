@@ -1,4 +1,4 @@
-//! Page range parser (`1-5,odd,even,N-1,r1,all`).
+//! Page range parser (`1-5,odd,even,N-1,r1,all`) with MuPDF-compatible upper-bound clamping.
 
 use crate::error::{CliError, CliResult};
 
@@ -10,38 +10,57 @@ use crate::error::{CliError, CliResult};
 /// - Keywords: `all`, `odd` (1, 3, 5, ...), `even` (2, 4, 6, ...)
 /// - Parity-filtered range: `odd:1-10`, `even:1-10`
 ///
-/// When `specs` is empty, returns `0..page_count`.
+/// Out-of-range upper bounds in ranges (such as `1-9999` on an 8-page document) are clamped to
+/// `1..=page_count`. When `specs` is empty, returns `0..page_count`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Usage`] if a range token is malformed or selects an out-of-range page.
+/// Returns [`CliError::Usage`] if a range token is syntactically malformed, uses page `0`, or
+/// resolves to `0` valid pages.
 pub(crate) fn parse_page_ranges(specs: &[String], page_count: usize) -> CliResult<Vec<usize>> {
     if specs.is_empty() {
         return Ok((0..page_count).collect());
     }
     let mut result = Vec::new();
+    let mut had_explicit_selector = false;
     for spec in specs {
-        parse_single_spec(spec, page_count, &mut result)?;
+        had_explicit_selector |= parse_single_spec(spec, page_count, &mut result)?;
+    }
+    if had_explicit_selector && result.is_empty() {
+        return Err(CliError::usage(format!(
+            "page range {:?} selected 0 valid pages (document has {page_count} page(s))",
+            specs.join(",")
+        )));
     }
     Ok(result)
 }
 
 /// Parses a single comma-separated page-range string into 0-based page indices.
 ///
+/// Out-of-range upper bounds in ranges are clamped to `1..=page_count`.
+///
 /// # Errors
 ///
-/// Returns [`CliError::Usage`] for invalid syntax or out-of-bounds page numbers.
+/// Returns [`CliError::Usage`] for invalid syntax, page `0`, or a range resolving to `0` valid
+/// pages.
 pub(crate) fn parse_page_range(spec: &str, page_count: usize) -> CliResult<Vec<usize>> {
     let mut out = Vec::new();
-    parse_single_spec(spec, page_count, &mut out)?;
+    let had_explicit_selector = parse_single_spec(spec, page_count, &mut out)?;
+    if had_explicit_selector && out.is_empty() {
+        return Err(CliError::usage(format!(
+            "page range {spec:?} selected 0 valid pages (document has {page_count} page(s))"
+        )));
+    }
     Ok(out)
 }
 
-fn parse_single_spec(spec: &str, page_count: usize, out: &mut Vec<usize>) -> CliResult<()> {
+/// Parses `spec` into `out` and returns whether at least one explicit page/range selector was seen.
+fn parse_single_spec(spec: &str, page_count: usize, out: &mut Vec<usize>) -> CliResult<bool> {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let mut had_explicit_selector = false;
     for raw_token in trimmed.split(',') {
         let token = raw_token.trim();
         if token.is_empty() {
@@ -61,6 +80,8 @@ fn parse_single_spec(spec: &str, page_count: usize, out: &mut Vec<usize>) -> Cli
             continue;
         }
 
+        had_explicit_selector = true;
+
         // Optional `odd:` / `even:` prefix over a sub-range.
         let (parity, body) = if let Some(rest) = lower.strip_prefix("odd:") {
             (Some(0_usize), rest)
@@ -78,23 +99,34 @@ fn parse_single_spec(spec: &str, page_count: usize, out: &mut Vec<usize>) -> Cli
                 )));
             }
             let start = if start_s.trim().is_empty() {
-                0
+                1_isize
             } else {
-                parse_page_endpoint(start_s.trim(), page_count)?
+                parse_page_endpoint_1based(start_s.trim(), page_count)?
             };
             let end = if end_s.trim().is_empty() {
-                page_count - 1
+                page_count as isize
             } else {
-                parse_page_endpoint(end_s.trim(), page_count)?
+                parse_page_endpoint_1based(end_s.trim(), page_count)?
             };
+            let max_page = page_count as isize;
             if start <= end {
-                expanded.extend(start..=end);
+                let lo = start.max(1);
+                let hi = end.min(max_page);
+                if lo <= hi {
+                    expanded.extend(((lo - 1) as usize)..=((hi - 1) as usize));
+                }
             } else {
-                expanded.extend((end..=start).rev());
+                let hi = start.min(max_page);
+                let lo = end.max(1);
+                if lo <= hi {
+                    expanded.extend((((lo - 1) as usize)..=((hi - 1) as usize)).rev());
+                }
             }
         } else {
-            let page = parse_page_endpoint(body.trim(), page_count)?;
-            expanded.push(page);
+            let page = parse_page_endpoint_1based(body.trim(), page_count)?;
+            if page >= 1 && (page as usize) <= page_count {
+                expanded.push((page - 1) as usize);
+            }
         }
 
         match parity {
@@ -102,17 +134,23 @@ fn parse_single_spec(spec: &str, page_count: usize, out: &mut Vec<usize>) -> Cli
             None => out.extend(expanded),
         }
     }
-    Ok(())
+    Ok(had_explicit_selector)
 }
 
-fn parse_page_endpoint(token: &str, page_count: usize) -> CliResult<usize> {
-    if page_count == 0 {
-        return Err(CliError::usage(format!(
-            "page {token:?} out of range: document has 0 pages"
-        )));
+/// Parses one 1-based page endpoint (`N`, `end`, `r<k>`, or positive integer), allowing upper
+/// bounds beyond `page_count` so callers can clamp ranges cleanly while rejecting `0` and
+/// syntactically invalid tokens.
+fn parse_page_endpoint_1based(token: &str, page_count: usize) -> CliResult<isize> {
+    if token.is_empty() {
+        return Err(CliError::usage("empty page number in page range"));
     }
     if token.eq_ignore_ascii_case("n") || token.eq_ignore_ascii_case("end") {
-        return Ok(page_count - 1);
+        if page_count == 0 {
+            return Err(CliError::usage(format!(
+                "page {token:?} out of range: document has 0 pages"
+            )));
+        }
+        return Ok(page_count as isize);
     }
     if let Some(rest) = token
         .strip_prefix('r')
@@ -122,22 +160,24 @@ fn parse_page_endpoint(token: &str, page_count: usize) -> CliResult<usize> {
         let from_end: usize = rest
             .parse()
             .map_err(|_| CliError::usage(format!("invalid reverse page number {token:?}")))?;
-        if from_end == 0 || from_end > page_count {
+        if from_end == 0 {
             return Err(CliError::usage(format!(
-                "reverse page {token:?} out of range for {page_count} page(s)"
+                "reverse page {token:?} must be >= r1"
             )));
         }
-        return Ok(page_count - from_end);
+        let max_page = isize::try_from(page_count).unwrap_or(isize::MAX);
+        let offset = isize::try_from(from_end).unwrap_or(isize::MAX);
+        return Ok(max_page.saturating_add(1).saturating_sub(offset));
     }
     let one_based: usize = token
         .parse()
         .map_err(|_| CliError::usage(format!("invalid page number {token:?}")))?;
-    if one_based == 0 || one_based > page_count {
-        return Err(CliError::usage(format!(
-            "page {one_based} out of range (document has {page_count} page(s))"
-        )));
+    if one_based == 0 {
+        return Err(CliError::usage(
+            "page 0 is invalid (page numbers are 1-based)",
+        ));
     }
-    Ok(one_based - 1)
+    Ok(isize::try_from(one_based).unwrap_or(isize::MAX))
 }
 
 #[cfg(test)]
@@ -163,10 +203,40 @@ mod tests {
     }
 
     #[test]
-    fn rejects_zero_and_out_of_range_pages() {
+    fn clamps_upper_bounds_to_document_page_count() {
+        assert_eq!(
+            parse_page_range("1-9999", 8).expect("clamped full range"),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        assert_eq!(
+            parse_page_range("5-9999", 8).expect("clamped tail"),
+            vec![4, 5, 6, 7]
+        );
+        assert_eq!(
+            parse_page_range("9999-6", 8).expect("clamped reversed"),
+            vec![7, 6, 5]
+        );
+        assert_eq!(
+            parse_page_range("odd:1-9999", 5).expect("clamped odd"),
+            vec![0, 2, 4]
+        );
+        assert_eq!(
+            parse_page_range("r10-r1", 4).expect("clamped reverse lower"),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(parse_page_range("2,99", 5).expect("partial valid"), vec![1]);
+    }
+
+    #[test]
+    fn rejects_zero_syntax_errors_and_empty_resolved_ranges() {
         assert!(parse_page_range("0", 5).is_err());
+        assert!(parse_page_range("0-3", 5).is_err());
         assert!(parse_page_range("6", 5).is_err());
+        assert!(parse_page_range("10-20", 8).is_err());
+        assert!(parse_page_range("20-10", 8).is_err());
         assert!(parse_page_range("r6", 5).is_err());
+        assert!(parse_page_range("r0", 5).is_err());
         assert!(parse_page_range("abc", 5).is_err());
+        assert!(parse_page_range("1-5", 0).is_err());
     }
 }

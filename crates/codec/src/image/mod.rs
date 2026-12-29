@@ -34,6 +34,14 @@ use crate::CodecError;
 
 /// Largest decoded image accepted by default: 512 MiB.
 const DEFAULT_LIMIT: usize = 512 << 20;
+/// Hard pixel-count cap across image decoders (256 megapixels) to reject decompression
+/// and scaling bombs (for example 60,000x60,000 headers) before allocating or scanning pixels.
+const MAX_DECODE_PIXELS: u64 = 256_000_000;
+/// Maximum uncompressed-to-compressed ratio tolerated for large images (`> RATIO_CHECK_MIN_BYTES`).
+const MAX_COMPRESSION_RATIO: u64 = 4_096;
+/// Minimum uncompressed byte size before [`MAX_COMPRESSION_RATIO`] is enforced, so small
+/// solid-color images and 1-bit scans up to [`MAX_DECODE_PIXELS`] decode normally.
+const RATIO_CHECK_MIN_BYTES: u64 = 32 * 1024 * 1024;
 
 /// An image file format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -157,6 +165,12 @@ impl ImageData {
         }
         if !depth_fits(bits_per_component, &model, alpha) {
             return Err(CodecError::Unsupported("sample depth"));
+        }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(CodecError::LimitExceeded)?;
+        if pixels > MAX_DECODE_PIXELS {
+            return Err(CodecError::LimitExceeded);
         }
         let samples = model.components() + usize::from(alpha != AlphaMode::None);
         let stride = packed_stride(width, samples, bits_per_component)?;
@@ -389,6 +403,67 @@ pub fn decode_dct(data: &[u8], options: &DecodeOptions) -> Result<DecodedImage, 
     )
 }
 
+/// Validates claimed image dimensions against pixel-count, memory, and compression-ratio
+/// caps before allocating buffers or scaling pixels.
+fn validate_decode_dimensions(
+    width: u32,
+    height: u32,
+    samples: usize,
+    bits: u8,
+    input_len: usize,
+    limit: usize,
+    reduce: u8,
+) -> Result<(), CodecError> {
+    if width == 0 || height == 0 {
+        return Err(CodecError::Corrupt("image has no pixels"));
+    }
+    if samples == 0 || bits == 0 {
+        return Err(CodecError::Corrupt("image has no samples"));
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or(CodecError::LimitExceeded)?;
+    if pixels > MAX_DECODE_PIXELS {
+        return Err(CodecError::LimitExceeded);
+    }
+    let row_bits = u64::from(width)
+        .checked_mul(samples as u64)
+        .and_then(|n| n.checked_mul(u64::from(bits)))
+        .ok_or(CodecError::LimitExceeded)?;
+    let raw_bytes = row_bits
+        .div_ceil(8)
+        .checked_mul(u64::from(height))
+        .ok_or(CodecError::LimitExceeded)?;
+    let limit_u64 = limit as u64;
+    if reduce == 0 {
+        if raw_bytes > limit_u64 {
+            return Err(CodecError::LimitExceeded);
+        }
+    } else {
+        let factor = 1_u32 << u32::from(reduce.min(15));
+        let out_w = width.div_ceil(factor);
+        let out_h = height.div_ceil(factor);
+        let out_row_bits = u64::from(out_w)
+            .checked_mul(samples as u64)
+            .and_then(|n| n.checked_mul(u64::from(bits)))
+            .ok_or(CodecError::LimitExceeded)?;
+        let out_bytes = out_row_bits
+            .div_ceil(8)
+            .checked_mul(u64::from(out_h))
+            .ok_or(CodecError::LimitExceeded)?;
+        if out_bytes > limit_u64 || raw_bytes > limit_u64.saturating_mul(2) {
+            return Err(CodecError::LimitExceeded);
+        }
+    }
+    if raw_bytes > RATIO_CHECK_MIN_BYTES {
+        let max_by_ratio = (input_len.max(1) as u64).saturating_mul(MAX_COMPRESSION_RATIO);
+        if raw_bytes > max_by_ratio {
+            return Err(CodecError::LimitExceeded);
+        }
+    }
+    Ok(())
+}
+
 /// Rejects any frame but the first, for formats that hold one image.
 fn only_frame(options: &DecodeOptions) -> Result<(), CodecError> {
     if options.frame == 0 {
@@ -585,6 +660,142 @@ mod tests {
             DEFAULT_LIMIT,
         );
         assert_eq!(huge, Err(CodecError::LimitExceeded));
+
+        // Even 1-bit gray at 60,000x60,000 fits under 512 MiB in bytes (450 MiB)
+        // but exceeds MAX_DECODE_PIXELS and must fail immediately.
+        let huge_bilevel = ImageData::new(
+            60_000,
+            60_000,
+            1,
+            SampleModel::Gray,
+            AlphaMode::None,
+            DEFAULT_LIMIT,
+        );
+        assert_eq!(huge_bilevel, Err(CodecError::LimitExceeded));
+    }
+
+    #[test]
+    fn validate_decode_dimensions_rejects_pixel_and_ratio_bombs() {
+        // 60,000x60,000 rejected even with high reduction factor.
+        assert_eq!(
+            validate_decode_dimensions(60_000, 60_000, 3, 8, 1_000_000, DEFAULT_LIMIT, 3),
+            Err(CodecError::LimitExceeded)
+        );
+        // 15,000x15,000 RGB (225M pixels, 675 MiB raw) from a 1 KiB payload is a ratio bomb.
+        assert_eq!(
+            validate_decode_dimensions(15_000, 15_000, 3, 8, 1_024, DEFAULT_LIMIT, 3),
+            Err(CodecError::LimitExceeded)
+        );
+        // Legitimate 600 DPI 1-bit scan (5,100x6,600 = 33.7M px, 4.2 MiB) passes even if tiny.
+        assert_eq!(
+            validate_decode_dimensions(5_100, 6_600, 1, 1, 256, DEFAULT_LIMIT, 0),
+            Ok(())
+        );
+        // Legitimate 4,000x3,000 RGB photo (36 MiB raw) with realistic compressed size (50 KiB) passes.
+        assert_eq!(
+            validate_decode_dimensions(4_000, 3_000, 3, 8, 50 * 1024, DEFAULT_LIMIT, 0),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn forged_60000_square_jpeg_header_is_rejected_before_scaling() {
+        // Minimal JPEG: SOI + SOF0 claiming 60,000x60,000 8-bit 3-component image + SOS + EOI.
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xff, 0xd8]); // SOI
+        jpeg.extend_from_slice(&[
+            0xff, 0xc0, // SOF0
+            0x00, 0x11, // length = 17
+            0x08, // precision = 8
+            0xea, 0x60, // height = 60,000
+            0xea, 0x60, // width = 60,000
+            0x03, // 3 components
+            1, 0x11, 0, // Y
+            2, 0x11, 0, // Cb
+            3, 0x11, 0, // Cr
+        ]);
+        jpeg.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        jpeg.extend_from_slice(&[0xff, 0xd9]); // EOI
+
+        for reduce in [0_u8, 3_u8, 7_u8] {
+            let opts = DecodeOptions {
+                reduce,
+                ..DecodeOptions::default()
+            };
+            assert_eq!(
+                decode_image(&jpeg, &opts),
+                Err(CodecError::LimitExceeded),
+                "60,000x60,000 JPEG with reduce={reduce} must fail with LimitExceeded"
+            );
+            assert_eq!(
+                decode_dct(&jpeg, &opts),
+                Err(CodecError::LimitExceeded),
+                "60,000x60,000 DCTDecode with reduce={reduce} must fail with LimitExceeded"
+            );
+        }
+    }
+
+    #[test]
+    fn forged_15000_square_jpeg_ratio_bomb_is_rejected() {
+        // 15,000x15,000 RGB = 225M pixels (below 256M cap) and 675 MiB raw (below 2x512 MiB with reduce=3),
+        // but 675 MiB from a ~30 byte payload exceeds MAX_COMPRESSION_RATIO.
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xff, 0xd8]);
+        jpeg.extend_from_slice(&[
+            0xff, 0xc0, 0x00, 0x11, 0x08, // SOF0, len 17, 8-bit
+            0x3a, 0x98, // height = 15,000
+            0x3a, 0x98, // width = 15,000
+            0x03, // 3 components
+            1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+        ]);
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+
+        let opts = DecodeOptions {
+            reduce: 3,
+            ..DecodeOptions::default()
+        };
+        assert_eq!(decode_image(&jpeg, &opts), Err(CodecError::LimitExceeded));
+    }
+
+    #[test]
+    fn forged_60000_square_png_header_is_rejected_before_allocating() {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFF_u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+
+        // Valid-CRC 1-bit grayscale 60,000x60,000 PNG header (450 MiB raw < 512 MiB limit,
+        // but 3.6B pixels > MAX_DECODE_PIXELS).
+        let mut ihdr = Vec::with_capacity(17);
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&60_000_u32.to_be_bytes());
+        ihdr.extend_from_slice(&60_000_u32.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
+        let ihdr_crc = crc32(&ihdr);
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&ihdr_crc.to_be_bytes());
+        png.extend_from_slice(&0_u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0xAE42_6082_u32.to_be_bytes());
+
+        assert_eq!(
+            decode_image(&png, &DecodeOptions::default()),
+            Err(CodecError::LimitExceeded)
+        );
     }
 
     #[test]

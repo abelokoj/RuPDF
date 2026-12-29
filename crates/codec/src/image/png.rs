@@ -9,7 +9,7 @@ use super::bytes::{samples, scale_to_8};
 use super::exif::Exif;
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, checked_size, only_frame,
+    SampleModel, checked_size, only_frame, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -36,6 +36,16 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     let mut reader = open(data, options.limit)?;
     let info = reader.info().clone();
     let (bits, model, alpha) = layout(&info);
+    let samples = model.components() + usize::from(alpha != AlphaMode::None);
+    validate_decode_dimensions(
+        info.width,
+        info.height,
+        samples,
+        bits,
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let mut image = ImageData::new(info.width, info.height, bits, model, alpha, options.limit)?;
 
     let raw_stride = reader

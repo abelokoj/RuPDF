@@ -10,10 +10,15 @@ use rupdf_display::{
     Destination, DisplayList, Layout, Link, MetadataKey, OutlineItem, PageError, PageOptions,
     PagedDocument,
 };
+#[cfg(feature = "pdf")]
 use rupdf_pdf::PdfDocument;
+#[cfg(feature = "pdf")]
 use rupdf_pdf::content::PageChange;
+#[cfg(feature = "pdf")]
 use rupdf_pdf::resource::{JxlFilterPolicy, LoaderOptions};
+#[cfg(feature = "pdf")]
 use rupdf_pdf::syntax::write::{WriteOptions, save as save_pdf_file, write as write_pdf_file};
+#[cfg(feature = "pdf")]
 use rupdf_pdf::syntax::{
     Available, File as PdfFile, OpenOptions as PdfOpenOptions, Permissions, SyntaxError,
 };
@@ -21,10 +26,13 @@ use rupdf_render::SvgGlyphs;
 use rupdf_stext::{SearchHit, SearchIndex, SearchOptions, Searcher, StextOptions, TextPage};
 
 use crate::error::Error;
-use crate::open::{OpenOptions, build_pdf_document, open_bytes, open_bytes_as, open_path};
+#[cfg(feature = "pdf")]
+use crate::open::build_pdf_document;
+use crate::open::{OpenOptions, open_bytes, open_bytes_as, open_path};
 use crate::page::Page;
 
 /// State of an encrypted PDF opened without a password.
+#[cfg(feature = "pdf")]
 pub(crate) struct LockedPdf {
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) limits: Limits,
@@ -34,6 +42,7 @@ pub(crate) struct LockedPdf {
     pub(crate) jxl_filter: JxlFilterPolicy,
 }
 
+#[cfg(feature = "pdf")]
 impl fmt::Debug for LockedPdf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LockedPdf")
@@ -43,6 +52,7 @@ impl fmt::Debug for LockedPdf {
 }
 
 /// State of an unlocked PDF document.
+#[cfg(feature = "pdf")]
 #[derive(Clone)]
 pub(crate) struct PdfBackend {
     pub(crate) doc: PdfDocument,
@@ -54,7 +64,9 @@ pub(crate) struct PdfBackend {
 /// Internal document implementation selected when opening a file.
 #[derive(Clone)]
 pub(crate) enum Backend {
+    #[cfg(feature = "pdf")]
     Pdf(Box<PdfBackend>),
+    #[cfg(feature = "pdf")]
     LockedPdf(Arc<LockedPdf>),
     Other(Arc<dyn PagedDocument>),
 }
@@ -62,7 +74,9 @@ pub(crate) enum Backend {
 impl fmt::Debug for Backend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "pdf")]
             Self::Pdf(pdf) => f.debug_tuple("Pdf").field(&pdf.doc).finish(),
+            #[cfg(feature = "pdf")]
             Self::LockedPdf(locked) => f.debug_tuple("LockedPdf").field(locked).finish(),
             Self::Other(doc) => f.debug_tuple("Other").field(&doc.format()).finish(),
         }
@@ -82,7 +96,7 @@ pub struct Document {
     cancel: CancelToken,
     diagnostics: Diagnostics,
     layout: Layout,
-    svg_glyphs: Arc<dyn SvgGlyphs>,
+    svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
 }
 
 impl fmt::Debug for Document {
@@ -100,7 +114,7 @@ impl Document {
         format: DocumentFormat,
         backend: Backend,
         options: &OpenOptions,
-        svg_glyphs: Arc<dyn SvgGlyphs>,
+        svg_glyphs: Option<Arc<dyn SvgGlyphs>>,
     ) -> Self {
         Self {
             format,
@@ -111,6 +125,14 @@ impl Document {
             layout: options.layout.clone(),
             svg_glyphs,
         }
+    }
+
+    /// Wraps any [`PagedDocument`] implementation as a high-level [`Document`].
+    #[must_use]
+    pub fn from_paged_document(doc: Arc<dyn PagedDocument>, options: &OpenOptions) -> Self {
+        let format = doc.format();
+        let svg_glyphs = options.resolved_svg_glyphs();
+        Self::from_backend(format, Backend::Other(doc), options, svg_glyphs)
     }
 
     /// Opens a document from a filesystem `path` using default [`OpenOptions`].
@@ -163,6 +185,7 @@ impl Document {
     /// Wraps an already-opened or freshly constructed PDF [`PdfFile`] as a [`Document`].
     ///
     /// Interactive appearance synthesis and `OpenType` SVG glyph hooks are wired automatically.
+    #[cfg(feature = "pdf")]
     #[must_use]
     pub fn from_pdf_file(file: PdfFile, options: &OpenOptions) -> Self {
         let loader_options = options.pdf_loader_options();
@@ -205,8 +228,8 @@ impl Document {
         &self.layout
     }
 
-    pub(crate) const fn svg_glyphs(&self) -> &Arc<dyn SvgGlyphs> {
-        &self.svg_glyphs
+    pub(crate) fn svg_glyphs(&self) -> Option<&Arc<dyn SvgGlyphs>> {
+        self.svg_glyphs.as_ref()
     }
 
     /// Returns the number of pages in the document, or `0` if the document is still locked by a
@@ -228,7 +251,9 @@ impl Document {
     /// `cancel` was triggered, or another [`Error`] if page counting fails.
     pub fn try_page_count(&self, cancel: &CancelToken) -> Result<usize, Error> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => Ok(PagedDocument::page_count(&pdf.doc, cancel)?),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => Err(Error::PasswordRequired),
             Backend::Other(doc) => Ok(doc.page_count(cancel)?),
         }
@@ -237,7 +262,14 @@ impl Document {
     /// Returns `true` when this is an encrypted PDF that still requires a password.
     #[must_use]
     pub const fn needs_password(&self) -> bool {
-        matches!(self.backend, Backend::LockedPdf(_))
+        #[cfg(feature = "pdf")]
+        {
+            matches!(self.backend, Backend::LockedPdf(_))
+        }
+        #[cfg(not(feature = "pdf"))]
+        {
+            false
+        }
     }
 
     /// Attempts to unlock an encrypted PDF (or upgrade user access to owner access) with
@@ -272,6 +304,7 @@ impl Document {
     /// decryption fails.
     pub fn authenticated(&self, password: &str) -> Result<Self, Error> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(locked) => {
                 let pdf_opts = PdfOpenOptions {
                     password: Some(password.to_owned()),
@@ -295,6 +328,7 @@ impl Document {
                     ..self.clone()
                 })
             }
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => {
                 if pdf.doc.file().access().is_none() {
                     return Ok(self.clone());
@@ -317,7 +351,10 @@ impl Document {
                     ..self.clone()
                 })
             }
-            Backend::Other(_) => Ok(self.clone()),
+            Backend::Other(_) => {
+                let _ = password;
+                Ok(self.clone())
+            }
         }
     }
 
@@ -325,6 +362,7 @@ impl Document {
     ///
     /// Locked PDFs report [`Permissions::NONE`]; unencrypted PDFs and non-PDF formats report
     /// [`Permissions::ALL`].
+    #[cfg(feature = "pdf")]
     #[must_use]
     pub fn permissions(&self) -> Permissions {
         match &self.backend {
@@ -354,6 +392,12 @@ impl Document {
                 | DocumentFormat::Ods
                 | DocumentFormat::Odp
                 | DocumentFormat::Hwpx
+                | DocumentFormat::Chm
+                | DocumentFormat::Rtf
+                | DocumentFormat::Eml
+                | DocumentFormat::Doc
+                | DocumentFormat::Xls
+                | DocumentFormat::Ppt
         )
     }
 
@@ -370,6 +414,7 @@ impl Document {
                     ..self.clone()
                 })
             }
+            #[cfg(feature = "pdf")]
             Backend::Pdf(_) | Backend::LockedPdf(_) => None,
         }
     }
@@ -378,7 +423,9 @@ impl Document {
     #[must_use]
     pub fn metadata(&self, key: MetadataKey) -> Option<String> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.metadata(key),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => match key {
                 MetadataKey::Format => Some("PDF".to_owned()),
                 MetadataKey::Encryption => Some("Encrypted".to_owned()),
@@ -392,7 +439,9 @@ impl Document {
     #[must_use]
     pub fn outline(&self) -> Vec<OutlineItem> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.outline(),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => Vec::new(),
             Backend::Other(doc) => doc.outline(),
         }
@@ -402,7 +451,9 @@ impl Document {
     #[must_use]
     pub fn page_label(&self, index: usize) -> Option<String> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.page_label(index),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => None,
             Backend::Other(doc) => doc.page_label(index),
         }
@@ -412,7 +463,9 @@ impl Document {
     #[must_use]
     pub fn named_destination(&self, name: &str) -> Option<Destination> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.named_destination(name),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => None,
             Backend::Other(doc) => doc.named_destination(name),
         }
@@ -426,7 +479,9 @@ impl Document {
     /// outside the document.
     pub fn page_bounds(&self, index: usize) -> Result<Rect, Error> {
         let size = match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.page_size(index),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => return Err(Error::PasswordRequired),
             Backend::Other(doc) => doc.page_size(index),
         };
@@ -546,8 +601,11 @@ impl Document {
     #[must_use]
     pub fn diagnostics(&self) -> &Diagnostics {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.file().diagnostics(),
-            Backend::LockedPdf(_) | Backend::Other(_) => &self.diagnostics,
+            #[cfg(feature = "pdf")]
+            Backend::LockedPdf(_) => &self.diagnostics,
+            Backend::Other(_) => &self.diagnostics,
         }
     }
 
@@ -555,7 +613,9 @@ impl Document {
     #[must_use]
     pub fn take_warnings(&self) -> Vec<String> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.take_warnings(),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => self.diagnostics.take(),
             Backend::Other(doc) => {
                 let mut warnings = self.diagnostics.take();
@@ -566,6 +626,7 @@ impl Document {
     }
 
     /// Returns the underlying [`PdfDocument`] when this document is an unlocked PDF.
+    #[cfg(feature = "pdf")]
     #[must_use]
     pub const fn as_pdf(&self) -> Option<&PdfDocument> {
         match &self.backend {
@@ -575,6 +636,7 @@ impl Document {
     }
 
     /// Returns the underlying PDF syntax [`PdfFile`] when this document is an unlocked PDF.
+    #[cfg(feature = "pdf")]
     #[must_use]
     pub const fn pdf_file(&self) -> Option<&PdfFile> {
         match &self.backend {
@@ -590,6 +652,7 @@ impl Document {
     /// # Errors
     ///
     /// Returns [`Error::NotPdf`] when called on a non-PDF document.
+    #[cfg(feature = "pdf")]
     pub fn with_pdf_file(&self, file: PdfFile) -> Result<Self, Error> {
         match &self.backend {
             Backend::Pdf(pdf) => Ok(Self {
@@ -627,6 +690,7 @@ impl Document {
     ///
     /// Returns [`Error::NotPdf`] for non-PDF documents, [`Error::PasswordRequired`] for locked
     /// PDFs, or [`Error::Syntax`] if writing fails.
+    #[cfg(feature = "pdf")]
     pub fn save_pdf(&self, options: &WriteOptions) -> Result<Vec<u8>, Error> {
         match &self.backend {
             Backend::Pdf(pdf) => Ok(write_pdf_file(pdf.doc.file(), options)?),
@@ -641,6 +705,7 @@ impl Document {
     ///
     /// Returns [`Error::NotPdf`] for non-PDF documents, [`Error::PasswordRequired`] for locked
     /// PDFs, or [`Error::Syntax`] on write or filesystem errors.
+    #[cfg(feature = "pdf")]
     pub fn save_pdf_to_path(
         &self,
         path: impl AsRef<Path>,
@@ -661,6 +726,7 @@ impl Document {
     /// # Errors
     ///
     /// Returns [`Error`] if either document is locked or the page cannot be read.
+    #[cfg(feature = "pdf")]
     pub fn page_change_since(
         &self,
         earlier: &Self,
@@ -692,7 +758,9 @@ impl Document {
         options: &PageOptions,
     ) -> Result<Arc<DisplayList>, Error> {
         let result = match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.display_list(index, options),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => return Err(Error::PasswordRequired),
             Backend::Other(doc) => doc.display_list(index, options),
         };
@@ -701,7 +769,9 @@ impl Document {
 
     pub(crate) fn links_for(&self, index: usize) -> Result<Vec<Link>, Error> {
         let result = match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.links(index),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => return Err(Error::PasswordRequired),
             Backend::Other(doc) => doc.links(index),
         };
@@ -726,7 +796,9 @@ impl PagedDocument for Document {
 
     fn page_count(&self, cancel: &CancelToken) -> Result<usize, PageError> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => PagedDocument::page_count(&pdf.doc, cancel),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => {
                 Err(PageError::Document(Box::new(SyntaxError::PasswordRequired)))
             }
@@ -736,7 +808,9 @@ impl PagedDocument for Document {
 
     fn page_size(&self, page: usize) -> Result<(f32, f32), PageError> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.page_size(page),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => {
                 Err(PageError::Document(Box::new(SyntaxError::PasswordRequired)))
             }
@@ -750,7 +824,9 @@ impl PagedDocument for Document {
         options: &PageOptions,
     ) -> Result<Arc<DisplayList>, PageError> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.display_list(page, options),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => {
                 Err(PageError::Document(Box::new(SyntaxError::PasswordRequired)))
             }
@@ -760,7 +836,9 @@ impl PagedDocument for Document {
 
     fn links(&self, page: usize) -> Result<Vec<Link>, PageError> {
         match &self.backend {
+            #[cfg(feature = "pdf")]
             Backend::Pdf(pdf) => pdf.doc.links(page),
+            #[cfg(feature = "pdf")]
             Backend::LockedPdf(_) => {
                 Err(PageError::Document(Box::new(SyntaxError::PasswordRequired)))
             }

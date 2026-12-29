@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::bytes::Endian;
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, checked_size,
+    SampleModel, checked_size, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -82,11 +82,23 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
         .frames
         .get(..=options.frame)
         .ok_or(CodecError::Corrupt("no such frame"))?;
+    let width = side(file.width)?;
+    let height = side(file.height)?;
+    let is_single_opaque = frames.last().is_some_and(|frame| file.is_opaque(frame));
+    validate_decode_dimensions(
+        width,
+        height,
+        if is_single_opaque { 1 } else { 4 },
+        8,
+        data.len(),
+        options.limit,
+        0,
+    )?;
     let mut error = None;
     if let Some(last) = frames.last().filter(|frame| file.is_opaque(frame)) {
         let mut image = ImageData::new(
-            side(file.width)?,
-            side(file.height)?,
+            width,
+            height,
             8,
             SampleModel::Indexed {
                 palette: Arc::from(last.palette),
@@ -105,8 +117,8 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     }
 
     let mut image = ImageData::new(
-        side(file.width)?,
-        side(file.height)?,
+        width,
+        height,
         8,
         SampleModel::Rgb,
         AlphaMode::Straight,

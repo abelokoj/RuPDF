@@ -83,3 +83,31 @@ pub(crate) fn decode_matrix_2d(
     }
     Ok(results)
 }
+
+/// Runs stacked 2D detectors (`PDF417` and `MicroPDF417`) whose horizontal scanlines depend on
+/// 180-degree / 90-degree orientation after deskewing.
+pub(crate) fn decode_stacked_2d(
+    matrix: &BitMatrix,
+    options: &DecodeOptions,
+) -> Result<Vec<DecodedBarcode>, BarcodeError> {
+    let mut results = Vec::new();
+    let push_capped = |out: &mut Vec<DecodedBarcode>, batch: Vec<DecodedBarcode>| {
+        for item in batch {
+            if out.len() >= options.max_results {
+                break;
+            }
+            out.push(item);
+        }
+    };
+
+    if options.allows(BarcodeFormat::Pdf417) {
+        push_capped(&mut results, pdf417::detect_and_decode(matrix, options)?);
+    }
+    if options.allows(BarcodeFormat::MicroPdf417) && results.len() < options.max_results {
+        push_capped(
+            &mut results,
+            micro_pdf417::detect_and_decode(matrix, options)?,
+        );
+    }
+    Ok(results)
+}

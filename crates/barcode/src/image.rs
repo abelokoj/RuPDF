@@ -481,6 +481,320 @@ impl BitMatrix {
         out
     }
 
+    /// Removes isolated 1-2 pixel dark speckles and fills 1-pixel light pinholes while
+    /// preserving `2x2` and larger barcode modules.
+    pub(crate) fn despeckle_isolated(&self) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w < 3 || h < 3 {
+            return self.clone();
+        }
+        let mut out = self.clone();
+        let src = &self.bits;
+        for y in 1..(h - 1) {
+            let prev_off = (y - 1) * w;
+            let row_off = y * w;
+            let next_off = (y + 1) * w;
+            for x in 1..(w - 1) {
+                let neighbors = src[prev_off + x - 1]
+                    + src[prev_off + x]
+                    + src[prev_off + x + 1]
+                    + src[row_off + x - 1]
+                    + src[row_off + x + 1]
+                    + src[next_off + x - 1]
+                    + src[next_off + x]
+                    + src[next_off + x + 1];
+                let center = src[row_off + x];
+                if center != 0 && neighbors <= 1 {
+                    out.bits[row_off + x] = 0;
+                } else if center == 0 && neighbors >= 7 {
+                    out.bits[row_off + x] = 1;
+                }
+            }
+        }
+        let clean_border = |x: usize, y: usize| -> u8 {
+            let center = src[y * w + x];
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut neighbors = 0_u8;
+            for ny in y0..=y1 {
+                let off = ny * w;
+                for nx in x0..=x1 {
+                    if nx != x || ny != y {
+                        neighbors += src[off + nx];
+                    }
+                }
+            }
+            if center != 0 && neighbors <= 1 {
+                0
+            } else {
+                center
+            }
+        };
+        for x in 0..w {
+            out.bits[x] = clean_border(x, 0);
+            out.bits[(h - 1) * w + x] = clean_border(x, h - 1);
+        }
+        for y in 1..(h - 1) {
+            out.bits[y * w] = clean_border(0, y);
+            out.bits[y * w + (w - 1)] = clean_border(w - 1, y);
+        }
+        out
+    }
+
+    /// Applies a 3x3 majority (median) filter, removing salt-and-pepper noise up to `2x2`
+    /// speckles and single-pixel bar-edge glitches while preserving bars and `>= 3x3` modules.
+    pub(crate) fn despeckle_median_3x3(&self) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w < 3 || h < 3 {
+            return self.clone();
+        }
+        let mut out = Self::new(self.width, self.height);
+        let src = &self.bits;
+        for y in 1..(h - 1) {
+            let prev_off = (y - 1) * w;
+            let row_off = y * w;
+            let next_off = (y + 1) * w;
+            for x in 1..(w - 1) {
+                let count = src[prev_off + x - 1]
+                    + src[prev_off + x]
+                    + src[prev_off + x + 1]
+                    + src[row_off + x - 1]
+                    + src[row_off + x]
+                    + src[row_off + x + 1]
+                    + src[next_off + x - 1]
+                    + src[next_off + x]
+                    + src[next_off + x + 1];
+                out.bits[row_off + x] = u8::from(count >= 5);
+            }
+        }
+        let border_pixel = |x: usize, y: usize| -> u8 {
+            let mut count = 0_u8;
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            for ny in y0..=y1 {
+                let off = ny * w;
+                for nx in x0..=x1 {
+                    count += src[off + nx];
+                }
+            }
+            u8::from(count >= 5)
+        };
+        for x in 0..w {
+            out.bits[x] = border_pixel(x, 0);
+            out.bits[(h - 1) * w + x] = border_pixel(x, h - 1);
+        }
+        for y in 1..(h - 1) {
+            out.bits[y * w] = border_pixel(0, y);
+            out.bits[y * w + (w - 1)] = border_pixel(w - 1, y);
+        }
+        out
+    }
+
+    /// Returns the tight bounding box `[x0, y0, x1, y1)` of all dark pixels expanded by `pad`
+    /// pixels on each side (clamped to matrix dimensions), or `None` if the matrix is blank.
+    pub(crate) fn tight_dark_bounds(&self, pad: u32) -> Option<(u32, u32, u32, u32)> {
+        let w = self.width as usize;
+        if w == 0 || self.height == 0 {
+            return None;
+        }
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0_u32;
+        let mut max_y = 0_u32;
+        for y in 0..self.height {
+            let row = &self.bits[(y as usize) * w..(y as usize + 1) * w];
+            if let Some(first) = row.iter().position(|&b| b != 0) {
+                let last = row.iter().rposition(|&b| b != 0).unwrap_or(first);
+                min_x = min_x.min(first as u32);
+                max_x = max_x.max(last as u32);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if min_x <= max_x && min_y <= max_y {
+            Some((
+                min_x.saturating_sub(pad),
+                min_y.saturating_sub(pad),
+                max_x.saturating_add(1).saturating_add(pad).min(self.width),
+                max_y.saturating_add(1).saturating_add(pad).min(self.height),
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Rotates the matrix clockwise by `degrees_cw` into a tight bounding box, returning the
+    /// rotated matrix together with a [`RotationMap`] that maps detected coordinates back.
+    ///
+    /// Returns `None` if the matrix is empty or the rotated output would exceed 4 megapixels.
+    pub(crate) fn rotated_angle(&self, degrees_cw: f64) -> Option<(Self, RotationMap)> {
+        const MAX_ROTATED_PIXELS: u64 = 4_000_000;
+
+        if self.width == 0 || self.height == 0 || !degrees_cw.is_finite() {
+            return None;
+        }
+        let rad = degrees_cw.to_radians();
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+        let sw_f = f64::from(self.width);
+        let sh_f = f64::from(self.height);
+        let dw_f = (sw_f * cos_a.abs() + sh_f * sin_a.abs()).ceil() + 4.0;
+        let dh_f = (sw_f * sin_a.abs() + sh_f * cos_a.abs()).ceil() + 4.0;
+        let dw = dw_f.max(1.0) as u32;
+        let dh = dh_f.max(1.0) as u32;
+        if u64::from(dw).saturating_mul(u64::from(dh)) > MAX_ROTATED_PIXELS {
+            return None;
+        }
+
+        let src_cx = sw_f * 0.5;
+        let src_cy = sh_f * 0.5;
+        let dst_cx = f64::from(dw) * 0.5;
+        let dst_cy = f64::from(dh) * 0.5;
+
+        let mut dst = Self::new(dw, dh);
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let dw_usize = dw as usize;
+        let src_bits = &self.bits;
+        for dy in 0..dh {
+            let ry = (f64::from(dy) + 0.5) - dst_cy;
+            let base_x = ry * sin_a + src_cx;
+            let base_y = ry * cos_a + src_cy;
+            let dst_row = (dy as usize) * dw_usize;
+            for dx in 0..dw {
+                let rx = (f64::from(dx) + 0.5) - dst_cx;
+                let sx = (rx * cos_a + base_x).floor() as i32;
+                let sy = (-rx * sin_a + base_y).floor() as i32;
+                if sx >= 0 && (sx as usize) < sw && sy >= 0 && (sy as usize) < sh {
+                    dst.bits[dst_row + (dx as usize)] =
+                        src_bits[(sy as usize) * sw + (sx as usize)];
+                }
+            }
+        }
+        let map = RotationMap {
+            src_cx,
+            src_cy,
+            dst_cx,
+            dst_cy,
+            cos_a,
+            sin_a,
+        };
+        Some((dst, map))
+    }
+
+    /// Estimates the dominant clockwise skew angle (in degrees, `[-44.0, +44.0]`) of a binary
+    /// barcode region via orthogonal Radon projection energy on subsampled edge pixels.
+    ///
+    /// Rotating the matrix by `-angle` degrees clockwise aligns the barcode's bars and grid
+    /// boundaries with the horizontal and vertical axes.
+    pub(crate) fn estimate_skew_angle(&self) -> Option<f64> {
+        const MAX_POINTS: usize = 2_048;
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w < 12 || h < 12 {
+            return None;
+        }
+        let src = &self.bits;
+        let mut edges: Vec<(f64, f64)> = Vec::new();
+        let row_step = (h / 256).max(1);
+        let col_step = (w / 256).max(1);
+        let mut y = 1_usize;
+        while y + 1 < h {
+            let prev_off = (y - 1) * w;
+            let row_off = y * w;
+            let next_off = (y + 1) * w;
+            let mut x = 1_usize;
+            while x + 1 < w {
+                if src[row_off + x] != 0
+                    && (src[row_off + x - 1] == 0
+                        || src[row_off + x + 1] == 0
+                        || src[prev_off + x] == 0
+                        || src[next_off + x] == 0)
+                {
+                    edges.push((x as f64, y as f64));
+                }
+                x += col_step;
+            }
+            y += row_step;
+        }
+        if edges.len() < 32 {
+            return None;
+        }
+
+        let cx = (w as f64) * 0.5;
+        let cy = (h as f64) * 0.5;
+        let stride = (edges.len() / MAX_POINTS).max(1);
+        let centered: Vec<(f64, f64)> = edges
+            .into_iter()
+            .step_by(stride)
+            .take(MAX_POINTS)
+            .map(|(x, y)| (x - cx, y - cy))
+            .collect();
+
+        let diag = (w as f64).hypot(h as f64);
+        let num_bins = (diag.ceil() as usize).clamp(32, 1_024);
+        let scale = ((num_bins as f64 - 2.0) / diag.max(1.0)).min(1.0);
+        let half_bins = (num_bins as f64) * 0.5;
+        let max_bin = (num_bins - 1) as isize;
+
+        let mut hist_u = vec![0_u32; num_bins];
+        let mut hist_v = vec![0_u32; num_bins];
+
+        let mut score_angle = |deg: f64| -> u64 {
+            let rad = deg.to_radians();
+            let cos_a = rad.cos();
+            let sin_a = rad.sin();
+            hist_u.fill(0);
+            hist_v.fill(0);
+            for &(dx, dy) in &centered {
+                let u = (dx * cos_a + dy * sin_a) * scale + half_bins;
+                let v = (-dx * sin_a + dy * cos_a) * scale + half_bins;
+                let bu = (u as isize).clamp(0, max_bin) as usize;
+                let bv = (v as isize).clamp(0, max_bin) as usize;
+                hist_u[bu] += 1;
+                hist_v[bv] += 1;
+            }
+            let eu: u64 = hist_u.iter().map(|&c| u64::from(c) * u64::from(c)).sum();
+            let ev: u64 = hist_v.iter().map(|&c| u64::from(c) * u64::from(c)).sum();
+            eu + ev
+        };
+
+        let mut best_deg = 0.0_f64;
+        let mut best_score = 0_u64;
+        for deg_i in (-44..=-22)
+            .step_by(2)
+            .chain(-20..=20)
+            .chain((22..=44).step_by(2))
+        {
+            let deg = f64::from(deg_i);
+            let score = score_angle(deg);
+            if score > best_score {
+                best_score = score;
+                best_deg = deg;
+            }
+        }
+        let coarse_best = best_deg;
+        for step_i in -6..=6_i32 {
+            let deg = coarse_best + f64::from(step_i) * 0.25;
+            if !(-45.0..=45.0).contains(&deg) {
+                continue;
+            }
+            let score = score_angle(deg);
+            if score > best_score {
+                best_score = score;
+                best_deg = deg;
+            }
+        }
+        Some(best_deg)
+    }
+
     /// Samples a `cols × rows` grid through projective [`PerspectiveTransform`].
     pub(crate) fn sample_grid(
         &self,
@@ -619,6 +933,41 @@ impl BitMatrix {
         });
         regions.truncate(48);
         Ok(regions)
+    }
+}
+
+/// Inverse affine mapping from pixels in an arbitrarily rotated [`BitMatrix`] back into the
+/// unrotated source [`BitMatrix`]'s coordinate space.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RotationMap {
+    src_cx: f64,
+    src_cy: f64,
+    dst_cx: f64,
+    dst_cy: f64,
+    cos_a: f64,
+    sin_a: f64,
+}
+
+impl RotationMap {
+    /// Maps a point in the rotated matrix back into unrotated source pixel coordinates.
+    #[inline]
+    pub(crate) fn unmap_point(&self, pt: Point) -> Point {
+        let rx = f64::from(pt.x) - self.dst_cx;
+        let ry = f64::from(pt.y) - self.dst_cy;
+        let sx = rx * self.cos_a + ry * self.sin_a + self.src_cx;
+        let sy = -rx * self.sin_a + ry * self.cos_a + self.src_cy;
+        Point::new(sx as f32, sy as f32)
+    }
+
+    /// Maps a [`Quad`] detected in the rotated matrix back into source pixel coordinates.
+    #[inline]
+    pub(crate) fn unmap_quad(&self, quad: Quad) -> Quad {
+        Quad {
+            ul: self.unmap_point(quad.ul),
+            ur: self.unmap_point(quad.ur),
+            ll: self.unmap_point(quad.ll),
+            lr: self.unmap_point(quad.lr),
+        }
     }
 }
 
@@ -1345,5 +1694,84 @@ mod tests {
         let found = decode_image(&indexed, &dec_opts).expect("decode 1-bit indexed");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].text, "PALETTE-1BIT-ISO");
+    }
+
+    #[test]
+    fn arbitrary_angle_rotation_unmaps_points_and_estimates_skew() {
+        // Draw a 40x16 vertical-striped pattern inside a 100x100 matrix, rotate by +5 deg,
+        // verify skew estimator recovers ~+5 deg and RotationMap inverts points cleanly.
+        let mut base = BitMatrix::new(100, 100);
+        for x in (20..80).step_by(4) {
+            for y in 30..70 {
+                base.set(x, y, true);
+                base.set(x + 1, y, true);
+            }
+        }
+        let (tilted, _) = base.rotated_angle(5.0).expect("rotate +5 deg");
+        let est = tilted.estimate_skew_angle().expect("estimate skew");
+        assert!(
+            (est - 5.0).abs() <= 0.75,
+            "expected skew near +5.0 deg, got {est}"
+        );
+
+        // Verify RotationMap::unmap_point maps a rotated pixel center back near the original pixel.
+        let mut marker = BitMatrix::new(40, 30);
+        marker.set(12, 8, true);
+        for deg in [-12.0_f64, -5.0, 5.0, 12.0] {
+            let (rot, map) = marker.rotated_angle(deg).expect("rotate marker");
+            let mut sum_x = 0.0_f32;
+            let mut sum_y = 0.0_f32;
+            let mut cnt = 0.0_f32;
+            for y in 0..rot.height {
+                for x in 0..rot.width {
+                    if rot.get(x, y) {
+                        sum_x += x as f32 + 0.5;
+                        sum_y += y as f32 + 0.5;
+                        cnt += 1.0;
+                    }
+                }
+            }
+            assert!(cnt >= 1.0, "marker lost at {deg} deg");
+            let back = map.unmap_point(Point::new(sum_x / cnt, sum_y / cnt));
+            assert!(
+                (back.x - 12.5).abs() <= 1.0 && (back.y - 8.5).abs() <= 1.0,
+                "deg {deg}: unmapped to {back:?}, expected ~(12.5, 8.5)"
+            );
+        }
+    }
+
+    #[test]
+    fn despeckle_removes_isolated_dots_and_preserves_modules() {
+        let mut m = BitMatrix::new(20, 20);
+        // 3x3 valid dark module at (10..13, 10..13) with a 1-px pinhole at center (11, 11).
+        for y in 10..13 {
+            for x in 10..13 {
+                m.set(x, y, true);
+            }
+        }
+        m.set(11, 11, false);
+        // Isolated 1-px dark noise dot at (3, 3) and 2x2 noise dot at (3..5, 14..16).
+        m.set(3, 3, true);
+        for y in 14..16 {
+            for x in 3..5 {
+                m.set(x, y, true);
+            }
+        }
+
+        let iso = m.despeckle_isolated();
+        assert!(!iso.get(3, 3), "1-px noise dot must be removed by isolated");
+        assert!(iso.get(11, 11), "1-px pinhole must be filled by isolated");
+        assert!(iso.get(3, 14), "2x2 block must be preserved by isolated");
+
+        let med = m.despeckle_median_3x3();
+        assert!(
+            !med.get(3, 3),
+            "1-px noise dot must be removed by 3x3 median"
+        );
+        assert!(
+            !med.get(3, 14),
+            "2x2 noise dot must be removed by 3x3 median"
+        );
+        assert!(med.get(11, 11), "3x3 module center must survive 3x3 median");
     }
 }

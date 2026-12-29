@@ -1,7 +1,8 @@
-//! Formats whose pages are already laid out: XPS, SVG, comics, and image files.
+//! Formats whose pages are already laid out: XPS, SVG, EPS, comics, and image files.
 
 pub mod comics;
 pub mod djvu;
+pub mod eps;
 pub(crate) mod geometry;
 pub(crate) mod gradient;
 pub mod images;

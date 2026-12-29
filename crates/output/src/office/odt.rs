@@ -170,7 +170,8 @@ impl OdtWriter {
         blocks: &[Block],
         links: &[Link],
         in_table: bool,
-    ) -> Result<(), OutputError> {
+    ) -> Result<bool, OutputError> {
+        let mut wrote_any = false;
         let bounds = page.bounds();
         let mut open_list: Option<&'static str> = None;
 
@@ -220,6 +221,7 @@ impl OdtWriter {
                     );
                     self.write_runs(&runs);
                     self.body.push_str("</text:p></text:list-item>\n");
+                    wrote_any = true;
                 }
                 (BlockContent::Text(text), None) => {
                     if self.mode == LayoutMode::Frames && !in_table {
@@ -227,15 +229,20 @@ impl OdtWriter {
                     } else {
                         self.write_flow_text(page, text, links);
                     }
+                    wrote_any = true;
                 }
                 (BlockContent::Image(image), None) => {
                     self.write_image(image, bounds, in_table)?;
+                    wrote_any = true;
                 }
                 (BlockContent::Grid(table), None) => {
                     self.write_table(page, table, links)?;
+                    wrote_any = true;
                 }
                 (BlockContent::Structure(structure), None) => {
-                    self.write_blocks(page, &structure.children, links, in_table)?;
+                    if self.write_blocks(page, &structure.children, links, in_table)? {
+                        wrote_any = true;
+                    }
                 }
                 _ => {}
             }
@@ -243,7 +250,7 @@ impl OdtWriter {
         if open_list.is_some() {
             self.body.push_str("</text:list>\n");
         }
-        Ok(())
+        Ok(wrote_any)
     }
 
     fn write_flow_text(&mut self, page: &TextPage, block: &TextBlock, links: &[Link]) {
@@ -287,6 +294,18 @@ impl OdtWriter {
                 );
                 self.write_runs(&runs);
                 self.body.push_str("</text:h>\n");
+            }
+            TextRole::Caption => {
+                let style = self.para_style("Caption", rtl);
+                let _ = write!(self.body, "<text:p text:style-name=\"{style}\">");
+                self.write_runs(&runs);
+                self.body.push_str("</text:p>\n");
+            }
+            TextRole::Footnote => {
+                let style = self.para_style("Footnote", rtl);
+                let _ = write!(self.body, "<text:p text:style-name=\"{style}\">");
+                self.write_runs(&runs);
+                self.body.push_str("</text:p>\n");
             }
             _ => {
                 let style = self.para_style("Text_20_body", rtl);
@@ -405,6 +424,13 @@ impl OdtWriter {
                 escape_attribute(&stored.zip_path),
             );
         } else {
+            let max_w = (page_bounds.width() - 72.0).max(72.0);
+            let (draw_w, draw_h) = if !in_table && stored.width_pt > max_w {
+                let scale = max_w / stored.width_pt;
+                (max_w, (stored.height_pt * scale).max(1.0))
+            } else {
+                (stored.width_pt, stored.height_pt)
+            };
             let p_style = self.para_style("Text_20_body", false);
             let _ = writeln!(
                 self.body,
@@ -413,8 +439,8 @@ impl OdtWriter {
                  text:anchor-type=\"as-char\" svg:width=\"{}pt\" svg:height=\"{}pt\">\
                  <draw:image xlink:href=\"{}\" xlink:type=\"simple\" xlink:show=\"embed\" \
                  xlink:actuate=\"onLoad\"/>{desc}</draw:frame></text:p>",
-                num(stored.width_pt),
-                num(stored.height_pt),
+                num(draw_w),
+                num(draw_h),
                 escape_attribute(&stored.zip_path),
             );
         }
@@ -474,6 +500,11 @@ impl OdtWriter {
 
         let header_rows = (table.header_rows as usize).min(rows);
         for (r, row_slots) in grid.iter().enumerate() {
+            let cell_style = if r < header_rows {
+                "CellHeader"
+            } else {
+                "Cell1"
+            };
             if r == 0 && header_rows > 0 {
                 self.body.push_str("<table:table-header-rows>\n");
             }
@@ -482,15 +513,19 @@ impl OdtWriter {
                 match slot {
                     Slot::Covered => self.body.push_str("<table:covered-table-cell/>"),
                     Slot::Empty => {
-                        self.body
-                            .push_str("<table:table-cell table:style-name=\"Cell1\"><text:p/></table:table-cell>");
+                        let _ = write!(
+                            self.body,
+                            "<table:table-cell table:style-name=\"{cell_style}\"><text:p/></table:table-cell>"
+                        );
                     }
                     Slot::Origin(idx) => {
                         let cell = &table.cells[idx];
                         let cs = (cell.column_span as usize).max(1);
                         let rs = (cell.row_span as usize).max(1);
-                        self.body
-                            .push_str("<table:table-cell table:style-name=\"Cell1\"");
+                        let _ = write!(
+                            self.body,
+                            "<table:table-cell table:style-name=\"{cell_style}\""
+                        );
                         if cs > 1 {
                             let _ = write!(self.body, " table:number-columns-spanned=\"{cs}\"");
                         }
@@ -498,10 +533,9 @@ impl OdtWriter {
                             let _ = write!(self.body, " table:number-rows-spanned=\"{rs}\"");
                         }
                         self.body.push('>');
-                        if cell.blocks.is_empty() {
+                        let wrote = self.write_blocks(page, &cell.blocks, links, true)?;
+                        if !wrote {
                             self.body.push_str("<text:p/>");
-                        } else {
-                            self.write_blocks(page, &cell.blocks, links, true)?;
                         }
                         self.body.push_str("</table:table-cell>");
                     }
@@ -538,6 +572,10 @@ impl OdtWriter {
              </style:style>\n\
              <style:style style:name=\"Cell1\" style:family=\"table-cell\">\
                <style:table-cell-properties fo:border=\"0.5pt solid #bfbfbf\" fo:padding=\"3pt\"/>\
+             </style:style>\n\
+             <style:style style:name=\"CellHeader\" style:family=\"table-cell\">\
+               <style:table-cell-properties fo:border=\"0.5pt solid #bfbfbf\" fo:padding=\"3pt\" fo:background-color=\"#e8eef5\"/>\
+               <style:text-properties fo:font-weight=\"bold\"/>\
              </style:style>\n",
         );
         for (name, width) in &self.col_style_defs {
@@ -638,6 +676,12 @@ impl OdtWriter {
              </style:style>\n\
              <style:style style:name=\"Preformatted_20_Text\" style:family=\"paragraph\">\
                <style:text-properties fo:font-family=\"Liberation Mono\" fo:font-size=\"10pt\"/>\
+             </style:style>\n\
+             <style:style style:name=\"Caption\" style:family=\"paragraph\">\
+               <style:text-properties fo:font-style=\"italic\" fo:font-size=\"9pt\"/>\
+             </style:style>\n\
+             <style:style style:name=\"Footnote\" style:family=\"paragraph\">\
+               <style:text-properties fo:font-size=\"9pt\"/>\
              </style:style>\n",
         );
         for (level, size) in [(1, 20), (2, 16), (3, 14), (4, 12), (5, 11), (6, 10)] {
@@ -770,7 +814,7 @@ impl PageWriter for OdtWriter {
             "<text:p text:style-name=\"{p_style}\"><text:bookmark text:name=\"page_{}\"/></text:p>",
             self.page_count
         );
-        self.write_blocks(&extracted, extracted.blocks(), &extras.links, false)?;
+        let _ = self.write_blocks(&extracted, extracted.blocks(), &extras.links, false)?;
         if self.body.len() > self.context.limits.max_decoded_stream {
             return Err(OutputError::LimitExceeded("ODT content in memory"));
         }

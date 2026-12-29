@@ -1,0 +1,34 @@
+# Flatpak manifest template for RuPDF Viewer (Linux)
+# Build locally with: flatpak-builder --force-clean build-dir packaging/linux/flatpak/org.rupdf.Viewer.yml
+id: org.rupdf.Viewer
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: rupdf-viewer
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=xdg-documents:ro
+  - --filesystem=home:ro
+  - --talk-name=org.freedesktop.portal.Desktop
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/rupdf-viewer/cargo
+    CARGO_PROFILE_RELEASE_PANIC: abort
+modules:
+  - name: rupdf-viewer
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p rupdf-viewer
+      - install -Dm755 target/release/rupdf-viewer /app/bin/rupdf-viewer
+      - install -Dm644 packaging/linux/rupdf-viewer.desktop /app/share/applications/org.rupdf.Viewer.desktop
+      - install -Dm644 LICENSE /app/share/licenses/org.rupdf.Viewer/LICENSE
+    sources:
+      - type: git
+        url: https://github.com/abelokoj/RuPDF.git
+        tag: v0.1.0-beta.1

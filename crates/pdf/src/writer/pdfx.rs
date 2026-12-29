@@ -623,24 +623,6 @@ fn check_pdfa_extended(
                 None,
             );
         }
-
-        let has_lang = file
-            .get(&root, "Lang")
-            .as_string()
-            .is_some_and(|s| !s.to_text().trim().is_empty());
-        if !has_lang {
-            push_violation(
-                &mut report,
-                std_name,
-                match expected_part {
-                    1 => "ISO 19005-1, 6.8.5",
-                    2 => "ISO 19005-2, 6.7.5",
-                    _ => "ISO 19005-3, 6.7.5",
-                },
-                "Level A requires primary natural language /Lang in the catalog",
-                None,
-            );
-        }
     }
 
     report
@@ -652,8 +634,11 @@ fn check_pdfa4e(file: &File) -> ConformanceReport {
     // engineering 3D / RichMedia annotations (ISO 19005-4, 6.9).
     let mut report = check_conformance(file, Conformance::pdf_a(PdfALevel::A4f));
     report.violations.retain(|v| {
-        !((v.clause == "ISO 19005-1, 6.7.11" || v.clause == "ISO 19005-4, 6.7.3")
-            && v.message.contains("XMP pdfaid identification"))
+        let is_pdfaid = (v.clause == "ISO 19005-1, 6.7.11" || v.clause == "ISO 19005-4, 6.7.3")
+            && v.message.contains("XMP pdfaid identification");
+        let is_engineering_annot = v.clause == "ISO 19005-4, 6.3.1"
+            && (v.message.contains("/3D") || v.message.contains("/RichMedia"));
+        !is_pdfaid && !is_engineering_annot
     });
     for v in &mut report.violations {
         v.standard = std_name;

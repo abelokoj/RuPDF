@@ -1,0 +1,173 @@
+# PDF Standards, Signing, Encryption & Redaction
+
+RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32000-1 (PDF 1.7)** and **ISO 32000-2 (PDF 2.0)** covering versions **PDF 1.0 through 2.0**, archival and accessibility standards, prepress output, cryptographic signing, encryption, electronic invoicing, and permanent content-stream redaction.
+
+---
+
+## PDF/A & PDF/UA Validation and Conversion
+
+RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and accessible **PDF/UA** (ISO 14289) profiles, plus **WTPDF** and custom declarative JSON compliance policies.
+
+!!! note "Built-In Validator Scope"
+    RuPDF's built-in validator checks structural syntax plus core PDF/A and PDF/UA rules (XMP metadata schema/property alignment, `pdfaid` part/conformance, `Interpolate` flags, annotation `/F` print flags and `/AP` appearance streams, `/CIDSet` completeness, graphics-state `/TR`/`/TR2` transfer functions, transparency rules, and LZW-to-Flate re-encoding during conversion). When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
+
+### Supported Profiles
+
+| Standard | Validation Levels | Conversion (`rupdf pdfa`) / Writer (`PdfWriter`) |
+|---|---|---|
+| **PDF/A** | `1b`, `2b`, `2u`, `3b`, `4`, `4f` (`--pdfa`), plus extended `1a`, `2a`, `3a`, `3u`, `4e`, `4f` (`--level`) | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `3u`, `3a`, `4`, `4e`, `4f` |
+| **PDF/UA** | `1`, `2` (`--pdfua`) | `PdfWriter` with `PdfUaLevel::Ua1` / `Ua2`, plus `rupdf tag --auto` auto-tagging |
+| **WTPDF** | `wtpdf`, `wtpdf-reuse` (`--level`) | Structural tag tree & metadata remediation |
+| **Custom Policy** | `--policy <rules.json>` (`check_policy`) | Declarative organizational checks |
+
+### CLI Usage
+
+```bash
+# Structural + PDF/A-2b + PDF/UA-1 validation (exits 0 if valid, 3 on violations)
+rupdf validate --pdfa 2b --pdfua 1 --json report.pdf
+
+# Synchronize /Info and XMP metadata streams
+rupdf validate --fix-metadata -o synced.pdf report.pdf
+
+# Convert an existing PDF to PDF/A-2b with custom ICC profile and report
+rupdf pdfa --level 2b --title "Annual Report" --lang en-US -o archive.pdf report.pdf
+
+# Auto-tag an untagged PDF and edit structure /Alt attributes
+rupdf tag --auto --lang en-US -o tagged.pdf untagged.pdf
+rupdf tag --dump tagged.pdf
+```
+
+### Rust API
+
+```rust
+use rupdf::{Conformance, Document, PdfALevel, PdfUaLevel, validate_pdf_detailed};
+
+let doc = Document::open("archive.pdf")?;
+let target = Conformance {
+    pdf_a: Some(PdfALevel::A2b),
+    pdf_ua: Some(PdfUaLevel::Ua1),
+};
+let report = validate_pdf_detailed(&doc, target)?;
+if !report.is_valid() {
+    for v in &report.conformance.violations {
+        eprintln!("[{} {}] {}", v.standard, v.clause, v.message);
+    }
+}
+```
+
+---
+
+## PDF/X Prepress Output
+
+Prepare and validate **PDF/X-1a**, **PDF/X-3**, and **PDF/X-4** files with `/OutputIntents` (`GTS_PDFX`), custom CMYK ICC profiles, `/Trapped` flags, and per-page ink-coverage analysis (`rupdf info --ink`):
+
+```bash
+# Prepare a PDF/X-4 prepress file with a custom CMYK profile
+rupdf pdfx --level 4 --icc FOGRA39.icc --condition "FOGRA39" --trapped false \
+  -o press.pdf layout.pdf
+
+# Inspect per-page CMYK ink coverage and peak Total Area Coverage (TAC)
+rupdf info --ink --ink-dpi 150 --json press.pdf
+
+# Validate against PDF/X-4
+rupdf validate --level pdfx-4 press.pdf
+```
+
+---
+
+## Digital Signatures (PAdES / PKCS#7, Ed25519 & LTV)
+
+RuPDF implements pure-Rust cryptographic signing and verification (ISO 32000-2 §12.8 and ETSI EN 319 142-1):
+
+- **Secure defaults:** New signatures default to **SHA-256** (`PAdES B-B`). Legacy SHA-1 signatures are verified with a warning and **refused** for creating new signatures.
+- **Profiles (`--level`):** `cms`, `b-b` (default), `b-t` (RFC 3161 timestamp), `b-lt` (`/DSS` validation data), and `b-lta` (long-term archival document timestamp).
+- **Algorithms & Signers:** PKCS#12 (`.pfx`/`.p12`) RSA/ECDSA, PureEdDSA **Ed25519** (`--ed25519`), or pluggable external HSM/KMS signing helpers (`--external-signer`).
+- **Verification & Trust Anchors:** Verify byte-range coverage, certificate chains against PEM roots (`--ca`) or EU Trusted Lists / LOTL XML (`--lotl`), offline CRL/OCSP files (`--crl`, `--ocsp-response`), or opt-in live AIA/OCSP/CRL fetches (`--aia`, `--revocation`).
+- **DocMDP & ISO/TS 32004 `/MAC`:** Apply DocMDP certification levels (`--certify 1|2|3`) and embed/verify ISO/TS 32004 integrity MAC codes (`--mac-embed`, `--mac-verify`).
+
+```bash
+# Sign with a PKCS#12 certificate as PAdES B-T with a live TSA and visible widget
+rupdf sign -s signer.pfx -P "cert-pass" \
+  --level b-t --tsa https://tsa.example.org \
+  --field "ApprovalSig" --reason "Approved" --location "Berlin" \
+  --visible "1:36,36,220,90" \
+  -o signed.pdf contract.pdf
+
+# Verify signatures against trusted CA roots (exits 0 valid, 3 invalid)
+rupdf sign -v --ca roots.pem --json signed.pdf
+```
+
+---
+
+## Encryption & Permissions
+
+RuPDF reads and writes all standard PDF encryption revisions plus modern PDF 2.0 extensions:
+
+| Method (`-E`) | Specification | Notes |
+|---|---|---|
+| `rc4-40` | PDF 1.1 (R2) | Legacy compatibility only |
+| `rc4-128` | PDF 1.4 (R3) | Legacy 128-bit RC4 |
+| `aes-128` | PDF 1.6 (R4) | 128-bit AES-CBC |
+| `aes-256` | PDF 2.0 (R6) | **Recommended** password encryption (ISO 32000-2 §7.6.4); automatic default when `-U` or `-O` is supplied without `-E` |
+| `aes-256-gcm` | ISO/TS 32003 | Authenticated AES-256-GCM encryption *(experimental PDF 2.0 extension — see interoperability note below)* |
+| `--pubsec-cert` / `--pubsec-key` | ISO 32000-2 `/PubSec` | X.509 public-key certificate encryption & RSA recipient decryption |
+| `--protect-password` (`attach`) | `/EFF` (`/AuthEvent /EFOpen`) | Encrypt individual embedded attachments with AES-256-CBC |
+
+!!! warning "`aes-256-gcm` Interoperability Caveat"
+    `aes-256-gcm` (ISO/TS 32003) is a newer PDF 2.0 extension that many established third-party PDF engines (including `qpdf`, PDFium, and MuPDF) cannot open yet. Use **`-E aes-256`** (or pass `-U`/`-O` without `-E`, which defaults safely to `aes-256`) whenever files must open across arbitrary viewers.
+
+```bash
+# Encrypt with AES-256 (R6), separate user/owner passwords, and print-only permissions
+rupdf clean -E aes-256 -U "reader123" -O "owner456" -P print \
+  contract.pdf protected.pdf
+
+# Passing -U/-O without -E automatically defaults to aes-256 (never silently writes an open file)
+rupdf clean -U "reader123" contract.pdf protected-default.pdf
+
+# Decrypt a PDF (requires password via -p)
+rupdf clean -D -p "owner456" protected.pdf decrypted.pdf
+```
+
+---
+
+## True Content-Stream Redaction
+
+Drawing a black rectangle over sensitive text in a PDF does **not** remove the underlying characters — anyone can still copy or extract them. RuPDF's **`redact`** engine performs **true redaction** (`rupdf_pdf::protect::redact`):
+
+- Parses and rewrites page content streams, splitting text runs (`Tj`/`TJ`) and removing glyph operators that intersect redaction areas.
+- Scrubs intersecting pixels inside raster images (blackening redacted regions in the decoded image data rather than merely overlaying vector shapes) and removes intersecting vector paths and annotations.
+- Normalizes straight/curly apostrophes &amp; quotes (`'`/`’`/`‘`, `"`/`“`/`”`) and dash variants (`-`/`–`/`—`/`‐`) so searching `O'Neil` matches `O’Neil`.
+- Inspects and warns loudly about embedded attachments (`uninspected_attachments` in stderr and JSON), provides **`--scrub-attachments`** to strip embedded files during redaction, and returns exit code **`3`** if `0` matches are found (unless `--allow-empty` is passed) or if uninspected attachments remain.
+- Supports dry-run previews (`--preview`), literal text (`--text`), regular expressions (`--regex`), built-in **PII detectors** (`--pii email,card,ssn,phone,iban,ipv4,all`), explicit page coordinates (`--rect`), optional overlay text (`--overlay`), and post-redaction verification (`verify_text_absent`).
+
+```bash
+# 1. Preview all matched PII regions without modifying the file
+rupdf redact --pii email,ssn,card --preview --json statement.pdf
+
+# 2. Permanently scrub matches, a custom phrase, and embedded attachments
+rupdf redact --pii all --text "Project Falcon" --scrub-attachments \
+  --overlay "[REDACTED]" -o statement-redacted.pdf statement.pdf
+```
+
+---
+
+## Electronic Invoices (Factur-X / ZUGFeRD) & PDF Portfolios
+
+Embed and inspect structured XML invoices compliant with **Factur-X**, **ZUGFeRD 1/2**, **XRechnung**, and **Order-X** (automatically wiring `/Names /EmbeddedFiles`, catalog `/AF` with `/AFRelationship`, and XMP metadata), and manage PDF Portfolios (`/Collection`):
+
+```bash
+# Embed a Factur-X EN 16931 invoice XML
+rupdf attach --embed-invoice factur-x.xml \
+  --invoice-standard factur-x --invoice-profile en16931 \
+  -o invoice-fx.pdf invoice.pdf
+
+# Inspect the embedded invoice metadata
+rupdf info -Z --json invoice-fx.pdf
+
+# Attach arbitrary supporting data as a catalog /AF Data entry
+rupdf attach -a ledger.csv --mime text/csv --af Data --desc "Line items" \
+  -o bundle.pdf invoice-fx.pdf
+
+# Configure PDF Portfolio view layout
+rupdf attach --portfolio details -o portfolio.pdf bundle.pdf
+```

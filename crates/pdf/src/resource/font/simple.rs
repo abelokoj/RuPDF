@@ -15,7 +15,7 @@ use super::super::loader::Scope;
 use super::program::{Descriptor, Program};
 use super::{
     CharCode, FontKind, PdfFont, Type3Font, base_font, best_text, detect_legacy_cjk_simple_font,
-    fit, is_readable, raw_base_font, to_unicode,
+    fit, is_readable, normalize_readable_text, raw_base_font, to_unicode,
 };
 use crate::content::{Operation, OperationParser};
 use crate::syntax::{Dict, Object, Stream};
@@ -143,7 +143,7 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             .and_then(|cmap| cmap.unicode(code.into()));
         let found = finder.glyph(code, glyph_name, stated.as_deref());
         let text = match stated {
-            Some(text) if is_readable(&text) => text.as_str().into(),
+            Some(text) if is_readable(&text) => normalize_readable_text(&text),
             mut stated => match encoding.unicode(code) {
                 Some(enc_text) if is_readable(&enc_text) => enc_text.as_str().into(),
                 mut from_encoding => {
@@ -286,7 +286,7 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             .as_ref()
             .and_then(|cmap| cmap.unicode(code.into()));
         let text = match stated {
-            Some(text) if is_readable(&text) => text.as_str().into(),
+            Some(text) if is_readable(&text) => normalize_readable_text(&text),
             stated => {
                 let resolved = best_text([
                     stated,
@@ -1020,5 +1020,30 @@ mod tests {
         ));
         let font = loader.font(&font).expect("TrueType font");
         assert_eq!(text(&font, &[0x01]), "\u{FEFF}");
+    }
+
+    #[test]
+    fn apple_to_unicode_whitespace_codes_decode_as_spaces_instead_of_raw_symbols() {
+        // Reproduces Apple Quartz PDFContext subset fonts whose /ToUnicode maps raw symbol codes
+        // ('%', '$', '&', '*') to TAB (0009), LF (000A), CR (000D), and NBSP (00A0).
+        let program = truetype(8, &[(3, 1, &[(0x0020, 1), (0x0057, 2), (0x0042, 3)])]);
+        let cmap = b"1 begincodespacerange <00> <ff> endcodespacerange \
+                     6 beginbfchar \
+                     <25> <0009> \
+                     <24> <000A> \
+                     <26> <000D> \
+                     <2A> <00A0> \
+                     <57> <0057> \
+                     <42> <0042> \
+                     endbfchar";
+        let file = Object::Stream(stream("<< >>", &program));
+        let cmap = Object::Stream(stream("<< >>", cmap));
+        let (loader, [file, cmap]) = loader_with([file, cmap]);
+        let font = object(&format!(
+            "<< /Subtype /TrueType /ToUnicode {cmap} \
+             /FontDescriptor << /Flags 32 /FontFile2 {file} >> >>"
+        ));
+        let font = loader.font(&font).expect("TrueType font");
+        assert_eq!(text(&font, b"W%B$W&B*W"), "W B W B W");
     }
 }

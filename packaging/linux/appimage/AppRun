@@ -1,0 +1,20 @@
+#!/usr/bin/env sh
+# AppImage entry point for RuPDF Viewer (and optional multicall CLI invocation).
+set -eu
+
+SELF="$(readlink -f "$0")"
+APPDIR="${APPDIR:-$(dirname "$SELF")}"
+
+export PATH="${APPDIR}/usr/bin:${PATH:-/usr/bin:/bin}"
+export XDG_DATA_DIRS="${APPDIR}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+INVOKED_NAME="$(basename "${ARGV0:-$0}")"
+case "${INVOKED_NAME}" in
+  rupdf | rupdf-raster | rupdf-mcp)
+    if [ -x "${APPDIR}/usr/bin/${INVOKED_NAME}" ]; then
+      exec "${APPDIR}/usr/bin/${INVOKED_NAME}" "$@"
+    fi
+    ;;
+esac
+
+exec "${APPDIR}/usr/bin/rupdf-viewer" "$@"

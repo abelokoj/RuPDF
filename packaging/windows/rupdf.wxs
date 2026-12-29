@@ -28,14 +28,11 @@
                          Action="set"
                          System="yes" />
           </Component>
-          <Component Id="RuPdfRaster" Guid="*">
-            <File Id="RuPdfRasterExe" Source="$(var.BinDir)\rupdf-raster.exe" KeyPath="yes" />
+          <Component Id="RuPdfRasterShim" Guid="*">
+            <File Id="RuPdfRasterCmd" Source="$(var.BinDir)\rupdf-raster.cmd" KeyPath="yes" />
           </Component>
           <Component Id="RuPdfMcp" Guid="*">
             <File Id="RuPdfMcpExe" Source="$(var.BinDir)\rupdf-mcp.exe" KeyPath="yes" />
-          </Component>
-          <Component Id="RuPdfViewer" Guid="*">
-            <File Id="RuPdfViewerExe" Source="$(var.BinDir)\rupdf-viewer.exe" KeyPath="yes" />
           </Component>
           <Component Id="RuPdfLicense" Guid="*">
             <File Id="LicenseFile" Source="$(var.LicenseFile)" Name="LICENSE" KeyPath="yes" />
@@ -44,34 +41,11 @@
       </Directory>
     </StandardDirectory>
 
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="ApplicationProgramsFolder" Name="RuPDF">
-        <Component Id="RuPdfViewerShortcut" Guid="{B7E3C2D0-8A41-4C6F-9D2B-5E1F8A3C6B42}">
-          <Shortcut Id="ApplicationStartMenuShortcut"
-                    Name="RuPDF Viewer"
-                    Description="View and inspect PDF, EPUB, XPS, CBZ, SVG, and Office documents"
-                    Target="[#RuPdfViewerExe]"
-                    WorkingDirectory="BINDIR" />
-          <RemoveFolder Id="RemoveApplicationProgramsFolder"
-                        Directory="ApplicationProgramsFolder"
-                        On="uninstall" />
-          <RegistryValue Root="HKCU"
-                         Key="Software\RuPDF"
-                         Name="StartMenuShortcut"
-                         Type="integer"
-                         Value="1"
-                         KeyPath="yes" />
-        </Component>
-      </Directory>
-    </StandardDirectory>
-
-    <Feature Id="ProductFeature" Title="RuPDF" Level="1">
+    <Feature Id="ProductFeature" Title="RuPDF CLI" Level="1">
       <ComponentRef Id="RuPdfCli" />
-      <ComponentRef Id="RuPdfRaster" />
+      <ComponentRef Id="RuPdfRasterShim" />
       <ComponentRef Id="RuPdfMcp" />
-      <ComponentRef Id="RuPdfViewer" />
       <ComponentRef Id="RuPdfLicense" />
-      <ComponentRef Id="RuPdfViewerShortcut" />
     </Feature>
   </Package>
 </Wix>

@@ -139,7 +139,15 @@ fn build(scope: &Scope<'_>, stream: &Stream, resources: &Dict) -> Result<Image, 
                 });
             }
             (_, Object::Stream(stencil)) => {
-                mask = read_mask(scope, &stencil, Role::Stencil).map(|mask| (mask, None));
+                // Only invert explicit `/Mask` streams when `/ImageMask true` is declared; a
+                // 1-bit or gray `/Mask` stream lacking `/ImageMask true` (as in pdf.js issue 6621)
+                // uses standard non-inverted sample polarity (1 = opaque, 0 = transparent).
+                let mask_role = if scope.flag(&stencil.dict, "ImageMask") == Some(true) {
+                    Role::Stencil
+                } else {
+                    Role::SoftMask
+                };
+                mask = read_mask(scope, &stencil, mask_role).map(|mask| (mask, None));
             }
             (_, Object::Array(key)) => {
                 let key = scope.numbers_of(&key);
@@ -1363,6 +1371,37 @@ mod tests {
         );
         let mask = explicit.soft_mask().expect("a mask");
         assert_eq!(eight(&decode(mask, FULL)), [255, 0]);
+
+        // A 1-bit `/Mask` stream without `/ImageMask true` (issue6621 pattern) must be accepted
+        // with standard non-inverted polarity (sample 1 = opaque 255, sample 0 = transparent 0).
+        let unflagged = with(
+            "Mask",
+            stream(
+                "<< /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1 >>",
+                &[0b0100_0000],
+            ),
+        );
+        let mask = unflagged
+            .soft_mask()
+            .expect("1-bit /Mask without /ImageMask true");
+        assert_eq!(eight(&decode(mask, FULL)), [0, 255]);
+
+        // A 1-bit `/Mask` stream without `/ImageMask true` or `/ColorSpace` also decodes cleanly.
+        let unflagged_no_cs = with(
+            "Mask",
+            stream(
+                "<< /Width 2 /Height 1 /BitsPerComponent 1 >>",
+                &[0b1000_0000],
+            ),
+        );
+        let mask = unflagged_no_cs
+            .soft_mask()
+            .expect("1-bit /Mask without /ImageMask or /ColorSpace");
+        assert_eq!(eight(&decode(mask, FULL)), [255, 0]);
+
+        // Non-gray `/Mask` without `/ImageMask true` is rejected cleanly rather than misapplied.
+        let colored_mask = with("Mask", stream(&format!("<< {picture} >>"), &[1, 2, 3]));
+        assert!(colored_mask.soft_mask().is_none());
 
         let colored = with("SMask", stream(&format!("<< {picture} >>"), &[1, 2, 3]));
         assert!(colored.soft_mask().is_none());

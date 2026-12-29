@@ -135,7 +135,6 @@ pub(super) fn decode_generic(
 
         let mut repeats = false;
         for y in 0..bitmap.height() {
-            decoder.check()?;
             budget.use_work(width + 1)?;
             if params.typical {
                 let context = contexts
@@ -301,7 +300,6 @@ pub(super) fn decode_refinement(
         let reference_x = -(MARGIN as i64) - i64::from(shift.0);
         let mut predictable = false;
         for y in 0..bitmap.height() {
-            decoder.check()?;
             budget.use_work((width + 1).saturating_mul(4))?;
             if params.typical {
                 predictable ^= decoder.bit(&mut contexts[PREDICTABLE]) == 1;

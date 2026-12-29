@@ -561,6 +561,8 @@ jobs:
         run: target/release/rupdf-parity corpus make
       - name: Run live differential parity and qpdf structural validation
         run: target/release/rupdf-parity ci-report --dpi 150 --out-dir target/parity
+      - name: Score PDF/A and PDF/UA validator accuracy on veraPDF fixtures
+        run: target/release/rupdf-parity verapdf-accuracy --dir parity/files/verapdf --out-dir target/parity --min-recall 1.0 --max-fp-rate 0.0
       - name: Run CI performance benchmarks (C-30)
         run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 2.0
       - name: Validate PDF/A-2b output with veraPDF (WRT-05)

@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use rayon::prelude::{IntoParallelRefIterator, ParallelIterator};
 use rupdf::{Document, OpenOptions};
 use rupdf_codec::crypto::md5;
-use rupdf_core::CancelToken;
 use rupdf_core::number::format_real_f32;
 use rupdf_display::{Device, DisplayList, Event, ReplayOptions, TraceDevice};
 use rupdf_font::WritingMode;
@@ -24,7 +23,7 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     DirCMapSource, OpenOptionFlags, RunIo, apply_parsed_resource_dirs, build_open_options,
-    hex_lower, merged_resource_dirs, write_output_bytes,
+    hex_lower, merged_resource_dirs, parse_reading_order_arg, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -66,6 +65,7 @@ const GREP_LONG: &[LongFlag] = &[
     LongFlag::value("max-count"),
     LongFlag::switch("quiet"),
     LongFlag::value("stext-options"),
+    LongFlag::value("order"),
     LongFlag::value("pages"),
     LongFlag::value("threads"),
     LongFlag::value("password"),
@@ -224,6 +224,7 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         memory_limit: None,
         font_dirs: &font_dirs,
         cmap_dirs: &cmap_dirs,
+        cancel: Some(io.cancel_token()),
         ..OpenOptionFlags::default()
     })?;
 
@@ -455,13 +456,17 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         ),
         None => None,
     };
-    let stext_opts = match parsed
+    let mut stext_opts = match parsed
         .value('O')
         .or_else(|| parsed.long_value("stext-options"))
     {
         Some(raw) => StextOptions::parse(raw)?.0,
         None => StextOptions::default(),
     };
+    if let Some(order_raw) = parsed.long_value("order") {
+        let (_, order) = parse_reading_order_arg(order_raw)?;
+        stext_opts.reading_order = order;
+    }
     let password = parsed
         .value('p')
         .or_else(|| parsed.long_value("password"))
@@ -547,12 +552,13 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         None => None,
     };
 
-    let mut base_open_opts = OpenOptions::default();
+    let mut base_open_opts = OpenOptions::default().with_cancel(io.cancel_token());
     if let Some(ref pw) = password {
         base_open_opts = base_open_opts.with_password(pw.as_str());
     }
     base_open_opts = apply_parsed_resource_dirs(base_open_opts, io, &parsed)?;
 
+    let shared_cancel = io.cancel_token();
     let search_one = |file_path: &String| -> CliResult<FileGrepResult> {
         let doc = Document::open_with(file_path, &base_open_opts)?;
         if doc.needs_password() {
@@ -565,7 +571,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             Some(spec_str) => parse_page_ranges(std::slice::from_ref(spec_str), page_count)?,
             None => (0..page_count).collect(),
         };
-        let cancel = CancelToken::new();
+        let cancel = shared_cancel.clone();
 
         let (candidate_pages, cached_pages): (Vec<usize>, BTreeMap<usize, TextPage>) =
             if let Some(ref idx_target) = index_arg
@@ -909,6 +915,7 @@ fn write_grep_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -m / --max-count <N>       Stop after N matches per file\n\
            -q / --quiet               Suppress normal match output\n\
            -O / --stext-options <o>   Structured-text options (e.g. recover-text,dehyphenate)\n\
+           --order <mode>             Text reading order: auto, stream, layout, visual, tags\n\
            -P / --pages <pages>       Restrict search to page range\n\
            -T / --threads <threads>   Worker threads for parallel search\n\
            --json                     Emit JSON match report",

@@ -63,7 +63,11 @@ pub(crate) fn build(
         lines = found.rest;
     }
     cancel.check()?;
-    let mut text = blocks::build(lines, tuning);
+    let mut text = if options.reading_order == ReadingOrder::Stream {
+        blocks::build_stream(lines, tuning)
+    } else {
+        blocks::build(lines, tuning)
+    };
     if options.paragraph_break {
         text = blocks::split_paragraphs(text, tuning);
     }

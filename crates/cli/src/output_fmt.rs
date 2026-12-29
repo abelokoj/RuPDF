@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock};
 use rupdf::{NotesPlacement, OfficeOptions, TrackedChanges};
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
-use rupdf_core::{ColorRgba8, Limits};
+use rupdf_core::{CancelToken, ColorRgba8, Limits};
 use rupdf_display::Layout;
 use rupdf_font::cmap::{BundledCMaps, CMapSource};
 use rupdf_font::{Font, FontLibrary};
@@ -18,6 +18,7 @@ use rupdf_ocr::OcrOutputFormat;
 use rupdf_output::OutputFormat;
 use rupdf_pdf::resource::LoaderOptions;
 use rupdf_render::{AlphaChannel, Depth, Pixmap, Samples};
+use rupdf_stext::ReadingOrder;
 
 use crate::args::ParsedArgs;
 use crate::error::{CliError, CliResult};
@@ -33,6 +34,12 @@ pub struct RunIo<'a> {
     pub program: String,
     /// Global `--json` mode enabled before the subcommand.
     pub global_json: bool,
+    /// Global `--strict-warnings` mode returning non-zero when any warning is emitted.
+    pub strict_warnings: bool,
+    /// Warnings collected during this CLI invocation.
+    pub warnings: Vec<String>,
+    /// Active cooperative cancellation token (armed by `--timeout <secs>` when specified).
+    pub cancel: CancelToken,
     /// Global `--font-dir` directories specified before the subcommand.
     pub font_dirs: Vec<PathBuf>,
     /// Global `--cmap-dir` directories specified before the subcommand.
@@ -52,9 +59,53 @@ impl<'a> RunIo<'a> {
             stderr,
             program: program.into(),
             global_json: false,
+            strict_warnings: false,
+            warnings: Vec::new(),
+            cancel: CancelToken::new(),
             font_dirs: Vec::new(),
             cmap_dirs: Vec::new(),
         }
+    }
+
+    /// Records a warning message for `--strict-warnings` tracking without duplicating identical entries.
+    pub fn record_warning(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        if !self.warnings.iter().any(|existing| existing == &msg) {
+            self.warnings.push(msg);
+        }
+    }
+
+    /// Records a warning and writes `warning: <message>` to `stderr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if writing to `stderr` fails.
+    pub fn emit_warning(&mut self, message: impl Into<String>) -> std::io::Result<()> {
+        let msg = message.into();
+        let is_new = !self.warnings.iter().any(|existing| existing == &msg);
+        if is_new {
+            self.warnings.push(msg.clone());
+            writeln!(self.stderr, "warning: {msg}")?;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if at least one warning has been recorded during this invocation.
+    #[must_use]
+    pub fn has_warnings(&self) -> bool {
+        !self.warnings.is_empty()
+    }
+
+    /// Returns all warnings recorded during this invocation.
+    #[must_use]
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Returns a clone of the active [`CancelToken`] for this invocation.
+    #[must_use]
+    pub fn cancel_token(&self) -> CancelToken {
+        self.cancel.clone()
     }
 
     /// Writes a pretty-printed JSON payload to `stdout` followed by a newline.
@@ -473,6 +524,7 @@ pub(crate) struct OpenOptionFlags<'a> {
     pub(crate) tracked_changes: Option<&'a str>,
     pub(crate) include_comments: bool,
     pub(crate) include_hidden: bool,
+    pub(crate) cancel: Option<CancelToken>,
 }
 
 /// Parses `--notes`, `--tracked-changes`, `--include-comments`, and `--include-hidden` into
@@ -551,6 +603,9 @@ pub(crate) fn build_open_options(flags: &OpenOptionFlags<'_>) -> CliResult<rupdf
         .with_office(office);
     if let Some(pw) = flags.password {
         opts = opts.with_password(pw);
+    }
+    if let Some(cancel) = flags.cancel.clone() {
+        opts = opts.with_cancel(cancel);
     }
     apply_resource_dirs(opts, flags.font_dirs, flags.cmap_dirs)
 }
@@ -690,4 +745,121 @@ pub(crate) fn write_output_bytes(
 #[must_use]
 pub(crate) fn is_null_output(path: &str) -> bool {
     path == "/dev/null" || path.eq_ignore_ascii_case("nul") || path.eq_ignore_ascii_case("null:")
+}
+
+/// Parses a CLI `--order <auto|stream|layout|visual|tags>` value into the canonical option token
+/// and [`ReadingOrder`] enum variant.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] for unrecognized ordering names.
+pub(crate) fn parse_reading_order_arg(raw: &str) -> CliResult<(&'static str, ReadingOrder)> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" | "automatic" => Ok(("auto", ReadingOrder::Automatic)),
+        "stream" => Ok(("stream", ReadingOrder::Stream)),
+        "layout" | "visual" => Ok(("layout", ReadingOrder::Layout)),
+        "tags" => Ok(("tags", ReadingOrder::Tags)),
+        other => Err(CliError::usage(format!(
+            "invalid --order {other:?}; expected auto, stream, layout, visual, or tags"
+        ))),
+    }
+}
+
+/// Returns `true` when `fmt` uses `rupdf-stext` extraction options (including `reading-order`).
+#[must_use]
+pub(crate) const fn is_stext_backed_format(fmt: OutputFormat) -> bool {
+    matches!(
+        fmt,
+        OutputFormat::Text
+            | OutputFormat::FlatText
+            | OutputFormat::Html
+            | OutputFormat::Xhtml
+            | OutputFormat::StextXml
+            | OutputFormat::StextJson
+            | OutputFormat::Markdown
+            | OutputFormat::Csv
+            | OutputFormat::Docx
+            | OutputFormat::Odt
+            | OutputFormat::Xlsx
+            | OutputFormat::Ods
+            | OutputFormat::Pptx
+            | OutputFormat::Epub
+    )
+}
+
+/// Peeks the first bytes of `path` to determine whether it is an `AVIF` (`ISOBMFF` `avif`/`avis`)
+/// container whose still-picture pixels cannot be decoded in the pure-Rust build.
+#[must_use]
+pub(crate) fn is_avif_file(path: &str) -> bool {
+    use std::io::Read;
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0_u8; 64];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    rupdf_codec::image::avif::is_avif(&head[..n])
+}
+
+/// Returns `true` when every pixel in `pixmap` matches blank paper (or full transparency).
+#[must_use]
+pub(crate) fn is_pixmap_blank(pixmap: &Pixmap) -> bool {
+    let width = pixmap.width() as usize;
+    let height = pixmap.height() as usize;
+    if width == 0 || height == 0 {
+        return true;
+    }
+    let channels = pixmap.channels();
+    if channels == 0 {
+        return true;
+    }
+    let has_alpha = pixmap.has_alpha();
+    let is_cmyk = pixmap.color_space().kind() == ColorSpaceKind::Cmyk;
+    let area = pixmap.area();
+    match pixmap.samples() {
+        Samples::Eight(_) => {
+            let paper = if is_cmyk { 0_u8 } else { 255_u8 };
+            let color_comps = channels - usize::from(has_alpha);
+            for y in area.y0..area.y1 {
+                let Some(row) = pixmap.row_8(y) else {
+                    continue;
+                };
+                for px in row.chunks_exact(channels).take(width) {
+                    if has_alpha {
+                        let a = px[color_comps];
+                        if a != 0 && !(a == 255 && px[..color_comps].iter().all(|&c| c == paper)) {
+                            return false;
+                        }
+                    } else if px.iter().any(|&c| c != paper) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        Samples::Sixteen(_) => {
+            let paper = if is_cmyk { 0_u16 } else { u16::MAX };
+            let color_comps = channels - usize::from(has_alpha);
+            for y in area.y0..area.y1 {
+                let Some(row) = pixmap.row_16(y) else {
+                    continue;
+                };
+                for px in row.chunks_exact(channels).take(width) {
+                    if has_alpha {
+                        let a = px[color_comps];
+                        if a != 0
+                            && !(a == u16::MAX && px[..color_comps].iter().all(|&c| c == paper))
+                        {
+                            return false;
+                        }
+                    } else if px.iter().any(|&c| c != paper) {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+    }
 }

@@ -19,7 +19,7 @@ use super::bytes::Endian;
 use super::exif::Exif;
 use super::{
     AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, only_frame, shrink,
+    SampleModel, only_frame, shrink, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -67,6 +67,22 @@ pub(super) fn decode_as(
 ) -> Outcome {
     let markers = Markers::read(data)?;
     let model = markers.model()?;
+    let samples = markers.components.len();
+    let out_bits = if markers.precision > 8 { 16 } else { 8 };
+    let decode_reduce = if markers.lossless || markers.precision == 12 {
+        0
+    } else {
+        options.reduce
+    };
+    validate_decode_dimensions(
+        u32::from(markers.width),
+        u32::from(markers.height),
+        samples,
+        out_bits,
+        data.len(),
+        options.limit,
+        decode_reduce,
+    )?;
     let convert = match transform {
         Transform::FromFile => markers.is_transformed(options.color_transform),
         Transform::Always => markers.components.len() >= 3,
@@ -103,7 +119,6 @@ pub(super) fn decode_as(
         ColorSpace::MultiBand(_) => (ColorSpace::LumaA, false),
         _ => (native, convert),
     };
-    let samples = markers.components.len();
     if output.num_components() != samples {
         return Err(CodecError::Unsupported("JPEG components"));
     }

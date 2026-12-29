@@ -1,19 +1,36 @@
-//! Unified document writing across all 34 [`OutputFormat`]s (33 `rupdf-output` formats + PDF).
+//! Unified document writing across all 35 [`OutputFormat`]s (34 `rupdf-output` formats + PDF)
+//! and curated [`ConversionPreset`] profiles.
 
+use std::fmt;
+#[cfg(feature = "pdf")]
 use std::fs::File as FsFile;
-use std::io::{self, BufWriter, Write};
+use std::io::Write;
+#[cfg(feature = "pdf")]
+use std::io::{self, BufWriter};
+#[cfg(feature = "pdf")]
+use std::mem;
 use std::path::PathBuf;
+use std::str::FromStr;
+#[cfg(any(feature = "ebooks", feature = "office"))]
 use std::sync::Arc;
-use std::{fmt, mem};
 
+#[cfg(feature = "pdf")]
 use rupdf_core::Rect;
-use rupdf_core::options::{OptionError, Options};
-use rupdf_display::{Device, DisplayList, MetadataKey};
+#[cfg(feature = "pdf")]
+use rupdf_core::options::OptionError;
+use rupdf_core::options::Options;
+use rupdf_display::MetadataKey;
+#[cfg(feature = "pdf")]
+use rupdf_display::{Device, DisplayList};
+#[cfg(feature = "pdf")]
+use rupdf_output::OutputError;
 use rupdf_output::{
-    DocumentInfo, DocumentWriter, OutputError, OutputFormat, PageExtras, SharedBuffer,
-    Sink as OutputSink, WriterOptions, create_writer as create_output_writer,
+    DocumentInfo, DocumentWriter, OutputFormat, PageExtras, SharedBuffer, Sink as OutputSink,
+    WriterOptions, create_writer as create_output_writer,
 };
+#[cfg(feature = "pdf")]
 use rupdf_pdf::syntax::{PdfDate, PdfVersion};
+#[cfg(feature = "pdf")]
 use rupdf_pdf::writer::{
     Conformance, ConformanceMode, DocumentMetadata as PdfDocumentMetadata, ImageCompression,
     PdfALevel, PdfUaLevel, PdfWriteOptions, PdfWriter, WritePdfError, convert_document_pages,
@@ -21,14 +38,146 @@ use rupdf_pdf::writer::{
 
 use crate::document::Document;
 use crate::error::Error;
+#[cfg(any(feature = "ebooks", feature = "office"))]
 use crate::hooks::SvgGlyphRenderer;
 use crate::page::DisplayOptions;
 
-/// Destination for [`create_writer`], [`create_pdf_writer`], [`convert_document`], and
-/// [`convert_document_to_pdf`].
+/// High-level conversion profile that picks a sensible default [`OutputFormat`] and curated
+/// [`WriterOptions`] for common document workflows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ConversionPreset {
+    /// Long-term archival preservation (`PDF/A-2b` with embedded fonts, XMP metadata, and lossless
+    /// images; or 300 DPI multi-page TIFF for raster archives).
+    Archive,
+    /// Commercial prepress / print output (lossless high-resolution PDF, CMYK 300 DPI raster/EPS).
+    Print,
+    /// Compact web delivery (compressed PDF with object streams, or styled HTML/96 DPI web images).
+    Web,
+    /// Clean structured text extraction for `LLM` / `RAG` indexing (Markdown with dehyphenation,
+    /// paragraph reconstruction, table hunting, and image descriptions).
+    Rag,
+    /// Editable office documents (DOCX/ODT flow layout with tables, styles, and embedded images;
+    /// typed spreadsheets for XLSX/ODS; editable slides for PPTX).
+    Editable,
+}
+
+impl ConversionPreset {
+    /// Parses a preset name (`archive`, `print`, `web`, `rag`, or `editable`), case-insensitively.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidOption`] when `name` is not a recognized preset.
+    pub fn from_name(name: &str) -> Result<Self, Error> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "archive" | "archival" | "pdfa" => Ok(Self::Archive),
+            "print" | "prepress" | "press" => Ok(Self::Print),
+            "web" | "screen" | "compact" => Ok(Self::Web),
+            "rag" | "llm" | "ai" => Ok(Self::Rag),
+            "editable" | "office" => Ok(Self::Editable),
+            other => Err(Error::InvalidOption(format!(
+                "unknown conversion preset {other:?}; expected archive, print, web, rag, or editable"
+            ))),
+        }
+    }
+
+    /// Returns the canonical lowercase name of this preset.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Archive => "archive",
+            Self::Print => "print",
+            Self::Web => "web",
+            Self::Rag => "rag",
+            Self::Editable => "editable",
+        }
+    }
+
+    /// Returns the default [`OutputFormat`] associated with this preset when the caller does not
+    /// explicitly choose one.
+    #[must_use]
+    pub const fn default_format(self) -> OutputFormat {
+        match self {
+            Self::Archive | Self::Print | Self::Web => OutputFormat::Pdf,
+            Self::Rag => OutputFormat::Markdown,
+            Self::Editable => OutputFormat::Docx,
+        }
+    }
+
+    /// Returns a format-compatible [`Options`] string tailored for `(self, target)`.
+    #[must_use]
+    pub const fn writer_option_string(self, target: OutputFormat) -> &'static str {
+        match (self, target) {
+            (Self::Archive, OutputFormat::Pdf) => {
+                "pdfa=2b,subset-fonts=yes,write-xmp=yes,image-compression=lossless,pass-through-images=yes"
+            }
+            (Self::Archive, OutputFormat::Tiff) => "resolution=300,multipage=yes",
+            (Self::Archive, OutputFormat::Png | OutputFormat::Jpeg2000) => "resolution=300",
+            (Self::Print, OutputFormat::Pdf) => {
+                "version=1.6,subset-fonts=yes,write-xmp=yes,image-compression=lossless,pass-through-images=yes"
+            }
+            (Self::Print, OutputFormat::Tiff | OutputFormat::PostScript | OutputFormat::Psd) => {
+                "resolution=300,colorspace=cmyk"
+            }
+            (Self::Print, OutputFormat::Eps | OutputFormat::Png | OutputFormat::Jpeg) => {
+                "resolution=300"
+            }
+            (Self::Web, OutputFormat::Pdf) => {
+                "version=1.7,object-streams=yes,subset-fonts=yes,image-compression=auto,quality=80"
+            }
+            (Self::Web, OutputFormat::Html | OutputFormat::Xhtml) => {
+                "preserve-images=yes,collect-styles=yes"
+            }
+            (Self::Web, OutputFormat::Jpeg) => "resolution=96,quality=80",
+            (Self::Web, OutputFormat::Png | OutputFormat::Svg) => "resolution=96",
+            (
+                Self::Rag,
+                OutputFormat::Markdown
+                | OutputFormat::Text
+                | OutputFormat::FlatText
+                | OutputFormat::StextJson
+                | OutputFormat::StextXml,
+            ) => "dehyphenate=yes,table-hunt=yes,paragraph-break=yes,images=describe",
+            (Self::Editable, OutputFormat::Docx | OutputFormat::Odt) => {
+                "mode=flow,preserve-images=yes,table-hunt=yes,collect-styles=yes"
+            }
+            (Self::Editable, OutputFormat::Xlsx | OutputFormat::Ods) => {
+                "join-tables=yes,detect-numbers=yes"
+            }
+            (Self::Editable, OutputFormat::Pptx) => "mode=editable,preserve-images=yes",
+            _ => "",
+        }
+    }
+
+    /// Builds curated [`WriterOptions`] for converting to `target`.
+    #[must_use]
+    pub fn writer_options(self, target: OutputFormat) -> WriterOptions {
+        let spec = self.writer_option_string(target);
+        if spec.is_empty() {
+            return WriterOptions::default();
+        }
+        Options::parse(spec).map_or_else(|_| WriterOptions::default(), WriterOptions::from)
+    }
+}
+
+impl fmt::Display for ConversionPreset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl FromStr for ConversionPreset {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::from_name(s)
+    }
+}
+
+/// Destination for [`create_writer`], [`convert_document`], and [`convert_document_with_preset`].
 ///
-/// Works identically for [`OutputFormat::Pdf`] (written through `rupdf-pdf`) and all 33 non-PDF
-/// formats (written through `rupdf-output`).
+/// Works identically for [`OutputFormat::Pdf`] (when the `pdf` feature is enabled) and all 34
+/// non-PDF formats (written through `rupdf-output`).
 pub struct Sink(SinkKind);
 
 enum SinkKind {
@@ -73,6 +222,7 @@ impl Sink {
         }
     }
 
+    #[cfg(feature = "pdf")]
     fn into_single_writer(self) -> io::Result<Box<dyn Write + Send>> {
         match self.0 {
             SinkKind::Stream(out) => Ok(out),
@@ -83,11 +233,13 @@ impl Sink {
 
 /// Adapts [`PdfWriter`] to the [`DocumentWriter`] trait so PDF and non-PDF formats share one
 /// streaming writer interface.
+#[cfg(feature = "pdf")]
 struct PdfDocumentWriter {
     writer: PdfWriter<Box<dyn Write + Send>>,
     metadata: PdfDocumentMetadata,
 }
 
+#[cfg(feature = "pdf")]
 impl fmt::Debug for PdfDocumentWriter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PdfDocumentWriter")
@@ -96,6 +248,7 @@ impl fmt::Debug for PdfDocumentWriter {
     }
 }
 
+#[cfg(feature = "pdf")]
 impl DocumentWriter for PdfDocumentWriter {
     fn begin_page(&mut self, bounds: Rect) -> Result<&mut dyn Device, OutputError> {
         self.writer
@@ -129,29 +282,41 @@ impl DocumentWriter for PdfDocumentWriter {
     }
 }
 
-/// Creates a streaming [`DocumentWriter`] for any [`OutputFormat`], including [`OutputFormat::Pdf`].
+/// Creates a streaming [`DocumentWriter`] for any [`OutputFormat`], including [`OutputFormat::Pdf`]
+/// (when the `pdf` feature is enabled).
 ///
-/// Automatically wires [`SvgGlyphRenderer`] when `options.svg_glyphs` is `None`. When `format` is
-/// [`OutputFormat::Pdf`], recognized PDF writer keys (`version`, `pdfa`, `pdfua`,
-/// `conformance-mode`, `subset-fonts`, `object-streams`, `deterministic`, `write-xmp`/`xmp`,
-/// `pass-through-images`, `image-compression`, `quality`, `title`, `author`, `subject`,
-/// `keywords`, `creator`, `producer`, `language`) are parsed from `options.options`, and any
-/// unknown keys are reported to `options.diagnostics`.
+/// Automatically wires the `OpenType` SVG glyph renderer when `options.svg_glyphs` is `None` and
+/// the reflow engine is enabled. When `format` is [`OutputFormat::Pdf`], recognized PDF writer
+/// keys (`version`, `pdfa`, `pdfua`, `conformance-mode`, `subset-fonts`, `object-streams`,
+/// `deterministic`, `write-xmp`/`xmp`, `pass-through-images`, `image-compression`, `quality`,
+/// `title`, `author`, `subject`, `keywords`, `creator`, `producer`, `language`) are parsed from
+/// `options.options`, and any unknown keys are reported to `options.diagnostics`.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if an option value is invalid or initializing the underlying writer fails.
+/// Returns [`Error::FeatureDisabled`] if `format` is [`OutputFormat::Pdf`] and the `pdf` feature
+/// is disabled, or [`Error`] if an option value is invalid or writer initialization fails.
 pub fn create_writer(
     format: OutputFormat,
-    mut options: WriterOptions,
+    options: WriterOptions,
     sink: Sink,
 ) -> Result<Box<dyn DocumentWriter>, Error> {
+    #[cfg(any(feature = "ebooks", feature = "office"))]
+    let mut options = options;
+    #[cfg(any(feature = "ebooks", feature = "office"))]
     if options.svg_glyphs.is_none() {
         options.svg_glyphs = Some(Arc::new(SvgGlyphRenderer::new(options.limits)));
     }
     if format == OutputFormat::Pdf {
-        let pdf_options = pdf_write_options_from_writer_options(options)?;
-        return create_pdf_writer(pdf_options, sink);
+        #[cfg(feature = "pdf")]
+        {
+            let pdf_options = pdf_write_options_from_writer_options(options)?;
+            return create_pdf_writer(pdf_options, sink);
+        }
+        #[cfg(not(feature = "pdf"))]
+        {
+            return Err(Error::FeatureDisabled("pdf"));
+        }
     }
     Ok(create_output_writer(
         format,
@@ -166,6 +331,7 @@ pub fn create_writer(
 /// # Errors
 ///
 /// Returns [`Error`] if the sink cannot be opened or `options` combines incompatible standards.
+#[cfg(feature = "pdf")]
 pub fn create_pdf_writer(
     options: PdfWriteOptions,
     sink: Sink,
@@ -177,16 +343,17 @@ pub fn create_pdf_writer(
 }
 
 /// Converts all or selected 0-based `pages` of `document` into any [`OutputFormat`] (including
-/// PDF, `PDF/A`, and `PDF/UA`).
+/// PDF, `PDF/A`, and `PDF/UA` when the `pdf` feature is enabled).
 ///
-/// When `format` is [`OutputFormat::Pdf`], delegates to [`convert_document_pages`] so outlines,
+/// When `format` is [`OutputFormat::Pdf`], delegates to `convert_document_pages` so outlines,
 /// page labels, named destinations, and remapped internal links are preserved alongside page
 /// content.
 ///
 /// # Errors
 ///
 /// Returns [`Error::PasswordRequired`] if `document` is locked, [`Error::PageOutOfRange`] if any
-/// index in `pages` exceeds the page count, or another [`Error`] if reading or writing fails.
+/// index in `pages` exceeds the page count, [`Error::FeatureDisabled`] if PDF output is requested
+/// without the `pdf` feature, or another [`Error`] if reading or writing fails.
 pub fn convert_document(
     document: &Document,
     format: OutputFormat,
@@ -211,12 +378,19 @@ pub fn convert_document(
     }
 
     if format == OutputFormat::Pdf {
-        let pdf_options = pdf_write_options_from_writer_options(options)?;
-        return convert_document_to_pdf(document, pdf_options, sink, pages);
+        #[cfg(feature = "pdf")]
+        {
+            let pdf_options = pdf_write_options_from_writer_options(options)?;
+            return convert_document_to_pdf(document, pdf_options, sink, pages);
+        }
+        #[cfg(not(feature = "pdf"))]
+        {
+            return Err(Error::FeatureDisabled("pdf"));
+        }
     }
 
     if options.svg_glyphs.is_none() {
-        options.svg_glyphs = Some(Arc::clone(document.svg_glyphs()));
+        options.svg_glyphs = document.svg_glyphs().cloned();
     }
     if let Some(selected) = pages
         && options.page_map.is_none()
@@ -252,12 +426,33 @@ pub fn convert_document(
     Ok(())
 }
 
+/// Converts `document` using a curated [`ConversionPreset`], defaulting to
+/// [`ConversionPreset::default_format`] when `format` is `None`.
+///
+/// # Errors
+///
+/// Returns [`Error`] on locked documents, out-of-range page indices, disabled features, or I/O /
+/// writer failures.
+pub fn convert_document_with_preset(
+    document: &Document,
+    preset: ConversionPreset,
+    format: Option<OutputFormat>,
+    sink: Sink,
+    pages: Option<&[usize]>,
+) -> Result<(), Error> {
+    let target = format.unwrap_or_else(|| preset.default_format());
+    let mut options = preset.writer_options(target);
+    options.limits = document.limits();
+    convert_document(document, target, options, sink, pages)
+}
+
 /// Converts all or selected 0-based `pages` of `document` to PDF using typed [`PdfWriteOptions`].
 ///
 /// # Errors
 ///
 /// Returns [`Error::PasswordRequired`] if locked, [`Error::PageOutOfRange`] if any requested page
 /// index is out of range, or [`Error::WritePdf`] if writing or conformance checking fails.
+#[cfg(feature = "pdf")]
 pub fn convert_document_to_pdf(
     document: &Document,
     options: PdfWriteOptions,
@@ -295,6 +490,7 @@ fn document_info_from(document: &Document) -> DocumentInfo {
     info
 }
 
+#[cfg(feature = "pdf")]
 fn merge_document_info(target: &mut PdfDocumentMetadata, info: &DocumentInfo) {
     if let Some(title) = &info.title {
         target.title = Some(title.clone());
@@ -318,6 +514,7 @@ fn merge_document_info(target: &mut PdfDocumentMetadata, info: &DocumentInfo) {
     }
 }
 
+#[cfg(feature = "pdf")]
 fn pdf_write_options_from_writer_options(
     mut writer_options: WriterOptions,
 ) -> Result<PdfWriteOptions, Error> {
@@ -408,6 +605,7 @@ fn pdf_write_options_from_writer_options(
     Ok(opts)
 }
 
+#[cfg(feature = "pdf")]
 fn take_quality(options: &mut Options) -> Result<Option<u8>, Error> {
     let Some(number) = options.take_number("quality")? else {
         return Ok(None);
@@ -423,6 +621,7 @@ fn take_quality(options: &mut Options) -> Result<Option<u8>, Error> {
     Ok(Some(rounded as u8))
 }
 
+#[cfg(feature = "pdf")]
 fn parse_pdf_version(name: &str, value: String) -> Result<PdfVersion, Error> {
     match value.trim() {
         "1.4" => Ok(PdfVersion::new(1, 4)),
@@ -434,6 +633,7 @@ fn parse_pdf_version(name: &str, value: String) -> Result<PdfVersion, Error> {
     }
 }
 
+#[cfg(feature = "pdf")]
 fn parse_pdf_a(name: &str, value: String) -> Result<Option<PdfALevel>, Error> {
     match value.trim().to_ascii_lowercase().as_str() {
         "none" | "" => Ok(None),
@@ -451,6 +651,7 @@ fn parse_pdf_a(name: &str, value: String) -> Result<Option<PdfALevel>, Error> {
     }
 }
 
+#[cfg(feature = "pdf")]
 fn parse_pdf_ua(name: &str, value: String) -> Result<Option<PdfUaLevel>, Error> {
     match value.trim().to_ascii_lowercase().as_str() {
         "none" | "" => Ok(None),
@@ -460,6 +661,7 @@ fn parse_pdf_ua(name: &str, value: String) -> Result<Option<PdfUaLevel>, Error> 
     }
 }
 
+#[cfg(feature = "pdf")]
 fn invalid_option(name: &str, value: String, expected: &'static str) -> Error {
     Error::Option(OptionError::InvalidValue {
         name: name.to_owned(),
@@ -468,6 +670,7 @@ fn invalid_option(name: &str, value: String, expected: &'static str) -> Error {
     })
 }
 
+#[cfg(feature = "pdf")]
 fn write_pdf_to_output_error(err: WritePdfError) -> OutputError {
     match err {
         WritePdfError::Cancelled => OutputError::Cancelled,
@@ -480,6 +683,7 @@ fn write_pdf_to_output_error(err: WritePdfError) -> OutputError {
 }
 
 /// Parses either a PDF date string (`D:YYYY...`) or an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+#[cfg(feature = "pdf")]
 fn parse_date(text: &str) -> Option<PdfDate> {
     let trimmed = text.trim();
     if trimmed.contains('-')
@@ -490,6 +694,7 @@ fn parse_date(text: &str) -> Option<PdfDate> {
     PdfDate::parse(trimmed)
 }
 
+#[cfg(feature = "pdf")]
 fn parse_rfc3339(text: &str) -> Option<PdfDate> {
     let bytes = text.as_bytes();
     let parse_u16 = |range: std::ops::Range<usize>| -> Option<u16> {

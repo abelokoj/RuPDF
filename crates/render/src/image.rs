@@ -31,6 +31,9 @@ pub(crate) const UNIT_SQUARE: Rect = Rect {
 const SHARP_FROM: f64 = 6.0;
 /// Most halvings asked of a decoder.
 const MAX_REDUCE: u8 = 7;
+/// Hard pixel-count cap for source images (256 megapixels) so hostile dimensions
+/// (for example 60,000x60,000 headers) fail cleanly before decoding or downscaling.
+const MAX_SOURCE_PIXELS: u64 = 256_000_000;
 /// Fractional bits in the 32.32 fixed-point DDA used for axis-aligned 8-bit image rows.
 const DDA_FRAC_BITS: u32 = 32;
 /// Fixed-point 1.0 scale (`2^32`) for converting `f64` image coordinates into 32.32 `i64`.
@@ -354,7 +357,57 @@ impl Loader<'_> {
         Ok(self.cache.images.insert(key, Arc::new(prepared), cost))
     }
 
+    /// Validates claimed source dimensions against pixel-count and memory limits before
+    /// invoking the decoder or downscaler.
+    fn validate_source_dimensions(
+        &self,
+        image: &Image,
+        reduce: u8,
+    ) -> Result<(), ImageSourceError> {
+        let (width, height) = (image.width(), image.height());
+        if width == 0 || height == 0 {
+            return Err(ImageSourceError::Invalid("image has no pixels"));
+        }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(ImageSourceError::Codec(CodecError::LimitExceeded))?;
+        if pixels > MAX_SOURCE_PIXELS {
+            return Err(ImageSourceError::Codec(CodecError::LimitExceeded));
+        }
+        let components = image.color_space().map_or(1_u64, |space| {
+            u64::try_from(space.components().max(1)).unwrap_or(1)
+        });
+        let bpc = u64::from(image.bits_per_component().max(1));
+        let raw_bytes = u64::from(width)
+            .checked_mul(components)
+            .and_then(|n| n.checked_mul(bpc))
+            .map(|bits| bits.div_ceil(8))
+            .and_then(|row| row.checked_mul(u64::from(height)))
+            .ok_or(ImageSourceError::Codec(CodecError::LimitExceeded))?;
+        let max_bitmap = self.options.limits.max_bitmap as u64;
+        if reduce == 0 {
+            if raw_bytes > max_bitmap {
+                return Err(ImageSourceError::Codec(CodecError::LimitExceeded));
+            }
+        } else {
+            let factor = 1_u32 << u32::from(reduce.min(MAX_REDUCE));
+            let out_w = width.div_ceil(factor);
+            let out_h = height.div_ceil(factor);
+            let sample_bytes = if bpc > 8 { 2_u64 } else { 1_u64 };
+            let out_bytes = u64::from(out_w)
+                .checked_mul(u64::from(out_h))
+                .and_then(|n| n.checked_mul(components))
+                .and_then(|n| n.checked_mul(sample_bytes))
+                .ok_or(ImageSourceError::Codec(CodecError::LimitExceeded))?;
+            if out_bytes > max_bitmap || raw_bytes > max_bitmap.saturating_mul(2) {
+                return Err(ImageSourceError::Codec(CodecError::LimitExceeded));
+            }
+        }
+        Ok(())
+    }
+
     fn decode(&self, image: &Image, reduce: u8) -> Result<Arc<Raster>, ImageSourceError> {
+        self.validate_source_dimensions(image, reduce)?;
         let request = ImageRequest {
             reduce,
             limit: self.options.limits.max_bitmap,
@@ -1572,6 +1625,72 @@ mod tests {
             depth: Depth::Eight,
         };
         assert!(loader.mask(&gray(9, 9, &[1, 2]), (9, 9)).is_err());
+    }
+
+    #[test]
+    fn oversized_source_dimensions_are_rejected_before_decoding_or_scaling() {
+        struct PanicOnDecode;
+
+        impl ImageSource for PanicOnDecode {
+            fn decode(
+                &self,
+                _: ImageRequest,
+                _: &CancelToken,
+            ) -> Result<Arc<Raster>, ImageSourceError> {
+                panic!("decoder must not be called for a 60,000x60,000 image bomb");
+            }
+        }
+
+        let options = RenderOptions::default();
+        let cache = RenderCache::new(0);
+        let loader = Loader {
+            options: &options,
+            cache: &cache,
+            depth: Depth::Eight,
+        };
+
+        // 1-bit 60,000x60,000 stencil (3.6B pixels) even when downscaled to 64x64.
+        let stencil_bomb = Image::new(
+            (60_000, 60_000),
+            1,
+            ImageKind::Stencil,
+            Arc::new(PanicOnDecode),
+        );
+        let err = loader
+            .mask(&stencil_bomb, (64, 64))
+            .expect_err("60,000x60,000 1-bit stencil must fail before decode");
+        assert_eq!(err, ImageSourceError::Codec(CodecError::LimitExceeded));
+
+        // 8-bit RGB 60,000x60,000 image even when rendered at a small size (high reduce).
+        let rgb_bomb = Image::new(
+            (60_000, 60_000),
+            8,
+            ImageKind::Color(ColorSpace::device_rgb()),
+            Arc::new(PanicOnDecode),
+        );
+        let err = loader
+            .decode(&rgb_bomb, MAX_REDUCE)
+            .expect_err("60,000x60,000 RGB image must fail before decode");
+        assert_eq!(err, ImageSourceError::Codec(CodecError::LimitExceeded));
+
+        // Respects tightened limits.max_bitmap on smaller pixel counts too.
+        let mut tight_options = RenderOptions::default();
+        tight_options.limits.max_bitmap = 1 << 20; // 1 MiB
+        let tight_loader = Loader {
+            options: &tight_options,
+            cache: &cache,
+            depth: Depth::Eight,
+        };
+        let medium_rgb = Image::new(
+            (2_000, 2_000), // 12 MiB raw > 2 * 1 MiB limit even with reduction
+            8,
+            ImageKind::Color(ColorSpace::device_rgb()),
+            Arc::new(PanicOnDecode),
+        );
+        let err = tight_loader
+            .decode(&medium_rgb, 3)
+            .expect_err("image exceeding 2x max_bitmap must fail before decode");
+        assert_eq!(err, ImageSourceError::Codec(CodecError::LimitExceeded));
     }
 
     #[test]

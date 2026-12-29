@@ -43,6 +43,12 @@ const MAX_VECTORS_CHECKED: usize = 8;
 const VECTOR_GAP: f32 = 1.0;
 /// Copies closer than this, in em, are at the same place.
 const SAME_PLACE: f32 = 0.005;
+/// Maximum baseline displacement as a fraction of a character's own advance for it to count as a
+/// duplicate copy (fake bold/shadow) rather than a consecutive narrow glyph such as a dot leader.
+const DUPLICATE_ADVANCE_SHARE: f32 = 0.45;
+/// Estimated worst-case per-character memory budget in bytes across `RawChar`, copy-index tables,
+/// and assembled lines, used to derive a character cap from [`rupdf_core::Limits::max_bitmap`].
+const BYTES_PER_CHAR_BUDGET: usize = 256;
 /// Smallest effective text size, in points, kept for text extraction.
 ///
 /// Spans smaller than this come from collapsed transforms (such as gigantic form bounding boxes)
@@ -196,9 +202,16 @@ pub struct TextDevice {
     /// Letters of the current glyph.
     letters: Vec<char>,
     seq: u32,
+    events_seen: usize,
+    containers_seen: usize,
+    glyphs_seen: usize,
     warnings: Vec<String>,
     has_dropped_chars: bool,
     has_dropped_shapes: bool,
+    has_dropped_containers: bool,
+    has_hit_depth_limit: bool,
+    has_hit_event_limit: bool,
+    limit_exceeded: Option<&'static str>,
 }
 
 /// Everything the glyphs of a span have in common.
@@ -249,10 +262,47 @@ impl TextDevice {
             last_paint: None,
             letters: Vec::new(),
             seq: 0,
+            events_seen: 0,
+            containers_seen: 0,
+            glyphs_seen: 0,
             warnings: Vec::new(),
             has_dropped_chars: false,
             has_dropped_shapes: false,
+            has_dropped_containers: false,
+            has_hit_depth_limit: false,
+            has_hit_event_limit: false,
+            limit_exceeded: None,
         }
+    }
+
+    /// Effective per-page character cap honoring both [`Tuning::max_characters`] and
+    /// [`rupdf_core::Limits::max_bitmap`].
+    fn max_characters(&self) -> usize {
+        let configured = self.options.tuning.max_characters;
+        if configured == 0 {
+            return 0;
+        }
+        let by_memory = (self.options.limits.max_bitmap / BYTES_PER_CHAR_BUDGET).max(1);
+        configured.min(by_memory)
+    }
+
+    /// Effective per-page glyph visit cap (including deduplicated or clipped glyphs).
+    fn max_glyphs(&self) -> usize {
+        self.max_characters().saturating_mul(4).max(65_536)
+    }
+
+    /// Effective maximum nesting depth of clip/group/mask/tile scopes.
+    fn max_scope_depth(&self) -> usize {
+        self.options
+            .tuning
+            .max_scope_depth
+            .min(self.options.limits.max_depth)
+    }
+
+    /// Marks the device as having hit a hard resource bound so further events stop immediately.
+    fn trip_limit(&mut self, what: &'static str) -> DeviceError {
+        self.limit_exceeded.get_or_insert(what);
+        DeviceError::LimitExceeded(what)
     }
 
     /// Recognizes characters without a Unicode value by their shapes.
@@ -281,7 +331,25 @@ impl TextDevice {
         if self.has_dropped_chars {
             self.warnings.push(format!(
                 "the page has more than {} characters; the rest was left out",
-                self.options.tuning.max_characters
+                self.max_characters()
+            ));
+        }
+        if self.has_dropped_containers {
+            self.warnings.push(format!(
+                "the page opens more than {} nested forms, groups, or clips; the rest was left out",
+                self.options.tuning.max_containers
+            ));
+        }
+        if self.has_hit_depth_limit {
+            self.warnings.push(format!(
+                "the page nests forms, groups, or clips deeper than {}; the rest was left out",
+                self.max_scope_depth()
+            ));
+        }
+        if self.has_hit_event_limit {
+            self.warnings.push(format!(
+                "the page has more than {} drawing events; the rest was left out",
+                self.options.tuning.max_events
             ));
         }
         if self.has_dropped_shapes {
@@ -307,13 +375,23 @@ impl TextDevice {
         Ok(assemble::build(page, content, &self.options, &self.cancel)?)
     }
 
-    fn push_scope(&mut self, area: Rect, is_hidden: bool) {
+    fn push_scope(&mut self, area: Rect, is_hidden: bool) -> Result<(), DeviceError> {
+        self.containers_seen = self.containers_seen.saturating_add(1);
+        if self.containers_seen > self.options.tuning.max_containers {
+            self.has_dropped_containers = true;
+            return Err(self.trip_limit("nested form or group containers"));
+        }
+        if self.outer.len() >= self.max_scope_depth() {
+            self.has_hit_depth_limit = true;
+            return Err(self.trip_limit("nested form or group depth"));
+        }
         self.outer.push(self.scope);
         self.scope = Scope { area, is_hidden };
+        Ok(())
     }
 
-    fn narrow(&mut self, area: Rect) {
-        self.push_scope(overlap(area, self.scope.area), self.scope.is_hidden);
+    fn narrow(&mut self, area: Rect) -> Result<(), DeviceError> {
+        self.push_scope(overlap(area, self.scope.area), self.scope.is_hidden)
     }
 
     /// Notes that something was painted, for the area of open metatext.
@@ -398,17 +476,30 @@ impl TextDevice {
         NonZeroU16::new(number).map(LanguageId)
     }
 
-    fn add_text(&mut self, text: &Text, transform: Matrix, paint: Option<&Paint>, painted: Style) {
+    fn add_text(
+        &mut self,
+        text: &Text,
+        transform: Matrix,
+        paint: Option<&Paint>,
+        painted: Style,
+    ) -> Result<(), DeviceError> {
         if self.scope.is_hidden {
-            return;
+            return Ok(());
         }
         let color = paint.map_or(ColorRgba8::BLACK, |paint| self.color(paint));
         for span in &text.spans {
-            self.add_span(span, transform, color, painted);
+            self.add_span(span, transform, color, painted)?;
         }
+        Ok(())
     }
 
-    fn add_span(&mut self, span: &TextSpan, transform: Matrix, color: ColorRgba8, painted: Style) {
+    fn add_span(
+        &mut self,
+        span: &TextSpan,
+        transform: Matrix,
+        color: ColorRgba8,
+        painted: Style,
+    ) -> Result<(), DeviceError> {
         let without_offset = |matrix: Matrix| Matrix {
             e: 0.0,
             f: 0.0,
@@ -423,7 +514,7 @@ impl TextDevice {
             linear.expansion()
         };
         if !(linear.is_finite() && size.is_finite() && size >= MIN_TEXT_SIZE) {
-            return;
+            return Ok(());
         }
         let is_vertical = span.writing_mode == WritingMode::Vertical;
         let font = self.font(&span.font);
@@ -447,12 +538,22 @@ impl TextDevice {
             descent,
             language: span.language.as_ref().and_then(|tag| self.language(tag)),
         };
+        let max_glyphs = self.max_glyphs();
         // Whether the glyph before this one was kept, so that this one can extend it.
         let mut has_previous = false;
         for (index, glyph) in span.glyphs.iter().enumerate() {
+            self.glyphs_seen = self.glyphs_seen.saturating_add(1);
+            if self.glyphs_seen > max_glyphs {
+                self.has_dropped_chars = true;
+                return Err(self.trip_limit("text glyphs per page"));
+            }
             let next_glyph = span.glyphs.get(index + 1);
             has_previous = self.add_glyph(span, glyph, next_glyph, transform, &look, has_previous);
+            if self.has_dropped_chars {
+                return Err(self.trip_limit("text characters per page"));
+            }
         }
+        Ok(())
     }
 
     /// Adds a glyph and returns whether it was kept.
@@ -553,9 +654,21 @@ impl TextDevice {
             node: self.tags.current(),
             seq: self.seq,
         };
+        let max_chars = self.max_characters();
         let is_kept = if let Some(replaced) = &mut self.replaced {
-            replaced.extend(split(&whole, &letters));
-            true
+            if self
+                .chars
+                .len()
+                .saturating_add(replaced.len())
+                .saturating_add(letters.len())
+                <= max_chars
+            {
+                replaced.extend(split(&whole, &letters));
+                true
+            } else {
+                self.has_dropped_chars = true;
+                false
+            }
         } else {
             self.keep(&whole, &letters)
         };
@@ -616,7 +729,11 @@ impl TextDevice {
             return Reading::Continues;
         }
         self.letters.clear();
-        let is_meaningful = |c: char| c != char::REPLACEMENT_CHARACTER && !is_private(c);
+        let is_meaningful = |c: char| {
+            c != char::REPLACEMENT_CHARACTER
+                && !is_private(c)
+                && (!c.is_control() || c.is_whitespace())
+        };
         if text.chars().any(is_meaningful) {
             add_letters(&mut self.letters, text, &self.options);
             return Reading::Letters(Style::default());
@@ -683,7 +800,7 @@ impl TextDevice {
 
     /// Returns `true` when more characters fit, and remembers when they do not.
     fn has_room(&mut self, count: usize) -> bool {
-        let fits = self.chars.len().saturating_add(count) <= self.options.tuning.max_characters;
+        let fits = self.chars.len().saturating_add(count) <= self.max_characters();
         self.has_dropped_chars |= !fits;
         fits
     }
@@ -700,18 +817,34 @@ impl TextDevice {
         let row = (new.pen.y / step).floor() as i64;
         let place = |x: i64, y: i64| (new.ch.c, exponent as i32, x, y);
         let size = new.ch.size;
+        let matches_copy = |old: &RawChar| -> Option<f32> {
+            let distance = (old.pen.x - new.pen.x).hypot(old.pen.y - new.pen.y) / size;
+            if distance > tuning.duplicate_distance
+                || (old.ch.size - size).abs() > 0.1 * size
+                || !old.frame.is_parallel(new.frame, 0.1)
+            {
+                return None;
+            }
+            // Consecutive narrow glyphs (such as condensed dot leaders `......`) advance along
+            // the baseline past the previous glyph instead of overprinting on top of it.
+            let old_advance = (old.frame.u(old.end) - old.frame.u(old.pen)).abs();
+            let new_advance = (new.frame.u(new.end) - new.frame.u(new.pen)).abs();
+            let max_advance = old_advance.max(new_advance);
+            if max_advance > 0.0 {
+                let along_shift = (old.frame.u(new.pen) - old.frame.u(old.pen)).abs();
+                if along_shift > DUPLICATE_ADVANCE_SHARE * max_advance {
+                    return None;
+                }
+            }
+            Some(distance)
+        };
         let mut found = None;
         if let Some(old) = self.chars.last()
             && old.starts
             && old.ch.c == new.ch.c
+            && let Some(distance) = matches_copy(old)
         {
-            let distance = (old.pen.x - new.pen.x).hypot(old.pen.y - new.pen.y) / size;
-            if distance <= tuning.duplicate_distance
-                && (old.ch.size - size).abs() <= 0.1 * size
-                && old.frame.is_parallel(new.frame, 0.1)
-            {
-                found = Some((self.chars.len() - 1, distance));
-            }
+            found = Some((self.chars.len() - 1, distance));
         }
         if found.is_none() {
             'search: for x in column.saturating_sub(1)..=column.saturating_add(1) {
@@ -728,16 +861,11 @@ impl TextDevice {
                             break;
                         };
                         let index = node.char_idx as usize;
-                        if let Some(old) = self.chars.get(index) {
-                            let distance =
-                                (old.pen.x - new.pen.x).hypot(old.pen.y - new.pen.y) / size;
-                            if distance <= tuning.duplicate_distance
-                                && (old.ch.size - size).abs() <= 0.1 * size
-                                && old.frame.is_parallel(new.frame, 0.1)
-                            {
-                                found = Some((index, distance));
-                                break 'search;
-                            }
+                        if let Some(old) = self.chars.get(index)
+                            && let Some(distance) = matches_copy(old)
+                        {
+                            found = Some((index, distance));
+                            break 'search;
                         }
                         node_idx = node.next;
                     }
@@ -833,6 +961,29 @@ impl TextDevice {
     fn replace(&mut self, text: &str, mut painted: Vec<RawChar>, area: Rect) {
         let mut letters = Vec::new();
         add_letters(&mut letters, text, &self.options);
+        // Empty or whitespace-only `/ActualText` (common on Word/InDesign tab dot leaders and
+        // header/footer page numbers) must not silently erase visible painted characters.
+        let has_visible_painted = painted.iter().any(|raw| !raw.ch.c.is_whitespace());
+        if has_visible_painted && letters.iter().all(|c| c.is_whitespace()) {
+            let mut idx = 0;
+            while idx < painted.len() {
+                let end = idx
+                    + 1
+                    + painted[idx + 1..]
+                        .iter()
+                        .take_while(|raw| !raw.starts)
+                        .count();
+                let cluster = &painted[idx..end];
+                if let Some(first) = cluster.first()
+                    && !self.is_copy(first)
+                    && self.has_room(cluster.len())
+                {
+                    self.chars.extend_from_slice(cluster);
+                }
+                idx = end;
+            }
+            return;
+        }
         let Some(&first) = letters.first() else {
             return;
         };
@@ -943,6 +1094,10 @@ impl TextDevice {
                 return;
             }
         }
+        if self.blocks.len() >= self.options.tuning.max_rules {
+            self.has_dropped_shapes = true;
+            return;
+        }
         self.blocks.push(RawBlock {
             content: RawContent::Vector(vector),
             bbox: bounds,
@@ -964,6 +1119,10 @@ impl TextDevice {
         let visible = overlap(bounds, self.scope.area);
         self.touch(visible);
         if !self.options.preserve_images || self.is_excluded(bounds) {
+            return;
+        }
+        if self.blocks.len() >= self.options.tuning.max_rules {
+            self.has_dropped_shapes = true;
             return;
         }
         let alternate = self
@@ -989,6 +1148,14 @@ impl TextDevice {
 
 impl Device for TextDevice {
     fn event(&mut self, event: &Event) -> Result<(), DeviceError> {
+        if let Some(what) = self.limit_exceeded {
+            return Err(DeviceError::LimitExceeded(what));
+        }
+        self.events_seen = self.events_seen.saturating_add(1);
+        if self.events_seen > self.options.tuning.max_events {
+            self.has_hit_event_limit = true;
+            return Err(self.trip_limit("drawing events per page"));
+        }
         self.seq = self.seq.saturating_add(1);
         if self.seq.is_multiple_of(CANCEL_INTERVAL) {
             self.cancel.check()?;
@@ -998,22 +1165,22 @@ impl Device for TextDevice {
                 text,
                 transform,
                 paint,
-            } => self.add_text(text, *transform, Some(paint), Style::FILLED),
+            } => self.add_text(text, *transform, Some(paint), Style::FILLED)?,
             Event::StrokeText {
                 text,
                 transform,
                 paint,
                 ..
-            } => self.add_text(text, *transform, Some(paint), Style::STROKED),
+            } => self.add_text(text, *transform, Some(paint), Style::STROKED)?,
             Event::IgnoreText { text, transform } => {
-                self.add_text(text, *transform, None, Style::INVISIBLE);
+                self.add_text(text, *transform, None, Style::INVISIBLE)?;
             }
             Event::ClipText { text, transform }
             | Event::ClipStrokeText {
                 text, transform, ..
             } => {
-                self.add_text(text, *transform, None, Style::default());
-                self.narrow(event.bounds());
+                self.add_text(text, *transform, None, Style::default())?;
+                self.narrow(event.bounds())?;
             }
             Event::FillPath {
                 path,
@@ -1053,16 +1220,16 @@ impl Device for TextDevice {
             Event::ClipPath { .. }
             | Event::ClipStrokePath { .. }
             | Event::ClipStencil { .. }
-            | Event::BeginGroup(_) => self.narrow(event.bounds()),
+            | Event::BeginGroup(_) => self.narrow(event.bounds())?,
             Event::BeginMask(_) => {
-                self.push_scope(overlap(event.bounds(), self.scope.area), true);
+                self.push_scope(overlap(event.bounds(), self.scope.area), true)?;
             }
             // The finished mask clips until its `PopClip`.
             Event::EndMask => {
                 self.scope.is_hidden = self.outer.last().is_some_and(|outer| outer.is_hidden);
             }
             // The first cell is read where it is defined; its copies show the same text.
-            Event::BeginTile(_) => self.push_scope(Rect::INFINITE, self.scope.is_hidden),
+            Event::BeginTile(_) => self.push_scope(Rect::INFINITE, self.scope.is_hidden)?,
             Event::PopClip | Event::EndGroup | Event::EndTile => {
                 if let Some(outer) = self.outer.pop() {
                     self.scope = outer;
@@ -1071,7 +1238,12 @@ impl Device for TextDevice {
             Event::BeginStructure { role, name, index } => self.tags.begin(*role, name, *index),
             Event::EndStructure => self.tags.end(),
             Event::BeginMetatext { kind, text } => self.begin_metatext(*kind, text),
-            Event::EndMetatext => self.end_metatext(),
+            Event::EndMetatext => {
+                self.end_metatext();
+                if self.has_dropped_chars {
+                    return Err(self.trip_limit("text characters per page"));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1095,7 +1267,10 @@ impl TextPage {
             cancel: cancel.clone(),
             ..ReplayOptions::default()
         };
-        list.replay(&mut device, &replay)?;
+        match list.replay(&mut device, &replay) {
+            Ok(()) | Err(DeviceError::LimitExceeded(_)) => {}
+            Err(err) => return Err(err),
+        }
         device.into_page()
     }
 }
@@ -1495,6 +1670,165 @@ mod tests {
         assert_eq!(
             page.flatten(&FlattenOptions::default()).as_str().trim(),
             "\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn exponential_nested_form_xobject_text_bomb_exits_quickly_and_bounded() {
+        use rupdf_display::{BlendMode, Group};
+
+        let library = FontLibrary::bundled();
+        let font = library
+            .standard14("Helvetica")
+            .expect("bundled Helvetica font");
+        let mut span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            Matrix::new(10.0, 0.0, 0.0, -10.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let gid = font.glyph_for_char('A').expect("glyph id");
+        span.push(
+            Some(gid),
+            Point::new(10.0, 20.0),
+            0.667,
+            u32::from(b'A'),
+            "A",
+        );
+        let text_event = Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        };
+        let group_event = Event::BeginGroup(Arc::new(Group {
+            area: Rect::new(0.0, 0.0, 612.0, 792.0),
+            transform: Matrix::IDENTITY,
+            space: None,
+            isolated: false,
+            knockout: false,
+            blend_mode: BlendMode::Normal,
+            alpha: 1.0,
+        }));
+
+        // Simulate a 12-level ternary Form XObject bomb (3^12 = 531,441 leaf invocations).
+        fn expand(
+            depth: u32,
+            device: &mut TextDevice,
+            group_event: &Event,
+            text_event: &Event,
+            visited: &mut usize,
+        ) -> Result<(), DeviceError> {
+            *visited += 1;
+            device.event(group_event)?;
+            if depth == 0 {
+                device.event(text_event)?;
+            } else {
+                for _ in 0..3 {
+                    expand(depth - 1, device, group_event, text_event, visited)?;
+                }
+            }
+            device.event(&Event::EndGroup)
+        }
+
+        let mut opts = StextOptions::default();
+        opts.tuning.max_containers = 1_024;
+        let mut device = TextDevice::new(Rect::new(0.0, 0.0, 612.0, 792.0), opts);
+        let mut visited = 0_usize;
+        let err = expand(12, &mut device, &group_event, &text_event, &mut visited)
+            .expect_err("exponential form bomb must hit container bound");
+        assert!(matches!(err, DeviceError::LimitExceeded(_)), "{err:?}");
+        assert!(
+            visited <= 1_030,
+            "bomb must stop immediately at container cap, visited {visited}"
+        );
+        let page = device.into_page().expect("bounded page still assembles");
+        assert!(
+            !page.warnings().is_empty(),
+            "truncation warning must be recorded"
+        );
+    }
+
+    #[test]
+    fn condensed_dot_leaders_and_empty_or_tab_actual_text_are_preserved() {
+        let library = FontLibrary::bundled();
+        let font = library
+            .standard14("Helvetica")
+            .expect("bundled Helvetica font");
+        let gid_dot = font.glyph_for_char('.').expect("dot glyph");
+        let mut span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            // Horizontally condensed 10 pt font where each dot advances only 0.8 pt (< 0.1 em height).
+            Matrix::new(3.0, 0.0, 0.0, -10.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let mut x = 80.0_f32;
+        for _ in 0..12 {
+            span.push(
+                Some(gid_dot),
+                Point::new(x, 100.0),
+                0.278,
+                u32::from(b'.'),
+                ".",
+            );
+            x += 0.278 * 3.0;
+        }
+
+        let mut builder = DisplayList::builder(Rect::new(0.0, 0.0, 400.0, 200.0));
+        // Wrap dot leader in empty/tab `/ActualText` as Word/InDesign TOCs do.
+        builder.push(Event::BeginMetatext {
+            kind: MetatextKind::ActualText,
+            text: Arc::from("\t"),
+        });
+        builder.push(Event::FillText {
+            text: Arc::new(Text { spans: vec![span] }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        builder.push(Event::EndMetatext);
+
+        // Also test a top page number wrapped in empty `/ActualText ()`.
+        let mut num_span = TextSpan::new(
+            TextFont::Font(font.clone()),
+            Matrix::new(10.0, 0.0, 0.0, -10.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        let gid_7 = font.glyph_for_char('7').expect("7 glyph");
+        num_span.push(
+            Some(gid_7),
+            Point::new(360.0, 24.0),
+            0.556,
+            u32::from(b'7'),
+            "7",
+        );
+        builder.push(Event::BeginMetatext {
+            kind: MetatextKind::ActualText,
+            text: Arc::from(""),
+        });
+        builder.push(Event::FillText {
+            text: Arc::new(Text {
+                spans: vec![num_span],
+            }),
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.0),
+        });
+        builder.push(Event::EndMetatext);
+
+        let page = TextPage::from_display_list(
+            &builder.finish(),
+            &StextOptions::default(),
+            &CancelToken::new(),
+        )
+        .expect("text page");
+        let text = page.flatten(&FlattenOptions::default());
+        assert_eq!(
+            text.as_str().chars().filter(|&c| c == '.').count(),
+            12,
+            "all 12 dot leader dots must be preserved: {:?}",
+            text.as_str()
+        );
+        assert!(
+            text.as_str().contains('7'),
+            "top page number must be preserved: {:?}",
+            text.as_str()
         );
     }
 }

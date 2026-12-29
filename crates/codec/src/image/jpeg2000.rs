@@ -16,7 +16,7 @@ use hayro_jpeg2000::{DecodeSettings, Image};
 use super::bytes::Endian;
 use super::{
     AlphaMode, DecodeOptions, ImageData, ImageFormat, ImageInfo, Outcome, SampleModel, only_frame,
-    shrink,
+    shrink, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -43,7 +43,6 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     only_frame(options)?;
     let file = File::read(data)?;
     let colors = file.colors()?;
-    file.size.check_blocks(file.stream, options.limit)?;
 
     // Averaging palette numbers would give wrong colors.
     let mixes = file
@@ -53,6 +52,17 @@ pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     let reduce = options.reduce.min(31);
     let max_reduce = if mixes { reduce } else { 0 };
     let out_bits = file.output_bits(&colors);
+    let samples = colors.model.components() + usize::from(colors.alpha != AlphaMode::None);
+    validate_decode_dimensions(
+        file.size.width,
+        file.size.height,
+        samples,
+        out_bits,
+        data.len(),
+        options.limit,
+        max_reduce,
+    )?;
+    file.size.check_blocks(file.stream, options.limit)?;
 
     let chroma_bits = [
         colors.order.get(1).map_or(16, |&ch| file.channels[ch].bits),

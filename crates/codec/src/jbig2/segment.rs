@@ -8,8 +8,10 @@ use crate::bits::Bits;
 const TRUNCATED: CodecError = CodecError::Corrupt("JBIG2 data ends too soon");
 const BAD_HEADER: CodecError = CodecError::Corrupt("JBIG2 segment header");
 
-/// The kind of a generic region that is drawn at once. Only it may have an unknown length.
+/// Immediate generic region kinds that may carry an unknown (`0xFFFFFFFF`) data length (T.88,
+/// 7.2.7).
 const IMMEDIATE_GENERIC_REGION: u32 = 38;
+const IMMEDIATE_LOSSLESS_GENERIC_REGION: u32 = 39;
 
 /// Reads a big-endian number of 1 to 4 bytes.
 pub(super) fn number(bits: &mut Bits<'_>, bytes: u32) -> Result<u32, CodecError> {
@@ -75,28 +77,57 @@ impl SegmentHeader {
         })
     }
 
-    /// Takes the data of this segment, or what there is of it.
-    pub(super) fn take_data<'a>(&self, bits: &mut Bits<'a>) -> Result<&'a [u8], CodecError> {
+    /// Takes the data of this segment, or what there is of it, along with whether an unknown-length
+    /// generic region actually carried a trailing marker + 4-byte row count.
+    pub(super) fn take_data<'a>(
+        &self,
+        bits: &mut Bits<'a>,
+    ) -> Result<(&'a [u8], bool), CodecError> {
         let rest = bits.rest();
-        let length = match self.length {
-            Some(length) => length,
-            None if self.kind == IMMEDIATE_GENERIC_REGION => open_length(rest),
+        let (length, has_row_count) = match self.length {
+            Some(length) => (length, false),
+            None if matches!(
+                self.kind,
+                IMMEDIATE_GENERIC_REGION | IMMEDIATE_LOSSLESS_GENERIC_REGION
+            ) =>
+            {
+                open_length(rest)
+            }
             None => return Err(BAD_HEADER),
         };
-        Ok(bits.take_bytes(length.min(rest.len())).unwrap_or(rest))
+        let slice = bits.take_bytes(length.min(rest.len())).unwrap_or(rest);
+        Ok((slice, has_row_count && slice.len() >= length))
     }
 }
 
-/// Finds the end of a generic region of unknown length: a marker, then the number of rows.
-fn open_length(data: &[u8]) -> usize {
-    /// Bytes before the coded data, up to and including the flags.
+/// Finds the end of a generic region of unknown length: a marker, then the 4-byte row count.
+///
+/// Returns `(byte_length, has_row_count)`. When the end marker was stripped/omitted, consumes the
+/// remaining bytes and reports `has_row_count == false` so compressed payload bytes are never
+/// misinterpreted as a trailing row count.
+fn open_length(data: &[u8]) -> (usize, bool) {
+    /// Bytes before the adaptive-template offsets or MMR data: 17-byte region info + 1 flags byte.
     const HEADER: usize = 18;
-    let uses_mmr = data.get(HEADER - 1).is_some_and(|flags| flags & 1 != 0);
+    let flags = data.get(HEADER - 1).copied().unwrap_or(0);
+    let uses_mmr = flags & 1 != 0;
     let marker = if uses_mmr { [0x00, 0x00] } else { [0xFF, 0xAC] };
-    let coded = data.get(HEADER..).unwrap_or_default();
+    // Skip adaptive-template offset bytes in arithmetic generic regions (8 bytes for template 0,
+    // 2 bytes for templates 1..=3) so an AT offset pair cannot falsely match `0xFF 0xAC`.
+    let at_bytes = if uses_mmr {
+        0
+    } else if (flags >> 1) & 3 == 0 {
+        8
+    } else {
+        2
+    };
+    let coded_start = HEADER + at_bytes;
+    let coded = data.get(coded_start..).unwrap_or_default();
     match coded.windows(2).position(|pair| pair == marker) {
-        Some(position) => HEADER + position + 2 + 4,
-        None => data.len(),
+        Some(position) => {
+            let end = coded_start + position + 2 + 4;
+            (end, end <= data.len())
+        }
+        None => (data.len(), false),
     }
 }
 

@@ -12,8 +12,9 @@ use rupdf_display::{
 use rupdf_font::{GlyphId, WritingMode};
 use rupdf_stext::{
     BlockContent, FlattenOptions, ImageOutput, IndexError, NeedleSyntax, OutputFormat,
-    OutputOptions, SearchDirection, SearchIndex, SearchOptions, Searcher, SelectionMode,
-    StextOptions, Style, TableKind, TextPage, TextRole, TextWriter, Tuning, join_tables,
+    OutputOptions, ReadingOrder, SearchDirection, SearchIndex, SearchOptions, Searcher,
+    SelectionMode, StextOptions, Style, TableKind, TextPage, TextRole, TextWriter, Tuning,
+    join_tables,
 };
 
 /// A font whose glyphs are half an em wide and draw nothing.
@@ -915,5 +916,109 @@ fn markdown_joins_continued_multi_page_tables_and_indents_nested_lists_like_xhtm
         xhtml,
         "<div id=\"page0\">\n<ul>\n<li>Outer one\n<ul>\n<li>Inner a\n<ol>\n\
          <li value=\"1\">Deep i</li>\n</ol>\n</li>\n</ul>\n</li>\n<li>Outer two</li>\n</ul>\n</div>\n"
+    );
+}
+
+#[test]
+fn dot_leaders_and_top_page_numbers_are_preserved_by_default() {
+    let mut canvas = Canvas::new();
+    // Top page number inside an Artifact tag on a mostly-tagged page.
+    canvas.tag(StructureRole::Artifact, 0);
+    canvas.text(540.0, 92.0, 10.0, "42");
+    canvas.list.push(Event::EndStructure);
+
+    canvas.tag(StructureRole::Document, 0);
+    canvas.tag(StructureRole::Paragraph, 0);
+    canvas.text(50.0, 140.0, 10.0, "Espresso");
+    // Widely spaced dot leader (1.2 em gap between dots) wrapped in tab ActualText.
+    canvas.list.push(Event::BeginMetatext {
+        kind: MetatextKind::ActualText,
+        text: Arc::from("\t"),
+    });
+    for i in 0..8 {
+        canvas.text(105.0 + i as f32 * 16.0, 140.0, 10.0, ".");
+    }
+    canvas.list.push(Event::EndMetatext);
+    canvas.text(235.0, 140.0, 10.0, "$3.50");
+    canvas.list.push(Event::EndStructure);
+
+    canvas.tag(StructureRole::Paragraph, 1);
+    canvas.text(50.0, 170.0, 10.0, "Closing note");
+    canvas.list.push(Event::EndStructure);
+    canvas.list.push(Event::EndStructure);
+
+    let page = canvas.page(&StextOptions::default());
+    let extracted = lines(&page);
+    assert_eq!(
+        extracted.first().map(String::as_str),
+        Some("42"),
+        "top artifact page number must stay at top, got {extracted:?}"
+    );
+    let toc_line = extracted
+        .iter()
+        .find(|l| l.contains("Espresso"))
+        .expect("TOC line present");
+    let (leader_part, _) = toc_line
+        .split_once("$3.50")
+        .expect("price must stay on the dot-leader line");
+    assert_eq!(
+        leader_part.chars().filter(|&c| c == '.').count(),
+        8,
+        "all 8 dot-leader periods must remain intact on one line: {toc_line:?}"
+    );
+    assert_eq!(extracted.last().map(String::as_str), Some("Closing note"));
+}
+
+#[test]
+fn lower_page_bullet_list_is_not_reordered_as_footnote() {
+    let mut canvas = Canvas::new();
+    canvas.text(50.0, 100.0, 12.0, "Main introduction paragraph text");
+    // Smaller 11 pt bullet list at y = 420 (52.5% down an 800 pt page) followed by body text.
+    canvas.text(50.0, 420.0, 11.0, "- First item");
+    canvas.text(50.0, 434.0, 11.0, "- Second item");
+    canvas.text(300.0, 480.0, 12.0, "Following summary block");
+
+    let page = canvas.page(&StextOptions::default());
+    let extracted = lines(&page);
+    let first_idx = extracted
+        .iter()
+        .position(|l| l.contains("First item"))
+        .expect("first bullet");
+    let follow_idx = extracted
+        .iter()
+        .position(|l| l.contains("Following summary"))
+        .expect("following block");
+    assert!(
+        first_idx < follow_idx,
+        "mid-page bullet list must precede following text: {extracted:?}"
+    );
+}
+
+#[test]
+fn reading_order_stream_preserves_exact_content_stream_order() {
+    let mut canvas = Canvas::new();
+    // Paint interleaved left/right rows and an out-of-y footer in explicit stream order.
+    canvas.text(50.0, 40.0, 10.0, "Page 1");
+    canvas.text(50.0, 120.0, 10.0, "Row 1 Left");
+    canvas.text(320.0, 120.0, 10.0, "Row 1 Right");
+    canvas.text(50.0, 134.0, 10.0, "Row 2 Left");
+    canvas.text(320.0, 134.0, 10.0, "Row 2 Right");
+    canvas.text(50.0, 80.0, 10.0, "Painted Last");
+
+    let (opts, warnings) = StextOptions::parse("reading-order=stream").expect("valid stream opt");
+    assert!(warnings.is_empty());
+    assert_eq!(opts.reading_order, ReadingOrder::Stream);
+
+    let page = canvas.page(&opts);
+    assert_eq!(
+        lines(&page),
+        [
+            "Page 1",
+            "Row 1 Left",
+            "Row 1 Right",
+            "Row 2 Left",
+            "Row 2 Right",
+            "Painted Last",
+        ]
     );
 }
