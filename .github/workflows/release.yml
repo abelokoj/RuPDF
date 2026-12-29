@@ -985,13 +985,22 @@ jobs:
           working-directory: bindings/python
           args: --manifest-path Cargo.toml --out dist-sdist
 
+      - name: Stage Python wheel and sdist artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bindings/python/out
+          cp bindings/python/dist/* bindings/python/out/
+          if [ -d bindings/python/dist-sdist ]; then
+            cp bindings/python/dist-sdist/* bindings/python/out/
+          fi
+          ls -lh bindings/python/out/
+
       - name: Upload Python wheel and sdist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-python-${{ matrix.name }}
-          path: |
-            bindings/python/dist/*
-            bindings/python/dist-sdist/*
+          path: bindings/python/out/*
           if-no-files-found: error
 
   wasm-typescript:
@@ -1218,12 +1227,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          find dist -mindepth 2 -type f -exec mv -t dist {} +
+          find dist -mindepth 1 -type d -empty -delete
           (
             cd dist
             LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
               | sort \
               | xargs -r sha256sum > SHA256SUMS.txt
           )
+          test -s dist/SHA256SUMS.txt
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
