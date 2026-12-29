@@ -846,6 +846,7 @@ jobs:
             manylinux: auto
             rust_target: ''
             msvc_arch: ''
+            use_zig: false
             sdist: true
           - name: linux-aarch64
             os: ubuntu-24.04-arm
@@ -853,13 +854,15 @@ jobs:
             manylinux: auto
             rust_target: ''
             msvc_arch: ''
+            use_zig: false
             sdist: false
           - name: linux-x86
             os: ubuntu-latest
-            target: x86
-            manylinux: 2_28
-            rust_target: ''
+            target: i686-unknown-linux-gnu
+            manylinux: 'off'
+            rust_target: i686-unknown-linux-gnu
             msvc_arch: ''
+            use_zig: true
             sdist: false
           - name: linux-armv7
             os: ubuntu-latest
@@ -867,6 +870,7 @@ jobs:
             manylinux: auto
             rust_target: ''
             msvc_arch: ''
+            use_zig: false
             sdist: false
           - name: musllinux-x86_64
             os: ubuntu-latest
@@ -874,6 +878,7 @@ jobs:
             manylinux: musllinux_1_2
             rust_target: ''
             msvc_arch: ''
+            use_zig: false
             sdist: false
           - name: windows-x64
             os: windows-latest
@@ -881,6 +886,7 @@ jobs:
             manylinux: ''
             rust_target: x86_64-pc-windows-msvc
             msvc_arch: x64
+            use_zig: false
             sdist: false
           - name: windows-x86
             os: windows-latest
@@ -888,6 +894,7 @@ jobs:
             manylinux: ''
             rust_target: i686-pc-windows-msvc
             msvc_arch: amd64_x86
+            use_zig: false
             sdist: false
           - name: windows-arm64
             os: windows-latest
@@ -895,6 +902,7 @@ jobs:
             manylinux: ''
             rust_target: aarch64-pc-windows-msvc
             msvc_arch: amd64_arm64
+            use_zig: false
             sdist: false
           - name: macos-aarch64
             os: macos-latest
@@ -902,6 +910,7 @@ jobs:
             manylinux: ''
             rust_target: aarch64-apple-darwin
             msvc_arch: ''
+            use_zig: false
             sdist: false
           - name: macos-x86_64
             os: macos-latest
@@ -909,6 +918,7 @@ jobs:
             manylinux: ''
             rust_target: x86_64-apple-darwin
             msvc_arch: ''
+            use_zig: false
             sdist: false
     steps:
       - uses: actions/checkout@v4
@@ -918,17 +928,22 @@ jobs:
           python-version: "3.12"
 
       - name: Set up Rust toolchain
-        if: runner.os != 'Linux' || matrix.sdist
+        if: runner.os != 'Linux' || matrix.sdist || matrix.use_zig
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust build artifacts
-        if: runner.os != 'Linux'
+        if: runner.os != 'Linux' || matrix.use_zig
         uses: Swatinem/rust-cache@v2
         with:
           key: release-python-${{ matrix.name }}
           workspaces: bindings/python
+
+      - name: Install Zig cross-linker
+        if: matrix.use_zig
+        shell: bash
+        run: python -m pip install --upgrade ziglang
 
       - name: Configure MSVC toolchain
         if: runner.os == 'Windows'
@@ -944,7 +959,7 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           rust-toolchain: stable
           before-script-linux: if command -v rustup >/dev/null 2>&1; then rustup update stable --no-self-update; fi
-          args: --release --out dist
+          args: ${{ matrix.use_zig && '--release --out dist --zig --compatibility manylinux_2_28' || '--release --out dist' }}
 
       - name: Build Python sdist
         if: matrix.sdist

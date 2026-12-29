@@ -17,7 +17,6 @@ android {
     sourceSets {
         getByName("main") {
             java.srcDirs("src/main/java", "../java")
-            java.exclude("**/RuPdfTest.java", "**/JniSmokeTest.java")
             jniLibs.srcDirs("src/main/jniLibs")
         }
     }
@@ -26,4 +25,8 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+}
+
+tasks.withType<JavaCompile>().configureEach {
+    exclude("**/*Test.java")
 }
