@@ -10,7 +10,7 @@
 
 ### เร็ว ปลอดภัย ด้วย Pure Rust ล้วน
 
-เอนจินจัดการเอกสารแบบอิสระที่ปลอดภัยด้านหน่วยความจำ 100% (`#![forbid(unsafe_code)]`) สำหรับ PDF, Office, อีบุ๊ก, EPS, SVG, OCR, บาร์โค้ด, การลบข้อมูลลับถาวร, การลงนามดิจิทัล และ RAG — พัฒนาขึ้นใหม่ทั้งหมดด้วย Pure Rust โดยไม่มีไลบรารีเอนจิน C/C++ เลย มาพร้อมคราตแบบโมดูลาร์ `rupdf` และ `ruoffice`, CLI 43 คำสั่งย่อย, โปรแกรมอ่านเดสก์ท็อปเร่งความเร็วด้วย GPU, WebViewer บนเบราว์เซอร์, เซิร์ฟเวอร์ MCP แบบแซนด์บ็อกซ์ และไบน์ดิงเนทีฟอีก 6 ภาษา
+เอนจินจัดการเอกสารแบบอิสระที่ปลอดภัยด้านหน่วยความจำ 100% (`#![forbid(unsafe_code)]`) พัฒนาขึ้นใหม่ทั้งหมดด้วย Pure Rust โดยไม่มีไลบรารีเอนจิน C/C++ เลย ครอบคลุมทั้ง PDF, Office, อีบุ๊ก, EPS, SVG, OCR, บาร์โค้ด, การลบข้อมูลลับถาวร, การลงนามดิจิทัล และ RAG ผ่านคราตแบบโมดูลาร์ `rupdf` และ `ruoffice` เวิร์กสเปซนี้มาพร้อม CLI 43 คำสั่งย่อย, โปรแกรมอ่านเดสก์ท็อปเร่งความเร็วด้วย GPU, WebViewer บนเบราว์เซอร์, เซิร์ฟเวอร์ MCP แบบแซนด์บ็อกซ์ และไบน์ดิงเนทีฟอีก 6 ภาษา
 
 <a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="เวอร์ชัน v0.1.0-beta.1"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android และ WASM"></a>
@@ -21,14 +21,10 @@
 <a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Docs-rupdf.readthedocs.io-DC2626?style=flat-square&logo=readthedocs&logoColor=white" alt="เอกสาร Read the Docs"></a>
 <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="สัญญาอนุญาต AGPL-3.0-or-later"></a>
 
-<br>
-
 <a href="#why-it-exists">เหตุผลที่สร้าง</a> · <a href="#overview">ภาพรวม</a> · <a href="#independent-benchmarks">ผลทดสอบประสิทธิภาพ</a> · <a href="#download">ดาวน์โหลด</a> · <a href="#the-tour">เจาะลึกความสามารถ</a> · <a href="#security-and-safety">ความปลอดภัย</a> · <a href="#cli-and-sdks">CLI และ SDKs</a> · <a href="#faq">คำถามที่พบบ่อย</a> · <a href="#build-it-yourself">คอมไพล์เอง</a>
 
-<br>
-
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download_Latest_Release-Windows_%7C_macOS_%7C_Linux_%7C_Mobile-168349?style=for-the-badge&logo=github&logoColor=white" alt="ดาวน์โหลดเวอร์ชันล่าสุด"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Documentation-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="อ่านเอกสารประกอบ"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.1-168349?style=for-the-badge&logo=github&logoColor=white" alt="ดาวน์โหลด v0.1.0-beta.1"></a>
+<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Docs-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="อ่านเอกสารประกอบ"></a>
 
 </div>
 
@@ -38,11 +34,11 @@
 
 ## 💡 เหตุผลที่สร้าง RuPDF
 
-ไฟล์ PDF, ชุดเอกสาร Office, ฟอนต์ และรูปภาพฝังตัวที่ไม่น่าเชื่อถือ ถือเป็นหนึ่งในพื้นผิวการโจมตีของพาร์เซอร์ที่มีความเสี่ยงสูงสุดในซอฟต์แวร์ยุคใหม่ แต่ระบบประมวลผลเอกสารส่วนใหญ่ยังคงนำไลบรารี C และ C++ อายุหลายสิบปีมาต่อเข้าด้วยกันสำหรับการเรนเดอร์ แยกรันไทม์ต่างหากสำหรับการแปลง Office และ OCR ใช้เพียงการวาดกล่องทับแบบเปราะบางในการปกปิดข้อมูลลับ และติดล็อกคอนเท็กซ์รายเธรดที่เป็นอุปสรรคต่อเซิร์ฟเวอร์มัลติคอร์และ WebAssembly
+ไฟล์ PDF, ชุดเอกสาร Office, ฟอนต์ และรูปภาพฝังตัวที่ไม่น่าเชื่อถือ ถือเป็นหนึ่งในพื้นผิวการโจมตีของพาร์เซอร์ที่มีความเสี่ยงสูงสุดในซอฟต์แวร์ยุคใหม่ แต่ระบบประมวลผลเอกสารส่วนใหญ่ยังคงนำไลบรารี C และ C++ อายุหลายสิบปีมาต่อเข้าด้วยกันสำหรับการเรนเดอร์ พร้อมแยกรันไทม์ต่างหากสำหรับการแปลง Office และ OCR อีกทั้งยังอาศัยการวาดกล่องทับแบบเปราะบางในการปกปิดข้อมูลลับ และล็อกคอนเท็กซ์รายเธรดที่เป็นอุปสรรคต่อเซิร์ฟเวอร์มัลติคอร์และ WebAssembly
 
-**RuPDF** เลือกเส้นทางใหม่ตั้งแต่ศูนย์ พาร์เซอร์ทุกตัว ตัวถอดรหัสภาพ ระบบจัดการสี ICC ตัวจัดรูปตัวอักษร OpenType ตัวแรสเตอร์ซอฟต์แวร์ เอนจินจัดหน้า Office/อีบุ๊ก ตัวอ่าน-สร้างบาร์โค้ด รันไทม์ OCR และระบบลงนามดิจิทัล ทั้งหมดอยู่ในเวิร์กสเปซ Pure Rust เดียวที่บังคับใช้ `#![forbid(unsafe_code)]` ปราศจากไลบรารีเอนจิน C/C++ และใช้สแนปช็อตเอกสารแบบไม่เปลี่ยนแปลงที่รองรับ `Send + Sync` เอนจินเดียวขับเคลื่อนทั้ง CLI แบบมัลติคอล 43 คำสั่งย่อย, โปรแกรมอ่านเดสก์ท็อป GPU เนทีฟ, WebViewer บนเบราว์เซอร์, เซิร์ฟเวอร์ MCP แบบแซนด์บ็อกซ์, คราต Rust แบบโมดูลาร์ (`rupdf` และ `ruoffice`) และไบน์ดิงเนทีฟอีก 6 ภาษา
+**RuPDF** เลือกเส้นทางใหม่ตั้งแต่ศูนย์ พาร์เซอร์ทุกตัว ตัวถอดรหัสภาพ ระบบจัดการสี ICC ตัวจัดรูปตัวอักษร OpenType ตัวแรสเตอร์ซอฟต์แวร์ เอนจินจัดหน้า Office/อีบุ๊ก ตัวอ่าน-สร้างบาร์โค้ด รันไทม์ OCR และระบบลงนามดิจิทัล ทั้งหมดอยู่ในเวิร์กสเปซ Pure Rust เดียวที่บังคับใช้ `#![forbid(unsafe_code)]` เอนจินนี้ปราศจากไลบรารี C/C++ และเปิดให้ใช้งานสแนปช็อตเอกสารแบบไม่เปลี่ยนแปลงที่รองรับ `Send + Sync` เอนจินเดียวขับเคลื่อนทั้ง CLI แบบมัลติคอล 43 คำสั่งย่อย, โปรแกรมอ่านเดสก์ท็อป GPU เนทีฟ, WebViewer บนเบราว์เซอร์, เซิร์ฟเวอร์ MCP แบบแซนด์บ็อกซ์, คราต Rust แบบโมดูลาร์ (`rupdf` และ `ruoffice`) และไบน์ดิงเนทีฟอีก 6 ภาษา
 
-> **สถานะเบต้า (`v0.1.0-beta.1`):** ตัวเรนเดอร์ การกู้คืนไฟล์เสียหาย เอนจินลบข้อมูลลับถาวร และตัวตรวจสอบลายเซ็นดิจิทัลของ RuPDF ผ่านการทดสอบเปรียบเทียบอย่างอิสระกับ MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf และ pyHanko แล้ว API สาธารณะและการตรวจสอบมาตรฐาน PDF/A ยังคงพัฒนาอย่างต่อเนื่อง — สำหรับการรับรองมาตรฐานเก็บถาวร PDF/A ที่มีผลผูกพันทางกฎหมาย ให้รัน [`veraPDF`](https://verapdf.org/) ภายนอกควบคู่ไปกับ RuPDF
+> **สถานะเบต้า (`v0.1.0-beta.1`):** ตัวเรนเดอร์ การกู้คืนไฟล์เสียหาย เอนจินลบข้อมูลลับถาวร และตัวตรวจสอบลายเซ็นดิจิทัลของ RuPDF ผ่านการทดสอบเปรียบเทียบอย่างอิสระกับ MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf และ pyHanko แล้ว API สาธารณะและการตรวจสอบมาตรฐาน PDF/A ยังคงพัฒนาอย่างต่อเนื่อง สำหรับการรับรองมาตรฐานเก็บถาวร PDF/A ที่มีผลผูกพันทางกฎหมาย ให้รัน [`veraPDF`](https://verapdf.org/) ภายนอกควบคู่ไปกับ RuPDF
 
 ---
 
@@ -54,7 +50,7 @@ RuPDF ผสานเอกสารเลย์เอาต์คงที่ �
 
 <table>
 <tr>
-<td width="33%" valign="top"><h3>⚡ ความเร็วระดับ C/C++ อย่างปลอดภัย</h3><p>อัตราความคลาดเคลื่อนภาพเดี่ยวเพียง <b>0.21%</b> จาก PDF ที่ไม่เคยใช้พัฒนา 572 ไฟล์ (เท่ากับ PDFium และ hayro), อันดับ <b>#1</b> ในการเรนเดอร์หนังสือ 1,200 หน้า (<code>21.2 s</code> หลังหักเวลาสตาร์ตอัป), <b>เร็วกว่า 2.55&times;</b> เมื่อเทียบกับ MuPDF CLI ที่ 8 เธรด และ <b>0 แครช</b> จากไฟล์เสียหาย 3,000 ไฟล์</p></td>
+<td width="33%" valign="top"><h3>⚡ ความเร็วระดับ C/C++ อย่างปลอดภัย</h3><p>อัตราความคลาดเคลื่อนภาพเดี่ยวเพียง <b>0.21%</b> จาก PDF ที่ไม่เคยใช้พัฒนา 572 ไฟล์ เท่ากับ PDFium และ hayro พร้อม <b>0 แครช</b> จากไฟล์เสียหาย 3,000 ไฟล์ คว้าอันดับ <b>#1</b> ในการเรนเดอร์หนังสือ 1,200 หน้า (<code>21.2 s</code> หลังหักเวลาสตาร์ตอัป) และ <b>เร็วกว่า 2.55&times;</b> เมื่อเทียบกับ MuPDF CLI ที่ 8 เธรด</p></td>
 <td width="33%" valign="top"><h3>🔐 ความปลอดภัยและการลบข้อมูลลับจริง</h3><p>บังคับใช้ <code>#![forbid(unsafe_code)]</code> ทั้งเวิร์กสเปซและนโยบายปลอดเอนจิน C/C++, กำหนดเพดานเข้มงวดด้วย <code>Limits</code>/<code>--timeout</code>, กวาดล้างจุดซ่อนข้อมูลลับได้ <b>36/39</b> จุด (พร้อม <code>--scrub-attachments</code>) และตรวจจับการปลอมแปลงลายเซ็นได้ครบ <b>16/16</b> รูปแบบ</p></td>
 <td width="33%" valign="top"><h3>🖥️ เอนจินเดียว ใช้ได้ทุกแพลตฟอร์ม</h3><p>รองรับไฟล์เข้า <b>29+</b> สู่ไฟล์ออก <b>35+</b> รูปแบบ (PDF, Office, EPS, อีบุ๊ก, OCR, บาร์โค้ด 21 ชนิด), คราต <code>rupdf</code> แบบโมดูลาร์และ <code>ruoffice</code> ขนาดกะทัดรัด, CLI 43 คำสั่งย่อย, ตัวอ่านเดสก์ท็อป GPU, WebViewer บนเบราว์เซอร์, เซิร์ฟเวอร์ MCP และ SDK เนทีฟ 6 ภาษา</p></td>
 </tr>
@@ -77,13 +73,13 @@ RuPDF ผสานเอกสารเลย์เอาต์คงที่ �
 
 ## 📊 ผลทดสอบประสิทธิภาพอย่างอิสระ
 
-วัดผลบน **ไฟล์ PDF ใช้งานจริงที่ไม่เคยใช้ระหว่างพัฒนา RuPDF เลย** (28 ธันวาคม 2026, AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, เอาต์พุตไม่บีบอัด 150 DPI, **ตัดเวลาเริ่มโปรเซสออก** เพื่อเปรียบเทียบอัตราการประมวลผลจริงของไลบรารีอย่างเป็นธรรม) ดูรายละเอียดวิธีการทดสอบ ช่วงความเชื่อมั่น ข้อควรระวัง และชุดทดสอบรีเกรสชัน CI ได้ที่ [ผลทดสอบประสิทธิภาพและการตรวจสอบ](../benchmarks/index.md)
+การทดสอบทั้งหมดรันบน **ไฟล์ PDF ใช้งานจริงที่ไม่เคยใช้ระหว่างพัฒนา RuPDF เลย** (28 ธันวาคม 2026, AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, เอาต์พุตไม่บีบอัด 150 DPI) โดย **ตัดเวลาเริ่มโปรเซสออก** เพื่อเปรียบเทียบอัตราการประมวลผลจริงของไลบรารีอย่างเป็นธรรม ดูรายละเอียดวิธีการทดสอบ ช่วงความเชื่อมั่น ข้อควรระวัง และชุดทดสอบรีเกรสชัน CI ได้ที่ [ผลทดสอบประสิทธิภาพและการตรวจสอบ](../benchmarks/index.md)
 
 | การทดสอบ | RuPDF `0.1.0` | MuPDF `1.28.7` | PDFium `162.0` | เอนจินอื่น |
 |---|---|---|---|---|
-| **ความแม่นยำด้านภาพ** (PDF ที่ไม่เคยเห็น 572 ไฟล์จาก GovDocs1 + SafeDocs, 1,031 หน้า — อัตราภาพผิดเพี้ยนเดี่ยว ยิ่งต่ำยิ่งดี) | **`0.21%`** (2 หน้า; ตรงกับ MuPDF **98.9%**) | `0.42%` (4 หน้า) | `0.21%` (2 หน้า) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.55%` (15 หน้า) |
+| **ความแม่นยำด้านภาพ** (PDF ที่ไม่เคยเห็น 572 ไฟล์จาก GovDocs1 + SafeDocs, 1,031 หน้า, อัตราภาพผิดเพี้ยนเดี่ยว, ยิ่งต่ำยิ่งดี) | **`0.21%`** (2 หน้า, ตรงกับ MuPDF **98.9%**) | `0.42%` (4 หน้า) | `0.21%` (2 หน้า) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.55%` (15 หน้า) |
 | **หนังสือขนาดยาว** (12 &times; 100 หน้า = 1,200 หน้า หักเวลาสตาร์ตอัป) | **`21.2 s` (#1)** | `21.5 s` | `23.8 s` | hayro `33.7 s`, Poppler `44.3 s`, Xpdf `51.1 s` |
-| **ไฟล์ผสม** (40 ไฟล์ &le;8 หน้า หักเวลาสตาร์ตอัป) | `12.4 s` (`1.11x` MuPDF, `1.09x` PDFium) | `11.6 s` | **`10.2 s`** | hayro `13.5 s`, Xpdf `19.8 s`, Poppler `21.3 s`; เร็วกว่า Ghostscript/pdf.js/PDFBox 3&ndash;7&times; |
+| **ไฟล์ผสม** (40 ไฟล์ &le;8 หน้า หักเวลาสตาร์ตอัป) | `12.4 s` (`1.11x` MuPDF, `1.09x` PDFium) | `11.6 s` | **`10.2 s`** | hayro `13.5 s`, Xpdf `19.8 s`, Poppler `21.3 s`. เร็วกว่า Ghostscript/pdf.js/PDFBox 3&ndash;7&times; |
 | **มัลติเธรด** (8 เธรด, 300 หน้า รวมสตาร์ตอัป) | **`3.1 s`** (**เร็วกว่า MuPDF CLI 2.55&times;**) | `7.9 s` | เธรดเดียว | RuPDF 1 เธรด `9.3 s` เทียบ MuPDF 1 เธรด `11.8 s` |
 | **PDF เสียหาย** (สุ่มทำลายไฟล์ 3,000 ไฟล์) | **`0` แครช / `0` ค้าง** (เปิดได้ `2,585`, ปฏิเสธ `415`) | `0` แครช (เปิดได้ `1,748`) | `0` แครช (เปิดได้ `1,746`) | Poppler `1` แครช, hayro `612` แครช |
 | **RAM สูงสุดเมื่อเจอไฟล์ DoS มุ่งร้าย** (16 ไฟล์) | **`532 MB`** | — | `5.1 GB` | RAM ปกติ 40 ไฟล์: RuPDF `32 MB` เทียบ PDFBox `247 MB`, pdf.js `514 MB` |
@@ -100,21 +96,21 @@ RuPDF ผสานเอกสารเลย์เอาต์คงที่ �
 
 | แพลตฟอร์ม / เป้าหมาย | รูปแบบแพ็กเกจ (`v0.1.0-beta.1`) | หมายเหตุ |
 |---|---|---|
-| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` และ `.zip`, แพ็กเกจเฉพาะ `RuPDF-Viewer-*.msi`/`.zip`, SDK แบบแชร์ `rupdf-c-sdk-*.zip` และแบบสแตติก `rupdf-c-static-*.zip` | ไบนารีมัลติคอล `rupdf.exe` + ชิม `rupdf-raster.cmd` + `rupdf-mcp.exe`; มีเทมเพลต Winget (`packaging/winget/`) และ Scoop (`packaging/scoop/`) |
-| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI `.tar.gz`, `RuPDF-Viewer-*.dmg`, C/C++ SDK แบบแชร์และสแตติก `.tar.gz` | บิลด์เนทีฟสำหรับ Apple Silicon, Intel และ Universal2; มีเทมเพลต Homebrew formula และ cask ใน `packaging/homebrew/` |
-| **Linux** (`x86_64`, `aarch64`, สแตติก `musl`, `i686`, `armv7`) | CLI และ `rupdf-viewer` แยกแพ็กเกจ `.tar.gz`, `.deb`, `.rpm`, C/C++ SDK แบบแชร์และสแตติก `.tar.gz` | ไบนารี musl สแตติกไม่ต้องพึ่งไลบรารีรันไทม์ภายนอก; มีเทมเพลต AppImage และ Flatpak ใน `packaging/linux/` |
+| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` และ `.zip`, แพ็กเกจเฉพาะ `RuPDF-Viewer-*.msi`/`.zip`, SDK แบบแชร์ `rupdf-c-sdk-*.zip` และแบบสแตติก `rupdf-c-static-*.zip` | ไบนารีมัลติคอล `rupdf.exe` + ชิม `rupdf-raster.cmd` + `rupdf-mcp.exe`. มีเทมเพลต Winget (`packaging/winget/`) และ Scoop (`packaging/scoop/`) |
+| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI `.tar.gz`, `RuPDF-Viewer-*.dmg`, C/C++ SDK แบบแชร์และสแตติก `.tar.gz` | บิลด์เนทีฟสำหรับ Apple Silicon, Intel และ Universal2. มีเทมเพลต Homebrew formula และ cask ใน `packaging/homebrew/` |
+| **Linux** (`x86_64`, `aarch64`, สแตติก `musl`, `i686`, `armv7`) | CLI และ `rupdf-viewer` แยกแพ็กเกจ `.tar.gz`, `.deb`, `.rpm`, C/C++ SDK แบบแชร์และสแตติก `.tar.gz` | ไบนารี musl สแตติกไม่ต้องพึ่งไลบรารีรันไทม์ภายนอก. มีเทมเพลต AppImage และ Flatpak ใน `packaging/linux/` |
 | **Apple iOS และ macOS SDK** | `rupdf-v0.1.0-beta.1-apple-xcframework.zip` | แพ็กเกจ SwiftPM (`Package.swift`, `RuPDF.xcframework` สำหรับ iOS, Simulator, macOS ด้วย `opt-level = "s"`), ตัวหุ้ม Swift และตัวอย่าง SwiftUI |
 | **Android SDK** (API 24+) | `rupdf-v0.1.0-beta.1-android.aar` | รวมครบทั้ง 4 ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86` ด้วย `opt-level = "s"`) + `AndroidDrawDevice` แบบ zero-copy + ตัวอย่าง Jetpack Compose |
-| **แพ็กเกจภาษาโปรแกรม** | Python `cp39-abi3` wheels + sdist, `.NET 8` multi-RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` + `-sources.jar` สะอาด + ชุด JNI, `rupdf-wasm-*.tar.gz` | คอมไพล์ล่วงหน้าสำหรับ Linux/macOS/Windows; ตรวจสอบทุกไฟล์ที่ดาวน์โหลดเทียบกับ `SHA256SUMS.txt` |
+| **แพ็กเกจภาษาโปรแกรม** | Python `cp39-abi3` wheels + sdist, `.NET 8` multi-RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` + `-sources.jar` สะอาด + ชุด JNI, `rupdf-wasm-*.tar.gz` | คอมไพล์ล่วงหน้าสำหรับ Linux/macOS/Windows. ตรวจสอบทุกไฟล์ที่ดาวน์โหลดเทียบกับ `SHA256SUMS.txt` |
 
-### Rust (Cargo — Edition 2024, MSRV 1.93)
+### Rust (Cargo, Edition 2024, MSRV 1.93)
 
 ```toml
 [dependencies]
 # เอนจินเต็มรูปแบบ (ฟีเจอร์เริ่มต้น: pdf, ebooks, office, ocr, barcode, js, sevenz)
 rupdf = "0.1"
 
-# บิลด์เฉพาะ PDF ขนาดกะทัดรัด (ฟีเจอร์เพิ่มเติมได้ — ตัดส่วนที่ไม่ใช้ทิ้งได้):
+# บิลด์เฉพาะ PDF ขนาดกะทัดรัด (ฟีเจอร์เพิ่มเติมได้, ตัดส่วนที่ไม่ใช้ทิ้งได้):
 # rupdf = { version = "0.1", default-features = false, features = ["pdf"] }
 
 # คราตคู่ขนานเฉพาะ Office ขนาดเล็ก (ไม่มี JS, OCR หรือบาร์โค้ด):
@@ -131,27 +127,27 @@ rupdf = "0.1"
 
 ### 📄 การเรนเดอร์ การแก้ไข และมาตรฐานเอกสาร
 
-- **การเรนเดอร์ระดับ C/C++ ใน Rust ที่ปลอดภัย** ใช้ fixed-point DDA scanline stepping, แคชเส้นโครงร่างฟอนต์แบบไร้ล็อก `OnceLock`, แคชไกล์ฟ L1 ขนาด 2,048 ช่อง และการสตรีมทั้งหน้าโดยตรง (`PdfDocument::interpret_into`) รองรับ RGB/Gray/CMYK 8 บิตและ 16 บิต, ICC soft-proofing, overprint, soft mask และฟอนต์สี OpenType SVG/COLR
-- **การแก้ไข PDF แบบไม่เปลี่ยนแปลงพร้อมประวัติสแนปช็อต** สร้าง รวม เรียงพิมพ์สองหน้า แยกหน้า ตัดขอบ ทำโปสเตอร์ ทำ Linearize (`clean -l`) ตัดเฉพาะชุดอักษรที่ใช้จริง ฟลัตเทน (`bake`) แก้ไขวิดเจ็ต AcroForm เติมข้อมูลเป็นชุดจาก CSV/JSON (`multifill`) แลกเปลี่ยน FDF/XFDF และติดตราประทับแบบแท็กที่ถอดออกได้ ลายน้ำ หัว/ท้ายกระดาษ และเลข Bates
-- **มาตรฐาน ใบแจ้งหนี้อิเล็กทรอนิกส์ และลายเซ็นดิจิทัล** ตรวจสอบและแปลงสู่ PDF/A (`1b`–`4f`), PDF/UA (`1`/`2`) และ PDF/X (`1a`/`3`/`4`), ฝังใบแจ้งหนี้ XML แบบ Factur-X / ZUGFeRD / XRechnung และพอร์ตโฟลิโอ `/Collection`, พร้อมลงนามหรือตรวจสอบ SHA-256 PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`), Ed25519, RFC 3161 TSA, OCSP/CRL LTV, DocMDP และลายเซ็น `/MAC` ตาม ISO/TS 32004
+- **การเรนเดอร์ระดับ C/C++ ใน Rust ที่ปลอดภัย** ใช้ fixed-point DDA scanline stepping, แคชเส้นโครงร่างฟอนต์แบบไร้ล็อก `OnceLock`, แคชไกล์ฟ L1 ขนาด 2,048 ช่อง และการสตรีมทั้งหน้าโดยตรง (`PdfDocument::interpret_into`) เพื่อรักษาความเร็วสูง ไปป์ไลน์รองรับ RGB, Gray และ CMYK 8 บิตและ 16 บิต, ICC soft-proofing, overprint, soft mask และฟอนต์สี OpenType SVG/COLR
+- **การแก้ไข PDF แบบไม่เปลี่ยนแปลงพร้อมประวัติสแนปช็อต** สร้าง รวม เรียงพิมพ์สองหน้า แยกหน้า ตัดขอบ ทำโปสเตอร์ ทำ Linearize (`clean -l`) ตัดเฉพาะชุดอักษรที่ใช้จริง และฟลัตเทน (`bake`) ผ่านสแนปช็อตที่ไม่เปลี่ยนแปลง รวมถึงแก้ไขวิดเจ็ต AcroForm เติมข้อมูลเป็นชุดจาก CSV/JSON (`multifill`) แลกเปลี่ยน FDF/XFDF และติดตราประทับแบบแท็กที่ถอดออกได้ ลายน้ำ หัว/ท้ายกระดาษ และเลข Bates
+- **มาตรฐาน ใบแจ้งหนี้อิเล็กทรอนิกส์ และลายเซ็นดิจิทัล** ตรวจสอบและแปลงสู่ PDF/A (`1b`–`4f`), PDF/UA (`1`/`2`) และ PDF/X (`1a`/`3`/`4`) พร้อมฝังใบแจ้งหนี้ XML แบบ Factur-X, ZUGFeRD หรือ XRechnung และพอร์ตโฟลิโอ `/Collection` รองรับการลงนามและตรวจสอบ SHA-256 PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`), Ed25519, RFC 3161 TSA, OCSP/CRL LTV, DocMDP และลายเซ็น `/MAC` ตาม ISO/TS 32004
 
 ### 🔄 การแปลงครอบจักรวาล Office และ EPS
 
-- **จากไฟล์เข้า 29+ สู่ไฟล์ออก 35+ รูปแบบ** เปิดไฟล์เลย์เอาต์คงที่ อีบุ๊ก อาร์ไคฟ์ รูปภาพ และ Office ผ่าน API `Document` เดียว แล้วเขียนเป็น PDF, EPS, SVG, PNG, JPEG, JP2, TIFF หลายหน้า, PSD, PWG/URF/PCL/PCLm/PostScript, Markdown, HTML/XHTML, CSV, DOCX/ODT, XLSX/ODS, PPTX หรือ EPUB — หรือเลือกค่าตั้งต้นตามเป้าหมายด้วย `rupdf convert --preset <archive|print|web|rag|editable>`
+- **จากไฟล์เข้า 29+ สู่ไฟล์ออก 35+ รูปแบบ** เปิดไฟล์เลย์เอาต์คงที่ อีบุ๊ก อาร์ไคฟ์ รูปภาพ และ Office ผ่าน API `Document` เดียว ส่งออกเป็น PDF, EPS, SVG, PNG, JPEG, JP2, TIFF หลายหน้า, PSD, PWG/URF/PCL/PCLm/PostScript, Markdown, HTML/XHTML, CSV, DOCX/ODT, XLSX/ODS, PPTX หรือ EPUB หรือเลือกค่าตั้งต้นตามเป้าหมายด้วย `rupdf convert --preset <archive|print|web|rag|editable>`
 - **อ่านและเขียน EPS แบบเนทีฟ** `DocumentFormat::Eps` ถอดรหัสไฟล์ ASCII `%!PS-Adobe-` EPSF และหัวไฟล์ไบนารี DOS EPS ด้วยตัวอ่านซับเซ็ตกราฟิก PostScript แบบ Pure Rust ที่จำกัดทรัพยากร ขณะที่ `OutputFormat::Eps` ส่งออก `%!PS-Adobe-3.0 EPSF-3.0` ที่สะอาดพร้อม `%%BoundingBox` และ `%%HiResBoundingBox` ที่แม่นยำ
-- **คราต `ruoffice` ขนาดเล็ก, HTML `Story` และเทมเพลต Mustache** เลือกใช้ `ruoffice` เมื่อต้องการเฉพาะ DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX/Office รุ่นเก่าโดยไม่ต้องพ่วง JS, OCR หรือบาร์โค้ด; สร้าง PDF แบ่งหน้าจาก HTML5/CSS/Taffy ด้วย `Story` หรือเติมเทมเพลต Mustache สำหรับ HTML และ Word `.docx` ด้วย `rupdf template`
+- **คราต `ruoffice` ขนาดเล็ก, HTML `Story` และเทมเพลต Mustache** เลือกใช้ `ruoffice` เมื่อต้องการเฉพาะ DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX หรือ Office รุ่นเก่าโดยไม่ต้องพ่วง JS, OCR หรือบาร์โค้ด สร้าง PDF แบ่งหน้าจาก HTML5/CSS/Taffy ด้วย `Story` หรือเติมเทมเพลต Mustache สำหรับ HTML และ Word `.docx` ด้วย `rupdf template`
 
 ### 🔍 การดึงข้อความ OCR และบาร์โค้ด
 
-- **ข้อความมีโครงสร้างพร้อมเลือกลำดับได้** ดึงข้อความเชิงความหมาย สไตล์ และกรอบอักขระแม่นยำด้วย `ReadingOrder::Automatic`, `Layout`, `Tags` หรือเรียงตามสตรีมเนื้อหา (`--order <auto|stream|layout|visual|tags>`) โดยคงจุดนำสายตา (dot leaders) และเลขหน้าไว้เป็นค่าเริ่มต้น เว้นแต่จะสั่งตัดหัว/ท้ายกระดาษซ้ำอย่างชัดเจน
-- **ตาราง ชิ้นส่วน RAG และความฉลาดด้านเอกสาร** ดึงตารางแบบให้คะแนน 5 กลยุทธ์ (`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`), แบ่งชิ้นส่วน RAG พร้อมบริบทหัวข้อ (`rupdf chunks` รวมถึง `tsv`, `hocr`, `alto`, `exact-html`), ค้นหาแบบ trigram ถาวรหรือค้นหาคลุมเครือรองรับ OCR (`rupdf grep`) และวิเคราะห์เลย์เอาต์/แปลงกราฟเป็นตาราง/คู่คีย์-ค่า/MathML ด้วย `rupdf intel`
+- **ข้อความมีโครงสร้างพร้อมเลือกลำดับได้** ดึงข้อความเชิงความหมาย สไตล์ และกรอบอักขระแม่นยำด้วย `ReadingOrder::Automatic`, `Layout`, `Tags` หรือเรียงตามสตรีมเนื้อหา (`--order <auto|stream|layout|visual|tags>`) จุดนำสายตา (dot leaders) และเลขหน้ายังคงอยู่เป็นค่าเริ่มต้น เว้นแต่จะสั่งตัดหัว/ท้ายกระดาษซ้ำ
+- **ตาราง ชิ้นส่วน RAG และความฉลาดด้านเอกสาร** ดึงตารางแบบให้คะแนน 5 กลยุทธ์ (`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`) และแบ่งชิ้นส่วน RAG พร้อมบริบทหัวข้อ (`rupdf chunks` รวมถึง `tsv`, `hocr`, `alto`, `exact-html`) เสริมด้วยการค้นหาแบบ trigram ถาวรหรือค้นหาคลุมเครือรองรับ OCR (`rupdf grep`) และการสกัดเลย์เอาต์ กราฟเป็นตาราง คู่คีย์-ค่า และ MathML ด้วย `rupdf intel`
 - **OCR ออฟไลน์ด้วย Pure Rust และบาร์โค้ด 21 ชนิด** แปลงหน้าสแกนหรือบริเวณที่เป็นภาพให้กลายเป็นไฟล์ `ocr.pdf` ที่ค้นหาได้โดยใช้โมเดล `.rten` (`ocrs`/`rten`) หรือ Safetensors บนเครื่องโดยไม่มีการดาวน์โหลดอัตโนมัติ พร้อมเข้ารหัสและถอดรหัสครบทั้ง 21 มาตรฐานบาร์โค้ด 1D/2D ของ ISO/IEC และ SMPTE ที่มีตัวแก้เอียงและกรองจุดรบกวนอัตโนมัติ
 
 ### 🖥️ ตัวอ่านเดสก์ท็อป WebViewer และ MCP
 
-- **ตัวอ่านเดสก์ท็อป GPU เนทีฟ (`rupdf-viewer`)** ตัวอ่านหลายแท็บข้ามแพลตฟอร์มด้วย `wgpu` + `winit` + `AccessKit` พร้อมแคชไทล์ LRU แบบมีเพดาน, โหมดมืดที่ถนอมสีรูปภาพ, โหมดย้อมสีทูโทน, Night Light, การค้นหา SyncTeX ไป-กลับ, การโหลดแบบสตรีมผ่าน HTTPS range, ตัวเลือกการพิมพ์แบบโต้ตอบ (`PrintOptions`), คำอธิบายประกอบ, ฟอร์ม AcroForms และคีย์แมป JSON ที่ปรับแต่งได้
+- **ตัวอ่านเดสก์ท็อป GPU เนทีฟ (`rupdf-viewer`)** ตัวอ่านหลายแท็บข้ามแพลตฟอร์มด้วย `wgpu`, `winit` และ `AccessKit` นี้มาพร้อมแคชไทล์ LRU แบบมีเพดาน, โหมดมืดที่ถนอมสีรูปภาพ, โหมดย้อมสีทูโทน และ Night Light อีกทั้งเพิ่มการค้นหา SyncTeX ไป-กลับ, การโหลดแบบสตรีมผ่าน HTTPS range, ตัวเลือกการพิมพ์แบบโต้ตอบ (`PrintOptions`), คำอธิบายประกอบ, ฟอร์ม AcroForms และคีย์แมป JSON ที่ปรับแต่งได้
 - **WebViewer บนเบราว์เซอร์แบบไม่พึ่งเฟรมเวิร์ก (`apps/webviewer/`)** ตัวอ่านโหมดมืด/สว่างพร้อมใช้งานที่ขับเคลื่อนด้วย `@rupdf/wasm` และ Web Worker `RenderPool` รองรับการลากวางไฟล์ ภาพย่อหน้า การซูม ไฮไลต์คำค้นหา คัดลอกข้อความ ส่งออก PNG และลิ้นชักข้อมูลเมตา/สารบัญ
-- **เซิร์ฟเวอร์ MCP แบบแซนด์บ็อกซ์ (`rupdf-mcp`) และ CLI มัลติคอล (`rupdf`)** เปิดบริการ 11 เครื่องมือเอกสารผ่าน JSON-RPC 2.0 stdio ภายใต้แซนด์บ็อกซ์ `AllowedRoot` ที่ผ่านการแปลงพาธมาตรฐานอย่างเข้มงวด หรือรันงานอัตโนมัติผ่านไบนารีมัลติคอล `rupdf` 43 คำสั่งย่อย (รวมถึง `rupdf raster` และโฮสต์สคริปต์ JS แบบแซนด์บ็อกซ์ `rupdf run`)
+- **เซิร์ฟเวอร์ MCP แบบแซนด์บ็อกซ์ (`rupdf-mcp`) และ CLI มัลติคอล (`rupdf`)** เปิดบริการ 11 เครื่องมือเอกสารผ่าน JSON-RPC 2.0 stdio ภายใต้แซนด์บ็อกซ์ `AllowedRoot` ที่ผ่านการแปลงพาธมาตรฐานอย่างเข้มงวด พร้อมรันงานอัตโนมัติผ่านไบนารีมัลติคอล `rupdf` 43 คำสั่งย่อย รวมถึง `rupdf raster` และโฮสต์สคริปต์ JS แบบแซนด์บ็อกซ์ `rupdf run`
 
 <a id="security-and-safety"></a>
 
@@ -160,8 +156,8 @@ rupdf = "0.1"
 เอกสารที่ไม่น่าเชื่อถือจะถูกปฏิบัติเสมือนอินพุตมุ่งร้ายในทุกชั้นของเวิร์กสเปซ
 
 - **ความปลอดภัยระดับคอมไพล์และนโยบายปลอดเอนจิน C/C++** คราตทั้ง 20 ตัวในเวิร์กสเปซบังคับใช้ `#![forbid(unsafe_code)]` และ `#![forbid(unsafe_op_in_unsafe_fn)]` ขณะที่ `cargo deny` ห้าม `cc`, `cmake` และ `bindgen` ในเอนจินหลัก CLI เซิร์ฟเวอร์ MCP และเป้าหมาย WebAssembly
-- **เพดานทรัพยากรเข้มงวด ตัวจำกัดเวลา และคำเตือนแบบเคร่งครัด** `Limits` และ `CancelToken` จำกัดขนาดสตรีมที่ถอดรหัส ขนาดพิกเซลและอัตราส่วนการบีบอัดภาพก่อนจองหน่วยความจำ การแตกขยาย Form XObject ซ้อน จำนวนอักขระ ความลึกของการเรียกซ้ำ และการทำงานของ JS; ส่วน CLI เพิ่ม `--timeout <secs>` แบบโกลบอลสำหรับยกเลิกการทำงานร่วมกัน และ `--strict-warnings` เพื่อไม่ให้หน้าว่าง/หน้าเสียหาย หรือโคเดกที่ยังไม่รองรับ (เช่น AVIF) ผ่านไปอย่างเงียบ ๆ
-- **การลบข้อมูลลับจริงและค่าเริ่มต้นการเข้ารหัสที่ปลอดภัย** `rupdf redact` เขียนสตรีมเนื้อหาใหม่และล้างพิกเซลภาพ แปลงเครื่องหมายคำพูดและขีดแบบตรง/โค้งให้ตรงกัน เตือนเมื่อมี `uninspected_attachments` รองรับ `--scrub-attachments` และส่งรหัสออก `3` เมื่อพบ 0 รายการหรือยังมีไฟล์แนบที่ไม่ได้ตรวจสอบ การส่ง `-U` หรือ `-O` ให้ `rupdf clean` โดยไม่ระบุ `-E` จะตั้งค่าเริ่มต้นอย่างปลอดภัยเป็น `aes-256` (`aes-256-gcm` ถูกระบุชัดเจนว่าเป็นส่วนขยายทดลอง ISO/TS 32003 ที่ตัวอ่านภายนอกยังรองรับจำกัด)
+- **เพดานทรัพยากรเข้มงวด ตัวจำกัดเวลา และคำเตือนแบบเคร่งครัด** `Limits` และ `CancelToken` จำกัดขนาดสตรีมที่ถอดรหัส ขนาดพิกเซลและอัตราส่วนการบีบอัดภาพก่อนจองหน่วยความจำ การแตกขยาย Form XObject ซ้อน จำนวนอักขระ ความลึกของการเรียกซ้ำ และการทำงานของ JS ส่วน CLI เพิ่ม `--timeout <secs>` แบบโกลบอลสำหรับยกเลิกการทำงานร่วมกัน และ `--strict-warnings` เพื่อไม่ให้หน้าว่าง หน้าเสียหาย หรือโคเดกที่ยังไม่รองรับ (เช่น AVIF) ผ่านไปอย่างเงียบ ๆ
+- **การลบข้อมูลลับจริงและค่าเริ่มต้นการเข้ารหัสที่ปลอดภัย** `rupdf redact` เขียนสตรีมเนื้อหาใหม่ ล้างพิกเซลภาพ และแปลงเครื่องหมายคำพูดและขีดแบบตรงหรือโค้งให้ตรงกัน พร้อมเตือนเมื่อมี `uninspected_attachments`, รองรับ `--scrub-attachments` และส่งรหัสออก `3` เมื่อพบ 0 รายการหรือยังมีไฟล์แนบที่ไม่ได้ตรวจสอบ การส่ง `-U` หรือ `-O` ให้ `rupdf clean` โดยไม่ระบุ `-E` จะตั้งค่าเริ่มต้นอย่างปลอดภัยเป็น `aes-256` (`aes-256-gcm` ถูกระบุชัดเจนว่าเป็นส่วนขยายทดลอง ISO/TS 32003 ที่ตัวอ่านภายนอกยังรองรับจำกัด)
 - **การทดสอบ Fuzzing ต่อเนื่องและ Soak Test เชิงรุก** มีเป้าหมาย libFuzzer 13 ชุดใต้ `fuzz/fuzz_targets/`, เกต fuzz-smoke 2,500 รอบใน CI, เกต soak 1,000 เอกสาร และ `0` แครชจาก PDF เสียหายแบบสุ่ม 3,000 ไฟล์ อ่านรายละเอียดทั้งหมดได้ที่ [โมเดลความปลอดภัยและความมั่นคง](../reference/security-and-safety.md)
 
 <details>
@@ -297,37 +293,37 @@ const pngBytes = pix.asPNG();
 <details>
 <summary><b>RuPDF มีการลิงก์ไลบรารี C หรือ C++ หรือไม่?</b></summary>
 <br>
-ไม่มีการคอมไพล์หรือลิงก์ไลบรารี C หรือ C++ ใด ๆ ในเอนจินหลัก CLI เซิร์ฟเวอร์ MCP หรือบิลด์ WebAssembly เลย ระบบ CI บังคับตรวจสอบทุกครั้งที่พุชผ่าน <code>cargo deny</code> (ไฟล์ <code>deny.toml</code> ห้าม <code>cmake</code>, <code>bindgen</code> และ <code>cc</code> ทั้งเป้าหมายเดสก์ท็อปและ <code>wasm32-unknown-unknown</code> โดยมีข้อยกเว้นเฉพาะจุดเพียงจุดเดียวสำหรับระบบหน้าต่าง Wayland บนเดสก์ท็อป Linux ใน <code>rupdf-viewer</code>)
+ไม่มีการคอมไพล์หรือลิงก์ไลบรารี C หรือ C++ ใด ๆ ในเอนจินหลัก CLI เซิร์ฟเวอร์ MCP หรือบิลด์ WebAssembly เลย ทุกครั้งที่พุชโค้ด ระบบ CI จะรัน <code>cargo deny</code> ด้วยนโยบาย <code>deny.toml</code> ที่ห้าม <code>cmake</code>, <code>bindgen</code> และ <code>cc</code> ทั้งเป้าหมายเดสก์ท็อปและ <code>wasm32-unknown-unknown</code> โดยอนุญาตข้อยกเว้นเฉพาะจุดเพียงจุดเดียวสำหรับระบบหน้าต่าง Wayland บนเดสก์ท็อป Linux ใน <code>rupdf-viewer</code>
 </details>
 
 <details>
 <summary><b>สามารถลดขนาด dependency ด้วย Cargo features หรือ <code>ruoffice</code> ได้หรือไม่?</b></summary>
 <br>
-ได้ คราตระดับบน <code>rupdf</code> มีแฟล็กฟีเจอร์แบบเพิ่มเติม 7 รายการ (<code>pdf</code>, <code>ebooks</code>, <code>office</code>, <code>ocr</code>, <code>barcode</code>, <code>js</code>, <code>sevenz</code>) ซึ่งเปิดเป็นค่าเริ่มต้นทั้งหมดเพื่อความสะดวกและผ่านการตรวจสอบภายใต้ <code>--no-default-features</code> ใน CI หากคุณต้องการเฉพาะเอกสาร Office (DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX, DOC/XLS/PPT รุ่นเก่า) และเทมเพลตโดยไม่ใช้ JS, OCR หรือบาร์โค้ด สามารถใช้คราตขนาดเล็ก <code>ruoffice</code> ได้โดยตรง (พร้อมฟีเจอร์เสริม <code>pdf-export</code>)
+ได้ คราตระดับบน <code>rupdf</code> มีแฟล็กฟีเจอร์แบบเพิ่มเติม 7 รายการ (<code>pdf</code>, <code>ebooks</code>, <code>office</code>, <code>ocr</code>, <code>barcode</code>, <code>js</code>, <code>sevenz</code>) ซึ่งเปิดเป็นค่าเริ่มต้นทั้งหมดและผ่านการตรวจสอบภายใต้ <code>--no-default-features</code> ใน CI หากคุณต้องการเฉพาะเอกสาร Office และเทมเพลตโดยไม่ใช้ JS, OCR หรือบาร์โค้ด สามารถใช้คราตขนาดเล็ก <code>ruoffice</code> ได้โดยตรง (พร้อมฟีเจอร์เสริม <code>pdf-export</code>) โดยรองรับ DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX และ DOC/XLS/PPT รุ่นเก่า
 </details>
 
 <details>
 <summary><b>RuPDF เทียบกับ MuPDF, PDFium และ Poppler เป็นอย่างไร?</b></summary>
 <br>
-บนชุดไฟล์ PDF จริงจากเว็บ GovDocs1 และ SafeDocs 572 ไฟล์ (1,031 หน้า) ที่ไม่เคยใช้พัฒนา RuPDF มีอัตราความคลาดเคลื่อนภาพเดี่ยว <code>0.21%</code> (เท่ากับ PDFium และ hayro, ดีกว่า MuPDF 1.28.7 ที่ <code>0.42%</code> และ Poppler ที่ <code>1.55%</code>) โดยตรงกับ MuPDF ถึง <code>98.9%</code> เมื่อหักเวลาสตาร์ตโปรเซสออก RuPDF คว้าอันดับ #1 ในหนังสือ 12 &times; 100 หน้า (<code>21.2 s</code> เทียบ MuPDF <code>21.5 s</code> และ PDFium <code>23.8 s</code>), อยู่ภายใน ~10% ของ MuPDF/PDFium บนไฟล์ผสม 40 ไฟล์ (<code>12.4 s</code>), เร็วกว่า MuPDF CLI ถึง 2.55&times; ที่ 8 เธรด (<code>3.1 s</code> เทียบ <code>7.9 s</code>) และมี <code>0</code> แครชจาก PDF เสียหาย 3,000 ไฟล์ ดูข้อมูลและข้อควรระวังทั้งหมดใน <a href="../benchmarks/index.md">ผลทดสอบประสิทธิภาพและการตรวจสอบ</a>
+บนชุดไฟล์ PDF จริงจากเว็บ GovDocs1 และ SafeDocs 572 ไฟล์ (1,031 หน้า) ที่ไม่เคยใช้พัฒนา RuPDF ทำอัตราความคลาดเคลื่อนภาพเดี่ยวได้ <code>0.21%</code> และตรงกับ MuPDF ถึง <code>98.9%</code> ซึ่งเท่ากับ PDFium และ hayro พร้อมดีกว่า MuPDF 1.28.7 (<code>0.42%</code>) และ Poppler (<code>1.55%</code>) เมื่อหักเวลาสตาร์ตโปรเซสออก RuPDF คว้าอันดับ #1 ในหนังสือ 12 &times; 100 หน้า (<code>21.2 s</code> เทียบ MuPDF <code>21.5 s</code> และ PDFium <code>23.8 s</code>) บนไฟล์ผสม 40 ไฟล์ใช้เวลา <code>12.4 s</code> ซึ่งอยู่ภายใน ~10% ของ MuPDF และ PDFium ที่ 8 เธรดทำงานเร็วกว่า MuPDF CLI ถึง 2.55&times; (<code>3.1 s</code> เทียบ <code>7.9 s</code>) และมี <code>0</code> แครชจาก PDF เสียหาย 3,000 ไฟล์ ดูข้อมูลและข้อควรระวังทั้งหมดใน <a href="../benchmarks/index.md">ผลทดสอบประสิทธิภาพและการตรวจสอบ</a>
 </details>
 
 <details>
 <summary><b>ตัวตรวจสอบ PDF/A ของ RuPDF เพียงพอสำหรับการรับรองมาตรฐานเก็บถาวรที่มีผลทางกฎหมายหรือไม่?</b></summary>
 <br>
-ยังไม่เพียงพอด้วยตัวมันเองในปัจจุบัน ตัวตรวจสอบของ RuPDF ตรวจไวยากรณ์โครงสร้างและกฎหลักของ ISO 19005/14289 (สคีมา/พร็อพเพอร์ตี้ XMP, <code>pdfaid</code>, <code>Interpolate</code>, แอนโนเทชัน <code>/F</code> และ <code>/AP</code>, <code>/CIDSet</code>, transfer functions, ความโปร่งใส และการแปลง LZW เป็น Flate) และรายงานว่า <i>"no issues detected by RuPDF's built-in checks"</i> เมื่อไม่พบปัญหา สำหรับการรับรองการเก็บถาวรที่มีผลทางกฎหมาย ให้รัน <a href="https://verapdf.org/"><code>veraPDF</code></a> ภายนอกร่วมกับ RuPDF
+ยังไม่เพียงพอด้วยตัวมันเองในปัจจุบัน ตัวตรวจสอบของ RuPDF ตรวจไวยากรณ์โครงสร้างและกฎหลักของ ISO 19005/14289 รวมถึงสคีมาและพร็อพเพอร์ตี้ XMP, <code>pdfaid</code>, <code>Interpolate</code>, แอนโนเทชัน <code>/F</code> และ <code>/AP</code>, <code>/CIDSet</code>, transfer functions, ความโปร่งใส และการแปลง LZW เป็น Flate เมื่อไม่พบปัญหาจะรายงานว่า <i>"no issues detected by RuPDF's built-in checks"</i> สำหรับการรับรองการเก็บถาวรที่มีผลทางกฎหมาย ให้รัน <a href="https://verapdf.org/"><code>veraPDF</code></a> ภายนอกร่วมกับ RuPDF
 </details>
 
 <details>
 <summary><b>RuPDF ป้องกันเซิร์ฟเวอร์จาก PDF มุ่งร้ายและการลบข้อมูลลับไม่สมบูรณ์ได้อย่างไร?</b></summary>
 <br>
-คราตทั้ง 20 ตัวในเวิร์กสเปซห้ามโค้ด <code>unsafe</code> และบังคับใช้ <code>Limits</code> คู่กับ <code>CancelToken</code> แบบร่วมมือ (เพดานพิกเซลภาพและอัตราการคลายบีบอัดก่อนจองหน่วยความจำ, เพดานการซ้อน Form XObject และจำนวนอักขระต่อหน้า, รวมถึง CLI <code>--timeout &lt;secs&gt;</code> และ <code>--strict-warnings</code>) บนไฟล์ DoS มุ่งร้าย 16 ไฟล์ RuPDF ใช้หน่วยความจำเรนเดอร์สูงสุดเพียง <code>532 MB</code> เทียบกับ <code>5.1 GB</code> ของ PDFium ด้านความเป็นส่วนตัว <code>rupdf redact</code> ล้างจุดซ่อนข้อมูลได้ <code>36/39</code> จุด รองรับ <code>--scrub-attachments</code> แปลงเครื่องหมายคำพูด/ขีดให้เป็นมาตรฐานเดียวกัน และคืนรหัสออก <code>3</code> หากไม่พบข้อมูลที่ตรงกันหรือยังมีไฟล์แนบที่ไม่ได้ตรวจสอบ
+คราตทั้ง 20 ตัวในเวิร์กสเปซห้ามโค้ด <code>unsafe</code> และบังคับใช้ <code>Limits</code> คู่กับ <code>CancelToken</code> แบบร่วมมือ โดยกำหนดเพดานพิกเซลภาพและอัตราการคลายบีบอัดก่อนจองหน่วยความจำ เพดานการซ้อน Form XObject และจำนวนอักขระต่อหน้า ควบคู่กับ CLI <code>--timeout &lt;secs&gt;</code> และ <code>--strict-warnings</code> บนไฟล์ DoS มุ่งร้าย 16 ไฟล์ RuPDF ใช้หน่วยความจำเรนเดอร์สูงสุดเพียง <code>532 MB</code> เทียบกับ <code>5.1 GB</code> ของ PDFium ด้านความเป็นส่วนตัว <code>rupdf redact</code> ล้างจุดซ่อนข้อมูลได้ <code>36/39</code> จุด รองรับ <code>--scrub-attachments</code> และแปลงเครื่องหมายคำพูดกับขีดให้เป็นมาตรฐานเดียวกัน อีกทั้งคืนรหัสออก <code>3</code> หากไม่พบข้อมูลที่ตรงกันหรือยังมีไฟล์แนบที่ไม่ได้ตรวจสอบ
 </details>
 
 <details>
 <summary><b>มีไบนารีสำเร็จรูปสำหรับแพลตฟอร์มและภาษาโปรแกรมใดบ้าง?</b></summary>
 <br>
-ทุก GitHub Release แจกจ่ายไฟล์เก็บถาวรและตัวติดตั้งสำเร็จรูปของ CLI/MCP/Viewer สำหรับ Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) และ Linux (<code>x86_64</code>, <code>aarch64</code>, สแตติก <code>musl</code>, <code>i686</code>, <code>armv7</code>) พร้อม C/C++ SDK แบบแชร์และสแตติก, Python <code>cp39-abi3</code> wheels, Android AAR 4-ABI, แพ็กเกจ Swift <code>RuPDF.xcframework</code> สำหรับ Apple iOS/macOS, แพ็กเกจ .NET 8 NuGet แบบ multi-RID, Java JAR + ไบนารี JNI ข้ามแพลตฟอร์ม และทาร์บอล <code>@rupdf/wasm</code> สำหรับเว็บ/bundler/Node
+ทุก GitHub Release แจกจ่ายไฟล์เก็บถาวรและตัวติดตั้งสำเร็จรูปของ CLI, MCP และ Viewer สำหรับ Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) และ Linux (<code>x86_64</code>, <code>aarch64</code>, สแตติก <code>musl</code>, <code>i686</code>, <code>armv7</code>) รีลีสยังรวม C/C++ SDK แบบแชร์และสแตติก, Python <code>cp39-abi3</code> wheels, Android AAR 4-ABI และแพ็กเกจ Swift <code>RuPDF.xcframework</code> สำหรับ Apple iOS/macOS พร้อมแพ็กเกจ .NET 8 NuGet แบบ multi-RID, Java JAR ที่มีไบนารี JNI ข้ามแพลตฟอร์ม และทาร์บอล <code>@rupdf/wasm</code> สำหรับเว็บ/bundler/Node
 </details>
 
 <details>
@@ -426,7 +422,7 @@ RuPDF/
 
 ## 📜 กิตติกรรมประกาศและสัญญาอนุญาต
 
-RuPDF เป็นการพัฒนาขึ้นอย่างอิสระ ผู้ร่วมพัฒนาศึกษาจากข้อกำหนดมาตรฐานเปิดและเอนจินที่ใช้งานแพร่หลายโดยไม่คัดลอกโค้ด กฎการมีส่วนร่วมทั้งหมดอยู่ใน [`CONTRIBUTING.md`](../../CONTRIBUTING.md) รายละเอียดเครดิตคราตบุคคลที่สาม ฟอนต์ CMap และรายการไกล์ฟทั้งหมดอยู่ใน [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) และพอร์ทัลเอกสารผู้ใช้และ API ฉบับสมบูรณ์ให้บริการที่ **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)** (ต้นฉบับใน [`docs/index.md`](../index.md))
+RuPDF เป็นการพัฒนาขึ้นอย่างอิสระ ผู้ร่วมพัฒนาศึกษาจากข้อกำหนดมาตรฐานเปิดและเอนจินที่ใช้งานแพร่หลายโดยไม่คัดลอกโค้ด กฎการมีส่วนร่วมทั้งหมดอยู่ใน [`CONTRIBUTING.md`](../../CONTRIBUTING.md) และรายละเอียดเครดิตคราตบุคคลที่สาม ฟอนต์ CMap และรายการไกล์ฟทั้งหมดอยู่ใน [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) พอร์ทัลเอกสารผู้ใช้และ API ฉบับสมบูรณ์ให้บริการที่ **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)** (ต้นฉบับใน [`docs/index.md`](../index.md))
 
 - **[HarfRust](https://github.com/harfbuzz/harfrust)**, **[read-fonts &amp; skrifa](https://github.com/googlefonts/fontations)** และ **[fontique](https://github.com/linebender/parley)** สำหรับการจัดรูป OpenType, ถอดรหัสเส้นโครงร่าง และค้นหาฟอนต์บนเครื่องด้วย Pure Rust
 - **[html5ever](https://github.com/servo/html5ever)**, **[Taffy](https://github.com/DioxusLabs/taffy)** และ **[comrak](https://github.com/kivikakk/comrak)** สำหรับการจัดเลย์เอาต์ HTML5, CSS Flexbox/Grid และ CommonMark

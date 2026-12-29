@@ -10,7 +10,7 @@
 
 ### Hızlı. Güvenli. Saf Rust.
 
-PDF, Office, e-kitaplar, EPS, SVG, OCR, barkodlar, kalıcı karartma (redaksiyon), dijital imzalama ve RAG için bağımsız ve %100 bellek güvenli (`#![forbid(unsafe_code)]`) belge motoru — sıfır C/C++ motor bağımlılığıyla Saf Rust ile sıfırdan geliştirildi; modüler `rupdf` ve `ruoffice` crate'leri, 43 alt komutlu CLI, GPU destekli masaüstü görüntüleyici, tarayıcı WebViewer, izole MCP sunucusu ve altı yerel dil bağlaması (binding) sunar.
+Sıfır C/C++ motor bağımlılığıyla Saf Rust dilinde sıfırdan geliştirilmiş bağımsız ve %100 bellek güvenli (`#![forbid(unsafe_code)]`) belge motoru. Modüler `rupdf` ve `ruoffice` crate'leri üzerinden PDF, Office, e-kitap, EPS, SVG, OCR, barkod, kalıcı redaksiyon, dijital imzalama ve RAG süreçlerini kapsar. Çalışma alanı 43 alt komutlu bir CLI, GPU destekli masaüstü görüntüleyici, tarayıcı WebViewer, izole MCP sunucusu ve altı yerel dil bağlaması sunar.
 
 <a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="Sürüm v0.1.0-beta.1"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android ve WASM"></a>
@@ -21,14 +21,10 @@ PDF, Office, e-kitaplar, EPS, SVG, OCR, barkodlar, kalıcı karartma (redaksiyon
 <a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Docs-rupdf.readthedocs.io-DC2626?style=flat-square&logo=readthedocs&logoColor=white" alt="Read the Docs"></a>
 <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="Lisans AGPL-3.0-or-later"></a>
 
-<br>
-
 <a href="#why-it-exists">Neden geliştirildi</a> · <a href="#overview">Genel bakış</a> · <a href="#independent-benchmarks">Kıyaslamalar</a> · <a href="#download">İndir</a> · <a href="#the-tour">Özellik turu</a> · <a href="#security-and-safety">Güvenlik</a> · <a href="#cli-and-sdks">CLI ve SDK'lar</a> · <a href="#faq">SSS</a> · <a href="#build-it-yourself">Derle</a>
 
-<br>
-
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download_Latest_Release-Windows_%7C_macOS_%7C_Linux_%7C_Mobile-168349?style=for-the-badge&logo=github&logoColor=white" alt="Son Sürümü İndir"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Documentation-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Belgeleri Oku"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.1-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.1 İndir"></a>
+<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Docs-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Belgeleri Oku"></a>
 
 </div>
 
@@ -38,11 +34,11 @@ PDF, Office, e-kitaplar, EPS, SVG, OCR, barkodlar, kalıcı karartma (redaksiyon
 
 ## 💡 Neden geliştirildi
 
-Güvenilmeyen PDF'ler, Office belgeleri, yazı tipleri ve gömülü görseller modern yazılımlardaki en yüksek riskli ayrıştırıcı (parser) yüzeylerinden biridir. Buna rağmen çoğu belge işleme hattı hâlâ görüntüleme için on yıllardır kullanılan C ve C++ kütüphanelerini birbirine eklemekte, Office dönüştürme ve OCR için ayrı çalışma zamanları çalıştırmakta, karartma için kırılgan görsel kaplamalar çizmekte ve çok çekirdekli sunucular ile WebAssembly'ye ters düşen iş parçacığı başına bağlam kilitlerine dayanmaktadır.
+Güvenilmeyen PDF'ler, Office belgeleri, yazı tipleri ve gömülü görseller modern yazılımlardaki en yüksek riskli ayrıştırıcı (parser) yüzeylerinden biridir. Buna rağmen çoğu belge işleme hattı hâlâ görüntüleme için on yıllardır kullanılan C ve C++ kütüphanelerini Office dönüştürme ve OCR için ayrı çalışma zamanlarıyla bir araya getirir. Ayrıca karartma için kırılgan görsel kaplamalara ve çok çekirdekli sunucular ile WebAssembly'ye ters düşen iş parçacığı başına bağlam kilitlerine dayanır.
 
-**RuPDF** sıfırdan temiz bir yol izler. Her ayrıştırıcı, görüntü kod çözücü, ICC renk hattı, OpenType şekillendirici, yazılım rasterleştirici, Office/e-kitap yerleşim motoru, barkod kod çözücü, OCR çalışma zamanı ve kriptografik imzalayıcı; sıfır C/C++ motor bağımlılığı ve `Send + Sync` değişmez belge anlık görüntüleriyle tek bir `#![forbid(unsafe_code)]` Saf Rust çalışma alanında yer alır. Tek bir motor; 43 alt komutlu çok çağrılı CLI'ı, yerel GPU masaüstü görüntüleyiciyi, tarayıcı WebViewer'ı, izole MCP sunucusunu, modüler Rust crate'lerini (`rupdf` ve `ruoffice`) ve altı yerel dil bağlamasını güçlendirir.
+**RuPDF** sıfırdan temiz bir yol izler. Her ayrıştırıcı, görüntü kod çözücü, ICC renk hattı, OpenType şekillendirici, yazılım rasterleştirici, Office/e-kitap yerleşim motoru, barkod kod çözücü, OCR çalışma zamanı ve kriptografik imzalayıcı tek bir `#![forbid(unsafe_code)]` Saf Rust çalışma alanında yer alır. Motorun hiçbir C/C++ bağımlılığı yoktur ve `Send + Sync` değişmez belge anlık görüntüleri sunar. Tek bir motor, 43 alt komutlu çok çağrılı CLI'ı, yerel GPU masaüstü görüntüleyiciyi, tarayıcı WebViewer'ı, izole MCP sunucusunu, modüler Rust crate'lerini (`rupdf` ve `ruoffice`) ve altı yerel dil bağlamasını güçlendirir.
 
-> **Beta Durumu (`v0.1.0-beta.1`):** RuPDF'in görüntü oluşturucusu, bozuk dosya kurtarma sistemi, redaksiyon motoru ve imza doğrulayıcısı; MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf ve pyHanko karşısında bağımsız olarak kıyaslanmıştır. Genel API'ler ve PDF/A uyumluluk kontrolleri olgunlaşmaya devam etmektedir — hukuken bağlayıcı PDF/A arşiv sertifikasyonu için RuPDF'in yanında harici [`veraPDF`](https://verapdf.org/) aracını çalıştırın.
+> **Beta Durumu (`v0.1.0-beta.1`):** RuPDF'in görüntü oluşturucusu, bozuk dosya kurtarma sistemi, redaksiyon motoru ve imza doğrulayıcısı, MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf ve pyHanko karşısında bağımsız olarak kıyaslanmıştır. Genel API'ler ve PDF/A uyumluluk kontrolleri olgunlaşmaya devam etmektedir. Hukuken bağlayıcı PDF/A arşiv sertifikasyonu için RuPDF'in yanında harici [`veraPDF`](https://verapdf.org/) aracını çalıştırın.
 
 ---
 
@@ -50,11 +46,11 @@ Güvenilmeyen PDF'ler, Office belgeleri, yazı tipleri ve gömülü görseller m
 
 ## 🚀 Genel bakış
 
-RuPDF; sabit yerleşimli belgeleri, akışkan e-kitapları, modern ve eski Office paketlerini, vektör grafikleri ve raster görselleri tek bir iş parçacığı güvenli Saf Rust hattı altında birleştirir. Her şey sıfır C/C++ derleme aracı ve sıfır sessiz ağ çağrısıyla tamamen çevrimdışı çalışır.
+RuPDF, sabit yerleşimli belgeleri, akışkan e-kitapları, modern ve eski Office paketlerini, vektör grafikleri ve raster görselleri tek bir iş parçacığı güvenli Saf Rust hattı altında birleştirir. Her şey sıfır C/C++ derleme aracı ve sıfır sessiz ağ çağrısıyla tamamen çevrimdışı çalışır.
 
 <table>
 <tr>
-<td width="33%" valign="top"><h3>⚡ C/C++ Sınıfında Güvenli Hız</h3><p>572 daha önce görülmemiş PDF üzerinde yalnızca <b>%0.21</b> bağımsız görsel sapma oranı (PDFium ve hayro ile eşit), 1.200 kitap sayfasında <b>#1</b> (başlatma süresi hariç <code>21.2 s</code>), 8 iş parçacığında MuPDF CLI'dan <b>2.55&times; daha hızlı</b> ve 3.000 bozuk dosyada <b>0 çökme</b>.</p></td>
+<td width="33%" valign="top"><h3>⚡ C/C++ Sınıfında Güvenli Hız</h3><p>572 daha önce görülmemiş PDF üzerinde yalnızca <b>%0.21</b> bağımsız görsel sapma oranıyla PDFium ve hayro ile eşitlenir, 3.000 bozuk dosyada <b>0 çökme</b> verir. 1.200 kitap sayfasında <b>#1</b> olur (başlatma süresi hariç <code>21.2 s</code>) ve 8 iş parçacığında MuPDF CLI'dan <b>2.55&times; daha hızlı</b> çalışır.</p></td>
 <td width="33%" valign="top"><h3>🔐 Güvenlik ve Gerçek Redaksiyon</h3><p>Çalışma alanı genelinde <code>#![forbid(unsafe_code)]</code> ve sıfır C/C++ motor politikası, katı <code>Limits</code>/<code>--timeout</code> sınırları, <b>36/39</b> gizli redaksiyon noktasının temizlenmesi (<code>--scrub-attachments</code> ile) ve <b>16/16</b> imza tahrifat saldırısının yakalanması.</p></td>
 <td width="33%" valign="top"><h3>🖥️ Tek Motor, Her Yerde</h3><p><b>29+</b> girdiden <b>35+</b> çıktıya (PDF, Office, EPS, e-kitap, OCR, 21 barkod), modüler <code>rupdf</code> ve yalın <code>ruoffice</code> crate'leri, 43 alt komutlu CLI, GPU masaüstü görüntüleyici, tarayıcı WebViewer, MCP sunucusu ve 6 yerel SDK.</p></td>
 </tr>
@@ -77,13 +73,13 @@ RuPDF; sabit yerleşimli belgeleri, akışkan e-kitapları, modern ve eski Offic
 
 ## 📊 Bağımsız kıyaslamalar
 
-RuPDF geliştirme sürecinde hiç kullanılmamış **gerçek dünyadan görülmemiş PDF'ler** üzerinde ölçülmüştür (28 Aralık 2026, AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI sıkıştırılmamış çıktı, kararlı durum kütüphane verimini adil karşılaştırmak için **süreç başına başlatma süresi çıkarılmıştır**). Tam metodoloji, güven aralıkları, uyarılar ve CI gerileme paketleri için [Kıyaslamalar ve Doğrulama](../benchmarks/index.md) sayfasına bakın.
+Tüm kıyaslamalar, RuPDF geliştirme sürecinde hiç kullanılmamış **gerçek dünyadan görülmemiş PDF'ler** üzerinde çalıştırılmıştır (28 Aralık 2026, AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI sıkıştırılmamış çıktı). Kararlı durum kütüphane verimini adil karşılaştırmak için **süreç başına başlatma süresi çıkarılmıştır**. Tam metodoloji, güven aralıkları, uyarılar ve CI gerileme paketleri için [Kıyaslamalar ve Doğrulama](../benchmarks/index.md) sayfasına bakın.
 
 | Kıyaslama | RuPDF `0.1.0` | MuPDF `1.28.7` | PDFium `162.0` | Diğer Motorlar |
 |---|---|---|---|---|
-| **Görsel doğruluk** (572 görülmemiş GovDocs1 + SafeDocs PDF, 1.031 sayfa — bağımsız sapma oranı, düşük daha iyi) | **`0.21%`** (2 sayfa; MuPDF ile **%98.9** uyum) | `0.42%` (4 sayfa) | `0.21%` (2 sayfa) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.55%` (15 sayfa) |
+| **Görsel doğruluk** (572 görülmemiş GovDocs1 + SafeDocs PDF, 1.031 sayfa, bağımsız sapma oranı, düşük daha iyi) | **`0.21%`** (2 sayfa, MuPDF ile **%98.9** uyum) | `0.42%` (4 sayfa) | `0.21%` (2 sayfa) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.55%` (15 sayfa) |
 | **Uzun kitaplar** (12 &times; 100 sayfa = 1.200 sayfa, başlatma hariç) | **`21.2 s` (#1)** | `21.5 s` | `23.8 s` | hayro `33.7 s`, Poppler `44.3 s`, Xpdf `51.1 s` |
-| **Karışık dosyalar** (40 dosya &le;8 s., başlatma hariç) | `12.4 s` (`1.11x` MuPDF, `1.09x` PDFium) | `11.6 s` | **`10.2 s`** | hayro `13.5 s`, Xpdf `19.8 s`, Poppler `21.3 s`; Ghostscript/pdf.js/PDFBox'tan 3&ndash;7&times; daha hızlı |
+| **Karışık dosyalar** (40 dosya &le;8 s., başlatma hariç) | `12.4 s` (`1.11x` MuPDF, `1.09x` PDFium) | `11.6 s` | **`10.2 s`** | hayro `13.5 s`, Xpdf `19.8 s`, Poppler `21.3 s`. Ghostscript/pdf.js/PDFBox'tan 3&ndash;7&times; daha hızlı |
 | **Çok iş parçacıklı** (8 iş parçacığı, 300 sayfa, başlatma dahil) | **`3.1 s`** (MuPDF CLI'dan **2.55&times; daha hızlı**) | `7.9 s` | Tek iş parçacıklı | RuPDF 1 iş parçacığı `9.3 s` vs MuPDF 1 iş parçacığı `11.8 s` |
 | **Bozuk PDF'ler** (3.000 rastgele bozulmuş dosya) | **`0` çökme / `0` donma** (`2,585` açıldı, `415` reddedildi) | `0` çökme (`1,748` açıldı) | `0` çökme (`1,746` açıldı) | Poppler `1` çökme, hayro `612` çökme |
 | **Kötü niyetli DoS tepe çizim RAM'i** (16 saldırı dosyası) | **`532 MB`** | — | `5.1 GB` | Tipik 40 dosya RAM: RuPDF `32 MB` vs PDFBox `247 MB`, pdf.js `514 MB` |
@@ -100,21 +96,21 @@ Otomatik GitHub Actions derlemeleri ([`release.yml`](../../.github/workflows/rel
 
 | Platform / Hedef | Paket Biçimleri (`v0.1.0-beta.1`) | Notlar |
 |---|---|---|
-| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` ve `.zip`, özel `RuPDF-Viewer-*.msi`/`.zip`, paylaşımlı `rupdf-c-sdk-*.zip` ve statik `rupdf-c-static-*.zip` | Çok çağrılı `rupdf.exe` + `rupdf-raster.cmd` ara katmanı + `rupdf-mcp.exe`; Winget (`packaging/winget/`) ve Scoop (`packaging/scoop/`) şablonları dahil |
-| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI `.tar.gz`, `RuPDF-Viewer-*.dmg`, paylaşımlı ve statik C/C++ SDK `.tar.gz` | Yerel Apple Silicon, Intel ve Universal2 derlemeleri; `packaging/homebrew/` altında Homebrew formula ve cask şablonları |
-| **Linux** (`x86_64`, `aarch64`, statik `musl`, `i686`, `armv7`) | CLI ve özel `rupdf-viewer` `.tar.gz`, `.deb`, `.rpm`, paylaşımlı ve statik C/C++ SDK `.tar.gz` | Statik musl ikilileri harici çalışma zamanı kütüphanesi gerektirmez; `packaging/linux/` altında AppImage ve Flatpak şablonları |
+| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` ve `.zip`, özel `RuPDF-Viewer-*.msi`/`.zip`, paylaşımlı `rupdf-c-sdk-*.zip` ve statik `rupdf-c-static-*.zip` | Çok çağrılı `rupdf.exe` + `rupdf-raster.cmd` ara katmanı + `rupdf-mcp.exe`. Winget (`packaging/winget/`) ve Scoop (`packaging/scoop/`) şablonları dahil |
+| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI `.tar.gz`, `RuPDF-Viewer-*.dmg`, paylaşımlı ve statik C/C++ SDK `.tar.gz` | Yerel Apple Silicon, Intel ve Universal2 derlemeleri. `packaging/homebrew/` altında Homebrew formula ve cask şablonları bulunur |
+| **Linux** (`x86_64`, `aarch64`, statik `musl`, `i686`, `armv7`) | CLI ve özel `rupdf-viewer` `.tar.gz`, `.deb`, `.rpm`, paylaşımlı ve statik C/C++ SDK `.tar.gz` | Statik musl ikilileri harici çalışma zamanı kütüphanesi gerektirmez. `packaging/linux/` altında AppImage ve Flatpak şablonları bulunur |
 | **Apple iOS ve macOS SDK** | `rupdf-v0.1.0-beta.1-apple-xcframework.zip` | SwiftPM paketi (iOS, Simulator, macOS için `Package.swift`, `RuPDF.xcframework`, `opt-level = "s"`), Swift sarmalayıcı ve SwiftUI örneği |
 | **Android SDK** (API 24+) | `rupdf-v0.1.0-beta.1-android.aar` | Tüm 4 ABI'yi paketler (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `opt-level = "s"`) + sıfır kopyalı `AndroidDrawDevice` + Jetpack Compose örneği |
-| **Dil Paketleri** | Python `cp39-abi3` wheel + sdist, `.NET 8` çoklu RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` + temiz `-sources.jar` + JNI paketi, `rupdf-wasm-*.tar.gz` | Linux/macOS/Windows için önceden derlenmiş; her indirmeyi `SHA256SUMS.txt` ile doğrulayın |
+| **Dil Paketleri** | Python `cp39-abi3` wheel + sdist, `.NET 8` çoklu RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` + temiz `-sources.jar` + JNI paketi, `rupdf-wasm-*.tar.gz` | Linux/macOS/Windows için önceden derlenmiş. Her indirmeyi `SHA256SUMS.txt` ile doğrulayın |
 
-### Rust (Cargo — Edition 2024, MSRV 1.93)
+### Rust (Cargo, Edition 2024, MSRV 1.93)
 
 ```toml
 [dependencies]
 # Tam motor (varsayılan özellikler: pdf, ebooks, office, ocr, barcode, js, sevenz)
 rupdf = "0.1"
 
-# Minimal yalnızca-PDF derlemesi (eklemeli özellikler — ihtiyaç duymadıklarınızı çıkarın):
+# Minimal yalnızca-PDF derlemesi (eklemeli özellikler, ihtiyaç duymadıklarınızı çıkarın):
 # rupdf = { version = "0.1", default-features = false, features = ["pdf"] }
 
 # Yalın yalnızca-Office kardeş crate (JS, OCR veya barkod bağımlılığı olmadan):
@@ -131,27 +127,27 @@ rupdf = "0.1"
 
 ### 📄 Görüntüleme, Düzenleme ve Standartlar
 
-- **Güvenli Rust ile C/C++ sınıfında görüntüleme.** Sabit noktalı DDA tarama çizgisi adımlaması, kilitsiz `OnceLock` yazı tipi başına kontur önbelleği, 2.048 yuvalı L1 glif önbelleği ve doğrudan tam sayfa akışı (`PdfDocument::interpret_into`); 8-bit/16-bit RGB, Gray, CMYK, ICC yazılım provası (soft-proofing), üst baskı, yumuşak maskeler ve OpenType SVG/COLR renkli glifleri destekler.
-- **Anlık görüntü geçmişiyle değişmez PDF düzenleme.** Oluşturma, birleştirme, çift yönlü harmanlama, bölme, kırpma, posterleştirme, doğrusallaştırma (`clean -l`), yazı tipi alt kümeleme, düzleştirme (`bake`), AcroForm bileşenlerini düzenleme, CSV/JSON'dan toplu doldurma (`multifill`), FDF/XFDF aktarımı ve kaldırılabilir etiketli damgalar, filigranlar, üstbilgi/altbilgi ile Bates numaralandırma.
-- **Standartlar, e-faturalar ve kriptografik imzalama.** PDF/A (`1b`–`4f`), PDF/UA (`1`/`2`) ve PDF/X (`1a`/`3`/`4`) doğrulama ve dönüştürme; Factur-X / ZUGFeRD / XRechnung XML faturaları ve `/Collection` portföyleri gömme; SHA-256 PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`), Ed25519, RFC 3161 TSA, OCSP/CRL LTV, DocMDP ve ISO/TS 32004 `/MAC` imzalarını uygulama veya doğrulama.
+- **Güvenli Rust ile C/C++ sınıfında görüntüleme.** Sabit noktalı DDA tarama çizgisi adımlaması, kilitsiz `OnceLock` yazı tipi başına kontur önbelleği, 2.048 yuvalı L1 glif önbelleği ve doğrudan tam sayfa akışı (`PdfDocument::interpret_into`) çizimi hızlı tutar. Hat, 8-bit/16-bit RGB, Gray, CMYK, ICC yazılım provası (soft-proofing), üst baskı, yumuşak maskeler ve OpenType SVG/COLR renkli glifleri destekler.
+- **Anlık görüntü geçmişiyle değişmez PDF düzenleme.** Değişmez anlık görüntüler aracılığıyla oluşturma, birleştirme, çift yönlü harmanlama, bölme, kırpma, posterleştirme, doğrusallaştırma (`clean -l`), yazı tipi alt kümeleme ve düzleştirme (`bake`) işlemlerini yürütün. AcroForm bileşenlerini düzenleyin, CSV/JSON'dan toplu doldurun (`multifill`), FDF/XFDF aktarın ve kaldırılabilir etiketli damgalar, filigranlar, üstbilgi/altbilgi ile Bates numaraları uygulayın.
+- **Standartlar, e-faturalar ve kriptografik imzalama.** PDF/A (`1b`–`4f`), PDF/UA (`1`/`2`) ve PDF/X (`1a`/`3`/`4`) için doğrulama ve dönüştürme yapın, ayrıca Factur-X, ZUGFeRD veya XRechnung XML faturaları ile `/Collection` portföyleri gömün. SHA-256 PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`), Ed25519, RFC 3161 TSA, OCSP/CRL LTV, DocMDP ve ISO/TS 32004 `/MAC` imzalarını uygulayın veya doğrulayın.
 
 ### 🔄 Evrensel Dönüştürme, Office ve EPS
 
-- **29+ girdi biçiminden 35+ çıktıya.** Sabit yerleşimli, akışkan, arşiv, görsel ve Office biçimlerini tek bir `Document` API'si arkasında açın ve PDF, EPS, SVG, PNG, JPEG, JP2, çok sayfalı TIFF, PSD, PWG/URF/PCL/PCLm/PostScript, Markdown, HTML/XHTML, CSV, DOCX/ODT, XLSX/ODS, PPTX veya EPUB olarak yazın — ya da `rupdf convert --preset <archive|print|web|rag|editable>` ile hedefe yönelik varsayılanları seçin.
-- **Yerel EPS okuma ve yazma.** `DocumentFormat::Eps`, sınırlı bir Saf Rust PostScript grafik alt küme okuyucusu ile ASCII `%!PS-Adobe-` EPSF ve ikili DOS EPS üstbilgilerini çözer; `OutputFormat::Eps` ise kesin `%%BoundingBox` ve `%%HiResBoundingBox` değerleriyle temiz `%!PS-Adobe-3.0 EPSF-3.0` çıktısı üretir.
-- **Yalın `ruoffice` crate'i, HTML `Story` ve Mustache şablonları.** Yalnızca JS, OCR veya barkod bağımlılığı olmadan DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX/eski Office gerektiğinde `ruoffice`'e bağlanın; `Story` ile HTML5/CSS/Taffy'den sayfalandırılmış PDF'ler oluşturun veya `rupdf template` ile Mustache HTML ve Word `.docx` şablonlarını doldurun.
+- **29+ girdi biçiminden 35+ çıktıya.** Sabit yerleşimli, akışkan, arşiv, görsel ve Office biçimlerini tek bir `Document` API'si arkasında açın. PDF, EPS, SVG, PNG, JPEG, JP2, çok sayfalı TIFF, PSD, PWG/URF/PCL/PCLm/PostScript, Markdown, HTML/XHTML, CSV, DOCX/ODT, XLSX/ODS, PPTX veya EPUB olarak dışa aktarın, ya da `rupdf convert --preset <archive|print|web|rag|editable>` ile hedefe yönelik varsayılanları seçin.
+- **Yerel EPS okuma ve yazma.** `DocumentFormat::Eps`, sınırlı bir Saf Rust PostScript grafik alt küme okuyucusu ile ASCII `%!PS-Adobe-` EPSF ve ikili DOS EPS üstbilgilerini çözer. `OutputFormat::Eps` ise kesin `%%BoundingBox` ve `%%HiResBoundingBox` değerleriyle temiz `%!PS-Adobe-3.0 EPSF-3.0` çıktısı üretir.
+- **Yalın `ruoffice` crate'i, HTML `Story` ve Mustache şablonları.** Yalnızca JS, OCR veya barkod bağımlılığı olmadan DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX ya da eski Office gerektiğinde `ruoffice`'e bağlanın. `Story` ile HTML5/CSS/Taffy'den sayfalandırılmış PDF'ler oluşturun veya `rupdf template` ile Mustache HTML ve Word `.docx` şablonlarını doldurun.
 
 ### 🔍 Metin Çıkarma, OCR ve Barkodlar
 
-- **Seçilebilir sıralamalı yapısal metin.** `ReadingOrder::Automatic`, `Layout`, `Tags` veya ham içerik akışı sırasıyla (`--order <auto|stream|layout|visual|tags>`) anlamsal metin, stiller ve hassas karakter dörtgenlerini çıkarın; yinelenen üstbilgi/altbilgi kaldırma açıkça istenmedikçe noktalı kılavuz çizgileri ve sayfa numaraları varsayılan olarak korunur.
-- **Tablolar, RAG parçaları ve belge zekâsı.** 5 stratejili puanlı tablo çıkarma (`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`), başlık bağlamlı RAG parçalama (`rupdf chunks` artı `tsv`, `hocr`, `alto`, `exact-html`), kalıcı trigram veya OCR-duyarlı bulanık arama (`rupdf grep`) ve yerleşim/grafikten-tabloya/anahtar-değer/MathML çıkarma (`rupdf intel`) çalıştırın.
-- **Çevrimdışı Saf Rust OCR ve 21 barkod standardı.** Otomatik indirme yapmadan yerel `.rten` (`ocrs`/`rten`) veya Safetensors sinir ağı ağırlıklarını kullanarak taranmış sayfaları ya da yalnızca görsel içeren bölgeleri aranabilir `ocr.pdf` dosyalarına dönüştürün ve eğik veya gürültülü taramalar için otomatik eğiklik düzeltme ve gürültü temizleme yedekleriyle 21 ISO/IEC ve SMPTE 1B/2B barkod standardının tamamını kodlayın veya çözün.
+- **Seçilebilir sıralamalı yapısal metin.** `ReadingOrder::Automatic`, `Layout`, `Tags` veya ham içerik akışı sırasıyla (`--order <auto|stream|layout|visual|tags>`) anlamsal metin, stiller ve hassas karakter dörtgenlerini çıkarın. Yinelenen üstbilgi/altbilgi kaldırma istenmedikçe noktalı kılavuz çizgileri ve sayfa numaraları varsayılan olarak korunur.
+- **Tablolar, RAG parçaları ve belge zekâsı.** 5 stratejili puanlı tablo çıkarma (`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`) ve başlık bağlamlı RAG parçalama (`rupdf chunks` artı `tsv`, `hocr`, `alto`, `exact-html`) çalıştırın. Kalıcı trigram veya OCR-duyarlı bulanık arama (`rupdf grep`) ile yerleşim, grafikten-tabloya, anahtar-değer ve MathML çıkarma (`rupdf intel`) ekleyin.
+- **Çevrimdışı Saf Rust OCR ve 21 barkod standardı.** Otomatik indirme yapmadan yerel `.rten` (`ocrs`/`rten`) veya Safetensors sinir ağı ağırlıklarını kullanarak taranmış sayfaları ya da yalnızca görsel içeren bölgeleri aranabilir `ocr.pdf` dosyalarına dönüştürün. Eğik veya gürültülü taramalar için otomatik eğiklik düzeltme ve gürültü temizleme yedekleriyle 21 ISO/IEC ve SMPTE 1B/2B barkod standardının tamamını kodlayın veya çözün.
 
 ### 🖥️ Masaüstü Görüntüleyici, WebViewer ve MCP
 
-- **Yerel GPU masaüstü görüntüleyici (`rupdf-viewer`).** Sınırlı LRU karo önbelleği, fotoğraf koruyan koyu mod, çift tonlu renklendirme, Gece Işığı, SyncTeX ileri/geri arama, aşamalı HTTPS aralık yüklemesi, etkileşimli yazdırma seçenekleri (`PrintOptions`), açıklamalar, AcroForms ve özelleştirilebilir JSON kısayol haritalarına sahip çapraz platform `wgpu` + `winit` + `AccessKit` çok sekmeli görüntüleyici.
+- **Yerel GPU masaüstü görüntüleyici (`rupdf-viewer`).** Bu çapraz platform `wgpu`, `winit` ve `AccessKit` çok sekmeli görüntüleyici, sınırlı LRU karo önbelleği, fotoğraf koruyan koyu mod, çift tonlu renklendirme ve Gece Işığı sunar. Ayrıca SyncTeX ileri/geri arama, aşamalı HTTPS aralık yüklemesi, etkileşimli yazdırma seçenekleri (`PrintOptions`), açıklamalar, AcroForms ve özelleştirilebilir JSON kısayol haritaları ekler.
 - **Çerçevesiz tarayıcı WebViewer (`apps/webviewer/`).** `@rupdf/wasm` ve Web Worker `RenderPool` ile çalışan, sürükle-bırak, küçük resimler, yakınlaştırma, arama vurguları, metin kopyalama, PNG dışa aktarma ve üstveri/içindekiler çekmecelerine sahip tak-çalıştır koyu/açık tarayıcı görüntüleyici.
-- **İzole MCP sunucusu (`rupdf-mcp`) ve çok çağrılı CLI (`rupdf`).** Sıkı biçimde kanonikleştirilmiş `AllowedRoot` kum havuzları içinde JSON-RPC 2.0 stdio üzerinden 11 belge aracı sunun veya 43 alt komutlu çok çağrılı `rupdf` ikilisiyle (`rupdf raster` ve izole `rupdf run` JS betik çalıştırma dahil) iş akışlarını otomatikleştirin.
+- **İzole MCP sunucusu (`rupdf-mcp`) ve çok çağrılı CLI (`rupdf`).** Sıkı biçimde kanonikleştirilmiş `AllowedRoot` kum havuzları içinde JSON-RPC 2.0 stdio üzerinden 11 belge aracı sunun. `rupdf raster` ve izole `rupdf run` JS betik çalıştırma dahil 43 alt komutlu çok çağrılı `rupdf` ikilisiyle iş akışlarını otomatikleştirin.
 
 <a id="security-and-safety"></a>
 
@@ -159,13 +155,13 @@ rupdf = "0.1"
 
 Güvenilmeyen belgeler çalışma alanının her katmanında düşmanca girdi olarak ele alınır.
 
-- **Derleme zamanı güvenliği ve sıfır C/C++ motor politikası.** Tüm 20 çalışma alanı crate'i `#![forbid(unsafe_code)]` ve `#![forbid(unsafe_op_in_unsafe_fn)]` kurallarını uygular; `cargo deny` ise çekirdek motor, CLI, MCP ve WebAssembly hedeflerinde `cc`, `cmake` ve `bindgen` kullanımını yasaklar.
-- **Katı kaynak sınırları, zaman aşımları ve sıkı uyarılar.** `Limits` ve `CancelToken`; çözülmüş akışları, bellek ayırma öncesi görüntü boyutlarını/sıkıştırma oranlarını, iç içe Form XObject genişlemelerini, karakter sayılarını, özyineleme derinliğini ve JS yürütmesini sınırlar; CLI ayrıca işbirlikçi iptal için küresel `--timeout <secs>` gözcüsü ve boş/bozuk sayfaların veya desteklenmeyen kod çözücülerin (AVIF gibi) sessizce geçmemesi için `--strict-warnings` ekler.
-- **Gerçek redaksiyon ve güvenli şifreleme varsayılanları.** `rupdf redact` içerik akışlarını yeniden yazar ve raster piksellerini temizler, düz/kıvrık tırnakları ve tireleri normalleştirir, `uninspected_attachments` konusunda uyarır, `--scrub-attachments` destekler ve sıfır eşleşme veya incelenmemiş ek durumunda çıkış kodu `3` döndürür. `rupdf clean` komutuna `-E` olmadan `-U` veya `-O` verildiğinde varsayılan olarak güvenli `aes-256` seçilir (`aes-256-gcm`, sınırlı üçüncü taraf görüntüleyici desteğine sahip deneysel bir ISO/TS 32003 uzantısı olarak belgelenmiştir).
+- **Derleme zamanı güvenliği ve sıfır C/C++ motor politikası.** Tüm 20 çalışma alanı crate'i `#![forbid(unsafe_code)]` ve `#![forbid(unsafe_op_in_unsafe_fn)]` kurallarını uygular. `cargo deny` ise çekirdek motor, CLI, MCP ve WebAssembly hedeflerinde `cc`, `cmake` ve `bindgen` kullanımını yasaklar.
+- **Katı kaynak sınırları, zaman aşımları ve sıkı uyarılar.** `Limits` ve `CancelToken`, çözülmüş akışları, bellek ayırma öncesi görüntü boyutlarını ve sıkıştırma oranlarını, iç içe Form XObject genişlemelerini, karakter sayılarını, özyineleme derinliğini ve JS yürütmesini sınırlar. CLI ayrıca işbirlikçi iptal için küresel `--timeout <secs>` gözcüsü ve boş veya bozuk sayfalar ile desteklenmeyen kod çözücülerin (AVIF gibi) sessizce geçmemesi için `--strict-warnings` ekler.
+- **Gerçek redaksiyon ve güvenli şifreleme varsayılanları.** `rupdf redact` içerik akışlarını yeniden yazar, raster piksellerini temizler ve düz ya da kıvrık tırnaklarla tireleri normalleştirir. `uninspected_attachments` konusunda uyarır, `--scrub-attachments` destekler ve sıfır eşleşme veya incelenmemiş ek durumunda çıkış kodu `3` döndürür. `rupdf clean` komutuna `-E` olmadan `-U` veya `-O` verildiğinde varsayılan olarak güvenli `aes-256` seçilir (`aes-256-gcm`, sınırlı üçüncü taraf görüntüleyici desteğine sahip deneysel bir ISO/TS 32003 uzantısı olarak belgelenmiştir).
 - **Sürekli fuzzing ve saldırı dayanıklılık testleri.** `fuzz/fuzz_targets/` altında 13 libFuzzer hedefi, 2.500 yinelemeli CI fuzz-smoke kapısı, 1.000 belgelik soak kapısı ve 3.000 rastgele bozulmuş PDF'te `0` çökme. Tam [Güvenlik ve Emniyet Modeli](../reference/security-and-safety.md) belgesini okuyun.
 
 <details>
-<summary><b>Sayılarla görmek isterseniz: 20 çalışma alanı crate'i</b></summary>
+<summary><b>Sayılarla görmek isterseniz, 20 çalışma alanı crate'i</b></summary>
 
 <br>
 
@@ -297,37 +293,37 @@ const pngBytes = pix.asPNG();
 <details>
 <summary><b>RuPDF herhangi bir C veya C++ kütüphanesine bağlanır mı?</b></summary>
 <br>
-Çekirdek motor, CLI, MCP sunucusu veya WebAssembly derlemelerinin hiçbir yerinde C ya da C++ kütüphanesi derlenmez veya bağlanmaz. CI bunu her gönderimde <code>cargo deny</code> ile zorunlu kılar (<code>deny.toml</code>, masaüstü ve <code>wasm32-unknown-unknown</code> hedeflerinde <code>cmake</code>, <code>bindgen</code> ve <code>cc</code> kullanımını yasaklar; yalnızca <code>rupdf-viewer</code> içindeki Linux masaüstü Wayland pencereleme için tek bir kapsamlı istisna vardır).
+Çekirdek motor, CLI, MCP sunucusu veya WebAssembly derlemelerinin hiçbir yerinde C ya da C++ kütüphanesi derlenmez veya bağlanmaz. Her gönderimde CI, masaüstü ve <code>wasm32-unknown-unknown</code> hedeflerinde <code>cmake</code>, <code>bindgen</code> ve <code>cc</code> kullanımını yasaklayan <code>deny.toml</code> politikasıyla <code>cargo deny</code> çalıştırır ve yalnızca <code>rupdf-viewer</code> içindeki Linux Wayland pencereleme için tek bir kapsamlı istisnaya izin verir.
 </details>
 
 <details>
 <summary><b>Cargo özellikleri veya <code>ruoffice</code> ile bağımlılıkları azaltabilir miyim?</b></summary>
 <br>
-Evet. Üst düzey <code>rupdf</code> crate'i yedi eklemeli özellik bayrağı (<code>pdf</code>, <code>ebooks</code>, <code>office</code>, <code>ocr</code>, <code>barcode</code>, <code>js</code>, <code>sevenz</code>) sunar; kullanım kolaylığı için tümü varsayılan olarak etkindir ve CI'da <code>--no-default-features</code> ile doğrulanır. JS, OCR veya barkod olmadan yalnızca Office belgelerine (DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX, eski DOC/XLS/PPT) ve şablonlara ihtiyacınız varsa doğrudan yalın <code>ruoffice</code> crate'ine (isteğe bağlı <code>pdf-export</code> ile) bağlanın.
+Evet. Üst düzey <code>rupdf</code> crate'i yedi eklemeli özellik bayrağı (<code>pdf</code>, <code>ebooks</code>, <code>office</code>, <code>ocr</code>, <code>barcode</code>, <code>js</code>, <code>sevenz</code>) sunar ve bunların tümü varsayılan olarak etkin olup CI'da <code>--no-default-features</code> ile doğrulanır. JS, OCR veya barkod olmadan yalnızca Office belgelerine ve şablonlara ihtiyacınız varsa doğrudan yalın <code>ruoffice</code> crate'ine (isteğe bağlı <code>pdf-export</code> ile) bağlanın. Bu crate DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX ve eski DOC/XLS/PPT biçimlerini kapsar.
 </details>
 
 <details>
-<summary><b>RuPDF; MuPDF, PDFium ve Poppler ile nasıl kıyaslanır?</b></summary>
+<summary><b>RuPDF, MuPDF, PDFium ve Poppler ile nasıl kıyaslanır?</b></summary>
 <br>
-572 görülmemiş GovDocs1 ve SafeDocs web PDF'i (1.031 sayfa) üzerinde RuPDF'in bağımsız görsel sapma oranı <code>0.21%</code> oldu (PDFium ve hayro ile eşit; <code>0.42%</code> oranlı MuPDF 1.28.7 ve <code>1.55%</code> oranlı Poppler'dan daha iyi) ve MuPDF ile <code>98.9%</code> uyum sağladı. Süreç başlatma süresi çıkarıldığında RuPDF, 12 &times; 100 sayfalık kitaplarda #1 oldu (<code>21.2 s</code> vs MuPDF <code>21.5 s</code> ve PDFium <code>23.8 s</code>), 40 karışık dosyada MuPDF/PDFium'un ~%10 yakını içinde kaldı (<code>12.4 s</code>), 8 iş parçacığında MuPDF CLI'dan 2.55&times; daha hızlı çalıştı (<code>3.1 s</code> vs <code>7.9 s</code>) ve 3.000 bozuk PDF'te <code>0</code> çökme yaşadı. Tüm veriler ve uyarılar için <a href="../benchmarks/index.md">Kıyaslamalar ve Doğrulama</a> sayfasına bakın.
+572 görülmemiş GovDocs1 ve SafeDocs web PDF'i (1.031 sayfa) üzerinde RuPDF <code>0.21%</code> bağımsız görsel sapma oranına ve MuPDF ile <code>98.9%</code> uyuma ulaştı. Bu sonuç PDFium ve hayro ile eşitlenirken MuPDF 1.28.7 (<code>0.42%</code>) ve Poppler'ı (<code>1.55%</code>) geride bırakır. Süreç başlatma süresi çıkarıldığında RuPDF, 12 &times; 100 sayfalık kitaplarda #1 oldu (<code>21.2 s</code> vs MuPDF <code>21.5 s</code> ve PDFium <code>23.8 s</code>). 40 karışık dosyada <code>12.4 s</code> ile MuPDF ve PDFium'un ~%10 yakını içinde kaldı. 8 iş parçacığında MuPDF CLI'dan 2.55&times; daha hızlı çalıştı (<code>3.1 s</code> vs <code>7.9 s</code>) ve 3.000 bozuk PDF'te <code>0</code> çökme kaydetti. Tüm veriler ve uyarılar için <a href="../benchmarks/index.md">Kıyaslamalar ve Doğrulama</a> sayfasına bakın.
 </details>
 
 <details>
 <summary><b>RuPDF'in PDF/A doğrulayıcısı hukuken bağlayıcı arşiv sertifikasyonu için tek başına yeterli mi?</b></summary>
 <br>
-Bugün tek başına yeterli değildir. RuPDF'in doğrulayıcısı yapısal sözdizimini ve başlıca ISO 19005/14289 kurallarını (XMP şemaları/özellikleri, <code>pdfaid</code>, <code>Interpolate</code>, açıklama <code>/F</code> ve <code>/AP</code>, <code>/CIDSet</code>, aktarım işlevleri, şeffaflık ve LZW'den Flate'e yeniden kodlama) denetler ve sorunsuzsa <i>"no issues detected by RuPDF's built-in checks"</i> bildirir. Hukuken bağlayıcı arşiv uyumluluğu için RuPDF'in yanında harici <a href="https://verapdf.org/"><code>veraPDF</code></a> çalıştırın.
+Bugün tek başına yeterli değildir. RuPDF'in doğrulayıcısı yapısal sözdizimini ve başlıca ISO 19005/14289 kurallarını denetler. Bunlar arasında XMP şemaları ve özellikleri, <code>pdfaid</code>, <code>Interpolate</code>, açıklama <code>/F</code> ve <code>/AP</code>, <code>/CIDSet</code>, aktarım işlevleri, şeffaflık ve LZW'den Flate'e yeniden kodlama yer alır. Sorunsuzsa <i>"no issues detected by RuPDF's built-in checks"</i> bildirir. Hukuken bağlayıcı arşiv uyumluluğu için RuPDF'in yanında harici <a href="https://verapdf.org/"><code>veraPDF</code></a> çalıştırın.
 </details>
 
 <details>
 <summary><b>RuPDF, sunucuları kötü niyetli PDF'lerden ve eksik redaksiyonlardan nasıl korur?</b></summary>
 <br>
-20 çalışma alanı crate'inin tamamı <code>unsafe</code> kodu yasaklar ve <code>Limits</code> ile işbirlikçi <code>CancelToken</code> bütçelerini uygular (ayırma öncesi görüntü piksel ve sıkıştırma oranı sınırları, iç içe Form XObject ve sayfa başına karakter sınırları ile CLI <code>--timeout &lt;secs&gt;</code> + <code>--strict-warnings</code>). 16 kötü niyetli DoS dosyasında RuPDF çizim belleğinde en fazla <code>532 MB</code> tüketti (PDFium'da <code>5.1 GB</code>). Gizlilik iş akışlarında <code>rupdf redact</code> <code>36/39</code> gizleme noktasını temizler, <code>--scrub-attachments</code> destekler, tipografik tırnak/tireleri normalleştirir ve sıfır eşleşme bulunursa veya incelenmemiş ek kalırsa çıkış kodu <code>3</code> döndürür.
+20 çalışma alanı crate'inin tamamı <code>unsafe</code> kodu yasaklar ve <code>Limits</code> ile işbirlikçi <code>CancelToken</code> bütçelerini uygular. Bunlar, bellek ayırma öncesi görüntü piksel ve sıkıştırma oranlarını, iç içe Form XObject'leri ve sayfa başına karakterleri sınırlar, yanında CLI <code>--timeout &lt;secs&gt;</code> ve <code>--strict-warnings</code> yer alır. 16 kötü niyetli DoS dosyasında RuPDF çizim belleğinde en fazla <code>532 MB</code> tüketti (PDFium'da <code>5.1 GB</code>). Gizlilik iş akışlarında <code>rupdf redact</code> <code>36/39</code> gizleme noktasını temizler, <code>--scrub-attachments</code> destekler ve tipografik tırnak ile tireleri normalleştirir. Ayrıca sıfır eşleşme bulunursa veya incelenmemiş ek kalırsa çıkış kodu <code>3</code> döndürür.
 </details>
 
 <details>
 <summary><b>Hangi platformlar ve dil bağlamaları için önceden derlenmiş ikililer sunuluyor?</b></summary>
 <br>
-Her GitHub Release; Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) ve Linux (<code>x86_64</code>, <code>aarch64</code>, statik <code>musl</code>, <code>i686</code>, <code>armv7</code>) için önceden derlenmiş CLI/MCP/Viewer arşivleri ve yükleyicileri; ayrıca paylaşımlı ve statik C/C++ SDK'ları, Python <code>cp39-abi3</code> wheel'ları, 4-ABI Android AAR, Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Paketi, çoklu RID .NET 8 NuGet paketi, Java JAR + çok platformlu JNI yerelleri ve web/bundler/Node için <code>@rupdf/wasm</code> tar arşivi sunar.
+Her GitHub Release, Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) ve Linux (<code>x86_64</code>, <code>aarch64</code>, statik <code>musl</code>, <code>i686</code>, <code>armv7</code>) için önceden derlenmiş CLI, MCP ve Viewer arşivleri ile yükleyicileri sunar. Sürümler ayrıca paylaşımlı ve statik C/C++ SDK'ları, Python <code>cp39-abi3</code> wheel'ları, 4-ABI Android AAR ve Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Paketini içerir. Çoklu RID .NET 8 NuGet paketi, çok platformlu JNI yerelleriyle Java JAR ve web/bundler/Node için <code>@rupdf/wasm</code> tar arşivi matrisi tamamlar.
 </details>
 
 <details>
@@ -426,7 +422,7 @@ RuPDF/
 
 ## 📜 Teşekkürler ve Lisans
 
-RuPDF bağımsız bir uygulamadır; katkıda bulunanlar kod kopyalamadan açık standartları ve köklü motorları inceler. Tam katkı kuralları [`CONTRIBUTING.md`](../../CONTRIBUTING.md) dosyasında, tüm üçüncü taraf crate, yazı tipi, CMap ve glif listesi atıfları [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) dosyasında yer alır; tam kullanıcı ve API belge portalı **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)** adresinde barındırılır (kaynak: [`docs/index.md`](../index.md)).
+RuPDF bağımsız bir uygulamadır. Katkıda bulunanlar kod kopyalamadan açık standartları ve köklü motorları inceler. Tam katkı kuralları [`CONTRIBUTING.md`](../../CONTRIBUTING.md) dosyasında, tüm üçüncü taraf crate, yazı tipi, CMap ve glif listesi atıfları [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) dosyasında yer alır. Tam kullanıcı ve API belge portalı **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)** adresinde barındırılır (kaynak [`docs/index.md`](../index.md)).
 
 - Saf Rust OpenType şekillendirme, kontur çözme ve sistem yazı tipi keşfi için **[HarfRust](https://github.com/harfbuzz/harfrust)**, **[read-fonts ve skrifa](https://github.com/googlefonts/fontations)** ve **[fontique](https://github.com/linebender/parley)**.
 - HTML5, CSS Flexbox/Grid ve CommonMark yerleşimi için **[html5ever](https://github.com/servo/html5ever)**, **[Taffy](https://github.com/DioxusLabs/taffy)** ve **[comrak](https://github.com/kivikakk/comrak)**.

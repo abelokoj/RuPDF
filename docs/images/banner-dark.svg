@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="168" viewBox="0 0 960 168" role="img" aria-label="RuPDF — Pure-Rust Multi-Format Document Engine">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="168" viewBox="0 0 960 168" role="img" aria-label="RuPDF: Pure-Rust Multi-Format Document Engine">
   <defs>
     <linearGradient id="rupdf-mark-dark" x1="0" y1="0" x2="100" y2="124" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#F05133"/>
