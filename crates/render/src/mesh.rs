@@ -19,7 +19,7 @@ const COLOR_STEPS: f64 = 16.0;
 /// into different numbers of pieces.
 const FRINGE: f64 = 0.125;
 /// Span or coordinate magnitude beyond which triangles and patches are clipped/culled to the
-/// clip window before tessellation or plane evaluation (prevents huge damaged mesh DoS).
+/// clip window before tessellation or plane evaluation (prevents huge damaged mesh `DoS`).
 const OVERSIZED_COORD: f64 = 4096.0;
 /// Maximum recursive de Casteljau culling depth for oversized curved patches.
 const MAX_CULL_DEPTH: u8 = 8;
@@ -419,18 +419,23 @@ fn split_patch(
     ([tl, tr, bl, br], sub_colors)
 }
 
+/// Signed distance from a point to an axis-aligned clip boundary (positive is inside).
+type ClipPlaneFn = fn(Vec2, f64) -> f64;
+
+/// Clip boundary predicates for `[x0, x1] × [y0, y1]`.
+const CLIP_PLANES: [ClipPlaneFn; 4] = [
+    |p, b| p.x - b,
+    |p, b| b - p.x,
+    |p, b| p.y - b,
+    |p, b| b - p.y,
+];
+
 /// Sutherland-Hodgman clips a triangle (with interpolated corner values) to `[x0, x1] × [y0, y1]`.
 fn clip_triangle_to_rect(corners: [&Corner; 3], x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Corner> {
     let mut poly = vec![corners[0].clone(), corners[1].clone(), corners[2].clone()];
     let mut next = Vec::with_capacity(8);
-    let planes: [fn(Vec2, f64) -> f64; 4] = [
-        |p, b| p.x - b,
-        |p, b| b - p.x,
-        |p, b| p.y - b,
-        |p, b| b - p.y,
-    ];
     let bounds = [x0, x1, y0, y1];
-    for (signed_dist, bound) in planes.into_iter().zip(bounds) {
+    for (signed_dist, bound) in CLIP_PLANES.into_iter().zip(bounds) {
         if poly.is_empty() {
             break;
         }
@@ -475,13 +480,8 @@ fn triangle_touches_rect(points: &[Vec2; 3], x0: f64, y0: f64, x1: f64, y1: f64)
     poly[1] = points[1];
     poly[2] = points[2];
     let mut len = 3_usize;
-    let planes: [(fn(Vec2, f64) -> f64, f64); 4] = [
-        (|p, b| p.x - b, x0),
-        (|p, b| b - p.x, x1),
-        (|p, b| p.y - b, y0),
-        (|p, b| b - p.y, y1),
-    ];
-    for (signed_dist, bound) in planes {
+    let bounds = [x0, x1, y0, y1];
+    for (signed_dist, bound) in CLIP_PLANES.into_iter().zip(bounds) {
         if len < 3 {
             return false;
         }

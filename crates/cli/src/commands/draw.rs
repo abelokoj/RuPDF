@@ -1006,6 +1006,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             };
 
             let mut blank_pages: Vec<usize> = Vec::new();
+            let streaming_stdout = !json_mode
+                && !discard_output
+                && (output_path == Some("-") || output_path.is_none());
             let mut handle_outcome =
                 |page_idx: usize, res: Result<PageRenderOutcome, CliError>| -> CliResult<()> {
                     let outcome = match res {
@@ -1028,6 +1031,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
                     if !outcome.stdout_bytes.is_empty() && !json_mode {
                         io.stdout.write_all(&outcome.stdout_bytes)?;
+                        if streaming_stdout {
+                            io.stdout.flush()?;
+                        }
                     }
 
                     if !json_mode && !quiet {
@@ -1084,10 +1090,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     Ok(())
                 };
 
-            let streaming_stdout = !json_mode
-                && !discard_output
-                && (output_path == Some("-") || output_path.is_none());
-
             if use_parallel {
                 let scheduled = schedule_pages_heavy_first(&indexed_pages, &page_weights);
                 let spawn_count = if allow_band_split {
@@ -1107,7 +1109,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 ));
 
                 std::thread::scope(|scope| -> CliResult<()> {
-                    let (tx, rx) = channel::<(usize, usize, Result<PageRenderOutcome, CliError>)>();
+                    let (tx, rx) = channel::<IndexedRenderOutcome>();
                     let render_fn_ref = &render_fn;
                     let render_with_list_ref = &render_with_list;
                     let build_list_renderer_ref = &build_list_renderer;
@@ -1122,11 +1124,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             let mut bufs = WorkerBufs::default();
                             let run_band = |task: BandTask,
                                             bufs: &mut WorkerBufs,
-                                            tx_out: &Sender<(
-                                usize,
-                                usize,
-                                Result<PageRenderOutcome, CliError>,
-                            )>| {
+                                            tx_out: &Sender<IndexedRenderOutcome>| {
                                 let BandTask {
                                     job,
                                     band_idx,
@@ -1270,7 +1268,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                             let max_by_height = (full_area.height()
                                                 / BAND_SPLIT_MIN_STRIP_HEIGHT)
                                                 as usize;
-                                            free_threads.min(max_by_height).max(1)
+                                            free_threads.clamp(1, max_by_height.max(1))
                                         } else {
                                             1
                                         };
@@ -1333,8 +1331,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     }
                     drop(tx);
 
-                    let mut pending: BTreeMap<usize, (usize, Result<PageRenderOutcome, CliError>)> =
-                        BTreeMap::new();
+                    let mut pending: PendingOutcomeMap = BTreeMap::new();
                     let mut next_seq = 0_usize;
                     let mut fatal_err: Option<CliError> = None;
 
@@ -1351,14 +1348,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 st.aborted = true;
                                 cvar.notify_all();
                                 fatal_err = Some(err);
-                                break;
-                            }
-                            if streaming_stdout && let Err(err) = io.stdout.flush() {
-                                let (lock, cvar) = &*queue;
-                                let mut st = lock.lock().expect("draw queue lock poisoned");
-                                st.aborted = true;
-                                cvar.notify_all();
-                                fatal_err = Some(err.into());
                                 break;
                             }
                         }
@@ -1398,9 +1387,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             .and_then(|list| render_with_list((seq, idx), list, t0, &mut bufs))
                             .map(|(_, out)| out);
                         handle_outcome(idx, res)?;
-                        if streaming_stdout {
-                            io.stdout.flush()?;
-                        }
                     }
                     Ok(())
                 })?;
@@ -1409,9 +1395,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 for &(seq, idx) in &indexed_pages {
                     let res = render_fn((seq, idx), &mut bufs).map(|(_, out)| out);
                     handle_outcome(idx, res)?;
-                    if streaming_stdout {
-                        io.stdout.flush()?;
-                    }
                 }
             }
             for w in render_diagnostics.take() {
@@ -1813,6 +1796,9 @@ struct WorkerBufs {
     scratch: RenderScratch,
 }
 
+type IndexedRenderOutcome = (usize, usize, Result<PageRenderOutcome, CliError>);
+type PendingOutcomeMap = BTreeMap<usize, (usize, Result<PageRenderOutcome, CliError>)>;
+
 struct BandPageJob {
     seq: usize,
     page_idx: usize,
@@ -1868,9 +1854,7 @@ impl<'a> PendingSplitGuard<'a> {
     fn release_with_bands(mut self, extra_bands: Vec<BandTask>) {
         let (lock, cvar) = self.queue;
         let mut st = lock.lock().expect("draw queue lock poisoned");
-        for task in extra_bands {
-            st.bands.push_back(task);
-        }
+        st.bands.extend(extra_bands);
         st.pending_splits = st.pending_splits.saturating_sub(1);
         self.armed = false;
         cvar.notify_all();
@@ -1946,8 +1930,7 @@ pub(crate) fn compute_horizontal_bands(area: IntRect, num_bands: usize) -> Vec<I
     let total_h = area.height();
     let count = u32::try_from(num_bands)
         .unwrap_or(u32::MAX)
-        .min(total_h)
-        .max(1);
+        .clamp(1, total_h.max(1));
     let base = total_h / count;
     let rem = total_h % count;
     let mut bands = Vec::with_capacity(count as usize);

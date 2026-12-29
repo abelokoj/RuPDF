@@ -947,8 +947,7 @@ fn interpret_eps(
     let max_string_bytes = options
         .limits
         .max_script_memory
-        .min(MAX_STRING_BYTES_CAP)
-        .max(MAX_SHOW_BYTES);
+        .clamp(MAX_SHOW_BYTES, MAX_STRING_BYTES_CAP);
 
     // Initialize reserved dictionaries: systemdict(0), userdict(1), globaldict(2),
     // statusdict(3), errordict(4), FontDirectory(5).

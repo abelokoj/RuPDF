@@ -155,12 +155,11 @@ pub(crate) fn blit_dense_rgb8_black(
             if u32::from_ne_bytes(c) == 0 {
                 continue;
             }
-            for i in 0..4 {
-                let inv = 255 - c[i];
-                let base = i * 3;
-                block[base] = block[base].mul(inv);
-                block[base + 1] = block[base + 1].mul(inv);
-                block[base + 2] = block[base + 2].mul(inv);
+            for (p, cov) in block.as_chunks_mut::<3>().0.iter_mut().zip(c) {
+                let inv = 255 - cov;
+                p[0] = p[0].mul(inv);
+                p[1] = p[1].mul(inv);
+                p[2] = p[2].mul(inv);
             }
         }
         for (p, &cov) in px_tail.as_chunks_mut::<3>().0.iter_mut().zip(cov_tail) {

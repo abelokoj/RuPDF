@@ -6595,7 +6595,7 @@ mod tests {
             let (plain_out, plain_report) = redact(
                 &file,
                 &loader,
-                &[area.clone()],
+                std::slice::from_ref(&area),
                 &plain_opts,
                 &CancelToken::default(),
             )
