@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=RuPDF Viewer
+GenericName=Document Viewer
+Comment=Pure-Rust multi-format document viewer for PDF, EPUB, XPS, CBZ, SVG, and Office files
+Exec=rupdf-viewer %U
+Terminal=false
+Categories=Office;Viewer;Graphics;
+MimeType=application/pdf;application/epub+zip;application/oxps;application/vnd.ms-xpsdocument;application/vnd.comicbook+zip;image/svg+xml;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;application/vnd.oasis.opendocument.text;application/vnd.oasis.opendocument.spreadsheet;application/vnd.oasis.opendocument.presentation;
+StartupNotify=true
+StartupWMClass=rupdf-viewer

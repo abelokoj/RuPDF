@@ -1,0 +1,4 @@
+module CRuPDF {
+    header "rupdf.h"
+    export *
+}

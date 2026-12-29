@@ -1,0 +1,1245 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0-preview.1)'
+        type: string
+        required: true
+        default: 'v0.1.0-preview.1'
+      draft:
+        description: 'Create as a private Draft Release'
+        type: boolean
+        required: false
+        default: true
+      prerelease:
+        description: 'Mark release as a prerelease'
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  prepare:
+    name: Prepare Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      semver: ${{ steps.meta.outputs.semver }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Compute release tag, semver, and visibility flags
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            IS_DRAFT="${{ inputs.draft }}"
+            IS_PRERELEASE="${{ inputs.prerelease }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            IS_DRAFT="false"
+            if [[ "${TAG}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          VERSION="${TAG#v}"
+          SEMVER="${VERSION%%[-+]*}"
+          if ! [[ "${SEMVER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid semver '${SEMVER}' derived from tag '${TAG}' (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "semver=${SEMVER}" >> "${GITHUB_OUTPUT}"
+          echo "is_draft=${IS_DRAFT}" >> "${GITHUB_OUTPUT}"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### Release Metadata"
+            echo "- Tag: \`${TAG}\`"
+            echo "- Semver: \`${SEMVER}\`"
+            echo "- Draft: \`${IS_DRAFT}\`"
+            echo "- Prerelease: \`${IS_PRERELEASE}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  desktop-windows:
+    name: Desktop Windows (${{ matrix.arch }})
+    needs: [prepare]
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            arch: x64
+            msvc_arch: x64
+            rid: win-x64
+            wix_pf: ProgramFiles64Folder
+            java_dir: windows-x86_64
+            can_run: true
+          - target: i686-pc-windows-msvc
+            arch: x86
+            msvc_arch: amd64_x86
+            rid: win-x86
+            wix_pf: ProgramFilesFolder
+            java_dir: windows-x86
+            can_run: true
+          - target: aarch64-pc-windows-msvc
+            arch: arm64
+            msvc_arch: amd64_arm64
+            rid: win-arm64
+            wix_pf: ProgramFiles64Folder
+            java_dir: windows-aarch64
+            can_run: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-${{ matrix.arch }}
+          workspaces: |
+            .
+            bindings/cpp
+            bindings/java
+
+      - name: Configure MSVC toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build CLI, MCP server, Viewer, C ABI, and JNI libraries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --target ${{ matrix.target }} -p rupdf-cli -p rupdf-mcp -p rupdf-viewer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target ${{ matrix.target }} --manifest-path bindings/cpp/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target ${{ matrix.target }} --manifest-path bindings/java/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test CLI binaries
+        if: matrix.can_run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = "target/${{ matrix.target }}/release"
+          & "$binDir/rupdf.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$binDir/rupdf-raster.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package ZIP, MSI installer, and C/C++ SDK
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          WIX_PF: ${{ matrix.wix_pf }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binSrc = "target/$env:TARGET/release"
+          $cppSrc = "bindings/cpp/target/$env:TARGET/release"
+
+          New-Item -ItemType Directory -Force -Path out, stage/bin, stage/zip, stage/c-sdk/include | Out-Null
+
+          foreach ($exe in @('rupdf.exe', 'rupdf-raster.exe', 'rupdf-mcp.exe', 'rupdf-viewer.exe')) {
+            Copy-Item "$binSrc/$exe" "stage/bin/$exe"
+            Copy-Item "$binSrc/$exe" "stage/zip/$exe"
+          }
+          Copy-Item "LICENSE" "stage/zip/LICENSE"
+
+          Compress-Archive -Path "stage/zip/*" -DestinationPath "out/rupdf-$env:TAG-windows-$env:ARCH.zip" -Force
+
+          dotnet tool install --global wix --version 5.0.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $binAbs = (Resolve-Path "stage/bin").Path
+          $licAbs = (Resolve-Path "LICENSE").Path
+          wix build packaging/windows/rupdf.wxs `
+            -arch $env:ARCH `
+            -d "Version=$env:SEMVER" `
+            -d "BinDir=$binAbs" `
+            -d "LicenseFile=$licAbs" `
+            -d "ProgramFilesFolder=$env:WIX_PF" `
+            -o "out/rupdf-$env:TAG-windows-$env:ARCH.msi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Copy-Item "$cppSrc/rupdf_c.dll" "stage/c-sdk/rupdf_c.dll"
+          Copy-Item "$cppSrc/rupdf_c.dll.lib" "stage/c-sdk/rupdf_c.dll.lib"
+          Copy-Item "$cppSrc/rupdf_c.lib" "stage/c-sdk/rupdf_c.lib"
+          Copy-Item "bindings/cpp/include/rupdf.h" "stage/c-sdk/include/rupdf.h"
+          Copy-Item "bindings/cpp/include/rupdf.hpp" "stage/c-sdk/include/rupdf.hpp"
+          Copy-Item "bindings/cpp/CMakeLists.txt" "stage/c-sdk/CMakeLists.txt"
+          Copy-Item "LICENSE" "stage/c-sdk/LICENSE"
+
+          Compress-Archive -Path "stage/c-sdk/*" -DestinationPath "out/rupdf-c-sdk-$env:TAG-windows-$env:ARCH.zip" -Force
+          Get-ChildItem out
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Upload Windows C native library for NuGet
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-c-${{ matrix.rid }}
+          path: bindings/cpp/target/${{ matrix.target }}/release/rupdf_c.dll
+          if-no-files-found: error
+
+      - name: Upload Windows JNI library for Java
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-java-${{ matrix.java_dir }}
+          path: bindings/java/target/${{ matrix.target }}/release/rupdf_java.dll
+          if-no-files-found: error
+
+  desktop-macos:
+    name: Desktop macOS (arm64, x86_64, Universal2)
+    needs: [prepare]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+          workspaces: |
+            .
+            bindings/cpp
+            bindings/java
+
+      - name: Build arm64 and x86_64 binaries and native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --target "${target}" -p rupdf-cli -p rupdf-mcp -p rupdf-viewer
+            cargo build --release --target "${target}" --manifest-path bindings/cpp/Cargo.toml
+            cargo build --release --target "${target}" --manifest-path bindings/java/Cargo.toml
+          done
+
+      - name: Smoke-test arm64 CLI binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/aarch64-apple-darwin/release/rupdf --version
+          target/aarch64-apple-darwin/release/rupdf-raster --version
+
+      - name: Create Universal2 binaries, tarballs, DMG installers, and C/C++ SDKs
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          mkdir -p out stage/universal
+
+          for bin in rupdf rupdf-raster rupdf-mcp rupdf-viewer; do
+            lipo -create \
+              "target/aarch64-apple-darwin/release/${bin}" \
+              "target/x86_64-apple-darwin/release/${bin}" \
+              -output "stage/universal/${bin}"
+            chmod +x "stage/universal/${bin}"
+          done
+
+          package_tarball() {
+            local arch="$1"
+            local src_dir="$2"
+            local stage_dir="stage/tar-${arch}"
+            rm -rf "${stage_dir}"
+            mkdir -p "${stage_dir}"
+            for bin in rupdf rupdf-raster rupdf-mcp rupdf-viewer; do
+              install -m 0755 "${src_dir}/${bin}" "${stage_dir}/${bin}"
+            done
+            cp LICENSE "${stage_dir}/LICENSE"
+            tar -C "${stage_dir}" -czf "out/rupdf-${TAG}-macos-${arch}.tar.gz" .
+          }
+
+          package_dmg() {
+            local arch="$1"
+            local viewer_bin="$2"
+            local dmg_stage="stage/dmg-${arch}"
+            local app_dir="${dmg_stage}/RuPDF Viewer.app"
+            rm -rf "${dmg_stage}"
+            mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
+            install -m 0755 "${viewer_bin}" "${app_dir}/Contents/MacOS/rupdf-viewer"
+            sed -e "s/__VERSION__/${VER}/g" packaging/macos/Info.plist > "${app_dir}/Contents/Info.plist"
+            cp LICENSE "${app_dir}/Contents/Resources/LICENSE"
+            codesign --force --deep --sign - "${app_dir}"
+            ln -s /Applications "${dmg_stage}/Applications"
+
+            local dmg_out="out/RuPDF-Viewer-${TAG}-macos-${arch}.dmg"
+            rm -f "${dmg_out}"
+            local attempt
+            for attempt in 1 2 3; do
+              if hdiutil create -volname "RuPDF Viewer" -srcfolder "${dmg_stage}" -ov -format UDZO "${dmg_out}"; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "hdiutil create failed after 3 attempts for ${arch}" >&2
+                exit 1
+              fi
+              sleep 2
+            done
+          }
+
+          package_c_sdk() {
+            local arch="$1"
+            local target="$2"
+            local sdk_stage="stage/c-sdk-${arch}"
+            rm -rf "${sdk_stage}"
+            mkdir -p "${sdk_stage}/include"
+            cp "bindings/cpp/target/${target}/release/librupdf_c.dylib" "${sdk_stage}/librupdf_c.dylib"
+            cp "bindings/cpp/target/${target}/release/librupdf_c.a" "${sdk_stage}/librupdf_c.a"
+            cp bindings/cpp/include/rupdf.h "${sdk_stage}/include/rupdf.h"
+            cp bindings/cpp/include/rupdf.hpp "${sdk_stage}/include/rupdf.hpp"
+            cp bindings/cpp/CMakeLists.txt "${sdk_stage}/CMakeLists.txt"
+            cp LICENSE "${sdk_stage}/LICENSE"
+            tar -C "${sdk_stage}" -czf "out/rupdf-c-sdk-${TAG}-macos-${arch}.tar.gz" .
+          }
+
+          package_tarball arm64 target/aarch64-apple-darwin/release
+          package_tarball x86_64 target/x86_64-apple-darwin/release
+          package_tarball universal stage/universal
+
+          package_dmg arm64 target/aarch64-apple-darwin/release/rupdf-viewer
+          package_dmg x86_64 target/x86_64-apple-darwin/release/rupdf-viewer
+          package_dmg universal stage/universal/rupdf-viewer
+
+          package_c_sdk arm64 aarch64-apple-darwin
+          package_c_sdk x86_64 x86_64-apple-darwin
+
+          ls -lh out/
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: out/*
+          if-no-files-found: error
+
+      - name: Upload macOS arm64 C native library for NuGet
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-c-osx-arm64
+          path: bindings/cpp/target/aarch64-apple-darwin/release/librupdf_c.dylib
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 C native library for NuGet
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-c-osx-x64
+          path: bindings/cpp/target/x86_64-apple-darwin/release/librupdf_c.dylib
+          if-no-files-found: error
+
+      - name: Upload macOS arm64 JNI library for Java
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-java-macos-aarch64
+          path: bindings/java/target/aarch64-apple-darwin/release/librupdf_java.dylib
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 JNI library for Java
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-java-macos-x86_64
+          path: bindings/java/target/x86_64-apple-darwin/release/librupdf_java.dylib
+          if-no-files-found: error
+
+  apple-ios-xcframework:
+    name: Apple XCFramework (iOS, Simulator, macOS)
+    needs: [prepare]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            aarch64-apple-ios,
+            aarch64-apple-ios-sim,
+            x86_64-apple-ios,
+            aarch64-apple-darwin,
+            x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-apple-ios
+          workspaces: bindings/cpp
+
+      - name: Build static libraries for all Apple targets
+        shell: bash
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "14.0"
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          set -euo pipefail
+          for target in \
+            aarch64-apple-ios \
+            aarch64-apple-ios-sim \
+            x86_64-apple-ios \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin; do
+            cargo rustc \
+              --manifest-path bindings/cpp/Cargo.toml \
+              --release \
+              --target "${target}" \
+              --lib \
+              --crate-type staticlib
+          done
+
+      - name: Create RuPDF.xcframework and SwiftPM archive
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf stage out
+          mkdir -p stage/ios-sim stage/macos stage/headers stage/xcf-pkg out
+
+          lipo -create \
+            bindings/cpp/target/aarch64-apple-ios-sim/release/librupdf_c.a \
+            bindings/cpp/target/x86_64-apple-ios/release/librupdf_c.a \
+            -output stage/ios-sim/librupdf_c.a
+
+          lipo -create \
+            bindings/cpp/target/aarch64-apple-darwin/release/librupdf_c.a \
+            bindings/cpp/target/x86_64-apple-darwin/release/librupdf_c.a \
+            -output stage/macos/librupdf_c.a
+
+          cp bindings/cpp/include/rupdf.h stage/headers/rupdf.h
+          cp bindings/ios/include/module.modulemap stage/headers/module.modulemap
+
+          xcodebuild -create-xcframework \
+            -library bindings/cpp/target/aarch64-apple-ios/release/librupdf_c.a \
+            -headers stage/headers \
+            -library stage/ios-sim/librupdf_c.a \
+            -headers stage/headers \
+            -library stage/macos/librupdf_c.a \
+            -headers stage/headers \
+            -output stage/xcf-pkg/RuPDF.xcframework
+
+          cp bindings/ios/Package.swift stage/xcf-pkg/Package.swift
+          cp -R bindings/ios/Sources stage/xcf-pkg/Sources
+          cp LICENSE stage/xcf-pkg/LICENSE
+
+          (
+            cd stage/xcf-pkg
+            zip -r -y "${GITHUB_WORKSPACE}/out/rupdf-${TAG}-apple-xcframework.zip" \
+              RuPDF.xcframework Package.swift Sources LICENSE
+          )
+          ls -lh out/
+
+      - name: Upload Apple XCFramework release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apple-xcframework
+          path: out/rupdf-*-apple-xcframework.zip
+          if-no-files-found: error
+
+  desktop-linux:
+    name: Desktop Linux (${{ matrix.arch }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            arch: x86_64
+            deb_arch: amd64
+            rpm_arch: x86_64
+            with_viewer: true
+            with_c_java: true
+            rid: linux-x64
+            java_dir: linux-x86_64
+            linker: ''
+            musl: false
+            can_run: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            arch: aarch64
+            deb_arch: arm64
+            rpm_arch: aarch64
+            with_viewer: true
+            with_c_java: true
+            rid: linux-arm64
+            java_dir: linux-aarch64
+            linker: ''
+            musl: false
+            can_run: true
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            arch: x86_64-musl
+            deb_arch: ''
+            rpm_arch: ''
+            with_viewer: false
+            with_c_java: false
+            rid: ''
+            java_dir: ''
+            linker: musl-gcc
+            musl: true
+            can_run: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            arch: aarch64-musl
+            deb_arch: ''
+            rpm_arch: ''
+            with_viewer: false
+            with_c_java: false
+            rid: ''
+            java_dir: ''
+            linker: musl-gcc
+            musl: true
+            can_run: true
+          - target: i686-unknown-linux-gnu
+            os: ubuntu-latest
+            arch: i686
+            deb_arch: i386
+            rpm_arch: ''
+            with_viewer: false
+            with_c_java: true
+            rid: ''
+            java_dir: linux-x86
+            linker: ''
+            musl: false
+            can_run: false
+          - target: armv7-unknown-linux-gnueabihf
+            os: ubuntu-latest
+            arch: armv7
+            deb_arch: armhf
+            rpm_arch: ''
+            with_viewer: false
+            with_c_java: true
+            rid: linux-arm
+            java_dir: linux-armv7
+            linker: arm-linux-gnueabihf-gcc
+            musl: false
+            can_run: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-${{ matrix.arch }}
+          workspaces: |
+            .
+            bindings/cpp
+            bindings/java
+
+      - name: Install Linux build and packaging dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          PKGS=()
+          if [ "${{ matrix.with_viewer }}" = "true" ]; then
+            PKGS+=(
+              pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev
+              libwayland-client0 libx11-dev libxcursor-dev libxi-dev libxrandr-dev rpm
+            )
+          fi
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            PKGS+=(musl-tools)
+          fi
+          if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
+            PKGS+=(gcc-multilib libc6-dev-i386)
+          fi
+          if [ "${{ matrix.target }}" = "armv7-unknown-linux-gnueabihf" ]; then
+            PKGS+=(gcc-arm-linux-gnueabihf libc6-dev-armhf-cross)
+          fi
+
+          if [ "${#PKGS[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${PKGS[@]}"
+          fi
+
+          TRIPLE_UPPER=$(printf '%s' "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
+          if [ -n "${{ matrix.linker }}" ]; then
+            echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=${{ matrix.linker }}" >> "${GITHUB_ENV}"
+          fi
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
+          fi
+          if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
+            echo "CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=gcc" >> "${GITHUB_ENV}"
+            echo "CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-m32" >> "${GITHUB_ENV}"
+          fi
+          if [ "${{ matrix.target }}" = "armv7-unknown-linux-gnueabihf" ]; then
+            echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Build CLI, MCP server, optional Viewer, and native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.with_viewer }}" = "true" ]; then
+            cargo build --release --target "${{ matrix.target }}" -p rupdf-cli -p rupdf-mcp -p rupdf-viewer
+          else
+            cargo build --release --target "${{ matrix.target }}" -p rupdf-cli -p rupdf-mcp
+          fi
+
+          if [ "${{ matrix.with_c_java }}" = "true" ]; then
+            cargo build --release --target "${{ matrix.target }}" --manifest-path bindings/cpp/Cargo.toml
+            cargo build --release --target "${{ matrix.target }}" --manifest-path bindings/java/Cargo.toml
+          fi
+
+      - name: Smoke-test CLI binaries
+        if: matrix.can_run
+        shell: bash
+        run: |
+          set -euo pipefail
+          "target/${{ matrix.target }}/release/rupdf" --version
+          "target/${{ matrix.target }}/release/rupdf-raster" --version
+
+      - name: Package tarball, DEB, RPM, and C/C++ SDK
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.semver }}
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
+          WITH_VIEWER: ${{ matrix.with_viewer }}
+          WITH_C_JAVA: ${{ matrix.with_c_java }}
+        run: |
+          set -euo pipefail
+          BIN_SRC="target/${TARGET}/release"
+          STAGE_BIN="${PWD}/stage/bin"
+          rm -rf stage out
+          mkdir -p out "${STAGE_BIN}" stage/tarball
+
+          BINS=(rupdf rupdf-raster rupdf-mcp)
+          HAS_VIEWER=0
+          if [ "${WITH_VIEWER}" = "true" ]; then
+            BINS+=(rupdf-viewer)
+            HAS_VIEWER=1
+          fi
+
+          for bin in "${BINS[@]}"; do
+            install -m 0755 "${BIN_SRC}/${bin}" "${STAGE_BIN}/${bin}"
+            install -m 0755 "${BIN_SRC}/${bin}" "stage/tarball/${bin}"
+          done
+          cp LICENSE stage/tarball/LICENSE
+
+          tar -C stage/tarball -czf "out/rupdf-${TAG}-linux-${ARCH}.tar.gz" .
+
+          if [ -n "${DEB_ARCH}" ]; then
+            DEB_STAGE="stage/deb"
+            mkdir -p "${DEB_STAGE}/DEBIAN" "${DEB_STAGE}/usr/bin" "${DEB_STAGE}/usr/share/doc/rupdf"
+            for bin in "${BINS[@]}"; do
+              install -m 0755 "${STAGE_BIN}/${bin}" "${DEB_STAGE}/usr/bin/${bin}"
+            done
+            if [ "${WITH_VIEWER}" = "true" ]; then
+              mkdir -p "${DEB_STAGE}/usr/share/applications"
+              install -m 0644 packaging/linux/rupdf-viewer.desktop \
+                "${DEB_STAGE}/usr/share/applications/rupdf-viewer.desktop"
+            fi
+            install -m 0644 LICENSE "${DEB_STAGE}/usr/share/doc/rupdf/copyright"
+            cat << EOF > "${DEB_STAGE}/DEBIAN/control"
+          Package: rupdf
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Maintainer: RuPDF Maintainers <https://github.com/abelokoj/rs-lab-2026>
+          Description: Pure-Rust multi-format document engine, CLI, MCP server, and viewer
+           RuPDF provides CLI tools (rupdf, rupdf-raster), an MCP server (rupdf-mcp),
+           and an optional desktop viewer (rupdf-viewer) for PDF, XPS, EPUB, SVG,
+           HTML, and Office documents.
+          EOF
+            chmod 0755 "${DEB_STAGE}/DEBIAN"
+            chmod 0644 "${DEB_STAGE}/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${VER}_${DEB_ARCH}.deb"
+          fi
+
+          if [ -n "${RPM_ARCH}" ]; then
+            mkdir -p stage/rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+            rpmbuild -bb packaging/linux/rupdf.spec \
+              --target "${RPM_ARCH}" \
+              --define "_topdir ${PWD}/stage/rpmbuild" \
+              --define "_version ${VER}" \
+              --define "_bindir ${STAGE_BIN}" \
+              --define "_desktopfile ${PWD}/packaging/linux/rupdf-viewer.desktop" \
+              --define "_licensefile ${PWD}/LICENSE" \
+              --define "_has_viewer ${HAS_VIEWER}"
+            find stage/rpmbuild/RPMS -name '*.rpm' -exec cp -v {} out/ \;
+          fi
+
+          if [ "${WITH_C_JAVA}" = "true" ]; then
+            SDK_STAGE="stage/c-sdk"
+            mkdir -p "${SDK_STAGE}/include"
+            cp "bindings/cpp/target/${TARGET}/release/librupdf_c.so" "${SDK_STAGE}/librupdf_c.so"
+            cp "bindings/cpp/target/${TARGET}/release/librupdf_c.a" "${SDK_STAGE}/librupdf_c.a"
+            cp bindings/cpp/include/rupdf.h "${SDK_STAGE}/include/rupdf.h"
+            cp bindings/cpp/include/rupdf.hpp "${SDK_STAGE}/include/rupdf.hpp"
+            cp bindings/cpp/CMakeLists.txt "${SDK_STAGE}/CMakeLists.txt"
+            cp LICENSE "${SDK_STAGE}/LICENSE"
+            tar -C "${SDK_STAGE}" -czf "out/rupdf-c-sdk-${TAG}-linux-${ARCH}.tar.gz" .
+          fi
+
+          ls -lh out/
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Upload Linux C native library for NuGet
+        if: matrix.rid != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-c-${{ matrix.rid }}
+          path: bindings/cpp/target/${{ matrix.target }}/release/librupdf_c.so
+          if-no-files-found: error
+
+      - name: Upload Linux JNI library for Java
+        if: matrix.java_dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-java-${{ matrix.java_dir }}
+          path: bindings/java/target/${{ matrix.target }}/release/librupdf_java.so
+          if-no-files-found: error
+
+  android-aar:
+    name: Android AAR (arm64-v8a, armeabi-v7a, x86_64, x86)
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: >-
+            aarch64-linux-android,
+            armv7-linux-androideabi,
+            x86_64-linux-android,
+            i686-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android
+          workspaces: bindings/java
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build Android JNI libraries for all 4 ABIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "${NDK}" ] || [ ! -d "${NDK}" ]; then
+            NDK=$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "${NDK}" ] || [ ! -d "${NDK}" ]; then
+            echo "Android NDK installation not found" >&2
+            exit 1
+          fi
+          echo "Using Android NDK: ${NDK}"
+          export ANDROID_NDK_HOME="${NDK}"
+
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -t x86_64 \
+            -t x86 \
+            -o bindings/java/android/src/main/jniLibs \
+            build --release --manifest-path bindings/java/Cargo.toml
+
+          for abi in arm64-v8a armeabi-v7a x86_64 x86; do
+            test -s "bindings/java/android/src/main/jniLibs/${abi}/librupdf_java.so"
+          done
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Assemble Android release AAR
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
+          gradle -p bindings/java/android assembleRelease --no-daemon
+
+          mkdir -p out
+          AAR=$(find bindings/java/android/build/outputs/aar -name '*-release.aar' | head -n 1)
+          if [ -z "${AAR}" ] || [ ! -f "${AAR}" ]; then
+            echo "Release AAR not found under bindings/java/android/build/outputs/aar" >&2
+            exit 1
+          fi
+          cp "${AAR}" "out/rupdf-${TAG}-android.aar"
+          ls -lh out/
+
+      - name: Upload Android AAR release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-aar
+          path: out/rupdf-*-android.aar
+          if-no-files-found: error
+
+  python-wheels:
+    name: Python Wheels (${{ matrix.name }})
+    needs: [prepare]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+            rust_target: ''
+            msvc_arch: ''
+            sdist: true
+          - name: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+            rust_target: ''
+            msvc_arch: ''
+            sdist: false
+          - name: linux-x86
+            os: ubuntu-latest
+            target: x86
+            manylinux: auto
+            rust_target: ''
+            msvc_arch: ''
+            sdist: false
+          - name: linux-armv7
+            os: ubuntu-latest
+            target: armv7
+            manylinux: auto
+            rust_target: ''
+            msvc_arch: ''
+            sdist: false
+          - name: musllinux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: musllinux_1_2
+            rust_target: ''
+            msvc_arch: ''
+            sdist: false
+          - name: windows-x64
+            os: windows-latest
+            target: x64
+            manylinux: ''
+            rust_target: x86_64-pc-windows-msvc
+            msvc_arch: x64
+            sdist: false
+          - name: windows-x86
+            os: windows-latest
+            target: x86
+            manylinux: ''
+            rust_target: i686-pc-windows-msvc
+            msvc_arch: amd64_x86
+            sdist: false
+          - name: windows-arm64
+            os: windows-latest
+            target: arm64
+            manylinux: ''
+            rust_target: aarch64-pc-windows-msvc
+            msvc_arch: amd64_arm64
+            sdist: false
+          - name: macos-aarch64
+            os: macos-latest
+            target: aarch64
+            manylinux: ''
+            rust_target: aarch64-apple-darwin
+            msvc_arch: ''
+            sdist: false
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64
+            manylinux: ''
+            rust_target: x86_64-apple-darwin
+            msvc_arch: ''
+            sdist: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        if: runner.os != 'Linux' || matrix.sdist
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        if: runner.os != 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-python-${{ matrix.name }}
+          workspaces: bindings/python
+
+      - name: Configure MSVC toolchain
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Build Python wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: bindings/python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          rust-toolchain: stable
+          before-script-linux: if command -v rustup >/dev/null 2>&1; then rustup update stable --no-self-update; fi
+          args: --release --out dist
+
+      - name: Build Python sdist
+        if: matrix.sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          working-directory: bindings/python
+          args: --manifest-path Cargo.toml --out dist
+
+      - name: Upload Python wheel and sdist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-python-${{ matrix.name }}
+          path: bindings/python/dist/*
+          if-no-files-found: error
+
+  wasm-typescript:
+    name: WebAssembly & TypeScript
+    needs: [prepare]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-wasm
+          workspaces: bindings/wasm
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build wasm32 release binary
+        working-directory: bindings/wasm
+        shell: bash
+        run: cargo build --release --target wasm32-unknown-unknown
+
+      - name: Generate web, bundler, and nodejs bindings with matching wasm-bindgen CLI
+        working-directory: bindings/wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          WBG_VER=$(python3 -c 'import json, subprocess; m = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"])); print(next(p["version"] for p in m["packages"] if p["name"] == "wasm-bindgen"))')
+          echo "Resolved wasm-bindgen version: ${WBG_VER}"
+          mkdir -p /tmp/wbg-cli
+          URL="https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WBG_VER}/wasm-bindgen-${WBG_VER}-x86_64-unknown-linux-musl.tar.gz"
+          if curl -fsSL "${URL}" -o /tmp/wbg-cli/wbg.tar.gz; then
+            tar -xzf /tmp/wbg-cli/wbg.tar.gz -C /tmp/wbg-cli --strip-components=1
+            WBG_BIN=/tmp/wbg-cli/wasm-bindgen
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WBG_VER}"
+            WBG_BIN=wasm-bindgen
+          fi
+          "${WBG_BIN}" --version
+
+          WASM_BIN="target/wasm32-unknown-unknown/release/rupdf_wasm.wasm"
+          "${WBG_BIN}" --target web --out-dir pkg "${WASM_BIN}"
+          "${WBG_BIN}" --target bundler --out-dir pkg-bundler "${WASM_BIN}"
+          "${WBG_BIN}" --target nodejs --out-dir pkg-node "${WASM_BIN}"
+          printf '{"type":"commonjs"}\n' > pkg-node/package.json
+
+      - name: Build and test TypeScript wrapper and live WASM module
+        working-directory: bindings/wasm
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+          npm run build:ts
+          npm test
+          node --test tests/wasm_live.test.mjs
+
+      - name: Package WASM and TypeScript release tarball
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf stage out
+          mkdir -p stage/rupdf-wasm out
+          cp bindings/wasm/package.json stage/rupdf-wasm/package.json
+          cp LICENSE stage/rupdf-wasm/LICENSE
+          cp -R bindings/wasm/dist stage/rupdf-wasm/dist
+          cp -R bindings/wasm/pkg stage/rupdf-wasm/pkg
+          cp -R bindings/wasm/pkg-bundler stage/rupdf-wasm/pkg-bundler
+          cp -R bindings/wasm/pkg-node stage/rupdf-wasm/pkg-node
+          cp -R bindings/wasm/ts stage/rupdf-wasm/ts
+          tar -C stage/rupdf-wasm -czf "out/rupdf-wasm-${TAG}.tar.gz" .
+          ls -lh out/
+
+      - name: Upload WASM release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-wasm-typescript
+          path: out/rupdf-wasm-*.tar.gz
+          if-no-files-found: error
+
+  dotnet-nuget:
+    name: .NET NuGet Package
+    needs: [prepare, desktop-windows, desktop-macos, desktop-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Download native C libraries for all RIDs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-c-*
+          path: native-c-staging
+
+      - name: Stage native libraries and pack NuGet package
+        shell: bash
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          for dir in native-c-staging/native-c-*; do
+            rid="${dir#native-c-staging/native-c-}"
+            mkdir -p "bindings/csharp/runtimes/${rid}/native"
+            cp -v "${dir}"/* "bindings/csharp/runtimes/${rid}/native/"
+          done
+
+          for rid in win-x64 win-x86 win-arm64 linux-x64 linux-arm64 linux-arm osx-x64 osx-arm64; do
+            if [ -z "$(ls -A "bindings/csharp/runtimes/${rid}/native" 2>/dev/null)" ]; then
+              echo "Missing native library for RID ${rid}" >&2
+              exit 1
+            fi
+          done
+
+          mkdir -p out
+          dotnet pack bindings/csharp/RuPDF.csproj \
+            -c Release \
+            -p:PackageVersion="${SEMVER}" \
+            -o out
+          test -f "out/RuPDF.${SEMVER}.nupkg"
+          unzip -l "out/RuPDF.${SEMVER}.nupkg" | grep -E 'runtimes/'
+
+      - name: Upload NuGet release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dotnet-nuget
+          path: out/RuPDF.*.nupkg
+          if-no-files-found: error
+
+  java-jar:
+    name: Java JAR & Multi-Platform JNI Bundle
+    needs: [prepare, desktop-windows, desktop-macos, desktop-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Download native JNI libraries for all desktop platforms
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-java-*
+          path: native-java-staging
+
+      - name: Stage JNI natives and build JAR, sources JAR, and Javadoc JAR
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for dir in native-java-staging/native-java-*; do
+            jdir="${dir#native-java-staging/native-java-}"
+            mkdir -p "bindings/java/src/main/resources/META-INF/native/${jdir}"
+            cp -v "${dir}"/* "bindings/java/src/main/resources/META-INF/native/${jdir}/"
+          done
+
+          for jdir in \
+            windows-x86_64 windows-x86 windows-aarch64 \
+            macos-aarch64 macos-x86_64 \
+            linux-x86_64 linux-aarch64 linux-x86 linux-armv7; do
+            if [ -z "$(ls -A "bindings/java/src/main/resources/META-INF/native/${jdir}" 2>/dev/null)" ]; then
+              echo "Missing JNI library for ${jdir}" >&2
+              exit 1
+            fi
+          done
+
+          gradle -p bindings/java jar sourcesJar javadocJar --no-daemon
+
+          mkdir -p out
+          cp bindings/java/build/libs/*.jar out/
+          tar -C bindings/java/src/main/resources/META-INF/native \
+            -czf "out/rupdf-java-natives-${TAG}.tar.gz" .
+          ls -lh out/
+
+      - name: Upload Java JAR and native bundle release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-java-jar
+          path: out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - prepare
+      - desktop-windows
+      - desktop-macos
+      - apple-ios-xcframework
+      - desktop-linux
+      - android-aar
+      - python-wheels
+      - wasm-typescript
+      - dotnet-nuget
+      - java-jar
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | sort \
+              | xargs -r sha256sum > SHA256SUMS.txt
+          )
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Create GitHub Release and attach assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            EXISTING_DRAFT=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq '.isDraft')
+            if [ "${EXISTING_DRAFT}" = "true" ]; then
+              echo "Deleting existing draft release for tag ${TAG}"
+              gh release delete "${TAG}" --repo "${GITHUB_REPOSITORY}" --yes
+            else
+              echo "Published release ${TAG} already exists; refusing to overwrite." >&2
+              exit 1
+            fi
+          fi
+
+          FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "RuPDF ${TAG}" --target "${GITHUB_SHA}")
+          if [ "${IS_DRAFT}" = "true" ]; then
+            FLAGS+=(--draft)
+          fi
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          cat << EOF > /tmp/release-notes.txt
+          RuPDF ${TAG} prebuilt binaries, installers, mobile SDKs, and language packages.
+
+          ## Desktop & CLI Binaries and Installers
+          - **Windows** (x64, 32-bit x86, ARM64): ZIP archives, MSI installers, and C/C++ SDKs
+          - **macOS** (Apple Silicon arm64, Intel x86_64, Universal2): tar.gz archives, RuPDF Viewer.app DMG images, and C/C++ SDKs
+          - **Linux** (x86_64, aarch64, static musl x86_64 and aarch64, 32-bit i686, 32-bit ARMv7): tar.gz archives, DEB packages (amd64, arm64, i386, armhf), RPM packages (x86_64, aarch64), and C/C++ SDKs
+
+          ## Mobile SDKs
+          - **Apple (iOS, iOS Simulator, macOS)**: RuPDF.xcframework Swift Package archive
+          - **Android**: AAR library bundling arm64-v8a, armeabi-v7a, x86_64, and x86 JNI libraries
+
+          ## Language Packages
+          - **Python**: cp39-abi3 wheels for Linux (manylinux x86_64, aarch64, x86, armv7; musllinux x86_64), Windows (x64, x86, arm64), macOS (arm64, x86_64), plus sdist
+          - **WebAssembly / TypeScript**: web, bundler, and nodejs targets with TypeScript declarations
+          - **.NET / C#**: Multi-RID NuGet package (win-x64, win-x86, win-arm64, linux-x64, linux-arm64, linux-arm, osx-x64, osx-arm64)
+          - **Java (JVM)**: JAR, sources JAR, Javadoc JAR, and multi-platform JNI native archive
+
+          ## Checksums
+          Verify downloaded files against \`SHA256SUMS.txt\`.
+          EOF
+
+          gh release create "${TAG}" "${FLAGS[@]}" --notes-file /tmp/release-notes.txt dist/*
