@@ -42,8 +42,8 @@ fi
 if [ -n "%{?_licensefile}" ] && [ -f "%{?_licensefile}" ]; then
     install -d %{buildroot}/usr/share/licenses/%{name}
     install -m 0644 "%{?_licensefile}" %{buildroot}/usr/share/licenses/%{name}/LICENSE
-    echo "%dir /usr/share/licenses/%{name}" >> "$filelist"
-    echo "%license /usr/share/licenses/%{name}/LICENSE" >> "$filelist"
+    echo "%%dir /usr/share/licenses/%{name}" >> "$filelist"
+    echo "%%license /usr/share/licenses/%{name}/LICENSE" >> "$filelist"
 fi
 
 %files -f %{_builddir}/rupdf.files

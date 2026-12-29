@@ -15,7 +15,7 @@ name = "_rupdf"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py39", "generate-import-lib"] }
 rupdf = { path = "../../crates/rupdf" }
 rupdf-barcode = { path = "../../crates/barcode" }
 rupdf-codec = { path = "../../crates/codec" }

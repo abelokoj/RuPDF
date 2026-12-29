@@ -765,7 +765,9 @@ jobs:
           workspaces: bindings/java
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Build Android JNI libraries for all 4 ABIs
         shell: bash
@@ -855,7 +857,7 @@ jobs:
           - name: linux-x86
             os: ubuntu-latest
             target: x86
-            manylinux: auto
+            manylinux: 2_28
             rust_target: ''
             msvc_arch: ''
             sdist: false
@@ -882,14 +884,14 @@ jobs:
             sdist: false
           - name: windows-x86
             os: windows-latest
-            target: x86
+            target: i686-pc-windows-msvc
             manylinux: ''
             rust_target: i686-pc-windows-msvc
             msvc_arch: amd64_x86
             sdist: false
           - name: windows-arm64
             os: windows-latest
-            target: arm64
+            target: aarch64-pc-windows-msvc
             manylinux: ''
             rust_target: aarch64-pc-windows-msvc
             msvc_arch: amd64_arm64
@@ -950,13 +952,15 @@ jobs:
         with:
           command: sdist
           working-directory: bindings/python
-          args: --manifest-path Cargo.toml --out dist
+          args: --manifest-path Cargo.toml --out dist-sdist
 
       - name: Upload Python wheel and sdist artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-python-${{ matrix.name }}
-          path: bindings/python/dist/*
+          path: |
+            bindings/python/dist/*
+            bindings/python/dist-sdist/*
           if-no-files-found: error
 
   wasm-typescript:
