@@ -4380,6 +4380,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ruoffice"
+version = "0.1.0"
+dependencies = [
+ "rupdf-codec",
+ "rupdf-color",
+ "rupdf-core",
+ "rupdf-display",
+ "rupdf-font",
+ "rupdf-output",
+ "rupdf-pdf",
+ "rupdf-reflow",
+ "rupdf-render",
+ "rupdf-stext",
+]
+
+[[package]]
 name = "rupdf"
 version = "0.1.0"
 dependencies = [
