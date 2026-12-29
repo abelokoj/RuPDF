@@ -8,6 +8,24 @@ repo_name: abelokoj/RuPDF
 repo_url: https://github.com/abelokoj/RuPDF
 edit_uri: edit/main/docs/
 
+exclude_docs: |
+  ar/README.md
+  bn/README.md
+  de-DE/README.md
+  es/README.md
+  fr-FR/README.md
+  it-IT/README.md
+  ja-JP/README.md
+  ko-KR/README.md
+  pl/README.md
+  pt-BR/README.md
+  ru/README.md
+  th/README.md
+  tr/README.md
+  uk-UA/README.md
+  vi-VN/README.md
+  zh-TW/README.md
+
 copyright: Copyright &copy; RuPDF Contributors &mdash; Licensed under AGPL-3.0-or-later
 
 theme:

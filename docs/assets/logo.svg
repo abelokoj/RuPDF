@@ -1,19 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="RuPDF Folded Forge Logo">
   <defs>
-    <linearGradient id="rupdf-crimson" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#E53935"/>
-      <stop offset="100%" stop-color="#B71C1C"/>
+    <linearGradient id="rupdf-forge-red" x1="0" y1="0" x2="100" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EA4D2B"/>
+      <stop offset="100%" stop-color="#D13619"/>
     </linearGradient>
   </defs>
-  <!-- Carbon obsidian forge badge -->
-  <rect x="4" y="4" width="56" height="56" rx="12" fill="#111111"/>
-  <!-- Folded document sheet in RuPDF crimson red -->
-  <path d="M18 13 H38 L48 23 V51 H18 Z" fill="url(#rupdf-crimson)"/>
-  <!-- Crisp folded dog-ear corner in white -->
-  <path d="M38 13 V23 H48 Z" fill="#FFFFFF"/>
-  <!-- Subtle fold shadow -->
-  <path d="M38 23 H48 L48 27 L38 23 Z" fill="#111111" fill-opacity="0.28"/>
-  <!-- Geometric forge anvil / precision bar motif inside sheet -->
-  <path d="M23 30 H39 V34 H28 V38 H37 V42 H28 V46 H23 Z" fill="#FFFFFF"/>
-  <rect x="35" y="42" width="8" height="4" rx="1" fill="#111111"/>
+  <rect x="3" y="3" width="58" height="58" rx="13" fill="#14171F"/>
+  <g transform="translate(15 10.9) scale(0.34)">
+    <path d="M0 0 H67 V33 H18 V124 H0 Z M67 33 H100 V124 L68 92 L82 78 V48 Z M33 48 H67 V78 H33 Z M33 78 L79 124 H33 Z" fill="url(#rupdf-forge-red)"/>
+    <path d="M67 0 L100 33 H67 Z" fill="#A8240E"/>
+  </g>
 </svg>
