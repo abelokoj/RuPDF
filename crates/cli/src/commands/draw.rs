@@ -85,7 +85,7 @@ pub(crate) fn path_has_page_pattern(pattern: &PagePattern, raw_path: &str) -> bo
 /// Resolves the output path for a rendered page (`F-09`).
 ///
 /// When `raw_path` contains a `%d` / `%0Nd` placeholder, formats the actual 1-based document page
-/// number (`page_idx + 1`), matching MuPDF (`38-39` writes `38` and `39`). When no placeholder is
+/// number (`page_idx + 1`), matching `MuPDF` (`38-39` writes `38` and `39`). When no placeholder is
 /// present and only one page is rendered, writes directly to `raw_path`.
 pub(crate) fn resolve_draw_page_path(
     pattern: &PagePattern,

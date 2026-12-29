@@ -1,4 +1,4 @@
-//! Page range parser (`1-5,odd,even,N-1,r1,all`) with MuPDF-compatible upper-bound clamping.
+//! Page range parser (`1-5,odd,even,N-1,r1,all`) with `MuPDF`-compatible upper-bound clamping.
 
 use crate::error::{CliError, CliResult};
 

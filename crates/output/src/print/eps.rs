@@ -222,10 +222,10 @@ fn requires_raster_fallback(page: &DisplayList) -> bool {
             {
                 return true;
             }
-            Event::FillText { text, paint, .. } | Event::StrokeText { text, paint, .. } => {
-                if paint.alpha < 1.0 - 1e-4 || text_needs_raster(text) {
-                    return true;
-                }
+            Event::FillText { text, paint, .. } | Event::StrokeText { text, paint, .. }
+                if paint.alpha < 1.0 - 1e-4 || text_needs_raster(text) =>
+            {
+                return true;
             }
             Event::FillImage { image, alpha, .. }
                 if *alpha < 1.0 - 1e-4 || image.soft_mask().is_some() =>
@@ -242,14 +242,14 @@ fn text_needs_raster(text: &Text) -> bool {
     for span in &text.spans {
         match &span.font {
             TextFont::Program(_) => return true,
-            TextFont::Font(font) if font.has_color_tables() => {
-                if span
-                    .glyphs
-                    .iter()
-                    .any(|g| g.id.is_some_and(|id| font.color_glyph(id).is_some()))
-                {
-                    return true;
-                }
+            TextFont::Font(font)
+                if font.has_color_tables()
+                    && span
+                        .glyphs
+                        .iter()
+                        .any(|g| g.id.is_some_and(|id| font.color_glyph(id).is_some())) =>
+            {
+                return true;
             }
             TextFont::Font(_) => {}
         }
@@ -621,49 +621,39 @@ impl Device for EpsVectorDevice<'_> {
                 }
                 self.check_limit()?;
             }
-            Event::PopClip => {
-                if self.clip_depth > 0 {
-                    self.out.push_str("grestore\n");
-                    self.clip_depth -= 1;
-                }
+            Event::PopClip if self.clip_depth > 0 => {
+                self.out.push_str("grestore\n");
+                self.clip_depth -= 1;
             }
             Event::FillText {
                 text,
                 transform,
                 paint,
-            } => {
-                if paint.alpha > 0.0 {
-                    self.emit_text_outlines(text, *transform, paint, None)?;
-                }
+            } if paint.alpha > 0.0 => {
+                self.emit_text_outlines(text, *transform, paint, None)?;
             }
             Event::StrokeText {
                 text,
                 style,
                 transform,
                 paint,
-            } => {
-                if paint.alpha > 0.0 {
-                    self.emit_text_outlines(text, *transform, paint, Some(style))?;
-                }
+            } if paint.alpha > 0.0 => {
+                self.emit_text_outlines(text, *transform, paint, Some(style))?;
             }
             Event::FillImage {
                 image,
                 transform,
                 alpha,
                 params,
-            } => {
-                if *alpha > 0.0 {
-                    self.emit_image(image, *transform, *params)?;
-                }
+            } if *alpha > 0.0 => {
+                self.emit_image(image, *transform, *params)?;
             }
             Event::FillStencil {
                 image,
                 transform,
                 paint,
-            } => {
-                if paint.alpha > 0.0 {
-                    self.emit_image(image, *transform, paint.params)?;
-                }
+            } if paint.alpha > 0.0 => {
+                self.emit_image(image, *transform, paint.params)?;
             }
             _ => {}
         }

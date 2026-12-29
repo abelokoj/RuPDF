@@ -145,16 +145,21 @@ fn collect_file_attachment_names(file: &File) -> Vec<String> {
             if !is_file_att {
                 continue;
             }
-            let fs_name = file
-                .get(dict, "FS")
+            let fs_obj = file.get(dict, "FS");
+            let fs_name = fs_obj
                 .as_dict()
                 .and_then(|fs_dict| {
-                    file.get(fs_dict, "UF")
-                        .as_string()
-                        .or_else(|| file.get(fs_dict, "F").as_string())
-                        .map(|s| s.to_text())
+                    let uf = file.get(fs_dict, "UF");
+                    if let Some(s) = uf.as_string() {
+                        return Some(s.to_text());
+                    }
+                    let f = file.get(fs_dict, "F");
+                    f.as_string().map(|s| s.to_text())
                 })
-                .or_else(|| file.get(dict, "T").as_string().map(|s| s.to_text()))
+                .or_else(|| {
+                    let t = file.get(dict, "T");
+                    t.as_string().map(|s| s.to_text())
+                })
                 .unwrap_or_else(|| format!("page {} attachment", page_index + 1));
             push_unique(fs_name);
         }

@@ -563,8 +563,11 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
             return issues;
         }
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_be_bytes)
             .collect();
         match String::from_utf16(&units) {
             Ok(s) => s,
@@ -585,8 +588,11 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
             return issues;
         }
         let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
             .collect();
         match String::from_utf16(&units) {
             Ok(s) => s,

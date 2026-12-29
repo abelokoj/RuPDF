@@ -1070,7 +1070,7 @@ impl SystemCommandSpooler {
         args
     }
 
-    /// Builds sanitized Windows PowerShell print dispatch arguments and environment variables.
+    /// Builds sanitized Windows `PowerShell` print dispatch arguments and environment variables.
     ///
     /// All user-supplied values (spool path, printer name, job name, duplex, orientation, copies,
     /// scaling, and page range) are passed strictly via `RUPDF_PRINT_*` environment variables so

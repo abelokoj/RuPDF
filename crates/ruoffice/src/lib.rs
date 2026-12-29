@@ -30,7 +30,7 @@ use std::{fmt, io};
 use rupdf_codec::CodecError;
 use rupdf_core::archive::{Archive, FolderArchive};
 use rupdf_core::{Cancelled, DocumentFormat};
-use rupdf_display::{Destination, DisplayList, PageError, PageOptions};
+use rupdf_display::{Destination, DeviceError, DisplayList, PageError, PageOptions};
 use rupdf_font::{Font, GlyphId};
 use rupdf_output::{OutputError, Sink as OutputSink, create_writer};
 #[cfg(feature = "pdf-export")]
@@ -265,6 +265,8 @@ pub enum OfficeError {
     Reflow(ReflowError),
     /// Page display list or query failure.
     Page(PageError),
+    /// Display list replay or drawing device failure.
+    Device(DeviceError),
     /// Page rasterization failure.
     Render(RenderError),
     /// Output format writer failure.
@@ -298,6 +300,7 @@ impl fmt::Display for OfficeError {
             }
             Self::Reflow(err) => write!(f, "office reader error: {err}"),
             Self::Page(err) => write!(f, "page error: {err}"),
+            Self::Device(err) => write!(f, "device error: {err}"),
             Self::Render(err) => write!(f, "render error: {err}"),
             Self::Output(err) => write!(f, "output error: {err}"),
             Self::Search(err) => write!(f, "search error: {err}"),
@@ -315,6 +318,7 @@ impl StdError for OfficeError {
             Self::Io(err) => Some(err),
             Self::Reflow(err) => Some(err),
             Self::Page(err) => Some(err),
+            Self::Device(err) => Some(err),
             Self::Render(err) => Some(err),
             Self::Output(err) => Some(err),
             Self::Search(err) => Some(err),
@@ -363,10 +367,22 @@ impl From<PageError> for OfficeError {
     }
 }
 
+impl From<DeviceError> for OfficeError {
+    fn from(value: DeviceError) -> Self {
+        match value {
+            DeviceError::Cancelled => Self::Cancelled,
+            DeviceError::Io(err) => Self::Io(err),
+            DeviceError::LimitExceeded(what) => Self::LimitExceeded(what),
+            other => Self::Device(other),
+        }
+    }
+}
+
 impl From<RenderError> for OfficeError {
     fn from(value: RenderError) -> Self {
         match value {
             RenderError::Cancelled => Self::Cancelled,
+            RenderError::Device(err) => err.into(),
             other => Self::Render(other),
         }
     }

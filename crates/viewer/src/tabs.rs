@@ -2701,7 +2701,7 @@ impl ViewerApp {
                         }
                         PrintDialogField::Copies => {
                             for ch in text.chars().filter(char::is_ascii_digit) {
-                                let digit = u16::from((ch as u8) - b'0');
+                                let digit = u16::from(ch as u8 - b'0');
                                 let next = options
                                     .copies
                                     .saturating_mul(10)

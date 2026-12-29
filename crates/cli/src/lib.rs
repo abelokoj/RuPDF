@@ -2697,7 +2697,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "output must be a single valid PDF, not two glued PDFs"
         );
         let reopened = rupdf_pdf::syntax::File::open(
-            std::sync::Arc::from(bytes),
+            Arc::from(bytes),
             &rupdf_pdf::syntax::OpenOptions::default(),
         )
         .expect("reopen out pdf");
@@ -2739,9 +2739,9 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         )
         .expect("js save encryption script should succeed");
 
-        let bytes: std::sync::Arc<[u8]> = fs::read(&enc_pdf).expect("read enc pdf").into();
+        let bytes: Arc<[u8]> = fs::read(&enc_pdf).expect("read enc pdf").into();
         let locked_doc = rupdf::Document::from_bytes(
-            std::sync::Arc::clone(&bytes),
+            Arc::clone(&bytes),
             Some("enc.pdf"),
             &rupdf::OpenOptions::default(),
         )
@@ -2793,7 +2793,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         )
         .expect("js sign then edit script should succeed");
 
-        let bytes: std::sync::Arc<[u8]> = fs::read(&out_pdf).expect("read out pdf").into();
+        let bytes: Arc<[u8]> = fs::read(&out_pdf).expect("read out pdf").into();
         let reopened =
             rupdf_pdf::syntax::File::open(bytes, &rupdf_pdf::syntax::OpenOptions::default())
                 .expect("reopen signed+edited pdf");
@@ -3004,8 +3004,6 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
 
     #[test]
     fn clean_zopfli_skips_xmp_metadata_and_sanitize_honors_m_and_structure() {
-        use std::sync::Arc;
-
         use rupdf_pdf::syntax::write::{WriteOptions, save};
         use rupdf_pdf::syntax::{
             Dict, Edit, File as PdfFile, Object as PdfObj, OpenOptions, PdfString, Stream,
@@ -3540,7 +3538,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "clean -U without -E must produce a password-protected PDF"
         );
         let unlocked = rupdf_pdf::syntax::File::open(
-            std::sync::Arc::from(fs::read(&enc_u).expect("read enc_u")),
+            Arc::from(fs::read(&enc_u).expect("read enc_u")),
             &rupdf_pdf::syntax::OpenOptions {
                 password: Some("secret".to_owned()),
                 ..rupdf_pdf::syntax::OpenOptions::default()
@@ -3557,7 +3555,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "verbose stderr must note defaulted aes-256: {err}"
         );
         let opened_o = rupdf_pdf::syntax::File::open(
-            std::sync::Arc::from(fs::read(&enc_o).expect("read enc_o")),
+            Arc::from(fs::read(&enc_o).expect("read enc_o")),
             &rupdf_pdf::syntax::OpenOptions::default(),
         )
         .expect("open owner-encrypted pdf");

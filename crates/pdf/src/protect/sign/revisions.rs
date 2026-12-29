@@ -561,8 +561,13 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
             .as_dict()
             .is_some_and(|dict| dict.is_type("XRef") || dict.is_type("ObjStm"))
     });
+    struct TrailerRefs {
+        newer: Option<BTreeSet<u32>>,
+        older: Option<BTreeSet<u32>>,
+    }
+
     let mut changed_objects = Vec::new();
-    let mut trailer_refs: Option<(Option<BTreeSet<u32>>, Option<BTreeSet<u32>>)> = None;
+    let mut trailer_refs: Option<TrailerRefs> = None;
     for number in all_numbers {
         let old_gen = old_gens.get(&number).copied();
         let new_gen = new_gens.get(&number).copied();
@@ -580,18 +585,18 @@ pub fn diff_revisions(older: &File, newer: &File) -> RevisionDiff {
                 let is_page_tree = b.as_dict().is_some_and(|dict| dict.is_type("Pages"));
                 if !is_page_tree {
                     if old_gen.is_none() && new_gen.is_some() {
-                        let (new_refs, old_refs) = trailer_refs.get_or_insert_with(|| {
-                            (
-                                collect_all_trailer_referenced_numbers(newer),
-                                collect_all_trailer_referenced_numbers(older),
-                            )
+                        let refs = trailer_refs.get_or_insert_with(|| TrailerRefs {
+                            newer: collect_all_trailer_referenced_numbers(newer),
+                            older: collect_all_trailer_referenced_numbers(older),
                         });
-                        let is_strictly_unused = new_refs
+                        let is_strictly_unused = refs
+                            .newer
                             .as_ref()
-                            .is_some_and(|refs| !refs.contains(&number))
-                            && old_refs
+                            .is_some_and(|set| !set.contains(&number))
+                            && refs
+                                .older
                                 .as_ref()
-                                .is_some_and(|refs| !refs.contains(&number));
+                                .is_some_and(|set| !set.contains(&number));
                         if is_strictly_unused {
                             changes.push(RevisionChange::UnusedObjectAdded { number });
                             continue;

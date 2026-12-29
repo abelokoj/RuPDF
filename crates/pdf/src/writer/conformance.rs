@@ -1639,8 +1639,8 @@ fn check_cid_set_completeness(
     match file.get(font_dict, "CIDToGIDMap") {
         Object::Stream(map_stream) => {
             let map_bytes = file.stream_bytes(&map_stream).data;
-            for (cid, pair) in map_bytes.chunks_exact(2).enumerate() {
-                let gid = usize::from(u16::from_be_bytes([pair[0], pair[1]]));
+            for (cid, &pair) in map_bytes.as_chunks::<2>().0.iter().enumerate() {
+                let gid = usize::from(u16::from_be_bytes(pair));
                 if gid > 0 && gid < glyph_count && !has_cid_bit(cid) {
                     report.push(
                         std_name,
