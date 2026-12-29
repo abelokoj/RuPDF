@@ -2251,13 +2251,46 @@ mod tests {
         assert!(diff.changed_objects.contains(&unused_ref.number));
 
         // 2. Filling a previously dangling reference in a reachable page is NOT unused and must
-        // remain flagged as tampering (PageContentChanged / OtherObjectChanged).
-        let dangling_base = open_text(
-            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
-             2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj \
-             3 0 obj<</Type/Page/Parent 2 0 R/Contents 9 0 R>>endobj",
+        // remain flagged as tampering (PageContentChanged / OtherObjectChanged). Build raw bytes
+        // with an explicit xref table so `/Contents 9 0 R` is preserved verbatim (rather than
+        // rewritten to `null` by a full save).
+        let build_raw_pdf = |objects: &[(u32, &str)], root: u32| -> Vec<u8> {
+            let mut out = b"%PDF-1.7\n".to_vec();
+            let max_num = objects.iter().map(|(n, _)| *n).max().unwrap_or(0);
+            let mut offsets = vec![None; (max_num as usize) + 1];
+            for &(num, body) in objects {
+                offsets[num as usize] = Some(out.len());
+                out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+            }
+            let xref_at = out.len();
+            out.extend_from_slice(format!("xref\n0 {}\n", max_num + 1).as_bytes());
+            out.extend_from_slice(b"0000000000 65535 f \n");
+            for offset in offsets.iter().skip(1) {
+                match offset {
+                    Some(off) => out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes()),
+                    None => out.extend_from_slice(b"0000000000 65535 f \n"),
+                }
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root {root} 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+                    max_num + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+        let d1_bytes = build_raw_pdf(
+            &[
+                (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                (
+                    2,
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 100] >>",
+                ),
+                (3, "<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>"),
+            ],
+            1,
         );
-        let d1_bytes = write(&dangling_base, &WriteOptions::default()).expect("d1");
         let d1 = File::open(Arc::from(d1_bytes), &OpenOptions::default()).expect("opens d1");
         let mut fill_dangling = Edit::new(&d1);
         fill_dangling.set(

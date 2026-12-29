@@ -1007,7 +1007,7 @@ mod full_matrix_tests {
             model: SampleModel::Rgb,
             alpha: AlphaMode::None,
             stride: 24,
-            data: vec![42, 128, 210].repeat(64),
+            data: [42, 128, 210].repeat(64),
             icc: None,
             dpi: Some((72.0, 72.0)),
             orientation: 1,

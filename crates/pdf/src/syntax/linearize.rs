@@ -11,20 +11,11 @@ use super::error::SyntaxError;
 use super::file::{File, check_cancel};
 use super::object::{Dict, ObjRef, Object, Stream, int};
 use super::serialize::write_dict;
-use super::write::{BodyWriter, for_each_reference, plain_body, table_line};
-
-/// Entries skipped on top-level page dictionaries when computing page object closures
-/// (ISO 32000-2, F.3.6): `/Parent` points up into the `/Pages` tree, and `/Thumb` belongs to
-/// its own thumbnail user group in part 9 rather than the page section.
-const PAGE_DICT_SKIP_KEYS: [&str; 2] = ["Parent", "Thumb"];
-
-/// Stream dictionary keys that are always rewritten directly and therefore must never pull an
-/// indirect object into a page or shared section.
-const STREAM_SKIP_KEYS: [&str; 1] = ["Length"];
+use super::write::{BodyWriter, plain_body, table_line};
 
 /// Trailer keys handled explicitly by the linearization layout rather than as general document
 /// users.
-const TRAILER_LAYOUT_KEYS: [&str; 6] = ["Root", "Size", "Prev", "XRefStm", "ID", "Encrypt"];
+const TRAILER_LAYOUT_KEYS: [&str; 5] = ["Root", "Size", "Prev", "XRefStm", "ID"];
 
 /// Objects counted over all pages. Pages that share very many objects make the hints huge.
 const MAX_USES: usize = 50_000_000;
@@ -32,7 +23,86 @@ const MAX_USES: usize = 50_000_000;
 /// The bytes before the first item of the page hints that has one entry per page.
 const PAGE_HINT_HEADER: usize = 36;
 
-/// Rebuilds the page tree so that every page is an object that inherits nothing.
+/// Linearization part priority (ISO 32000-2, annex F.3). Earlier variants take precedence when an
+/// object is reachable from more than one category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ObjCategory {
+    Root,
+    OpenDocument,
+    FirstPageShared,
+    FirstPagePrivate,
+    OtherPageShared,
+    OtherPagePrivate,
+    ThumbnailShared,
+    ThumbnailPrivate,
+    OutlinesObj,
+    Outlines,
+    PagesObj,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CategoryEntry {
+    category: ObjCategory,
+    page: Option<usize>,
+}
+
+impl CategoryEntry {
+    fn update(&mut self, other_cat: ObjCategory, other_page: Option<usize>) {
+        let old_page = self.page;
+        self.page = match (self.page, other_page) {
+            (Some(a), Some(b)) if a > 0 && b > 0 => Some(a.min(b)),
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let min_cat = self.category.min(other_cat);
+        let max_cat = self.category.max(other_cat);
+        if min_cat <= ObjCategory::FirstPageShared {
+            self.category = min_cat;
+        } else if min_cat == ObjCategory::FirstPagePrivate {
+            if matches!(
+                max_cat,
+                ObjCategory::OtherPagePrivate | ObjCategory::OtherPageShared
+            ) {
+                self.category = ObjCategory::FirstPageShared;
+            } else {
+                self.category = ObjCategory::FirstPagePrivate;
+            }
+        } else if min_cat == ObjCategory::OtherPageShared {
+            self.category = ObjCategory::OtherPageShared;
+        } else if min_cat == ObjCategory::OtherPagePrivate {
+            if max_cat == ObjCategory::OtherPagePrivate && old_page != other_page {
+                self.category = ObjCategory::OtherPageShared;
+            } else {
+                self.category = ObjCategory::OtherPagePrivate;
+            }
+        } else if min_cat == ObjCategory::ThumbnailShared {
+            self.category = ObjCategory::ThumbnailShared;
+        } else if min_cat == ObjCategory::ThumbnailPrivate {
+            if max_cat == ObjCategory::ThumbnailPrivate && old_page != other_page {
+                self.category = ObjCategory::ThumbnailShared;
+            } else {
+                self.category = ObjCategory::ThumbnailPrivate;
+            }
+        } else {
+            self.category = min_cat;
+        }
+    }
+}
+
+/// Location of the contiguous outline hierarchy objects in a linearized layout.
+#[derive(Debug, Clone, Copy)]
+struct OutlineSpan {
+    in_first_page: bool,
+    start_index: usize,
+    count: usize,
+}
+
+/// Rebuilds the page tree so that every page is an object that inherits nothing, and ensures any
+/// direct catalog `/Outlines` dictionary is stored as an indirect object (ISO 32000-2, F.3.9).
 pub(crate) fn flatten_pages(file: &File) -> Result<File, SyntaxError> {
     let count = file.page_count();
     if count == 0 {
@@ -43,6 +113,12 @@ pub(crate) fn flatten_pages(file: &File) -> Result<File, SyntaxError> {
     let mut edit = Edit::new(file);
     let order: Vec<usize> = (0..count).collect();
     edit.rearrange_pages(&order)?;
+    if let Some(Object::Dict(outlines_dict)) = edit.file().root().get("Outlines").cloned() {
+        let outlines_ref = edit.add(Dict::clone(&outlines_dict));
+        edit.update_root(|root| {
+            root.set("Outlines", outlines_ref);
+        });
+    }
     Ok(edit.commit())
 }
 
@@ -50,7 +126,7 @@ pub(crate) fn flatten_pages(file: &File) -> Result<File, SyntaxError> {
 pub(crate) struct Arrangement {
     /// The catalog and what a reader needs before the first page (part 4).
     document: Vec<u32>,
-    /// The first page and everything it uses (part 6).
+    /// The first page and everything it uses, plus outlines when `/PageMode /UseOutlines` (part 6).
     first_page: Vec<u32>,
     /// For each later page, the page and what only it uses (part 7).
     pages: Vec<Vec<u32>>,
@@ -61,6 +137,137 @@ pub(crate) struct Arrangement {
     /// For each later page, the positions of its shared objects in `first_page`, counting on
     /// into `shared`.
     uses: Vec<Vec<u32>>,
+    /// Position of contiguous outline hierarchy objects for the `/O` outline hint table.
+    outlines: Option<OutlineSpan>,
+}
+
+/// Read-only inputs for [`walk_user`], covariant in `'a` so callers can pass references with
+/// shorter local lifetimes alongside the document object map.
+#[derive(Clone, Copy)]
+struct WalkInputs<'a> {
+    objects: &'a BTreeMap<u32, Object>,
+    aliases: &'a HashMap<u32, u32>,
+    page_set: &'a HashSet<u32>,
+}
+
+impl WalkInputs<'_> {
+    fn real(self, number: u32) -> u32 {
+        self.aliases.get(&number).copied().unwrap_or(number)
+    }
+}
+
+/// Mutable classification tables threaded through [`walk_user`].
+struct WalkState {
+    categories: BTreeMap<u32, CategoryEntry>,
+    page_objs: Vec<Vec<u32>>,
+    thumb_objs: Vec<Option<u32>>,
+}
+
+impl WalkState {
+    fn record(&mut self, num: u32, cat: ObjCategory, page: Option<usize>) {
+        self.categories
+            .entry(num)
+            .and_modify(|entry| entry.update(cat, page))
+            .or_insert(CategoryEntry {
+                category: cat,
+                page,
+            });
+    }
+}
+
+/// Walks every object reachable from one linearization user (`page`, `trailer` key, or `catalog`
+/// key), stopping at page boundaries and skipping stream `/Length` entries.
+fn walk_user<'a>(
+    inputs: WalkInputs<'a>,
+    state: &mut WalkState,
+    start: &'a Object,
+    start_cat: ObjCategory,
+    start_page: Option<usize>,
+) {
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut pending: Vec<(&'a Object, ObjCategory, Option<usize>, bool)> =
+        vec![(start, start_cat, start_page, true)];
+    let is_page_walk = matches!(
+        start_cat,
+        ObjCategory::FirstPagePrivate | ObjCategory::OtherPagePrivate
+    );
+
+    while let Some((obj, cat, page, top)) = pending.pop() {
+        let mut is_page_node = false;
+        let resolved_obj: &'a Object = if let Object::Reference(id) = obj {
+            let num = inputs.real(id.number);
+            if !visited.insert(num) {
+                continue;
+            }
+            let Some(target) = inputs.objects.get(&num) else {
+                continue;
+            };
+            if !matches!(target, Object::Stream(_))
+                && let Some(dict) = target.as_dict()
+            {
+                if dict.is_type("Page") || inputs.page_set.contains(&num) {
+                    is_page_node = true;
+                    if !top {
+                        continue;
+                    }
+                } else if is_page_walk && dict.is_type("Pages") {
+                    continue;
+                }
+            }
+            let effective_cat = if top && cat == ObjCategory::Outlines {
+                ObjCategory::OutlinesObj
+            } else {
+                cat
+            };
+            state.record(num, effective_cat, page);
+            if matches!(
+                cat,
+                ObjCategory::FirstPagePrivate | ObjCategory::OtherPagePrivate
+            ) && let Some(pidx) = page
+            {
+                state.page_objs[pidx].push(num);
+            }
+            target
+        } else {
+            obj
+        };
+
+        match resolved_obj {
+            Object::Array(items) => {
+                for item in items.iter().rev() {
+                    pending.push((item, cat, page, false));
+                }
+            }
+            Object::Dict(dict) => {
+                for (key, value) in dict.iter() {
+                    if value.is_null() {
+                        continue;
+                    }
+                    if is_page_node && *key == "Thumb" {
+                        if let Some(pidx) = page
+                            && let Some(tid) = value.as_reference()
+                        {
+                            state.thumb_objs[pidx] = Some(inputs.real(tid.number));
+                        }
+                        pending.push((value, ObjCategory::ThumbnailPrivate, page, false));
+                    } else if is_page_node && *key == "Parent" {
+                        continue;
+                    } else {
+                        pending.push((value, cat, page, false));
+                    }
+                }
+            }
+            Object::Stream(stream) => {
+                for (key, value) in stream.dict.iter() {
+                    if value.is_null() || *key == "Length" {
+                        continue;
+                    }
+                    pending.push((value, cat, page, false));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Sorts objects into the parts of a linearized file.
@@ -70,202 +277,273 @@ pub(crate) fn arrange(
     aliases: &HashMap<u32, u32>,
 ) -> Result<Arrangement, SyntaxError> {
     let index = file.page_index()?;
+    let real = |number: u32| aliases.get(&number).copied().unwrap_or(number);
     let page_numbers: Vec<u32> = index
         .entries
         .iter()
         .filter_map(|entry| entry.kid.as_reference())
-        .map(|id| id.number)
+        .map(|id| real(id.number))
         .collect();
     let page_set: HashSet<u32> = page_numbers.iter().copied().collect();
-    let real = |number: u32| aliases.get(&number).copied().unwrap_or(number);
+    let npages = page_numbers.len();
 
-    // Collect every `/Pages` tree node and `/Catalog` object so page closures and non-page user
-    // walks never leak across the page tree or back into document-level structure.
-    let mut pages_tree_set: HashSet<u32> = HashSet::new();
-    for entry in &index.entries {
-        let mut node = entry.parent.as_deref();
-        while let Some(found) = node {
-            if let Some(id) = found.id {
-                pages_tree_set.insert(real(id.number));
-            }
-            node = found.parent.as_deref();
-        }
-    }
-    let mut catalog_set: HashSet<u32> = HashSet::new();
-    for (&number, object) in objects {
-        if let Some(dict) = object.as_dict() {
-            if dict.is_type("Pages") {
-                pages_tree_set.insert(real(number));
-            } else if dict.is_type("Catalog") {
-                catalog_set.insert(real(number));
-            }
-        }
-    }
-
-    let mut document = Vec::new();
-    let mut placed = HashSet::new();
-    let mut place = |number: u32| {
-        let number = real(number);
-        if objects.contains_key(&number) && !page_set.contains(&number) && placed.insert(number) {
-            document.push(number);
-        }
+    let inputs = WalkInputs {
+        objects,
+        aliases,
+        page_set: &page_set,
     };
-    if let Some(id) = file.trailer().get("Root").and_then(Object::as_reference) {
-        catalog_set.insert(real(id.number));
-        place(id.number);
+    let mut state = WalkState {
+        categories: BTreeMap::new(),
+        page_objs: vec![Vec::new(); npages],
+        thumb_objs: vec![None; npages],
+    };
+
+    // 1. Traverse every page in order.
+    for (page_idx, &page_num) in page_numbers.iter().enumerate() {
+        check_cancel(file.cancel_token())?;
+        let page_ref = Object::Reference(ObjRef::new(page_num, 0));
+        let cat = if page_idx == 0 {
+            ObjCategory::FirstPagePrivate
+        } else {
+            ObjCategory::OtherPagePrivate
+        };
+        walk_user(inputs, &mut state, &page_ref, cat, Some(page_idx));
     }
+
+    if state.page_objs.iter().map(Vec::len).sum::<usize>() > MAX_USES {
+        return Err(SyntaxError::LimitExceeded(
+            "the pages share too many objects to linearize the file",
+        ));
+    }
+
+    // 2. Traverse non-layout trailer entries (`/Encrypt` -> part 4; others such as `/Info` -> part 9).
+    for (key, value) in file.trailer().iter() {
+        if value.is_null() || TRAILER_LAYOUT_KEYS.iter().any(|&skipped| *key == skipped) {
+            continue;
+        }
+        let cat = if *key == "Encrypt" {
+            ObjCategory::OpenDocument
+        } else {
+            ObjCategory::Other
+        };
+        walk_user(inputs, &mut state, value, cat, None);
+    }
+
+    // 3. Traverse catalog entries (ISO 32000-2, F.3.4 / F.3.9).
     let root = file.root();
-    for key in ["ViewerPreferences", "OpenAction", "AcroForm"] {
-        if let Some(id) = root.get(key).and_then(Object::as_reference) {
-            place(id.number);
+    for (key, value) in root.iter() {
+        if value.is_null() {
+            continue;
+        }
+        let cat = if *key == "ViewerPreferences"
+            || *key == "PageMode"
+            || *key == "Threads"
+            || *key == "OpenAction"
+            || *key == "AcroForm"
+        {
+            ObjCategory::OpenDocument
+        } else if *key == "Outlines" {
+            ObjCategory::Outlines
+        } else if *key == "Pages" {
+            ObjCategory::PagesObj
+        } else {
+            ObjCategory::Other
+        };
+        walk_user(inputs, &mut state, value, cat, None);
+    }
+
+    // 4. Mark catalog itself as Root (part 4).
+    if let Some(root_id) = file.trailer().get("Root").and_then(Object::as_reference) {
+        let root_num = real(root_id.number);
+        if objects.contains_key(&root_num) {
+            state.record(root_num, ObjCategory::Root, None);
         }
     }
-    // The way from the catalog to the first page.
+
+    let WalkState {
+        categories,
+        mut page_objs,
+        thumb_objs,
+    } = state;
+
+    // Keep the `/Pages` ancestor chain of page 0 in part 4 so progressive loading of page 0 can
+    // inspect inherited attributes using only the front of the file without disturbing part 6–8
+    // hint tables.
+    let mut first_page_parents: HashSet<u32> = HashSet::new();
     let mut node = index
         .entries
         .first()
         .and_then(|entry| entry.parent.as_deref());
     while let Some(found) = node {
         if let Some(id) = found.id {
-            place(id.number);
+            first_page_parents.insert(real(id.number));
         }
         node = found.parent.as_deref();
     }
 
-    let is_excluded = |number: u32| -> bool {
-        page_set.contains(&number)
-            || pages_tree_set.contains(&number)
-            || catalog_set.contains(&number)
-            || placed.contains(&number)
-    };
-
-    let closures: Vec<Vec<u32>> = page_numbers
-        .par_iter()
-        .map(|page| {
-            check_cancel(file.cancel_token())?;
-            let mut found = vec![*page];
-            let mut seen = HashSet::from([*page]);
-            let mut next = 0;
-            while let Some(&current) = found.get(next) {
-                let is_page_dict = next == 0;
-                next += 1;
-                let Some(object) = objects.get(&current) else {
-                    continue;
-                };
-                visit_linearized_refs(object, is_page_dict, &mut |number| {
-                    let number = real(number);
-                    if !is_excluded(number) && objects.contains_key(&number) && seen.insert(number)
-                    {
-                        found.push(number);
-                    }
-                });
-            }
-            Ok(found)
-        })
-        .collect::<Result<_, SyntaxError>>()?;
-    if closures.iter().map(Vec::len).sum::<usize>() > MAX_USES {
-        return Err(SyntaxError::LimitExceeded(
-            "the pages share too many objects to linearize the file",
-        ));
+    for objs in &mut page_objs {
+        objs.sort_unstable();
+        objs.dedup();
     }
 
-    // Collect objects reachable from non-page users (catalog entries other than `/Pages`,
-    // non-layout trailer entries such as `/Info`, and page `/Thumb` thumbnails). Any object used
-    // by both a later page and a non-page user belongs in part 8 (`shared`) rather than part 7,
-    // matching ISO 32000-2 F.3.8 and `qpdf --check-linearization`.
-    let mut non_page_used: HashSet<u32> = HashSet::new();
-    let mut non_page_queue: Vec<u32> = Vec::new();
-    let mut enqueue_non_page = |value: &Object| {
-        for_each_reference(value, &[], &mut |number| {
-            let number = real(number);
-            if !page_set.contains(&number)
-                && !pages_tree_set.contains(&number)
-                && !catalog_set.contains(&number)
-                && objects.contains_key(&number)
-                && non_page_used.insert(number)
-            {
-                non_page_queue.push(number);
+    let outlines_in_first_page = file
+        .get(&root, "PageMode")
+        .as_name()
+        .is_some_and(|name| *name == "UseOutlines")
+        && root.contains_key("Outlines");
+
+    let mut part4_root: Vec<u32> = Vec::new();
+    let mut part4_open_doc: Vec<u32> = Vec::new();
+    let mut part4_first_parents: Vec<u32> = Vec::new();
+    let mut part6_page0: Vec<u32> = Vec::new();
+    let mut part6_private: Vec<u32> = Vec::new();
+    let mut part6_shared: Vec<u32> = Vec::new();
+    let mut part7_pages: Vec<Vec<u32>> = vec![Vec::new(); npages];
+    let mut part7_private: Vec<Vec<u32>> = vec![Vec::new(); npages];
+    let mut part8_shared: Vec<u32> = Vec::new();
+    let mut part9_pages_obj: Vec<u32> = Vec::new();
+    let mut part9_thumb_obj: Vec<Vec<u32>> = vec![Vec::new(); npages];
+    let mut part9_thumb_private: Vec<Vec<u32>> = vec![Vec::new(); npages];
+    let mut part9_thumb_shared: Vec<u32> = Vec::new();
+    let mut part_outlines_obj: Vec<u32> = Vec::new();
+    let mut part_outlines: Vec<u32> = Vec::new();
+    let mut part9_other: Vec<u32> = Vec::new();
+    let mut shared_set: HashSet<u32> = HashSet::new();
+
+    for (&num, entry) in &categories {
+        match entry.category {
+            ObjCategory::Root => part4_root.push(num),
+            ObjCategory::OpenDocument => part4_open_doc.push(num),
+            ObjCategory::FirstPageShared => {
+                shared_set.insert(num);
+                part6_shared.push(num);
             }
-        });
-    };
-    for (key, value) in root.iter() {
-        if *key != "Pages" {
-            enqueue_non_page(value);
-        }
-    }
-    for (key, value) in file.trailer().iter() {
-        if !TRAILER_LAYOUT_KEYS.iter().any(|&skipped| *key == skipped) {
-            enqueue_non_page(value);
-        }
-    }
-    for &page_num in &page_numbers {
-        if let Some(thumb) = objects
-            .get(&page_num)
-            .and_then(Object::as_dict)
-            .and_then(|dict| dict.get("Thumb"))
-        {
-            enqueue_non_page(thumb);
-        }
-    }
-    while let Some(current) = non_page_queue.pop() {
-        if let Some(object) = objects.get(&current) {
-            visit_linearized_refs(object, false, &mut |number| {
-                let number = real(number);
-                if !page_set.contains(&number)
-                    && !pages_tree_set.contains(&number)
-                    && !catalog_set.contains(&number)
-                    && objects.contains_key(&number)
-                    && non_page_used.insert(number)
-                {
-                    non_page_queue.push(number);
+            ObjCategory::FirstPagePrivate => {
+                if page_numbers.first() == Some(&num) {
+                    part6_page0.push(num);
+                } else {
+                    part6_private.push(num);
                 }
-            });
+            }
+            ObjCategory::OtherPageShared => {
+                shared_set.insert(num);
+                part8_shared.push(num);
+            }
+            ObjCategory::OtherPagePrivate => {
+                if let Some(pidx) = entry.page
+                    && pidx < npages
+                {
+                    if page_numbers.get(pidx) == Some(&num) {
+                        part7_pages[pidx].push(num);
+                    } else {
+                        part7_private[pidx].push(num);
+                    }
+                } else {
+                    part9_other.push(num);
+                }
+            }
+            ObjCategory::ThumbnailPrivate => {
+                if let Some(pidx) = entry.page
+                    && pidx < npages
+                {
+                    if thumb_objs[pidx] == Some(num) {
+                        part9_thumb_obj[pidx].push(num);
+                    } else {
+                        part9_thumb_private[pidx].push(num);
+                    }
+                } else {
+                    part9_other.push(num);
+                }
+            }
+            ObjCategory::ThumbnailShared => part9_thumb_shared.push(num),
+            ObjCategory::OutlinesObj => part_outlines_obj.push(num),
+            ObjCategory::Outlines => part_outlines.push(num),
+            ObjCategory::PagesObj => {
+                if first_page_parents.contains(&num) {
+                    part4_first_parents.push(num);
+                } else {
+                    part9_pages_obj.push(num);
+                }
+            }
+            ObjCategory::Other => part9_other.push(num),
         }
     }
 
-    let mut closures = closures.into_iter();
-    let first_page = closures.next().unwrap_or_default();
-    let later: Vec<Vec<u32>> = closures.collect();
-    // Where each object that is not private to a page has its hint.
-    let mut hints: HashMap<u32, u32> = (0..)
-        .zip(&first_page)
-        .map(|(position, number)| (*number, position))
-        .collect();
-    let mut counts: HashMap<u32, usize> = HashMap::new();
-    for number in later.iter().flatten() {
-        *counts.entry(*number).or_default() += 1;
+    // Assemble Part 4 (document-level objects).
+    let mut document = part4_root;
+    document.extend(part4_open_doc);
+    document.extend(part4_first_parents);
+
+    // Assemble Part 6 (first-page section).
+    let mut first_page = part6_page0;
+    first_page.extend(part6_private);
+    first_page.extend(part6_shared);
+    let outline_count = part_outlines_obj.len() + part_outlines.len();
+    let mut outlines_span = None;
+    if outlines_in_first_page && outline_count > 0 {
+        let start_index = first_page.len();
+        first_page.extend(&part_outlines_obj);
+        first_page.extend(&part_outlines);
+        outlines_span = Some(OutlineSpan {
+            in_first_page: true,
+            start_index,
+            count: outline_count,
+        });
     }
-    let mut shared = Vec::new();
-    let mut next = u32::try_from(first_page.len()).unwrap_or(u32::MAX);
-    for number in later.iter().flatten() {
-        let is_shared = !page_set.contains(number)
-            && (counts.get(number).is_some_and(|count| *count > 1)
-                || non_page_used.contains(number));
-        if is_shared && !hints.contains_key(number) {
-            hints.insert(*number, next);
-            next = next.saturating_add(1);
-            shared.push(*number);
+
+    // Assemble Part 7 (later pages' private objects).
+    let mut pages = Vec::with_capacity(npages.saturating_sub(1));
+    for (mut own, privs) in part7_pages.into_iter().zip(part7_private).skip(1) {
+        own.extend(privs);
+        pages.push(own);
+    }
+
+    // Assemble Part 8 (shared objects referenced by multiple later pages).
+    let shared = part8_shared;
+
+    // Shared-object hint table indices cover all Part 6 objects followed by all Part 8 objects.
+    let mut shared_index: HashMap<u32, u32> =
+        HashMap::with_capacity(first_page.len() + shared.len());
+    for (idx, &num) in first_page.iter().chain(&shared).enumerate() {
+        shared_index.insert(num, u32::try_from(idx).unwrap_or(u32::MAX));
+    }
+
+    // Per-page shared identifier lists for later pages (only objects in `shared_set`).
+    let mut uses = Vec::with_capacity(npages.saturating_sub(1));
+    for objs in page_objs.iter().skip(1) {
+        let page_uses: Vec<u32> = objs
+            .iter()
+            .filter(|num| shared_set.contains(num))
+            .filter_map(|num| shared_index.get(num).copied())
+            .collect();
+        uses.push(page_uses);
+    }
+
+    // Assemble Part 9 (remaining pages tree, thumbnails, outlines if not in Part 6, other, and any
+    // unreferenced objects remaining when garbage collection is disabled).
+    let mut other = part9_pages_obj;
+    for (thumb_obj, thumb_privs) in part9_thumb_obj.into_iter().zip(part9_thumb_private) {
+        other.extend(thumb_obj);
+        other.extend(thumb_privs);
+    }
+    other.extend(part9_thumb_shared);
+    if !outlines_in_first_page && outline_count > 0 {
+        let start_index = other.len();
+        other.extend(&part_outlines_obj);
+        other.extend(&part_outlines);
+        outlines_span = Some(OutlineSpan {
+            in_first_page: false,
+            start_index,
+            count: outline_count,
+        });
+    }
+    other.extend(part9_other);
+    for &num in objects.keys() {
+        if !categories.contains_key(&num) {
+            other.push(num);
         }
     }
-    let mut pages = Vec::with_capacity(later.len());
-    let mut uses = Vec::with_capacity(later.len());
-    for closure in &later {
-        uses.push(
-            closure
-                .iter()
-                .filter_map(|number| hints.get(number).copied())
-                .collect(),
-        );
-        let own = closure.iter().filter(|number| !hints.contains_key(number));
-        pages.push(own.copied().collect::<Vec<u32>>());
-    }
-    placed.extend(hints.keys());
-    placed.extend(pages.iter().flatten());
-    let other = objects
-        .keys()
-        .filter(|number| !placed.contains(number))
-        .copied()
-        .collect();
+
     Ok(Arrangement {
         document,
         first_page,
@@ -273,6 +551,7 @@ pub(crate) fn arrange(
         shared,
         other,
         uses,
+        outlines: outlines_span,
     })
 }
 
@@ -355,9 +634,12 @@ impl Arrangement {
         let document_at = first_table_at + first_table_len;
         let hints_at = document_at + total(&document);
 
-        let hints = self.hints(hints_at, &first_page, &rest)?;
+        let hints = self.hints(hints_at, first_page_number, &first_page, &rest)?;
         let mut dict = Dict::new();
         dict.set("S", int(hints.shared_at));
+        if let Some(outlines_at) = hints.outlines_at {
+            dict.set("O", int(outlines_at));
+        }
         let (dict, data) = writer.pack(dict, hints.data);
         let hint_stream = writer.body(hint_id, &Stream::new(dict, data).into())?;
 
@@ -419,22 +701,23 @@ impl Arrangement {
     fn hints(
         &self,
         first_page_at: usize,
+        first_page_number: u32,
         first_page: &[Vec<u8>],
         rest: &[Vec<u8>],
     ) -> Result<Hints, SyntaxError> {
         // For each page, the number of its objects and their length together.
-        let mut rest = rest.iter().map(Vec::len);
+        let mut rest_lens = rest.iter().map(Vec::len);
         let mut counts = vec![first_page.len()];
         let mut lengths = vec![total(first_page)];
         for page in &self.pages {
             counts.push(page.len());
-            lengths.push(rest.by_ref().take(page.len()).sum());
+            lengths.push(rest_lens.by_ref().take(page.len()).sum());
         }
         let shared_at = first_page_at + lengths.iter().sum::<usize>();
         let shared_lengths: Vec<usize> = first_page
             .iter()
             .map(Vec::len)
-            .chain(rest.take(self.shared.len()))
+            .chain(rest_lens.take(self.shared.len()))
             .collect();
 
         let mut bits = BitWriter::default();
@@ -496,9 +779,39 @@ impl Arrangement {
         );
         // No group has a signature.
         bits.put_column(shared_lengths.iter().map(|_| 0), 1);
+
+        // Outline hint table (ISO 32000-2, Table F.7 — Generic Hint Table).
+        let outlines_at = if let Some(span) = self.outlines {
+            let offset_in_hints = bits.bytes.len();
+            let (first_obj, first_offset, group_length) = if span.in_first_page {
+                let end = span.start_index + span.count;
+                (
+                    first_page_number as usize + span.start_index,
+                    first_page_at + total(&first_page[..span.start_index]),
+                    total(&first_page[span.start_index..end]),
+                )
+            } else {
+                let rest_start = first_shared + self.shared.len() + span.start_index;
+                let rest_end = rest_start + span.count;
+                (
+                    1 + rest_start,
+                    first_page_at + total(first_page) + total(&rest[..rest_start]),
+                    total(&rest[rest_start..rest_end]),
+                )
+            };
+            bits.put_32(first_obj)?;
+            bits.put_32(first_offset)?;
+            bits.put_32(span.count)?;
+            bits.put_32(group_length)?;
+            Some(offset_in_hints)
+        } else {
+            None
+        };
+
         Ok(Hints {
             data: bits.bytes,
             shared_at: shared_table,
+            outlines_at,
         })
     }
 }
@@ -507,28 +820,8 @@ struct Hints {
     data: Vec<u8>,
     /// Where in `data` the shared object table starts.
     shared_at: usize,
-}
-
-/// Visits every indirect reference inside `object` that survives serialization in a linearized
-/// file. Top-level page dicts skip `/Parent` and `/Thumb`; stream dicts skip `/Length`.
-fn visit_linearized_refs(object: &Object, is_page_dict: bool, visit: &mut dyn FnMut(u32)) {
-    match object {
-        Object::Dict(dict) if is_page_dict => {
-            for (key, value) in dict.iter() {
-                if !PAGE_DICT_SKIP_KEYS.iter().any(|&skipped| *key == skipped) {
-                    for_each_reference(value, &[], visit);
-                }
-            }
-        }
-        Object::Stream(stream) => {
-            for (key, value) in stream.dict.iter() {
-                if !STREAM_SKIP_KEYS.iter().any(|&skipped| *key == skipped) {
-                    for_each_reference(value, &[], visit);
-                }
-            }
-        }
-        other => for_each_reference(other, &[], visit),
-    }
+    /// Where in `data` the outline hint table starts, when outlines are present.
+    outlines_at: Option<usize>,
 }
 
 /// Returns the object number `count` places after 0, plus one.
@@ -877,14 +1170,24 @@ mod tests {
                 .expect("complete")
                 .expect("hints");
             let slice = &bytes[range];
-            let obj_count =
-                slice.windows(b" endobj".len()).count() + slice.windows(b"\nendobj".len()).count();
+            let obj_count = slice
+                .windows(b" endobj".len())
+                .filter(|w| *w == b" endobj")
+                .count()
+                + slice
+                    .windows(b"\nendobj".len())
+                    .filter(|w| *w == b"\nendobj")
+                    .count();
             assert_eq!(obj_count, 2, "page {idx} physical object count");
         }
     }
 
     #[test]
-    fn thumbnails_and_catalog_shared_objects_are_classified_out_of_private_pages() {
+    fn acroform_fields_belong_in_part4_and_thumbnails_stay_out_of_page_sections() {
+        // Reproduces `acroform_calculation_order.pdf` & `form_two_pages.pdf`: transitive
+        // `/AcroForm` fields/widgets belong in part 4 (open document), thumbnails belong in
+        // part 9, and page 1 objects used only by page 1 + non-page catalog entries stay in
+        // page 1 rather than creating a spurious part 8 entry.
         let mut edit = Edit::new(&File::empty());
         let shared_ocg = edit.add({
             let mut d = Dict::new();
@@ -905,6 +1208,15 @@ mod tests {
             d.set("Parent", parent_field);
             d
         });
+        let acroform = edit.add({
+            let mut d = Dict::new();
+            d.set("Fields", vec![Object::Reference(parent_field)]);
+            d
+        });
+        edit.update_dict(parent_field, |d| {
+            d.set("Kids", vec![Object::Reference(widget_0)]);
+        })
+        .expect("sets kids");
 
         let c0 = edit.add(Stream::new(Dict::new(), b"q Q".to_vec()));
         let mut p0 = Dict::new();
@@ -917,30 +1229,102 @@ mod tests {
         let mut p1 = Dict::new();
         p1.set("Contents", c1);
         p1.set("Thumb", thumb_1);
-        // References `shared_ocg`, which is also referenced by catalog `/OCProperties`.
         p1.set("Properties", Object::Reference(shared_ocg));
         edit.insert_page(1, p1).expect("page 1");
 
-        // Attach `/OCProperties` to catalog.
         let mut oc_props = Dict::new();
         oc_props.set("OCGs", vec![Object::Reference(shared_ocg)]);
         let oc_ref = edit.add(oc_props);
-        let root_ref = edit
-            .file()
-            .trailer()
-            .get("Root")
-            .and_then(Object::as_reference)
-            .expect("root");
-        let mut root = edit.file().root();
-        root.set("OCProperties", oc_ref);
-        edit.set(root_ref, root);
+        edit.update_root(|root| {
+            root.set("AcroForm", acroform);
+            root.set("OCProperties", oc_ref);
+        });
 
         let doc = edit.commit();
         let bytes = linearized(&doc, EncryptionChange::Keep);
         let opened = File::open(Arc::from(&bytes[..]), &OpenOptions::default()).expect("opens");
-        // Page 0 owns: page0 + c0 + widget_0 + parent_field = 4 objects (NOT thumb_0!).
-        // Page 1 owns: page1 + c1 = 2 objects (NOT thumb_1 and NOT shared_ocg, which moves to
-        // Part 8 shared objects because catalog `/OCProperties` also references it!).
-        assert_eq!(parsed_page_object_counts(&opened), vec![4, 2]);
+        // Page 0 owns: page0 + c0 = 2 objects (widget_0 & parent_field moved to part 4 via
+        // `/AcroForm`; thumb_0 moved to part 9).
+        // Page 1 owns: page1 + c1 + shared_ocg = 3 objects (thumb_1 moved to part 9).
+        assert_eq!(parsed_page_object_counts(&opened), vec![2, 3]);
+    }
+
+    #[test]
+    fn outlines_emit_o_hint_table_and_join_part6_when_page_mode_is_use_outlines() {
+        for use_outlines in [false, true] {
+            let mut edit = Edit::new(&File::empty());
+            let c0 = edit.add(Stream::new(Dict::new(), b"q Q".to_vec()));
+            let mut p0 = Dict::new();
+            p0.set("Contents", c0);
+            edit.insert_page(0, p0).expect("page 0");
+
+            let c1 = edit.add(Stream::new(Dict::new(), b"q Q".to_vec()));
+            let mut p1 = Dict::new();
+            p1.set("Contents", c1);
+            edit.insert_page(1, p1).expect("page 1");
+
+            let item = edit.add({
+                let mut d = Dict::new();
+                d.set("Title", crate::syntax::PdfString::from_text("Chapter 1"));
+                d
+            });
+            let outlines = edit.add({
+                let mut d = Dict::new();
+                d.set("Type", Object::name("Outlines"));
+                d.set("First", item);
+                d.set("Last", item);
+                d.set("Count", 1);
+                d
+            });
+            edit.update_dict(item, |d| d.set("Parent", outlines))
+                .expect("sets outline parent");
+            edit.update_root(|root| {
+                root.set("Outlines", outlines);
+                if use_outlines {
+                    root.set("PageMode", Object::name("UseOutlines"));
+                }
+            });
+
+            let doc = edit.commit();
+            let bytes = linearized(&doc, EncryptionChange::Keep);
+            let opened = File::open(Arc::from(&bytes[..]), &OpenOptions::default()).expect("opens");
+            let lin = opened.linearization().expect("linearized");
+            let hint_obj = opened.object_at(lin.hints.start).expect("hint obj");
+            let hint_stream = hint_obj.as_stream().expect("hint stream");
+            let o_offset = hint_stream
+                .dict
+                .get("O")
+                .and_then(Object::as_int)
+                .expect("outline hint /O offset") as usize;
+            let data = opened.stream_bytes(hint_stream).data;
+            let mut bits = BitReader::new(&data[o_offset..]);
+            let first_obj = bits.read_bits(32).expect("first_obj") as u32;
+            let first_off = bits.read_bits(32).expect("first_off") as usize;
+            let nobjects = bits.read_bits(32).expect("nobjects") as usize;
+            let group_len = bits.read_bits(32).expect("group_len") as usize;
+            assert_eq!(nobjects, 2, "outlines dict + 1 item");
+            assert!(group_len > 0);
+
+            let adjusted = if first_off >= lin.hints.start {
+                first_off + lin.hints.len()
+            } else {
+                first_off
+            };
+            let outlines_ref = opened
+                .root()
+                .get("Outlines")
+                .and_then(Object::as_reference)
+                .expect("indirect /Outlines");
+            assert_eq!(first_obj, outlines_ref.number);
+            if use_outlines {
+                // Outlines placed at end of part 6 (counted in page 0 nobjects and before /E).
+                assert_eq!(parsed_page_object_counts(&opened), vec![4, 2]);
+                assert_eq!(adjusted + group_len, lin.first_page_end);
+            } else {
+                // Outlines placed in part 9 (after /E; page 0 has only page0 + c0).
+                assert_eq!(parsed_page_object_counts(&opened), vec![2, 2]);
+                assert!(adjusted >= lin.first_page_end);
+            }
+        }
     }
 }

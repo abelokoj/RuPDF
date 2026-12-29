@@ -1714,9 +1714,15 @@ mod tests {
             "expected skew near +5.0 deg, got {est}"
         );
 
-        // Verify RotationMap::unmap_point maps a rotated pixel center back near the original pixel.
+        // Verify RotationMap::unmap_point maps a rotated 2x2 marker centroid back near (13.0, 9.0).
+        // A 2x2 block has inradius 1.0 > sqrt(2)/2 so at least one rotated pixel center always
+        // hits it at every rotation angle.
         let mut marker = BitMatrix::new(40, 30);
-        marker.set(12, 8, true);
+        for y in 8..10 {
+            for x in 12..14 {
+                marker.set(x, y, true);
+            }
+        }
         for deg in [-12.0_f64, -5.0, 5.0, 12.0] {
             let (rot, map) = marker.rotated_angle(deg).expect("rotate marker");
             let mut sum_x = 0.0_f32;
@@ -1731,11 +1737,11 @@ mod tests {
                     }
                 }
             }
-            assert!(cnt >= 1.0, "marker lost at {deg} deg");
+            assert!(cnt >= 2.0, "marker lost at {deg} deg");
             let back = map.unmap_point(Point::new(sum_x / cnt, sum_y / cnt));
             assert!(
-                (back.x - 12.5).abs() <= 1.0 && (back.y - 8.5).abs() <= 1.0,
-                "deg {deg}: unmapped to {back:?}, expected ~(12.5, 8.5)"
+                (back.x - 13.0).abs() <= 1.0 && (back.y - 9.0).abs() <= 1.0,
+                "deg {deg}: unmapped to {back:?}, expected ~(13.0, 9.0)"
             );
         }
     }

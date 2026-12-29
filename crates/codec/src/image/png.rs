@@ -8,8 +8,8 @@ use ::png::{BitDepth, ColorType, Decoder, DecodingError, Info, Limits, Reader, U
 use super::bytes::{samples, scale_to_8};
 use super::exif::Exif;
 use super::{
-    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, Outcome,
-    SampleModel, checked_size, only_frame, validate_decode_dimensions,
+    AlphaMode, DecodeOptions, DecodedImage, ImageData, ImageFormat, ImageInfo, MAX_DECODE_PIXELS,
+    Outcome, SampleModel, checked_size, only_frame, validate_decode_dimensions,
 };
 use crate::CodecError;
 
@@ -33,6 +33,18 @@ pub(super) fn info(data: &[u8]) -> Result<ImageInfo, CodecError> {
 
 pub(super) fn decode(data: &[u8], options: &DecodeOptions) -> Outcome {
     only_frame(options)?;
+    // Reject hostile IHDR dimensions (e.g. 60,000x60,000) before the PNG reader scans chunks
+    // or allocates any buffers.
+    if data.len() >= 26 && data.get(12..16) == Some(b"IHDR") {
+        let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or(CodecError::LimitExceeded)?;
+        if pixels > MAX_DECODE_PIXELS {
+            return Err(CodecError::LimitExceeded);
+        }
+    }
     let mut reader = open(data, options.limit)?;
     let info = reader.info().clone();
     let (bits, model, alpha) = layout(&info);

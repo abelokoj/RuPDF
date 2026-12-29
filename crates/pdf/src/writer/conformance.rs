@@ -1657,7 +1657,11 @@ fn check_cid_set_completeness(
             // (0..glyph_count) must be covered in /CIDSet if it carries an outline.
             for gid in 1..glyph_count.min(4096) {
                 let gid_u32 = u32::try_from(gid).unwrap_or(u32::MAX);
-                if font.outline(GlyphId(gid_u32)).is_some() && !has_cid_bit(gid) {
+                if font
+                    .outline(GlyphId(gid_u32))
+                    .is_some_and(|path| !path.is_empty())
+                    && !has_cid_bit(gid)
+                {
                     report.push(
                         std_name,
                         clause,

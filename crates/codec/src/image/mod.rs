@@ -783,11 +783,17 @@ mod tests {
         ihdr.extend_from_slice(&[1, 0, 0, 0, 0]);
         let ihdr_crc = crc32(&ihdr);
 
+        let idat_chunk: &[u8] = b"IDAT\x78\x9c\x03\x00\x00\x00\x00\x01";
+        let idat_crc = crc32(idat_chunk);
+
         let mut png = Vec::new();
         png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
         png.extend_from_slice(&13_u32.to_be_bytes());
         png.extend_from_slice(&ihdr);
         png.extend_from_slice(&ihdr_crc.to_be_bytes());
+        png.extend_from_slice(&8_u32.to_be_bytes());
+        png.extend_from_slice(idat_chunk);
+        png.extend_from_slice(&idat_crc.to_be_bytes());
         png.extend_from_slice(&0_u32.to_be_bytes());
         png.extend_from_slice(b"IEND");
         png.extend_from_slice(&0xAE42_6082_u32.to_be_bytes());
