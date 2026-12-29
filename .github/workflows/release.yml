@@ -940,10 +940,10 @@ jobs:
           key: release-python-${{ matrix.name }}
           workspaces: bindings/python
 
-      - name: Install Zig cross-linker
+      - name: Install Zig cross-linker and maturin
         if: matrix.use_zig
         shell: bash
-        run: python -m pip install --upgrade ziglang
+        run: python -m pip install --upgrade maturin ziglang
 
       - name: Configure MSVC toolchain
         if: runner.os == 'Windows'
@@ -951,7 +951,23 @@ jobs:
         with:
           arch: ${{ matrix.msvc_arch }}
 
+      - name: Build Python wheel with Zig cross-linker
+        if: matrix.use_zig
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          maturin build \
+            --manifest-path bindings/python/Cargo.toml \
+            --release \
+            --target "${TARGET}" \
+            --zig \
+            --compatibility manylinux_2_28 \
+            --out bindings/python/dist
+
       - name: Build Python wheel
+        if: ${{ !matrix.use_zig }}
         uses: PyO3/maturin-action@v1
         with:
           working-directory: bindings/python
@@ -959,7 +975,7 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           rust-toolchain: stable
           before-script-linux: if command -v rustup >/dev/null 2>&1; then rustup update stable --no-self-update; fi
-          args: ${{ matrix.use_zig && '--release --out dist --zig --compatibility manylinux_2_28' || '--release --out dist' }}
+          args: --release --out dist
 
       - name: Build Python sdist
         if: matrix.sdist
