@@ -1298,7 +1298,7 @@ mod tests {
                 .expect("outline hint /O offset") as usize;
             let data = opened.stream_bytes(hint_stream).data;
             let mut bits = BitReader::new(&data[o_offset..]);
-            let first_obj = bits.read_bits(32).expect("first_obj") as u32;
+            let first_obj = bits.read_bits(32).expect("first_obj");
             let first_off = bits.read_bits(32).expect("first_off") as usize;
             let nobjects = bits.read_bits(32).expect("nobjects") as usize;
             let group_len = bits.read_bits(32).expect("group_len") as usize;
