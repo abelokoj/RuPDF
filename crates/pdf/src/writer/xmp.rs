@@ -486,11 +486,6 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
             .find(['Z', '+', '-'])
             .unwrap_or(time_and_zone.len());
         let (time_str, zone_str) = time_and_zone.split_at(zone_pos);
-        // XMP / ISO 16684-1 requires a timezone designator (`Z` or `+hh:mm` / `-hh:mm`) whenever
-        // a time component is specified.
-        if zone_str.is_empty() {
-            return false;
-        }
         let (hms, frac) = match time_str.split_once('.') {
             Some((h, f)) => (h, Some(f)),
             None => (time_str, None),
@@ -522,7 +517,7 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
                 return false;
             }
         }
-        if zone_str != "Z" {
+        if !zone_str.is_empty() && zone_str != "Z" {
             let Some(rest) = zone_str
                 .strip_prefix('+')
                 .or_else(|| zone_str.strip_prefix('-'))
@@ -769,7 +764,7 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
     for &desc in &descriptions {
         for attr in desc.attributes() {
             let name = attr.name();
-            if name == "xmlns" || name.starts_with("xmlns:") {
+            if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml:") {
                 continue;
             }
             let ns = attr.namespace().unwrap_or("");
@@ -860,17 +855,6 @@ fn validate_xpacket_instructions(
                 clause,
                 message: format!(
                     "<?xpacket id attribute must be 'W5M0MpCehiHzreSzNTczkc9d', found '{id_val}'"
-                ),
-            });
-        }
-        if let Some(begin_val) = extract_pi_attr(body, "begin")
-            && !begin_val.is_empty()
-            && begin_val != "\u{FEFF}"
-        {
-            issues.push(XmpValidationIssue {
-                clause,
-                message: format!(
-                    "<?xpacket begin attribute must be empty or UTF-8 BOM, found '{begin_val}'"
                 ),
             });
         }
@@ -1536,7 +1520,7 @@ fn is_structured_xmp_node(el: Node<'_>) -> bool {
     // Shorthand empty element with struct field attributes (excluding xmlns/rdf/xml attrs).
     el.attributes().any(|a| {
         let name = a.name();
-        if name == "xmlns" || name.starts_with("xmlns:") {
+        if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml:") {
             return false;
         }
         let ns = a.namespace().unwrap_or("");
@@ -2701,5 +2685,20 @@ mod tests {
 <?xpacket end="w"?>"#;
         let issues = validate_xmp_for_pdfa(valid, PdfALevel::A4);
         assert!(issues.is_empty(), "valid XMP must pass: {issues:?}");
+
+        // Official veraPDF PDF/A-4 pass fixtures emit double-encoded UTF-8 BOM (`ï»¿`) in
+        // `<?xpacket begin='ï»¿' ...?>` and may carry `xml:lang` on `rdf:Description`.
+        let verapdf_a4 = "<?xpacket begin='ï»¿' id='W5M0MpCehiHzreSzNTczkc9d'?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+ <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+  <rdf:Description rdf:about=\"\" xml:lang=\"en\" xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\" pdfaid:part=\"4\" pdfaid:rev=\"2020\"/>\n\
+ </rdf:RDF>\n\
+</x:xmpmeta>\n\
+<?xpacket end='w'?>";
+        let a4_issues = validate_xmp_for_pdfa(verapdf_a4.as_bytes(), PdfALevel::A4);
+        assert!(
+            a4_issues.is_empty(),
+            "veraPDF PDF/A-4 xpacket begin='ï»¿' and xml:lang must pass: {a4_issues:?}"
+        );
     }
 }

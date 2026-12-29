@@ -2982,19 +2982,22 @@ fn check_pdf_ua_file(
         );
     }
 
-    // /ViewerPreferences << /DisplayDocTitle true >>.
-    let display_title = file
-        .get(root, "ViewerPreferences")
-        .as_dict()
-        .and_then(|d| file.get(d, "DisplayDocTitle").as_bool())
-        == Some(true);
-    if !display_title {
-        report.push(
-            std_name,
-            clause_main,
-            "catalog /ViewerPreferences must set /DisplayDocTitle true",
-            None,
-        );
+    // /ViewerPreferences << /DisplayDocTitle true >> is mandatory in PDF/UA-1 (ISO 14289-1, 7.1)
+    // and optional in PDF/UA-2 (ISO 14289-2).
+    if pdf_ua == PdfUaLevel::Ua1 {
+        let display_title = file
+            .get(root, "ViewerPreferences")
+            .as_dict()
+            .and_then(|d| file.get(d, "DisplayDocTitle").as_bool())
+            == Some(true);
+        if !display_title {
+            report.push(
+                std_name,
+                clause_main,
+                "catalog /ViewerPreferences must set /DisplayDocTitle true",
+                None,
+            );
+        }
     }
 
     // /StructTreeRoot inspection (also records structure-level /Lang, <Link> /Alt targets, and
@@ -3155,20 +3158,22 @@ fn check_pdf_ua_file(
                 }
             }
         }
-        // Check pages with annotations have /Tabs /S, visible annotations are tagged via OBJR,
-        // and link annotations have /Contents or an enclosing <Link> /Alt description.
+        // Check pages with annotations have /Tabs /S (PDF/UA-1), visible annotations are tagged
+        // via OBJR, and link annotations have /Contents or an enclosing <Link> /Alt (PDF/UA-1).
         if dict.is_type("Page")
             && let Object::Array(annots) = file.get(dict, "Annots")
             && !annots.is_empty()
         {
-            let tabs_s = file.get(dict, "Tabs").as_name().is_some_and(|n| *n == "S");
-            if !tabs_s {
-                report.push(
-                    std_name,
-                    "ISO 14289-1, 7.18.3",
-                    "pages with annotations must set /Tabs /S for structure tab order",
-                    Some(id),
-                );
+            if pdf_ua == PdfUaLevel::Ua1 {
+                let tabs_s = file.get(dict, "Tabs").as_name().is_some_and(|n| *n == "S");
+                if !tabs_s {
+                    report.push(
+                        std_name,
+                        "ISO 14289-1, 7.18.3",
+                        "pages with annotations must set /Tabs /S for structure tab order",
+                        Some(id),
+                    );
+                }
             }
             for annot in annots.iter() {
                 let annot_ref = annot.as_reference();
@@ -3203,7 +3208,7 @@ fn check_pdf_ua_file(
                         annot_ref,
                     );
                 }
-                if subtype == "Link" {
+                if pdf_ua == PdfUaLevel::Ua1 && subtype == "Link" {
                     let has_contents = file
                         .get(ad, "Contents")
                         .as_string()
@@ -3489,26 +3494,30 @@ fn inspect_structure_tree(
                     }
                     if let Some(level) = heading_level(role) {
                         saw_numbered_h = true;
-                        match last_heading {
-                            None if level > 1 => {
-                                report.push(
-                                    std_name,
-                                    "ISO 14289-1, 7.4.2",
-                                    format!("first numbered heading must be H1, found H{level}"),
-                                    id,
-                                );
+                        if pdf_ua == PdfUaLevel::Ua1 {
+                            match last_heading {
+                                None if level > 1 => {
+                                    report.push(
+                                        std_name,
+                                        "ISO 14289-1, 7.4.2",
+                                        format!(
+                                            "first numbered heading must be H1, found H{level}"
+                                        ),
+                                        id,
+                                    );
+                                }
+                                Some(prev) if level > prev + 1 => {
+                                    report.push(
+                                        std_name,
+                                        "ISO 14289-1, 7.4.2",
+                                        format!("heading level skipped from H{prev} to H{level}"),
+                                        id,
+                                    );
+                                }
+                                _ => {}
                             }
-                            Some(prev) if level > prev + 1 => {
-                                report.push(
-                                    std_name,
-                                    "ISO 14289-1, 7.4.2",
-                                    format!("heading level skipped from H{prev} to H{level}"),
-                                    id,
-                                );
-                            }
-                            _ => {}
+                            last_heading = Some(level);
                         }
-                        last_heading = Some(level);
                     }
                     if pdf_ua == PdfUaLevel::Ua1
                         && saw_unnumbered_h
