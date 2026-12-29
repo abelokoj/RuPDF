@@ -2331,7 +2331,7 @@ fn classify_qpdf_linearization(
 ) -> Result<(), String> {
     let stdout_text = String::from_utf8_lossy(stdout);
     let lin_clean = stdout_text.contains("no linearization errors");
-    let exit_ok = matches!(code, Some(0)) || (matches!(code, Some(3)) && input_had_warnings);
+    let exit_ok = code == Some(0) || (code == Some(3) && input_had_warnings);
     if lin_clean && exit_ok {
         return Ok(());
     }

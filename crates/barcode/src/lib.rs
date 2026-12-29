@@ -350,17 +350,13 @@ fn scan_matrix_fallbacks(
 
     // Despeckle pass 1 (isolated 1-2 px dots, preserves 2x2 modules) and pass 2 (3x3 median,
     // removes dense salt-and-pepper noise up to 2x2 dots and bar-edge glitches).
-    let mut clean_iso: Option<BitMatrix> = None;
-    let mut clean_med: Option<BitMatrix> = None;
-
-    if area <= MAX_FULL_DESPECKLE_PIXELS {
+    let (clean_iso, clean_med) = if area <= MAX_FULL_DESPECKLE_PIXELS {
         options.cancel.check()?;
         let iso = matrix.despeckle_isolated();
         scan_matrix_rotations(&iso, orig_w, orig_h, rotations, options, results)?;
         if !results.is_empty() {
             return Ok(());
         }
-        clean_iso = Some(iso);
 
         options.cancel.check()?;
         let med = matrix.despeckle_median_3x3();
@@ -368,7 +364,7 @@ fn scan_matrix_fallbacks(
         if !results.is_empty() {
             return Ok(());
         }
-        clean_med = Some(med);
+        (Some(iso), med)
     } else {
         // On huge full pages (> 2 MP), despeckle only the upright pass and candidate sub-regions
         // so non-barcode document pages stay fast.
@@ -385,8 +381,8 @@ fn scan_matrix_fallbacks(
         if !results.is_empty() {
             return Ok(());
         }
-        clean_med = Some(med);
-    }
+        (None, med)
+    };
 
     // Tilted / deskew fallback (RotationMode::Auto only): try Radon-estimated skew angle plus
     // a small-angle bank on clean, isolated-despeckled, and 3x3-median-despeckled crops.
@@ -397,10 +393,8 @@ fn scan_matrix_fallbacks(
         {
             scan_tilted_matrix(iso, options, results)?;
         }
-        if results.is_empty()
-            && let Some(med) = &clean_med
-        {
-            scan_tilted_matrix(med, options, results)?;
+        if results.is_empty() {
+            scan_tilted_matrix(&clean_med, options, results)?;
         }
     }
 
@@ -713,9 +707,7 @@ mod tests {
                 let mut b = src_row.get(sbase + 2).copied().unwrap_or(r);
                 let rnd = next_u64() % 1_000;
                 if rnd < permille {
-                    let val = if dark_only {
-                        0_u8
-                    } else if next_u64() & 1 == 0 {
+                    let val = if dark_only || next_u64() & 1 == 0 {
                         0_u8
                     } else {
                         255_u8

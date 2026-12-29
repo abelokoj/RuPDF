@@ -73,9 +73,9 @@ impl PageWriter for EpsWriter {
         }
         let mut out = self.files.next(Repeat::Refused)?;
         if self.rasterize || requires_raster_fallback(page) {
-            self.write_raster_eps(page, &mut out)?;
+            write_raster_eps(&mut self.drawing, &self.info, page, &mut out)?;
         } else {
-            self.write_vector_eps(page, bounds, &mut out)?;
+            write_vector_eps(&self.context, &self.info, page, bounds, &mut out)?;
         }
         out.flush()?;
         Ok(())
@@ -86,115 +86,115 @@ impl PageWriter for EpsWriter {
     }
 }
 
-impl EpsWriter {
-    fn write_header(
-        &self,
-        out: &mut dyn Write,
-        width: f32,
-        height: f32,
-        language_level: u8,
-    ) -> io::Result<()> {
-        let urx = (width.ceil() as i64).max(1);
-        let ury = (height.ceil() as i64).max(1);
-        writeln!(out, "%!PS-Adobe-3.0 EPSF-3.0")?;
-        writeln!(out, "%%BoundingBox: 0 0 {urx} {ury}")?;
-        writeln!(
-            out,
-            "%%HiResBoundingBox: 0 0 {} {}",
-            num(width),
-            num(height)
-        )?;
-        if let Some(title) = &self.info.title {
-            let safe = sanitize_dsc_comment(title);
-            if !safe.is_empty() {
-                writeln!(out, "%%Title: {safe}")?;
-            }
+fn write_header(
+    info: &DocumentInfo,
+    out: &mut dyn Write,
+    width: f32,
+    height: f32,
+    language_level: u8,
+) -> io::Result<()> {
+    let urx = (width.ceil() as i64).max(1);
+    let ury = (height.ceil() as i64).max(1);
+    writeln!(out, "%!PS-Adobe-3.0 EPSF-3.0")?;
+    writeln!(out, "%%BoundingBox: 0 0 {urx} {ury}")?;
+    writeln!(
+        out,
+        "%%HiResBoundingBox: 0 0 {} {}",
+        num(width),
+        num(height)
+    )?;
+    if let Some(title) = &info.title {
+        let safe = sanitize_dsc_comment(title);
+        if !safe.is_empty() {
+            writeln!(out, "%%Title: {safe}")?;
         }
-        if let Some(author) = &self.info.author {
-            let safe = sanitize_dsc_comment(author);
-            if !safe.is_empty() {
-                writeln!(out, "%%For: {safe}")?;
-            }
+    }
+    if let Some(author) = &info.author {
+        let safe = sanitize_dsc_comment(author);
+        if !safe.is_empty() {
+            writeln!(out, "%%For: {safe}")?;
         }
-        writeln!(out, "%%Creator: RuPDF")?;
-        writeln!(out, "%%LanguageLevel: {language_level}")?;
-        writeln!(out, "%%DocumentData: Clean7Bit")?;
-        writeln!(out, "%%Pages: 1")?;
-        writeln!(out, "%%EndComments")?;
-        writeln!(out, "%%BeginProlog")?;
-        writeln!(out, "%%EndProlog")?;
-        writeln!(out, "%%BeginSetup")?;
-        writeln!(out, "%%EndSetup")?;
-        Ok(())
     }
+    writeln!(out, "%%Creator: RuPDF")?;
+    writeln!(out, "%%LanguageLevel: {language_level}")?;
+    writeln!(out, "%%DocumentData: Clean7Bit")?;
+    writeln!(out, "%%Pages: 1")?;
+    writeln!(out, "%%EndComments")?;
+    writeln!(out, "%%BeginProlog")?;
+    writeln!(out, "%%EndProlog")?;
+    writeln!(out, "%%BeginSetup")?;
+    writeln!(out, "%%EndSetup")?;
+    Ok(())
+}
 
-    fn write_vector_eps(
-        &self,
-        page: &DisplayList,
-        bounds: Rect,
-        out: &mut dyn Write,
-    ) -> Result<(), OutputError> {
-        let width = bounds.width();
-        let height = bounds.height();
-        self.write_header(out, width, height, 2)?;
-        out.write_all(b"gsave\n")?;
+fn write_vector_eps(
+    context: &Context,
+    info: &DocumentInfo,
+    page: &DisplayList,
+    bounds: Rect,
+    out: &mut dyn Write,
+) -> Result<(), OutputError> {
+    let width = bounds.width();
+    let height = bounds.height();
+    write_header(info, out, width, height, 2)?;
+    out.write_all(b"gsave\n")?;
 
-        let to_eps = Matrix::new(1.0, 0.0, 0.0, -1.0, -bounds.x0, bounds.y1);
-        let mut device = EpsVectorDevice {
-            out: String::new(),
-            to_eps,
-            context: &self.context,
-            defaults: Arc::new(DefaultColorSpaces::default()),
-            converters: ConverterCache::new(CONVERTER_CACHE_BYTES),
-            clip_depth: 0,
-        };
-        let replay = ReplayOptions {
-            cancel: self.context.cancel.clone(),
-            ..ReplayOptions::default()
-        };
-        page.replay(&mut device, &replay)?;
-        while device.clip_depth > 0 {
-            device.out.push_str("grestore\n");
-            device.clip_depth -= 1;
-        }
-        out.write_all(device.out.as_bytes())?;
-        out.write_all(b"grestore\n%%Trailer\n%%EOF\n")?;
-        Ok(())
+    let to_eps = Matrix::new(1.0, 0.0, 0.0, -1.0, -bounds.x0, bounds.y1);
+    let mut device = EpsVectorDevice {
+        out: String::new(),
+        to_eps,
+        context,
+        defaults: Arc::new(DefaultColorSpaces::default()),
+        converters: ConverterCache::new(CONVERTER_CACHE_BYTES),
+        clip_depth: 0,
+    };
+    let replay = ReplayOptions {
+        cancel: context.cancel.clone(),
+        ..ReplayOptions::default()
+    };
+    page.replay(&mut device, &replay)?;
+    while device.clip_depth > 0 {
+        device.out.push_str("grestore\n");
+        device.clip_depth -= 1;
     }
+    out.write_all(device.out.as_bytes())?;
+    out.write_all(b"grestore\n%%Trailer\n%%EOF\n")?;
+    Ok(())
+}
 
-    fn write_raster_eps(
-        &mut self,
-        page: &DisplayList,
-        out: &mut dyn Write,
-    ) -> Result<(), OutputError> {
-        let job = self.drawing.prepare(page)?;
-        let (width, height) = size_in_points(&job.header);
-        self.write_header(out, width, height, 3)?;
-        let (space, count) = match self.drawing.colors() {
-            Colors::Gray | Colors::Mono => ("Gray", 1),
-            Colors::Rgb => ("RGB", 3),
-            Colors::Cmyk | Colors::MonoInks => ("CMYK", 4),
-        };
-        let (columns, rows) = (job.header.width, job.header.height);
-        let decode = ["0 1"; 4][..count].join(" ");
-        write!(
-            out,
-            "gsave\n\
-             {} {} scale\n\
-             /Device{space} setcolorspace\n\
-             << /ImageType 1 /Width {columns} /Height {rows} /BitsPerComponent {bits}\n\
-             /Decode [{decode}] /ImageMatrix [{columns} 0 0 -{rows} 0 {rows}]\n\
-             /DataSource currentfile /ASCII85Decode filter /FlateDecode filter >> image\n",
-            num(width),
-            num(height),
-            bits = job.header.bits_per_component,
-        )?;
-        let mut encoder = Deflater::zlib(Ascii85Writer::new(&mut *out));
-        job.run(page, |band| Ok(encoder.write_all(band)?))?;
-        encoder.finish()?.finish()?;
-        out.write_all(b"\ngrestore\n%%Trailer\n%%EOF\n")?;
-        Ok(())
-    }
+fn write_raster_eps(
+    drawing: &mut Drawing,
+    info: &DocumentInfo,
+    page: &DisplayList,
+    out: &mut dyn Write,
+) -> Result<(), OutputError> {
+    let job = drawing.prepare(page)?;
+    let (width, height) = size_in_points(&job.header);
+    write_header(info, out, width, height, 3)?;
+    let (space, count) = match drawing.colors() {
+        Colors::Gray | Colors::Mono => ("Gray", 1),
+        Colors::Rgb => ("RGB", 3),
+        Colors::Cmyk | Colors::MonoInks => ("CMYK", 4),
+    };
+    let (columns, rows) = (job.header.width, job.header.height);
+    let decode = ["0 1"; 4][..count].join(" ");
+    write!(
+        out,
+        "gsave\n\
+         {} {} scale\n\
+         /Device{space} setcolorspace\n\
+         << /ImageType 1 /Width {columns} /Height {rows} /BitsPerComponent {bits}\n\
+         /Decode [{decode}] /ImageMatrix [{columns} 0 0 -{rows} 0 {rows}]\n\
+         /DataSource currentfile /ASCII85Decode filter /FlateDecode filter >> image\n",
+        num(width),
+        num(height),
+        bits = job.header.bits_per_component,
+    )?;
+    let mut encoder = Deflater::zlib(Ascii85Writer::new(&mut *out));
+    job.run(page, |band| Ok(encoder.write_all(band)?))?;
+    encoder.finish()?.finish()?;
+    out.write_all(b"\ngrestore\n%%Trailer\n%%EOF\n")?;
+    Ok(())
 }
 
 /// Returns `true` when `page` uses constructs classic `PostScript` cannot express natively as

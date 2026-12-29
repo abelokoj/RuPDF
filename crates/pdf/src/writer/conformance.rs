@@ -1325,7 +1325,7 @@ fn check_page_annotations_pdfa(
         // 2. Annotation /F flags (Print bit 4 required for non-Popup; Invisible=1, Hidden=2,
         // NoView=32, and ToggleNoView=256 in PDF/A-2+ must be clear).
         let is_popup = subtype == "Popup";
-        match file.get(adict, "F").as_i64() {
+        match file.get(adict, "F").as_int() {
             None => {
                 if !is_popup || pdf_a == PdfALevel::A1b {
                     report.push(

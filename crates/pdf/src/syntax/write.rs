@@ -1166,8 +1166,8 @@ fn inline_indirect_filter_entries(file: &File, stream: &mut Arc<Stream>) {
     }
     if parms_needs_inline && let Some(parms) = dict.get("DecodeParms").cloned() {
         let resolved = match file.resolve(&parms) {
-            Object::Array(items) => Object::Array(
-                items
+            Object::Array(items) => {
+                let inlined: Vec<Object> = items
                     .iter()
                     .map(|item| {
                         if matches!(item, Object::Reference(_)) {
@@ -1176,8 +1176,9 @@ fn inline_indirect_filter_entries(file: &File, stream: &mut Arc<Stream>) {
                             item.clone()
                         }
                     })
-                    .collect(),
-            ),
+                    .collect();
+                Object::from(inlined)
+            }
             other => other,
         };
         if matches!(resolved, Object::Dict(_) | Object::Array(_) | Object::Null) {

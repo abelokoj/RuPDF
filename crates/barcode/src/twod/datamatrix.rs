@@ -1416,15 +1416,15 @@ fn trimmed_dark_bounds(
     let h = (y_end - ry0) as usize;
     let mut row_counts = vec![0_u32; h];
     let mut col_counts = vec![0_u32; w];
-    for y in 0..h {
+    for (y, row_count) in row_counts.iter_mut().enumerate() {
         let mut rc = 0_u32;
-        for x in 0..w {
+        for (x, col_count) in col_counts.iter_mut().enumerate() {
             if matrix.get(rx0 + x as u32, ry0 + y as u32) {
                 rc += 1;
-                col_counts[x] += 1;
+                *col_count += 1;
             }
         }
-        row_counts[y] = rc;
+        *row_count = rc;
     }
     let max_row = row_counts.iter().copied().max().unwrap_or(0);
     let max_col = col_counts.iter().copied().max().unwrap_or(0);

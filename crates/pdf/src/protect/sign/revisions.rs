@@ -649,7 +649,7 @@ fn collect_direct_ref_numbers(
             queue.push(*id);
         }
         Object::Array(items) => {
-            for item in items {
+            for item in items.iter() {
                 collect_direct_ref_numbers(item, depth + 1, referenced, queue)?;
             }
         }

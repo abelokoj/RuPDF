@@ -294,7 +294,7 @@ enum Token {
     ArrayEnd,
     DictStart,
     DictEnd,
-    Proc(Vec<Token>),
+    Proc(Vec<Self>),
 }
 
 struct Lexer<'a> {
@@ -716,8 +716,8 @@ enum PsValue {
     Save,
     Name(String),
     String(Vec<u8>),
-    Array(Vec<PsValue>),
-    Dict(Vec<(String, PsValue)>),
+    Array(Vec<Self>),
+    Dict(Vec<(String, Self)>),
     Proc(Vec<Token>),
     Font(FontSpec),
     CurrentFile(Vec<ImageFilterKind>),
@@ -811,7 +811,7 @@ fn interpret_eps(
     let base_ctm = Matrix::new(1.0, 0.0, 0.0, -1.0, -bbox.x0, bbox.y1);
     let max_gstack = options.limits.max_depth.clamp(1, 512);
     let max_operand_stack = options.limits.max_depth.saturating_mul(8).clamp(32, 4096);
-    let max_steps = options.limits.max_script_steps.min(MAX_STEPS_CAP).max(1);
+    let max_steps = options.limits.max_script_steps.clamp(1, MAX_STEPS_CAP);
 
     let mut interp = Interpreter {
         limits: options.limits,
@@ -891,7 +891,7 @@ impl Interpreter<'_> {
     fn exec_token(
         &mut self,
         token: Token,
-        mut lexer: Option<&mut Lexer<'_>>,
+        lexer: Option<&mut Lexer<'_>>,
         proc_depth: usize,
     ) -> Result<(), ReflowError> {
         self.tick()?;
@@ -903,7 +903,7 @@ impl Interpreter<'_> {
             Token::ArrayEnd => self.close_array(),
             Token::DictEnd => self.close_dict(),
             Token::Proc(body) => self.push(PsValue::Proc(body)),
-            Token::Operator(op) => self.exec_operator(&op, lexer.as_deref_mut(), proc_depth),
+            Token::Operator(op) => self.exec_operator(&op, lexer, proc_depth),
         }
     }
 
@@ -1345,8 +1345,8 @@ impl Interpreter<'_> {
             }
 
             // --- Images ---
-            "image" => self.op_image(lexer.as_deref_mut())?,
-            "colorimage" => self.op_colorimage(lexer.as_deref_mut())?,
+            "image" => self.op_image(lexer)?,
+            "colorimage" => self.op_colorimage(lexer)?,
 
             // --- Page end ---
             "showpage" => {

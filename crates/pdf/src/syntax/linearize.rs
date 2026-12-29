@@ -856,7 +856,7 @@ mod tests {
         for page_idx in 0..2 {
             let text = format!("BT /F1 12 Tf (page {page_idx}) Tj ET");
             let len_ref = edit.add(int(text.len()));
-            let filter_ref = edit.add(Object::Array(vec![]));
+            let filter_ref = edit.add(Vec::<Object>::new());
             let mut stream_dict = Dict::new();
             stream_dict.set("Length", len_ref);
             stream_dict.set("Filter", filter_ref);
@@ -910,7 +910,7 @@ mod tests {
         let mut p0 = Dict::new();
         p0.set("Contents", c0);
         p0.set("Thumb", thumb_0);
-        p0.set("Annots", Object::Array(vec![Object::Reference(widget_0)]));
+        p0.set("Annots", vec![Object::Reference(widget_0)]);
         edit.insert_page(0, p0).expect("page 0");
 
         let c1 = edit.add(Stream::new(Dict::new(), b"q Q".to_vec()));
@@ -923,7 +923,7 @@ mod tests {
 
         // Attach `/OCProperties` to catalog.
         let mut oc_props = Dict::new();
-        oc_props.set("OCGs", Object::Array(vec![Object::Reference(shared_ocg)]));
+        oc_props.set("OCGs", vec![Object::Reference(shared_ocg)]);
         let oc_ref = edit.add(oc_props);
         let root_ref = edit
             .file()

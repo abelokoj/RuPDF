@@ -2581,7 +2581,7 @@ mod tests {
             .update_dict(page0_id, |d| {
                 d.set(
                     "Contents",
-                    Object::Array(vec![existing_contents, Object::Reference(overlay)]),
+                    vec![existing_contents, Object::Reference(overlay)],
                 );
             })
             .expect("updates page 0");

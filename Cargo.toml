@@ -53,7 +53,6 @@ rupdf-stext = { path = "crates/stext", version = "0.1.0" }
 rupdf-render = { path = "crates/render", version = "0.1.0" }
 rupdf-reflow = { path = "crates/reflow", version = "0.1.0" }
 rupdf = { path = "crates/rupdf", version = "0.1.0" }
-ruoffice = { path = "crates/ruoffice", version = "0.1.0" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

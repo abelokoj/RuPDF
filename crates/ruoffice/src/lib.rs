@@ -953,8 +953,8 @@ impl OfficeDocument {
                 pdf_opts.limits = options.limits;
                 pdf_opts.cancel = cancel;
                 pdf_opts.diagnostics = options.diagnostics;
-                let mut out = sink.into_single_writer()?;
-                out = convert_document_pages(self, pages, out, pdf_opts)?;
+                let out = sink.into_single_writer()?;
+                let mut out = convert_document_pages(self, pages, out, pdf_opts)?;
                 out.flush()?;
                 return Ok(());
             }

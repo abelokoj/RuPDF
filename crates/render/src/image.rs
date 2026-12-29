@@ -1656,10 +1656,10 @@ mod tests {
             ImageKind::Stencil,
             Arc::new(PanicOnDecode),
         );
-        let err = loader
-            .mask(&stencil_bomb, (64, 64))
-            .expect_err("60,000x60,000 1-bit stencil must fail before decode");
-        assert_eq!(err, ImageSourceError::Codec(CodecError::LimitExceeded));
+        assert_eq!(
+            loader.mask(&stencil_bomb, (64, 64)).err(),
+            Some(ImageSourceError::Codec(CodecError::LimitExceeded))
+        );
 
         // 8-bit RGB 60,000x60,000 image even when rendered at a small size (high reduce).
         let rgb_bomb = Image::new(

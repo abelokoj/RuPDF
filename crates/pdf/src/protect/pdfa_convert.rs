@@ -2654,10 +2654,8 @@ fn write_filter_and_parms(dict: &mut Dict, names: &[Name], params: &[Dict]) {
             }
         }
         many => {
-            dict.set(
-                "Filter",
-                Object::Array(many.iter().cloned().map(Object::Name).collect()),
-            );
+            let filter_objs: Vec<Object> = many.iter().cloned().map(Object::Name).collect();
+            dict.set("Filter", filter_objs);
             if params.iter().any(|p| !p.is_empty()) {
                 let objs: Vec<Object> = params
                     .iter()
@@ -2669,7 +2667,7 @@ fn write_filter_and_parms(dict: &mut Dict, names: &[Name], params: &[Dict]) {
                         }
                     })
                     .collect();
-                dict.set("DecodeParms", Object::Array(objs));
+                dict.set("DecodeParms", objs);
             }
         }
     }
@@ -2860,7 +2858,7 @@ fn repair_annotations_for_pdfa(
             let is_popup = subtype == "Popup";
 
             // 1. Repair /F flags.
-            let old_flags = snap.get(&adict, "F").as_i64();
+            let old_flags = snap.get(&adict, "F").as_int();
             if is_popup {
                 if let Some(f) = old_flags {
                     let cleaned = f & !forbidden_mask;
@@ -2976,10 +2974,10 @@ fn repair_annotations_for_pdfa(
 
         if array_changed {
             match annots_ref {
-                Some(aref) => edit.set(aref, Object::Array(updated_annots)),
+                Some(aref) => edit.set(aref, updated_annots),
                 None => {
                     let _ = edit.update_dict(page_id, |d| {
-                        d.set("Annots", Object::Array(updated_annots));
+                        d.set("Annots", updated_annots);
                     });
                 }
             }
