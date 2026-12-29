@@ -45,7 +45,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_release<'local>(
         .resolve::<ThrowRuPdfException>()
 }
 
-/// Returns the crate version string of `rupdf-java`.
+/// Returns the build version string of `rupdf-java`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_rupdf_NativeBridge_version<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -53,7 +53,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_version<'local>(
 ) -> JString<'local> {
     unowned_env
         .with_env(|env| -> BindingResult<JString<'local>> {
-            new_jstring(env, env!("CARGO_PKG_VERSION"))
+            new_jstring(env, rupdf_core::BUILD_VERSION)
         })
         .resolve::<ThrowRuPdfException>()
 }

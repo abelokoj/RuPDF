@@ -37,9 +37,62 @@ struct Growing {
     leading: Option<f32>,
 }
 
+/// How [`build_stream`] handles adjacent lines that share a baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamJoin {
+    /// Keep painted lines separate even when they share a baseline across a wide gap.
+    Exact,
+    /// Join drop caps and consecutive co-linear baseline fragments into a single line.
+    CoLinear,
+}
+
+/// Attempts to join `next` onto `line` when both sit on the same horizontal baseline without
+/// overlapping. Returns `Err(next)` unchanged when they should stay separate lines.
+pub(crate) fn try_join_colinear(
+    line: &mut RawLine,
+    next: RawLine,
+    tuning: &Tuning,
+) -> Result<(), RawLine> {
+    if line.node != next.node
+        || line.is_vertical
+        || next.is_vertical
+        || !line
+            .frame
+            .is_parallel(next.frame, tuning.block_direction_sine)
+    {
+        return Err(next);
+    }
+    let min_size = line.size.min(next.size);
+    if min_size <= 0.0 || line.size.max(next.size) / min_size > tuning.block_size_ratio {
+        return Err(next);
+    }
+    let (next_u0, next_u1, next_v) = place_coords(&next, line.frame);
+    if (next_v - line.v).abs() > 0.25 * min_size {
+        return Err(next);
+    }
+    let slack = 0.3 * min_size;
+    if next_u0 >= line.u1 - slack {
+        join_lines(line, next, tuning);
+        Ok(())
+    } else if line.u0 >= next_u1 - slack {
+        let right = std::mem::replace(line, next);
+        join_lines(line, right, tuning);
+        Ok(())
+    } else {
+        Err(next)
+    }
+}
+
 /// Groups lines into blocks in content-stream painting order without reordering across
 /// interleaved lines.
-pub(crate) fn build_stream(mut lines: Vec<RawLine>, tuning: &Tuning) -> Vec<RawBlock> {
+pub(crate) fn build_stream(
+    mut lines: Vec<RawLine>,
+    tuning: &Tuning,
+    join: StreamJoin,
+) -> Vec<RawBlock> {
+    if join == StreamJoin::CoLinear {
+        lines = join_drop_caps(lines, tuning);
+    }
     lines.sort_by(|a, b| {
         a.seq
             .cmp(&b.seq)
@@ -49,7 +102,24 @@ pub(crate) fn build_stream(mut lines: Vec<RawLine>, tuning: &Tuning) -> Vec<RawB
     let limit = (tuning.default_leading * tuning.leading_slack).min(tuning.max_leading);
     let mut blocks: Vec<RawBlock> = Vec::new();
     let mut current: Option<Growing> = None;
-    for line in lines {
+    for mut line in lines {
+        if join == StreamJoin::CoLinear
+            && let Some(block) = current.as_mut()
+            && let Some(block_frame) = block.lines.first().map(|first| first.frame)
+            && let Some(last) = block.lines.last_mut()
+        {
+            match try_join_colinear(last, line, tuning) {
+                Ok(()) => {
+                    let (u0, u1, v) = place_coords(last, block_frame);
+                    block.last = (u0, u1);
+                    block.all = (block.all.0.min(u0), block.all.1.max(u1));
+                    block.v = v;
+                    block.size = last.size;
+                    continue;
+                }
+                Err(unjoined) => line = unjoined,
+            }
+        }
         let join_frame = current.as_ref().and_then(|block| {
             let prev = block.lines.last()?;
             if prev.node != line.node

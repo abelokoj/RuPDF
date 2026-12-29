@@ -22,7 +22,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if config.show_version {
-        println!("rupdf-viewer {}", env!("CARGO_PKG_VERSION"));
+        println!("{}", rupdf_core::version_banner("rupdf-viewer"));
         return ExitCode::SUCCESS;
     }
 

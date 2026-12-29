@@ -14,6 +14,7 @@ use rupdf_ocr::{
 use rupdf_output::{
     ChunkOptions, OutputFormat, WriterOptions, extract_rag_chunks, write_chunks_json,
 };
+use rupdf_pdf::protect::{ExtendedPdfAProfile, PdfAConvertOptions, convert_to_pdfa};
 use rupdf_pdf::syntax::write::{WriteOptions as PdfSyntaxWriteOptions, write as write_pdf_bytes};
 use rupdf_pdf::syntax::{File as PdfFile, OpenOptions as PdfOpenOptions};
 use rupdf_stext::StextOptions;
@@ -59,6 +60,17 @@ enum RagChunkFormat {
 
 fn parse_convert_preset(raw: &str) -> CliResult<ConversionPreset> {
     ConversionPreset::from_name(raw).map_err(|err| CliError::usage(err.to_string()))
+}
+
+fn parse_extended_pdfa_for_convert(raw: &str) -> Option<ExtendedPdfAProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1a" | "a-1a" | "pdfa-1a" | "pdf/a-1a" => Some(ExtendedPdfAProfile::A1a),
+        "2a" | "a-2a" | "pdfa-2a" | "pdf/a-2a" => Some(ExtendedPdfAProfile::A2a),
+        "3u" | "a-3u" | "pdfa-3u" | "pdf/a-3u" => Some(ExtendedPdfAProfile::A3u),
+        "3a" | "a-3a" | "pdfa-3a" | "pdf/a-3a" => Some(ExtendedPdfAProfile::A3a),
+        "4e" | "a-4e" | "pdfa-4e" | "pdf/a-4e" => Some(ExtendedPdfAProfile::A4e),
+        _ => None,
+    }
 }
 
 fn detect_rag_chunk_format(
@@ -328,7 +340,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     opt_parts.push(spec.to_owned());
                 }
                 opt_parts.extend(parsed.values('O').iter().cloned());
-                if let Some(pdfa) = parsed.long_value("pdfa") {
+                let extended_pdfa = parsed
+                    .long_value("pdfa")
+                    .and_then(parse_extended_pdfa_for_convert);
+                if let Some(pdfa) = parsed.long_value("pdfa")
+                    && (extended_pdfa.is_none() || fmt != OutputFormat::Pdf)
+                {
                     opt_parts.push(format!("pdfa={pdfa}"));
                 }
                 if let Some(pdfua) = parsed.long_value("pdfua") {
@@ -349,29 +366,50 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
                 let linearize_web_pdf =
                     preset == Some(ConversionPreset::Web) && fmt == OutputFormat::Pdf;
-                if linearize_web_pdf {
+                let postprocess_pdf =
+                    fmt == OutputFormat::Pdf && (linearize_web_pdf || extended_pdfa.is_some());
+                if postprocess_pdf {
                     let (sink, mem_buf) = Sink::memory();
                     convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
                     let raw_pdf: Arc<[u8]> = mem_buf.take().into();
-                    let pdf_file = PdfFile::open(
+                    let mut pdf_file = PdfFile::open(
                         raw_pdf,
                         &PdfOpenOptions {
                             cancel: doc.cancel_token().clone(),
                             ..PdfOpenOptions::default()
                         },
                     )?;
-                    let linearized = write_pdf_bytes(
-                        &pdf_file,
-                        &PdfSyntaxWriteOptions {
+                    if let Some(ext_profile) = extended_pdfa {
+                        let (converted, report) =
+                            convert_to_pdfa(&pdf_file, &PdfAConvertOptions::new(ext_profile))?;
+                        for blocker in &report.blockers {
+                            record_convert_warning(
+                                io,
+                                &mut warnings,
+                                format!(
+                                    "{} conversion blocker [{}]: {}",
+                                    ext_profile.label(),
+                                    blocker.clause,
+                                    blocker.reason
+                                ),
+                            )?;
+                        }
+                        pdf_file = converted;
+                    }
+                    let write_opts = if linearize_web_pdf {
+                        PdfSyntaxWriteOptions {
                             linearize: true,
                             object_streams: false,
                             ..PdfSyntaxWriteOptions::default()
-                        },
-                    )?;
+                        }
+                    } else {
+                        PdfSyntaxWriteOptions::default()
+                    };
+                    let final_pdf = write_pdf_bytes(&pdf_file, &write_opts)?;
                     if !output_path.is_some_and(is_null_output)
                         && (output_path.is_some() || !json_mode)
                     {
-                        write_output_bytes(io, output_path, &linearized)?;
+                        write_output_bytes(io, output_path, &final_pdf)?;
                     }
                 } else {
                     let (sink, mem_buf) = match output_path {
@@ -463,7 +501,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -l <lang>      OCR language(s) when converting to an ocr.* format\n\
            -d <dir>       Local OCR model directory (aliases: --model-dir, --models)\n\
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
-           --pdfa <lvl>   PDF/A conformance level (1b, 2b, 2u, 3b, 4)\n\
+           --pdfa <lvl>   PDF/A conformance level (1b, 1a, 2b, 2u, 2a, 3b, 3u, 3a, 4, 4e, 4f)\n\
            --pdfua <lvl>  PDF/UA conformance level (1, 2)\n\
            --notes <m>    Office slide notes placement: after, slide, or omit\n\
            --tracked-changes <m>  Office tracked changes: accept, reject, or markup\n\

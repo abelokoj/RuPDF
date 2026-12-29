@@ -3120,10 +3120,13 @@ fn apply_conformance_token(target: &mut Conformance, tok: &str) -> Result<(), Sc
     match tok.trim().to_ascii_lowercase().as_str() {
         "" | "pdf" | "syntax" | "none" | "default" => {}
         "1b" | "a-1b" | "pdfa-1b" | "pdf/a-1b" => target.pdf_a = Some(PdfALevel::A1b),
+        "1a" | "a-1a" | "pdfa-1a" | "pdf/a-1a" => target.pdf_a = Some(PdfALevel::A1a),
         "2b" | "a-2b" | "pdfa-2b" | "pdf/a-2b" => target.pdf_a = Some(PdfALevel::A2b),
         "2u" | "a-2u" | "pdfa-2u" | "pdf/a-2u" => target.pdf_a = Some(PdfALevel::A2u),
+        "2a" | "a-2a" | "pdfa-2a" | "pdf/a-2a" => target.pdf_a = Some(PdfALevel::A2a),
         "3b" | "a-3b" | "pdfa-3b" | "pdf/a-3b" => target.pdf_a = Some(PdfALevel::A3b),
         "4" | "a-4" | "pdfa-4" | "pdf/a-4" => target.pdf_a = Some(PdfALevel::A4),
+        "4e" | "a-4e" | "pdfa-4e" | "pdf/a-4e" => target.pdf_a = Some(PdfALevel::A4e),
         "4f" | "a-4f" | "pdfa-4f" | "pdf/a-4f" => target.pdf_a = Some(PdfALevel::A4f),
         "ua-1" | "ua1" | "pdfua-1" | "pdf/ua-1" => target.pdf_ua = Some(PdfUaLevel::Ua1),
         "ua-2" | "ua2" | "pdfua-2" | "pdf/ua-2" => target.pdf_ua = Some(PdfUaLevel::Ua2),

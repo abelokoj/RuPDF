@@ -14,6 +14,9 @@ on:
         required: false
         default: "72"
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -24,9 +27,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Noto fallback fonts
         run: |
           sudo apt-get update
@@ -38,7 +41,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" /opt/mupdf-1.28.7 /opt/pdfium
           mkdir -p /tmp/wild-pdfs
       - name: Cache MuPDF 1.28.7 mutool binary
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /opt/mupdf-1.28.7
           key: mupdf-1.28.7-linux-x64-v1
@@ -61,7 +64,7 @@ jobs:
           echo "MUTOOL_BIN=/opt/mupdf-1.28.7/mutool" >> "$GITHUB_ENV"
           echo "RUPDF_REQUIRE_MUPDF_1_28_7=1" >> "$GITHUB_ENV"
       - name: Cache PDFium prebuilt libraries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /opt/pdfium
           key: pdfium-linux-x64-v1
@@ -282,7 +285,7 @@ jobs:
           /opt/pdfium/pdfium-oracle version
           echo "PDFIUM_BIN=/opt/pdfium/pdfium-oracle" >> "$GITHUB_ENV"
       - name: Cache upstream wild PDF corpus
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/wild-pdfs
           key: wild-corpus-v1
@@ -388,7 +391,7 @@ jobs:
           fi
       - name: Upload wild-corpus report artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wild-corpus-report
           path: target/wild-corpus

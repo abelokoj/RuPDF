@@ -173,7 +173,7 @@ impl Tuning {
         ideograph_space_gap: 0.8,
         spurious_space_gap: 0.02,
         tracking_samples: 6,
-        max_tracking: 0.0,
+        max_tracking: 0.3,
 
         script_size: 0.85,
         superscript_rise: 0.12,

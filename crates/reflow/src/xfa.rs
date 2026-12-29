@@ -231,12 +231,12 @@ impl XfaDocument {
             return Err(ReflowError::Corrupt("unknown XFA field path"));
         };
         if target.kind == XfaFieldKind::Subform {
-            return Err(ReflowError::Unsupported(
+            return Err(ReflowError::unsupported(
                 "cannot assign a scalar value to an XFA subform",
             ));
         }
         if target.read_only {
-            return Err(ReflowError::Unsupported("XFA field is read-only"));
+            return Err(ReflowError::unsupported("XFA field is read-only"));
         }
         target.value = Some(new_val);
         Ok(())

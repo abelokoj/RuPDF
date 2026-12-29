@@ -48,6 +48,7 @@ struct BenchOptions {
     out_dir: PathBuf,
     runs: usize,
     max_median_ratio: Option<f64>,
+    max_single_ratio: Option<f64>,
 }
 
 /// One benchmark PDF fixture on disk.
@@ -100,6 +101,7 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<BenchOptions, String> {
     let mut out_dir = root.join("target/parity");
     let mut runs = DEFAULT_RUNS;
     let mut max_median_ratio: Option<f64> = None;
+    let mut max_single_ratio: Option<f64> = None;
     let mut idx = 0_usize;
     while let Some(&word) = args.get(idx) {
         match word {
@@ -131,12 +133,22 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<BenchOptions, String> {
                 let raw = args
                     .get(idx + 1)
                     .ok_or_else(|| "expected a ratio after --max-median-ratio".to_owned())?;
-                max_median_ratio = Some(parse_positive_ratio(raw)?);
+                max_median_ratio = Some(parse_positive_ratio(raw, "--max-median-ratio")?);
+                idx += 2;
+            }
+            "--max-single-ratio" => {
+                let raw = args
+                    .get(idx + 1)
+                    .ok_or_else(|| "expected a ratio after --max-single-ratio".to_owned())?;
+                max_single_ratio = Some(parse_positive_ratio(raw, "--max-single-ratio")?);
                 idx += 2;
             }
             other => {
                 if let Some(raw) = other.strip_prefix("--max-median-ratio=") {
-                    max_median_ratio = Some(parse_positive_ratio(raw)?);
+                    max_median_ratio = Some(parse_positive_ratio(raw, "--max-median-ratio")?);
+                    idx += 1;
+                } else if let Some(raw) = other.strip_prefix("--max-single-ratio=") {
+                    max_single_ratio = Some(parse_positive_ratio(raw, "--max-single-ratio")?);
                     idx += 1;
                 } else {
                     return Err(format!("unknown ci-bench option '{other}'"));
@@ -148,15 +160,16 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<BenchOptions, String> {
         out_dir,
         runs,
         max_median_ratio,
+        max_single_ratio,
     })
 }
 
-fn parse_positive_ratio(raw: &str) -> Result<f64, String> {
+fn parse_positive_ratio(raw: &str, flag: &str) -> Result<f64, String> {
     let ratio = raw
         .parse::<f64>()
-        .map_err(|_| format!("invalid --max-median-ratio value '{raw}'"))?;
+        .map_err(|_| format!("invalid {flag} value '{raw}'"))?;
     if !ratio.is_finite() || ratio <= 0.0 {
-        return Err("--max-median-ratio must be a positive finite number".to_owned());
+        return Err(format!("{flag} must be a positive finite number"));
     }
     Ok(ratio)
 }
@@ -256,7 +269,53 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
         &mutool_failures,
         options.max_median_ratio,
         &tsv_path,
-    )
+    )?;
+    enforce_single_ratio(&rows, &mutool_failures, options.max_single_ratio, &tsv_path)
+}
+
+fn enforce_single_ratio(
+    rows: &[BenchRow],
+    mutool_failures: &[String],
+    max_single_ratio: Option<f64>,
+    tsv_path: &Path,
+) -> Result<(), String> {
+    let Some(limit) = max_single_ratio else {
+        return Ok(());
+    };
+    if !mutool_failures.is_empty() {
+        return Err(format!(
+            "ci-bench gate C-30 failed: {} mutool comparison cell(s) failed ({}) (see {})",
+            mutool_failures.len(),
+            mutool_failures.join("; "),
+            tsv_path.display()
+        ));
+    }
+    let mut compared = 0usize;
+    for row in rows {
+        if let Some(mutool_ms) = row.mutool_median_ms
+            && mutool_ms > 0.0
+        {
+            compared += 1;
+            let ratio = row.rupdf_median_ms / mutool_ms;
+            if ratio > limit {
+                return Err(format!(
+                    "ci-bench gate C-30 failed: {}/{} rupdf/mutool ratio {ratio:.2}x \
+                     exceeds --max-single-ratio {limit:.2}x (see {})",
+                    row.fixture,
+                    row.operation,
+                    tsv_path.display()
+                ));
+            }
+        }
+    }
+    if compared == 0 {
+        return Err(format!(
+            "ci-bench gate C-30 failed: --max-single-ratio {limit:.2}x was requested, \
+             but mutool produced no valid comparison samples (see {})",
+            tsv_path.display()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1101,6 +1160,38 @@ mod tests {
             per_op_ratios: vec![("info", 1.1), ("clean", 1.2), ("text", 1.3)],
         };
         assert!(enforce_median_ratio(&missing_op, &[], Some(2.0), report).is_err());
+
+        // Single-cell ratio cap (--max-single-ratio) catches outlier regressions.
+        let rows = vec![
+            BenchRow {
+                fixture: "synth-text-12p".to_owned(),
+                operation: "info",
+                rupdf_mode: "cli",
+                runs: 3,
+                rupdf_median_ms: 10.0,
+                mutool_median_ms: Some(8.0),
+                pdfium_median_ms: None,
+            },
+            BenchRow {
+                fixture: "synth-vector-8p".to_owned(),
+                operation: "draw-150dpi",
+                rupdf_mode: "cli",
+                runs: 3,
+                rupdf_median_ms: 35.0,
+                mutool_median_ms: Some(10.0),
+                pdfium_median_ms: None,
+            },
+        ];
+        assert!(enforce_single_ratio(&rows, &[], Some(4.0), report).is_ok());
+        assert!(enforce_single_ratio(&rows, &[], Some(3.0), report).is_err());
+        assert!(enforce_single_ratio(&rows, &[], None, report).is_ok());
+        let parsed = parse_args(
+            Path::new("."),
+            &["--max-median-ratio", "1.15", "--max-single-ratio=2.5"],
+        )
+        .expect("parses single ratio");
+        assert_eq!(parsed.max_median_ratio, Some(1.15));
+        assert_eq!(parsed.max_single_ratio, Some(2.5));
     }
 
     #[test]

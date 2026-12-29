@@ -46,6 +46,7 @@ const USAGE: &str = "usage:
   rupdf-parity ci-report [--dpi N] [--out-dir DIR]
                                                 run live differential parity and qpdf validation
   rupdf-parity ci-bench [--out-dir DIR] [--runs N] [--max-median-ratio FLOAT]
+                        [--max-single-ratio FLOAT]
                                                 benchmark RuPDF against reference programs in CI
   rupdf-parity wild-corpus --dir DIR [--out-dir DIR] [--dpi N] [--sample-pages N]
                            [--max-files N] [--timeout-secs N] [--jobs N]
@@ -53,8 +54,9 @@ const USAGE: &str = "usage:
   rupdf-parity fuzz-smoke [--iterations N]      run deterministic bounded multi-parser fuzz smoke
   rupdf-parity score-known-text [--out-dir DIR] evaluate Gate 6 accuracy across 200 known-text docs
   rupdf-parity soak [--count N] [--out-dir DIR] run stratified multi-format stability soak suite
-  rupdf-parity verapdf-accuracy [--dir DIR] [--out-dir DIR] [--min-recall FLOAT]
-                                [--max-fp-rate FLOAT]
+  rupdf-parity verapdf-accuracy [--dir DIR] [--out-dir DIR] [--min-tp N]
+                                [--max-fp N] [--min-recall FLOAT]
+                                [--max-fp-rate FLOAT] [--max-mismatches N]
                                                 score PDF/A & PDF/UA validator precision/recall
   rupdf-parity generate-known-text [--out DIR]  emit the 200 known-text Typst sources + ground truth
   rupdf-parity probe <file>                     answer the questions in a probe file

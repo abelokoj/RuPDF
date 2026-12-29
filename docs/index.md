@@ -94,11 +94,11 @@ hide:
 
     [:octicons-arrow-right-24: Text, Tables, OCR & RAG](guides/text-and-rag.md)
 
--   :material-speedometer:{ .lg .middle } **Honest Unseen-Corpus Benchmarks**
+-   :material-speedometer:{ .lg .middle } **Honest Independent Benchmarks**
 
     ---
 
-    `0.21%` standalone outlier rate on 572 unseen GovDocs1 + SafeDocs web PDFs (tying PDFium &amp; hayro), `#1` on 1,200 book pages (`21.2 s`, start-up removed), `0` crashes on 3,000 damaged PDFs, `36/39` redaction cleanup, and `16/16` signature tamper detection.
+    `0.21%` standalone visual outlier rate on 572 real-world PDFs (tying PDFium &amp; hayro), ties MuPDF &amp; PDFium on 1,200 book pages (`27.7 s`, work only), ~2.5&times; faster than MuPDF CLI on 8 threads (`3.7 s` vs `9.0 s`), `0` crashes on 5,000 damaged PDFs, and `16/16` signature tamper detection.
 
     [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md)
 
@@ -130,9 +130,9 @@ hide:
 === "Python"
 
     ```python
-    import rupdf
+    import pyrupdf
 
-    with rupdf.open("report.pdf") as doc:
+    with pyrupdf.open("report.pdf") as doc:
         page = doc[0]
         page.render(dpi=150.0).save("page-1.png")
         print(page.get_text("markdown"))
@@ -168,6 +168,6 @@ hide:
 
 -   **API & Deployment**
 
-    [Rust API](reference/rust-api.md) · [C / C++ / C#](reference/c-cpp-csharp.md) · [Python](reference/python.md) · [Java, Android & iOS](reference/java-android.md) · [WASM & TS](reference/wasm-typescript.md) · [Options & Coords](reference/options-and-coords.md) · [Migration Guide](migration/from-mupdf.md) · [Read the Docs Publishing](publishing/readthedocs.md)
+    [Rust API](reference/rust-api.md) · [C / C++ / C#](reference/c-cpp-csharp.md) · [Python (`pyrupdf`)](reference/python.md) · [Java, Android & iOS](reference/java-android.md) · [WASM & TS](reference/wasm-typescript.md) · [Options & Coords](reference/options-and-coords.md) · [Migration Guide](migration/from-mupdf.md) · [Docs Hosting](publishing/readthedocs.md)
 
 </div>

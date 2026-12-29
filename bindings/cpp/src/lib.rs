@@ -20,6 +20,7 @@ mod tests;
 
 use std::ffi::{CString, c_char};
 use std::ptr;
+use std::sync::LazyLock;
 
 use rupdf_core::{DocumentFormat, IntRect, Matrix, Point, Quad, Rect};
 use rupdf_display::Layout;
@@ -37,8 +38,12 @@ pub use writer::*;
 /// ABI major version constant exported by [`rupdf_abi_version`].
 pub const RUPDF_ABI_VERSION: u32 = 1;
 
-/// Static NUL-terminated library version string.
-const VERSION_CSTR: &[u8] = b"0.1.0\0";
+/// Static NUL-terminated library version string sourced from `rupdf_core::BUILD_VERSION`.
+static VERSION_CSTR: LazyLock<CString> = LazyLock::new(|| {
+    CString::new(rupdf_core::BUILD_VERSION).unwrap_or_else(|_| {
+        CString::new("0.1.0").expect("static ASCII version contains no interior NUL")
+    })
+});
 
 /// Numeric error codes returned by C API functions and stored inside [`RupdfError`].
 #[repr(C)]
@@ -497,7 +502,7 @@ pub struct RupdfPlacement {
 /// Returns the NUL-terminated library version string (static lifetime; do not free).
 #[unsafe(no_mangle)]
 pub extern "C" fn rupdf_version() -> *const c_char {
-    VERSION_CSTR.as_ptr().cast::<c_char>()
+    VERSION_CSTR.as_ptr()
 }
 
 /// Returns the C ABI major version number.

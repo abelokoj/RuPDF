@@ -1022,3 +1022,124 @@ fn reading_order_stream_preserves_exact_content_stream_order() {
         ]
     );
 }
+
+#[test]
+fn space_dot_glyph_toc_and_baseline_header_join_cleanly() {
+    let mut canvas = Canvas::new();
+    // Federal Register style header: page number and title share one baseline across a wide gap.
+    canvas.text(50.0, 40.0, 10.0, "1536");
+    canvas.text(200.0, 40.0, 10.0, "Federal Register / Vol. 63");
+
+    // TOC line where each leader glyph decodes to `" ."` (leading space + dot, safedocs-6222237).
+    let matrix = Matrix {
+        a: 10.0,
+        b: 0.0,
+        c: 0.0,
+        d: -10.0,
+        e: 0.0,
+        f: 0.0,
+    };
+    let mut span = TextSpan::new(canvas.font.clone(), matrix, WritingMode::Horizontal);
+    let mut x = 50.0_f32;
+    for ch in "Overview".chars() {
+        span.push(
+            Some(GlyphId(1)),
+            Point::new(x, 120.0),
+            0.5,
+            1,
+            &ch.to_string(),
+        );
+        x += 5.0;
+    }
+    for _ in 0..10 {
+        span.push(Some(GlyphId(2)), Point::new(x, 120.0), 0.7, 2, " .");
+        x += 7.0;
+    }
+    span.push(Some(GlyphId(3)), Point::new(x + 2.0, 120.0), 0.7, 3, " 2");
+    canvas.paint(
+        Arc::new(Text { spans: vec![span] }),
+        Matrix::IDENTITY,
+        Paint::gray(0.0),
+    );
+
+    // Check both default plain-text Automatic order and explicit Layout order.
+    for order in [ReadingOrder::Automatic, ReadingOrder::Layout] {
+        let page = canvas.page(&StextOptions {
+            reading_order: order,
+            ..StextOptions::default()
+        });
+        let extracted = lines(&page);
+        assert_eq!(
+            extracted.first().map(String::as_str),
+            Some("1536 Federal Register / Vol. 63"),
+            "co-linear header fragments must join in {order:?}: {extracted:?}"
+        );
+        let toc = extracted
+            .iter()
+            .find(|l| l.contains("Overview"))
+            .expect("TOC line present");
+        assert_eq!(
+            toc.chars().filter(|&c| c == '.').count(),
+            10,
+            "all 10 space+dot glyphs must survive in {order:?}: {toc:?}"
+        );
+        assert!(
+            toc.trim_end().ends_with('2'),
+            "page number must survive in {order:?}: {toc:?}"
+        );
+    }
+}
+
+#[test]
+fn automatic_plain_text_switches_to_layout_when_stream_jumps_upward_repeatedly() {
+    // Simulates a font-grouped / scrambled page (`safedocs-5788028` pattern): all headings
+    // painted first, then body paragraphs jumping back up repeatedly.
+    let mut canvas = Canvas::new();
+    canvas.text(50.0, 100.0, 12.0, "Section One");
+    canvas.text(50.0, 220.0, 12.0, "Section Two");
+    canvas.text(50.0, 340.0, 12.0, "Section Three");
+    canvas.text(50.0, 460.0, 12.0, "Section Four");
+    // Body lines painted after headings, jumping back up each time.
+    canvas.text(50.0, 130.0, 10.0, "Body one text");
+    canvas.text(50.0, 250.0, 10.0, "Body two text");
+    canvas.text(50.0, 370.0, 10.0, "Body three text");
+    canvas.text(50.0, 490.0, 10.0, "Body four text");
+    // Footnotes painted last, jumping upward again.
+    canvas.text(50.0, 150.0, 10.0, "Detail one");
+    canvas.text(50.0, 270.0, 10.0, "Detail two");
+    canvas.text(50.0, 390.0, 10.0, "Detail three");
+
+    let page = canvas.page(&StextOptions::default());
+    let extracted = lines(&page);
+    assert_eq!(
+        extracted,
+        [
+            "Section One",
+            "Body one text",
+            "Detail one",
+            "Section Two",
+            "Body two text",
+            "Detail two",
+            "Section Three",
+            "Body three text",
+            "Detail three",
+            "Section Four",
+            "Body four text",
+        ]
+    );
+
+    // Explicit `ReadingOrder::Stream` still preserves raw content-stream painting order.
+    let stream_page = canvas.page(&StextOptions {
+        reading_order: ReadingOrder::Stream,
+        ..StextOptions::default()
+    });
+    assert_eq!(
+        lines(&stream_page)[..4],
+        [
+            "Section One",
+            "Section Two",
+            "Section Three",
+            "Section Four"
+        ]
+    );
+}

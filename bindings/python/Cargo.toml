@@ -11,7 +11,7 @@ repository = "https://github.com/abelokoj/RuPDF"
 authors = ["abelokoj <69094732+abelokoj@users.noreply.github.com>"]
 
 [lib]
-name = "_rupdf"
+name = "_pyrupdf"
 crate-type = ["cdylib"]
 
 [dependencies]

@@ -75,10 +75,40 @@ pub trait ImageSource: Send + Sync {
         cancel: &CancelToken,
     ) -> Result<Arc<Raster>, ImageSourceError>;
 
+    /// Decodes a 1-bit monochrome image as packed MSB-first rows (`width.div_ceil(8)` bytes per
+    /// row) without expanding to one byte per pixel.
+    ///
+    /// Bit `1` represents maximum intensity (`255`) and bit `0` represents `0`, after applying any
+    /// `/Decode` array. Returns `Ok(None)` when the source does not offer packed 1-bit output
+    /// (for example, color-key masked or multi-component images), in which case callers fall back
+    /// to [`Self::decode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageSourceError`] when decoding fails or is cancelled.
+    fn decode_packed_1bit(
+        &self,
+        _limit: usize,
+        _cancel: &CancelToken,
+    ) -> Result<Option<PackedBitmap>, ImageSourceError> {
+        Ok(None)
+    }
+
     /// Returns the original compressed data when a writer can store it unchanged.
     fn encoded(&self) -> Option<EncodedImage> {
         None
     }
+}
+
+/// Packed 1-bit monochrome image rows (MSB-first, `width.div_ceil(8)` bytes per row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedBitmap {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Tightly packed MSB-first bit rows (`height * width.div_ceil(8)` bytes).
+    pub data: Vec<u8>,
 }
 
 /// Compressed image data that some output formats can store as it is.
@@ -295,6 +325,19 @@ impl Image {
         cancel: &CancelToken,
     ) -> Result<Arc<Raster>, ImageSourceError> {
         self.0.source.decode(request, cancel)
+    }
+
+    /// Decodes packed 1-bit MSB-first rows when supported by the source.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageSourceError`] when decoding fails or is cancelled.
+    pub fn decode_packed_1bit(
+        &self,
+        limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<PackedBitmap>, ImageSourceError> {
+        self.0.source.decode_packed_1bit(limit, cancel)
     }
 
     /// Returns the original compressed data when a writer can store it unchanged.

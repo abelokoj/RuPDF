@@ -1596,6 +1596,15 @@ impl ViewerApp {
         Ok(())
     }
 
+    /// Returns the effective scaled toolbar height in physical framebuffer pixels, accounting for
+    /// automatic multi-row wrapping at narrow window widths.
+    #[must_use]
+    pub fn toolbar_height(&self) -> f32 {
+        let scale = self.ui_scale.clamp(0.75, 3.0);
+        let rows = crate::ui::toolbar_row_count(self.window_size.0, scale) as f32;
+        (TOOLBAR_HEIGHT * rows * scale).round()
+    }
+
     /// Computes the current document canvas size `(width, height)` in pixels after subtracting the
     /// UI frame.
     #[must_use]
@@ -1610,8 +1619,8 @@ impl ViewerApp {
         } else {
             0.0
         };
-        let top = (TAB_BAR_HEIGHT + TOOLBAR_HEIGHT) * self.ui_scale;
-        let bottom = STATUS_BAR_HEIGHT * self.ui_scale;
+        let top = (TAB_BAR_HEIGHT * self.ui_scale).round() + self.toolbar_height();
+        let bottom = (STATUS_BAR_HEIGHT * self.ui_scale).round();
         let cw = (w as f32 - sidebar).max(64.0);
         let ch = (h as f32 - top - bottom).max(64.0);
         (cw, ch)
@@ -1629,7 +1638,7 @@ impl ViewerApp {
         } else {
             0.0
         };
-        let y = (TAB_BAR_HEIGHT + TOOLBAR_HEIGHT) * self.ui_scale;
+        let y = (TAB_BAR_HEIGHT * self.ui_scale).round() + self.toolbar_height();
         Point::new(x, y)
     }
 
@@ -3603,8 +3612,9 @@ impl ViewerApp {
                     let frame_h = if presentation {
                         0
                     } else {
-                        ((TAB_BAR_HEIGHT + TOOLBAR_HEIGHT + STATUS_BAR_HEIGHT) * self.ui_scale)
-                            .round() as u32
+                        ((TAB_BAR_HEIGHT + STATUS_BAR_HEIGHT) * self.ui_scale
+                            + self.toolbar_height())
+                        .round() as u32
                     };
                     let (width, height) = tab.viewport.shrinkwrap_size(frame_w, frame_h);
                     cmds.push(PlatformCommand::ResizeWindow { width, height });

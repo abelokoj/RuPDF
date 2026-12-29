@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-beta.1)'
+        description: 'Release tag name (e.g. v0.1.0-beta.2)'
         type: string
         required: true
-        default: 'v0.1.0-beta.1'
+        default: 'v0.1.0-beta.2'
       draft:
         description: 'Create as a private Draft Release'
         type: boolean
@@ -23,7 +23,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,10 +36,12 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       semver: ${{ steps.meta.outputs.semver }}
+      build_version: ${{ steps.meta.outputs.build_version }}
+      release_date: ${{ steps.meta.outputs.release_date }}
       is_draft: ${{ steps.meta.outputs.is_draft }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
-      - name: Compute release tag, semver, and visibility flags
+      - name: Compute release tag, semver, build version, release date, and visibility flags
         id: meta
         shell: bash
         run: |
@@ -58,8 +60,9 @@ jobs:
             fi
           fi
 
-          VERSION="${TAG#v}"
-          SEMVER="${VERSION%%[-+]*}"
+          BUILD_VERSION="${TAG#v}"
+          SEMVER="${BUILD_VERSION%%[-+]*}"
+          RELEASE_DATE="$(date -u +%Y-%m-%d)"
           if ! [[ "${SEMVER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid semver '${SEMVER}' derived from tag '${TAG}' (expected vX.Y.Z or vX.Y.Z-suffix)" >&2
             exit 1
@@ -67,13 +70,17 @@ jobs:
 
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "semver=${SEMVER}" >> "${GITHUB_OUTPUT}"
+          echo "build_version=${BUILD_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "release_date=${RELEASE_DATE}" >> "${GITHUB_OUTPUT}"
           echo "is_draft=${IS_DRAFT}" >> "${GITHUB_OUTPUT}"
           echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
 
           {
             echo "### Release Metadata"
             echo "- Tag: \`${TAG}\`"
+            echo "- Build Version: \`${BUILD_VERSION}\`"
             echo "- Semver: \`${SEMVER}\`"
+            echo "- Release Date (UTC): \`${RELEASE_DATE}\`"
             echo "- Draft: \`${IS_DRAFT}\`"
             echo "- Prerelease: \`${IS_PRERELEASE}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
@@ -82,6 +89,9 @@ jobs:
     name: Desktop Windows (${{ matrix.arch }})
     needs: [prepare]
     runs-on: windows-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     strategy:
       fail-fast: false
       matrix:
@@ -108,13 +118,13 @@ jobs:
             java_dir: windows-aarch64
             can_run: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-windows-${{ matrix.arch }}
           workspaces: |
@@ -123,11 +133,11 @@ jobs:
             bindings/java
 
       - name: Configure MSVC toolchain
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: ${{ matrix.msvc_arch }}
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
 
@@ -167,8 +177,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $binDir = "target/${{ matrix.target }}/release"
-          & "$binDir/rupdf.exe" --version
+          $verOut = & "$binDir/rupdf.exe" --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host $verOut
           & "$binDir/rupdf.exe" raster --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -177,6 +188,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           SEMVER: ${{ needs.prepare.outputs.semver }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
           WIX_PF: ${{ matrix.wix_pf }}
@@ -194,6 +207,20 @@ jobs:
             stage/viewer-zip, `
             stage/c-sdk/include, `
             stage/c-static/include | Out-Null
+
+          $releaseInfo = @"
+          Product: RuPDF
+          Version: $env:BUILD_VERSION
+          Tag: $env:TAG
+          Release-Date: $env:RELEASE_DATE
+          Target: $env:TARGET
+          Repository: https://github.com/abelokoj/RuPDF
+          License: AGPL-3.0-or-later
+          "@ + "`n"
+
+          foreach ($dir in @('stage/cli-zip', 'stage/viewer-zip', 'stage/c-sdk', 'stage/c-static')) {
+            [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $dir).Path "RELEASE_INFO.txt"), $releaseInfo, [System.Text.Encoding]::UTF8)
+          }
 
           foreach ($exe in @('rupdf.exe', 'rupdf-mcp.exe')) {
             Copy-Item "$binSrc/$exe" "stage/cli-bin/$exe"
@@ -231,6 +258,8 @@ jobs:
           wix build packaging/windows/rupdf.wxs `
             -arch $env:ARCH `
             -d "Version=$env:SEMVER" `
+            -d "BuildVersion=$env:BUILD_VERSION" `
+            -d "ReleaseDate=$env:RELEASE_DATE" `
             -d "BinDir=$cliBinAbs" `
             -d "LicenseFile=$licAbs" `
             -d "ProgramFilesFolder=$env:WIX_PF" `
@@ -240,6 +269,8 @@ jobs:
           wix build packaging/windows/rupdf-viewer.wxs `
             -arch $env:ARCH `
             -d "Version=$env:SEMVER" `
+            -d "BuildVersion=$env:BUILD_VERSION" `
+            -d "ReleaseDate=$env:RELEASE_DATE" `
             -d "BinDir=$viewerBinAbs" `
             -d "LicenseFile=$licAbs" `
             -d "ProgramFilesFolder=$env:WIX_PF" `
@@ -266,7 +297,7 @@ jobs:
           Get-ChildItem out
 
       - name: Upload Windows release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows-${{ matrix.arch }}
           path: |
@@ -275,14 +306,14 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows C native library for NuGet
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-c-${{ matrix.rid }}
           path: bindings/cpp/target/${{ matrix.target }}/release/rupdf_c.dll
           if-no-files-found: error
 
       - name: Upload Windows JNI library for Java
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-java-${{ matrix.java_dir }}
           path: bindings/java/target/${{ matrix.target }}/release/rupdf_java.dll
@@ -292,14 +323,17 @@ jobs:
     name: Desktop macOS (arm64, x86_64, Universal2)
     needs: [prepare]
     runs-on: macos-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-macos
           workspaces: |
@@ -332,9 +366,25 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           VER: ${{ needs.prepare.outputs.semver }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
         run: |
           set -euo pipefail
           mkdir -p out stage/universal
+
+          write_release_info() {
+            local dest="$1"
+            local target_label="$2"
+            cat << EOF > "${dest}"
+          Product: RuPDF
+          Version: ${BUILD_VERSION}
+          Tag: ${TAG}
+          Release-Date: ${RELEASE_DATE}
+          Target: ${target_label}
+          Repository: https://github.com/abelokoj/RuPDF
+          License: AGPL-3.0-or-later
+          EOF
+          }
 
           for bin in rupdf rupdf-mcp rupdf-viewer; do
             lipo -create \
@@ -355,6 +405,7 @@ jobs:
             done
             ln -s rupdf "${stage_dir}/rupdf-raster"
             cp LICENSE "${stage_dir}/LICENSE"
+            write_release_info "${stage_dir}/RELEASE_INFO.txt" "macos-${arch}"
             if [ "${arch}" = "arm64" ]; then
               "${stage_dir}/rupdf-raster" --version
             fi
@@ -369,8 +420,13 @@ jobs:
             rm -rf "${dmg_stage}"
             mkdir -p "${app_dir}/Contents/MacOS" "${app_dir}/Contents/Resources"
             install -m 0755 "${viewer_bin}" "${app_dir}/Contents/MacOS/rupdf-viewer"
-            sed -e "s/__VERSION__/${VER}/g" packaging/macos/Info.plist > "${app_dir}/Contents/Info.plist"
+            sed \
+              -e "s/__VERSION__/${VER}/g" \
+              -e "s/__BUILD_VERSION__/${BUILD_VERSION}/g" \
+              -e "s/__RELEASE_DATE__/${RELEASE_DATE}/g" \
+              packaging/macos/Info.plist > "${app_dir}/Contents/Info.plist"
             cp LICENSE "${app_dir}/Contents/Resources/LICENSE"
+            write_release_info "${app_dir}/Contents/Resources/RELEASE_INFO.txt" "macos-${arch}"
             codesign --force --deep --sign - "${app_dir}"
             ln -s /Applications "${dmg_stage}/Applications"
 
@@ -400,6 +456,7 @@ jobs:
             cp bindings/cpp/include/rupdf.hpp "${sdk_stage}/include/rupdf.hpp"
             cp bindings/cpp/CMakeLists.txt "${sdk_stage}/CMakeLists.txt"
             cp LICENSE "${sdk_stage}/LICENSE"
+            write_release_info "${sdk_stage}/RELEASE_INFO.txt" "${target}"
             tar -C "${sdk_stage}" -czf "out/rupdf-c-sdk-${TAG}-macos-${arch}.tar.gz" .
           }
 
@@ -414,6 +471,7 @@ jobs:
             cp bindings/cpp/include/rupdf.hpp "${static_stage}/include/rupdf.hpp"
             cp bindings/cpp/CMakeLists.txt "${static_stage}/CMakeLists.txt"
             cp LICENSE "${static_stage}/LICENSE"
+            write_release_info "${static_stage}/RELEASE_INFO.txt" "${target}"
             tar -C "${static_stage}" -czf "out/rupdf-c-static-${TAG}-macos-${arch}.tar.gz" .
           }
 
@@ -433,35 +491,35 @@ jobs:
           ls -lh out/
 
       - name: Upload macOS release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos
           path: out/*
           if-no-files-found: error
 
       - name: Upload macOS arm64 C native library for NuGet
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-c-osx-arm64
           path: bindings/cpp/target/aarch64-apple-darwin/release/librupdf_c.dylib
           if-no-files-found: error
 
       - name: Upload macOS x86_64 C native library for NuGet
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-c-osx-x64
           path: bindings/cpp/target/x86_64-apple-darwin/release/librupdf_c.dylib
           if-no-files-found: error
 
       - name: Upload macOS arm64 JNI library for Java
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-java-macos-aarch64
           path: bindings/java/target/aarch64-apple-darwin/release/librupdf_java.dylib
           if-no-files-found: error
 
       - name: Upload macOS x86_64 JNI library for Java
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-java-macos-x86_64
           path: bindings/java/target/x86_64-apple-darwin/release/librupdf_java.dylib
@@ -471,10 +529,13 @@ jobs:
     name: Apple XCFramework (iOS, Simulator, macOS)
     needs: [prepare]
     runs-on: macos-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: >-
             aarch64-apple-ios,
@@ -483,7 +544,7 @@ jobs:
             aarch64-apple-darwin,
             x86_64-apple-darwin
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-apple-ios
           workspaces: bindings/cpp
@@ -514,6 +575,8 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
         run: |
           set -euo pipefail
           rm -rf stage out
@@ -541,19 +604,30 @@ jobs:
             -headers stage/headers \
             -output stage/xcf-pkg/RuPDF.xcframework
 
+          plutil -replace RuPDFVersion -string "${BUILD_VERSION}" stage/xcf-pkg/RuPDF.xcframework/Info.plist
+          plutil -replace RuPDFReleaseDate -string "${RELEASE_DATE}" stage/xcf-pkg/RuPDF.xcframework/Info.plist
+
           cp bindings/ios/Package.swift stage/xcf-pkg/Package.swift
           cp -R bindings/ios/Sources stage/xcf-pkg/Sources
           cp LICENSE stage/xcf-pkg/LICENSE
+          cat << EOF > stage/xcf-pkg/RELEASE_INFO.txt
+          Product: RuPDF Apple XCFramework
+          Version: ${BUILD_VERSION}
+          Tag: ${TAG}
+          Release-Date: ${RELEASE_DATE}
+          Repository: https://github.com/abelokoj/RuPDF
+          License: AGPL-3.0-or-later
+          EOF
 
           (
             cd stage/xcf-pkg
             zip -r -y "${GITHUB_WORKSPACE}/out/rupdf-${TAG}-apple-xcframework.zip" \
-              RuPDF.xcframework Package.swift Sources LICENSE
+              RuPDF.xcframework Package.swift Sources LICENSE RELEASE_INFO.txt
           )
           ls -lh out/
 
       - name: Upload Apple XCFramework release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-apple-xcframework
           path: out/rupdf-*-apple-xcframework.zip
@@ -563,6 +637,11 @@ jobs:
     name: Desktop Linux (${{ matrix.arch }})
     needs: [prepare]
     runs-on: ${{ matrix.os }}
+    container:
+      image: ubuntu:22.04
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     strategy:
       fail-fast: false
       matrix:
@@ -640,28 +719,17 @@ jobs:
             musl: false
             can_run: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-linux-${{ matrix.arch }}
-          workspaces: |
-            .
-            bindings/cpp
-            bindings/java
-
-      - name: Install Linux build and packaging dependencies
+      - name: Install Linux build and packaging dependencies (Ubuntu 22.04 / glibc 2.35)
         shell: bash
         run: |
           set -euo pipefail
-          PKGS=()
+          export DEBIAN_FRONTEND=noninteractive
+          PKGS=(build-essential ca-certificates curl git pkg-config)
           if [ "${{ matrix.with_viewer }}" = "true" ]; then
             PKGS+=(
-              pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev
+              libgtk-3-dev libxkbcommon-dev libwayland-dev
               libwayland-client0 libx11-dev libxcursor-dev libxi-dev libxrandr-dev rpm
             )
           fi
@@ -675,10 +743,8 @@ jobs:
             PKGS+=(gcc-arm-linux-gnueabihf libc6-dev-armhf-cross)
           fi
 
-          if [ "${#PKGS[@]}" -gt 0 ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${PKGS[@]}"
-          fi
+          apt-get update
+          apt-get install -y --no-install-recommends "${PKGS[@]}"
 
           TRIPLE_UPPER=$(printf '%s' "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
           if [ -n "${{ matrix.linker }}" ]; then
@@ -694,6 +760,18 @@ jobs:
           if [ "${{ matrix.target }}" = "armv7-unknown-linux-gnueabihf" ]; then
             echo "CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc" >> "${GITHUB_ENV}"
           fi
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-linux-u2204-${{ matrix.arch }}
+          workspaces: |
+            .
+            bindings/cpp
+            bindings/java
 
       - name: Build CLI, MCP server, optional Viewer, and native libraries
         shell: bash
@@ -717,6 +795,32 @@ jobs:
             cargo build --release --target "${{ matrix.target }}" --manifest-path bindings/java/Cargo.toml
           fi
 
+      - name: Verify glibc symbol compatibility (<= GLIBC_2.35)
+        if: ${{ !matrix.musl }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_glibc() {
+            local file="$1"
+            local syms max_glibc
+            syms=$(readelf -V "${file}")
+            max_glibc=$(grep -oE 'GLIBC_[0-9]+\.[0-9]+' <<< "${syms}" | sort -Vu | tail -n 1 || true)
+            echo "${file}: max symbol = ${max_glibc:-none}"
+            if grep -qE 'GLIBC_2\.(3[6-9]|[4-9][0-9])|GLIBC_[3-9]\.' <<< "${syms}"; then
+              echo "ERROR: ${file} requires glibc newer than 2.35 (${max_glibc})" >&2
+              exit 1
+            fi
+          }
+          check_glibc "target/${{ matrix.target }}/release/rupdf"
+          check_glibc "target/${{ matrix.target }}/release/rupdf-mcp"
+          if [ "${{ matrix.with_viewer }}" = "true" ]; then
+            check_glibc "target/${{ matrix.target }}/release/rupdf-viewer"
+          fi
+          if [ "${{ matrix.with_c_java }}" = "true" ]; then
+            check_glibc "bindings/cpp/target/${{ matrix.target }}/release/librupdf_c.so"
+            check_glibc "bindings/java/target/${{ matrix.target }}/release/librupdf_java.so"
+          fi
+
       - name: Smoke-test CLI binaries
         if: matrix.can_run
         shell: bash
@@ -730,6 +834,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           VER: ${{ needs.prepare.outputs.semver }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           TARGET: ${{ matrix.target }}
           ARCH: ${{ matrix.arch }}
           DEB_ARCH: ${{ matrix.deb_arch }}
@@ -744,12 +850,26 @@ jobs:
           rm -rf stage out
           mkdir -p out "${STAGE_BIN}" stage/tarball
 
+          write_release_info() {
+            local dest="$1"
+            cat << EOF > "${dest}"
+          Product: RuPDF
+          Version: ${BUILD_VERSION}
+          Tag: ${TAG}
+          Release-Date: ${RELEASE_DATE}
+          Target: ${TARGET}
+          Repository: https://github.com/abelokoj/RuPDF
+          License: AGPL-3.0-or-later
+          EOF
+          }
+
           for bin in rupdf rupdf-mcp; do
             install -m 0755 "${BIN_SRC}/${bin}" "${STAGE_BIN}/${bin}"
             install -m 0755 "${BIN_SRC}/${bin}" "stage/tarball/${bin}"
           done
           ln -s rupdf stage/tarball/rupdf-raster
           cp LICENSE stage/tarball/LICENSE
+          write_release_info stage/tarball/RELEASE_INFO.txt
 
           if [ "${CAN_RUN}" = "true" ]; then
             stage/tarball/rupdf-raster --version
@@ -764,7 +884,9 @@ jobs:
             mkdir -p stage/viewer-tarball
             install -m 0755 "${BIN_SRC}/rupdf-viewer" stage/viewer-tarball/rupdf-viewer
             install -m 0644 packaging/linux/rupdf-viewer.desktop stage/viewer-tarball/rupdf-viewer.desktop
+            install -m 0644 assets/logo.svg stage/viewer-tarball/rupdf-viewer.svg
             cp LICENSE stage/viewer-tarball/LICENSE
+            write_release_info stage/viewer-tarball/RELEASE_INFO.txt
             tar -C stage/viewer-tarball -czf "out/rupdf-viewer-${TAG}-linux-${ARCH}.tar.gz" .
           fi
 
@@ -777,44 +899,52 @@ jobs:
             install -m 0644 LICENSE "${DEB_STAGE}/usr/share/doc/rupdf/copyright"
             cat << EOF > "${DEB_STAGE}/DEBIAN/control"
           Package: rupdf
-          Version: ${VER}
+          Version: ${BUILD_VERSION}
           Section: utils
           Priority: optional
           Architecture: ${DEB_ARCH}
+          Depends: libc6 (>= 2.35)
           Homepage: https://github.com/abelokoj/RuPDF
           Maintainer: RuPDF Maintainers <https://github.com/abelokoj/RuPDF>
           Description: Pure-Rust multi-format document engine CLI and MCP server
            RuPDF provides the rupdf CLI (including the rupdf-raster multicall
            entry point) and rupdf-mcp server for PDF, XPS, EPUB, SVG, HTML,
            and Office documents.
+           Release: ${BUILD_VERSION} (${RELEASE_DATE}).
           EOF
             chmod 0755 "${DEB_STAGE}/DEBIAN"
             chmod 0644 "${DEB_STAGE}/DEBIAN/control"
-            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${VER}_${DEB_ARCH}.deb"
+            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${BUILD_VERSION}_${DEB_ARCH}.deb"
 
             if [ "${WITH_VIEWER}" = "true" ]; then
               VIEWER_DEB="stage/deb-viewer"
               mkdir -p "${VIEWER_DEB}/DEBIAN" "${VIEWER_DEB}/usr/bin" \
-                "${VIEWER_DEB}/usr/share/applications" "${VIEWER_DEB}/usr/share/doc/rupdf-viewer"
+                "${VIEWER_DEB}/usr/share/applications" \
+                "${VIEWER_DEB}/usr/share/icons/hicolor/scalable/apps" \
+                "${VIEWER_DEB}/usr/share/doc/rupdf-viewer"
               install -m 0755 "${STAGE_BIN}/rupdf-viewer" "${VIEWER_DEB}/usr/bin/rupdf-viewer"
               install -m 0644 packaging/linux/rupdf-viewer.desktop \
                 "${VIEWER_DEB}/usr/share/applications/rupdf-viewer.desktop"
+              install -m 0644 assets/logo.svg \
+                "${VIEWER_DEB}/usr/share/icons/hicolor/scalable/apps/rupdf-viewer.svg"
               install -m 0644 LICENSE "${VIEWER_DEB}/usr/share/doc/rupdf-viewer/copyright"
               cat << EOF > "${VIEWER_DEB}/DEBIAN/control"
           Package: rupdf-viewer
-          Version: ${VER}
+          Version: ${BUILD_VERSION}
           Section: graphics
           Priority: optional
           Architecture: ${DEB_ARCH}
+          Depends: libc6 (>= 2.35), libgtk-3-0 | libgtk-3-0t64
           Homepage: https://github.com/abelokoj/RuPDF
           Maintainer: RuPDF Maintainers <https://github.com/abelokoj/RuPDF>
           Description: Pure-Rust multi-format desktop document viewer
            RuPDF Viewer is a native desktop viewer for PDF, XPS, EPUB, CBZ,
            SVG, HTML, and Office documents.
+           Release: ${BUILD_VERSION} (${RELEASE_DATE}).
           EOF
               chmod 0755 "${VIEWER_DEB}/DEBIAN"
               chmod 0644 "${VIEWER_DEB}/DEBIAN/control"
-              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${VER}_${DEB_ARCH}.deb"
+              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${BUILD_VERSION}_${DEB_ARCH}.deb"
             fi
           fi
 
@@ -824,8 +954,11 @@ jobs:
               --target "${RPM_ARCH}" \
               --define "_topdir ${PWD}/stage/rpmbuild" \
               --define "_version ${VER}" \
+              --define "_build_version ${BUILD_VERSION}" \
+              --define "_release_date ${RELEASE_DATE}" \
               --define "_bindir ${STAGE_BIN}" \
               --define "_desktopfile ${PWD}/packaging/linux/rupdf-viewer.desktop" \
+              --define "_iconfile ${PWD}/assets/logo.svg" \
               --define "_licensefile ${PWD}/LICENSE" \
               --define "_has_viewer ${HAS_VIEWER}"
             find stage/rpmbuild/RPMS -name '*.rpm' -exec cp -v {} out/ \;
@@ -839,6 +972,7 @@ jobs:
             cp bindings/cpp/include/rupdf.hpp "${SDK_STAGE}/include/rupdf.hpp"
             cp bindings/cpp/CMakeLists.txt "${SDK_STAGE}/CMakeLists.txt"
             cp LICENSE "${SDK_STAGE}/LICENSE"
+            write_release_info "${SDK_STAGE}/RELEASE_INFO.txt"
             tar -C "${SDK_STAGE}" -czf "out/rupdf-c-sdk-${TAG}-linux-${ARCH}.tar.gz" .
 
             STATIC_STAGE="stage/c-static"
@@ -848,13 +982,14 @@ jobs:
             cp bindings/cpp/include/rupdf.hpp "${STATIC_STAGE}/include/rupdf.hpp"
             cp bindings/cpp/CMakeLists.txt "${STATIC_STAGE}/CMakeLists.txt"
             cp LICENSE "${STATIC_STAGE}/LICENSE"
+            write_release_info "${STATIC_STAGE}/RELEASE_INFO.txt"
             tar -C "${STATIC_STAGE}" -czf "out/rupdf-c-static-${TAG}-linux-${ARCH}.tar.gz" .
           fi
 
           ls -lh out/
 
       - name: Upload Linux release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}
           path: out/*
@@ -862,7 +997,7 @@ jobs:
 
       - name: Upload Linux C native library for NuGet
         if: matrix.rid != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-c-${{ matrix.rid }}
           path: bindings/cpp/target/${{ matrix.target }}/release/librupdf_c.so
@@ -870,7 +1005,7 @@ jobs:
 
       - name: Upload Linux JNI library for Java
         if: matrix.java_dir != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: native-java-${{ matrix.java_dir }}
           path: bindings/java/target/${{ matrix.target }}/release/librupdf_java.so
@@ -880,10 +1015,13 @@ jobs:
     name: Android AAR (arm64-v8a, armeabi-v7a, x86_64, x86)
     needs: [prepare]
     runs-on: ubuntu-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: >-
             aarch64-linux-android,
@@ -891,13 +1029,13 @@ jobs:
             x86_64-linux-android,
             i686-linux-android
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-android
           workspaces: bindings/java
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2
         with:
           tool: cargo-ndk
 
@@ -930,12 +1068,12 @@ jobs:
             test -s "bindings/java/android/src/main/jniLibs/${abi}/librupdf_java.so"
           done
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: 8.11.1
 
@@ -960,7 +1098,7 @@ jobs:
           ls -lh out/
 
       - name: Upload Android AAR release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-android-aar
           path: out/rupdf-*-android.aar
@@ -970,6 +1108,9 @@ jobs:
     name: Python Wheels (${{ matrix.name }})
     needs: [prepare]
     runs-on: ${{ matrix.os }}
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     strategy:
       fail-fast: false
       matrix:
@@ -1055,24 +1196,45 @@ jobs:
             use_zig: false
             sdist: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Set up Rust toolchain
         if: runner.os != 'Linux' || matrix.sdist || matrix.use_zig
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.rust_target }}
 
       - name: Cache Rust build artifacts
         if: runner.os != 'Linux' || matrix.use_zig
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-python-${{ matrix.name }}
           workspaces: bindings/python
+
+      - name: Build clean Python sdist before wheel build (S-13)
+        if: matrix.sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: sdist
+          working-directory: bindings/python
+          args: --manifest-path Cargo.toml --out ../../py-sdist-out
+
+      - name: Verify sdist contains no wheel artifacts (S-13)
+        if: matrix.sdist
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sdist in py-sdist-out/*.tar.gz; do
+            test -f "${sdist}"
+            if tar -tzf "${sdist}" | grep -q '\.whl$'; then
+              echo "ERROR: sdist ${sdist} unexpectedly contains a .whl file" >&2
+              exit 1
+            fi
+          done
 
       - name: Install Zig cross-linker and maturin
         if: matrix.use_zig
@@ -1081,7 +1243,7 @@ jobs:
 
       - name: Configure MSVC toolchain
         if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: ${{ matrix.msvc_arch }}
 
@@ -1102,22 +1264,15 @@ jobs:
 
       - name: Build Python wheel
         if: ${{ !matrix.use_zig }}
-        uses: PyO3/maturin-action@v1
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           working-directory: bindings/python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux }}
           rust-toolchain: stable
+          docker-options: -e RUPDF_BUILD_VERSION -e RUPDF_RELEASE_DATE
           before-script-linux: if command -v rustup >/dev/null 2>&1; then rustup update stable --no-self-update; fi
           args: --release --out dist
-
-      - name: Build Python sdist
-        if: matrix.sdist
-        uses: PyO3/maturin-action@v1
-        with:
-          command: sdist
-          working-directory: bindings/python
-          args: --manifest-path Cargo.toml --out dist-sdist
 
       - name: Stage Python wheel and sdist artifacts
         shell: bash
@@ -1125,13 +1280,13 @@ jobs:
           set -euo pipefail
           mkdir -p bindings/python/out
           cp bindings/python/dist/* bindings/python/out/
-          if [ -d bindings/python/dist-sdist ]; then
-            cp bindings/python/dist-sdist/* bindings/python/out/
+          if [ -d py-sdist-out ]; then
+            cp py-sdist-out/* bindings/python/out/
           fi
           ls -lh bindings/python/out/
 
       - name: Upload Python wheel and sdist artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-python-${{ matrix.name }}
           path: bindings/python/out/*
@@ -1141,19 +1296,22 @@ jobs:
     name: WebAssembly & TypeScript
     needs: [prepare]
     runs-on: ubuntu-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-wasm
           workspaces: bindings/wasm
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -1197,6 +1355,9 @@ jobs:
             npm install
           fi
           npm run build:ts
+          test -f dist/index.js
+          test -f dist/pool.js
+          test -f dist/worker.js
           npm test
           node --test tests/wasm_live.test.mjs
 
@@ -1204,12 +1365,28 @@ jobs:
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
         run: |
           set -euo pipefail
           rm -rf stage out
           mkdir -p stage/rupdf-wasm out
-          cp bindings/wasm/package.json stage/rupdf-wasm/package.json
+          node -e '
+            const fs = require("node:fs");
+            const pkg = JSON.parse(fs.readFileSync("bindings/wasm/package.json", "utf8"));
+            pkg.version = process.env.BUILD_VERSION;
+            pkg.releaseDate = process.env.RELEASE_DATE;
+            fs.writeFileSync("stage/rupdf-wasm/package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
           cp LICENSE stage/rupdf-wasm/LICENSE
+          cat << EOF > stage/rupdf-wasm/RELEASE_INFO.txt
+          Product: @rupdf/wasm
+          Version: ${BUILD_VERSION}
+          Tag: ${TAG}
+          Release-Date: ${RELEASE_DATE}
+          Repository: https://github.com/abelokoj/RuPDF
+          License: AGPL-3.0-or-later
+          EOF
           cp -R bindings/wasm/dist stage/rupdf-wasm/dist
           cp -R bindings/wasm/pkg stage/rupdf-wasm/pkg
           cp -R bindings/wasm/pkg-bundler stage/rupdf-wasm/pkg-bundler
@@ -1219,7 +1396,7 @@ jobs:
           ls -lh out/
 
       - name: Upload WASM release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-wasm-typescript
           path: out/rupdf-wasm-*.tar.gz
@@ -1229,15 +1406,18 @@ jobs:
     name: .NET NuGet Package
     needs: [prepare, desktop-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
 
       - name: Download native C libraries for all RIDs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: native-c-*
           path: native-c-staging
@@ -1245,7 +1425,8 @@ jobs:
       - name: Stage native libraries and pack NuGet package
         shell: bash
         env:
-          SEMVER: ${{ needs.prepare.outputs.semver }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
         run: |
           set -euo pipefail
           for dir in native-c-staging/native-c-*; do
@@ -1264,13 +1445,14 @@ jobs:
           mkdir -p out
           dotnet pack bindings/csharp/RuPDF.csproj \
             -c Release \
-            -p:PackageVersion="${SEMVER}" \
+            -p:PackageVersion="${BUILD_VERSION}" \
+            -p:RuPDFReleaseDate="${RELEASE_DATE}" \
             -o out
-          test -f "out/RuPDF.${SEMVER}.nupkg"
-          unzip -l "out/RuPDF.${SEMVER}.nupkg" | grep -E 'runtimes/'
+          test -f "out/RuPDF.${BUILD_VERSION}.nupkg"
+          unzip -l "out/RuPDF.${BUILD_VERSION}.nupkg" | grep -E 'runtimes/'
 
       - name: Upload NuGet release asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-dotnet-nuget
           path: out/RuPDF.*.nupkg
@@ -1280,20 +1462,23 @@ jobs:
     name: Java JAR & Multi-Platform JNI Bundle
     needs: [prepare, desktop-windows, desktop-macos, desktop-linux]
     runs-on: ubuntu-latest
+    env:
+      RUPDF_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+      RUPDF_RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
         with:
           gradle-version: 8.11.1
 
       - name: Download native JNI libraries for all desktop platforms
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: native-java-*
           path: native-java-staging
@@ -1333,11 +1518,247 @@ jobs:
           ls -lh out/
 
       - name: Upload Java JAR and native bundle release assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-java-jar
           path: out/*
           if-no-files-found: error
+
+  smoke-test:
+    name: Post-Build Consumer Smoke Tests (Debian 12, Node, Java, Python)
+    needs:
+      - prepare
+      - desktop-linux
+      - wasm-typescript
+      - java-jar
+      - python-wheels
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download x86_64 Linux CLI/DEB artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-linux-x86_64
+          path: smoke-assets/linux
+
+      - name: Download WASM release artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-wasm-typescript
+          path: smoke-assets/wasm
+
+      - name: Download Java JAR release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-java-jar
+          path: smoke-assets/java
+
+      - name: Download Python x86_64 wheel and sdist artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: release-python-linux-x86_64
+          path: smoke-assets/python
+
+      - name: Smoke-test Linux CLI tarball and .deb on clean Debian 12 (S-02)
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}/smoke-assets/linux:/assets:ro" \
+            -e "TAG=${TAG}" \
+            -e "BUILD_VERSION=${BUILD_VERSION}" \
+            -e "RELEASE_DATE=${RELEASE_DATE}" \
+            debian:12-slim bash -euo pipefail -c '
+              mkdir -p /tmp/cli-tar /tmp/work
+              tar -xzf "/assets/rupdf-${TAG}-linux-x86_64.tar.gz" -C /tmp/cli-tar
+              test -f /tmp/cli-tar/RELEASE_INFO.txt
+              VER_OUT=$(/tmp/cli-tar/rupdf --version)
+              echo "Tarball rupdf --version: ${VER_OUT}"
+              echo "${VER_OUT}" | grep -Fq "${BUILD_VERSION}"
+              echo "${VER_OUT}" | grep -Fq "${RELEASE_DATE}"
+              /tmp/cli-tar/rupdf-raster --version
+
+              cat << "PDFEOF" > /tmp/work/sample.pdf
+          %PDF-1.7
+          1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+          2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj
+          3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj
+          4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj
+          5 0 obj << /Length 42 >> stream
+          BT /F1 18 Tf 10 60 Td (Hello Debian12) Tj ET
+          endstream endobj
+          startxref
+          0
+          %%EOF
+          PDFEOF
+              /tmp/cli-tar/rupdf info /tmp/work/sample.pdf
+              /tmp/cli-tar/rupdf draw -F txt /tmp/work/sample.pdf | grep -Fq "Hello Debian12"
+              /tmp/cli-tar/rupdf-raster -o /tmp/work/page.png /tmp/work/sample.pdf
+              test -s /tmp/work/page.png
+
+              dpkg -i "/assets/rupdf_${BUILD_VERSION}_amd64.deb"
+              /usr/bin/rupdf --version | grep -Fq "${BUILD_VERSION}"
+              /usr/bin/rupdf-raster --version
+              echo "Debian 12 CLI tarball + .deb smoke OK"
+            '
+
+      - name: Smoke-test @rupdf/wasm tarball in clean Node 22 consumer (S-03)
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}/smoke-assets/wasm:/assets:ro" \
+            -e "TAG=${TAG}" \
+            -e "BUILD_VERSION=${BUILD_VERSION}" \
+            -e "RELEASE_DATE=${RELEASE_DATE}" \
+            node:22-slim bash -euo pipefail -c '
+              mkdir -p /tmp/wasm-pkg /tmp/consumer
+              tar -xzf "/assets/rupdf-wasm-${TAG}.tar.gz" -C /tmp/wasm-pkg
+              test -f /tmp/wasm-pkg/dist/index.js
+              test -f /tmp/wasm-pkg/RELEASE_INFO.txt
+              cd /tmp/consumer
+              npm init -y >/dev/null
+              npm install /tmp/wasm-pkg >/dev/null
+              cat << "JSEOF" > /tmp/consumer/smoke.mjs
+          import assert from "node:assert/strict";
+          import { initRuPdf, Document, version, releaseDate } from "@rupdf/wasm";
+          await initRuPdf();
+          assert.equal(version(), process.env.BUILD_VERSION);
+          assert.equal(releaseDate(), process.env.RELEASE_DATE);
+          const pdf = new TextEncoder().encode(
+            "%PDF-1.7\n" +
+            "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" +
+            "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n" +
+            "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n" +
+            "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n" +
+            "5 0 obj << /Length 40 >> stream\n" +
+            "BT /F1 18 Tf 10 60 Td (Hello Node22) Tj ET\n" +
+            "endstream endobj\n" +
+            "startxref\n0\n%%EOF\n"
+          );
+          const doc = Document.openDocument(pdf, "smoke.pdf");
+          assert.equal(doc.countPages(), 1);
+          const page = doc.loadPage(0);
+          const st = page.toStructuredText();
+          assert.ok(st.asText().includes("Hello Node22"));
+          st.destroy();
+          page.destroy();
+          doc.destroy();
+          console.log("Node 22 @rupdf/wasm smoke OK:", version(), releaseDate());
+          JSEOF
+              node /tmp/consumer/smoke.mjs
+            '
+
+      - name: Smoke-test Java JAR auto-extraction without java.library.path (S-07)
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}/smoke-assets/java:/assets:ro" \
+            -e "BUILD_VERSION=${BUILD_VERSION}" \
+            eclipse-temurin:17-jdk bash -euo pipefail -c '
+              mkdir -p /tmp/java-smoke
+              JAR="/assets/rupdf-java-${BUILD_VERSION}.jar"
+              test -f "${JAR}"
+              cat << "JAVAEOF" > /tmp/java-smoke/Smoke.java
+          import java.nio.charset.StandardCharsets;
+          import org.rupdf.Context;
+          import org.rupdf.Document;
+          import org.rupdf.Page;
+          import org.rupdf.StructuredText;
+
+          public class Smoke {
+              public static void main(String[] args) {
+                  String ver = Context.version();
+                  if (!ver.equals(System.getenv("BUILD_VERSION"))) {
+                      throw new AssertionError("Version mismatch: " + ver);
+                  }
+                  byte[] pdf = (
+                      "%PDF-1.7\n" +
+                      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" +
+                      "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n" +
+                      "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n" +
+                      "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n" +
+                      "5 0 obj << /Length 40 >> stream\n" +
+                      "BT /F1 18 Tf 10 60 Td (Hello Java17) Tj ET\n" +
+                      "endstream endobj\n" +
+                      "startxref\n0\n%%EOF\n"
+                  ).getBytes(StandardCharsets.US_ASCII);
+                  try (Document doc = Document.openDocument(pdf, "smoke.pdf");
+                       Page page = doc.loadPage(0);
+                       StructuredText st = page.toStructuredText()) {
+                      if (!st.asText().contains("Hello Java17")) {
+                          throw new AssertionError("Unexpected text: " + st.asText());
+                      }
+                  }
+                  System.out.println("Java 17 JAR auto-extract smoke OK: " + ver);
+              }
+          }
+          JAVAEOF
+              javac -cp "${JAR}" /tmp/java-smoke/Smoke.java
+              java -ea -cp "${JAR}:/tmp/java-smoke" Smoke
+            '
+
+      - name: Smoke-test pyrupdf wheel and clean sdist on clean Debian 12 Python (S-08, S-13, S-16)
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "${PWD}/smoke-assets/python:/assets:ro" \
+            -e "BUILD_VERSION=${BUILD_VERSION}" \
+            -e "RELEASE_DATE=${RELEASE_DATE}" \
+            python:3.12-slim bash -euo pipefail -c '
+              SDIST=$(ls /assets/pyrupdf-*.tar.gz | head -n 1)
+              test -f "${SDIST}"
+              if tar -tzf "${SDIST}" | grep -q "\.whl$"; then
+                echo "ERROR: sdist contains .whl" >&2
+                exit 1
+              fi
+              WHL=$(ls /assets/pyrupdf-*.whl | head -n 1)
+              test -f "${WHL}"
+              python -m venv /tmp/venv
+              /tmp/venv/bin/pip install --no-deps "${WHL}" >/dev/null
+              /tmp/venv/bin/python - << "PYEOF"
+          import os, pyrupdf
+          assert pyrupdf.__version__ == os.environ["BUILD_VERSION"], pyrupdf.__version__
+          assert pyrupdf.__release_date__ == os.environ["RELEASE_DATE"], pyrupdf.__release_date__
+          pdf = (
+              b"%PDF-1.7\n"
+              b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+              b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n"
+              b"3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+              b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n"
+              b"5 0 obj << /Length 42 >> stream\n"
+              b"BT /F1 18 Tf 10 60 Td (Hello PyRuPDF) Tj ET\n"
+              b"endstream endobj\n"
+              b"startxref\n0\n%%EOF\n"
+          )
+          with pyrupdf.open_bytes(pdf, hint="smoke.pdf") as doc:
+              assert len(doc) == 1
+              assert "Hello PyRuPDF" in doc[0].get_text("text")
+              pm = doc[0].render(dpi=72.0)
+              assert pm.width == 200 and pm.height == 100
+              for bad in (0.0, -10.0, float("nan"), float("inf")):
+                  try:
+                      doc[0].render(dpi=bad)
+                      raise AssertionError(f"Expected ValueError for dpi={bad}")
+                  except ValueError:
+                      pass
+          print("Python 3.12 pyrupdf smoke OK:", pyrupdf.__version__, pyrupdf.__release_date__)
+          PYEOF
+            '
 
   publish-release:
     name: Publish GitHub Release
@@ -1352,10 +1773,13 @@ jobs:
       - wasm-typescript
       - dotnet-nuget
       - java-jar
+      - smoke-test
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: release-*
           path: dist
@@ -1382,6 +1806,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
@@ -1397,7 +1823,7 @@ jobs:
             fi
           fi
 
-          FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "RuPDF ${TAG}" --target "${GITHUB_SHA}")
+          FLAGS=(--repo "${GITHUB_REPOSITORY}" --title "RuPDF ${TAG} (${RELEASE_DATE})" --target "${GITHUB_SHA}")
           if [ "${IS_DRAFT}" = "true" ]; then
             FLAGS+=(--draft)
           fi
@@ -1406,23 +1832,24 @@ jobs:
           fi
 
           cat << EOF > /tmp/release-notes.txt
-          RuPDF ${TAG} prebuilt binaries, installers, mobile SDKs, and language packages.
+          RuPDF ${TAG} (${RELEASE_DATE}) prebuilt binaries, installers, mobile SDKs, and language packages.
 
           - Repository: https://github.com/abelokoj/RuPDF
-          - Documentation: https://rupdf.readthedocs.io/
+          - Documentation: https://abelokoj.github.io/RuPDF/
+          - Security Policy: https://github.com/abelokoj/RuPDF/blob/main/SECURITY.md
 
           ## Desktop CLI & Dedicated GUI Viewer
           - **Windows** (x64, 32-bit x86, ARM64):
-            - CLI & MCP Server: \`rupdf-${TAG}-windows-<arch>.zip\` and \`rupdf-${TAG}-windows-<arch>.msi\` (multicall \`rupdf.exe\` + \`rupdf-raster.cmd\` shim + \`rupdf-mcp.exe\`)
+            - CLI & MCP Server: \`rupdf-${TAG}-windows-<arch>.zip\` and \`rupdf-${TAG}-windows-<arch>.msi\` (multicall \`rupdf.exe\` + \`rupdf-raster.cmd\` shim + \`rupdf-mcp.exe\`, embedded Win32 \`VERSIONINFO\`)
             - Dedicated GUI Viewer: \`RuPDF-Viewer-${TAG}-windows-<arch>.zip\` and \`RuPDF-Viewer-${TAG}-windows-<arch>.msi\`
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-windows-<arch>.zip\` and separate static \`rupdf-c-static-${TAG}-windows-<arch>.zip\`
           - **macOS** (Apple Silicon arm64, Intel x86_64, Universal2):
             - CLI & MCP Server: \`rupdf-${TAG}-macos-<arch>.tar.gz\` (multicall \`rupdf\` + \`rupdf-raster\` symlink + \`rupdf-mcp\`)
             - Dedicated GUI Viewer: \`RuPDF-Viewer-${TAG}-macos-<arch>.dmg\`
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-macos-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-macos-<arch>.tar.gz\`
-          - **Linux** (x86_64, aarch64, static musl x86_64 & aarch64, 32-bit i686, 32-bit ARMv7):
-            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_*.deb\`, and \`rupdf-*.rpm\`
-            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_*.deb\`, and \`rupdf-viewer-*.rpm\`
+          - **Linux** (built on Ubuntu 22.04 / glibc 2.35+ for Debian 12/13, Ubuntu 22.04+, RHEL 9/10; plus static musl x86_64 & aarch64, 32-bit i686, 32-bit ARMv7):
+            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_${BUILD_VERSION}_<arch>.deb\`, and \`rupdf-*.rpm\`
+            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_${BUILD_VERSION}_<arch>.deb\`, and \`rupdf-viewer-*.rpm\` (includes Folded-Forge SVG desktop icon)
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-linux-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-linux-<arch>.tar.gz\`
 
           ## Mobile SDKs
@@ -1430,13 +1857,13 @@ jobs:
           - **Android**: \`rupdf-${TAG}-android.aar\` (size-optimized 4-ABI AAR: arm64-v8a, armeabi-v7a, x86_64, x86)
 
           ## Language Packages
-          - **Python**: cp39-abi3 wheels for Linux (manylinux x86_64, aarch64, x86, armv7; musllinux x86_64), Windows (x64, x86, arm64), macOS (arm64, x86_64), plus sdist
-          - **WebAssembly / TypeScript**: \`rupdf-wasm-${TAG}.tar.gz\` (web, bundler, and nodejs targets with TypeScript declarations and Web Worker \`RenderPool\`)
-          - **.NET / C#**: Multi-RID NuGet package (\`RuPDF.<semver>.nupkg\` covering win-x64, win-x86, win-arm64, linux-x64, linux-arm64, linux-arm, osx-x64, osx-arm64)
-          - **Java (JVM)**: JAR, sources JAR (Java source only), Javadoc JAR, and multi-platform JNI native archive
+          - **Python (\`pyrupdf\`)**: cp39-abi3 wheels for Linux (manylinux x86_64, aarch64, x86, armv7; musllinux x86_64), Windows (x64, x86, arm64), macOS (arm64, x86_64), plus clean sdist (\`import pyrupdf\`)
+          - **WebAssembly / TypeScript (\`@rupdf/wasm\`)**: \`rupdf-wasm-${TAG}.tar.gz\` (web, bundler, and nodejs targets with fixed \`dist/\` ESM exports and Web Worker \`RenderPool\`)
+          - **.NET / C#**: Multi-RID NuGet package (\`RuPDF.${BUILD_VERSION}.nupkg\` covering win-x64, win-x86, win-arm64, linux-x64, linux-arm64, linux-arm, osx-x64, osx-arm64)
+          - **Java (JVM)**: Self-extracting JAR (\`rupdf-java-${BUILD_VERSION}.jar\`), Java-only sources JAR, Javadoc JAR, and multi-platform JNI native archive
 
-          ## Checksums
-          Verify downloaded files against \`SHA256SUMS.txt\`.
+          ## Verification & Checksums
+          All Linux CLI/DEB, \`@rupdf/wasm\`, Java JAR, and \`pyrupdf\` artifacts passed automated clean-container consumer smoke tests on Debian 12, Node 22, Java 17, and Python 3.12 prior to publication. Verify downloaded files against \`SHA256SUMS.txt\`.
           EOF
 
           gh release create "${TAG}" "${FLAGS[@]}" --notes-file /tmp/release-notes.txt dist/*

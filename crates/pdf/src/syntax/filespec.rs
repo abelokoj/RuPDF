@@ -193,14 +193,131 @@ impl Edit {
         id
     }
 
-    /// Removes the attachment filed under `name`, and returns whether there was one.
+    /// Removes the attachment filed under `name` from `/Names /EmbeddedFiles` and removes any
+    /// `/AF` associated-file links referencing the same file specification on the catalog, pages,
+    /// or other indirect dictionaries/streams. Returns whether any entry was removed.
     pub fn remove_attachment(&mut self, name: &str) -> bool {
-        let before = read_name_tree(self.file(), &attachment_tree(self.file())).len();
-        let entries = self.attachment_entries(name);
-        let removed = entries.len() < before;
-        if removed {
-            self.set_attachments(entries);
+        let snap = self.file().clone();
+        let all_entries = read_name_tree(&snap, &attachment_tree(&snap));
+        let before = all_entries.len();
+        let mut removed_refs: Vec<ObjRef> = Vec::new();
+        let mut kept: Vec<(PdfString, Object)> = Vec::with_capacity(before);
+        for (key, value) in all_entries {
+            if key.to_text() == name {
+                if let Some(id) = value.as_reference() {
+                    removed_refs.push(id);
+                }
+            } else {
+                kept.push((key, value));
+            }
         }
+        let mut removed = kept.len() < before;
+        if removed {
+            self.set_attachments(kept);
+        }
+
+        // Also unlink any `/AF` entry matching the removed file specification(s) or name on the
+        // catalog, pages, and any other indirect objects so no dangling `/AF` link retains it.
+        let matches_af_entry = |file: &File, entry: &Object| -> bool {
+            if let Some(id) = entry.as_reference()
+                && removed_refs.contains(&id)
+            {
+                return true;
+            }
+            FileSpec::read(file, entry).is_some_and(|spec| spec.name == name)
+        };
+
+        let cur = self.file().clone();
+        if let Object::Array(af) = cur.get(&cur.root(), "AF") {
+            let filtered: Vec<Object> = af
+                .iter()
+                .filter(|entry| !matches_af_entry(&cur, entry))
+                .cloned()
+                .collect();
+            if filtered.len() < af.len() {
+                removed = true;
+                self.update_root(|root| {
+                    if filtered.is_empty() {
+                        root.remove("AF");
+                    } else {
+                        root.set("AF", filtered);
+                    }
+                });
+            }
+        }
+
+        let cur = self.file().clone();
+        for page_index in 0..cur.page_count() {
+            let Ok(page) = cur.page(page_index) else {
+                continue;
+            };
+            let Some(page_id) = page.id() else {
+                continue;
+            };
+            if let Object::Array(af) = cur.get(page.dict(), "AF") {
+                let filtered: Vec<Object> = af
+                    .iter()
+                    .filter(|entry| !matches_af_entry(&cur, entry))
+                    .cloned()
+                    .collect();
+                if filtered.len() < af.len() {
+                    removed = true;
+                    let _ = self.update_dict(page_id, |dict| {
+                        if filtered.is_empty() {
+                            dict.remove("AF");
+                        } else {
+                            dict.set("AF", filtered);
+                        }
+                    });
+                }
+            }
+        }
+
+        let cur = self.file().clone();
+        for id in cur.object_ids() {
+            match cur.object(id) {
+                Object::Dict(dict) if dict.contains_key("AF") => {
+                    if let Object::Array(af) = cur.get(&dict, "AF") {
+                        let filtered: Vec<Object> = af
+                            .iter()
+                            .filter(|entry| !matches_af_entry(&cur, entry))
+                            .cloned()
+                            .collect();
+                        if filtered.len() < af.len() {
+                            removed = true;
+                            let _ = self.update_dict(id, |d| {
+                                if filtered.is_empty() {
+                                    d.remove("AF");
+                                } else {
+                                    d.set("AF", filtered);
+                                }
+                            });
+                        }
+                    }
+                }
+                Object::Stream(stream) if stream.dict.contains_key("AF") => {
+                    if let Object::Array(af) = cur.get(&stream.dict, "AF") {
+                        let filtered: Vec<Object> = af
+                            .iter()
+                            .filter(|entry| !matches_af_entry(&cur, entry))
+                            .cloned()
+                            .collect();
+                        if filtered.len() < af.len() {
+                            removed = true;
+                            let mut updated = Stream::clone(&stream);
+                            if filtered.is_empty() {
+                                updated.dict.remove("AF");
+                            } else {
+                                updated.dict.set("AF", filtered);
+                            }
+                            self.set(id, updated);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         removed
     }
 
@@ -268,5 +385,29 @@ mod tests {
         assert_eq!(found.name, "a.pdf");
         assert!(!found.is_embedded());
         assert!(FileSpec::read(&File::empty(), &Object::Null).is_none());
+    }
+
+    #[test]
+    fn remove_attachment_also_unlinks_catalog_and_page_af() {
+        let mut edit = Edit::new(&File::empty());
+        edit.insert_page(0, Dict::new()).expect("page");
+        let spec = FileSpec::new("secret.txt");
+        let spec_ref = edit.attach_file(&spec, b"TOPSECRET");
+        let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
+        edit.update_root(|root| root.set("AF", vec![Object::Reference(spec_ref)]));
+        edit.update_dict(page_id, |d| d.set("AF", vec![Object::Reference(spec_ref)]))
+            .expect("page AF");
+        let file = edit.commit();
+
+        let mut remove_edit = Edit::new(&file);
+        assert!(remove_edit.remove_attachment("secret.txt"));
+        let cleaned = remove_edit.commit();
+        assert!(cleaned.attachments().is_empty());
+        assert!(cleaned.get(&cleaned.root(), "AF").is_null());
+        assert!(
+            cleaned
+                .get(cleaned.page(0).expect("p0").dict(), "AF")
+                .is_null()
+        );
     }
 }

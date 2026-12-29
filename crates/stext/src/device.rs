@@ -791,7 +791,15 @@ impl TextDevice {
 
     /// Stores the letters of a glyph, unless it repeats one that is already there.
     fn keep(&mut self, whole: &RawChar, letters: &[char]) -> bool {
-        if !self.has_room(letters.len()) || self.is_copy(whole) {
+        if !self.has_room(letters.len()) {
+            return false;
+        }
+        // Multi-character glyphs that start with whitespace (such as `" ."` dot-leader glyphs)
+        // must not collide with an earlier plain space in the duplicate-glyph grid.
+        let check_duplicate = !(letters.len() > 1
+            && whole.ch.c.is_whitespace()
+            && letters.iter().any(|c| !c.is_whitespace()));
+        if check_duplicate && self.is_copy(whole) {
             return false;
         }
         self.chars.extend(split(whole, letters));

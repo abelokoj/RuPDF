@@ -110,7 +110,7 @@ fn white_and_black_survive_everywhere() {
         ColorSpace::device_gray(),
         ColorSpace::device_rgb(),
         ColorSpace::device_bgr(),
-        ColorSpace::device_cmyk(),
+        ColorSpace::device_cmyk_pure_black(),
         lab(),
         ColorSpace::cal_gray(white, [0.0; 3], 1.8),
     ];
@@ -123,6 +123,16 @@ fn white_and_black_survive_everywhere() {
                 assert_close(&back, &[level; 3], 2e-3);
             }
         }
+    }
+    // Default coated-paper `DeviceCMYK` preserves paper white exactly and renders 100% K as dark
+    // charcoal (~sRGB 32/255) matching SWOP/ISO Coated ink density.
+    let coated = ColorSpace::device_cmyk();
+    for from in [ColorSpace::device_gray(), rgb.clone()] {
+        let white_inks = convert(&from, &coated, &vec![1.0; from.components()]);
+        assert_close(&convert(&coated, &rgb, &white_inks), &[1.0; 3], 2e-3);
+        let black_inks = convert(&from, &coated, &vec![0.0; from.components()]);
+        let black_rgb = convert(&coated, &rgb, &black_inks);
+        assert_close(&black_rgb, &[32.0 / 255.0; 3], 0.02);
     }
 }
 
@@ -207,9 +217,22 @@ fn separations_go_through_their_alternate_space() {
     let rgb = ColorSpace::device_rgb();
     assert_close(&convert(&spot("All"), &rgb, &[0.25]), &[0.75; 3], 1e-6);
     assert_close(&convert(&spot("None"), &rgb, &[1.0]), &[1.0; 3], 1e-3);
-    // Back into the ink.
+    // Back into the ink: coated black ink needs ~73.5% K for 0.4 sRGB gray, and round-trips.
     let tint = convert(&ColorSpace::device_gray(), &spot("Dark"), &[0.4]);
-    assert_close(&tint, &[0.6], 0.01);
+    assert_close(&tint, &[0.735], 0.01);
+    assert_close(
+        &convert(&spot("Dark"), &ColorSpace::device_gray(), &tint),
+        &[0.4],
+        0.01,
+    );
+    // Opt-in pure-black CMYK maps 0.4 sRGB gray directly to 0.6 black ink.
+    let pure_spot = ColorSpace::separation(
+        vec!["Dark".to_owned()],
+        ColorSpace::device_cmyk_pure_black(),
+        Arc::new(Darken),
+    );
+    let pure_tint = convert(&ColorSpace::device_gray(), &pure_spot, &[0.4]);
+    assert_close(&pure_tint, &[0.6], 0.01);
 }
 
 #[test]

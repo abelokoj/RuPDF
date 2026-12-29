@@ -10,13 +10,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rupdf::codec::encode_flate;
 use rupdf::{Document, RenderConfig};
 use rupdf_color::ColorSpace;
 use rupdf_core::{CancelToken, Matrix};
 use rupdf_display::{PageParts, Usage};
-use rupdf_pdf::syntax::write::{WriteOptions, write as write_pdf};
-use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, Object, Stream};
 use rupdf_render::{AlphaChannel, Background, Depth, Pixmap, Samples};
 
 use crate::error::ViewerError;
@@ -565,68 +562,114 @@ fn pwg_packbits_encode_rgb24(width: usize, height: usize, pixels_rgba8: &[u8], o
     flush_pwg_packbits_row(&prev_row, repeat_count, out);
 }
 
-/// Encodes rasterized pages into a self-contained PDF suitable for OS shell print verbs that do
-/// not register a `.pwg` file association (such as Windows `Start-Process -Verb Print`).
-fn encode_raster_pdf(pages: &[PrintPageRaster]) -> Result<Vec<u8>, ViewerError> {
-    let mut edit = Edit::new(&PdfFile::empty());
+/// Encodes rasterized pages into a self-contained multi-page baseline `RGB24` `TIFF` suitable for
+/// direct per-job printing through `.NET` `System.Drawing.Printing.PrintDocument` on `Windows`.
+fn encode_raster_tiff(pages: &[PrintPageRaster]) -> Result<Vec<u8>, ViewerError> {
+    if pages.is_empty() {
+        return Err(ViewerError::InvalidState(
+            "cannot encode empty Windows print job".to_owned(),
+        ));
+    }
+
+    const NUM_TAGS: u16 = 13;
+    const IFD_BYTES: usize = 2 + (NUM_TAGS as usize) * 12 + 4;
+    const AUX_BYTES: usize = 6 + 8 + 8; // BitsPerSample (3 x u16) + XResolution + YResolution
+
+    let mut out = Vec::with_capacity(8 + pages.len() * (IFD_BYTES + AUX_BYTES + 1024));
+    // Little-endian TIFF 6.0 header (`II`, magic 42, first IFD offset patched below).
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42_u16.to_le_bytes());
+    let mut prev_ifd_ptr_pos = out.len();
+    out.extend_from_slice(&0_u32.to_le_bytes());
+
+    let total_pages_u16 = u16::try_from(pages.len()).unwrap_or(u16::MAX);
+
+    let push_tag = |buf: &mut Vec<u8>, tag: u16, field_type: u16, count: u32, value_or_off: u32| {
+        buf.extend_from_slice(&tag.to_le_bytes());
+        buf.extend_from_slice(&field_type.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&value_or_off.to_le_bytes());
+    };
+
     for (idx, page) in pages.iter().enumerate() {
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        let ifd_offset = u32::try_from(out.len())
+            .map_err(|_| ViewerError::Platform("Windows print TIFF exceeded 4 GiB".to_owned()))?;
+        out[prev_ifd_ptr_pos..prev_ifd_ptr_pos + 4].copy_from_slice(&ifd_offset.to_le_bytes());
+
         let width = page.width.max(1);
         let height = page.height.max(1);
-        let dpi = f64::from(page.dpi.clamp(72.0, 2400.0));
-        let w_pt = ((f64::from(width) * 72.0) / dpi).round().max(1.0) as i64;
-        let h_pt = ((f64::from(height) * 72.0) / dpi).round().max(1.0) as i64;
+        let rgb_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| ViewerError::Platform("print page dimensions overflowed".to_owned()))?;
+        let rgb_len_u32 = u32::try_from(rgb_len)
+            .map_err(|_| ViewerError::Platform("print page raster exceeded 4 GiB".to_owned()))?;
 
-        let expected_rgb = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(3);
-        let mut rgb = Vec::with_capacity(expected_rgb);
+        let aux_base = ifd_offset
+            .checked_add(IFD_BYTES as u32)
+            .ok_or_else(|| ViewerError::Platform("Windows print TIFF exceeded 4 GiB".to_owned()))?;
+        let bps_offset = aux_base;
+        let xres_offset = aux_base + 6;
+        let yres_offset = aux_base + 14;
+        let pixel_offset = aux_base
+            .checked_add(AUX_BYTES as u32)
+            .ok_or_else(|| ViewerError::Platform("Windows print TIFF exceeded 4 GiB".to_owned()))?;
+        let _end_check = pixel_offset
+            .checked_add(rgb_len_u32)
+            .ok_or_else(|| ViewerError::Platform("Windows print TIFF exceeded 4 GiB".to_owned()))?;
+
+        let page_num_u16 = u16::try_from(idx).unwrap_or(u16::MAX);
+        let page_num_packed = u32::from(page_num_u16) | (u32::from(total_pages_u16) << 16);
+
+        out.extend_from_slice(&NUM_TAGS.to_le_bytes());
+        push_tag(&mut out, 256, 4, 1, width); // ImageWidth
+        push_tag(&mut out, 257, 4, 1, height); // ImageLength
+        push_tag(&mut out, 258, 3, 3, bps_offset); // BitsPerSample = [8, 8, 8]
+        push_tag(&mut out, 259, 3, 1, 1); // Compression = Uncompressed
+        push_tag(&mut out, 262, 3, 1, 2); // PhotometricInterpretation = RGB
+        push_tag(&mut out, 273, 4, 1, pixel_offset); // StripOffsets
+        push_tag(&mut out, 277, 3, 1, 3); // SamplesPerPixel = 3
+        push_tag(&mut out, 278, 4, 1, height); // RowsPerStrip
+        push_tag(&mut out, 279, 4, 1, rgb_len_u32); // StripByteCounts
+        push_tag(&mut out, 282, 5, 1, xres_offset); // XResolution
+        push_tag(&mut out, 283, 5, 1, yres_offset); // YResolution
+        push_tag(&mut out, 296, 3, 1, 2); // ResolutionUnit = Inch
+        push_tag(&mut out, 297, 3, 2, page_num_packed); // PageNumber
+
+        prev_ifd_ptr_pos = out.len();
+        out.extend_from_slice(&0_u32.to_le_bytes()); // Next IFD offset (patched on next page)
+
+        // Auxiliary tag values: BitsPerSample, XResolution, YResolution.
+        for bits in [8_u16, 8, 8] {
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        let dpi_milli = (f64::from(page.dpi.clamp(72.0, 2400.0)) * 1000.0).round() as u32;
+        for _ in 0..2 {
+            out.extend_from_slice(&dpi_milli.to_le_bytes());
+            out.extend_from_slice(&1000_u32.to_le_bytes());
+        }
+
+        // Unpacked RGB24 pixels.
+        let start = out.len();
+        out.reserve(rgb_len);
         for px in page.pixels_rgba8.as_chunks::<4>().0 {
-            rgb.push(px[0]);
-            rgb.push(px[1]);
-            rgb.push(px[2]);
+            if out.len() - start >= rgb_len {
+                break;
+            }
+            out.push(px[0]);
+            out.push(px[1]);
+            out.push(px[2]);
         }
-        if rgb.len() < expected_rgb {
-            rgb.resize(expected_rgb, 255);
-        } else {
-            rgb.truncate(expected_rgb);
+        let written = out.len() - start;
+        if written < rgb_len {
+            out.resize(start + rgb_len, 255);
         }
-        let compressed = encode_flate(&rgb, 6);
-
-        let mut img_dict = Dict::new();
-        img_dict.set("Type", Object::name("XObject"));
-        img_dict.set("Subtype", Object::name("Image"));
-        img_dict.set("Width", Object::Int(i64::from(width)));
-        img_dict.set("Height", Object::Int(i64::from(height)));
-        img_dict.set("ColorSpace", Object::name("DeviceRGB"));
-        img_dict.set("BitsPerComponent", Object::Int(8));
-        img_dict.set("Filter", Object::name("FlateDecode"));
-        let img_ref = edit.add(Stream::new(img_dict, compressed));
-
-        let content_ops = format!("q {w_pt} 0 0 {h_pt} 0 0 cm /Im0 Do Q").into_bytes();
-        let content_ref = edit.add(Stream::new(Dict::new(), content_ops));
-
-        let mut xobjects = Dict::new();
-        xobjects.set("Im0", img_ref);
-        let mut resources = Dict::new();
-        resources.set("XObject", xobjects);
-
-        let mut page_dict = Dict::new();
-        page_dict.set(
-            "MediaBox",
-            vec![
-                Object::Int(0),
-                Object::Int(0),
-                Object::Int(w_pt),
-                Object::Int(h_pt),
-            ],
-        );
-        page_dict.set("Resources", resources);
-        page_dict.set("Contents", content_ref);
-        edit.insert_page(idx, page_dict)
-            .map_err(|err| ViewerError::Platform(format!("failed to assemble print PDF: {err}")))?;
     }
-    write_pdf(&edit.commit(), &WriteOptions::default())
-        .map_err(|err| ViewerError::Platform(format!("failed to serialize print PDF: {err}")))
+
+    Ok(out)
 }
 
 fn default_private_spool_dir() -> PathBuf {
@@ -865,13 +908,14 @@ impl PrintSpooler for MemorySpooler {
 struct SpoolJobBuffer {
     config: PrintJobConfig,
     pwg_bytes: Vec<u8>,
-    pdf_pages: Vec<PrintPageRaster>,
+    win_pages: Vec<PrintPageRaster>,
 }
 
 type CompletedSpoolJob = (String, Vec<u8>, Option<PathBuf>);
 
-/// Non-blocking OS print spooler preparing PWG Raster (`RaS2`) spool files and dispatching them
-/// to the system print queue (`lp`/`lpr` on Unix, `Start-Process -Verb Print` on Windows).
+/// Non-blocking OS print spooler preparing PWG Raster (`RaS2`) or `Windows` multi-page `TIFF`
+/// spool files and dispatching them to the system print queue (`lp`/`lpr` on Unix, per-job `.NET`
+/// `System.Drawing.Printing.PrintDocument` on `Windows`).
 #[derive(Debug)]
 pub struct SystemCommandSpooler {
     next_id: AtomicU64,
@@ -919,8 +963,8 @@ impl SystemCommandSpooler {
 
     /// Creates a real OS print spooler that writes a unique spool file under a private
     /// per-user/per-process directory and submits it to the platform print queue (`lp`/`lpr` on
-    /// Unix, `powershell` `Start-Process -Verb Print` on Windows), removing the temporary file
-    /// immediately after synchronous submission.
+    /// Unix, per-job `.NET` `System.Drawing.Printing.PrintDocument` on `Windows`), removing the
+    /// temporary file immediately after synchronous submission.
     #[must_use]
     pub fn system_default() -> Self {
         Self {
@@ -1072,18 +1116,20 @@ impl SystemCommandSpooler {
 
     /// Builds sanitized Windows `PowerShell` print dispatch arguments and environment variables.
     ///
-    /// All user-supplied values (spool path, printer name, job name, duplex, orientation, copies,
-    /// scaling, and page range) are passed strictly via `RUPDF_PRINT_*` environment variables so
-    /// no shell interpolation or command injection is possible.
+    /// Uses a per-job `.NET` `System.Drawing.Printing.PrintDocument` / `PrinterSettings` script so
+    /// printer selection, copies, collation, duplex (`Simplex`/`Vertical`/`Horizontal`), color,
+    /// orientation, and scaling apply strictly to this print job without mutating OS printer
+    /// defaults. All user-supplied values are passed strictly via `RUPDF_PRINT_*` environment
+    /// variables so no shell interpolation or command injection is possible.
     #[must_use]
     pub fn build_windows_print_command(
         config: &PrintJobConfig,
         spool_path: &Path,
     ) -> (Vec<String>, Vec<(String, String)>) {
         let duplex_mode = match config.duplex {
-            PrintDuplex::Simplex => "OneSided",
-            PrintDuplex::LongEdge => "TwoSidedLongEdge",
-            PrintDuplex::ShortEdge => "TwoSidedShortEdge",
+            PrintDuplex::Simplex => "Simplex",
+            PrintDuplex::LongEdge => "Vertical",
+            PrintDuplex::ShortEdge => "Horizontal",
         };
         let orientation = match config.orientation {
             PrintOrientation::Auto => "Auto",
@@ -1095,6 +1141,7 @@ impl SystemCommandSpooler {
             PrintScalingMode::Fit | PrintScalingMode::ShrinkToFit
         );
         let color_bool = config.color_mode == PrintColorMode::Color;
+        let collate_bool = config.collation == CollationMode::Collated;
 
         let mut env_vars = vec![
             (
@@ -1104,7 +1151,11 @@ impl SystemCommandSpooler {
             ("RUPDF_PRINT_JOB_NAME".to_owned(), config.job_name.clone()),
             (
                 "RUPDF_PRINT_COPIES".to_owned(),
-                config.copies.max(1).to_string(),
+                config.copies.clamp(1, i16::MAX as u16).to_string(),
+            ),
+            (
+                "RUPDF_PRINT_COLLATE".to_owned(),
+                if collate_bool { "true" } else { "false" }.to_owned(),
             ),
             ("RUPDF_PRINT_DUPLEX".to_owned(), duplex_mode.to_owned()),
             ("RUPDF_PRINT_ORIENTATION".to_owned(), orientation.to_owned()),
@@ -1120,21 +1171,73 @@ impl SystemCommandSpooler {
         if let Some(pages) = PrintOptions::format_page_range(&config.page_range) {
             env_vars.push(("RUPDF_PRINT_PAGES".to_owned(), pages));
         }
-
-        let script = if let Some(printer) = &config.printer_name
+        if let Some(printer) = &config.printer_name
             && !printer.trim().is_empty()
         {
             env_vars.push(("RUPDF_PRINT_PRINTER".to_owned(), printer.trim().to_owned()));
-            "try { Set-PrintConfiguration -PrinterName $env:RUPDF_PRINT_PRINTER \
-             -DuplexingMode $env:RUPDF_PRINT_DUPLEX \
-             -Color ([System.Convert]::ToBoolean($env:RUPDF_PRINT_COLOR)) \
-             -ErrorAction SilentlyContinue } catch {}; \
-             Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb PrintTo \
-             -ArgumentList $env:RUPDF_PRINT_PRINTER -Wait"
-                .to_owned()
-        } else {
-            "Start-Process -FilePath $env:RUPDF_PRINT_FILE -Verb Print -Wait".to_owned()
-        };
+        }
+
+        let script = "\
+Add-Type -AssemblyName System.Drawing; \
+$img = [System.Drawing.Image]::FromFile($env:RUPDF_PRINT_FILE); \
+$doc = New-Object System.Drawing.Printing.PrintDocument; \
+try { \
+$doc.DocumentName = $env:RUPDF_PRINT_JOB_NAME; \
+$doc.PrintController = New-Object System.Drawing.Printing.StandardPrintController; \
+if (-not [string]::IsNullOrWhiteSpace($env:RUPDF_PRINT_PRINTER)) { \
+$doc.PrinterSettings.PrinterName = $env:RUPDF_PRINT_PRINTER \
+}; \
+$doc.PrinterSettings.Copies = [int16][int]$env:RUPDF_PRINT_COPIES; \
+$doc.PrinterSettings.Collate = [System.Convert]::ToBoolean($env:RUPDF_PRINT_COLLATE); \
+if ($doc.PrinterSettings.CanDuplex) { \
+$doc.PrinterSettings.Duplex = [System.Drawing.Printing.Duplex]::$env:RUPDF_PRINT_DUPLEX \
+}; \
+$doc.DefaultPageSettings.Color = [System.Convert]::ToBoolean($env:RUPDF_PRINT_COLOR); \
+if ($env:RUPDF_PRINT_ORIENTATION -eq 'Landscape') { \
+$doc.DefaultPageSettings.Landscape = $true \
+} elseif ($env:RUPDF_PRINT_ORIENTATION -eq 'Portrait') { \
+$doc.DefaultPageSettings.Landscape = $false \
+}; \
+$dim = [System.Drawing.Imaging.FrameDimension]::Page; \
+$total = $img.GetFrameCount($dim); \
+$state = @{ Index = 0 }; \
+$doc.add_BeginPrint({ $state.Index = 0 }); \
+$doc.add_QueryPageSettings({ \
+param($sender, $qe); \
+if ($env:RUPDF_PRINT_ORIENTATION -eq 'Auto') { \
+$img.SelectActiveFrame($dim, $state.Index); \
+$qe.PageSettings.Landscape = ($img.Width -gt $img.Height) \
+} \
+}); \
+$doc.add_PrintPage({ \
+param($sender, $pe); \
+$img.SelectActiveFrame($dim, $state.Index); \
+$bounds = $pe.PageBounds; \
+if ($env:RUPDF_PRINT_FIT -eq '1') { \
+$sx = $bounds.Width / [double][Math]::Max(1, $img.Width); \
+$sy = $bounds.Height / [double][Math]::Max(1, $img.Height); \
+$s = [Math]::Min($sx, $sy); \
+$dw = [int][Math]::Round($img.Width * $s); \
+$dh = [int][Math]::Round($img.Height * $s); \
+$dx = $bounds.Left + [int][Math]::Floor(($bounds.Width - $dw) / 2); \
+$dy = $bounds.Top + [int][Math]::Floor(($bounds.Height - $dh) / 2); \
+$pe.Graphics.DrawImage($img, $dx, $dy, $dw, $dh) \
+} else { \
+$rx = if ($img.HorizontalResolution -gt 0) { $img.HorizontalResolution } else { 96.0 }; \
+$ry = if ($img.VerticalResolution -gt 0) { $img.VerticalResolution } else { 96.0 }; \
+$dw = [int][Math]::Round(($img.Width / $rx) * 100.0); \
+$dh = [int][Math]::Round(($img.Height / $ry) * 100.0); \
+$pe.Graphics.DrawImage($img, $bounds.Left, $bounds.Top, $dw, $dh) \
+}; \
+$state.Index++; \
+$pe.HasMorePages = ($state.Index -lt $total) \
+}); \
+$doc.Print() \
+} finally { \
+$doc.Dispose(); \
+$img.Dispose() \
+}"
+        .to_owned();
 
         let args = vec![
             "-NoProfile".to_owned(),
@@ -1189,7 +1292,7 @@ fn push_cups_job_options(
 }
 
 impl SystemCommandSpooler {
-    fn uses_windows_pdf_spool(&self) -> bool {
+    fn uses_windows_tiff_spool(&self) -> bool {
         cfg!(target_os = "windows") && self.dispatch_to_os && self.command_override.is_none()
     }
 }
@@ -1215,14 +1318,14 @@ impl PrintSpooler for SystemCommandSpooler {
             SpoolJobBuffer {
                 config: config.clone(),
                 pwg_bytes,
-                pdf_pages: Vec::new(),
+                win_pages: Vec::new(),
             },
         );
         Ok(id)
     }
 
     fn submit_page(&self, job_id: &str, page: &PrintPageRaster) -> Result<usize, ViewerError> {
-        let emit_pdf = self.uses_windows_pdf_spool();
+        let emit_tiff = self.uses_windows_tiff_spool();
         let mut guard = self
             .in_flight
             .lock()
@@ -1230,9 +1333,13 @@ impl PrintSpooler for SystemCommandSpooler {
         let job = guard
             .get_mut(job_id)
             .ok_or_else(|| ViewerError::InvalidState(format!("unknown print job `{job_id}`")))?;
-        if emit_pdf {
+        if emit_tiff {
+            // `PrintDocument` applies `PrinterSettings.Copies` and `Collate` natively per job, so
+            // only record the first copy's raster frames to avoid multiplying copies twice.
             let len = page.pixels_rgba8.len();
-            job.pdf_pages.push(page.clone());
+            if page.copy_index == 0 || job.win_pages.is_empty() {
+                job.win_pages.push(page.clone());
+            }
             return Ok(len);
         }
         let encoded = page.encode_pwg_page(job.config.duplex);
@@ -1242,7 +1349,7 @@ impl PrintSpooler for SystemCommandSpooler {
     }
 
     fn finish_job(&self, job_id: &str) -> Result<usize, ViewerError> {
-        let emit_pdf = self.uses_windows_pdf_spool();
+        let emit_tiff = self.uses_windows_tiff_spool();
         let job = {
             let mut guard = self.in_flight.lock().map_err(|_| {
                 ViewerError::InvalidState("system spooler lock poisoned".to_owned())
@@ -1251,12 +1358,12 @@ impl PrintSpooler for SystemCommandSpooler {
                 .remove(job_id)
                 .ok_or_else(|| ViewerError::InvalidState(format!("unknown print job `{job_id}`")))?
         };
-        let spool_bytes = if emit_pdf {
-            encode_raster_pdf(&job.pdf_pages)?
+        let spool_bytes = if emit_tiff {
+            encode_raster_tiff(&job.win_pages)?
         } else {
             job.pwg_bytes
         };
-        let ext = if emit_pdf { "pdf" } else { "pwg" };
+        let ext = if emit_tiff { "tif" } else { "pwg" };
         let total = spool_bytes.len();
         let written_path = if let Some(dir) = &self.spool_dir {
             prepare_private_spool_dir(dir, self.dispatch_to_os)?;
@@ -1821,8 +1928,37 @@ mod tests {
             .collect();
         assert_eq!(decoded, expected);
 
-        let pdf_bytes = encode_raster_pdf(&[page]).expect("encode raster pdf");
-        assert!(pdf_bytes.starts_with(b"%PDF-"));
+        let second_page = PrintPageRaster {
+            page_index: 1,
+            ..page.clone()
+        };
+        let tiff_bytes = encode_raster_tiff(&[page, second_page]).expect("encode raster tiff");
+        assert_eq!(&tiff_bytes[0..2], b"II");
+        assert_eq!(u16::from_le_bytes([tiff_bytes[2], tiff_bytes[3]]), 42);
+        let first_ifd =
+            u32::from_le_bytes(tiff_bytes[4..8].try_into().expect("first ifd")) as usize;
+        let first_count =
+            u16::from_le_bytes([tiff_bytes[first_ifd], tiff_bytes[first_ifd + 1]]) as usize;
+        assert_eq!(first_count, 13);
+        let next_off_pos = first_ifd + 2 + first_count * 12;
+        let second_ifd = u32::from_le_bytes(
+            tiff_bytes[next_off_pos..next_off_pos + 4]
+                .try_into()
+                .expect("second ifd"),
+        ) as usize;
+        assert!(second_ifd > next_off_pos);
+        let second_count =
+            u16::from_le_bytes([tiff_bytes[second_ifd], tiff_bytes[second_ifd + 1]]) as usize;
+        assert_eq!(second_count, 13);
+        let end_off_pos = second_ifd + 2 + second_count * 12;
+        assert_eq!(
+            u32::from_le_bytes(
+                tiff_bytes[end_off_pos..end_off_pos + 4]
+                    .try_into()
+                    .expect("terminal ifd")
+            ),
+            0
+        );
 
         let mut cfg = PrintJobConfig::new("Multi Copy");
         cfg.copies = 3;
@@ -1905,36 +2041,91 @@ mod tests {
         assert!(direct_lp.contains(&"fit-to-page".to_owned()));
 
         let (win_args, win_env) =
-            SystemCommandSpooler::build_windows_print_command(&cfg, Path::new(r"C:\tmp\job.pdf"));
-        assert!(win_args.iter().any(|a| a.contains("-Verb PrintTo")));
+            SystemCommandSpooler::build_windows_print_command(&cfg, Path::new(r"C:\tmp\job.tif"));
+        // S-15: must never mutate persistent OS printer defaults via `Set-PrintConfiguration` or
+        // shell verbs; uses per-job `.NET` `System.Drawing.Printing.PrintDocument` instead.
         assert!(
-            win_args
+            !win_args
                 .iter()
                 .any(|a| a.contains("Set-PrintConfiguration"))
         );
+        assert!(!win_args.iter().any(|a| a.contains("Start-Process")));
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("System.Drawing.Printing.PrintDocument"))
+        );
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("PrinterSettings.PrinterName"))
+        );
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("PrinterSettings.Copies"))
+        );
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("PrinterSettings.Duplex"))
+        );
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("DefaultPageSettings.Color"))
+        );
+        assert!(
+            win_args
+                .iter()
+                .any(|a| a.contains("DefaultPageSettings.Landscape"))
+        );
+        assert!(win_args.iter().any(|a| a.contains("add_BeginPrint")));
         // Never interpolate user-controlled strings directly into PowerShell script text.
         assert!(!win_args.iter().any(|a| a.contains("StudioLaser")));
         assert!(win_env.contains(&("RUPDF_PRINT_PRINTER".to_owned(), "StudioLaser".to_owned())));
         assert!(win_env.contains(&("RUPDF_PRINT_COPIES".to_owned(), "3".to_owned())));
-        assert!(win_env.contains(&(
-            "RUPDF_PRINT_DUPLEX".to_owned(),
-            "TwoSidedLongEdge".to_owned()
-        )));
+        assert!(win_env.contains(&("RUPDF_PRINT_COLLATE".to_owned(), "true".to_owned())));
+        assert!(win_env.contains(&("RUPDF_PRINT_DUPLEX".to_owned(), "Vertical".to_owned())));
         assert!(win_env.contains(&("RUPDF_PRINT_ORIENTATION".to_owned(), "Landscape".to_owned())));
         assert!(win_env.contains(&("RUPDF_PRINT_FIT".to_owned(), "1".to_owned())));
+        assert!(win_env.contains(&("RUPDF_PRINT_COLOR".to_owned(), "false".to_owned())));
         assert!(win_env.contains(&("RUPDF_PRINT_PAGES".to_owned(), "1-2,4".to_owned())));
 
-        // Actual-size mode emits `print-scaling=none` and `RUPDF_PRINT_FIT=0`.
+        // Default system printer uses the exact same per-job PrintDocument path without PrinterName.
+        let mut default_cfg = cfg.clone();
+        default_cfg.printer_name = None;
+        default_cfg.duplex = PrintDuplex::ShortEdge;
+        default_cfg.color_mode = PrintColorMode::Color;
+        let (default_args, default_env) = SystemCommandSpooler::build_windows_print_command(
+            &default_cfg,
+            Path::new(r"C:\tmp\default.tif"),
+        );
+        assert_eq!(default_args, win_args);
+        assert!(!default_env.iter().any(|(k, _)| k == "RUPDF_PRINT_PRINTER"));
+        assert!(default_env.contains(&("RUPDF_PRINT_DUPLEX".to_owned(), "Horizontal".to_owned())));
+        assert!(default_env.contains(&("RUPDF_PRINT_COLOR".to_owned(), "true".to_owned())));
+
+        // Actual-size mode emits `print-scaling=none`, `RUPDF_PRINT_FIT=0`, and `Simplex`.
         let mut actual_opts = opts.clone();
         actual_opts.fit_to_page = false;
         actual_opts.orientation = PrintOrientation::Portrait;
+        actual_opts.duplex = PrintDuplex::Simplex;
         let actual_cfg = actual_opts.to_job_config("Actual", 5).expect("actual cfg");
         let actual_cups = SystemCommandSpooler::build_cups_args(&actual_cfg, Path::new("a.pwg"));
         assert!(actual_cups.contains(&"print-scaling=none".to_owned()));
         assert!(actual_cups.contains(&"orientation-requested=3".to_owned()));
         let (_, actual_env) =
-            SystemCommandSpooler::build_windows_print_command(&actual_cfg, Path::new("a.pdf"));
+            SystemCommandSpooler::build_windows_print_command(&actual_cfg, Path::new("a.tif"));
         assert!(actual_env.contains(&("RUPDF_PRINT_FIT".to_owned(), "0".to_owned())));
+        assert!(actual_env.contains(&("RUPDF_PRINT_DUPLEX".to_owned(), "Simplex".to_owned())));
+
+        // Copies above i16::MAX clamp safely to 32767 so PowerShell `[int16]` never overflows.
+        let mut huge_copies = actual_cfg.clone();
+        huge_copies.copies = u16::MAX;
+        let (_, huge_env) =
+            SystemCommandSpooler::build_windows_print_command(&huge_copies, Path::new("a.tif"));
+        assert!(huge_env.contains(&("RUPDF_PRINT_COPIES".to_owned(), "32767".to_owned())));
 
         // Invalid options are rejected cleanly.
         let mut bad_copies = PrintOptions::new();

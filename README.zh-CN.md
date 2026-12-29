@@ -12,19 +12,19 @@
 
 一款独立实现、100% 内存安全（`#![forbid(unsafe_code)]`）的多格式文档引擎，采用纯 Rust 从零构建，零 C/C++ 引擎依赖。它覆盖 PDF、Office、电子书、EPS、SVG、OCR、条码、内容脱敏、数字签名与 RAG，提供模块化的 `rupdf` 与 `ruoffice` Crate。工作区包含 43 条子命令的 CLI、原生 GPU 桌面阅读器、浏览器 WebViewer、沙箱化 MCP 服务器以及六大原生语言绑定。
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.1"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.2-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.2"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
 <a href="docs/getting-started/supported-formats.md"><img src="https://img.shields.io/badge/Formats-29%2B_In_%2F_35%2B_Out-0F766E?style=flat-square" alt="29+ Input and 35+ Output Formats"></a>
 <a href="#build-it-yourself"><img src="https://img.shields.io/badge/Rust-1.93%2B_(2024)-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.93+ (Edition 2024)"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Docs-rupdf.readthedocs.io-DC2626?style=flat-square&logo=readthedocs&logoColor=white" alt="Read the Docs"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="在线文档"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="License AGPL-3.0-or-later"></a>
 
 <a href="#why-it-exists">缘起</a> · <a href="#overview">概览</a> · <a href="#independent-benchmarks">基准测试</a> · <a href="#download">下载安装</a> · <a href="#the-tour">功能导览</a> · <a href="#security-and-safety">安全性</a> · <a href="#cli-and-sdks">CLI 与 SDK</a> · <a href="#faq">常见问题</a> · <a href="#build-it-yourself">自行构建</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.1-168349?style=for-the-badge&logo=github&logoColor=white" alt="下载 v0.1.0-beta.1"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Docs-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="阅读文档"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.2-168349?style=for-the-badge&logo=github&logoColor=white" alt="下载 v0.1.0-beta.2"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="阅读文档"></a>
 
 </div>
 
@@ -38,7 +38,7 @@
 
 **RuPDF** 选择了一条从零构建的道路。每一个解析器、图像编解码器、ICC 色彩管线、OpenType 排版引擎、软件光栅化器、Office/电子书重排布局引擎、条码编解码器、OCR 运行时与密码学签名模块，都统一位于同一个启用 `#![forbid(unsafe_code)]` 的纯 Rust 工作区中。引擎零 C/C++ 依赖，并提供 `Send + Sync` 的不可变文档快照。同一套引擎同时驱动 43 条子命令的多合一 CLI、原生 GPU 桌面阅读器、浏览器 WebViewer、沙箱化 MCP 服务器、模块化 Rust Crate（`rupdf` 与 `ruoffice`）以及六大原生语言绑定。
 
-> **Beta 状态（`v0.1.0-beta.1`）：** RuPDF 的渲染器、损坏文件恢复能力、内容脱敏引擎与签名验证器已与 MuPDF、PDFium、Poppler、Xpdf、hayro、Ghostscript、pdf.js、PDFBox、PyMuPDF、qpdf 及 pyHanko 完成了独立基准对比。公共 API 与 PDF/A 合规检查仍在持续完善中。对于具有法律效力的 PDF/A 归档认证，请同时运行外部 [`veraPDF`](https://verapdf.org/) 进行校验。
+> **Beta 状态（`v0.1.0-beta.2`）：** RuPDF 的渲染器、损坏文件恢复能力、内容脱敏引擎与签名验证器于 2026 年 12 月 28–29 日与 MuPDF、PDFium、Poppler、Xpdf、hayro、Ghostscript、pdf.js、PDFBox、PyMuPDF、qpdf 及 pyHanko 完成了独立审计对比。公共 API 与 PDF/A 合规检查仍在持续完善中，crates.io、PyPI（`pyrupdf`）、npm 与 NuGet 包尚未正式发布。对于具有法律效力的 PDF/A 归档认证，请同时运行外部 [`veraPDF`](https://verapdf.org/) 进行校验。
 
 ---
 
@@ -50,8 +50,8 @@ RuPDF 将固定版式文档、流式电子书、现代与旧版 Office 套件、
 
 <table>
 <tr>
-<td width="33%" valign="top"><h3>⚡ C/C++ 级安全性能</h3><p>在 572 份未见过 PDF 上的独立视觉异常率仅 <b>0.21%</b>，与 PDFium 和 hayro 持平，且 3,000 份损坏文件 <b>0 崩溃</b>。1,200 页长书渲染排名<b>第一</b>（<code>21.2 s</code>，已剔除启动耗时），8 线程下比 MuPDF CLI <b>快 2.55&times;</b>。</p></td>
-<td width="33%" valign="top"><h3>🔐 安全与真正的内容脱敏</h3><p>全工作区强制 <code>#![forbid(unsafe_code)]</code> 与零 C/C++ 引擎策略，严格的 <code>Limits</code>/<code>--timeout</code> 资源上限，成功清除 <b>36/39</b> 处隐藏敏感信息（支持 <code>--scrub-attachments</code>），并拦截 <b>16/16</b> 项签名篡改攻击。</p></td>
+<td width="33%" valign="top"><h3>⚡ C/C++ 级安全性能</h3><p>在 572 份 PDF 上的独立视觉异常率仅 <b>0.21%</b>，与 PDFium 和 hayro 持平，且 5,000 份损坏文件 <b>0 崩溃</b>。1,200 页长书渲染与 MuPDF 和 PDFium 持平（<code>27.7 s</code>，仅计算正文耗时），8 线程下比 MuPDF CLI <b>快 ~2.5&times;</b>。</p></td>
+<td width="33%" valign="top"><h3>🔐 安全与真正的内容脱敏</h3><p>全工作区强制 <code>#![forbid(unsafe_code)]</code> 与零 C/C++ 引擎策略，提供解释期 <code>Limits</code>/<code>--timeout</code> 资源上限，默认模式清除 <b>36/39</b> 处隐藏位置（<code>beta.2</code> 新增 <code>/AF</code> 清理与保存后扫描），并拦截 <b>16/16</b> 项签名篡改攻击。</p></td>
 <td width="33%" valign="top"><h3>🖥️ 一套引擎，全平台覆盖</h3><p>支持 <b>29+</b> 种输入格式转 <b>35+</b> 种输出格式（PDF、Office、EPS、电子书、OCR、21 种条码），提供模块化 <code>rupdf</code> 与轻量 <code>ruoffice</code> Crate、43 条子命令 CLI、GPU 桌面阅读器、浏览器 WebViewer、MCP 服务器及 6 套原生 SDK。</p></td>
 </tr>
 </table>
@@ -65,7 +65,7 @@ RuPDF 将固定版式文档、流式电子书、现代与旧版 Office 套件、
 | ✍️ **编辑、签名与脱敏** | 不可变快照 `Edit`/`History`、AcroForm 表单与 XFDF/FDF/`multifill` 批量填充、可移除印章与 Bates 编号、PAdES（`B-B`/`B-T`/`B-LT`/`B-LTA`）与 Ed25519 签名、Factur-X/ZUGFeRD 电子发票，以及支持 `--scrub-attachments` 的真正内容流脱敏。 |
 | 🔍 **文本、表格与 RAG** | 支持阅读顺序与内容流顺序（`--order stream`）文本提取、5 策略评分表格识别、保留标题层级的 RAG 分块（`rupdf chunks`，含 `tsv`、`hocr`、`alto`、`exact-html`）、三元组索引与 OCR 容错模糊搜索，以及 MathML/图表/键值对提取（`rupdf intel`）。 |
 | 🏷️ **OCR 与 21 种条码** | 纯 Rust 离线神经（`ocrs`/`rten` 与 Safetensors）选择性 OCR，生成可搜索的 `ocr.pdf` 图层。纯 Rust 实现全部 21 种 ISO/IEC 与 SMPTE 一维/二维条码编解码，内置倾斜校正与去噪回退机制。 |
-| 🧩 **模块化 Crate 与 SDK** | `rupdf` 提供 7 个可叠加 Cargo 特性 + 轻量级 `ruoffice` Office Crate、43 条子命令多合一 CLI、11 工具沙箱化 MCP 服务器（`rupdf-mcp`），以及 C11、C++20、.NET 8、Python（`abi3-py39`）、Java、Android 4-ABI AAR、Apple iOS/macOS XCFramework 与 `@rupdf/wasm`。 |
+| 🧩 **模块化 Crate 与 SDK** | `rupdf` 提供 7 个可叠加 Cargo 特性 + 轻量级 `ruoffice` Office Crate、43 条子命令多合一 CLI、11 工具沙箱化 MCP 服务器（`rupdf-mcp`），以及 C11、C++20、.NET 8、Python（`pyrupdf` `abi3-py39`）、Java、Android 4-ABI AAR、Apple iOS/macOS XCFramework 与 `@rupdf/wasm`。 |
 
 ---
 
@@ -73,18 +73,20 @@ RuPDF 将固定版式文档、流式电子书、现代与旧版 Office 套件、
 
 ## 📊 独立基准测试
 
-所有基准测试均运行在 RuPDF 开发过程中从未接触过的**未见真实世界 PDF** 上（2026 年 12 月 28 日，AMD Ryzen 7 6800H，Ubuntu 26.04/WSL，150 DPI 未压缩输出）。**单次进程启动耗时已剔除**，以便公平对比稳态库吞吐量。完整方法论、置信区间、局限说明及 CI 回归套件请参阅[基准测试与验证](docs/benchmarks/index.md)。
+独立审计于 2026 年 12 月 29 日评测了 `v0.1.0-beta.1` 发布二进制文件（AMD Ryzen 7 6800H，Ubuntu 26.04/WSL，150 DPI 未压缩输出，3 次运行中位数，长篇书籍为 2 次运行）。下表同时列出**仅计算正文**（剔除启动耗时）与**每文件单独启动**两类耗时。这些样本在 12 月 28 日首次测试时未曾接触过，随后的审计发现指导了 `v0.1.0-beta.2` 的多项修复，后续版本将在留出的全新语料集上进行评测。置信区间、局限说明及 CI 门禁详见[基准测试与验证](docs/benchmarks/index.md)。
 
-| 基准项目 | RuPDF `0.1.0` | MuPDF `1.28.7` | PDFium `162.0` | 其他引擎 |
+| 基准项目 | RuPDF `beta` | MuPDF `1.28.7` | PDFium `162.0` | 其他引擎 |
 |---|---|---|---|---|
-| **视觉准确度**（572 份未见 GovDocs1 + SafeDocs PDF，共 1,031 页，独立异常率，越低越好） | **`0.21%`**（2 页，与 MuPDF 一致率 **98.9%**） | `0.42%`（4 页） | `0.21%`（2 页） | Xpdf `0.00%`、hayro `0.21%`、Poppler `1.55%`（15 页） |
-| **长篇书籍**（12 本 &times; 100 页 = 1,200 页，已剔除启动耗时） | **`21.2 s`（第一）** | `21.5 s` | `23.8 s` | hayro `33.7 s`、Poppler `44.3 s`、Xpdf `51.1 s` |
-| **混合文档**（40 份 &le;8 页文档，已剔除启动耗时） | `12.4 s`（MuPDF 的 `1.11x`，PDFium 的 `1.09x`） | `11.6 s` | **`10.2 s`** | hayro `13.5 s`、Xpdf `19.8 s`、Poppler `21.3 s`。比 Ghostscript/pdf.js/PDFBox 快 3&ndash;7&times; |
-| **多线程渲染**（8 线程，300 页，含启动耗时） | **`3.1 s`**（比 MuPDF CLI **快 2.55&times;**） | `7.9 s` | 单线程 | RuPDF 单线程 `9.3 s` 对比 MuPDF 单线程 `11.8 s` |
-| **损坏 PDF**（3,000 份随机损坏文件） | **`0` 崩溃 / `0` 卡死**（打开 `2,585` 份，安全拒绝 `415` 份） | `0` 崩溃（打开 `1,748` 份） | `0` 崩溃（打开 `1,746` 份） | Poppler `1` 次崩溃，hayro `612` 次崩溃 |
-| **恶意 DoS 峰值渲染内存**（16 份对抗样本） | **`532 MB`** | — | `5.1 GB` | 40 份常规文档典型内存：RuPDF `32 MB` 对比 PDFBox `247 MB`、pdf.js `514 MB` |
-| **内容脱敏彻底度**（39 处敏感信息藏匿位置） | 已清除 **`36 / 39`** | — | — | PyMuPDF 默认 `19 / 39`，额外清理 `25 / 39` |
-| **签名篡改检测**（16 项伪造/篡改攻击） | 全部拦截 **`16 / 16`** | — | — | 与 `pyHanko 0.38.2` 持平（`16/16`） |
+| **视觉准确度**（572 份 GovDocs1 + SafeDocs PDF，共 1,031 页，独立异常率，越低越好） | **`0.21%`**（2/952 页，与 MuPDF 一致率 **98.9%**） | `0.41%`（4/965 页） | `0.21%`（2/967 页） | Xpdf `0.00%`、hayro `0.21%`、Poppler `1.54%`（15/973 页） |
+| **长篇书籍**（12 本 &times; 100 页 = 1,200 页，仅计算正文） | `27.7 s`（持平） | `27.8 s` | `28.1 s` | hayro `39.8 s`、Poppler `50.3 s`、Xpdf `57.9 s` |
+| **混合文档（仅正文）**（40 份 &le;8 页文档，剔除启动耗时） | `11.7 s`（MuPDF 的 `1.13x`，PDFium 的 `1.04x`） | `11.0 s` | **`10.7 s`** | hayro `13.3 s`、Xpdf `17.7 s`、Poppler `19.8 s` |
+| **混合文档（每文件启动）**（40 份 &le;8 页文档，计入启动耗时） | `12.0 s`（MuPDF 的 `1.13x`，PDFium 的 `0.82x`） | **`11.2 s`** | `13.4 s` | hayro `13.4 s`、Xpdf `19.2 s`、Poppler `21.7 s` |
+| **启动耗时**（空白页 / 未嵌入字体扫描） | `5 ms` / `9 ms` | `5 ms` / `13 ms` | **`3 ms`** / `94 ms` | hayro `4 ms` / **`4 ms`**、Poppler `21 ms` / `48 ms`、Xpdf `37 ms` / `38 ms` |
+| **多线程渲染**（8 线程，300 页，3 次中位数，仅对比 CLI） | **`3.7 s`**（比 MuPDF CLI **快 ~2.5&times;**） | `9.0 s` | 单线程 | 单线程 `9.6 s` 对比 MuPDF CLI `13.0 s`（MuPDF 库调用方可自行按页并行） |
+| **损坏 PDF**（5,000 份随机损坏文件） | **`0` 崩溃 / `0` 卡死**（打开 `4,330` 份，安全拒绝 `670` 份） | `0` 崩溃（打开 `2,919` 份） | `0` 崩溃（打开 `2,892` 份，`1` 份 &gt;15 s） | Poppler `1` 次崩溃（`2` 份 &gt;15 s），hayro `986` 次崩溃。260 份仅 RuPDF 打开的文件中 37% 渲染为空白并输出警告 |
+| **恶意 DoS 峰值渲染内存**（16 份对抗样本） | **`532 MB`** | — | `5.1 GB` | 40 份常规文档典型内存：RuPDF `31 MB` 对比 MuPDF/PDFium `24 MB`、Xpdf `20 MB` |
+| **内容脱敏彻底度**（39 处藏匿位置，默认模式） | 已清除 **`36 / 39`** *（不含 `--scrub-attachments`）* | — | — | PyMuPDF 默认 `19 / 39`，额外清理 `25 / 39`。`beta.2` 修复 `/AF` 清理并新增保存后校验 |
+| **签名篡改检测**（16 项伪造/篡改攻击） | 全部拦截 **`16 / 16`** | — | — | 与 `pyHanko 0.38.2` 持平（`21/21` 有效 + 篡改） |
 
 ---
 
@@ -92,29 +94,31 @@ RuPDF 将固定版式文档、流式电子书、现代与旧版 Office 套件、
 
 ## 📥 下载与安装
 
-GitHub Actions 自动化构建（[`release.yml`](.github/workflows/release.yml)）在 **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1)** 上发布了 **`v0.1.0-beta.1`** 的 74 份已校验产物（73 个发布包 + `SHA256SUMS.txt`）：
+GitHub Actions 自动化构建（[`release.yml`](.github/workflows/release.yml)）在 **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2)** 发布 **`v0.1.0-beta.2`** 的已校验产物与 `SHA256SUMS.txt`，并通过纯净 Debian 12、Node 22、JVM 17 及 Python 消费端冒烟测试把关：
 
-| 平台 / 目标 | 发布包格式（`v0.1.0-beta.1`） | 说明 |
+| 平台 / 目标 | 发布包格式（`v0.1.0-beta.2`） | 说明 |
 |---|---|---|
-| **Windows**（`x64`、`x86`、`arm64`） | CLI `.msi` 与 `.zip`、独立 `RuPDF-Viewer-*.msi`/`.zip`、动态 `rupdf-c-sdk-*.zip` 与静态 `rupdf-c-static-*.zip` | 多合一 `rupdf.exe` + `rupdf-raster.cmd` 垫片 + `rupdf-mcp.exe`。附带 Winget（`packaging/winget/`）与 Scoop（`packaging/scoop/`）清单模板 |
+| **Windows**（`x64`、`x86`、`arm64`） | CLI `.msi` 与 `.zip`、独立 `RuPDF-Viewer-*.msi`/`.zip`、动态 `rupdf-c-sdk-*.zip` 与静态 `rupdf-c-static-*.zip` | 多合一 `rupdf.exe` + `rupdf-raster.cmd` 垫片 + `rupdf-mcp.exe`，内嵌 `VERSIONINFO` 与发布日期。附带 Winget 与 Scoop 清单模板 |
 | **macOS**（`arm64`、`x86_64`、`Universal2`） | CLI `.tar.gz`、`RuPDF-Viewer-*.dmg`、动态与静态 C/C++ SDK `.tar.gz` | 原生 Apple Silicon、Intel 及 Universal2 构建。`packaging/homebrew/` 提供 Homebrew formula 与 cask 模板 |
-| **Linux**（`x86_64`、`aarch64`、静态 `musl`、`i686`、`armv7`） | CLI 与独立 `rupdf-viewer` `.tar.gz`、`.deb`、`.rpm`、动态与静态 C/C++ SDK `.tar.gz` | 静态 musl 二进制零运行时依赖。`packaging/linux/` 提供 AppImage 与 Flatpak 模板 |
-| **Apple iOS &amp; macOS SDK** | `rupdf-v0.1.0-beta.1-apple-xcframework.zip` | SwiftPM 包（`Package.swift`，面向 iOS、Simulator 与 macOS 的 `RuPDF.xcframework`，`opt-level = "s"`）、Swift 封装及 SwiftUI 示例 |
-| **Android SDK**（API 24+） | `rupdf-v0.1.0-beta.1-android.aar` | 内置全部 4 个 ABI（`arm64-v8a`、`armeabi-v7a`、`x86_64`、`x86`，`opt-level = "s"`）+ 零拷贝 `AndroidDrawDevice` + Jetpack Compose 示例 |
-| **语言绑定包** | Python `cp39-abi3` wheel 与 sdist、`.NET 8` 多 RID `RuPDF.0.1.0.nupkg`、Java `rupdf-java-0.1.0.jar` + 纯净 `-sources.jar` + JNI 包、`rupdf-wasm-*.tar.gz` | 覆盖 Linux/macOS/Windows 预编译产物。所有下载均可通过 `SHA256SUMS.txt` 校验 |
+| **Linux**（`x86_64`、`aarch64`、静态 `musl`、`i686`、`armv7`） | CLI 与独立 `rupdf-viewer` `.tar.gz`、`.deb`、`.rpm`、动态与静态 C/C++ SDK `.tar.gz` | 桌面构建面向 `glibc 2.35+`（Debian 12/13、Ubuntu 22.04+、RHEL 9/10），同时提供零依赖静态 `musl` 二进制。附带 AppImage 与 Flatpak 模板 |
+| **Apple iOS &amp; macOS SDK** | `rupdf-v0.1.0-beta.2-apple-xcframework.zip` | SwiftPM 包（`Package.swift`，面向 iOS、Simulator 与 macOS 的 `RuPDF.xcframework`，`opt-level = "s"`）、Swift 封装及 SwiftUI 示例 |
+| **Android SDK**（API 24+） | `rupdf-v0.1.0-beta.2-android.aar` | 内置全部 4 个 ABI（`arm64-v8a`、`armeabi-v7a`、`x86_64`、`x86`，`opt-level = "s"`）+ 零拷贝 `AndroidDrawDevice` + Jetpack Compose 示例 |
+| **语言绑定包** | Python `pyrupdf` `cp39-abi3` wheel 与纯净 sdist、`.NET 8` 多 RID `RuPDF.0.1.0.nupkg`、Java `rupdf-java-0.1.0.jar`（自动解包内置原生库）+ `-sources.jar`、`rupdf-wasm-*.tar.gz` | 覆盖 Linux/macOS/Windows 预编译产物。所有下载均可通过 `SHA256SUMS.txt` 校验 |
 
 ### Rust（Cargo，Edition 2024，MSRV 1.93）
+
+Beta 阶段 Crate 尚未发布至 crates.io，目前请通过固定 Git 发布标签引入依赖：
 
 ```toml
 [dependencies]
 # 完整引擎（默认启用：pdf, ebooks, office, ocr, barcode, js, sevenz）
-rupdf = "0.1"
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 
 # 精简纯 PDF 构建（可叠加特性，按需裁剪）：
-# rupdf = { version = "0.1", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
 
 # 轻量纯 Office 兄弟 Crate（不含 JS、OCR 与条码依赖）：
-# ruoffice = "0.1"
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 ```
 
 跨平台交叉编译选项、Android `cargo-ndk` 构建以及 `packaging/` 下的包管理器模板详见完整[安装指南](docs/getting-started/installation.md)。
@@ -134,12 +138,12 @@ rupdf = "0.1"
 ### 🔄 全格式转换、Office 与 EPS
 
 - **29+ 种输入格式转 35+ 种输出格式。** 通过统一的 `Document` API 打开固定版式、流式排版、归档、图像与 Office 文档。可导出为 PDF、EPS、SVG、PNG、JPEG、JP2、多页 TIFF、PSD、PWG/URF/PCL/PCLm/PostScript、Markdown、HTML/XHTML、CSV、DOCX/ODT、XLSX/ODS、PPTX 或 EPUB，也可使用 `rupdf convert --preset <archive|print|web|rag|editable>` 一键应用目标场景预设。
-- **原生 EPS 读写。** `DocumentFormat::Eps` 通过受限的纯 Rust PostScript 图形子集读取器解析 ASCII `%!PS-Adobe-` EPSF 与二进制 DOS EPS 头。`OutputFormat::Eps` 输出规范的 `%!PS-Adobe-3.0 EPSF-3.0`，精确写入 `%%BoundingBox` 与 `%%HiResBoundingBox`。
+- **有界纯 Rust EPS 读写。** `DocumentFormat::Eps` 使用有界 PostScript 图形子集解析 ASCII `%!PS-Adobe-` EPSF 与二进制 DOS EPS 头（支持 `copy` 以及带步数和深度上限的控制流，并明确报告任何未支持的算子）。`OutputFormat::Eps` 输出规范的 `%!PS-Adobe-3.0 EPSF-3.0`，精确写入 `%%BoundingBox` 与 `%%HiResBoundingBox`。
 - **轻量 `ruoffice` Crate、HTML `Story` 与 Mustache 模板。** 当项目仅需处理 DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX 或旧版 Office 时，可直接引入 `ruoffice` 以剥离 JS、OCR 和条码依赖。通过 `Story` 将 HTML5/CSS/Taffy 直接分页生成 PDF，或通过 `rupdf template` 渲染 Mustache HTML 与 Word `.docx` 模板。
 
 ### 🔍 文本提取、OCR 与条码
 
-- **可选排序模式的结构化文本提取。** 提取带语义样式与紧凑字形边界框的文本，支持 `ReadingOrder::Automatic`、`Layout`、`Tags` 以及原始内容流顺序（`--order <auto|stream|layout|visual|tags>`）。默认完整保留目录点线（dot leaders）和页码，除非显式启用页眉页脚剥离。
+- **可选排序模式的结构化文本提取。** 提取带语义样式与紧凑字形边界框的文本，支持 `ReadingOrder::Automatic`、`Layout`、`Tags` 以及原始内容流顺序（`--order <auto|stream|layout|visual|tags>`）。`0.1.0-beta.2` 新增空格与点字形保留、字距追踪、基线行拼接及按页纯文本排序。
 - **表格、RAG 分块与文档智能。** 内置 5 策略评分表格检测（`Auto`、`Lattice`、`Stream`、`Grid`、`Hybrid`）与保留标题路径的 RAG 分块（`rupdf chunks` 及 `tsv`、`hocr`、`alto`、`exact-html`）。同时提供持久化三元组索引与 OCR 容错模糊搜索（`rupdf grep`），以及版面、图表转表格、键值对与 MathML 提取（`rupdf intel`）。
 - **离线纯 Rust OCR 与 21 种条码制式。** 使用本地 `.rten`（`ocrs`/`rten`）或 Safetensors 神经权重（绝不自动联网下载），将扫描页或仅含图像的区域转换为可搜索的 `ocr.pdf`。纯 Rust 编解码全部 21 种 ISO/IEC 与 SMPTE 一维/二维条码，并对倾斜与噪点扫描自动启用纠偏与中值去噪回退。
 
@@ -156,9 +160,9 @@ rupdf = "0.1"
 工作区的每一层都将不受信任的文档视为潜在恶意输入加以防护。
 
 - **编译期内存安全与零 C/C++ 引擎策略。** 全部 20 个工作区 Crate 强制开启 `#![forbid(unsafe_code)]` 与 `#![forbid(unsafe_op_in_unsafe_fn)]`，并通过 `cargo deny` 在核心引擎、CLI、MCP 及 WebAssembly 目标中禁用 `cc`、`cmake` 与 `bindgen`。
-- **严格资源上限、超时中断与严格警告模式。** `Limits` 与 `CancelToken` 约束解码流大小、预分配图像像素与压缩比、嵌套 Form XObject 展开次数、单页字符数、递归深度与 JS 执行配额。CLI 提供全局 `--timeout <secs>` 看门狗取消和 `--strict-warnings`，确保空白损坏页或不支持的解码器（如 AVIF）不会静默通过。
-- **真正的内容脱敏与安全加密默认值。** `rupdf redact` 重写内容流、擦除光栅像素并归一化弯/直引号与破折号。它会明确警告 `uninspected_attachments`，支持 `--scrub-attachments`，并在零匹配或残留未检附件时返回退出码 `3`。向 `rupdf clean` 传入 `-U` 或 `-O` 而未指定 `-E` 时自动默认使用 `aes-256`（`aes-256-gcm` 已注明为实验性 ISO/TS 32003 扩展，第三方阅读器兼容性有限）。
-- **持续模糊测试与对抗压力测试。** `fuzz/fuzz_targets/` 下维护 13 个 libFuzzer 目标，每次 CI 运行 2,500 轮 fuzz-smoke 与 1,000 份混合文档浸泡测试，并在 3,000 份随机损坏 PDF 上实现 `0` 崩溃。详情请参阅[安全与可靠性模型](docs/reference/security-and-safety.md)。
+- **严格资源上限、超时中断与严格警告模式。** `Limits` 与 `CancelToken` 约束解码流大小、预分配图像像素与压缩比、解释期 Form XObject 展开次数、显示事件、单页字符数、递归深度与 JS 执行配额。CLI 提供全局 `--timeout <secs>` 看门狗取消和 `--strict-warnings`，确保空白损坏页、空 `.xlsx` 输出、过期签名证书及不支持的解码器（如 AVIF）不会静默通过。
+- **真正的内容脱敏与安全加密默认值。** `rupdf redact` 重写内容流、擦除光栅像素并归一化弯/直引号与破折号。它会警告 `uninspected_attachments`（包括文档级与页面级 `/AF` 附件），并在启用 `--scrub-attachments` 时清除附件链接及其底层 `/EF` 流。保存后强制重新打开扫描，若任何脱敏词条残留则自动删除输出文件并以退出码 `3` 终止。向 `rupdf clean` 传入 `-U` 或 `-O` 而未指定 `-E` 时自动默认使用 `aes-256`（`aes-256-gcm` 已注明为实验性 ISO/TS 32003 扩展，第三方阅读器兼容性有限）。
+- **持续模糊测试、浸泡测试与漏洞报告。** `fuzz/fuzz_targets/` 下维护 13 个 libFuzzer 目标，每次 CI 运行 2,500 轮 fuzz-smoke 与 1,000 份混合文档浸泡测试，并在 5,000 份随机损坏 PDF 上实现 `0` 崩溃。详情请参阅[安全与可靠性模型](docs/reference/security-and-safety.md)，如需私密报告安全漏洞请见 [`SECURITY.md`](SECURITY.md)。
 
 <details>
 <summary><b>20 个工作区 Crate 详细清单</b></summary>
@@ -244,12 +248,14 @@ let doc = OfficeDocument::open_with("proposal.docx", &open_opts)?;
 std::fs::write("proposal.pdf", doc.to_pdf()?)?;
 ```
 
-### Python
+### Python（`pyrupdf`）
+
+RuPDF 的官方 Python 包名为 **`pyrupdf`**（并非 PyPI 上属于无关项目的 `rupdf`）。请从 GitHub Releases 安装预编译 wheel（PyPI 正式上线后即可直接 `pip install pyrupdf`）：
 
 ```python
-import rupdf
+import pyrupdf
 
-with rupdf.open("report.pdf") as doc:
+with pyrupdf.open("report.pdf") as doc:
     page = doc[0]
     page.render(dpi=150.0).save("page-1.png")
     print(page.get_text("markdown"))
@@ -274,7 +280,7 @@ const pngBytes = pix.asPNG();
 
 | 生态 | 路径与包名 | 快速构建 / 安装 | 文档指南 |
 |---|---|---|---|
-| **Python 3.9+** | `bindings/python`（`rupdf`，释放 GIL 的 `abi3-py39`） | `pip install rupdf-*.whl` 或 `cd bindings/python && maturin develop --release` | [Python 参考](docs/reference/python.md) |
+| **Python 3.9+** | `bindings/python`（`pyrupdf`，释放 GIL 的 `abi3-py39`） | `pip install pyrupdf-*.whl` 或 `cd bindings/python && maturin develop --release` | [Python 参考](docs/reference/python.md) |
 | **WASM / TypeScript** | `bindings/wasm`（`@rupdf/wasm`，Web Worker `RenderPool`） | `cd bindings/wasm && npm install && npm run build:wasm && npm run build:ts` | [WASM 与 TS 参考](docs/reference/wasm-typescript.md) |
 | **浏览器 WebViewer** | `apps/webviewer/`（零框架入门阅读器） | `cd apps/webviewer && npm install && npm start` | [WASM 与 TS 参考](docs/reference/wasm-typescript.md) |
 | **Apple iOS &amp; macOS** | `bindings/ios`（`RuPDF.xcframework`，SwiftPM + SwiftUI 示例） | 将解压后的 `rupdf-*-apple-xcframework` 添加为本地 Swift Package 依赖 | [Java、Android 与 iOS](docs/reference/java-android.md) |
@@ -305,25 +311,25 @@ const pngBytes = pix.asPNG();
 <details>
 <summary><b>RuPDF 与 MuPDF、PDFium 和 Poppler 相比表现如何？</b></summary>
 <br>
-在 572 份未见 GovDocs1 与 SafeDocs 网页 PDF（共 1,031 页）上，RuPDF 实现了 <code>0.21%</code> 的独立视觉异常率与 <code>98.9%</code> 的 MuPDF 一致率。这一表现与 PDFium 和 hayro 持平，优于 MuPDF 1.28.7（<code>0.42%</code>）和 Poppler（<code>1.55%</code>）。剔除进程启动时间后，RuPDF 在 12 本 &times; 100 页长书上排名第一（<code>21.2 s</code>，对比 MuPDF <code>21.5 s</code> 与 PDFium <code>23.8 s</code>）。在 40 份混合文档上耗时 <code>12.4 s</code>，与 MuPDF 和 PDFium 相差在 ~10% 以内。8 线程下比 MuPDF CLI 快 2.55&times;（<code>3.1 s</code> 对比 <code>7.9 s</code>），并在 3,000 份损坏 PDF 上取得 <code>0</code> 崩溃。完整数据与局限说明请见 <a href="docs/benchmarks/index.md">基准测试与验证</a>。
+在 572 份 GovDocs1 与 SafeDocs 网页 PDF（共 1,031 页）上，RuPDF 实现了 <code>0.21%</code> 的独立视觉异常率与 <code>98.9%</code> 的 MuPDF 一致率。这一表现与 PDFium 和 hayro 持平，优于 MuPDF 1.28.7（<code>0.41%</code>）和 Poppler（<code>1.54%</code>）。在 12 本 &times; 100 页长书（仅计算正文）上，RuPDF 与 MuPDF 和 PDFium 持平（<code>27.7 s</code> 对比 <code>27.8 s</code> 与 <code>28.1 s</code>）。在 40 份混合文档上，仅正文耗时由 MuPDF 和 PDFium 略微领先（<code>11.0 s</code> 与 <code>10.7 s</code> 对比 RuPDF <code>11.7 s</code>），计入单文件启动后 RuPDF 领先 PDFium（<code>12.0 s</code> 对比 <code>13.4 s</code>）。8 线程下比 MuPDF CLI 快 ~2.5&times;（<code>3.7 s</code> 对比 <code>9.0 s</code>，仅对比 CLI），并在 5,000 份损坏 PDF 上取得 <code>0</code> 崩溃。完整数据与局限说明请见 <a href="docs/benchmarks/index.md">基准测试与验证</a>。
 </details>
 
 <details>
 <summary><b>RuPDF 内置的 PDF/A 校验器足以用于具有法律效力的归档认证吗？</b></summary>
 <br>
-目前尚不能单独作为法律认证依据。RuPDF 校验器覆盖基础语法与核心 ISO 19005/14289 规则，包括 XMP 模式与属性、<code>pdfaid</code>、<code>Interpolate</code>、批注 <code>/F</code> 与 <code>/AP</code>、<code>/CIDSet</code>、传递函数、透明度以及 LZW 转 Flate 重编码。通过时仅报告<i>“RuPDF 内置检查未发现问题”</i>。对于具有法律效力的归档合规场景，请同时配合外部 <a href="https://verapdf.org/"><code>veraPDF</code></a> 校验。
+目前尚不能单独作为法律认证依据。RuPDF 校验器覆盖结构语法以及 PDF/A（<code>1b</code>、<code>1a</code>、<code>2b</code>、<code>2u</code>、<code>2a</code>、<code>3b</code>、<code>4</code>、<code>4e</code>、<code>4f</code>）与 PDF/UA 规则，包括 XMP 属性值类型与 RDF 容器种类。CI 持续在完整公开 <code>veraPDF</code> 语料集上追踪准确率。通过时仅报告<i>“RuPDF 内置检查未发现问题”</i>。对于具有法律效力的归档合规场景，请同时配合外部 <a href="https://verapdf.org/"><code>veraPDF</code></a> 校验。
 </details>
 
 <details>
 <summary><b>RuPDF 如何保护服务器免受恶意 PDF 与不彻底脱敏的风险？</b></summary>
 <br>
-全部 20 个工作区 Crate 禁止 <code>unsafe</code> 代码，并强制执行 <code>Limits</code> 与协作式 <code>CancelToken</code> 配额。这些配额限制预分配图像像素与压缩比、嵌套 Form XObject 以及单页字符数，同时配合 CLI <code>--timeout &lt;secs&gt;</code> 和 <code>--strict-warnings</code>。在 16 份恶意 DoS 样本上，RuPDF 渲染峰值内存为 <code>532 MB</code>，而 PDFium 高达 <code>5.1 GB</code>。隐私脱敏方面，<code>rupdf redact</code> 清除了 <code>36/39</code> 处隐藏位置，支持 <code>--scrub-attachments</code>，并归一化弯/直引号与破折号。若零匹配或存在未检查附件，命令会返回退出码 <code>3</code>。
+全部 20 个工作区 Crate 禁止 <code>unsafe</code> 代码，并强制执行 <code>Limits</code> 与协作式 <code>CancelToken</code> 配额。这些配额限制预分配图像像素与压缩比、解释期 Form XObject、显示事件以及单页字符数，同时配合 CLI <code>--timeout &lt;secs&gt;</code> 和 <code>--strict-warnings</code>。在 16 份恶意 DoS 样本上，RuPDF 渲染峰值内存为 <code>532 MB</code>，而 PDFium 高达 <code>5.1 GB</code>。隐私脱敏方面，<code>rupdf redact</code> 在默认模式下清除 <code>36/39</code> 处隐藏位置，配合 <code>--scrub-attachments</code> 可剥离 <code>/AF</code> 与 <code>/EF</code> 附件，并执行保存后强制重新打开扫描。若任何脱敏词条残留、零匹配或存在未检查附件，命令会返回退出码 <code>3</code>。
 </details>
 
 <details>
 <summary><b>哪些平台和语言绑定提供预编译二进制文件？</b></summary>
 <br>
-每个 GitHub Release 均提供 Windows（<code>x64</code>、<code>x86</code>、<code>arm64</code>）、macOS（<code>arm64</code>、<code>x86_64</code>、<code>Universal2</code>）和 Linux（<code>x86_64</code>、<code>aarch64</code>、静态 <code>musl</code>、<code>i686</code>、<code>armv7</code>）的 CLI、MCP 与 Viewer 归档和安装包。发布包还包含 C/C++ 动态与静态 SDK、Python <code>cp39-abi3</code> wheel、4-ABI Android AAR 以及 Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package。多 RID .NET 8 NuGet 包、Java JAR 及多平台 JNI 原生库，以及面向 web/bundler/Node 的 <code>@rupdf/wasm</code> 归档构成了完整发布矩阵。
+每个 GitHub Release 均提供 Windows（<code>x64</code>、<code>x86</code>、<code>arm64</code>）、macOS（<code>arm64</code>、<code>x86_64</code>、<code>Universal2</code>）和 Linux（<code>x86_64</code>/<code>aarch64</code>/<code>i686</code>/<code>armv7</code> 面向 <code>glibc 2.35+</code> 及静态 <code>musl</code>）的 CLI、MCP 与 Viewer 归档和安装包。发布包还包含 C/C++ 动态与静态 SDK、Python <code>pyrupdf</code> <code>cp39-abi3</code> wheel、4-ABI Android AAR 以及 Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package。多 RID .NET 8 NuGet 包、可自动解包内置 JNI 原生库的 Java JAR，以及面向 web/bundler/Node 的 <code>@rupdf/wasm</code> 归档构成了完整发布矩阵。
 </details>
 
 <details>
@@ -365,7 +371,7 @@ cargo doc --workspace --no-deps
 RuPDF/
 ├── .cargo/                     # Cargo 配置与别名
 ├── .github/
-│   └── workflows/              # CI、1,017 份真实语料库、模糊测试与 27 任务发布流水线
+│   └── workflows/              # CI、GitHub Pages 文档、1,017 份真实语料库、模糊测试与发布流水线
 ├── apps/
 │   └── webviewer/              # 零框架交互式浏览器 WebViewer（@rupdf/wasm + RenderPool）
 ├── assets/                     # Folded-Forge R 品牌矢量标志与品牌规范图
@@ -374,7 +380,7 @@ RuPDF/
 │   ├── csharp/                 # 支持 Native AOT 的 .NET 8 C# 绑定 (`RuPDF.csproj`)
 │   ├── ios/                    # SwiftPM 包 (`Package.swift`)、Swift 封装与 SwiftUI 示例
 │   ├── java/                   # JVM 17+ JNI 绑定、4-ABI Android AAR 与 Jetpack Compose 示例
-│   ├── python/                 # 纯 Rust `abi3-py39` PyO3 wheel (`rupdf`)
+│   ├── python/                 # 纯 Rust `abi3-py39` PyO3 wheel (`pyrupdf`)
 │   └── wasm/                   # WebAssembly + TypeScript SDK (`@rupdf/wasm`) 与 Web Worker `RenderPool`
 ├── crates/                     # 20 个 `#![forbid(unsafe_code)]` 纯 Rust 工作区 Crate
 │   ├── barcode/                # 21 种纯 Rust 一维/二维条码编解码器 + 纠偏/去噪
@@ -399,18 +405,19 @@ RuPDF/
 │   └── xtask/                  # 工作区验证与外部语料库自动化
 ├── docs/
 │   ├── images/                 # 自适应深/浅色 Folded-Forge SVG 主页横幅
-│   └── ...                     # 25 页 Read the Docs / Material for MkDocs 文档站与多语言 README
+│   └── ...                     # 25 页 GitHub Pages / Material for MkDocs 文档站与多语言 README
 ├── fuzz/                       # 13 个独立的 libFuzzer 模糊测试目标
 ├── packaging/                  # Windows WiX MSI、macOS Info.plist、Linux RPM/AppImage/Flatpak、Homebrew、Winget、Scoop
 ├── parity/                     # 固定 SHA-256 校验的外部一致性语料清单与样本
 ├── tools/                      # 差分对比辅助工具
-├── .readthedocs.yaml           # Read the Docs v2 配置文件
+├── .readthedocs.yaml           # 可选 Read the Docs v2 镜像配置
 ├── Cargo.toml                  # 20-Crate 工作区清单与 forbid(unsafe_code) 规则
 ├── CONTRIBUTING.md             # 独立实现贡献规范与 PR 检查清单
 ├── LICENSE                     # GNU Affero General Public License v3.0 or later
+├── SECURITY.md                 # 安全漏洞报告策略与受支持版本
 ├── THIRD_PARTY_NOTICES.md      # 完整第三方依赖、字体、CMap 与字形表声明
 ├── deny.toml                   # 零 C/C++ 构建策略与 SPDX 许可白名单
-├── mkdocs.yml                  # Material for MkDocs 配置（https://rupdf.readthedocs.io/）
+├── mkdocs.yml                  # Material for MkDocs 配置（https://abelokoj.github.io/RuPDF/）
 └── rust-toolchain.toml         # 固定稳定版 Rust 工具链与 rustfmt/clippy 组件
 ```
 
@@ -422,7 +429,7 @@ RuPDF/
 
 ## 📜 致谢与许可证
 
-RuPDF 是一款独立实现。贡献者研读公开规范与成熟引擎，但不抄袭任何代码。完整贡献规范见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，第三方 Crate、字体、CMap 与字形表归属声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。完整用户与 API 文档托管于 **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)**（源文件位于 [`docs/index.md`](docs/index.md)）。
+RuPDF 是一款独立实现。贡献者研读公开规范与成熟引擎，但不抄袭任何代码。完整贡献规范见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，安全漏洞报告策略见 [`SECURITY.md`](SECURITY.md)，第三方 Crate、字体、CMap 与字形表归属声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。完整用户与 API 文档托管于 **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)**（源文件位于 [`docs/index.md`](docs/index.md)）。
 
 - **[HarfRust](https://github.com/harfbuzz/harfrust)**、**[read-fonts &amp; skrifa](https://github.com/googlefonts/fontations)** 与 **[fontique](https://github.com/linebender/parley)** 提供纯 Rust OpenType 塑形、字形轮廓解码与系统字体发现。
 - **[html5ever](https://github.com/servo/html5ever)**、**[Taffy](https://github.com/DioxusLabs/taffy)** 与 **[comrak](https://github.com/kivikakk/comrak)** 提供 HTML5、CSS Flexbox/Grid 与 CommonMark 排版支持。

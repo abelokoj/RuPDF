@@ -1,5 +1,5 @@
-//! Native Python extension module (`rupdf._rupdf`) exposing all 34 parity-ledger classes plus
-//! office, OCR, signature, and comparison extensions with GIL release on heavy work.
+//! Native Python extension module (`pyrupdf._pyrupdf`) exposing all 34 parity-ledger classes
+//! plus office, OCR, signature, and comparison extensions with GIL release on heavy work.
 
 #![deny(unsafe_code)]
 
@@ -26,11 +26,11 @@ use crate::document::{
     PyOutlineItem, PyPage, PyValidationReport, build_open_options, parse_compare_mode,
     parse_conformance,
 };
-use crate::error::map_rupdf_err;
 pub use crate::error::{
     CancelledError, LimitExceededError, PasswordRequiredError, RuPdfError, UnsupportedFormatError,
     WrongPasswordError,
 };
+use crate::error::{map_rupdf_err, validate_dpi};
 use crate::geometry::{PyIRect, PyMatrix, PyPoint, PyQuad, PyRect};
 use crate::graphics::{
     PyColorSpace, PyDevice, PyDisplayList, PyDrawDevice, PyFont, PyImage, PyPath, PyPixmap,
@@ -44,10 +44,16 @@ use crate::story_writer::{
 };
 use crate::text::{PySearchHit, PyTable, PyTextPage};
 
-/// Returns the `RuPDF` library version string.
+/// Returns the `RuPDF` build version string.
 #[pyfunction]
 const fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    rupdf_core::BUILD_VERSION
+}
+
+/// Returns the `RuPDF` build release date (`YYYY-MM-DD`).
+#[pyfunction]
+const fn release_date() -> &'static str {
+    rupdf_core::RELEASE_DATE
 }
 
 /// Opens a document from a filesystem path (`str` or `os.PathLike`), raw bytes (`stream`), or
@@ -131,13 +137,12 @@ fn py_compare_documents(
     let l = left.require_open()?.clone();
     let r = right.require_open()?.clone();
     let compare_mode = parse_compare_mode(mode)?;
+    let valid_dpi = validate_dpi(dpi)?;
     let report = py
         .allow_threads(move || {
             let mut opts = CompareOptions::default();
             opts.mode = compare_mode;
-            if dpi.is_finite() && dpi > 0.0 {
-                opts.dpi = dpi;
-            }
+            opts.dpi = valid_dpi;
             compare_documents(&l, &r, &opts)
         })
         .map_err(map_rupdf_err)?;
@@ -196,7 +201,7 @@ fn py_reflow_document(
 
 /// Native `RuPDF` Python extension module.
 #[pymodule]
-fn _rupdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _pyrupdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     error::register(m)?;
 
     // All 34 parity/api.tsv Python classes:
@@ -247,6 +252,7 @@ fn _rupdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Top-level functions:
     m.add_function(wrap_pyfunction!(version, m)?)?;
+    m.add_function(wrap_pyfunction!(release_date, m)?)?;
     m.add_function(wrap_pyfunction!(open, m)?)?;
     m.add_function(wrap_pyfunction!(open_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(py_compare_documents, m)?)?;

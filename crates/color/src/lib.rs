@@ -36,6 +36,7 @@ mod separation;
 mod solve;
 mod space;
 
+pub use cmyk::to_xyz_with_options as device_cmyk_to_xyz;
 pub use convert::{Converter, ConverterCache, ExtraChannels};
 pub use error::ColorError;
 pub use icc::{

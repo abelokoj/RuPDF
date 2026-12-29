@@ -79,8 +79,24 @@ pub trait PagedDocument: Send + Sync {
     }
 }
 
+/// Default upper bound on Form `XObject` expansions while interpreting a single page.
+///
+/// Prevents exponential nested-Form bombs from exhausting CPU or memory before downstream devices
+/// run, while remaining generous for complex legitimate CAD and report pages.
+pub const DEFAULT_MAX_FORM_EXPANSIONS: usize = 4_096;
+
+/// Default upper bound on display events produced while interpreting a single page.
+///
+/// Bounds memory growth in [`DisplayList`] and streaming devices on pathological content streams.
+pub const DEFAULT_MAX_EVENTS: usize = 2_000_000;
+
+/// Default upper bound on characters emitted while interpreting a single page.
+///
+/// Matches the default per-page character ceiling enforced during text extraction.
+pub const DEFAULT_MAX_CHARS: usize = 2_000_000;
+
 /// Settings for [`PagedDocument::display_list`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PageOptions {
     /// What the page is drawn for, which decides about layers and annotations.
@@ -89,6 +105,36 @@ pub struct PageOptions {
     pub parts: PageParts,
     /// Stops the work early.
     pub cancel: CancelToken,
+    /// Maximum number of Form `XObject` expansions allowed while interpreting one page.
+    ///
+    /// `None` disables the cap. Defaults to `Some(`[`DEFAULT_MAX_FORM_EXPANSIONS`]`)`.
+    pub max_form_expansions: Option<usize>,
+    /// Maximum number of drawing events allowed while interpreting one page.
+    ///
+    /// `None` disables the cap. Defaults to `Some(`[`DEFAULT_MAX_EVENTS`]`)`.
+    pub max_events: Option<usize>,
+    /// Maximum number of characters allowed while interpreting one page.
+    ///
+    /// `None` disables the cap. Defaults to `Some(`[`DEFAULT_MAX_CHARS`]`)`.
+    pub max_chars: Option<usize>,
+    /// Skips host system-font discovery when PDF metrics and Unicode maps suffice.
+    ///
+    /// Useful for text extraction, which rarely needs fallback glyph outlines. Defaults to `false`.
+    pub skip_system_fonts: bool,
+}
+
+impl Default for PageOptions {
+    fn default() -> Self {
+        Self {
+            usage: Usage::default(),
+            parts: PageParts::default(),
+            cancel: CancelToken::new(),
+            max_form_expansions: Some(DEFAULT_MAX_FORM_EXPANSIONS),
+            max_events: Some(DEFAULT_MAX_EVENTS),
+            max_chars: Some(DEFAULT_MAX_CHARS),
+            skip_system_fonts: false,
+        }
+    }
 }
 
 /// What a page is drawn for.
@@ -332,5 +378,21 @@ impl Link {
             *area = matrix.transform_quad(*area);
         }
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_options_defaults_enable_interpretation_budgets() {
+        let opts = PageOptions::default();
+        assert_eq!(opts.usage, Usage::View);
+        assert_eq!(opts.parts, PageParts::All);
+        assert_eq!(opts.max_form_expansions, Some(DEFAULT_MAX_FORM_EXPANSIONS));
+        assert_eq!(opts.max_events, Some(DEFAULT_MAX_EVENTS));
+        assert_eq!(opts.max_chars, Some(DEFAULT_MAX_CHARS));
+        assert!(!opts.skip_system_fonts);
     }
 }

@@ -1,11 +1,19 @@
+import java.time.LocalDate
+import java.time.ZoneOffset
 import org.gradle.jvm.tasks.Jar
 
 plugins {
     `java-library`
 }
 
+val buildVersion = System.getenv("RUPDF_BUILD_VERSION")?.takeIf { it.isNotBlank() }
+    ?: findProperty("rupdfVersion")?.toString()?.takeIf { it.isNotBlank() }
+    ?: "0.1.0-beta.2"
+val releaseDate = System.getenv("RUPDF_RELEASE_DATE")?.takeIf { it.isNotBlank() }
+    ?: LocalDate.now(ZoneOffset.UTC).toString()
+
 group = "org.rupdf"
-version = "0.1.0"
+version = buildVersion
 
 java {
     toolchain {
@@ -35,8 +43,26 @@ dependencies {
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
+tasks.named<Jar>("jar") {
+    manifest {
+        attributes(
+            "Implementation-Title" to "RuPDF Java Bindings",
+            "Implementation-Version" to project.version.toString(),
+            "Implementation-Vendor" to "RuPDF Contributors",
+            "Build-Date" to releaseDate,
+        )
+    }
+}
+
 tasks.named<Jar>("sourcesJar") {
     exclude("META-INF/native/**")
+    manifest {
+        attributes(
+            "Implementation-Title" to "RuPDF Java Bindings Sources",
+            "Implementation-Version" to project.version.toString(),
+            "Build-Date" to releaseDate,
+        )
+    }
 }
 
 tasks.test {

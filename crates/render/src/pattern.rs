@@ -291,14 +291,15 @@ impl RasterDevice {
             e: -lattice.origin.x * a,
             f: -lattice.origin.y * d,
         });
-        let mut rows = AveragedRows {
-            cell: self.cell(recording, &lattice, (w as u32, h as u32), &to_cell)?,
-            footprint: (
+        let mut rows = AveragedRows::new(
+            self.cell(recording, &lattice, (w as u32, h as u32), &to_cell)?,
+            to_cell,
+            (
                 clamped(to_cell.a.hypot(to_cell.c), 1.0, w),
                 clamped(to_cell.b.hypot(to_cell.d), 1.0, h),
             ),
-            to_cell,
-        };
+            self.layer.depth(),
+        );
         self.paint_rows(window, &mut rows);
         Ok(())
     }
@@ -531,6 +532,29 @@ impl SnappedRows {
     }
 }
 
+/// Maximum pixel count of a pre-baked repeating averaged pattern tile.
+const MAX_BAKED_TILE_PIXELS: usize = 65_536;
+/// Maximum byte size of a pre-baked repeating averaged pattern tile.
+const MAX_BAKED_TILE_BYTES: usize = 256 * 1024;
+
+/// Cached horizontal column weights for an axis-aligned span `x0..x0 + count`.
+struct ColumnCache {
+    x0: i32,
+    count: usize,
+    /// `offsets[i]..offsets[i + 1]` slices `taps` for output column `i`.
+    offsets: Vec<usize>,
+    /// `(cell_column, horizontal_weight)` pairs.
+    taps: Vec<(u32, f32)>,
+}
+
+/// Pre-averaged single repeating period for exact integer-period axis-aligned 8-bit patterns.
+struct BakedTile {
+    width: usize,
+    height: usize,
+    channels: usize,
+    data: Vec<u8>,
+}
+
 /// Averages the part of a period under each pixel.
 struct AveragedRows {
     cell: Arc<Cell>,
@@ -538,27 +562,245 @@ struct AveragedRows {
     to_cell: Affine,
     /// Size of a pixel in the period.
     footprint: (f64, f64),
-}
-
-impl RowSource for AveragedRows {
-    fn fill(&mut self, y: i32, x0: i32, _x1: i32, out: &mut RowBuffer) {
-        match out.samples.depth() {
-            Depth::Eight => self.average(y, x0, u8::of_mut(&mut out.samples)),
-            Depth::Sixteen => self.average(y, x0, u16::of_mut(&mut out.samples)),
-        }
-    }
+    /// Reusable per-pixel accumulator (avoids per-row heap allocations).
+    sums: Vec<f32>,
+    /// Vertically blended cell row (`cell.width * channels` floats) for axis-aligned patterns.
+    blended_row: Vec<f32>,
+    /// Cached horizontal column taps reused across rows of the same scanline span.
+    col_cache: Option<ColumnCache>,
+    /// Pre-baked tile when the axis-aligned pattern repeats with an exact integer pixel period.
+    baked_tile: Option<BakedTile>,
 }
 
 impl AveragedRows {
-    fn average<S: Sample>(&self, y: i32, x0: i32, out: &mut [S]) {
+    fn new(cell: Arc<Cell>, to_cell: Affine, footprint: (f64, f64), depth: Depth) -> Self {
+        let channels = cell.pixmap.channels();
+        let is_axis_aligned = to_cell.b == 0.0 && to_cell.c == 0.0;
+        let mut rows = Self {
+            cell,
+            to_cell,
+            footprint,
+            sums: vec![0.0_f32; channels],
+            blended_row: Vec::new(),
+            col_cache: None,
+            baked_tile: None,
+        };
+        if is_axis_aligned && depth == Depth::Eight {
+            rows.baked_tile = rows.try_bake_tile_8();
+        }
+        rows
+    }
+
+    /// Pre-renders one averaged tile when an axis-aligned 8-bit pattern repeats on an exact
+    /// integer pixel period along both axes.
+    fn try_bake_tile_8(&mut self) -> Option<BakedTile> {
+        let pixmap = &self.cell.pixmap;
+        let (cell_w, cell_h) = (pixmap.width(), pixmap.height());
+        let channels = pixmap.channels();
+        let (a, d) = (self.to_cell.a.abs(), self.to_cell.d.abs());
+        if !(a > 1e-9 && d > 1e-9 && a.is_finite() && d.is_finite()) {
+            return None;
+        }
+        let period_x = f64::from(cell_w) / a;
+        let period_y = f64::from(cell_h) / d;
+        let px = period_x.round();
+        let py = period_y.round();
+        if !(px >= 1.0 && py >= 1.0)
+            || (period_x - px).abs() > 1e-9 * px
+            || (period_y - py).abs() > 1e-9 * py
+        {
+            return None;
+        }
+        let (tw, th) = (px as usize, py as usize);
+        let pixels = tw.checked_mul(th)?;
+        let bytes = pixels.checked_mul(channels)?;
+        if pixels > MAX_BAKED_TILE_PIXELS || bytes > MAX_BAKED_TILE_BYTES {
+            return None;
+        }
+        let mut data = vec![0_u8; bytes];
+        let row_bytes = tw * channels;
+        for y in 0..th {
+            let dst = &mut data[y * row_bytes..(y + 1) * row_bytes];
+            self.average_axis_aligned_8(y as i32, 0, dst);
+        }
+        Some(BakedTile {
+            width: tw,
+            height: th,
+            channels,
+            data,
+        })
+    }
+
+    fn ensure_col_cache(&mut self, x0: i32, count: usize) {
+        if self
+            .col_cache
+            .as_ref()
+            .is_some_and(|cache| cache.x0 == x0 && cache.count == count)
+        {
+            return;
+        }
+        let width = self.cell.pixmap.width();
+        let mut offsets = Vec::with_capacity(count + 1);
+        let mut taps = Vec::with_capacity(count.saturating_mul(2));
+        offsets.push(0);
+        for i in 0..count {
+            let at_x = (f64::from(x0 + i as i32) + 0.5) * self.to_cell.a + self.to_cell.e;
+            each_part(at_x, self.footprint.0, width, |column, across| {
+                taps.push((column, across));
+            });
+            offsets.push(taps.len());
+        }
+        self.col_cache = Some(ColumnCache {
+            x0,
+            count,
+            offsets,
+            taps,
+        });
+    }
+
+    fn average_axis_aligned_8(&mut self, y: i32, x0: i32, out: &mut [u8]) {
+        let channels = self.cell.pixmap.channels();
+        let count = out.len() / channels.max(1);
+        if count == 0 {
+            return;
+        }
+        self.ensure_col_cache(x0, count);
+        let pixmap = &self.cell.pixmap;
+        let (width, height) = (pixmap.width() as usize, pixmap.height());
+        let row_len = width * channels;
+        if self.blended_row.len() != row_len {
+            self.blended_row.resize(row_len, 0.0);
+        }
+        self.blended_row.fill(0.0);
+        let at_y = (f64::from(y) + 0.5) * self.to_cell.d + self.to_cell.f;
+        let blended = &mut self.blended_row;
+        each_part(at_y, self.footprint.1, height, |row, down| {
+            let Some(src_row) = pixmap.row::<u8>(row as i32) else {
+                return;
+            };
+            let (dst_chunks, dst_rem) = blended.as_chunks_mut::<8>();
+            let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+            for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+                for i in 0..8 {
+                    d[i] += f32::from(s[i]) * down;
+                }
+            }
+            for (d, s) in dst_rem.iter_mut().zip(src_rem) {
+                *d += f32::from(*s) * down;
+            }
+        });
+        let Some(cache) = self.col_cache.as_ref() else {
+            return;
+        };
+        if channels == 4 {
+            for (i, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let start = cache.offsets[i];
+                let end = cache.offsets[i + 1];
+                let mut acc = [0.0_f32; 4];
+                for &(col, across) in &cache.taps[start..end] {
+                    let base = col as usize * 4;
+                    if let Some(src) = blended.get(base..base + 4) {
+                        acc[0] += src[0] * across;
+                        acc[1] += src[1] * across;
+                        acc[2] += src[2] * across;
+                        acc[3] += src[3] * across;
+                    }
+                }
+                for (dst, val) in pixel.iter_mut().zip(acc) {
+                    *dst = val.clamp(0.0, 255.0).round() as u8;
+                }
+            }
+        } else {
+            for (i, pixel) in out.chunks_exact_mut(channels).enumerate() {
+                let start = cache.offsets[i];
+                let end = cache.offsets[i + 1];
+                self.sums.fill(0.0);
+                for &(col, across) in &cache.taps[start..end] {
+                    let base = col as usize * channels;
+                    if let Some(src) = blended.get(base..base + channels) {
+                        for (sum, &val) in self.sums.iter_mut().zip(src) {
+                            *sum += val * across;
+                        }
+                    }
+                }
+                for (sample, &sum) in pixel.iter_mut().zip(&self.sums) {
+                    *sample = sum.clamp(0.0, 255.0).round() as u8;
+                }
+            }
+        }
+    }
+
+    fn blit_baked_8(tile: &BakedTile, y: i32, x0: i32, mut out: &mut [u8]) {
+        let ch = tile.channels;
+        let ty = y.rem_euclid(tile.height as i32) as usize;
+        let tile_row = &tile.data[ty * tile.width * ch..(ty + 1) * tile.width * ch];
+        let mut tx = x0.rem_euclid(tile.width as i32) as usize;
+        while !out.is_empty() {
+            let take_px = (tile.width - tx).min(out.len() / ch);
+            if take_px == 0 {
+                break;
+            }
+            let take_bytes = take_px * ch;
+            let (dst, rest) = mem::take(&mut out).split_at_mut(take_bytes);
+            dst.copy_from_slice(&tile_row[tx * ch..tx * ch + take_bytes]);
+            tx = 0;
+            out = rest;
+        }
+    }
+
+    fn average_axis_aligned<S: Sample>(&mut self, y: i32, x0: i32, out: &mut [S]) {
+        let channels = self.cell.pixmap.channels();
+        let count = out.len() / channels.max(1);
+        if count == 0 {
+            return;
+        }
+        self.ensure_col_cache(x0, count);
+        let pixmap = &self.cell.pixmap;
+        let (width, height) = (pixmap.width() as usize, pixmap.height());
+        let row_len = width * channels;
+        if self.blended_row.len() != row_len {
+            self.blended_row.resize(row_len, 0.0);
+        }
+        self.blended_row.fill(0.0);
+        let at_y = (f64::from(y) + 0.5) * self.to_cell.d + self.to_cell.f;
+        let blended = &mut self.blended_row;
+        each_part(at_y, self.footprint.1, height, |row, down| {
+            let Some(src_row) = pixmap.row::<S>(row as i32) else {
+                return;
+            };
+            for (d, s) in blended.iter_mut().zip(src_row) {
+                *d += s.to_unit() * down;
+            }
+        });
+        let Some(cache) = self.col_cache.as_ref() else {
+            return;
+        };
+        for (i, pixel) in out.chunks_exact_mut(channels).enumerate() {
+            let start = cache.offsets[i];
+            let end = cache.offsets[i + 1];
+            self.sums.fill(0.0);
+            for &(col, across) in &cache.taps[start..end] {
+                let base = col as usize * channels;
+                if let Some(src) = blended.get(base..base + channels) {
+                    for (sum, &val) in self.sums.iter_mut().zip(src) {
+                        *sum += val * across;
+                    }
+                }
+            }
+            for (sample, &sum) in pixel.iter_mut().zip(&self.sums) {
+                *sample = S::from_unit(sum);
+            }
+        }
+    }
+
+    fn average_general<S: Sample>(&mut self, y: i32, x0: i32, out: &mut [S]) {
         let pixmap = &self.cell.pixmap;
         let (width, height) = (pixmap.width(), pixmap.height());
         let channels = pixmap.channels();
-        let mut sums = vec![0.0_f32; channels];
         for (x, pixel) in (x0..).zip(out.chunks_exact_mut(channels)) {
             let center = Vec2::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
             let at = self.to_cell.apply(center);
-            sums.fill(0.0);
+            self.sums.fill(0.0);
             each_part(at.y, self.footprint.1, height, |row, down| {
                 let Some(row) = pixmap.row::<S>(row as i32) else {
                     return;
@@ -566,13 +808,40 @@ impl AveragedRows {
                 each_part(at.x, self.footprint.0, width, |column, across| {
                     let start = column as usize * channels;
                     let samples = row.get(start..start + channels).unwrap_or(&[]);
-                    for (sum, sample) in sums.iter_mut().zip(samples) {
-                        *sum += sample.to_unit() * across * down;
+                    let factor = across * down;
+                    for (sum, sample) in self.sums.iter_mut().zip(samples) {
+                        *sum += sample.to_unit() * factor;
                     }
                 });
             });
-            for (sample, sum) in pixel.iter_mut().zip(&sums) {
-                *sample = S::from_unit(*sum);
+            for (sample, &sum) in pixel.iter_mut().zip(&self.sums) {
+                *sample = S::from_unit(sum);
+            }
+        }
+    }
+}
+
+impl RowSource for AveragedRows {
+    fn fill(&mut self, y: i32, x0: i32, _x1: i32, out: &mut RowBuffer) {
+        let is_axis_aligned = self.to_cell.b == 0.0 && self.to_cell.c == 0.0;
+        match out.samples.depth() {
+            Depth::Eight => {
+                let dst = u8::of_mut(&mut out.samples);
+                if let Some(tile) = self.baked_tile.as_ref() {
+                    Self::blit_baked_8(tile, y, x0, dst);
+                } else if is_axis_aligned {
+                    self.average_axis_aligned_8(y, x0, dst);
+                } else {
+                    self.average_general(y, x0, dst);
+                }
+            }
+            Depth::Sixteen => {
+                let dst = u16::of_mut(&mut out.samples);
+                if is_axis_aligned {
+                    self.average_axis_aligned(y, x0, dst);
+                } else {
+                    self.average_general(y, x0, dst);
+                }
             }
         }
     }
@@ -659,5 +928,81 @@ mod tests {
         let mut sum = 0.0;
         each_part(17.3, 3.7, 4, |_, share| sum += share);
         assert!((sum - 1.0_f32).abs() < 1e-6);
+    }
+
+    #[test]
+    fn axis_aligned_averaged_rows_match_general_averaging() {
+        use crate::{AlphaChannel, PixelFormat, Pixmap};
+        use rupdf_color::ColorSpace;
+
+        let format =
+            PixelFormat::new(ColorSpace::device_rgb()).with_alpha(AlphaChannel::Premultiplied);
+        let mut pixmap =
+            Pixmap::new(IntRect::new(0, 0, 12, 8), format, 1024 * 1024).expect("small tile");
+        let buf = pixmap.samples_8_mut().expect("8-bit samples");
+        for (idx, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((idx * 37) % 251) as u8;
+            px[1] = ((idx * 73) % 251) as u8;
+            px[2] = ((idx * 19) % 251) as u8;
+            px[3] = 255;
+        }
+        let cell = Arc::new(Cell {
+            pixmap,
+            _defaults: None,
+        });
+
+        // 1. Exact integer period (4x2 output tile -> baked blit path).
+        let to_cell_int = Affine {
+            a: 3.0,
+            b: 0.0,
+            c: 0.0,
+            d: 4.0,
+            e: 0.25,
+            f: 0.5,
+        };
+        let mut fast_int =
+            AveragedRows::new(Arc::clone(&cell), to_cell_int, (3.0, 4.0), Depth::Eight);
+        assert!(fast_int.baked_tile.is_some());
+        let mut slow_int =
+            AveragedRows::new(Arc::clone(&cell), to_cell_int, (3.0, 4.0), Depth::Eight);
+        slow_int.baked_tile = None;
+
+        for y in -5..12 {
+            let mut got = vec![0_u8; 32 * 4];
+            let mut want = vec![0_u8; 32 * 4];
+            AveragedRows::blit_baked_8(
+                fast_int.baked_tile.as_ref().expect("baked"),
+                y,
+                -7,
+                &mut got,
+            );
+            slow_int.average_general(y, -7, &mut want);
+            for (g, w) in got.iter().zip(&want) {
+                assert!(g.abs_diff(*w) <= 1, "int period y={y}: {g} vs {w}");
+            }
+        }
+
+        // 2. Fractional period (row-preblend + cached column taps path).
+        let to_cell_frac = Affine {
+            a: 1.7,
+            b: 0.0,
+            c: 0.0,
+            d: 2.3,
+            e: 0.4,
+            f: 0.9,
+        };
+        let mut fast_frac =
+            AveragedRows::new(Arc::clone(&cell), to_cell_frac, (1.7, 2.3), Depth::Eight);
+        assert!(fast_frac.baked_tile.is_none());
+        let mut slow_frac = AveragedRows::new(cell, to_cell_frac, (1.7, 2.3), Depth::Eight);
+        for y in 0..8 {
+            let mut got = vec![0_u8; 24 * 4];
+            let mut want = vec![0_u8; 24 * 4];
+            fast_frac.average_axis_aligned_8(y, 3, &mut got);
+            slow_frac.average_general(y, 3, &mut want);
+            for (g, w) in got.iter().zip(&want) {
+                assert!(g.abs_diff(*w) <= 1, "frac period y={y}: {g} vs {w}");
+            }
+        }
     }
 }

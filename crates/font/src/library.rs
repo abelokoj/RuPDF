@@ -90,6 +90,8 @@ struct Choice {
     query: FallbackQuery,
     /// How many fonts the program had added, because a new one can change the answer.
     added: usize,
+    /// Whether host system fonts were consulted for this lookup.
+    allow_system: bool,
 }
 
 impl FontLibrary {
@@ -139,10 +141,23 @@ impl FontLibrary {
     /// returned.
     #[must_use]
     pub fn standard14(&self, name: &str) -> Option<Font> {
+        self.standard14_inner(name, true)
+    }
+
+    /// As [`Self::standard14`], but never scans host system fonts.
+    #[must_use]
+    pub fn standard14_without_system(&self, name: &str) -> Option<Font> {
+        self.standard14_inner(name, false)
+    }
+
+    fn standard14_inner(&self, name: &str, allow_system: bool) -> Option<Font> {
         let standard = Standard::from_name(name)?;
         self.added_font(|font| Standard::from_name(font.name()) == Some(standard))
             .or_else(|| self.asset(standard.asset()))
             .or_else(|| {
+                if !allow_system {
+                    return None;
+                }
                 let query = FallbackQuery {
                     weight: if standard.is_bold { 700 } else { 400 },
                     italic: standard.is_italic,
@@ -159,6 +174,17 @@ impl FontLibrary {
     /// fonts work too.
     #[must_use]
     pub fn find(&self, name: &str, query: &FallbackQuery) -> Option<Font> {
+        self.find_inner(name, query, true)
+    }
+
+    /// As [`Self::find`], but never scans host system fonts (for text-only paths when
+    /// `skip_system_fonts` is requested).
+    #[must_use]
+    pub fn find_without_system(&self, name: &str, query: &FallbackQuery) -> Option<Font> {
+        self.find_inner(name, query, false)
+    }
+
+    fn find_inner(&self, name: &str, query: &FallbackQuery, allow_system: bool) -> Option<Font> {
         let name = without_subset_tag(name);
         let style = StyleWords::of(name);
         let mut query = query.clone();
@@ -176,18 +202,38 @@ impl FontLibrary {
             })
             .min_by_key(|font| query.distance(font))
             .or_else(|| self.asset(name))
-            .or_else(|| self.standard14(name))
-            .or_else(|| self.system_font(|system| system.by_family(&[name, family], &query)))
+            .or_else(|| self.standard14_inner(name, allow_system))
+            .or_else(|| {
+                allow_system
+                    .then(|| self.system_font(|system| system.by_family(&[name, family], &query)))
+                    .flatten()
+            })
     }
 
     /// Returns a font that has a glyph for `character` and suits the text around it.
     #[must_use]
     pub fn fallback(&self, character: char, query: &FallbackQuery) -> Option<Font> {
+        self.fallback_inner(character, query, true)
+    }
+
+    /// As [`Self::fallback`], but never scans host system fonts.
+    #[must_use]
+    pub fn fallback_without_system(&self, character: char, query: &FallbackQuery) -> Option<Font> {
+        self.fallback_inner(character, query, false)
+    }
+
+    fn fallback_inner(
+        &self,
+        character: char,
+        query: &FallbackQuery,
+        allow_system: bool,
+    ) -> Option<Font> {
         let added = self.added.read().expect("lock poisoned").clone();
         let choice = Choice {
             character,
             query: query.clone(),
             added: added.len(),
+            allow_system,
         };
         if let Some(known) = self.choices.lock().expect("lock poisoned").get(&choice) {
             return known.clone();
@@ -204,6 +250,9 @@ impl FontLibrary {
                     .find(|font| font.glyph_for_char(character).is_some())
             })
             .or_else(|| {
+                if !allow_system {
+                    return None;
+                }
                 let script = script_of(character).or(query.script);
                 self.system_font(|system| system.for_char(character, script, query))
             });
@@ -789,6 +838,31 @@ mod tests {
                 .get()
                 .is_none(),
             "Standard-14 lookup must not initialize system fonts"
+        );
+    }
+
+    #[test]
+    fn without_system_lookups_never_scan_host_fonts() {
+        let library = FontLibrary::bundled().with_system_fonts();
+        assert!(
+            library
+                .find_without_system("NonExistentFontFamilyXYZ", &FallbackQuery::default())
+                .is_none()
+        );
+        assert!(
+            library
+                .fallback_without_system('\u{1F600}', &FallbackQuery::default())
+                .is_none()
+        );
+        assert!(library.standard14_without_system("Helvetica").is_some());
+        assert!(
+            library
+                .system
+                .as_ref()
+                .expect("system fonts configured")
+                .get()
+                .is_none(),
+            "*_without_system lookups must never initialize system fonts"
         );
     }
 }

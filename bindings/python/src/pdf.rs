@@ -42,6 +42,7 @@ use rupdf_pdf::writer::{OcrLayerOptions, OcrLine, OcrPage, OcrWord, add_ocr_laye
 use crate::document::{PyDocument, make_write_options};
 use crate::error::{
     map_interactive_err, map_protect_err, map_rupdf_err, map_syntax_err, map_write_pdf_err,
+    validate_dpi,
 };
 use crate::geometry::{PyPoint, PyQuad, PyRect};
 
@@ -2112,11 +2113,12 @@ impl PyPdfDocument {
         target_dpi: Option<f32>,
         jpeg_quality: Option<u8>,
     ) -> PyResult<()> {
+        let validated_dpi = target_dpi.map(validate_dpi).transpose()?;
         let file = self.current_file();
         let (updated, _) = py
             .allow_threads(move || {
                 let mut sub = ImageSubSettings::default();
-                if let Some(dpi) = target_dpi.filter(|d| d.is_finite() && *d > 0.0) {
+                if let Some(dpi) = validated_dpi {
                     sub.target_dpi = Some(dpi);
                     sub.threshold_dpi = Some(dpi * 1.5);
                 }

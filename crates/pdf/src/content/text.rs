@@ -7,7 +7,7 @@ use rupdf_core::{Matrix, Point, Rect};
 use rupdf_display::{BlendMode, Event, GlyphProgram, Group, Text, TextFont, TextSpan};
 use rupdf_font::WritingMode;
 
-use super::interpret::Interpreter;
+use super::interpret::{Interpreter, Stop};
 use super::operation::{GlyphPainting, Operation, TextMode};
 use super::paint::Shape;
 use super::type3::{GlyphKind, NoGlyphs};
@@ -99,6 +99,12 @@ impl Interpreter<'_, '_> {
         (mode, knockout): (TextMode, bool),
         (font_size, word_spacing): (f32, f32),
     ) {
+        let added = code.text.as_str().chars().count().max(1);
+        self.chars += added;
+        if self.budgets.max_chars.is_some_and(|max| self.chars > max) {
+            self.stop(Stop::BudgetExceeded("page characters"));
+            return;
+        }
         if self.frame.run.as_ref().is_some_and(|run| run.mode != mode) {
             self.flush_text();
         }

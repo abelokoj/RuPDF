@@ -30,7 +30,7 @@ use rupdf_stext::{StextOptions, TextPage};
 use crate::document::PyCancelToken;
 use crate::error::{
     map_codec_err, map_color_err, map_device_err, map_font_err, map_io_err, map_pixmap_err,
-    map_render_err,
+    map_render_err, validate_dpi,
 };
 use crate::geometry::{PyIRect, PyMatrix, PyPoint, PyRect};
 use crate::text::PyTextPage;
@@ -1211,6 +1211,7 @@ impl PyDisplayList {
         clip: Option<PyIRect>,
         cancel: Option<&PyCancelToken>,
     ) -> PyResult<PyPixmap> {
+        let eff_dpi = validate_dpi(dpi)?;
         let list = Arc::clone(&self.inner);
         let space = colorspace
             .map(|c| c.inner.clone())
@@ -1219,11 +1220,6 @@ impl PyDisplayList {
         let pixmap = py
             .allow_threads(move || {
                 let mut opts = RenderOptions::default();
-                let eff_dpi = if dpi.is_finite() && dpi > 0.0 {
-                    dpi
-                } else {
-                    72.0
-                };
                 opts.transform = matrix.map(|m| m.inner).unwrap_or_else(|| {
                     let s = eff_dpi / 72.0;
                     let base = Matrix::scale(s, s);

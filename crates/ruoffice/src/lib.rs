@@ -41,7 +41,10 @@ use rupdf_render::{RenderError, RenderOptions, Renderer, Samples, Splitting, Svg
 use rupdf_stext::{SearchError, Searcher};
 
 pub use rupdf_color::ColorSpace;
-pub use rupdf_core::{CancelToken, Diagnostics, IntRect, Limits, Matrix, Rect};
+pub use rupdf_core::{
+    BUILD_VERSION, CancelToken, Diagnostics, IntRect, Limits, Matrix, RELEASE_DATE, Rect,
+    version_banner,
+};
 pub use rupdf_display::{Layout, Link, MetadataKey, OutlineItem, PagedDocument};
 pub use rupdf_font::FontLibrary;
 pub use rupdf_output::{DocumentInfo, OutputFormat, PageExtras, SharedBuffer, WriterOptions};
@@ -1539,5 +1542,13 @@ mod tests {
             OfficeDocument::from_bytes(Arc::from(&b"%PDF-1.7\n"[..]), Some("a.pdf"), &test_opts()),
             Err(OfficeError::UnsupportedFormat)
         ));
+
+        // Version metadata re-exports match rupdf-core.
+        assert!(!BUILD_VERSION.is_empty());
+        assert_eq!(RELEASE_DATE.len(), 10);
+        assert_eq!(
+            version_banner("ruoffice"),
+            format!("ruoffice {BUILD_VERSION} ({RELEASE_DATE})")
+        );
     }
 }

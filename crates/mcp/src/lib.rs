@@ -31,6 +31,7 @@ use rupdf_output::{
 use rupdf_pdf::content::{CaseSensitivity, PageEditor, TextReplaceOptions};
 use rupdf_pdf::interactive::{FieldKind, Form};
 use rupdf_pdf::syntax::write::{WriteOptions as PdfSyntaxWriteOptions, save as save_pdf_file};
+use rupdf_pdf::writer::{ConformanceReport, ExtendedProfile, check_extended_conformance};
 use rupdf_reflow::{TemplateValue, render_docx_template_value, render_html_template_value};
 use rupdf_render::{Pixmap, Samples};
 use rupdf_stext::{
@@ -255,7 +256,8 @@ impl McpServer {
                         },
                         "serverInfo": {
                             "name": "rupdf-mcp",
-                            "version": env!("CARGO_PKG_VERSION")
+                            "version": rupdf_core::BUILD_VERSION,
+                            "releaseDate": rupdf_core::RELEASE_DATE
                         }
                     }),
                 )
@@ -939,22 +941,35 @@ impl McpServer {
 
     fn tool_validate(&self, args: &Map<String, Value>) -> Result<Vec<Value>, McpError> {
         let (_, doc) = self.open_document(args)?;
-        let pdf_a = match args.get("pdfa").and_then(Value::as_str) {
-            None | Some("") => None,
-            Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
-                "1b" | "pdf/a-1b" => PdfALevel::A1b,
-                "2b" | "pdf/a-2b" => PdfALevel::A2b,
-                "2u" | "pdf/a-2u" => PdfALevel::A2u,
-                "3b" | "pdf/a-3b" => PdfALevel::A3b,
-                "4" | "pdf/a-4" => PdfALevel::A4,
-                "4f" | "pdf/a-4f" => PdfALevel::A4f,
-                other => {
-                    return Err(McpError::InvalidArgument(format!(
-                        "unsupported pdfa level {other:?}; expected 1b, 2b, 2u, 3b, 4, or 4f"
-                    )));
+        let mut pdf_a: Option<PdfALevel> = None;
+        let mut extended_pdf_a: Option<ExtendedProfile> = None;
+        if let Some(raw) = args.get("pdfa").and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match trimmed.to_ascii_lowercase().as_str() {
+                    "1b" | "a-1b" | "pdfa-1b" | "pdf/a-1b" => pdf_a = Some(PdfALevel::A1b),
+                    "1a" | "a-1a" | "pdfa-1a" | "pdf/a-1a" => pdf_a = Some(PdfALevel::A1a),
+                    "2b" | "a-2b" | "pdfa-2b" | "pdf/a-2b" => pdf_a = Some(PdfALevel::A2b),
+                    "2u" | "a-2u" | "pdfa-2u" | "pdf/a-2u" => pdf_a = Some(PdfALevel::A2u),
+                    "2a" | "a-2a" | "pdfa-2a" | "pdf/a-2a" => pdf_a = Some(PdfALevel::A2a),
+                    "3b" | "a-3b" | "pdfa-3b" | "pdf/a-3b" => pdf_a = Some(PdfALevel::A3b),
+                    "3u" | "a-3u" | "pdfa-3u" | "pdf/a-3u" => {
+                        extended_pdf_a = Some(ExtendedProfile::PdfA3u);
+                    }
+                    "3a" | "a-3a" | "pdfa-3a" | "pdf/a-3a" => {
+                        extended_pdf_a = Some(ExtendedProfile::PdfA3a);
+                    }
+                    "4" | "a-4" | "pdfa-4" | "pdf/a-4" => pdf_a = Some(PdfALevel::A4),
+                    "4e" | "a-4e" | "pdfa-4e" | "pdf/a-4e" => pdf_a = Some(PdfALevel::A4e),
+                    "4f" | "a-4f" | "pdfa-4f" | "pdf/a-4f" => pdf_a = Some(PdfALevel::A4f),
+                    other => {
+                        return Err(McpError::InvalidArgument(format!(
+                            "unsupported pdfa level {other:?}; expected 1b, 1a, 2b, 2u, 2a, 3b, 3u, 3a, 4, 4e, or 4f"
+                        )));
+                    }
                 }
-            }),
-        };
+            }
+        }
         let pdf_ua = match args.get("pdfua").and_then(Value::as_str) {
             None | Some("") => None,
             Some(raw) => Some(match raw.trim().to_ascii_lowercase().as_str() {
@@ -971,6 +986,15 @@ impl McpServer {
         let target = Conformance { pdf_a, pdf_ua };
         let report = validate_pdf_detailed(&doc, target)
             .map_err(|err| McpError::Document(err.to_string()))?;
+        let extended_report = match (extended_pdf_a, doc.pdf_file()) {
+            (Some(profile), Some(pdf_file)) => Some(check_extended_conformance(pdf_file, profile)),
+            (Some(_), None) => {
+                return Err(McpError::InvalidArgument(
+                    "PDF/A validation requires a PDF document".to_owned(),
+                ));
+            }
+            (None, _) => None,
+        };
 
         let syntax_problems: Vec<Value> = report
             .syntax
@@ -984,7 +1008,7 @@ impl McpServer {
                 })
             })
             .collect();
-        let violations: Vec<Value> = report
+        let mut violations: Vec<Value> = report
             .conformance
             .violations
             .iter()
@@ -997,10 +1021,27 @@ impl McpServer {
                 })
             })
             .collect();
+        if let Some(ref ext) = extended_report {
+            for v in &ext.violations {
+                violations.push(json!({
+                    "standard": v.standard,
+                    "clause": v.clause,
+                    "message": v.message,
+                    "object": v.object.map(|id| id.to_string()),
+                }));
+            }
+        }
+        let valid = report.is_valid()
+            && extended_report
+                .as_ref()
+                .is_none_or(ConformanceReport::is_conformant);
+        let conformance_label = extended_pdf_a
+            .map(|p| p.label().to_owned())
+            .unwrap_or_else(|| report.conformance.conformance.to_string());
 
         let payload = json!({
-            "valid": report.is_valid(),
-            "conformance": report.conformance.conformance.to_string(),
+            "valid": valid,
+            "conformance": conformance_label,
             "syntax_problems": syntax_problems,
             "violations": violations,
         });
@@ -1656,7 +1697,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
-                    "pdfa": { "type": "string", "enum": ["1b", "2b", "2u", "3b", "4", "4f"] },
+                    "pdfa": { "type": "string", "enum": ["1b", "1a", "2b", "2u", "2a", "3b", "3u", "3a", "4", "4e", "4f"] },
                     "pdfua": { "type": "string", "enum": ["1", "2"] },
                     "password": { "type": "string" }
                 },
@@ -1929,6 +1970,14 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
         );
         assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert_eq!(
+            init["result"]["serverInfo"]["version"],
+            rupdf_core::BUILD_VERSION
+        );
+        assert_eq!(
+            init["result"]["serverInfo"]["releaseDate"],
+            rupdf_core::RELEASE_DATE
+        );
 
         // 2. notification returns None
         assert!(
@@ -2048,7 +2097,7 @@ mod tests {
                 .starts_with("iVBORw0KGgo")
         );
 
-        // 11. rupdf_validate
+        // 11. rupdf_validate (base syntax plus extended PDF/A levels 1a, 2a, 4e)
         let val = call(
             &mut server,
             json!({
@@ -2057,6 +2106,31 @@ mod tests {
             }),
         );
         assert_eq!(val["result"]["isError"], false);
+
+        for (req_id, level, expected_label) in [
+            (110, "1a", "PDF/A-1a"),
+            (111, "2a", "PDF/A-2a"),
+            (112, "4e", "PDF/A-4e"),
+        ] {
+            let ext_val = call(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0", "id": req_id, "method": "tools/call",
+                    "params": {"name": "rupdf_validate", "arguments": {"path": pdf_str, "pdfa": level}}
+                }),
+            );
+            assert_eq!(
+                ext_val["result"]["isError"], false,
+                "rupdf_validate should accept pdfa={level}: {ext_val}"
+            );
+            let ext_body: Value = serde_json::from_str(
+                ext_val["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("validate text"),
+            )
+            .expect("validate json");
+            assert_eq!(ext_body["conformance"], expected_label);
+        }
 
         // 12. rupdf_list_forms
         let forms = call(

@@ -23,11 +23,11 @@ use crate::content::{
     PaintTarget, PathPainting, Properties, ResourceKind, Step, StreamKind, TextItem, TextState,
     rewrite_pages_tracking,
 };
-use crate::resource::{Loader, PdfFont};
+use crate::resource::{Loader, LoaderOptions, PdfFont};
 use crate::syntax::write::{Garbage, WriteMode, WriteOptions, write};
 use crate::syntax::{
-    Dict, Edit, File, Lexer, Name, ObjRef, Object, OpenOptions, Page, PdfString, Stream,
-    SyntaxError, Token, decode_pdf_doc,
+    Dict, Edit, File, FileSpec, Lexer, Name, ObjRef, Object, OpenOptions, Page, PdfString, Stream,
+    SyntaxError, Token, decode_pdf_doc, read_name_tree,
 };
 
 const FLATE_LEVEL: u8 = 6;
@@ -265,9 +265,10 @@ pub struct RedactionReport {
     pub scrubbed_metadata_entries: usize,
     /// Attachments removed because they contained redacted terms.
     pub removed_attachments: usize,
-    /// Embedded files (`/Names /EmbeddedFiles` and `/FileAttachment` annotations) that were not
-    /// text-redacted (for example when `scrub_attachments` is disabled, or binary/embedded PDF
-    /// payloads that require separate inspection).
+    /// Embedded files (`/Names /EmbeddedFiles`, `/AF` associated files on catalog/pages/objects,
+    /// and `/FileAttachment` annotations) that were not text-redacted (for example when
+    /// `scrub_attachments` is disabled, or binary/embedded PDF payloads that require separate
+    /// inspection).
     pub uninspected_attachments: Vec<String>,
     /// Non-fatal warnings recorded during redaction (for example when an original image remains
     /// drawn by an unredacted page and therefore cannot be physically purged).
@@ -394,14 +395,22 @@ pub fn redact(
         || !replaced_prop_refs.is_empty()
         || !replaced_other_refs.is_empty()
     {
-        let (drawn_on_redacted, drawn_on_unredacted) =
+        let (drawn_on_redacted, drawn_on_unredacted, unredacted_pages_by_ref) =
             collect_drawn_resource_refs(edit.file(), &by_page);
         let mut sorted_images: Vec<ObjRef> = replaced_image_refs.iter().copied().collect();
         sorted_images.sort_by_key(|id| (id.number, id.generation));
         for id in sorted_images {
             if drawn_on_unredacted.contains(&id) {
+                let pages_desc = unredacted_pages_by_ref
+                    .get(&id)
+                    .filter(|pages| !pages.is_empty())
+                    .map(|pages| {
+                        let list: Vec<String> = pages.iter().map(|p| (p + 1).to_string()).collect();
+                        format!("page(s) {}", list.join(", "))
+                    })
+                    .unwrap_or_else(|| "an unredacted page".to_owned());
                 report.warnings.push(format!(
-                    "original image object {} is still drawn by an unredacted page and remains in the file",
+                    "shared raster image XObject {} is still drawn by unredacted {pages_desc} and remains in the file",
                     id.number
                 ));
             } else if drawn_on_redacted.contains(&id) {
@@ -771,70 +780,86 @@ pub fn verify_text_absent(
         check_struct_node(file, dict, &mut seen, 0, &check_str)?;
     }
 
-    // 6. Attachments if requested.
+    // 6. Attachments (including `/Names /EmbeddedFiles`, `/Catalog /AF`, `/Page /AF`,
+    // `/FileAttachment` annotations, and any other `/AF` / `/EF` embedded streams) if requested.
+    let ef_stream_nums = collect_all_ef_stream_nums(file);
     if attachments == AttachmentCheck::Include {
-        for (name, spec) in file.attachments() {
-            cancel.check()?;
-            check_str(&format!("attachment name {name}"), &name)?;
-            check_str(&format!("attachment spec {}", spec.name), &spec.name)?;
-            if let Some(desc) = &spec.description {
-                check_str(&format!("attachment {name} description"), desc)?;
-            }
-            if let Some(decoded) = spec.data(file)
-                && let Ok(text) = std::str::from_utf8(&decoded.data)
-            {
-                check_str(&format!("attachment {name} data"), text)?;
-            }
-        }
+        check_all_attachments_absent(file, &check_str, cancel)?;
     }
 
-    // 7. Live reachable auxiliary text/XML streams (such as /XFA packets, image /Metadata, or
-    // JavaScript streams) and garbage-collected / raw file string & dead-revision inspection.
-    for id in reachable_object_ids(file) {
+    // 7. Indirect object auxiliary text/XML/embedded streams (including unreachable objects so
+    // dead revisions or orphaned attachment streams cannot slip past verification).
+    for id in file.object_ids() {
         cancel.check()?;
-        if let Object::Stream(stream) = file.object(id) {
-            let subtype = read::name(file, &stream.dict, "Subtype");
-            let obj_type = read::name(file, &stream.dict, "Type");
-            if subtype.as_deref() == Some("Image")
-                && let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata")
-            {
-                let data = file.stream_bytes(&img_xmp).data;
-                let text = String::from_utf8_lossy(&data);
-                check_str(
-                    &format!("image {} /Metadata", id.number),
-                    &extract_xmp_text_values(&text),
-                )?;
+        let obj = file.object(id);
+        match obj {
+            Object::Stream(stream) => {
+                let subtype = read::name(file, &stream.dict, "Subtype");
+                let obj_type = read::name(file, &stream.dict, "Type");
+                let is_embedded_file = obj_type.as_deref() == Some("EmbeddedFile")
+                    || ef_stream_nums.contains(&id.number);
+                if subtype.as_deref() == Some("Image")
+                    && let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata")
+                {
+                    let data = file.stream_bytes(&img_xmp).data;
+                    let text = String::from_utf8_lossy(&data);
+                    check_str(
+                        &format!("image {} /Metadata", id.number),
+                        &extract_xmp_text_values(&text),
+                    )?;
+                }
+                if matches!(obj_type.as_deref(), Some("XRef" | "ObjStm" | "Metadata"))
+                    || matches!(
+                        subtype.as_deref(),
+                        Some("Image" | "Type1C" | "CIDFontType0C" | "OpenType")
+                    )
+                    || stream.dict.contains_key("Length1")
+                {
+                    continue;
+                }
+                if is_embedded_file {
+                    if attachments == AttachmentCheck::Skip {
+                        continue;
+                    }
+                    let decoded = file.stream_bytes(&stream);
+                    check_attachment_payload_absent(
+                        &format!("embedded file stream object {}", id.number),
+                        &decoded.data,
+                        &check_str,
+                    )?;
+                    continue;
+                }
+                let decoded = file.stream_bytes(&stream);
+                // If it begins like XML/HTML (e.g. XFA packet), inspect its extracted text values;
+                // otherwise inspect any PDF string literals inside it.
+                let trimmed_bytes = trim_ascii_ws(&decoded.data);
+                if trimmed_bytes.starts_with(b"<")
+                    && let Ok(xml_text) = std::str::from_utf8(&decoded.data)
+                {
+                    check_str(
+                        &format!("stream object {}", id.number),
+                        &extract_xmp_text_values(xml_text),
+                    )?;
+                } else {
+                    scan_pdf_strings_in_bytes(
+                        &decoded.data,
+                        false,
+                        &format!("stream object {}", id.number),
+                        &check_str,
+                    )?;
+                }
             }
-            if matches!(obj_type.as_deref(), Some("XRef" | "ObjStm" | "Metadata"))
-                || matches!(
-                    subtype.as_deref(),
-                    Some("Image" | "Type1C" | "CIDFontType0C" | "OpenType")
-                )
-                || stream.dict.contains_key("Length1")
-                || (attachments == AttachmentCheck::Skip
-                    && obj_type.as_deref() == Some("EmbeddedFile"))
+            Object::Dict(dict)
+                if attachments == AttachmentCheck::Include
+                    && (dict.is_type("Filespec") || dict.contains_key("EF")) =>
             {
-                continue;
+                for key in ["UF", "F", "Unix", "DOS", "Mac", "Desc"] {
+                    if let Some(text) = read::text(file, &dict, key) {
+                        check_str(&format!("filespec object {} /{key}", id.number), &text)?;
+                    }
+                }
             }
-            let decoded = file.stream_bytes(&stream);
-            // If it begins like XML/HTML (e.g. XFA packet), inspect its extracted text values;
-            // otherwise inspect any PDF string literals inside it.
-            let trimmed_bytes = trim_ascii_ws(&decoded.data);
-            if trimmed_bytes.starts_with(b"<")
-                && let Ok(xml_text) = std::str::from_utf8(&decoded.data)
-            {
-                check_str(
-                    &format!("stream object {}", id.number),
-                    &extract_xmp_text_values(xml_text),
-                )?;
-            } else {
-                scan_pdf_strings_in_bytes(
-                    &decoded.data,
-                    false,
-                    &format!("stream object {}", id.number),
-                    &check_str,
-                )?;
-            }
+            _ => {}
         }
     }
 
@@ -864,10 +889,75 @@ pub fn verify_text_absent(
         } else {
             Vec::new()
         };
-        scan_raw_pdf_bytes(raw_bytes, &excluded_att_streams, &check_str, cancel)?;
+        let empty_plain = HashSet::new();
+        let plain_text_streams = if attachments == AttachmentCheck::Include {
+            &ef_stream_nums
+        } else {
+            &empty_plain
+        };
+        scan_raw_pdf_bytes(
+            raw_bytes,
+            &excluded_att_streams,
+            plain_text_streams,
+            &check_str,
+            cancel,
+        )?;
     }
 
     Ok(())
+}
+
+/// Re-opens serialized PDF bytes and verifies that none of `terms` survive anywhere in the
+/// document: page contents, Form `XObject`s, annotations, form fields, outlines, structure tree,
+/// `/Info`, `XMP` `/Metadata`, embedded attachments (`/Names /EmbeddedFiles`, `/AF`,
+/// `/FileAttachment`, and `/EF` streams decoded as UTF-8, UTF-16BE/LE, and plain ASCII), and raw
+/// file bytes.
+///
+/// # Errors
+///
+/// Returns [`ProtectError::TextRemains`] describing the first location where a redacted term
+/// survives, or [`ProtectError::Syntax`] if `saved_pdf` cannot be parsed as a PDF.
+pub fn verify_redacted_bytes(saved_pdf: &[u8], terms: &[String]) -> Result<(), ProtectError> {
+    verify_redacted_bytes_with_options(
+        saved_pdf,
+        terms,
+        AttachmentCheck::Include,
+        None,
+        &CancelToken::default(),
+    )
+}
+
+/// Re-opens serialized PDF bytes and verifies that none of `terms` survive anywhere in the
+/// document, with explicit attachment-scanning policy, optional decryption password, and
+/// cancellation token.
+///
+/// # Errors
+///
+/// Returns [`ProtectError::TextRemains`] if any term survives, [`ProtectError::Cancelled`] if
+/// cancelled, or [`ProtectError::Syntax`] if `saved_pdf` cannot be opened.
+pub fn verify_redacted_bytes_with_options(
+    saved_pdf: &[u8],
+    terms: &[String],
+    attachments: AttachmentCheck,
+    password: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    cancel.check()?;
+    let open_opts = OpenOptions {
+        password: password.map(str::to_owned),
+        ..OpenOptions::default()
+    };
+    let reopened = File::open(Arc::from(saved_pdf), &open_opts)?;
+    let loader = Loader::new(reopened.clone(), LoaderOptions::default());
+    verify_text_absent(&reopened, &loader, terms, attachments, cancel)
+}
+
+/// Lists display names of all embedded files attached to `file` via `/Names /EmbeddedFiles`,
+/// `/Catalog /AF`, page `/AF` arrays, `/FileAttachment` annotations, and any other object `/AF`
+/// arrays.
+#[must_use]
+pub fn collect_all_attachment_names(file: &File) -> Vec<String> {
+    collect_uninspected_attachments(file, false)
 }
 
 fn verify_non_page_places_absent(
@@ -970,15 +1060,7 @@ fn verify_non_page_places_absent(
         }
     }
     if attachments == AttachmentCheck::Include {
-        for (name, spec) in file.attachments() {
-            cancel.check()?;
-            check_str(&format!("attachment name {name}"), &name)?;
-            if let Some(decoded) = spec.data(file)
-                && let Ok(text) = std::str::from_utf8(&decoded.data)
-            {
-                check_str(&format!("attachment {name} data"), text)?;
-            }
-        }
+        check_all_attachments_absent(file, &check_str, cancel)?;
     }
     Ok(())
 }
@@ -1156,16 +1238,40 @@ fn reachable_object_ids(file: &File) -> Vec<ObjRef> {
     order
 }
 
-fn collect_embedded_file_stream_offsets(_raw: &[u8], file: &File) -> Vec<u32> {
-    let mut ids = Vec::new();
+fn collect_all_ef_stream_nums(file: &File) -> HashSet<u32> {
+    let mut nums = HashSet::new();
     for id in file.object_ids() {
-        if let Object::Stream(s) = file.object(id)
-            && read::name(file, &s.dict, "Type").as_deref() == Some("EmbeddedFile")
-        {
-            ids.push(id.number);
+        match file.object(id) {
+            Object::Stream(s) => {
+                if read::name(file, &s.dict, "Type").as_deref() == Some("EmbeddedFile") {
+                    nums.insert(id.number);
+                }
+            }
+            Object::Dict(dict) => {
+                if let Object::Dict(ef) = file.get(&dict, "EF") {
+                    for (_, val) in ef.iter() {
+                        if let Some(ef_ref) = val.as_reference() {
+                            nums.insert(ef_ref.number);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    ids
+    nums
+}
+
+fn collect_embedded_file_stream_offsets(_raw: &[u8], file: &File) -> Vec<u32> {
+    let mut ids: HashSet<u32> = collect_all_ef_stream_nums(file);
+    for id in file.object_ids() {
+        if let Object::Dict(d) = file.object(id)
+            && (d.is_type("Filespec") || d.contains_key("EF"))
+        {
+            ids.insert(id.number);
+        }
+    }
+    ids.into_iter().collect()
 }
 
 fn decode_raw_stream_filters(payload: &[u8], filters: &[String]) -> Option<Vec<u8>> {
@@ -1199,6 +1305,7 @@ fn decode_raw_stream_filters(payload: &[u8], filters: &[String]) -> Option<Vec<u
 fn scan_raw_pdf_bytes(
     raw: &[u8],
     excluded_obj_nums: &[u32],
+    plain_text_stream_nums: &HashSet<u32>,
     check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
     cancel: &CancelToken,
 ) -> Result<(), ProtectError> {
@@ -1320,7 +1427,15 @@ fn scan_raw_pdf_bytes(
                             decode_raw_stream_filters(payload, &last_dict_filters)
                         && !decoded.is_empty()
                     {
-                        scan_pdf_strings_in_bytes(&decoded, true, "raw file bytes", check_str)?;
+                        if current_obj_num.is_some_and(|n| plain_text_stream_nums.contains(&n)) {
+                            check_attachment_payload_absent(
+                                "raw embedded file stream",
+                                &decoded,
+                                check_str,
+                            )?;
+                        } else {
+                            scan_pdf_strings_in_bytes(&decoded, true, "raw file bytes", check_str)?;
+                        }
                     }
                     let next_pos = (stream_start + rel_end + 9).min(raw.len());
                     lexer.seek(next_pos);
@@ -3723,104 +3838,74 @@ fn scrub_outline_dict(
     (updated, modified)
 }
 
-fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
-    let file = edit.file().clone();
-    let mut to_remove = Vec::new();
-    for (name, spec) in file.attachments() {
-        let name_hit = contains_any_term(&name, terms) || contains_any_term(&spec.name, terms);
-        let desc_hit = spec
-            .description
-            .as_deref()
-            .is_some_and(|d| contains_any_term(d, terms));
-        let data_hit = spec
-            .data(&file)
-            .filter(|d| !is_binary_or_pdf_payload(&name, &spec, &d.data, d.error.is_some()))
-            .and_then(|d| String::from_utf8(d.data).ok())
-            .is_some_and(|text| contains_any_term(&text, terms));
-        if name_hit || desc_hit || data_hit {
-            to_remove.push(name);
-        }
+fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Option<String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
+        return None;
     }
-    let mut removed = 0;
-    for name in to_remove {
-        if edit.remove_attachment(&name) {
-            removed += 1;
-        }
-    }
-
-    // Also scrub matching `/FileAttachment` annotations on pages.
-    let snap = edit.file().clone();
-    for page_index in 0..snap.page_count() {
-        let Ok(page) = snap.page(page_index) else {
-            continue;
-        };
-        let Some(page_id) = page.id() else {
-            continue;
-        };
-        let annots = read::array(&snap, page.dict(), "Annots");
-        if annots.is_empty() {
-            continue;
-        }
-        let mut page_removed = 0_usize;
-        let kept: Vec<Object> = annots
-            .into_iter()
-            .filter(|item| {
-                let resolved = snap.resolve(item);
-                let Some(adict) = resolved.as_dict() else {
-                    return true;
-                };
-                if read::name(&snap, adict, "Subtype").as_deref() != Some("FileAttachment") {
-                    return true;
-                }
-                let Some(fs_obj) = adict.get("FS") else {
-                    return true;
-                };
-                let Some(spec) = crate::syntax::FileSpec::read(&snap, fs_obj) else {
-                    return true;
-                };
-                let name_hit = contains_any_term(&spec.name, terms);
-                let desc_hit = spec
-                    .description
-                    .as_deref()
-                    .is_some_and(|d| contains_any_term(d, terms));
-                let data_hit = spec
-                    .data(&snap)
-                    .filter(|d| {
-                        !is_binary_or_pdf_payload(&spec.name, &spec, &d.data, d.error.is_some())
-                    })
-                    .and_then(|d| String::from_utf8(d.data).ok())
-                    .is_some_and(|text| contains_any_term(&text, terms));
-                if name_hit || desc_hit || data_hit {
-                    page_removed += 1;
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-        if page_removed > 0 {
-            removed += page_removed;
-            let _ = edit.update_dict(page_id, |d| {
-                if kept.is_empty() {
-                    d.remove("Annots");
-                } else {
-                    d.set("Annots", kept);
-                }
-            });
-        }
-    }
-    removed
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(if big_endian {
+            u16::from_be_bytes
+        } else {
+            u16::from_le_bytes
+        })
+        .collect();
+    String::from_utf16(&units).ok()
 }
 
-fn is_binary_or_pdf_payload(
+/// Decodes text attachment payloads encoded as UTF-8 (with optional BOM), UTF-16BE, UTF-16LE
+/// (with or without BOM), or plain ASCII text, returning `None` for binary or embedded PDF data.
+fn decode_attachment_text(
     label: &str,
-    spec: &crate::syntax::FileSpec,
+    spec: &FileSpec,
     bytes: &[u8],
     has_decode_error: bool,
-) -> bool {
-    if has_decode_error {
-        return true;
+) -> Option<String> {
+    if has_decode_error || is_pdf_payload(label, spec, bytes) {
+        return None;
     }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_bytes(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_bytes(rest, false);
+    }
+    let utf8_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if !utf8_slice.contains(&0)
+        && let Ok(text) = std::str::from_utf8(utf8_slice)
+    {
+        return Some(text.to_owned());
+    }
+    // Heuristic for BOM-less UTF-16BE / UTF-16LE ASCII text payloads.
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        let pairs = bytes.as_chunks::<2>().0;
+        let sample_len = pairs.len().min(256);
+        let be_hits = pairs[..sample_len]
+            .iter()
+            .filter(|&&[hi, lo]| hi == 0 && (lo.is_ascii_graphic() || lo.is_ascii_whitespace()))
+            .count();
+        let le_hits = pairs[..sample_len]
+            .iter()
+            .filter(|&&[lo, hi]| hi == 0 && (lo.is_ascii_graphic() || lo.is_ascii_whitespace()))
+            .count();
+        if be_hits * 10 >= sample_len * 7
+            && let Some(text) = decode_utf16_bytes(bytes, true)
+        {
+            return Some(text);
+        }
+        if le_hits * 10 >= sample_len * 7
+            && let Some(text) = decode_utf16_bytes(bytes, false)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn is_pdf_payload(label: &str, spec: &FileSpec, bytes: &[u8]) -> bool {
     let lower_label = label.to_ascii_lowercase();
     let lower_spec = spec.name.to_ascii_lowercase();
     if lower_label.ends_with(".pdf")
@@ -3832,49 +3917,128 @@ fn is_binary_or_pdf_payload(
     {
         return true;
     }
-    let trimmed = trim_ascii_ws(bytes);
-    if trimmed.starts_with(b"%PDF-") {
-        return true;
-    }
-    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
+    trim_ascii_ws(bytes).starts_with(b"%PDF-")
 }
 
-fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool) -> Vec<String> {
-    let mut uninspected: Vec<String> = Vec::new();
-    let mut record = |label: String| {
-        let display = if label.trim().is_empty() {
-            "<unnamed attachment>".to_owned()
-        } else {
-            label
-        };
-        if !uninspected.contains(&display) {
-            uninspected.push(display);
+/// Checks an embedded attachment payload (UTF-8, UTF-16BE/LE, XML, and raw ASCII) against
+/// `check_str` without requiring PDF string literal delimiters.
+fn check_attachment_payload_absent(
+    place: &str,
+    data: &[u8],
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFE, 0xFF]) {
+        if let Some(text) = decode_utf16_bytes(rest, true) {
+            check_str(place, &text)?;
         }
+        return Ok(());
+    }
+    if let Some(rest) = data.strip_prefix(&[0xFF, 0xFE]) {
+        if let Some(text) = decode_utf16_bytes(rest, false) {
+            check_str(place, &text)?;
+        }
+        return Ok(());
+    }
+    let utf8_slice = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    if !utf8_slice.contains(&0)
+        && let Ok(text) = std::str::from_utf8(utf8_slice)
+    {
+        check_str(place, text)?;
+        if trim_ascii_ws(utf8_slice).starts_with(b"<") {
+            check_str(place, &extract_xmp_text_values(text))?;
+        }
+        return Ok(());
+    }
+    // Check BOM-less UTF-16BE and UTF-16LE representations as well as lossy ASCII text.
+    if data.len() >= 4 && data.len().is_multiple_of(2) {
+        if let Some(text) = decode_utf16_bytes(data, true) {
+            check_str(place, &text)?;
+        }
+        if let Some(text) = decode_utf16_bytes(data, false) {
+            check_str(place, &text)?;
+        }
+    }
+    let lossy = String::from_utf8_lossy(data);
+    check_str(place, &lossy)?;
+    Ok(())
+}
+
+/// Checks every attachment across `/Names /EmbeddedFiles`, `/Catalog /AF`, `/Page /AF`,
+/// `/FileAttachment` annotations, and any other `/AF` array for surviving redacted terms.
+fn check_all_attachments_absent(
+    file: &File,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let mut checked_specs = HashSet::<u32>::new();
+    let check_spec = |place_prefix: &str,
+                      tree_name: Option<&str>,
+                      obj: &Object,
+                      checked_specs: &mut HashSet<u32>|
+     -> Result<(), ProtectError> {
+        if let Some(id) = obj.as_reference()
+            && !checked_specs.insert(id.number)
+        {
+            if let Some(tn) = tree_name {
+                check_str(&format!("{place_prefix} name {tn}"), tn)?;
+            }
+            return Ok(());
+        }
+        if let Some(tn) = tree_name {
+            check_str(&format!("{place_prefix} name {tn}"), tn)?;
+        }
+        let Some(spec) = FileSpec::read(file, obj) else {
+            return Ok(());
+        };
+        let label = if !spec.name.is_empty() {
+            spec.name.as_str()
+        } else {
+            tree_name.unwrap_or("<unnamed>")
+        };
+        check_str(&format!("{place_prefix} spec {label}"), &spec.name)?;
+        if let Some(desc) = &spec.description {
+            check_str(&format!("{place_prefix} {label} description"), desc)?;
+        }
+        if let Some(decoded) = spec.data(file) {
+            check_attachment_payload_absent(
+                &format!("{place_prefix} {label} data"),
+                &decoded.data,
+                check_str,
+            )?;
+        }
+        Ok(())
     };
 
-    for (tree_name, spec) in file.attachments() {
-        let label = if !spec.name.is_empty() {
-            spec.name.clone()
-        } else {
-            tree_name.clone()
-        };
-        let needs_report = if !scrubbed_text_attachments {
-            true
-        } else {
-            match spec.data(file) {
-                None => true,
-                Some(d) => is_binary_or_pdf_payload(&tree_name, &spec, &d.data, d.error.is_some()),
-            }
-        };
-        if needs_report {
-            record(label);
+    // 1. /Names /EmbeddedFiles
+    if let Object::Dict(names) = file.get(&file.root(), "Names") {
+        let ef_tree = file.get(&names, "EmbeddedFiles");
+        for (key, val) in read_name_tree(file, &ef_tree) {
+            cancel.check()?;
+            let key_text = key.to_text();
+            check_spec("attachment", Some(&key_text), &val, &mut checked_specs)?;
         }
     }
 
+    // 2. /Catalog /AF
+    for item in read::array(file, &file.root(), "AF") {
+        cancel.check()?;
+        check_spec("catalog /AF", None, &item, &mut checked_specs)?;
+    }
+
+    // 3. Per-page /AF and /FileAttachment annotations
     for page_index in 0..file.page_count() {
+        cancel.check()?;
         let Ok(page) = file.page(page_index) else {
             continue;
         };
+        let page_prefix = format!("page {} /AF", page_index + 1);
+        for item in read::array(file, page.dict(), "AF") {
+            check_spec(&page_prefix, None, &item, &mut checked_specs)?;
+        }
+        let annot_prefix = format!("page {} /FileAttachment", page_index + 1);
         for item in read::array(file, page.dict(), "Annots") {
             let resolved = file.resolve(&item);
             let Some(adict) = resolved.as_dict() else {
@@ -3883,35 +4047,488 @@ fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool)
             if read::name(file, adict, "Subtype").as_deref() != Some("FileAttachment") {
                 continue;
             }
-            let spec_opt = adict
-                .get("FS")
-                .and_then(|fs| crate::syntax::FileSpec::read(file, fs));
+            if let Some(fs_obj) = adict.get("FS") {
+                check_spec(&annot_prefix, None, fs_obj, &mut checked_specs)?;
+            }
+        }
+    }
+
+    // 4. Any other indirect dictionary or stream carrying `/AF`.
+    for id in file.object_ids() {
+        cancel.check()?;
+        let obj = file.object(id);
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        if !dict.contains_key("AF") {
+            continue;
+        }
+        let prefix = format!("object {} /AF", id.number);
+        for item in read::array(file, dict, "AF") {
+            check_spec(&prefix, None, &item, &mut checked_specs)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn collect_filespec_ef_refs(file: &File, obj: &Object, out: &mut HashSet<ObjRef>) {
+    let resolved = file.resolve(obj);
+    let Some(dict) = resolved.as_dict() else {
+        return;
+    };
+    if let Object::Dict(ef) = file.get(dict, "EF") {
+        for (_, val) in ef.iter() {
+            if let Some(ef_ref) = val.as_reference() {
+                out.insert(ef_ref);
+            }
+        }
+    }
+}
+
+fn filespec_matches_terms(
+    file: &File,
+    tree_name: Option<&str>,
+    spec: &FileSpec,
+    terms: &[String],
+) -> bool {
+    let label = tree_name.unwrap_or(spec.name.as_str());
+    let name_hit = tree_name.is_some_and(|n| contains_any_term(n, terms))
+        || contains_any_term(&spec.name, terms);
+    let desc_hit = spec
+        .description
+        .as_deref()
+        .is_some_and(|d| contains_any_term(d, terms));
+    let data_hit = spec
+        .data(file)
+        .and_then(|d| decode_attachment_text(label, spec, &d.data, d.error.is_some()))
+        .is_some_and(|text| contains_any_term(&text, terms));
+    name_hit || desc_hit || data_hit
+}
+
+fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
+    let file = edit.file().clone();
+    let mut matched_tree_names: Vec<String> = Vec::new();
+    let mut matched_spec_refs: HashSet<ObjRef> = HashSet::new();
+    let mut matched_ef_refs: HashSet<ObjRef> = HashSet::new();
+    let mut inline_removed: usize = 0;
+
+    let mut record_match = |obj: &Object| {
+        if let Some(id) = obj.as_reference() {
+            matched_spec_refs.insert(id);
+        }
+        collect_filespec_ef_refs(&file, obj, &mut matched_ef_refs);
+    };
+
+    // Pass 1: discover every matching Filespec across `/Names /EmbeddedFiles`, `/Catalog /AF`,
+    // every page `/AF`, every `/FileAttachment` annotation, any other object's `/AF`, and any
+    // standalone `/Filespec` object.
+    if let Object::Dict(names) = file.get(&file.root(), "Names") {
+        let ef_tree = file.get(&names, "EmbeddedFiles");
+        for (key, val) in read_name_tree(&file, &ef_tree) {
+            let key_str = key.to_text();
+            let hit = FileSpec::read(&file, &val)
+                .is_some_and(|spec| filespec_matches_terms(&file, Some(&key_str), &spec, terms))
+                || contains_any_term(&key_str, terms);
+            if hit {
+                matched_tree_names.push(key_str);
+                record_match(&val);
+            }
+        }
+    }
+
+    for item in read::array(&file, &file.root(), "AF") {
+        if let Some(spec) = FileSpec::read(&file, &item)
+            && filespec_matches_terms(&file, None, &spec, terms)
+        {
+            record_match(&item);
+        }
+    }
+
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        for item in read::array(&file, page.dict(), "AF") {
+            if let Some(spec) = FileSpec::read(&file, &item)
+                && filespec_matches_terms(&file, None, &spec, terms)
+            {
+                record_match(&item);
+            }
+        }
+        for item in read::array(&file, page.dict(), "Annots") {
+            let resolved = file.resolve(&item);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            if read::name(&file, adict, "Subtype").as_deref() != Some("FileAttachment") {
+                continue;
+            }
+            if let Some(fs_obj) = adict.get("FS")
+                && let Some(spec) = FileSpec::read(&file, fs_obj)
+                && filespec_matches_terms(&file, None, &spec, terms)
+            {
+                record_match(fs_obj);
+            }
+        }
+    }
+
+    for id in file.object_ids() {
+        let obj = file.object(id);
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        if dict.contains_key("AF") {
+            for item in read::array(&file, dict, "AF") {
+                if let Some(spec) = FileSpec::read(&file, &item)
+                    && filespec_matches_terms(&file, None, &spec, terms)
+                {
+                    record_match(&item);
+                }
+            }
+        }
+        if (dict.is_type("Filespec") || dict.contains_key("EF"))
+            && let Some(spec) = FileSpec::read(&file, &Object::Reference(id))
+            && filespec_matches_terms(&file, None, &spec, terms)
+        {
+            record_match(&Object::Reference(id));
+        }
+    }
+
+    // Also include any `/Names /EmbeddedFiles` tree entry whose indirect Filespec matched via
+    // `/AF` or `/FileAttachment` under a different key name.
+    if let Object::Dict(names) = file.get(&file.root(), "Names") {
+        let ef_tree = file.get(&names, "EmbeddedFiles");
+        for (key, val) in read_name_tree(&file, &ef_tree) {
+            if let Some(id) = val.as_reference()
+                && matched_spec_refs.contains(&id)
+            {
+                let key_str = key.to_text();
+                if !matched_tree_names.contains(&key_str) {
+                    matched_tree_names.push(key_str);
+                }
+            }
+        }
+    }
+
+    // Pass 2: unlink every matched attachment from `/Names /EmbeddedFiles`, `/Catalog /AF`,
+    // every page `/AF`, every `/FileAttachment` annotation, and every other object's `/AF`.
+    let mut removed_tree_inline = 0_usize;
+    for name in &matched_tree_names {
+        let had_ref = file
+            .get(&file.root(), "Names")
+            .as_dict()
+            .map(|names| read_name_tree(&file, &file.get(names, "EmbeddedFiles")))
+            .into_iter()
+            .flatten()
+            .any(|(k, v)| k.to_text() == *name && v.as_reference().is_some());
+        if edit.remove_attachment(name) && !had_ref {
+            removed_tree_inline += 1;
+        }
+    }
+    inline_removed += removed_tree_inline;
+
+    let entry_matches = |snap: &File, item: &Object| -> bool {
+        if let Some(id) = item.as_reference()
+            && matched_spec_refs.contains(&id)
+        {
+            return true;
+        }
+        FileSpec::read(snap, item)
+            .is_some_and(|spec| filespec_matches_terms(snap, None, &spec, terms))
+    };
+
+    // Catalog `/AF`.
+    let snap = edit.file().clone();
+    let cat_af = read::array(&snap, &snap.root(), "AF");
+    if !cat_af.is_empty() {
+        let mut removed_here = false;
+        let kept: Vec<Object> = cat_af
+            .into_iter()
+            .filter(|item| {
+                if entry_matches(&snap, item) {
+                    removed_here = true;
+                    if item.as_reference().is_none() {
+                        inline_removed += 1;
+                    }
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if removed_here {
+            edit.update_root(|root| {
+                if kept.is_empty() {
+                    root.remove("AF");
+                } else {
+                    root.set("AF", kept);
+                }
+            });
+        }
+    }
+
+    // Per-page `/AF` and `/FileAttachment` annotations.
+    let snap = edit.file().clone();
+    for page_index in 0..snap.page_count() {
+        let Ok(page) = snap.page(page_index) else {
+            continue;
+        };
+        let Some(page_id) = page.id() else {
+            continue;
+        };
+        let page_af = read::array(&snap, page.dict(), "AF");
+        if !page_af.is_empty() {
+            let mut removed_af = false;
+            let kept_af: Vec<Object> = page_af
+                .into_iter()
+                .filter(|item| {
+                    if entry_matches(&snap, item) {
+                        removed_af = true;
+                        if item.as_reference().is_none() {
+                            inline_removed += 1;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if removed_af {
+                let _ = edit.update_dict(page_id, |d| {
+                    if kept_af.is_empty() {
+                        d.remove("AF");
+                    } else {
+                        d.set("AF", kept_af);
+                    }
+                });
+            }
+        }
+
+        let annots = read::array(&snap, page.dict(), "Annots");
+        if !annots.is_empty() {
+            let mut removed_annot = false;
+            let kept_annots: Vec<Object> = annots
+                .into_iter()
+                .filter(|item| {
+                    let resolved = snap.resolve(item);
+                    let Some(adict) = resolved.as_dict() else {
+                        return true;
+                    };
+                    if read::name(&snap, adict, "Subtype").as_deref() != Some("FileAttachment") {
+                        return true;
+                    }
+                    let Some(fs_obj) = adict.get("FS") else {
+                        return true;
+                    };
+                    if entry_matches(&snap, fs_obj) {
+                        removed_annot = true;
+                        if fs_obj.as_reference().is_none() {
+                            inline_removed += 1;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if removed_annot {
+                let _ = edit.update_dict(page_id, |d| {
+                    if kept_annots.is_empty() {
+                        d.remove("Annots");
+                    } else {
+                        d.set("Annots", kept_annots);
+                    }
+                });
+            }
+        }
+    }
+
+    // Any remaining indirect dictionary or stream with `/AF`.
+    let snap = edit.file().clone();
+    for id in snap.object_ids() {
+        match snap.object(id) {
+            Object::Dict(dict) if dict.contains_key("AF") => {
+                let af = read::array(&snap, &dict, "AF");
+                if af.is_empty() {
+                    continue;
+                }
+                let mut removed_here = false;
+                let kept: Vec<Object> = af
+                    .into_iter()
+                    .filter(|item| {
+                        if entry_matches(&snap, item) {
+                            removed_here = true;
+                            if item.as_reference().is_none() {
+                                inline_removed += 1;
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if removed_here {
+                    let _ = edit.update_dict(id, |d| {
+                        if kept.is_empty() {
+                            d.remove("AF");
+                        } else {
+                            d.set("AF", kept);
+                        }
+                    });
+                }
+            }
+            Object::Stream(stream) if stream.dict.contains_key("AF") => {
+                let af = read::array(&snap, &stream.dict, "AF");
+                if af.is_empty() {
+                    continue;
+                }
+                let mut removed_here = false;
+                let kept: Vec<Object> = af
+                    .into_iter()
+                    .filter(|item| {
+                        if entry_matches(&snap, item) {
+                            removed_here = true;
+                            if item.as_reference().is_none() {
+                                inline_removed += 1;
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if removed_here {
+                    let mut updated = Stream::clone(&stream);
+                    if kept.is_empty() {
+                        updated.dict.remove("AF");
+                    } else {
+                        updated.dict.set("AF", kept);
+                    }
+                    edit.set(id, updated);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Pass 3: destructively nullify the underlying `/EF` stream objects and `/Filespec`
+    // dictionaries themselves so no stray or indirect reference can ever retain secret data.
+    for ef_ref in &matched_ef_refs {
+        edit.set(*ef_ref, Stream::new(Dict::new(), Vec::new()));
+    }
+    for fs_ref in &matched_spec_refs {
+        edit.set(*fs_ref, Dict::new());
+    }
+
+    matched_spec_refs.len() + inline_removed
+}
+
+fn is_binary_or_pdf_payload(
+    label: &str,
+    spec: &FileSpec,
+    bytes: &[u8],
+    has_decode_error: bool,
+) -> bool {
+    decode_attachment_text(label, spec, bytes, has_decode_error).is_none()
+}
+
+fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool) -> Vec<String> {
+    fn record_label(uninspected: &mut Vec<String>, label: String) {
+        let display = if label.trim().is_empty() {
+            "<unnamed attachment>".to_owned()
+        } else {
+            label
+        };
+        if !uninspected.contains(&display) {
+            uninspected.push(display);
+        }
+    }
+
+    let mut uninspected: Vec<String> = Vec::new();
+    let mut seen_refs: HashSet<u32> = HashSet::new();
+
+    let mut inspect_entry = |obj: &Object, fallback_label: String| {
+        if let Some(id) = obj.as_reference()
+            && !seen_refs.insert(id.number)
+        {
+            return;
+        }
+        match FileSpec::read(file, obj) {
+            None => record_label(&mut uninspected, fallback_label),
+            Some(spec) => {
+                let label = if !spec.name.is_empty() {
+                    spec.name.clone()
+                } else {
+                    fallback_label
+                };
+                let needs_report = if !scrubbed_text_attachments {
+                    true
+                } else {
+                    match spec.data(file) {
+                        None => true,
+                        Some(d) => {
+                            is_binary_or_pdf_payload(&label, &spec, &d.data, d.error.is_some())
+                        }
+                    }
+                };
+                if needs_report {
+                    record_label(&mut uninspected, label);
+                }
+            }
+        }
+    };
+
+    // 1. `/Names /EmbeddedFiles`
+    if let Object::Dict(names) = file.get(&file.root(), "Names") {
+        let ef_tree = file.get(&names, "EmbeddedFiles");
+        for (tree_name, val) in read_name_tree(file, &ef_tree) {
+            inspect_entry(&val, tree_name.to_text());
+        }
+    }
+
+    // 2. `/Catalog /AF`
+    for (idx, item) in read::array(file, &file.root(), "AF").iter().enumerate() {
+        inspect_entry(item, format!("catalog_af_{}", idx + 1));
+    }
+
+    // 3. Per-page `/AF` and `/FileAttachment` annotations
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        for (idx, item) in read::array(file, page.dict(), "AF").iter().enumerate() {
+            inspect_entry(item, format!("page_{}_af_{}", page_index + 1, idx + 1));
+        }
+        for item in read::array(file, page.dict(), "Annots") {
+            let resolved = file.resolve(&item);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            if read::name(file, adict, "Subtype").as_deref() != Some("FileAttachment") {
+                continue;
+            }
             let fallback_name = read::text(file, adict, "Contents")
                 .or_else(|| read::text(file, adict, "NM"))
                 .unwrap_or_else(|| format!("page_{}_file_attachment", page_index + 1));
-            match spec_opt {
-                None => record(fallback_name),
-                Some(spec) => {
-                    let label = if !spec.name.is_empty() {
-                        spec.name.clone()
-                    } else {
-                        fallback_name
-                    };
-                    let needs_report = if !scrubbed_text_attachments {
-                        true
-                    } else {
-                        match spec.data(file) {
-                            None => true,
-                            Some(d) => {
-                                is_binary_or_pdf_payload(&label, &spec, &d.data, d.error.is_some())
-                            }
-                        }
-                    };
-                    if needs_report {
-                        record(label);
-                    }
-                }
+            match adict.get("FS") {
+                Some(fs_obj) => inspect_entry(fs_obj, fallback_name),
+                None => inspect_entry(&Object::Null, fallback_name),
             }
+        }
+    }
+
+    // 4. Any other indirect object carrying `/AF`.
+    for id in file.object_ids() {
+        let obj = file.object(id);
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        if !dict.contains_key("AF") {
+            continue;
+        }
+        for (idx, item) in read::array(file, dict, "AF").iter().enumerate() {
+            inspect_entry(item, format!("object_{}_af_{}", id.number, idx + 1));
         }
     }
 
@@ -4394,26 +5011,36 @@ fn record_replaced_image_refs(
 }
 
 /// Collects resource `ObjRef`s (images, their masks, Form `XObjects`, and named `/Properties`)
-/// actually drawn by redacted pages and by unredacted pages.
+/// actually drawn by redacted pages and by unredacted pages, along with the unredacted page
+/// indices referencing each resource.
 fn collect_drawn_resource_refs(
     file: &File,
     redacted_pages: &BTreeMap<usize, Vec<&RedactionArea>>,
-) -> (HashSet<ObjRef>, HashSet<ObjRef>) {
+) -> (
+    HashSet<ObjRef>,
+    HashSet<ObjRef>,
+    HashMap<ObjRef, Vec<usize>>,
+) {
     let mut on_redacted = HashSet::new();
     let mut on_unredacted = HashSet::new();
+    let mut unredacted_pages_by_ref: HashMap<ObjRef, Vec<usize>> = HashMap::new();
     for page_index in 0..file.page_count() {
         let Ok(page) = file.page(page_index) else {
             continue;
         };
-        let target = if redacted_pages.contains_key(&page_index) {
-            &mut on_redacted
-        } else {
-            &mut on_unredacted
-        };
+        let is_redacted = redacted_pages.contains_key(&page_index);
+        let mut page_refs = HashSet::new();
         let resources = read::page_resources(file, &page);
         let mut visited_streams = HashSet::new();
         if let Ok(bytes) = read::page_content(file, &page) {
-            collect_stream_drawn_refs(file, &bytes, &resources, &mut visited_streams, 0, target);
+            collect_stream_drawn_refs(
+                file,
+                &bytes,
+                &resources,
+                &mut visited_streams,
+                0,
+                &mut page_refs,
+            );
         }
         // Also inspect annotation appearances on the page.
         for item in read::array(file, page.dict(), "Annots") {
@@ -4428,7 +5055,7 @@ fn collect_drawn_resource_refs(
                 match file.resolve(ap_val) {
                     Object::Stream(stream) => {
                         if let Some(id) = ap_val.as_reference() {
-                            target.insert(id);
+                            page_refs.insert(id);
                         }
                         let ap_res = match file.get(&stream.dict, "Resources") {
                             Object::Dict(d) => d,
@@ -4441,14 +5068,14 @@ fn collect_drawn_resource_refs(
                             &ap_res,
                             &mut visited_streams,
                             1,
-                            target,
+                            &mut page_refs,
                         );
                     }
                     Object::Dict(states) => {
                         for (_, st_val) in states.iter() {
                             if let Object::Stream(stream) = file.resolve(st_val) {
                                 if let Some(id) = st_val.as_reference() {
-                                    target.insert(id);
+                                    page_refs.insert(id);
                                 }
                                 let ap_res = match file.get(&stream.dict, "Resources") {
                                     Object::Dict(d) => d,
@@ -4461,7 +5088,7 @@ fn collect_drawn_resource_refs(
                                     &ap_res,
                                     &mut visited_streams,
                                     1,
-                                    target,
+                                    &mut page_refs,
                                 );
                             }
                         }
@@ -4470,8 +5097,19 @@ fn collect_drawn_resource_refs(
                 }
             }
         }
+        if is_redacted {
+            on_redacted.extend(page_refs);
+        } else {
+            for id in page_refs {
+                on_unredacted.insert(id);
+                unredacted_pages_by_ref
+                    .entry(id)
+                    .or_default()
+                    .push(page_index);
+            }
+        }
     }
-    (on_redacted, on_unredacted)
+    (on_redacted, on_unredacted, unredacted_pages_by_ref)
 }
 
 fn collect_stream_drawn_refs(
@@ -5773,7 +6411,13 @@ mod tests {
             Ok(())
         };
         assert!(matches!(
-            scan_raw_pdf_bytes(raw_hex_pdf.as_bytes(), &[], &check, &CancelToken::default()),
+            scan_raw_pdf_bytes(
+                raw_hex_pdf.as_bytes(),
+                &[],
+                &HashSet::new(),
+                &check,
+                &CancelToken::default()
+            ),
             Err(ProtectError::TextRemains(_))
         ));
 
@@ -5793,7 +6437,13 @@ mod tests {
             Ok(())
         };
         assert!(matches!(
-            scan_raw_pdf_bytes(&raw_rl_pdf, &[], &check_rl, &CancelToken::default()),
+            scan_raw_pdf_bytes(
+                &raw_rl_pdf,
+                &[],
+                &HashSet::new(),
+                &check_rl,
+                &CancelToken::default()
+            ),
             Err(ProtectError::TextRemains(_))
         ));
     }
@@ -5850,6 +6500,222 @@ mod tests {
             !clean_bytes
                 .windows(b"PatternSecret".len())
                 .any(|w| w == b"PatternSecret")
+        );
+    }
+
+    #[test]
+    fn redacts_all_seven_attachment_and_af_link_combinations_and_verifies_bytes() {
+        #[derive(Clone, Copy)]
+        enum Mode {
+            ListOnly,
+            AnnotOnly,
+            ListAndDocAf,
+            ListAndPageAf,
+            AnnotAndDocAf,
+            DocAfOnly,
+            PageAfOnly,
+        }
+
+        let secret = "S01_SECRET_TOKEN_9482";
+        let payload = format!("Internal memo containing {secret} in plain text.\n");
+
+        let build_fixture = |mode: Mode| -> File {
+            let base = page_file(
+                "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+                &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+                "",
+            );
+            let mut edit = Edit::new(&base);
+            let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
+            let spec = FileSpec {
+                name: "memo.txt".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                relationship: Some(Name::new("Supplement")),
+                ..FileSpec::default()
+            };
+            let fs_ref = match mode {
+                Mode::ListOnly | Mode::ListAndDocAf | Mode::ListAndPageAf => {
+                    edit.attach_file(&spec, payload.as_bytes())
+                }
+                Mode::AnnotOnly | Mode::AnnotAndDocAf | Mode::DocAfOnly | Mode::PageAfOnly => {
+                    edit.embed_file(&spec, payload.as_bytes())
+                }
+            };
+            if matches!(mode, Mode::AnnotOnly | Mode::AnnotAndDocAf) {
+                let mut annot = Dict::new();
+                annot.set("Type", Object::name("Annot"));
+                annot.set("Subtype", Object::name("FileAttachment"));
+                annot.set(
+                    "Rect",
+                    vec![
+                        Object::Int(120),
+                        Object::Int(10),
+                        Object::Int(140),
+                        Object::Int(30),
+                    ],
+                );
+                annot.set("FS", fs_ref);
+                let annot_ref = edit.add(annot);
+                edit.update_dict(page_id, |d| d.set("Annots", vec![Object::from(annot_ref)]))
+                    .expect("page annot");
+            }
+            if matches!(
+                mode,
+                Mode::ListAndDocAf | Mode::AnnotAndDocAf | Mode::DocAfOnly
+            ) {
+                edit.update_root(|root| root.set("AF", vec![Object::Reference(fs_ref)]));
+            }
+            if matches!(mode, Mode::ListAndPageAf | Mode::PageAfOnly) {
+                edit.update_dict(page_id, |d| d.set("AF", vec![Object::Reference(fs_ref)]))
+                    .expect("page AF");
+            }
+            edit.commit()
+        };
+
+        let modes = [
+            ("list-only", Mode::ListOnly),
+            ("annot-only", Mode::AnnotOnly),
+            ("list+doc-AF", Mode::ListAndDocAf),
+            ("list+page-AF", Mode::ListAndPageAf),
+            ("annot+doc-AF", Mode::AnnotAndDocAf),
+            ("doc-AF-only", Mode::DocAfOnly),
+            ("page-AF-only", Mode::PageAfOnly),
+        ];
+
+        for (label, mode) in modes {
+            let file = build_fixture(mode);
+            let loader = test_loader(file.clone());
+            let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 80.0));
+
+            // 1. Plain redact (scrub_attachments = false) must flag the attachment as uninspected
+            // across ALL 7 rows (including Doc /AF only and Page /AF only).
+            let plain_opts = RedactOptions {
+                default_overlay: None,
+                scrub_attachments: false,
+                verify_removed: true,
+                ..RedactOptions::default()
+            };
+            let (plain_out, plain_report) = redact(
+                &file,
+                &loader,
+                &[area.clone()],
+                &plain_opts,
+                &CancelToken::default(),
+            )
+            .expect("plain redacts");
+            assert!(
+                plain_report
+                    .uninspected_attachments
+                    .iter()
+                    .any(|n| n == "memo.txt"),
+                "mode {label}: plain redact must flag uninspected attachment, got {:?}",
+                plain_report.uninspected_attachments
+            );
+            // Mandatory post-save check with AttachmentCheck::Include MUST fail because the
+            // uninspected plain-text attachment still contains the secret.
+            assert!(
+                matches!(
+                    verify_redacted_bytes(plain_out.source(), &[secret.to_owned()]),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "mode {label}: verify_redacted_bytes must detect surviving plain-text secret"
+            );
+
+            // 2. With scrub_attachments = true, ALL links (/Names/EmbeddedFiles, /Catalog/AF,
+            // /Page/AF, /FileAttachment) AND the /EF stream must be gone and post-save check passes.
+            let scrub_opts = RedactOptions {
+                default_overlay: None,
+                scrub_attachments: true,
+                extra_terms: vec![secret.to_owned()],
+                verify_removed: true,
+                ..RedactOptions::default()
+            };
+            let (clean, scrub_report) = redact(
+                &file,
+                &loader,
+                &[area],
+                &scrub_opts,
+                &CancelToken::default(),
+            )
+            .expect("scrub redacts");
+            assert!(
+                scrub_report.removed_attachments >= 1,
+                "mode {label}: expected removed_attachments >= 1"
+            );
+            assert!(
+                scrub_report.uninspected_attachments.is_empty(),
+                "mode {label}: expected zero uninspected attachments, got {:?}",
+                scrub_report.uninspected_attachments
+            );
+            assert!(
+                collect_all_attachment_names(&clean).is_empty(),
+                "mode {label}: expected zero remaining attachments"
+            );
+            verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+                .expect("mode must pass post-save verification");
+            assert!(
+                !clean
+                    .source()
+                    .windows(secret.len())
+                    .any(|w| w == secret.as_bytes()),
+                "mode {label}: raw bytes must not contain secret"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_redacted_bytes_catches_surviving_utf16_attachment_secret() {
+        let base = page_file("", "BT ET", "");
+        let mut edit = Edit::new(&base);
+        let mut utf16 = vec![0xFE_u8, 0xFF];
+        for unit in "UTF16_CLASSIFIED_777".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_be_bytes());
+        }
+        let spec = FileSpec::new("notes.txt");
+        let fs_ref = edit.embed_file(&spec, &utf16);
+        edit.update_root(|root| root.set("AF", vec![Object::Reference(fs_ref)]));
+        let saved = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+
+        assert!(matches!(
+            verify_redacted_bytes(&saved, &["UTF16_CLASSIFIED_777".to_owned()]),
+            Err(ProtectError::TextRemains(_))
+        ));
+    }
+
+    #[test]
+    fn redacting_shared_raster_image_warns_about_unredacted_pages() {
+        let img = stream(
+            "/Type/XObject/Subtype/Image/Width 4/Height 4/BitsPerComponent 8/ColorSpace/DeviceGray",
+            "0123456789ABCDEF",
+        );
+        let c0 = stream("", "q 100 0 0 100 0 0 cm /Im1 Do Q");
+        let c1 = stream("", "q 100 0 0 100 0 0 cm /Im1 Do Q");
+        let file = open_text(&format!(
+            "1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj \
+             2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2/MediaBox[0 0 100 100]>>endobj \
+             3 0 obj<</Type/Page/Parent 2 0 R/Resources<</XObject<</Im1 6 0 R>>>>/Contents 5 0 R>>endobj \
+             4 0 obj<</Type/Page/Parent 2 0 R/Resources<</XObject<</Im1 6 0 R>>>>/Contents 7 0 R>>endobj \
+             5 0 obj{c0}endobj \
+             6 0 obj{img}endobj \
+             7 0 obj{c1}endobj"
+        ));
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 0.0, 50.0, 50.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (_clean, report) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+        assert_eq!(report.blanked_images, 1);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("shared raster image") && w.contains("page(s) 2")),
+            "expected shared raster image warning mentioning page 2, got {:?}",
+            report.warnings
         );
     }
 }

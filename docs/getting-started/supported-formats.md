@@ -13,7 +13,7 @@ All 29 variants defined in `rupdf_core::DocumentFormat` (non-exhaustive):
 | `Pdf` | `.pdf` | `application/pdf`, `application/x-pdf` | `%PDF-` header (scanned within first 1,024 bytes); PDF 1.0–2.0, XRef repair, encryption, forms, annotations, layers (OCG), signatures, XFA, PDF/A/UA/X |
 | `Xps` | `.xps`, `.oxps` | `application/oxps`, `application/vnd.ms-xpsdocument` | ZIP containing `.fdseq` or `.fpage` parts; fixed-page vector & text rendering |
 | `Svg` | `.svg` (`.svgz` via `Gzip`) | `image/svg+xml`, `image/svg` | Root `<svg>` element; vector paths, gradients, text, masks, and rasterized SVG pixel filters |
-| `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`); pure-Rust bounded PostScript graphics subset reader (paths, fills/strokes, RGB/CMYK/Gray colors, transforms, clipping, fonts/text, `image`/`colorimage`, honoring `Limits` &amp; `CancelToken`; arbitrary Turing-complete PostScript constructs return `Unsupported`) |
+| `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`); pure-Rust bounded PostScript graphics subset reader (paths, fills/strokes, RGB/CMYK/Gray colors, transforms, clipping, fonts/text, `image`/`colorimage`, `copy`, common prolog stack/dict/array ops, and step/depth/memory-bounded `if`/`ifelse`/`for`/`repeat`/`loop`/`exit` control flow honoring `Limits` &amp; `CancelToken`; unsupported operators fail cleanly naming the offending operator) |
 | `DjVu` | `.djvu`, `.djv` | `image/vnd.djvu`, `image/x-djvu` | `AT&TFORM` container signature; multi-page scanned document decoding (`INFO`, `BZZ`, `IW44` `BG44`/masked `FG44`, `BGjp`, `TXTa`/`TXTz`; bitonal `Sjbz` JB2 returns `Unsupported`) |
 | `Ofd` | `.ofd` | `application/ofd`, `application/vnd.ofd` | ZIP containing `ofd.xml`; GB/T 33190 Open Fixed-layout Document |
 | `Cbz` | `.cbz`, `.cbt`, `.cbr`, `.cb7`, `.zip`, `.tar`, `.rar`, `.7z`, `.cab` | `application/vnd.comicbook+zip`, `application/x-cbz`, `application/x-cbt`, `application/x-cbr`, `application/x-cb7`, etc. | Archive signatures (`PK`, `ustar`, `Rar!`, `7z`, `MSCF`) containing naturally sorted page images (`7z` gated by `sevenz` feature) |
@@ -114,7 +114,7 @@ All 35 variants defined in `rupdf_output::OutputFormat` (written via `rupdf::cre
 |---|---|---|---|
 | `Docx` | `docx` | `application/vnd.openxmlformats-officedocument.wordprocessingml.document` | Reconstructed Word document from semantic text, tables, and images |
 | `Odt` | `odt` | `application/vnd.oasis.opendocument.text` | OpenDocument Text export |
-| `Xlsx` | `xlsx` | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` | Excel workbook populated from detected document tables |
+| `Xlsx` | `xlsx` | `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` | Excel workbook populated from detected document tables (emits a structured warning if no tables are detected) |
 | `Ods` | `ods` | `application/vnd.oasis.opendocument.spreadsheet` | OpenDocument Spreadsheet populated from detected tables |
 | `Pptx` | `pptx` | `application/vnd.openxmlformats-officedocument.presentationml.presentation` | PowerPoint presentation with one slide per page |
 | `Epub` | `epub` | `application/epub+zip` | Reflowable EPUB e-book with chapters and navigation |

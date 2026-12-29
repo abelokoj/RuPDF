@@ -22,9 +22,9 @@ pub use certificate::Certificate;
 pub use chain::{CertificateChain, ChainEnd, ChainProblem};
 pub use key::{DigestAlgorithm, SignatureAlgorithm, SignatureCheck};
 pub use pdf::{
-    ByteRangeCoverage, Certification, FieldLock, LaterChanges, SignOptions, SignatureLevel,
-    SignatureReport, TimestampReport, VerifyOptions, add_document_timestamp, add_ltv,
-    clear_signature, sign_document, verify, verify_signature,
+    ByteRangeCoverage, Certification, FieldLock, LaterChanges, SignOptions, SignResult,
+    SignatureLevel, SignatureReport, TimestampReport, VerifyOptions, add_document_timestamp,
+    add_ltv, clear_signature, sign_document, sign_document_with_report, verify, verify_signature,
 };
 pub use revisions::{
     RevisionChange, RevisionDiff, RevisionInfo, diff_revisions, extract_revision, open_revision,

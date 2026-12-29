@@ -45,8 +45,11 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         if is_plain_or_winansi
             && let Some(cjk) = detect_legacy_cjk_simple_font(&raw_base_font(scope, dict))
         {
-            let font =
-                descriptor.substitute(scope, &cjk.decoded_name, cjk.sample, Some(cjk.language));
+            let font = (!scope.loader().skip_system_fonts())
+                .then(|| {
+                    descriptor.substitute(scope, &cjk.decoded_name, cjk.sample, Some(cjk.language))
+                })
+                .flatten();
             let cjk_width = descriptor
                 .missing_width
                 .filter(|&w| w > 0.0)
@@ -127,7 +130,19 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             is_symbolic: descriptor.is_symbolic(),
             has_encoding,
         },
-        None => Finder::Substitute(descriptor.substitute(scope, &name, 'a', None)),
+        None => {
+            if scope.loader().skip_system_fonts() {
+                let metrics_suffice = (widths.is_stated() || standard.is_none())
+                    && (to_unicode.is_some() || has_encoding || standard.is_some());
+                Finder::Substitute(if metrics_suffice {
+                    None
+                } else {
+                    standard.and_then(|s| scope.loader().fonts().standard14(s))
+                })
+            } else {
+                Finder::Substitute(descriptor.substitute(scope, &name, 'a', None))
+            }
+        }
     };
     let font = finder.font();
     // Per ISO 32000-2 Tables 111 & 122, when `/Widths` is stated and a `/FontDescriptor` exists,

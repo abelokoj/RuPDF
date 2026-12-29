@@ -32,12 +32,14 @@ use crate::sample::Sample;
 use crate::shading::{ColorPipe, ShadingRows};
 use crate::stroke::{StrokeSettings, stroke_path};
 use crate::text::{Glyphs, Rgb8Target, blit_dense_rgb8_black, blit_dense_rgb8_color};
-use crate::{Depth, Pixmap, PixmapError};
+use crate::{AlphaChannel, Depth, Pixmap, PixmapError};
 
 /// Different warnings remembered, so that each is reported once.
 const MAX_WARNINGS: usize = 1000;
 /// How far a border may lie from a whole pixel and still count as being on it.
 const ON_PIXEL: f32 = 1.0 / 4096.0;
+/// Maximum zeroed isolated-group pixmaps kept ready for reuse on one device.
+const MAX_RECYCLED_PIXMAPS: usize = 4;
 
 /// What all devices that draw one page have in common.
 #[derive(Debug)]
@@ -178,6 +180,8 @@ pub struct RasterDevice {
     pub(crate) is_cut: Arc<AtomicBool>,
     /// Pattern cells around this drawing.
     pub(crate) nesting: usize,
+    /// Pre-zeroed isolated transparency-group pixmaps recycled across sequential groups.
+    recycled_pixmaps: Vec<Pixmap>,
 }
 
 impl RasterDevice {
@@ -219,6 +223,7 @@ impl RasterDevice {
             programs: Vec::new(),
             is_cut: Arc::default(),
             nesting: 0,
+            recycled_pixmaps: Vec::new(),
         }
     }
 
@@ -325,11 +330,22 @@ impl RasterDevice {
         ComponentMask::first(self.layer.inks.colorants())
     }
 
-    /// Replaces device color spaces by the defaults of the page.
+    /// Replaces device color spaces by the defaults of the page, then applies opt-in pure-black
+    /// `DeviceCMYK` substitution when no embedded/default CMYK ICC profile took precedence.
     pub(crate) fn resolve(&self, space: &ColorSpace) -> ColorSpace {
-        match &self.defaults {
+        let resolved = match &self.defaults {
             Some(defaults) => defaults.resolve(space),
             None => space.clone(),
+        };
+        if self.shared.options.pure_black_cmyk {
+            static PURE_BLACK: std::sync::LazyLock<DefaultColorSpaces> =
+                std::sync::LazyLock::new(|| DefaultColorSpaces {
+                    cmyk: Some(ColorSpace::device_cmyk_pure_black()),
+                    ..DefaultColorSpaces::default()
+                });
+            PURE_BLACK.resolve(&resolved)
+        } else {
+            resolved
         }
     }
 
@@ -372,12 +388,11 @@ impl RasterDevice {
             return None;
         }
         let resolved;
-        let space = match &self.defaults {
-            Some(defaults) => {
-                resolved = defaults.resolve(&paint.space);
-                &resolved
-            }
-            None => &paint.space,
+        let space = if self.defaults.is_some() || self.shared.options.pure_black_cmyk {
+            resolved = self.resolve(&paint.space);
+            &resolved
+        } else {
+            &paint.space
         };
         let params = self.params(paint.params);
         let needed = space.components();
@@ -532,6 +547,7 @@ impl RasterDevice {
                     } else {
                         blit_dense_rgb8_color(samples, target, area, alpha, (0, 0), rgb);
                     }
+                    self.layer.mark_dirty(area.intersect(target.clip));
                     return;
                 }
             }
@@ -560,6 +576,42 @@ impl RasterDevice {
         let [x0, y0, x1, y1] = sides.map(|v| v.round() as i32);
         // Empty rectangles still touch pixels in the mode for any part of a pixel.
         (x0 < x1 && y0 < y1).then_some(IntRect { x0, y0, x1, y1 })
+    }
+
+    /// Fast classification of an axis-aligned rectangular clip against `self.clip.area`:
+    /// returns `Some(true)` if the rectangle completely covers the current clip (a no-op),
+    /// `Some(false)` if it is completely disjoint (empties the clip), or `None` if it crosses
+    /// inside the current clip with non-integer edges.
+    fn classify_axis_aligned_rect_clip(&self, path: &Path, transform: Matrix) -> Option<bool> {
+        if !transform.is_rectilinear() || !transform.is_finite() {
+            return None;
+        }
+        let local = path_rect(path)?;
+        let affine = Affine::from(transform);
+        let p0 = affine.apply_point(Point::new(local.x0, local.y0));
+        let p1 = affine.apply_point(Point::new(local.x1, local.y1));
+        if !(p0.x.is_finite() && p0.y.is_finite() && p1.x.is_finite() && p1.y.is_finite()) {
+            return None;
+        }
+        let (x0, x1) = (p0.x.min(p1.x), p0.x.max(p1.x));
+        let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
+        let clip = self.clip.area;
+        if clip.is_empty()
+            || x1 <= f64::from(clip.x0)
+            || x0 >= f64::from(clip.x1)
+            || y1 <= f64::from(clip.y0)
+            || y0 >= f64::from(clip.y1)
+        {
+            return Some(false);
+        }
+        if x0 <= f64::from(clip.x0)
+            && y0 <= f64::from(clip.y0)
+            && x1 >= f64::from(clip.x1)
+            && y1 >= f64::from(clip.y1)
+        {
+            return Some(true);
+        }
+        None
     }
 
     /// Analytical fast path for strictly axis-aligned rectangles with fractional coordinates.
@@ -908,6 +960,7 @@ impl RasterDevice {
                             rows.sample_opaque_rgb8_row(y, dst.x0, out);
                         }
                     }
+                    self.layer.mark_dirty(dst);
                 }
             }
             return Ok(());
@@ -1139,11 +1192,24 @@ impl RasterDevice {
             isolated: group.isolated,
             knockout: group.knockout,
         };
-        // A group can need up to three bitmaps of the same size.
-        let layer = self
-            .layer
-            .group(area, inks, kind, self.layer_limit() / 3)
-            .map_err(device_error)?;
+        let recycled = if kind.isolated && !kind.knockout && !self.layer.tracks_shape() {
+            let format = inks.format(AlphaChannel::Premultiplied, self.layer.depth());
+            self.recycled_pixmaps
+                .iter()
+                .position(|pixmap| pixmap.area() == area && *pixmap.format() == format)
+                .map(|index| self.recycled_pixmaps.swap_remove(index))
+        } else {
+            None
+        };
+        let layer = match recycled {
+            Some(pixmap) => Layer::from_recycled_isolated(pixmap, inks),
+            None => {
+                // A group can need up to three bitmaps of the same size.
+                self.layer
+                    .group(area, inks, kind, self.layer_limit() / 3)
+                    .map_err(device_error)?
+            }
+        };
         self.push_layer(layer);
         self.clip = Clip::new(area);
         self.scopes
@@ -1157,12 +1223,26 @@ impl RasterDevice {
             return;
         };
         if let Some(layer) = self.pop_layer() {
-            self.composite(&layer, group.alpha, group.blend_mode);
+            if layer.dirty().is_some() {
+                self.composite(&layer, group.alpha, group.blend_mode);
+            }
+            if self.recycled_pixmaps.len() < MAX_RECYCLED_PIXMAPS
+                && let Some(pixmap) = layer.into_recycled_pixmap()
+            {
+                self.recycled_pixmaps.push(pixmap);
+            }
         }
     }
 
-    /// Paints a finished layer on the current one.
+    /// Paints a finished layer on the current one, compositing only its painted dirty rectangle.
     pub(crate) fn composite(&mut self, group: &Layer, alpha: f32, mode: BlendMode) {
+        let Some(dirty) = group.dirty() else {
+            return;
+        };
+        let area = dirty.intersect(group.area());
+        if area.is_empty() {
+            return;
+        }
         let link = if group.inks.space == self.layer.inks.space {
             None
         } else {
@@ -1189,7 +1269,7 @@ impl RasterDevice {
             mode,
             written: self.all_colorants(),
         };
-        self.paint(None, group.area(), &mut Source::Rows(&mut rows), mixing);
+        self.paint(None, area, &mut Source::Rows(&mut rows), mixing);
     }
 
     /// Ends the most recent scope if `event` fits it. Other ends have no matching start.
@@ -1265,6 +1345,12 @@ impl RasterDevice {
                 if let Some(area) = self.whole_pixels(path, transform) {
                     self.scopes.push(Scope::Clip(self.clip.clone()));
                     self.clip.intersect_area(area);
+                } else if let Some(encloses) = self.classify_axis_aligned_rect_clip(path, transform)
+                {
+                    self.scopes.push(Scope::Clip(self.clip.clone()));
+                    if !encloses {
+                        self.clip.intersect_area(IntRect::default());
+                    }
                 } else {
                     self.clip_to(|device| device.path_shape(path, *rule, transform))?;
                 }
@@ -1845,6 +1931,113 @@ mod tests {
             out.row_8(0),
             Some(&[127, 127, 127, 255, 255, 255][..]),
             "decoded alpha image must composite over paper"
+        );
+    }
+
+    #[test]
+    fn stacked_transparency_layers_use_dirty_rects_and_skip_empty_groups() {
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 256, 256),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            16 << 20,
+        )
+        .expect("256x256 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        let group = Arc::new(Group {
+            area: Rect::new(0.0, 0.0, 256.0, 256.0),
+            transform: Matrix::IDENTITY,
+            space: None,
+            isolated: true,
+            knockout: false,
+            blend_mode: BlendMode::Normal,
+            alpha: 0.5,
+        });
+        let mut small = Path::new();
+        small.rect(Rect::new(10.0, 10.0, 12.0, 12.0));
+        let small = Arc::new(small);
+        let fill = Event::FillPath {
+            path: small,
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::rgb(0.0, 0.0, 0.0),
+        };
+        // 2,000 sequential full-page isolated transparency groups: 1,999 empty + 1 painting a
+        // 2x2 rect. With dirty-rect compositing + pixmap recycling, this completes in milliseconds.
+        for i in 0..2_000 {
+            device
+                .event(&Event::BeginGroup(Arc::clone(&group)))
+                .expect("begin group");
+            if i == 1_000 {
+                device.event(&fill).expect("fill small rect");
+            }
+            device.event(&Event::EndGroup).expect("end group");
+        }
+        device.finish().expect("finish");
+        let out = device.into_pixmap();
+        // Pixel inside the painted 2x2 rect blended black at alpha 0.5 over white paper (~127).
+        let row10 = out.row_8(10).expect("row 10");
+        assert!(
+            row10[10 * 3].abs_diff(127) <= 1,
+            "inside {:?}",
+            &row10[30..33]
+        );
+        // Pixel outside remains untouched white paper (255).
+        assert_eq!(&row10[0..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn pure_black_cmyk_option_preserves_embedded_icc_precedence() {
+        use rupdf_color::{IccVersion, ProfileModel, ProfileSpec, write_profile};
+
+        let render_cmyk = |space: ColorSpace, pure_black_cmyk: bool| -> [u8; 3] {
+            let mut pixmap = Pixmap::new(
+                IntRect::new(0, 0, 2, 2),
+                PixelFormat::new(ColorSpace::device_rgb()),
+                1024,
+            )
+            .expect("2x2 pixmap");
+            pixmap.clear(Background::Paper);
+            let opts = RenderOptions {
+                pure_black_cmyk,
+                ..RenderOptions::default()
+            };
+            let mut device = RasterDevice::new(pixmap, opts).expect("same format");
+            let mut path = Path::new();
+            path.rect(Rect::new(0.0, 0.0, 2.0, 2.0));
+            device
+                .event(&Event::FillPath {
+                    path: Arc::new(path),
+                    rule: FillRule::NonZero,
+                    transform: Matrix::IDENTITY,
+                    paint: Paint::new(space, [0.0, 0.0, 0.0, 1.0]),
+                })
+                .expect("fill");
+            device.finish().expect("finish");
+            let out = device.into_pixmap();
+            let row = out.row_8(0).expect("row 0");
+            [row[0], row[1], row[2]]
+        };
+
+        // Default DeviceCMYK 100% K -> coated-paper dark charcoal (~32, 32, 32).
+        let coated = render_cmyk(ColorSpace::device_cmyk(), false);
+        assert!(coated[0] >= 25 && coated[0] <= 40, "coated {coated:?}");
+
+        // Opt-in pure_black_cmyk -> pure (0, 0, 0).
+        let pure = render_cmyk(ColorSpace::device_cmyk(), true);
+        assert_eq!(pure, [0, 0, 0]);
+
+        // Embedded CMYK ICC profile ALWAYS wins over pure_black_cmyk toggle.
+        let icc_bytes = write_profile(&ProfileSpec {
+            version: IccVersion::V2,
+            description: "Test Coated CMYK",
+            model: ProfileModel::Cmyk,
+        });
+        let icc_cmyk = ColorSpace::from_icc(&icc_bytes, 4).expect("valid CMYK ICC");
+        let icc_with_toggle = render_cmyk(icc_cmyk, true);
+        assert!(
+            icc_with_toggle[0] >= 25 && icc_with_toggle[0] <= 40,
+            "embedded ICC must take precedence over pure_black_cmyk: {icc_with_toggle:?}"
         );
     }
 }

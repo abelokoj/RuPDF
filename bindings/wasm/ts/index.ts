@@ -124,31 +124,50 @@ let wasmMemory: WebAssembly.Memory | null = null;
  * Initializes the compiled `rupdf_wasm` module.
  *
  * Call once before constructing RuPDF classes, or pass an already loaded `wasm-bindgen` module
- * (useful in custom bundlers, Web Workers, or Node.js tests).
+ * (useful in custom bundlers, Web Workers, or Node.js tests). When invoked with no arguments,
+ * automatically loads `../pkg-node/rupdf_wasm.js` in Node.js and `../pkg/rupdf_wasm.js` in
+ * browsers.
  */
 export async function initRuPdf(
   moduleOrUrl?: WasmBindingsModule | string | URL,
   wasmBinaryUrl?: string | URL | BufferSource,
 ): Promise<void> {
   if (moduleOrUrl && typeof moduleOrUrl === "object" && !(moduleOrUrl instanceof URL)) {
-    wasmModule = moduleOrUrl;
-    if (typeof moduleOrUrl.default === "function") {
-      const exports = await moduleOrUrl.default(wasmBinaryUrl);
-      wasmMemory = exports?.memory ?? moduleOrUrl.memory ?? null;
+    const resolved =
+      moduleOrUrl.default && typeof moduleOrUrl.default === "object"
+        ? (moduleOrUrl.default as WasmBindingsModule)
+        : moduleOrUrl;
+    wasmModule = resolved;
+    if (typeof resolved.default === "function") {
+      const exports = await resolved.default(wasmBinaryUrl);
+      wasmMemory = exports?.memory ?? resolved.memory ?? null;
     } else {
-      wasmMemory = moduleOrUrl.memory ?? null;
+      wasmMemory = resolved.memory ?? null;
     }
     return;
   }
-  const importPath = moduleOrUrl ? String(moduleOrUrl) : "../pkg/rupdf_wasm.js";
+
+  const isNode =
+    typeof globalThis === "object" &&
+    typeof (globalThis as { process?: { versions?: { node?: unknown } } }).process?.versions?.node === "string";
+
+  const importPath = moduleOrUrl
+    ? String(moduleOrUrl)
+    : isNode
+      ? "../pkg-node/rupdf_wasm.js"
+      : "../pkg/rupdf_wasm.js";
   const loaded = (await import(/* @vite-ignore */ importPath)) as WasmBindingsModule;
-  if (typeof loaded.default === "function") {
-    const exports = await loaded.default(wasmBinaryUrl);
-    wasmMemory = exports?.memory ?? loaded.memory ?? null;
+  const resolved =
+    loaded.default && typeof loaded.default === "object"
+      ? (loaded.default as WasmBindingsModule)
+      : loaded;
+  if (typeof resolved.default === "function") {
+    const exports = await resolved.default(wasmBinaryUrl);
+    wasmMemory = exports?.memory ?? resolved.memory ?? null;
   } else {
-    wasmMemory = loaded.memory ?? null;
+    wasmMemory = resolved.memory ?? null;
   }
-  wasmModule = loaded;
+  wasmModule = resolved;
 }
 
 /** Returns the active WASM bindings module or throws if {@link initRuPdf} was not called. */
@@ -167,6 +186,11 @@ export function getWasmMemory(): WebAssembly.Memory | null {
 /** Returns the `rupdf-wasm` version string. */
 export function version(): string {
   return getWasmModule().version();
+}
+
+/** Returns the `rupdf-wasm` build release date (`YYYY-MM-DD`). */
+export function releaseDate(): string {
+  return getWasmModule().releaseDate?.() ?? "";
 }
 
 // ---------------------------------------------------------------------------

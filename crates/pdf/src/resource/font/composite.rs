@@ -188,6 +188,7 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
         .is_some_and(|program| program.font.format() == FontFormat::TrueType);
     let font = match &descriptor.program {
         Some(program) => Some(program.font.clone()),
+        None if scope.loader().skip_system_fonts() => None,
         None => descriptor.substitute(scope, &name, sample, language),
     };
     let cid_to_glyph = match scope.get(inner, "CIDToGIDMap") {

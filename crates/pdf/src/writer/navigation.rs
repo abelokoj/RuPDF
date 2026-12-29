@@ -498,10 +498,10 @@ pub(super) fn viewer_preferences_dict(prefs: &ViewerPreferences) -> Option<Dict>
 ///
 /// For PDF/A-4 (ISO 19005-4, 6.1.3), the trailer `/Info` dictionary is forbidden unless
 /// `/Catalog /PieceInfo` is present (and even then may contain only `/ModDate`). Because this
-/// writer does not emit `/PieceInfo`, `/Info` is omitted for [`PdfALevel::A4`] and
-/// [`PdfALevel::A4f`].
+/// writer does not emit `/PieceInfo`, `/Info` is omitted for [`PdfALevel::A4`],
+/// [`PdfALevel::A4e`], and [`PdfALevel::A4f`].
 pub(super) fn info_dict(meta: &DocumentMetadata, pdf_a: Option<PdfALevel>) -> Option<Dict> {
-    if matches!(pdf_a, Some(PdfALevel::A4 | PdfALevel::A4f)) {
+    if pdf_a.is_some_and(|level| level.part() == 4) {
         return None;
     }
     let mut dict = Dict::new();

@@ -80,6 +80,7 @@ pub struct Loader {
     revisions: Arc<HashMap<u32, u64>>,
     output_intent: Arc<OnceLock<Option<ColorSpace>>>,
     jxl_filter: JxlFilterPolicy,
+    skip_system_fonts: bool,
 }
 
 /// What the loaders of all snapshots of a file have in common.
@@ -104,6 +105,7 @@ pub(super) enum Kind {
     Image,
     Shading,
     Font,
+    FontNoSystem,
     CMap,
 }
 
@@ -172,7 +174,27 @@ impl Loader {
             revisions: Arc::default(),
             output_intent: Arc::default(),
             jxl_filter: JxlFilterPolicy::Disabled,
+            skip_system_fonts: false,
         }
+    }
+
+    /// Returns a cheap clone of this loader sharing the same caches with `skip_system_fonts` set.
+    ///
+    /// When `true`, non-embedded fonts whose PDF metrics and Unicode maps suffice are loaded
+    /// without invoking host system-font discovery, caching under a distinct key so full rendering
+    /// passes are unaffected.
+    #[must_use]
+    pub fn with_skip_system_fonts(&self, skip: bool) -> Self {
+        Self {
+            skip_system_fonts: skip,
+            ..self.clone()
+        }
+    }
+
+    /// Returns whether host system-font discovery is skipped when PDF font metrics suffice.
+    #[must_use]
+    pub const fn skip_system_fonts(&self) -> bool {
+        self.skip_system_fonts
     }
 
     /// Returns a loader with the given opt-in `/JXLDecode` filter policy.
@@ -183,6 +205,7 @@ impl Loader {
         }
         let mut next = Self::new(self.file.clone(), self.shared.options.clone());
         next.jxl_filter = policy;
+        next.skip_system_fonts = self.skip_system_fonts;
         next
     }
 
@@ -208,6 +231,7 @@ impl Loader {
         if !Arc::ptr_eq(self.file.source(), file.source()) {
             let mut next = Self::new(file, self.shared.options.clone());
             next.jxl_filter = self.jxl_filter;
+            next.skip_system_fonts = self.skip_system_fonts;
             return next;
         }
         let changed = self.file.changed_between(&file);
@@ -225,6 +249,7 @@ impl Loader {
             revisions,
             output_intent: Arc::default(),
             jxl_filter: self.jxl_filter,
+            skip_system_fonts: self.skip_system_fonts,
         }
     }
 
@@ -540,6 +565,15 @@ impl<'a> Scope<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Returns a previously cached resource of `kind` for `object` if already present and current.
+    pub(super) fn get_cached(&self, kind: Kind, object: &Object) -> Option<Cached> {
+        let key = Id::of(kind, object).map(|id| Key { kind, id })?;
+        let entry = self.loader.cached(&key)?;
+        let numbers = entry.reads.iter().map(|(number, _)| *number);
+        self.reads.borrow_mut().extend(numbers);
+        entry.value.as_ref().ok().cloned()
     }
 
     /// Returns the resource `object` was loaded as before, or loads it now.

@@ -214,10 +214,13 @@ impl XmpPacket {
             .as_deref()
             .map(str::to_ascii_uppercase);
         match (self.pdfa_part, conf.as_deref()) {
-            (Some(1), Some("B" | "A")) => Some(PdfALevel::A1b),
+            (Some(1), Some("A")) => Some(PdfALevel::A1a),
+            (Some(1), Some("B")) => Some(PdfALevel::A1b),
+            (Some(2), Some("A")) => Some(PdfALevel::A2a),
             (Some(2), Some("B")) => Some(PdfALevel::A2b),
-            (Some(2), Some("U" | "A")) => Some(PdfALevel::A2u),
+            (Some(2), Some("U")) => Some(PdfALevel::A2u),
             (Some(3), Some("B" | "U" | "A")) => Some(PdfALevel::A3b),
+            (Some(4), Some("E")) => Some(PdfALevel::A4e),
             (Some(4), Some("F")) => Some(PdfALevel::A4f),
             (Some(4), _) => Some(PdfALevel::A4),
             _ => None,
@@ -440,6 +443,10 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
     if date_segments[0].len() != 4 || !date_segments[0].bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
+    let Ok(year) = date_segments[0].parse::<u16>() else {
+        return false;
+    };
+    let mut parsed_month = 1_u8;
     if let Some(month_str) = date_segments.get(1) {
         if month_str.len() != 2 || !month_str.bytes().all(|b| b.is_ascii_digit()) {
             return false;
@@ -450,6 +457,7 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
         if !(1..=12).contains(&month) {
             return false;
         }
+        parsed_month = month;
     }
     if let Some(day_str) = date_segments.get(2) {
         if day_str.len() != 2 || !day_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -458,7 +466,15 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
         let Ok(day) = day_str.parse::<u8>() else {
             return false;
         };
-        if !(1..=31).contains(&day) {
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let max_day = match parsed_month {
+            2 if leap => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if !(1..=max_day).contains(&day) {
             return false;
         }
     }
@@ -470,6 +486,11 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
             .find(['Z', '+', '-'])
             .unwrap_or(time_and_zone.len());
         let (time_str, zone_str) = time_and_zone.split_at(zone_pos);
+        // XMP / ISO 16684-1 requires a timezone designator (`Z` or `+hh:mm` / `-hh:mm`) whenever
+        // a time component is specified.
+        if zone_str.is_empty() {
+            return false;
+        }
         let (hms, frac) = match time_str.split_once('.') {
             Some((h, f)) => (h, Some(f)),
             None => (time_str, None),
@@ -501,7 +522,7 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
                 return false;
             }
         }
-        if !zone_str.is_empty() && zone_str != "Z" {
+        if zone_str != "Z" {
             let Some(rest) = zone_str
                 .strip_prefix('+')
                 .or_else(|| zone_str.strip_prefix('-'))
@@ -672,20 +693,76 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
         return issues;
     }
 
-    // Pass 1: parse and validate pdfaExtension:schemas declarations across all descriptions.
-    let mut declared_extensions: HashMap<String, HashSet<String>> = HashMap::new();
+    // Pass 1: parse and validate pdfaExtension:schemas declarations across all descriptions,
+    // and check top-level rdf:Description `rdf:about` / forbidden RDF attributes.
+    let mut declared_extensions: HashMap<String, DeclaredExtensionSchema> = HashMap::new();
+    let mut all_custom_types: HashSet<String> = HashSet::new();
+    let mut schema_nodes: Vec<Node<'_>> = Vec::new();
+    let mut first_about: Option<String> = None;
     for &desc in &descriptions {
+        let about = desc
+            .attr_ns(NS_RDF, "about")
+            .or_else(|| desc.attr("rdf:about"));
+        match about {
+            None => issues.push(XmpValidationIssue {
+                clause: clause_packet,
+                message:
+                    "top-level rdf:Description element is missing required rdf:about attribute"
+                        .to_owned(),
+            }),
+            Some(val) => {
+                if let Some(prev) = &first_about {
+                    if prev != val {
+                        issues.push(XmpValidationIssue {
+                            clause: clause_packet,
+                            message: format!(
+                                "top-level rdf:Description rdf:about values disagree ('{prev}' vs '{val}')"
+                            ),
+                        });
+                    }
+                } else {
+                    first_about = Some(val.to_owned());
+                }
+            }
+        }
+        for attr in desc.attributes() {
+            if attr.namespace() == Some(NS_RDF)
+                && matches!(
+                    attr.local_name(),
+                    "aboutEach" | "aboutEachPrefix" | "bagID" | "ID" | "nodeID"
+                )
+            {
+                issues.push(XmpValidationIssue {
+                    clause: clause_packet,
+                    message: format!(
+                        "forbidden RDF attribute 'rdf:{}' in XMP metadata",
+                        attr.local_name()
+                    ),
+                });
+            }
+        }
         for child in desc.elements() {
             if child.namespace() == Some(NS_PDFA_EXTENSION) && child.local_name() == "schemas" {
-                collect_pdfa_extension_schemas(
-                    child,
-                    clause_schema,
-                    &mut declared_extensions,
-                    &mut issues,
-                );
+                if part == 1 && child.prefix() != Some("pdfaExtension") {
+                    issues.push(XmpValidationIssue {
+                        clause: clause_schema,
+                        message: format!(
+                            "pdfaExtension:schemas must use canonical prefix 'pdfaExtension' in PDF/A-1, found '{:?}'",
+                            child.prefix()
+                        ),
+                    });
+                }
+                schema_nodes.push(child);
             }
         }
     }
+    collect_pdfa_extension_schemas(
+        &schema_nodes,
+        clause_schema,
+        &mut declared_extensions,
+        &mut all_custom_types,
+        &mut issues,
+    );
 
     // Pass 2: validate every top-level property (attributes and child elements) on each
     // rdf:Description against predefined PDF/A schemas, declared extensions, and value types.
@@ -697,7 +774,13 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
             }
             let ns = attr.namespace().unwrap_or("");
             let local = attr.local_name();
-            if (ns == NS_RDF && matches!(local, "about" | "ID" | "nodeID")) || ns == NS_XML {
+            if (ns == NS_RDF
+                && matches!(
+                    local,
+                    "about" | "ID" | "nodeID" | "aboutEach" | "aboutEachPrefix" | "bagID"
+                ))
+                || ns == NS_XML
+            {
                 continue;
             }
             let prefix = name.split_once(':').map_or("", |(p, _)| p);
@@ -710,6 +793,7 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
                 part,
                 clause_schema,
                 &declared_extensions,
+                &all_custom_types,
                 &mut issues,
             );
         }
@@ -730,6 +814,7 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
                 part,
                 clause_schema,
                 &declared_extensions,
+                &all_custom_types,
                 &mut issues,
             );
         }
@@ -775,6 +860,17 @@ fn validate_xpacket_instructions(
                 clause,
                 message: format!(
                     "<?xpacket id attribute must be 'W5M0MpCehiHzreSzNTczkc9d', found '{id_val}'"
+                ),
+            });
+        }
+        if let Some(begin_val) = extract_pi_attr(body, "begin")
+            && !begin_val.is_empty()
+            && begin_val != "\u{FEFF}"
+        {
+            issues.push(XmpValidationIssue {
+                clause,
+                message: format!(
+                    "<?xpacket begin attribute must be empty or UTF-8 BOM, found '{begin_val}'"
                 ),
             });
         }
@@ -825,58 +921,167 @@ fn extract_pi_attr<'a>(body: &'a str, attr_name: &str) -> Option<&'a str> {
     None
 }
 
+#[derive(Debug, Default)]
+struct DeclaredExtensionSchema {
+    properties: HashMap<String, String>,
+}
+
 fn collect_pdfa_extension_schemas(
-    schemas_node: Node<'_>,
+    schemas_nodes: &[Node<'_>],
     clause: &'static str,
-    declared: &mut HashMap<String, HashSet<String>>,
+    declared: &mut HashMap<String, DeclaredExtensionSchema>,
+    all_custom_types: &mut HashSet<String>,
     issues: &mut Vec<XmpValidationIssue>,
 ) {
-    let Some(bag) = schemas_node
-        .elements()
-        .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Bag")
-    else {
-        issues.push(XmpValidationIssue {
-            clause,
-            message: "pdfaExtension:schemas must contain an rdf:Bag".to_owned(),
-        });
-        return;
-    };
-
-    for li in bag
-        .elements()
-        .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
-    {
-        // Schema fields may sit directly on rdf:li or inside a single child rdf:Description.
-        let container = li
+    // Collect `(ns_uri, container)` pairs and all custom `pdfaSchema:valueType` declarations
+    // across every schema first so properties in one schema may reference value types declared
+    // in another schema within the same packet.
+    let mut containers: Vec<(String, Node<'_>)> = Vec::new();
+    for &schemas_node in schemas_nodes {
+        let Some(bag) = schemas_node
             .elements()
-            .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Description")
-            .unwrap_or(li);
-
-        let ns_uri = xmp_field_text(container, NS_PDFA_SCHEMA, "namespaceURI");
-        let prefix = xmp_field_text(container, NS_PDFA_SCHEMA, "prefix");
-        let schema_name = xmp_field_text(container, NS_PDFA_SCHEMA, "schema");
-
-        if ns_uri.as_deref().is_none_or(str::is_empty)
-            || prefix.as_deref().is_none_or(str::is_empty)
-            || schema_name.as_deref().is_none_or(str::is_empty)
-        {
+            .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Bag")
+        else {
             issues.push(XmpValidationIssue {
                 clause,
-                message: "pdfaExtension schema declaration is missing required namespaceURI, prefix, or schema description".to_owned(),
+                message: "pdfaExtension:schemas must contain an rdf:Bag".to_owned(),
             });
             continue;
-        }
-        let ns_uri = ns_uri.unwrap_or_default();
-        let entry = declared.entry(ns_uri).or_default();
+        };
 
-        // Parse pdfaSchema:property sequence.
+        for li in bag
+            .elements()
+            .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
+        {
+            // Schema fields may sit directly on rdf:li or inside a single child rdf:Description.
+            let container = li
+                .elements()
+                .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Description")
+                .unwrap_or(li);
+
+            let ns_uri = xmp_field_text(container, NS_PDFA_SCHEMA, "namespaceURI");
+            let prefix = xmp_field_text(container, NS_PDFA_SCHEMA, "prefix");
+            let schema_name = xmp_field_text(container, NS_PDFA_SCHEMA, "schema");
+
+            if ns_uri.as_deref().is_none_or(str::is_empty)
+                || prefix.as_deref().is_none_or(str::is_empty)
+                || schema_name.as_deref().is_none_or(str::is_empty)
+            {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: "pdfaExtension schema declaration is missing required namespaceURI, prefix, or schema description".to_owned(),
+                });
+                continue;
+            }
+            let ns_uri = ns_uri.unwrap_or_default();
+            declared.entry(ns_uri.clone()).or_default();
+
+            if let Some(vt_node) = container
+                .elements()
+                .find(|n| n.namespace() == Some(NS_PDFA_SCHEMA) && n.local_name() == "valueType")
+            {
+                let Some(seq) = vt_node
+                    .elements()
+                    .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Seq")
+                else {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: "pdfaSchema:valueType must contain an rdf:Seq".to_owned(),
+                    });
+                    continue;
+                };
+                for vt_li in seq
+                    .elements()
+                    .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
+                {
+                    let vnode = vt_li
+                        .elements()
+                        .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Description")
+                        .unwrap_or(vt_li);
+                    let vt_name = xmp_field_text(vnode, NS_PDFA_TYPE, "type");
+                    if vt_name.as_deref().is_none_or(str::is_empty)
+                        || xmp_field_text(vnode, NS_PDFA_TYPE, "namespaceURI")
+                            .as_deref()
+                            .is_none_or(str::is_empty)
+                        || xmp_field_text(vnode, NS_PDFA_TYPE, "prefix")
+                            .as_deref()
+                            .is_none_or(str::is_empty)
+                        || xmp_field_text(vnode, NS_PDFA_TYPE, "description")
+                            .as_deref()
+                            .is_none_or(str::is_empty)
+                    {
+                        issues.push(XmpValidationIssue {
+                            clause,
+                            message: "pdfaType valueType declaration is missing required type, namespaceURI, prefix, or description".to_owned(),
+                        });
+                    } else if let Some(name) = vt_name {
+                        all_custom_types.insert(name);
+                    }
+                    if let Some(field_node) = vnode
+                        .elements()
+                        .find(|n| n.namespace() == Some(NS_PDFA_TYPE) && n.local_name() == "field")
+                    {
+                        let Some(fseq) = field_node
+                            .elements()
+                            .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Seq")
+                        else {
+                            issues.push(XmpValidationIssue {
+                                clause,
+                                message: "pdfaType:field must contain an rdf:Seq".to_owned(),
+                            });
+                            continue;
+                        };
+                        for fli in fseq
+                            .elements()
+                            .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
+                        {
+                            let fnode = fli
+                                .elements()
+                                .find(|n| {
+                                    n.namespace() == Some(NS_RDF) && n.local_name() == "Description"
+                                })
+                                .unwrap_or(fli);
+                            if xmp_field_text(fnode, NS_PDFA_FIELD, "name")
+                                .as_deref()
+                                .is_none_or(str::is_empty)
+                                || xmp_field_text(fnode, NS_PDFA_FIELD, "valueType")
+                                    .as_deref()
+                                    .is_none_or(str::is_empty)
+                                || xmp_field_text(fnode, NS_PDFA_FIELD, "description")
+                                    .as_deref()
+                                    .is_none_or(str::is_empty)
+                            {
+                                issues.push(XmpValidationIssue {
+                                    clause,
+                                    message: "pdfaField declaration is missing required name, valueType, or description".to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            containers.push((ns_uri, container));
+        }
+    }
+
+    // Pass 1B: parse and validate pdfaSchema:property sequences using the full set of custom types.
+    for (ns_uri, container) in containers {
+        let entry = declared.entry(ns_uri).or_default();
         if let Some(prop_node) = container
             .elements()
             .find(|n| n.namespace() == Some(NS_PDFA_SCHEMA) && n.local_name() == "property")
-            && let Some(seq) = prop_node
+        {
+            let Some(seq) = prop_node
                 .elements()
                 .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Seq")
-        {
+            else {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: "pdfaSchema:property must contain an rdf:Seq".to_owned(),
+                });
+                continue;
+            };
             for prop_li in seq
                 .elements()
                 .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
@@ -907,81 +1112,21 @@ fn collect_pdfa_extension_schemas(
                         ),
                     });
                 }
-                if let Some(name) = pname
-                    && !name.is_empty()
-                {
-                    entry.insert(name);
-                }
-            }
-        }
-
-        // Validate optional pdfaSchema:valueType entries.
-        if let Some(vt_node) = container
-            .elements()
-            .find(|n| n.namespace() == Some(NS_PDFA_SCHEMA) && n.local_name() == "valueType")
-            && let Some(seq) = vt_node
-                .elements()
-                .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Seq")
-        {
-            for vt_li in seq
-                .elements()
-                .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
-            {
-                let vnode = vt_li
-                    .elements()
-                    .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Description")
-                    .unwrap_or(vt_li);
-                if xmp_field_text(vnode, NS_PDFA_TYPE, "type")
-                    .as_deref()
-                    .is_none_or(str::is_empty)
-                    || xmp_field_text(vnode, NS_PDFA_TYPE, "namespaceURI")
-                        .as_deref()
-                        .is_none_or(str::is_empty)
-                    || xmp_field_text(vnode, NS_PDFA_TYPE, "prefix")
-                        .as_deref()
-                        .is_none_or(str::is_empty)
-                    || xmp_field_text(vnode, NS_PDFA_TYPE, "description")
-                        .as_deref()
-                        .is_none_or(str::is_empty)
+                if let Some(vt) = ptype.as_deref()
+                    && !vt.is_empty()
+                    && parse_declared_value_type(vt, all_custom_types).is_none()
                 {
                     issues.push(XmpValidationIssue {
                         clause,
-                        message: "pdfaType valueType declaration is missing required type, namespaceURI, prefix, or description".to_owned(),
+                        message: format!(
+                            "pdfaProperty:valueType '{vt}' is neither a standard XMP type nor declared in pdfaSchema:valueType"
+                        ),
                     });
                 }
-                if let Some(field_node) = vnode
-                    .elements()
-                    .find(|n| n.namespace() == Some(NS_PDFA_TYPE) && n.local_name() == "field")
-                    && let Some(fseq) = field_node
-                        .elements()
-                        .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Seq")
+                if let (Some(name), Some(vt)) = (pname, ptype)
+                    && !name.is_empty()
                 {
-                    for fli in fseq
-                        .elements()
-                        .filter(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "li")
-                    {
-                        let fnode = fli
-                            .elements()
-                            .find(|n| {
-                                n.namespace() == Some(NS_RDF) && n.local_name() == "Description"
-                            })
-                            .unwrap_or(fli);
-                        if xmp_field_text(fnode, NS_PDFA_FIELD, "name")
-                            .as_deref()
-                            .is_none_or(str::is_empty)
-                            || xmp_field_text(fnode, NS_PDFA_FIELD, "valueType")
-                                .as_deref()
-                                .is_none_or(str::is_empty)
-                            || xmp_field_text(fnode, NS_PDFA_FIELD, "description")
-                                .as_deref()
-                                .is_none_or(str::is_empty)
-                        {
-                            issues.push(XmpValidationIssue {
-                                clause,
-                                message: "pdfaField declaration is missing required name, valueType, or description".to_owned(),
-                            });
-                        }
-                    }
+                    entry.properties.insert(name, vt);
                 }
             }
         }
@@ -1001,9 +1146,141 @@ fn xmp_field_text(node: Node<'_>, ns: &str, local: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmpContainer {
+    Simple,
+    Bag,
+    Seq,
+    Alt,
+    LangAlt,
+    Any,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmpType {
+    Text,
+    Boolean,
+    Integer,
+    Real,
+    Date,
+    Rational,
+    Uri,
+    MimeType,
+    Locale,
+    GpsCoordinate,
+    ClosedChoice(&'static [&'static str]),
+    Struct,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XmpPropSpec {
+    container: XmpContainer,
+    item_type: XmpType,
+}
+
+impl XmpPropSpec {
+    const fn simple(item_type: XmpType) -> Self {
+        Self {
+            container: XmpContainer::Simple,
+            item_type,
+        }
+    }
+
+    const fn bag(item_type: XmpType) -> Self {
+        Self {
+            container: XmpContainer::Bag,
+            item_type,
+        }
+    }
+
+    const fn seq(item_type: XmpType) -> Self {
+        Self {
+            container: XmpContainer::Seq,
+            item_type,
+        }
+    }
+
+    const fn alt(item_type: XmpType) -> Self {
+        Self {
+            container: XmpContainer::Alt,
+            item_type,
+        }
+    }
+
+    const fn lang_alt() -> Self {
+        Self {
+            container: XmpContainer::LangAlt,
+            item_type: XmpType::Text,
+        }
+    }
+}
+
+fn parse_declared_value_type(raw: &str, custom_types: &HashSet<String>) -> Option<XmpPropSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("Lang Alt") {
+        return Some(XmpPropSpec::lang_alt());
+    }
+    for (prefix, container) in [
+        ("Bag ", XmpContainer::Bag),
+        ("Seq ", XmpContainer::Seq),
+        ("Alt ", XmpContainer::Alt),
+        ("bag ", XmpContainer::Bag),
+        ("seq ", XmpContainer::Seq),
+        ("alt ", XmpContainer::Alt),
+    ] {
+        if let Some(inner) = trimmed.strip_prefix(prefix) {
+            let inner_type = parse_declared_scalar_type(inner.trim(), custom_types)?;
+            return Some(XmpPropSpec {
+                container,
+                item_type: inner_type,
+            });
+        }
+    }
+    let scalar = parse_declared_scalar_type(trimmed, custom_types)?;
+    Some(XmpPropSpec::simple(scalar))
+}
+
+fn parse_declared_scalar_type(raw: &str, custom_types: &HashSet<String>) -> Option<XmpType> {
+    let lower = raw.to_ascii_lowercase();
+    let raw = if lower.starts_with("closed choice of ") {
+        &raw["closed choice of ".len()..]
+    } else if lower.starts_with("open choice of ") {
+        &raw["open choice of ".len()..]
+    } else {
+        raw
+    }
+    .trim();
+    if custom_types.contains(raw) {
+        return Some(XmpType::Struct);
+    }
+    match raw {
+        "Text" | "ProperName" | "AgentName" | "RenditionClass" | "XPath" | "GUID" | "Part"
+        | "Choice" | "Open Choice" | "Closed Choice" | "Real/Integer" => Some(XmpType::Text),
+        "Boolean" => Some(XmpType::Boolean),
+        "Integer" => Some(XmpType::Integer),
+        "Real" => Some(XmpType::Real),
+        "Date" => Some(XmpType::Date),
+        "Rational" => Some(XmpType::Rational),
+        "URI" | "URL" => Some(XmpType::Uri),
+        "MIMEType" | "MIME type" => Some(XmpType::MimeType),
+        "Locale" => Some(XmpType::Locale),
+        "GPSCoordinate" => Some(XmpType::GpsCoordinate),
+        "ResourceRef" | "ResourceEvent" | "Dimensions" | "Font" | "Colorant" | "Thumbnail"
+        | "Version" | "Job" | "Time" | "Timecode" | "Marker" | "Media" | "OECF/SFR"
+        | "CFAPattern" | "Flash" | "DeviceSettings" | "ContactInfo" | "BeatSpliceStretch"
+        | "ResampleStretch" | "TimeScaleStretch" | "SwatchGroup" | "Layer" | "Ancestor"
+        | "Struct" | "Field" | "Property" | "Schema" | "ValueType" | "Location"
+        | "ArtworkOrObject" | "RegistryEntry" => Some(XmpType::Struct),
+        _ => None,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "XMP property validator threads namespace/name/value/element plus PDF/A part, clause, declared extensions, and issues"
+    reason = "XMP property validator threads namespace/name/value/element plus PDF/A part, clause, declared extensions, custom types, and issues"
 )]
 fn validate_xmp_property(
     ns: &str,
@@ -1013,17 +1290,33 @@ fn validate_xmp_property(
     element: Option<Node<'_>>,
     part: u8,
     clause_schema: &'static str,
-    declared: &HashMap<String, HashSet<String>>,
+    declared: &HashMap<String, DeclaredExtensionSchema>,
+    all_custom_types: &HashSet<String>,
     issues: &mut Vec<XmpValidationIssue>,
 ) {
-    let is_declared = declared.get(ns).is_some_and(|props| props.contains(local));
-    let is_predefined = is_predefined_xmp_property(ns, local, part);
-    if !is_predefined && !is_declared {
-        let display = if prefix.is_empty() {
-            local.to_owned()
-        } else {
-            format!("{prefix}:{local}")
-        };
+    let display = if prefix.is_empty() {
+        local.to_owned()
+    } else {
+        format!("{prefix}:{local}")
+    };
+
+    if ns == NS_PDFA_ID && part == 1 && !prefix.is_empty() && prefix != "pdfaid" {
+        issues.push(XmpValidationIssue {
+            clause: "ISO 19005-1, 6.7.11",
+            message: format!(
+                "PDF/A identification property '{display}' must use canonical prefix 'pdfaid'"
+            ),
+        });
+    }
+
+    let spec = if let Some(predefined) = lookup_predefined_xmp_spec(ns, local, part) {
+        predefined
+    } else if let Some(schema) = declared.get(ns)
+        && let Some(vt) = schema.properties.get(local)
+    {
+        parse_declared_value_type(vt, all_custom_types)
+            .unwrap_or(XmpPropSpec::simple(XmpType::Text))
+    } else {
         issues.push(XmpValidationIssue {
             clause: clause_schema,
             message: format!(
@@ -1031,388 +1324,826 @@ fn validate_xmp_property(
             ),
         });
         return;
-    }
+    };
 
-    // Validate RDF container types for core Dublin Core properties.
-    if ns == NS_DC {
-        let expected_container = match local {
-            "title" | "description" | "rights" => Some("Alt"),
-            "creator" | "date" => Some("Seq"),
-            "subject" | "language" | "contributor" | "publisher" | "relation" | "type" => {
-                Some("Bag")
+    validate_xmp_spec_value(&display, spec, attr_value, element, clause_schema, issues);
+}
+
+fn validate_xmp_spec_value(
+    display: &str,
+    spec: XmpPropSpec,
+    attr_value: Option<&str>,
+    element: Option<Node<'_>>,
+    clause: &'static str,
+    issues: &mut Vec<XmpValidationIssue>,
+) {
+    match spec.container {
+        XmpContainer::Any => {}
+        XmpContainer::Simple => {
+            if let Some(raw) = attr_value {
+                if spec.item_type == XmpType::Struct {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP structured property '{display}' cannot be represented as a plain scalar attribute"
+                        ),
+                    });
+                } else {
+                    validate_xmp_primitive(display, raw, spec.item_type, clause, issues);
+                }
+                return;
             }
-            _ => None,
-        };
-        if let Some(expected) = expected_container {
-            let has_container = element.is_some_and(|el| {
-                el.elements()
-                    .any(|c| c.namespace() == Some(NS_RDF) && c.local_name() == expected)
-            });
-            if !has_container {
+            let Some(el) = element else {
+                return;
+            };
+            if spec.item_type == XmpType::Struct {
+                if !is_structured_xmp_node(el) {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP property '{display}' must be a structured resource, not a plain scalar or RDF array"
+                        ),
+                    });
+                }
+                return;
+            }
+            if has_rdf_container_child(el) {
                 issues.push(XmpValidationIssue {
-                    clause: clause_schema,
+                    clause,
                     message: format!(
-                        "XMP property 'dc:{local}' must use an rdf:{expected} container"
+                        "XMP simple property '{display}' must not use an RDF Bag/Seq/Alt array container"
+                    ),
+                });
+                return;
+            }
+            if let Some(val) = extract_simple_element_value(el, spec.item_type == XmpType::Uri) {
+                validate_xmp_primitive(display, &val, spec.item_type, clause, issues);
+            } else {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP simple property '{display}' has structured child elements instead of a simple value"
                     ),
                 });
             }
         }
-    }
-
-    // Validate scalar ISO 8601 date values on xmp date properties.
-    if ns == NS_XMP && matches!(local, "CreateDate" | "ModifyDate" | "MetadataDate") {
-        let text = attr_value
-            .map(str::to_owned)
-            .or_else(|| element.map(|el| el.text()));
-        if let Some(val) = text
-            && !val.trim().is_empty()
-            && !is_valid_iso8601_xmp_date(&val)
-        {
-            issues.push(XmpValidationIssue {
-                clause: clause_schema,
-                message: format!(
-                    "XMP property 'xmp:{local}' has invalid ISO 8601 date '{}'",
-                    val.trim()
-                ),
-            });
-        }
-    }
-
-    // Validate pdf:Trapped closed choice (True | False | Unknown).
-    if ns == NS_PDF && local == "Trapped" {
-        let text = attr_value
-            .map(str::to_owned)
-            .or_else(|| element.map(|el| el.text()));
-        if let Some(val) = text {
-            let trimmed = val.trim();
-            if !matches!(trimmed, "True" | "False" | "Unknown") {
+        XmpContainer::Bag | XmpContainer::Seq | XmpContainer::Alt => {
+            let expected = match spec.container {
+                XmpContainer::Bag => "Bag",
+                XmpContainer::Seq => "Seq",
+                XmpContainer::Alt => "Alt",
+                _ => unreachable!(),
+            };
+            let Some(el) = element else {
                 issues.push(XmpValidationIssue {
-                    clause: clause_schema,
+                    clause,
                     message: format!(
-                        "XMP property 'pdf:Trapped' must be True, False, or Unknown, found '{trimmed}'"
+                        "XMP array property '{display}' must use an rdf:{expected} container, not an XML attribute"
                     ),
                 });
+                return;
+            };
+            let Some(container) = find_exact_rdf_container(el, expected) else {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must use an rdf:{expected} container"
+                    ),
+                });
+                return;
+            };
+            for child in container.elements() {
+                if child.namespace() != Some(NS_RDF) || child.local_name() != "li" {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP property '{display}' rdf:{expected} contains unexpected child element '{}'",
+                            child.local_name()
+                        ),
+                    });
+                    continue;
+                }
+                if spec.item_type == XmpType::Struct {
+                    if !is_structured_xmp_node(child) {
+                        issues.push(XmpValidationIssue {
+                            clause,
+                            message: format!(
+                                "XMP property '{display}' rdf:li item must be a structured resource"
+                            ),
+                        });
+                    }
+                } else if has_rdf_container_child(child) {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP property '{display}' rdf:li item must be a simple value, not a nested RDF array"
+                        ),
+                    });
+                } else if let Some(val) =
+                    extract_simple_element_value(child, spec.item_type == XmpType::Uri)
+                {
+                    validate_xmp_primitive(display, &val, spec.item_type, clause, issues);
+                } else {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP property '{display}' rdf:li item has unexpected nested structure"
+                        ),
+                    });
+                }
             }
         }
-    }
-
-    // Validate pdfaid:part integer type.
-    if ns == NS_PDFA_ID && local == "part" {
-        let text = attr_value
-            .map(str::to_owned)
-            .or_else(|| element.map(|el| el.text()));
-        if let Some(val) = text
-            && val.trim().parse::<u8>().is_err()
-        {
-            issues.push(XmpValidationIssue {
-                clause: clause_schema,
-                message: format!(
-                    "XMP property 'pdfaid:part' must be an integer, found '{}'",
-                    val.trim()
-                ),
-            });
+        XmpContainer::LangAlt => {
+            let Some(el) = element else {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP language-alternative property '{display}' must use an rdf:Alt container"
+                    ),
+                });
+                return;
+            };
+            let Some(alt) = find_exact_rdf_container(el, "Alt") else {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!("XMP property '{display}' must use an rdf:Alt container"),
+                });
+                return;
+            };
+            for child in alt.elements() {
+                if child.namespace() != Some(NS_RDF) || child.local_name() != "li" {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP property '{display}' rdf:Alt contains unexpected child element '{}'",
+                            child.local_name()
+                        ),
+                    });
+                    continue;
+                }
+                let lang = child
+                    .attr("xml:lang")
+                    .or_else(|| child.attr_ns(NS_XML, "lang"));
+                if lang.is_none_or(|l| !is_valid_xmp_locale(l.trim())) {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP LangAlt property '{display}' rdf:li entry is missing a valid xml:lang attribute"
+                        ),
+                    });
+                }
+                if child.elements().next().is_some() {
+                    issues.push(XmpValidationIssue {
+                        clause,
+                        message: format!(
+                            "XMP LangAlt property '{display}' rdf:li entry must contain plain text"
+                        ),
+                    });
+                }
+            }
         }
     }
 }
 
-/// Returns whether `(namespace_uri, local_name)` is a predefined XMP schema property for
-/// PDF/A `part` (`1` = XMP 2004; `2..=4` = XMP 2005 / ISO 16684-1).
-fn is_predefined_xmp_property(ns: &str, local: &str, part: u8) -> bool {
-    match ns {
-        NS_DC => matches!(
-            local,
-            "contributor"
-                | "coverage"
-                | "creator"
-                | "date"
-                | "description"
-                | "format"
-                | "identifier"
-                | "language"
-                | "publisher"
-                | "relation"
-                | "rights"
-                | "source"
-                | "subject"
-                | "title"
-                | "type"
-        ),
-        NS_XMP => {
-            matches!(
-                local,
-                "Advisory"
-                    | "BaseURL"
-                    | "CreateDate"
-                    | "CreatorTool"
-                    | "Identifier"
-                    | "MetadataDate"
-                    | "ModifyDate"
-                    | "Nickname"
-                    | "Thumbnails"
-            ) || (part >= 2 && matches!(local, "Label" | "Rating"))
+fn find_exact_rdf_container<'a>(el: Node<'a>, expected: &str) -> Option<Node<'a>> {
+    let mut iter = el.elements();
+    let first = iter.next()?;
+    if iter.next().is_some() {
+        return None;
+    }
+    (first.namespace() == Some(NS_RDF) && first.local_name() == expected).then_some(first)
+}
+
+fn has_rdf_container_child(el: Node<'_>) -> bool {
+    el.elements()
+        .any(|c| c.namespace() == Some(NS_RDF) && matches!(c.local_name(), "Bag" | "Seq" | "Alt"))
+}
+
+fn is_structured_xmp_node(el: Node<'_>) -> bool {
+    if has_rdf_container_child(el) {
+        return false;
+    }
+    if el
+        .attr_ns(NS_RDF, "parseType")
+        .or_else(|| el.attr("rdf:parseType"))
+        == Some("Resource")
+    {
+        return true;
+    }
+    if el.elements().next().is_some() {
+        return true;
+    }
+    // Shorthand empty element with struct field attributes (excluding xmlns/rdf/xml attrs).
+    el.attributes().any(|a| {
+        let name = a.name();
+        if name == "xmlns" || name.starts_with("xmlns:") {
+            return false;
         }
-        NS_XMP_RIGHTS => matches!(
-            local,
-            "Certificate" | "Marked" | "Owner" | "UsageTerms" | "WebStatement"
-        ),
-        NS_XMP_MM => {
-            matches!(
-                local,
-                "DerivedFrom"
-                    | "DocumentID"
-                    | "History"
-                    | "ManagedFrom"
-                    | "Manager"
-                    | "ManageTo"
-                    | "ManageUI"
-                    | "ManagerVariant"
-                    | "RenditionClass"
-                    | "RenditionParams"
-                    | "VersionID"
-                    | "Versions"
-                    | "LastURL"
-                    | "RenditionOf"
-                    | "SaveID"
-            ) || (part >= 2
-                && matches!(
-                    local,
-                    "InstanceID" | "OriginalDocumentID" | "Ingredients" | "Pantry"
-                ))
+        let ns = a.namespace().unwrap_or("");
+        ns != NS_RDF && ns != NS_XML
+    })
+}
+
+/// Extracts the simple scalar string value from an XMP element, supporting standard text elements,
+/// `rdf:resource` URI shorthand, and qualified simple values carrying `<rdf:value>` / `rdf:value`.
+fn extract_simple_element_value(el: Node<'_>, allow_rdf_resource: bool) -> Option<String> {
+    if let Some(val) = el.attr_ns(NS_RDF, "value").or_else(|| el.attr("rdf:value")) {
+        return Some(val.to_owned());
+    }
+    if allow_rdf_resource
+        && let Some(res) = el
+            .attr_ns(NS_RDF, "resource")
+            .or_else(|| el.attr("rdf:resource"))
+        && el.elements().next().is_none()
+    {
+        return Some(res.to_owned());
+    }
+    // Qualified property via `<rdf:Description>` or `rdf:parseType="Resource"` containing `<rdf:value>`.
+    if let Some(rdf_val) = el
+        .elements()
+        .find(|c| c.namespace() == Some(NS_RDF) && c.local_name() == "value")
+    {
+        return Some(rdf_val.text());
+    }
+    if let Some(desc) = el
+        .elements()
+        .find(|c| c.namespace() == Some(NS_RDF) && c.local_name() == "Description")
+    {
+        if let Some(val) = desc
+            .attr_ns(NS_RDF, "value")
+            .or_else(|| desc.attr("rdf:value"))
+        {
+            return Some(val.to_owned());
         }
-        NS_XMP_BJ => local == "JobRef",
-        NS_XMP_TPG => {
-            matches!(
-                local,
-                "MaxPageSize" | "NPages" | "Fonts" | "Colorants" | "PlateNames"
-            ) || (part >= 2
-                && matches!(
-                    local,
-                    "HasVisibleOverprint" | "HasVisibleTransparency" | "SwatchGroups"
-                ))
+        if let Some(rdf_val) = desc
+            .elements()
+            .find(|c| c.namespace() == Some(NS_RDF) && c.local_name() == "value")
+        {
+            return Some(rdf_val.text());
         }
-        NS_PDF => {
-            matches!(local, "Keywords" | "PDFVersion" | "Producer")
-                || (part >= 2 && local == "Trapped")
+    }
+    if el.elements().next().is_some() {
+        return None;
+    }
+    Some(el.text())
+}
+
+fn validate_xmp_primitive(
+    display: &str,
+    raw: &str,
+    expected: XmpType,
+    clause: &'static str,
+    issues: &mut Vec<XmpValidationIssue>,
+) {
+    let trimmed = raw.trim();
+    match expected {
+        XmpType::Text | XmpType::Struct => {}
+        XmpType::Boolean => {
+            if !matches!(trimmed, "True" | "False") {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be Boolean 'True' or 'False', found '{trimmed}'"
+                    ),
+                });
+            }
         }
-        NS_PDFA_ID => match part {
-            1 => matches!(local, "part" | "conformance" | "amd"),
-            2 | 3 => matches!(local, "part" | "conformance" | "amd" | "corr"),
-            4 => matches!(local, "part" | "conformance" | "rev"),
-            _ => false,
-        },
-        NS_PHOTOSHOP => {
-            matches!(
-                local,
-                "AuthorsPosition"
-                    | "CaptionWriter"
-                    | "Category"
-                    | "City"
-                    | "Country"
-                    | "Credit"
-                    | "DateCreated"
-                    | "Headline"
-                    | "Instructions"
-                    | "Source"
-                    | "State"
-                    | "SupplementalCategories"
-                    | "TransmissionReference"
-                    | "Urgency"
-            ) || (part >= 2
-                && matches!(
-                    local,
-                    "ColorMode"
-                        | "DocumentAncestors"
-                        | "History"
-                        | "ICCProfile"
-                        | "LegacyIPTCDigest"
-                        | "SidecarForExtension"
-                        | "TextLayers"
-                ))
+        XmpType::Integer => {
+            if !is_valid_xmp_integer(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be an Integer, found '{trimmed}'"
+                    ),
+                });
+            }
         }
-        NS_TIFF => matches!(
-            local,
-            "ImageWidth"
-                | "ImageLength"
-                | "BitsPerSample"
-                | "Compression"
-                | "PhotometricInterpretation"
-                | "Orientation"
-                | "SamplesPerPixel"
-                | "PlanarConfiguration"
-                | "YCbCrSubSampling"
-                | "YCbCrPositioning"
-                | "XResolution"
-                | "YResolution"
-                | "ResolutionUnit"
-                | "TransferFunction"
-                | "WhitePoint"
-                | "PrimaryChromaticities"
-                | "YCbCrCoefficients"
-                | "ReferenceBlackWhite"
-                | "DateTime"
-                | "ImageDescription"
-                | "Make"
-                | "Model"
-                | "Software"
-                | "Artist"
-                | "Copyright"
-                | "NativeDigest"
-        ),
-        NS_EXIF => matches!(
-            local,
-            "ExifVersion"
-                | "FlashpixVersion"
-                | "ColorSpace"
-                | "ComponentsConfiguration"
-                | "CompressedBitsPerPixel"
-                | "PixelXDimension"
-                | "PixelYDimension"
-                | "UserComment"
-                | "RelatedSoundFile"
-                | "DateTimeOriginal"
-                | "DateTimeDigitized"
-                | "ExposureTime"
-                | "FNumber"
-                | "ExposureProgram"
-                | "SpectralSensitivity"
-                | "ISOSpeedRatings"
-                | "OECF"
-                | "ShutterSpeedValue"
-                | "ApertureValue"
-                | "BrightnessValue"
-                | "ExposureBiasValue"
-                | "MaxApertureValue"
-                | "SubjectDistance"
-                | "MeteringMode"
-                | "LightSource"
-                | "Flash"
-                | "FocalLength"
-                | "SubjectArea"
-                | "FlashEnergy"
-                | "SpatialFrequencyResponse"
-                | "FocalPlaneXResolution"
-                | "FocalPlaneYResolution"
-                | "FocalPlaneResolutionUnit"
-                | "SubjectLocation"
-                | "ExposureIndex"
-                | "SensingMethod"
-                | "FileSource"
-                | "SceneType"
-                | "CFAPattern"
-                | "CustomRendered"
-                | "ExposureMode"
-                | "WhiteBalance"
-                | "DigitalZoomRatio"
-                | "FocalLengthIn35mmFilm"
-                | "SceneCaptureType"
-                | "GainControl"
-                | "Contrast"
-                | "Saturation"
-                | "Sharpness"
-                | "DeviceSettingDescription"
-                | "SubjectDistanceRange"
-                | "ImageUniqueID"
-                | "GPSVersionID"
-                | "GPSLatitude"
-                | "GPSLongitude"
-                | "GPSAltitudeRef"
-                | "GPSAltitude"
-                | "GPSTimeStamp"
-                | "GPSSatellites"
-                | "GPSStatus"
-                | "GPSMeasureMode"
-                | "GPSDOP"
-                | "GPSSpeedRef"
-                | "GPSSpeed"
-                | "GPSTrackRef"
-                | "GPSTrack"
-                | "GPSImgDirectionRef"
-                | "GPSImgDirection"
-                | "GPSMapDatum"
-                | "GPSDestLatitude"
-                | "GPSDestLongitude"
-                | "GPSDestBearingRef"
-                | "GPSDestBearing"
-                | "GPSDestDistanceRef"
-                | "GPSDestDistance"
-                | "GPSProcessingMethod"
-                | "GPSAreaInformation"
-                | "GPSDifferential"
-                | "NativeDigest"
-        ),
-        NS_XMP_DM => matches!(
-            local,
-            "projectRef"
-                | "videoFrameRate"
-                | "videoFrameSize"
-                | "videoPixelAspectRatio"
-                | "videoPixelDepth"
-                | "videoColorSpace"
-                | "videoAlphaMode"
-                | "videoAlphaPremultipleColor"
-                | "videoAlphaUnityIsTransparent"
-                | "videoCompressor"
-                | "videoFieldOrder"
-                | "pullDown"
-                | "audioSampleRate"
-                | "audioSampleType"
-                | "audioChannelType"
-                | "audioCompressor"
-                | "speakerPlacement"
-                | "fileDataRate"
-                | "tapeName"
-                | "altTapeName"
-                | "startTimecode"
-                | "altTimecode"
-                | "duration"
-                | "scene"
-                | "shotName"
-                | "shotDate"
-                | "shotLocation"
-                | "logComment"
-                | "markers"
-                | "contributedMedia"
-                | "absPeakAudioFilePath"
-                | "relativePeakAudioFilePath"
-                | "videoModDate"
-                | "audioModDate"
-                | "metadataModDate"
-                | "artist"
-                | "album"
-                | "trackNumber"
-                | "genre"
-                | "copyright"
-                | "releaseDate"
-                | "composer"
-                | "engineer"
-                | "tempo"
-                | "instrument"
-                | "introTime"
-                | "outCue"
-                | "relativeTimestamp"
-                | "loop"
-                | "numberOfBeats"
-                | "key"
-                | "stretchMode"
-                | "timeScaleParams"
-                | "resampleParams"
-                | "beatSpliceParams"
-                | "timeSignature"
-                | "scaleType"
-        ),
-        NS_EXIF_AUX if part >= 2 => matches!(
-            local,
-            "Lens"
-                | "SerialNumber"
-                | "LensInfo"
-                | "ImageNumber"
-                | "FlashCompensation"
-                | "OwnerName"
-                | "Firmware"
-        ),
-        NS_CRS if part >= 2 => !local.is_empty(),
-        NS_XMP_IDQ if part >= 2 => local == "Scheme",
+        XmpType::Real => {
+            if !is_valid_xmp_real(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!("XMP property '{display}' must be a Real, found '{trimmed}'"),
+                });
+            }
+        }
+        XmpType::Date => {
+            if !is_valid_iso8601_xmp_date(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' has invalid ISO 8601 Date '{trimmed}'"
+                    ),
+                });
+            }
+        }
+        XmpType::Rational => {
+            if !is_valid_xmp_rational(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be a Rational ('num/den'), found '{trimmed}'"
+                    ),
+                });
+            }
+        }
+        XmpType::Uri => {
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be a valid URI, found '{trimmed}'"
+                    ),
+                });
+            }
+        }
+        XmpType::MimeType => {
+            if !is_valid_xmp_mime_type(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be a MIME type ('type/subtype'), found '{trimmed}'"
+                    ),
+                });
+            }
+        }
+        XmpType::Locale => {
+            if !is_valid_xmp_locale(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be a valid RFC 3066 Locale tag, found '{trimmed}'"
+                    ),
+                });
+            }
+        }
+        XmpType::GpsCoordinate => {
+            if !is_valid_gps_coordinate(trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' must be a valid GPSCoordinate, found '{trimmed}'"
+                    ),
+                });
+            }
+        }
+        XmpType::ClosedChoice(choices) => {
+            if !choices.contains(&trimmed) {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP property '{display}' has value '{trimmed}' outside allowed closed choice {choices:?}"
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn is_valid_xmp_integer(s: &str) -> bool {
+    let digits = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_xmp_real(s: &str) -> bool {
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    if rest.is_empty() {
+        return false;
+    }
+    match rest.split_once('.') {
+        Some((int_part, frac_part)) => {
+            (!int_part.is_empty() || !frac_part.is_empty())
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => rest.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+fn is_valid_xmp_rational(s: &str) -> bool {
+    let Some((num, den)) = s.split_once('/') else {
+        return false;
+    };
+    if !is_valid_xmp_integer(num) || !is_valid_xmp_integer(den) {
+        return false;
+    }
+    let den_digits = den
+        .strip_prefix('+')
+        .or_else(|| den.strip_prefix('-'))
+        .unwrap_or(den);
+    den_digits.bytes().any(|b| b != b'0')
+}
+
+fn is_valid_xmp_mime_type(s: &str) -> bool {
+    let Some((major, minor)) = s.split_once('/') else {
+        return false;
+    };
+    let is_token = |part: &str| {
+        !part.is_empty()
+            && part.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'-' | b'.' | b'+' | b'_' | b'!' | b'#' | b'$' | b'&' | b'^'
+                    )
+            })
+    };
+    is_token(major) && is_token(minor)
+}
+
+fn is_valid_xmp_locale(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut parts = s.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if !(1..=8).contains(&first.len()) || !first.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    parts.all(|sub| (1..=8).contains(&sub.len()) && sub.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn is_valid_gps_coordinate(s: &str) -> bool {
+    let Some(dir) = s.bytes().last() else {
+        return false;
+    };
+    if !matches!(dir, b'N' | b'S' | b'E' | b'W') {
+        return false;
+    }
+    let body = &s[..s.len() - 1];
+    let parts: Vec<&str> = body.split(',').collect();
+    match parts.as_slice() {
+        [deg, min] => {
+            !deg.is_empty() && deg.bytes().all(|b| b.is_ascii_digit()) && is_valid_xmp_real(min)
+        }
+        [deg, min, sec] => {
+            !deg.is_empty()
+                && deg.bytes().all(|b| b.is_ascii_digit())
+                && !min.is_empty()
+                && min.bytes().all(|b| b.is_ascii_digit())
+                && is_valid_xmp_real(sec)
+        }
         _ => false,
+    }
+}
+
+/// Looks up the expected RDF container and value type of a predefined XMP schema property for
+/// PDF/A `part` (`1` = XMP 2004; `2..=4` = XMP 2005 / ISO 16684-1).
+fn lookup_predefined_xmp_spec(ns: &str, local: &str, part: u8) -> Option<XmpPropSpec> {
+    match ns {
+        NS_DC => match local {
+            "title" | "description" | "rights" => Some(XmpPropSpec::lang_alt()),
+            "creator" => Some(XmpPropSpec::seq(XmpType::Text)),
+            "date" => Some(XmpPropSpec::seq(XmpType::Date)),
+            "language" => Some(XmpPropSpec::bag(XmpType::Locale)),
+            "subject" | "contributor" | "publisher" | "relation" | "type" => {
+                Some(XmpPropSpec::bag(XmpType::Text))
+            }
+            "format" => Some(XmpPropSpec::simple(XmpType::MimeType)),
+            "coverage" | "identifier" | "source" => Some(XmpPropSpec::simple(XmpType::Text)),
+            _ => None,
+        },
+        NS_XMP => match local {
+            "Advisory" | "Identifier" => Some(XmpPropSpec::bag(XmpType::Text)),
+            "BaseURL" => Some(XmpPropSpec::simple(XmpType::Uri)),
+            "CreateDate" | "MetadataDate" | "ModifyDate" => {
+                Some(XmpPropSpec::simple(XmpType::Date))
+            }
+            "CreatorTool" | "Nickname" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "Thumbnails" => Some(XmpPropSpec::alt(XmpType::Struct)),
+            "Label" if part >= 2 => Some(XmpPropSpec::simple(XmpType::Text)),
+            "Rating" if part >= 2 => Some(XmpPropSpec::simple(XmpType::Real)),
+            _ => None,
+        },
+        NS_XMP_RIGHTS => match local {
+            "Certificate" | "WebStatement" => Some(XmpPropSpec::simple(XmpType::Uri)),
+            "Marked" => Some(XmpPropSpec::simple(XmpType::Boolean)),
+            "Owner" => Some(XmpPropSpec::bag(XmpType::Text)),
+            "UsageTerms" => Some(XmpPropSpec::lang_alt()),
+            _ => None,
+        },
+        NS_XMP_MM => match local {
+            "DerivedFrom" | "ManagedFrom" | "RenditionOf" => {
+                Some(XmpPropSpec::simple(XmpType::Struct))
+            }
+            "DocumentID" | "ManageTo" | "ManageUI" | "LastURL" => {
+                Some(XmpPropSpec::simple(XmpType::Uri))
+            }
+            "History" | "Versions" => Some(XmpPropSpec::seq(XmpType::Struct)),
+            "Manager" | "ManagerVariant" | "RenditionClass" | "RenditionParams" | "VersionID" => {
+                Some(XmpPropSpec::simple(XmpType::Text))
+            }
+            "SaveID" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "InstanceID" | "OriginalDocumentID" if part >= 2 => {
+                Some(XmpPropSpec::simple(XmpType::Uri))
+            }
+            "Ingredients" | "Pantry" if part >= 2 => Some(XmpPropSpec::bag(XmpType::Struct)),
+            _ => None,
+        },
+        NS_XMP_BJ => (local == "JobRef").then_some(XmpPropSpec::bag(XmpType::Struct)),
+        NS_XMP_TPG => match local {
+            "MaxPageSize" => Some(XmpPropSpec::simple(XmpType::Struct)),
+            "NPages" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "Fonts" => Some(XmpPropSpec::bag(XmpType::Struct)),
+            "Colorants" => Some(XmpPropSpec::seq(XmpType::Struct)),
+            "PlateNames" => Some(XmpPropSpec::seq(XmpType::Text)),
+            "HasVisibleOverprint" | "HasVisibleTransparency" if part >= 2 => {
+                Some(XmpPropSpec::simple(XmpType::Boolean))
+            }
+            "SwatchGroups" if part >= 2 => Some(XmpPropSpec::seq(XmpType::Struct)),
+            _ => None,
+        },
+        NS_PDF => match local {
+            "Keywords" | "PDFVersion" | "Producer" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "Trapped" if part >= 2 => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "True", "False", "Unknown",
+            ]))),
+            _ => None,
+        },
+        NS_PDFA_ID => match (part, local) {
+            (_, "part") => Some(XmpPropSpec::simple(XmpType::Integer)),
+            (1, "conformance") => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["A", "B"]))),
+            (2 | 3, "conformance") => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["A", "B", "U"])))
+            }
+            (4, "conformance") => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["E", "F"]))),
+            (1..=3, "amd") | (2 | 3, "corr") => Some(XmpPropSpec::simple(XmpType::Text)),
+            (4, "rev") => Some(XmpPropSpec::simple(XmpType::Integer)),
+            _ => None,
+        },
+        NS_PHOTOSHOP => match local {
+            "AuthorsPosition"
+            | "CaptionWriter"
+            | "Category"
+            | "City"
+            | "Country"
+            | "Credit"
+            | "Headline"
+            | "Instructions"
+            | "Source"
+            | "State"
+            | "TransmissionReference" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "DateCreated" => Some(XmpPropSpec::simple(XmpType::Date)),
+            "SupplementalCategories" => Some(XmpPropSpec::bag(XmpType::Text)),
+            "Urgency" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "1", "2", "3", "4", "5", "6", "7", "8",
+            ]))),
+            "ColorMode" if part >= 2 => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "0", "1", "2", "3", "4", "7", "8", "9",
+            ]))),
+            "DocumentAncestors" if part >= 2 => Some(XmpPropSpec::bag(XmpType::Struct)),
+            "TextLayers" if part >= 2 => Some(XmpPropSpec::seq(XmpType::Struct)),
+            "History" | "ICCProfile" | "LegacyIPTCDigest" | "SidecarForExtension" if part >= 2 => {
+                Some(XmpPropSpec::simple(XmpType::Text))
+            }
+            _ => None,
+        },
+        NS_TIFF => match local {
+            "ImageWidth"
+            | "ImageLength"
+            | "SamplesPerPixel"
+            | "Compression"
+            | "PhotometricInterpretation" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "Orientation" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "1", "2", "3", "4", "5", "6", "7", "8",
+            ]))),
+            "PlanarConfiguration" | "YCbCrPositioning" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["1", "2"])))
+            }
+            "ResolutionUnit" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["2", "3"]))),
+            "BitsPerSample" | "YCbCrSubSampling" | "TransferFunction" => {
+                Some(XmpPropSpec::seq(XmpType::Integer))
+            }
+            "XResolution" | "YResolution" => Some(XmpPropSpec::simple(XmpType::Rational)),
+            "WhitePoint"
+            | "PrimaryChromaticities"
+            | "YCbCrCoefficients"
+            | "ReferenceBlackWhite" => Some(XmpPropSpec::seq(XmpType::Rational)),
+            "DateTime" => Some(XmpPropSpec::simple(XmpType::Date)),
+            "ImageDescription" | "Copyright" => Some(XmpPropSpec::lang_alt()),
+            "Make" | "Model" | "Software" | "Artist" | "NativeDigest" => {
+                Some(XmpPropSpec::simple(XmpType::Text))
+            }
+            _ => None,
+        },
+        NS_EXIF => match local {
+            "ExifVersion"
+            | "FlashpixVersion"
+            | "SpectralSensitivity"
+            | "RelatedSoundFile"
+            | "ImageUniqueID"
+            | "GPSVersionID"
+            | "GPSSatellites"
+            | "GPSMapDatum"
+            | "GPSProcessingMethod"
+            | "GPSAreaInformation"
+            | "NativeDigest" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "ColorSpace"
+            | "PixelXDimension"
+            | "PixelYDimension"
+            | "FocalLengthIn35mmFilm"
+            | "LightSource" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "ComponentsConfiguration" | "ISOSpeedRatings" | "SubjectArea" | "SubjectLocation" => {
+                Some(XmpPropSpec::seq(XmpType::Integer))
+            }
+            "CompressedBitsPerPixel"
+            | "ExposureTime"
+            | "FNumber"
+            | "ShutterSpeedValue"
+            | "ApertureValue"
+            | "BrightnessValue"
+            | "ExposureBiasValue"
+            | "MaxApertureValue"
+            | "SubjectDistance"
+            | "FocalLength"
+            | "FlashEnergy"
+            | "FocalPlaneXResolution"
+            | "FocalPlaneYResolution"
+            | "ExposureIndex"
+            | "DigitalZoomRatio"
+            | "GPSAltitude"
+            | "GPSDOP"
+            | "GPSSpeed"
+            | "GPSTrack"
+            | "GPSImgDirection"
+            | "GPSDestBearing"
+            | "GPSDestDistance" => Some(XmpPropSpec::simple(XmpType::Rational)),
+            "DateTimeOriginal" | "DateTimeDigitized" | "GPSTimeStamp" => {
+                Some(XmpPropSpec::simple(XmpType::Date))
+            }
+            "UserComment" => Some(XmpPropSpec::lang_alt()),
+            "OECF"
+            | "SpatialFrequencyResponse"
+            | "CFAPattern"
+            | "DeviceSettingDescription"
+            | "Flash" => Some(XmpPropSpec::simple(XmpType::Struct)),
+            "GPSLatitude" | "GPSLongitude" | "GPSDestLatitude" | "GPSDestLongitude" => {
+                Some(XmpPropSpec::simple(XmpType::GpsCoordinate))
+            }
+            "ExposureProgram" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "0", "1", "2", "3", "4", "5", "6", "7", "8",
+            ]))),
+            "MeteringMode" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "0", "1", "2", "3", "4", "5", "6", "255",
+            ]))),
+            "FocalPlaneResolutionUnit" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["2", "3"])))
+            }
+            "SensingMethod" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "1", "2", "3", "4", "5", "7", "8",
+            ]))),
+            "FileSource" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["3"]))),
+            "SceneType" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["1"]))),
+            "CustomRendered" | "WhiteBalance" | "GPSAltitudeRef" | "GPSDifferential" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["0", "1"])))
+            }
+            "ExposureMode" | "Contrast" | "Saturation" | "Sharpness" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["0", "1", "2"])))
+            }
+            "SceneCaptureType" | "SubjectDistanceRange" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                    "0", "1", "2", "3",
+                ])))
+            }
+            "GainControl" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "0", "1", "2", "3", "4",
+            ]))),
+            "GPSStatus" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["A", "V"]))),
+            "GPSMeasureMode" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["2", "3"]))),
+            "GPSSpeedRef" | "GPSDestDistanceRef" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["K", "M", "N"])))
+            }
+            "GPSTrackRef" | "GPSImgDirectionRef" | "GPSDestBearingRef" => {
+                Some(XmpPropSpec::simple(XmpType::ClosedChoice(&["T", "M"])))
+            }
+            _ => None,
+        },
+        NS_XMP_DM => match local {
+            "projectRef"
+            | "videoFrameSize"
+            | "videoAlphaPremultipleColor"
+            | "startTimecode"
+            | "altTimecode"
+            | "duration"
+            | "introTime"
+            | "outCue"
+            | "relativeTimestamp"
+            | "timeScaleParams"
+            | "resampleParams"
+            | "beatSpliceParams" => Some(XmpPropSpec::simple(XmpType::Struct)),
+            "markers" => Some(XmpPropSpec::seq(XmpType::Struct)),
+            "contributedMedia" => Some(XmpPropSpec::bag(XmpType::Struct)),
+            "videoAlphaUnityIsTransparent" | "loop" => Some(XmpPropSpec::simple(XmpType::Boolean)),
+            "audioSampleRate" | "trackNumber" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "tempo" | "numberOfBeats" | "fileDataRate" => Some(XmpPropSpec::simple(XmpType::Real)),
+            "shotDate" | "videoModDate" | "audioModDate" | "metadataModDate" | "releaseDate" => {
+                Some(XmpPropSpec::simple(XmpType::Date))
+            }
+            "videoAlphaMode" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "straight",
+                "pre-multiplied",
+                "none",
+            ]))),
+            "videoColorSpace" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "sRGB", "CCIR-601", "CCIR-709",
+            ]))),
+            "videoFieldOrder" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "Upper",
+                "Lower",
+                "Progressive",
+            ]))),
+            "videoPixelDepth" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "8Int", "16Int", "24Int", "32Int", "32Float", "Other",
+            ]))),
+            "audioSampleType" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "8Int",
+                "16Int",
+                "24Int",
+                "32Int",
+                "32Float",
+                "Compressed",
+                "Packed",
+                "Other",
+            ]))),
+            "audioChannelType" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "Mono",
+                "Stereo",
+                "5.1",
+                "7.1",
+                "16 Channel",
+                "Other",
+            ]))),
+            "pullDown" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "WSSWW",
+                "SSWWW",
+                "SWWWS",
+                "WWWSS",
+                "WWSSW",
+                "WSSWW_24pAdvance",
+                "SSWWW_24pAdvance",
+                "SWWWS_24pAdvance",
+                "WWWSS_24pAdvance",
+                "WWSSW_24pAdvance",
+            ]))),
+            "stretchMode" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "Fixed length",
+                "Time-Scale",
+                "Resample",
+                "Beat Splice",
+                "Hybrid",
+            ]))),
+            "scaleType" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "Major", "Minor", "Both", "Neither",
+            ]))),
+            "key" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+            ]))),
+            "timeSignature" => Some(XmpPropSpec::simple(XmpType::ClosedChoice(&[
+                "2/4", "3/4", "4/4", "5/4", "7/4", "6/8", "9/8", "12/8", "other",
+            ]))),
+            "videoFrameRate"
+            | "videoPixelAspectRatio"
+            | "videoCompressor"
+            | "audioCompressor"
+            | "speakerPlacement"
+            | "tapeName"
+            | "altTapeName"
+            | "scene"
+            | "shotName"
+            | "shotLocation"
+            | "logComment"
+            | "absPeakAudioFilePath"
+            | "relativePeakAudioFilePath"
+            | "artist"
+            | "album"
+            | "genre"
+            | "copyright"
+            | "composer"
+            | "engineer"
+            | "instrument" => Some(XmpPropSpec::simple(XmpType::Text)),
+            _ => None,
+        },
+        NS_EXIF_AUX if part >= 2 => match local {
+            "ImageNumber" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "FlashCompensation" => Some(XmpPropSpec::simple(XmpType::Rational)),
+            "Lens" | "SerialNumber" | "LensInfo" | "OwnerName" | "Firmware" => {
+                Some(XmpPropSpec::simple(XmpType::Text))
+            }
+            _ => None,
+        },
+        NS_CRS if part >= 2 && !local.is_empty() => Some(XmpPropSpec {
+            container: XmpContainer::Any,
+            item_type: XmpType::Text,
+        }),
+        NS_XMP_IDQ if part >= 2 && local == "Scheme" => Some(XmpPropSpec::simple(XmpType::Text)),
+        _ => None,
     }
 }
 
@@ -1851,5 +2582,124 @@ mod tests {
         assert!(issues.iter().any(|i| i.message.contains("'encoding'")));
         assert!(issues.iter().any(|i| i.message.contains("rdf:Alt")));
         assert!(issues.iter().any(|i| i.message.contains("ISO 8601")));
+    }
+
+    #[test]
+    fn validate_xmp_for_pdfa_catches_wrong_value_types_and_extension_type_mismatches() {
+        let bad_types = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"
+    xmlns:xmpTPg="http://ns.adobe.com/xap/1.0/t/pg/"
+    xmlns:tiff="http://ns.adobe.com/tiff/1.0/"
+    xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
+    xmlns:acme="http://example.org/acme/1.0/"
+    pdfaid:part="2" pdfaid:conformance="B"
+    xmpRights:Marked="true"
+    xmpTPg:NPages="twelve"
+    tiff:XResolution="72"
+    tiff:Orientation="9"
+    dc:format="not a mime type"
+    xmp:CreateDate="2026-02-30T10:00:00Z"
+    acme:count="notAnInt">
+   <dc:title><rdf:Alt><rdf:li>Missing xml:lang</rdf:li></rdf:Alt></dc:title>
+   <xmpTPg:MaxPageSize>plain text instead of struct</xmpTPg:MaxPageSize>
+  </rdf:Description>
+  <rdf:Description rdf:about=""
+    xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/"
+    xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#"
+    xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">
+   <pdfaExtension:schemas>
+    <rdf:Bag>
+     <rdf:li rdf:parseType="Resource">
+      <pdfaSchema:schema>Acme</pdfaSchema:schema>
+      <pdfaSchema:namespaceURI>http://example.org/acme/1.0/</pdfaSchema:namespaceURI>
+      <pdfaSchema:prefix>acme</pdfaSchema:prefix>
+      <pdfaSchema:property>
+       <rdf:Seq>
+        <rdf:li rdf:parseType="Resource">
+         <pdfaProperty:name>count</pdfaProperty:name>
+         <pdfaProperty:valueType>Integer</pdfaProperty:valueType>
+         <pdfaProperty:category>external</pdfaProperty:category>
+         <pdfaProperty:description>Counter</pdfaProperty:description>
+        </rdf:li>
+       </rdf:Seq>
+      </pdfaSchema:property>
+     </rdf:li>
+    </rdf:Bag>
+   </pdfaExtension:schemas>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let issues = validate_xmp_for_pdfa(bad_types, PdfALevel::A2b);
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("xmpRights:Marked"))
+        );
+        assert!(issues.iter().any(|i| i.message.contains("xmpTPg:NPages")));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("tiff:XResolution"))
+        );
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("tiff:Orientation"))
+        );
+        assert!(issues.iter().any(|i| i.message.contains("dc:format")));
+        assert!(issues.iter().any(|i| i.message.contains("xmp:CreateDate")));
+        assert!(issues.iter().any(|i| i.message.contains("acme:count")));
+        assert!(issues.iter().any(|i| i.message.contains("xml:lang")));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.message.contains("xmpTPg:MaxPageSize"))
+        );
+    }
+
+    #[test]
+    fn validate_xmp_for_pdfa_accepts_qualified_values_and_valid_structs() {
+        let valid = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:dc="http://purl.org/dc/elements/1.1/"
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:xmpRights="http://ns.adobe.com/xap/1.0/rights/"
+    xmlns:xmpTPg="http://ns.adobe.com/xap/1.0/t/pg/"
+    xmlns:xmpidq="http://ns.adobe.com/xmp/Identifier/qual/1.0/"
+    xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#"
+    xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
+    pdfaid:part="4" pdfaid:rev="2020"
+    xmpRights:Marked="True"
+    xmpTPg:NPages="3"
+    dc:format="application/pdf"
+    xmp:CreateDate="2026-03-15T10:20:30Z">
+   <dc:title><rdf:Alt><rdf:li xml:lang="x-default">Valid Doc</rdf:li></rdf:Alt></dc:title>
+   <xmp:Identifier>
+    <rdf:Bag>
+     <rdf:li rdf:parseType="Resource">
+      <rdf:value>DOC-123</rdf:value>
+      <xmpidq:Scheme>Internal</xmpidq:Scheme>
+     </rdf:li>
+    </rdf:Bag>
+   </xmp:Identifier>
+   <xmpTPg:MaxPageSize rdf:parseType="Resource">
+    <stDim:w>210.0</stDim:w>
+    <stDim:h>297.0</stDim:h>
+    <stDim:unit>Millimeters</stDim:unit>
+   </xmpTPg:MaxPageSize>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let issues = validate_xmp_for_pdfa(valid, PdfALevel::A4);
+        assert!(issues.is_empty(), "valid XMP must pass: {issues:?}");
     }
 }

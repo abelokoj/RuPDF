@@ -3,13 +3,28 @@
   <?ifndef ProgramFilesFolder?>
     <?define ProgramFilesFolder = "ProgramFiles6432Folder"?>
   <?endif?>
+  <?ifndef BuildVersion?>
+    <?define BuildVersion = "$(var.Version)"?>
+  <?endif?>
+  <?ifndef ReleaseDate?>
+    <?define ReleaseDate = "2026-12-29"?>
+  <?endif?>
 
   <Package Name="RuPDF Viewer"
-           Manufacturer="RuPDF"
+           Manufacturer="RuPDF Contributors"
            Version="$(var.Version)"
            UpgradeCode="{C4D9E2F0-7A31-4B8E-9F52-1C6A8D3E5B74}"
            Scope="perMachine"
            Compressed="yes">
+
+    <SummaryInformation Description="RuPDF Viewer $(var.BuildVersion) ($(var.ReleaseDate))"
+                        Comments="RuPDF Viewer $(var.BuildVersion) — Released $(var.ReleaseDate)"
+                        Keywords="PDF,EPUB,XPS,Office,Viewer,Rust"
+                        Manufacturer="RuPDF Contributors" />
+
+    <Property Id="ARPCOMMENTS" Value="RuPDF Viewer $(var.BuildVersion) (Released $(var.ReleaseDate))" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/abelokoj/RuPDF" />
+    <Property Id="ARPHELPLINK" Value="https://abelokoj.github.io/RuPDF/" />
 
     <MediaTemplate EmbedCab="yes" />
 

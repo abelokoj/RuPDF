@@ -1,6 +1,8 @@
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 %{!?_version:%global _version 0.1.0}
+%{!?_build_version:%global _build_version %{_version}}
+%{!?_release_date:%global _release_date 2026-12-29}
 %{!?_has_viewer:%global _has_viewer 0}
 
 Name:           rupdf
@@ -15,6 +17,7 @@ AutoReqProv:    no
 RuPDF is a pure-Rust multi-format document engine supporting PDF, EPUB, XPS,
 CBZ, SVG, HTML, and Office formats. This package provides the rupdf CLI
 (including the rupdf-raster multicall entry point) and rupdf-mcp server.
+Release: %{_build_version} (%{_release_date}).
 
 %if 0%{?_has_viewer}
 %package -n rupdf-viewer
@@ -26,6 +29,7 @@ AutoReqProv:    no
 %description -n rupdf-viewer
 RuPDF Viewer is a native pure-Rust desktop viewer for PDF, EPUB, XPS, CBZ,
 SVG, HTML, and Office documents.
+Release: %{_build_version} (%{_release_date}).
 %endif
 
 %install
@@ -59,6 +63,11 @@ if [ -f "%{_bindir}/rupdf-viewer" ]; then
         install -d %{buildroot}/usr/share/applications
         install -m 0644 "%{?_desktopfile}" %{buildroot}/usr/share/applications/rupdf-viewer.desktop
         echo "/usr/share/applications/rupdf-viewer.desktop" >> "$viewerlist"
+    fi
+    if [ -n "%{?_iconfile}" ] && [ -f "%{?_iconfile}" ]; then
+        install -d %{buildroot}/usr/share/icons/hicolor/scalable/apps
+        install -m 0644 "%{?_iconfile}" %{buildroot}/usr/share/icons/hicolor/scalable/apps/rupdf-viewer.svg
+        echo "/usr/share/icons/hicolor/scalable/apps/rupdf-viewer.svg" >> "$viewerlist"
     fi
     if [ -n "%{?_licensefile}" ] && [ -f "%{?_licensefile}" ]; then
         install -d %{buildroot}/usr/share/licenses/rupdf-viewer

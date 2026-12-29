@@ -181,7 +181,7 @@ impl<'a> ChmContainer<'a> {
         }
         let version = u32_le(data, 4).ok_or(ReflowError::Corrupt("ITSF version"))?;
         if version != 2 && version != 3 {
-            return Err(ReflowError::Unsupported("unsupported ITSF CHM version"));
+            return Err(ReflowError::unsupported("unsupported ITSF CHM version"));
         }
         let dir_offset = u64_le(data, 72).ok_or(ReflowError::Corrupt("ITSF dir offset"))?;
         let dir_len = u64_le(data, 80).ok_or(ReflowError::Corrupt("ITSF dir length"))?;
@@ -308,7 +308,7 @@ impl<'a> ChmContainer<'a> {
                 let end = start.saturating_add(len).min(sec1.len());
                 Ok(sec1.get(start..end).unwrap_or_default().to_vec())
             }
-            _ => Err(ReflowError::Unsupported("CHM content section")),
+            _ => Err(ReflowError::unsupported("CHM content section")),
         }
     }
 

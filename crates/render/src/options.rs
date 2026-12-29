@@ -134,6 +134,12 @@ pub struct RenderOptions {
     pub separations: Separations,
     /// Whether paint can leave some colorants alone.
     pub overprint: OverprintMode,
+    /// Maps built-in `DeviceCMYK` 100% black ink to pure `(0, 0, 0)` instead of coated-paper
+    /// offset charcoal.
+    ///
+    /// Embedded CMYK ICC profiles and `DefaultCMYK` / `OutputIntent` profiles always take
+    /// precedence regardless of this toggle. Defaults to `false`.
+    pub pure_black_cmyk: bool,
     /// Bits per sample of the result.
     pub depth: Depth,
     /// Whether the result has alpha.
@@ -177,6 +183,7 @@ impl Default for RenderOptions {
             proof_space: None,
             separations: Separations::new(),
             overprint: OverprintMode::Follow,
+            pure_black_cmyk: false,
             depth: Depth::Eight,
             alpha: AlphaChannel::None,
             background: Background::Paper,

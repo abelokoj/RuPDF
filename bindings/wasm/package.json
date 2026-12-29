@@ -1,6 +1,6 @@
 {
   "name": "@rupdf/wasm",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.2",
   "description": "Pure-Rust WebAssembly PDF & multi-format document engine with TypeScript wrappers and Web Worker parallel render pool",
   "type": "module",
   "license": "AGPL-3.0-or-later",
@@ -32,15 +32,18 @@
   "files": [
     "dist",
     "pkg",
-    "ts"
+    "pkg-bundler",
+    "pkg-node",
+    "ts",
+    "LICENSE"
   ],
   "scripts": {
     "build:wasm": "wasm-pack build --target web --out-dir pkg",
     "build:wasm:node": "wasm-pack build --target nodejs --out-dir pkg-node",
-    "build:ts": "tsc -p tsconfig.json",
+    "build:ts": "tsc -p tsconfig.build.json",
     "build": "npm run build:wasm && npm run build:ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --test dist/tests/rupdf.test.js"
+    "test": "tsc -p tsconfig.json && node --test dist-tests/tests/rupdf.test.js"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

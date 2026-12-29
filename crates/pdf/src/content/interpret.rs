@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rupdf_color::{ColorSpace, DefaultColorSpaces};
 use rupdf_core::{CancelToken, Matrix, Path, Point, Rect};
-use rupdf_display::{BlendMode, Device, DeviceError, Event, FillRule, Group};
+use rupdf_display::{BlendMode, Device, DeviceError, Event, FillRule, Group, PageOptions};
 
 use super::layers::ActiveLayers;
 use super::marked::Tags;
@@ -39,7 +39,26 @@ const CANCEL_INTERVAL: usize = 64;
 pub(super) enum Stop {
     Cancelled,
     LimitExceeded,
+    BudgetExceeded(&'static str),
     Device,
+}
+
+/// Interpretation-time budgets derived from [`PageOptions`].
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct InterpretBudgets {
+    pub(super) max_form_expansions: Option<usize>,
+    pub(super) max_events: Option<usize>,
+    pub(super) max_chars: Option<usize>,
+}
+
+impl InterpretBudgets {
+    pub(super) const fn from_options(options: &PageOptions) -> Self {
+        Self {
+            max_form_expansions: options.max_form_expansions,
+            max_events: options.max_events,
+            max_chars: options.max_chars,
+        }
+    }
 }
 
 /// Destination for emitted events: either an in-memory buffer or a live streaming [`Device`].
@@ -191,6 +210,11 @@ pub(super) struct Interpreter<'a, 'd> {
     unknown: HashSet<Name>,
     steps: usize,
     recorded: usize,
+    pub(super) budgets: InterpretBudgets,
+    form_expansions: usize,
+    transparency_groups: usize,
+    pub(super) chars: usize,
+    path_ops: usize,
 }
 
 impl<'a> Interpreter<'a, 'static> {
@@ -200,6 +224,7 @@ impl<'a> Interpreter<'a, 'static> {
         layers: ActiveLayers,
         cancel: &'a CancelToken,
         visible: Rect,
+        budgets: InterpretBudgets,
     ) -> Self {
         Self::with_sink(
             loader,
@@ -207,6 +232,7 @@ impl<'a> Interpreter<'a, 'static> {
             layers,
             cancel,
             visible,
+            budgets,
             EventSink::Buffer(Vec::new()),
         )
     }
@@ -219,6 +245,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         layers: ActiveLayers,
         cancel: &'a CancelToken,
         visible: Rect,
+        budgets: InterpretBudgets,
         device: &'d mut dyn Device,
     ) -> Self {
         Self::with_sink(
@@ -227,6 +254,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             layers,
             cancel,
             visible,
+            budgets,
             EventSink::Direct {
                 device,
                 scratch: Vec::new(),
@@ -242,6 +270,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         layers: ActiveLayers,
         cancel: &'a CancelToken,
         visible: Rect,
+        budgets: InterpretBudgets,
         sink: EventSink<'d>,
     ) -> Self {
         Self {
@@ -267,6 +296,11 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             unknown: HashSet::new(),
             steps: 0,
             recorded: 0,
+            budgets,
+            form_expansions: 0,
+            transparency_groups: 0,
+            chars: 0,
+            path_ops: 0,
         }
     }
 
@@ -345,9 +379,21 @@ impl<'a, 'd> Interpreter<'a, 'd> {
     }
 
     pub(super) fn emit(&mut self, event: Event) {
+        if self.stopped.is_some() {
+            return;
+        }
         self.recorded += 1;
+        if self
+            .budgets
+            .max_events
+            .is_some_and(|max| self.recorded > max)
+        {
+            self.stop(Stop::BudgetExceeded("page display-list events"));
+            return;
+        }
         if self.recorded > MAX_EVENTS {
             self.stop(Stop::LimitExceeded);
+            return;
         }
         if let Some(reason) = self.sink.push(event) {
             self.stop(reason);
@@ -369,9 +415,9 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         self.kept_streams.push(stream);
     }
 
-    fn stop(&mut self, reason: Stop) {
+    pub(super) fn stop(&mut self, reason: Stop) {
         if self.stopped.is_none() {
-            if reason == Stop::LimitExceeded {
+            if matches!(reason, Stop::LimitExceeded | Stop::BudgetExceeded(_)) {
                 self.warn("the page draws too much; the rest is left out");
             }
             self.stopped = Some(reason);
@@ -604,6 +650,15 @@ impl<'a, 'd> Interpreter<'a, 'd> {
     }
 
     fn build_path(&mut self, operation: &Operation) {
+        self.path_ops += 1;
+        if self
+            .budgets
+            .max_events
+            .is_some_and(|max| self.path_ops > max.saturating_mul(2))
+        {
+            self.stop(Stop::BudgetExceeded("path construction operators"));
+            return;
+        }
         self.rebase_path();
         extend_path(&mut self.frame.path, operation);
     }
@@ -678,7 +733,16 @@ impl<'a, 'd> Interpreter<'a, 'd> {
 
     /// Draws a form in the current user space.
     pub(super) fn draw_form(&mut self, stream: &Stream) {
-        if self.hidden > 0 {
+        if self.stopped.is_some() || self.hidden > 0 {
+            return;
+        }
+        self.form_expansions += 1;
+        if self
+            .budgets
+            .max_form_expansions
+            .is_some_and(|max| self.form_expansions > max)
+        {
+            self.stop(Stop::BudgetExceeded("form XObject expansions"));
             return;
         }
         let file = self.file();
@@ -737,6 +801,15 @@ impl<'a, 'd> Interpreter<'a, 'd> {
     }
 
     pub(super) fn begin_group(&mut self, group: Group) {
+        self.transparency_groups += 1;
+        if self
+            .budgets
+            .max_form_expansions
+            .is_some_and(|max| self.transparency_groups > max.max(4_096))
+        {
+            self.stop(Stop::BudgetExceeded("page transparency groups"));
+            return;
+        }
         self.uses_transparency = true;
         self.emit(Event::BeginGroup(Arc::new(group)));
     }

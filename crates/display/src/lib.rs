@@ -19,15 +19,19 @@ mod trace;
 pub use bounds::BoundsDevice;
 pub use device::{Device, DeviceError, TeeDevice};
 pub use document::{
-    Destination, DestinationView, Layout, Link, LinkTarget, MetadataKey, OutlineItem, PageError,
-    PageOptions, PageParts, PagedDocument, Usage,
+    DEFAULT_MAX_CHARS, DEFAULT_MAX_EVENTS, DEFAULT_MAX_FORM_EXPANSIONS, Destination,
+    DestinationView, Layout, Link, LinkTarget, MetadataKey, OutlineItem, PageError, PageOptions,
+    PageParts, PagedDocument, Usage,
 };
+
+/// Alias for [`PageOptions`] controlling page interpretation and [`DisplayList`] construction.
+pub type DisplayOptions = PageOptions;
 pub use event::{
     Backdrop, Event, Group, ImageFit, Mask, MaskKind, MetatextKind, RenderHints, Tile,
 };
 pub use image::{
     EncodedImage, EncodedKind, Image, ImageKind, ImageRequest, ImageSource, ImageSourceError,
-    Interpolation, Raster, RasterSamples,
+    Interpolation, PackedBitmap, Raster, RasterSamples,
 };
 pub use list::{DisplayList, DisplayListBuilder, ReplayOptions};
 pub use paint::{BlendMode, FillRule, LineCap, LineJoin, Paint, StrokeStyle};
@@ -41,6 +45,7 @@ const _: () = {
     assert_shared::<DisplayList>();
     assert_shared::<Event>();
     assert_shared::<Image>();
+    assert_shared::<PageOptions>();
     assert_shared::<Shading>();
     assert_shared::<Text>();
 };

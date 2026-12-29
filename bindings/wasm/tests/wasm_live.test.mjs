@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 
-import * as rupdf from "../dist/ts/index.js";
+import * as rupdf from "../dist/index.js";
 
 const require = createRequire(import.meta.url);
 const rawWasm = require("../pkg-node/rupdf_wasm.js");
@@ -50,6 +50,9 @@ function fromBase64(b64) {
 }
 
 test("Live compiled .wasm executes open, render, text extraction, idempotent devices, font embedding, and trusted signatures", async () => {
+  await rupdf.initRuPdf();
+  assert.ok(rupdf.version().length > 0);
+  assert.match(rupdf.releaseDate(), /^\d{4}-\d{2}-\d{2}$/);
   await rupdf.initRuPdf(rawWasm);
   assert.ok(rupdf.version().length > 0);
 

@@ -20,7 +20,7 @@ use rupdf_stext::{Block, BlockContent, Table, TextPage, TextRole};
 
 use crate::actions::{Action, PanelKind, PlatformCommand};
 use crate::panels::{FormsPanel, pdf_rect_to_page_rect};
-use crate::tabs::{ModalDialog, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT, ViewerApp};
+use crate::tabs::{ModalDialog, STATUS_BAR_HEIGHT, TAB_BAR_HEIGHT, ViewerApp};
 
 /// Fixed root window [`NodeId`].
 pub const ROOT_NODE_ID: NodeId = NodeId(1);
@@ -164,7 +164,7 @@ impl AccessibilityTreeBuilder {
         root_children.push(TABLIST_NODE_ID);
 
         // 2. Toolbar
-        let toolbar_h = f64::from(TOOLBAR_HEIGHT) * scale;
+        let toolbar_h = f64::from(app.toolbar_height());
         let mut toolbar = Node::new(Role::Toolbar);
         toolbar.set_label("Viewer Toolbar");
         toolbar.set_bounds(A11yRect {

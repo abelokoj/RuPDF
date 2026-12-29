@@ -8,14 +8,21 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
 === "Desktop JVM (`org.rupdf`)"
 
+    The release JAR bundles prebuilt native JNI libraries under `META-INF/native/<os>-<arch>/`. When you call `Context.init()` (or open any document), RuPDF automatically detects the host OS and CPU architecture, extracts the matching native library to a temporary file (`deleteOnExit`), and loads it via `System.load(...)` before falling back to `System.loadLibrary("rupdf_java")`. No `-Djava.library.path` flag is required when using the release JAR.
+
+    To build the JNI library locally from source instead:
+
     ```kotlin
     // Build the JNI library (`librupdf_java.{so,dylib}` / `rupdf_java.dll`) from Rust
     // cargo build --manifest-path bindings/java/Cargo.toml --release
 
     dependencies {
-        implementation("org.rupdf:rupdf:0.1.0")
+        // Use the release JAR from GitHub Releases (e.g. files("libs/rupdf-java-0.1.0.jar"))
+        // until Maven Central publication is enabled:
+        implementation(files("libs/rupdf-java-0.1.0.jar"))
     }
 
+    // Optional override when testing a locally compiled JNI binary:
     tasks.withType<Test> {
         systemProperty("rupdf.library.path", "/path/to/bindings/java/target/release")
     }
@@ -74,7 +81,7 @@ public class DocumentPipeline {
 
                 // Decode any barcodes on the page
                 for (BarcodeInfo code : page.decodeBarcodes()) {
-                    System.out.printf("Barcode [%s]: %s%n", code.format, code.text);
+                    System.out.printf("Barcode [%s]: %s%n", code.getFormat(), code.getText());
                 }
             }
 

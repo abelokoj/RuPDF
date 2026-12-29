@@ -414,11 +414,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         return Ok(EXIT_OK);
     }
     if parsed.has('v') || parsed.has_long("version") {
-        writeln!(
-            io.stdout,
-            "rupdf-raster version {} (RuPDF)",
-            crate::commands::VERSION
-        )?;
+        writeln!(io.stdout, "{}", rupdf_core::version_banner("rupdf-raster"))?;
         return Ok(EXIT_OK);
     }
     if parsed.positionals().is_empty() {

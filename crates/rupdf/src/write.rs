@@ -635,20 +635,13 @@ fn parse_pdf_version(name: &str, value: String) -> Result<PdfVersion, Error> {
 
 #[cfg(feature = "pdf")]
 fn parse_pdf_a(name: &str, value: String) -> Result<Option<PdfALevel>, Error> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "none" | "" => Ok(None),
-        "1b" | "pdf/a-1b" => Ok(Some(PdfALevel::A1b)),
-        "2b" | "pdf/a-2b" => Ok(Some(PdfALevel::A2b)),
-        "2u" | "pdf/a-2u" => Ok(Some(PdfALevel::A2u)),
-        "3b" | "pdf/a-3b" => Ok(Some(PdfALevel::A3b)),
-        "4" | "pdf/a-4" => Ok(Some(PdfALevel::A4)),
-        "4f" | "pdf/a-4f" => Ok(Some(PdfALevel::A4f)),
-        _ => Err(invalid_option(
-            name,
-            value,
-            "1b, 2b, 2u, 3b, 4, 4f, or none",
-        )),
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return Ok(None);
     }
+    PdfALevel::parse_label(trimmed)
+        .map(Some)
+        .ok_or_else(|| invalid_option(name, value, "1a, 1b, 2a, 2b, 2u, 3b, 4, 4e, 4f, or none"))
 }
 
 #[cfg(feature = "pdf")]

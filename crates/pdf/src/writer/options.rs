@@ -12,8 +12,12 @@ use crate::syntax::{PdfDate, PdfVersion};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PdfALevel {
+    /// PDF/A-1a (ISO 19005-1 level A, PDF 1.4, tagged, Unicode, no transparency, ICC v2).
+    A1a,
     /// PDF/A-1b (ISO 19005-1, PDF 1.4, no transparency, no object streams, ICC v2).
     A1b,
+    /// PDF/A-2a (ISO 19005-2 level A, PDF 1.7, tagged, Unicode, transparency allowed).
+    A2a,
     /// PDF/A-2b (ISO 19005-2, PDF 1.7, transparency and JPEG 2000 allowed).
     A2b,
     /// PDF/A-2u (ISO 19005-2, PDF 1.7, every character mapped to Unicode).
@@ -22,39 +26,63 @@ pub enum PdfALevel {
     A3b,
     /// PDF/A-4 (ISO 19005-4, PDF 2.0, Unicode mapping required for text, no embedded files).
     A4,
+    /// PDF/A-4e (ISO 19005-4 engineering profile, PDF 2.0, 3D/`RichMedia` and `/AF` allowed).
+    A4e,
     /// PDF/A-4f (ISO 19005-4, PDF 2.0, allows embedded files associated via `/AF`).
     A4f,
 }
 
 impl PdfALevel {
+    /// Parses a short or canonical PDF/A profile string (`"1a"`, `"1b"`, `"2a"`, `"2b"`,
+    /// `"2u"`, `"3b"`, `"4"`, `"4e"`, `"4f"`, or `"PDF/A-..."`).
+    #[must_use]
+    pub fn parse_label(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "1a" | "a1a" | "a-1a" | "pdf/a-1a" | "pdfa-1a" => Some(Self::A1a),
+            "1b" | "a1b" | "a-1b" | "pdf/a-1b" | "pdfa-1b" => Some(Self::A1b),
+            "2a" | "a2a" | "a-2a" | "pdf/a-2a" | "pdfa-2a" => Some(Self::A2a),
+            "2b" | "a2b" | "a-2b" | "pdf/a-2b" | "pdfa-2b" => Some(Self::A2b),
+            "2u" | "a2u" | "a-2u" | "pdf/a-2u" | "pdfa-2u" => Some(Self::A2u),
+            "3b" | "a3b" | "a-3b" | "pdf/a-3b" | "pdfa-3b" => Some(Self::A3b),
+            "4" | "a4" | "a-4" | "pdf/a-4" | "pdfa-4" => Some(Self::A4),
+            "4e" | "a4e" | "a-4e" | "pdf/a-4e" | "pdfa-4e" => Some(Self::A4e),
+            "4f" | "a4f" | "a-4f" | "pdf/a-4f" | "pdfa-4f" => Some(Self::A4f),
+            _ => None,
+        }
+    }
+
     /// Returns the numeric part of ISO 19005 (`1`, `2`, `3`, or `4`).
     #[must_use]
     pub const fn part(self) -> u8 {
         match self {
-            Self::A1b => 1,
-            Self::A2b | Self::A2u => 2,
+            Self::A1a | Self::A1b => 1,
+            Self::A2a | Self::A2b | Self::A2u => 2,
             Self::A3b => 3,
-            Self::A4 | Self::A4f => 4,
+            Self::A4 | Self::A4e | Self::A4f => 4,
         }
     }
 
-    /// Returns the PDF/A conformance letter (`"B"`, `"U"`, or `"F"`), or `None` for plain PDF/A-4.
+    /// Returns the PDF/A conformance letter (`"A"`, `"B"`, `"U"`, `"E"`, or `"F"`), or `None` for
+    /// plain PDF/A-4.
     #[must_use]
     pub const fn conformance_letter(self) -> Option<&'static str> {
         match self {
+            Self::A1a | Self::A2a => Some("A"),
             Self::A1b | Self::A2b | Self::A3b => Some("B"),
             Self::A2u => Some("U"),
             Self::A4 => None,
+            Self::A4e => Some("E"),
             Self::A4f => Some("F"),
         }
     }
 
-    /// Returns the PDF/A revision year for XMP (`"2020"` for PDF/A-4/4f, `None` for earlier parts).
+    /// Returns the PDF/A revision year for XMP (`"2020"` for PDF/A-4/4e/4f, `None` for earlier
+    /// parts).
     #[must_use]
     pub const fn revision(self) -> Option<&'static str> {
         match self {
-            Self::A4 | Self::A4f => Some("2020"),
-            Self::A1b | Self::A2b | Self::A2u | Self::A3b => None,
+            Self::A4 | Self::A4e | Self::A4f => Some("2020"),
+            Self::A1a | Self::A1b | Self::A2a | Self::A2b | Self::A2u | Self::A3b => None,
         }
     }
 
@@ -62,11 +90,14 @@ impl PdfALevel {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::A1a => "PDF/A-1a",
             Self::A1b => "PDF/A-1b",
+            Self::A2a => "PDF/A-2a",
             Self::A2b => "PDF/A-2b",
             Self::A2u => "PDF/A-2u",
             Self::A3b => "PDF/A-3b",
             Self::A4 => "PDF/A-4",
+            Self::A4e => "PDF/A-4e",
             Self::A4f => "PDF/A-4f",
         }
     }
@@ -75,42 +106,53 @@ impl PdfALevel {
     #[must_use]
     pub const fn pdf_version(self) -> PdfVersion {
         match self {
-            Self::A1b => PdfVersion::new(1, 4),
-            Self::A2b | Self::A2u | Self::A3b => PdfVersion::new(1, 7),
-            Self::A4 | Self::A4f => PdfVersion::new(2, 0),
+            Self::A1a | Self::A1b => PdfVersion::new(1, 4),
+            Self::A2a | Self::A2b | Self::A2u | Self::A3b => PdfVersion::new(1, 7),
+            Self::A4 | Self::A4e | Self::A4f => PdfVersion::new(2, 0),
         }
     }
 
     /// Returns whether transparency (soft masks, blend modes, alpha < 1) is permitted.
     #[must_use]
     pub const fn allows_transparency(self) -> bool {
-        !matches!(self, Self::A1b)
+        !matches!(self, Self::A1a | Self::A1b)
     }
 
     /// Returns whether every font must provide a Unicode mapping for every glyph.
     #[must_use]
     pub const fn requires_unicode(self) -> bool {
-        matches!(self, Self::A2u | Self::A4 | Self::A4f)
+        matches!(
+            self,
+            Self::A1a | Self::A2a | Self::A2u | Self::A4 | Self::A4e | Self::A4f
+        )
+    }
+
+    /// Returns whether tagged PDF logical structure is required (Level A profiles).
+    #[must_use]
+    pub const fn requires_structure(self) -> bool {
+        matches!(self, Self::A1a | Self::A2a)
     }
 
     /// Returns whether JPEG 2000 and JBIG2 streams are permitted.
     #[must_use]
     pub const fn allows_jpeg2000(self) -> bool {
-        !matches!(self, Self::A1b)
+        !matches!(self, Self::A1a | Self::A1b)
     }
 
     /// Returns whether object streams and cross-reference streams are permitted.
     #[must_use]
     pub const fn allows_object_streams(self) -> bool {
-        !matches!(self, Self::A1b)
+        !matches!(self, Self::A1a | Self::A1b)
     }
 
     /// Returns the preferred ICC profile version for embedded profiles.
     #[must_use]
     pub const fn icc_version(self) -> IccVersion {
         match self {
-            Self::A1b => IccVersion::V2,
-            Self::A2b | Self::A2u | Self::A3b | Self::A4 | Self::A4f => IccVersion::V4,
+            Self::A1a | Self::A1b => IccVersion::V2,
+            Self::A2a | Self::A2b | Self::A2u | Self::A3b | Self::A4 | Self::A4e | Self::A4f => {
+                IccVersion::V4
+            }
         }
     }
 }
@@ -225,10 +267,13 @@ impl Conformance {
             (None, None) => Some(PdfVersion::new(1, 7)),
             (Some(a), None) => Some(a.pdf_version()),
             (None, Some(ua)) => Some(ua.pdf_version()),
-            (Some(PdfALevel::A1b), Some(PdfUaLevel::Ua1)) => None,
-            (Some(PdfALevel::A1b), Some(PdfUaLevel::Ua2)) => None,
-            (Some(PdfALevel::A4 | PdfALevel::A4f), Some(PdfUaLevel::Ua1)) => None,
-            (Some(PdfALevel::A2b | PdfALevel::A2u | PdfALevel::A3b), Some(PdfUaLevel::Ua2)) => None,
+            (Some(PdfALevel::A1a | PdfALevel::A1b), Some(PdfUaLevel::Ua1)) => None,
+            (Some(PdfALevel::A1a | PdfALevel::A1b), Some(PdfUaLevel::Ua2)) => None,
+            (Some(PdfALevel::A4 | PdfALevel::A4e | PdfALevel::A4f), Some(PdfUaLevel::Ua1)) => None,
+            (
+                Some(PdfALevel::A2a | PdfALevel::A2b | PdfALevel::A2u | PdfALevel::A3b),
+                Some(PdfUaLevel::Ua2),
+            ) => None,
             (Some(a), Some(_)) => Some(a.pdf_version()),
         }
     }
@@ -251,7 +296,7 @@ impl Conformance {
     /// Returns whether tagged PDF structure is required.
     #[must_use]
     pub const fn requires_structure(self) -> bool {
-        self.pdf_ua.is_some()
+        self.pdf_ua.is_some() || matches!(self.pdf_a, Some(a) if a.requires_structure())
     }
 
     /// Returns whether JPEG 2000 and JBIG2 image streams are permitted.

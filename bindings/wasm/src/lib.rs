@@ -45,9 +45,16 @@ pub fn start() {
     console_error_panic_hook::set_once();
 }
 
-/// Returns the `rupdf-wasm` crate version string.
+/// Returns the `RuPDF` build version string.
 #[wasm_bindgen]
 #[must_use]
 pub fn version() -> String {
-    env!("CARGO_PKG_VERSION").to_owned()
+    rupdf_core::BUILD_VERSION.to_owned()
+}
+
+/// Returns the `RuPDF` release date (`YYYY-MM-DD`).
+#[wasm_bindgen(js_name = releaseDate)]
+#[must_use]
+pub fn release_date() -> String {
+    rupdf_core::RELEASE_DATE.to_owned()
 }

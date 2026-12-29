@@ -1,24 +1,25 @@
-# Publishing to Read the Docs (and GitHub Pages)
+# Documentation Hosting (GitHub Pages & Read the Docs)
 
-This documentation portal is pre-configured for **Read the Docs (v2)** using **MkDocs** ([mkdocs.org](https://www.mkdocs.org/)) and **Material for MkDocs** ([squidfunk.github.io/mkdocs-material](https://squidfunk.github.io/mkdocs-material/)).
+RuPDF's live documentation portal is hosted ad-free on **GitHub Pages** at **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)**, built automatically from `mkdocs.yml` using **MkDocs** ([mkdocs.org](https://www.mkdocs.org/)) and **Material for MkDocs** ([squidfunk.github.io/mkdocs-material](https://squidfunk.github.io/mkdocs-material/)).
 
-Because RuPDF is open source (`AGPL-3.0-or-later`), you can host unlimited versioned documentation for free on **Read the Docs Community** ([about.readthedocs.com/pricing](https://about.readthedocs.com/pricing/)), or deploy an ad-free static build directly to **GitHub Pages**.
+The repository also retains a v2 `.readthedocs.yaml` configuration so forks or downstream maintainers can mirror the portal on **Read the Docs Community** ([about.readthedocs.com/pricing](https://about.readthedocs.com/pricing/)) if desired.
 
 ---
 
 ## Step 1 — Repository Layout
 
-The Read the Docs portal lives directly at the root of **[github.com/abelokoj/RuPDF](https://github.com/abelokoj/RuPDF)**:
+The documentation site lives at the root of **[github.com/abelokoj/RuPDF](https://github.com/abelokoj/RuPDF)**:
 
-- `.readthedocs.yaml` — Read the Docs v2 build specification (`ubuntu-24.04`, Python `3.12`)
-- `mkdocs.yml` — Material for MkDocs configuration (`site_url: https://rupdf.readthedocs.io/`, `repo_url: https://github.com/abelokoj/RuPDF`)
+- `.github/workflows/docs.yml` — Automated GitHub Pages build and deployment workflow (deploys on push to `main` and `workflow_dispatch`)
+- `mkdocs.yml` — Material for MkDocs configuration (`site_url: https://abelokoj.github.io/RuPDF/`, `repo_url: https://github.com/abelokoj/RuPDF`)
+- `.readthedocs.yaml` — Optional Read the Docs v2 mirror configuration (`ubuntu-24.04`, Python `3.12`)
 - `docs/` — All 25 Markdown documentation pages, `docs/requirements.txt`, `docs/assets/`, and `docs/stylesheets/extra.css`
 
 ---
 
 ## Step 2 — Preview Locally with `mkdocs serve`
 
-Install the pinned documentation dependencies (`docs/requirements.txt`) in a Python 3.12 virtual environment and verify the live site locally before pushing:
+Install the pinned documentation dependencies (`docs/requirements.txt`) in a Python 3.12 virtual environment and verify the site locally before pushing:
 
 ```bash
 python -m venv .venv-docs
@@ -34,9 +35,19 @@ mkdocs serve
 
 ---
 
-## Step 3 — Connect Read the Docs Community (Free for Open Source)
+## Step 3 — Primary Deployment: GitHub Pages (`.github/workflows/docs.yml`)
 
-RuPDF's `.readthedocs.yaml` already conforms to the [Read the Docs Configuration File v2 specification](https://docs.readthedocs.com/platform/stable/config-file/v2.html) (`ubuntu-24.04`, Python `3.12`, `mkdocs.yml`, `docs/requirements.txt`):
+RuPDF publishes directly to **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)** via GitHub Actions with least-privilege permissions (`contents: read`, `pages: write`, `id-token: write`) and commit-pinned actions:
+
+1. Push documentation updates under `docs/**` or `mkdocs.yml` to `main` (or trigger **Docs (GitHub Pages)** manually via **Actions &rarr; Run workflow**).
+2. GitHub Actions installs `docs/requirements.txt`, runs `mkdocs build --strict --site-dir site`, uploads the static site artifact, and deploys to GitHub Pages.
+3. In repository **Settings &rarr; Pages**, keep **Source** set to **GitHub Actions**.
+
+---
+
+## Optional Mirror — Read the Docs Community (`.readthedocs.yaml`)
+
+RuPDF's `.readthedocs.yaml` conforms to the [Read the Docs Configuration File v2 specification](https://docs.readthedocs.com/platform/stable/config-file/v2.html) (`ubuntu-24.04`, Python `3.12`, `mkdocs.yml`, `docs/requirements.txt`):
 
 ```yaml
 version: 2
@@ -55,66 +66,9 @@ python:
     - requirements: docs/requirements.txt
 ```
 
-### Connecting Your GitHub Repository
+To mirror RuPDF or a fork on Read the Docs:
 
-1. Push `.readthedocs.yaml`, `mkdocs.yml`, and `docs/` to your public GitHub repository.
-2. Sign in to [readthedocs.org](https://readthedocs.org/) with your GitHub account.
-3. Click **Add project** &rarr; select the RuPDF GitHub repository &rarr; keep the default branch (`main`).
-4. Read the Docs automatically registers a GitHub webhook and triggers the first build using `.readthedocs.yaml`.
-5. Once green, your documentation is live at `https://<project-slug>.readthedocs.io/`.
-
-### Recommended Read the Docs Project Settings
-
-- **Pull Request Previews:** Enable **Settings &rarr; Pull request previews** so every documentation PR gets an automatic live preview link in GitHub checks.
-- **Versions & Releases:** Activate tagged releases (e.g. `v0.1.0`, `stable`, `latest`) under **Versions** so users can browse docs pinned to their installed RuPDF version.
-- **Custom Domain & HTTPS:** Add a custom domain (such as `docs.rupdf.dev`) under **Settings &rarr; Domains** and create the corresponding `CNAME` DNS record pointing to `readthedocs.io` — Read the Docs provisions automatic Let's Encrypt TLS certificates.
-- **Search & Redirects:** Read the Docs indexes every MkDocs page automatically and lets you add server-side page redirects under **Settings &rarr; Redirects** if you ever reorganize URLs.
-
----
-
-## Optional Alternative — Zero-Ad GitHub Pages Workflow
-
-Read the Docs Community is free for open source and displays ethical developer-focused ads ([Read the Docs Pricing](https://about.readthedocs.com/pricing/)). If you prefer completely ad-free static hosting directly on GitHub Pages alongside or instead of Read the Docs, add `.github/workflows/docs.yml`:
-
-```yaml
-name: Docs (GitHub Pages)
-
-on:
-  push:
-    branches: [main]
-    paths:
-      - "docs/**"
-      - "mkdocs.yml"
-      - ".github/workflows/docs.yml"
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
-
-jobs:
-  build-and-deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - run: pip install -r docs/requirements.txt
-      - run: mkdocs build --strict --site-dir site
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
-      - id: deployment
-        uses: actions/deploy-pages@v4
-```
-
-Then enable **Settings &rarr; Pages &rarr; Source: GitHub Actions** in your GitHub repository.
+1. Sign in to [readthedocs.org](https://readthedocs.org/) with your GitHub account.
+2. Click **Add project**, select the repository, and keep the default branch (`main`).
+3. Read the Docs registers a webhook and builds automatically from `.readthedocs.yaml`.
+4. Optionally enable **Pull request previews**, tagged release versions (`v0.1.0-beta.2`, `stable`, `latest`), or a custom `CNAME` domain under **Settings**.

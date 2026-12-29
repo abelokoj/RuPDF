@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path as FsPath
 import pytest
 
-import rupdf
+import pyrupdf as rupdf
 
 
 SVG_SAMPLE = b"""<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
@@ -593,5 +593,36 @@ def test_image_unpacks_2bit_and_4bit_png_samples() -> None:
     pix4 = img4.to_pixmap()
     assert (pix4.width, pix4.height, pix4.channels) == (4, 1, 1)
     assert pix4.samples == bytes([0, 85, 170, 255])
+
+
+def test_version_release_date_and_invalid_dpi_raises_value_error() -> None:
+    import re
+
+    assert isinstance(rupdf.__version__, str) and len(rupdf.__version__) > 0
+    assert rupdf.__version__ == rupdf.version()
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", rupdf.__release_date__)
+    assert rupdf.__release_date__ == rupdf.release_date()
+
+    bad_dpis = [0.0, -10.0, float("nan"), float("inf"), float("-inf")]
+    with rupdf.open_bytes(SVG_SAMPLE, hint="dpi.svg") as doc:
+        page = doc[0]
+        dl = page.display_list()
+        for bad in bad_dpis:
+            with pytest.raises(ValueError, match="dpi"):
+                page.render(dpi=bad)
+            with pytest.raises(ValueError, match="dpi"):
+                page.get_pixmap(dpi=bad)
+            with pytest.raises(ValueError, match="dpi"):
+                dl.render(dpi=bad)
+            with pytest.raises(ValueError, match="dpi"):
+                doc.compare(doc, dpi=bad)
+            with pytest.raises(ValueError, match="dpi"):
+                rupdf.compare_documents(doc, doc, dpi=bad)
+
+    pdf = rupdf.PdfDocument()
+    pdf.insert_blank_page(0, 200.0, 100.0)
+    for bad in bad_dpis:
+        with pytest.raises(ValueError, match="dpi"):
+            pdf.rewrite_images(target_dpi=bad)
 
 

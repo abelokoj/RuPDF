@@ -1,4 +1,4 @@
-"""PEP 484 type stubs for the `rupdf` package."""
+"""PEP 484 type stubs for the `pyrupdf` package."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from collections.abc import Iterator, Sequence
 from typing import Any, Literal, overload
 
 __version__: str
+__release_date__: str
 
 class RuPdfError(Exception): ...
 class PasswordRequiredError(RuPdfError): ...
@@ -1390,6 +1391,7 @@ class OcrEngine:
 # =========================================================================
 
 def version() -> str: ...
+def release_date() -> str: ...
 def open(
     path: PathLike | None = None,
     *,

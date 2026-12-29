@@ -284,6 +284,15 @@ impl Type3Font {
 
 /// Loads a font, or takes it from the cache.
 pub(super) fn load(scope: &Scope<'_>, object: &Object) -> Result<Arc<PdfFont>, ResourceError> {
+    if scope.loader().skip_system_fonts() {
+        if let Some(Cached::Font(font)) = scope.get_cached(Kind::Font, object) {
+            return Ok(font);
+        }
+        return match scope.cached(Kind::FontNoSystem, object, build)? {
+            Cached::Font(font) => Ok(font),
+            _ => Err(WRONG_KIND),
+        };
+    }
     match scope.cached(Kind::Font, object, build)? {
         Cached::Font(font) => Ok(font),
         _ => Err(WRONG_KIND),

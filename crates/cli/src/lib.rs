@@ -11,6 +11,9 @@
 #![forbid(unsafe_code)]
 
 mod args;
+#[cfg(test)]
+#[path = "../build_res.rs"]
+mod build_res;
 mod commands;
 mod error;
 mod output_fmt;
@@ -3446,10 +3449,16 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             "uninspected attachments must return exit 3: {err}"
         );
         assert!(
+            !fs::exists(&out_uninspected).unwrap_or(false),
+            "post-save verification must delete output when redacted term survives in attachment"
+        );
+        assert!(
             err.contains("notes.txt"),
             "stderr must list uninspected attachment: {err}"
         );
         let j: Value = serde_json::from_str(&out).expect("uninspected json");
+        assert_eq!(j["written"], false);
+        assert_eq!(j["verification_failed"], true);
         assert!(
             j["matches"].as_u64().unwrap_or(0) >= 3,
             "straight apostrophe/quotes/dash must match curly/en-dash variants: {out}"
@@ -3902,6 +3911,331 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             ])
             .0,
             EXIT_USAGE
+        );
+    }
+
+    #[test]
+    fn version_banners_include_build_version_and_release_date() {
+        let (code, out, err) = exec(&["--version"]);
+        assert_eq!(code, EXIT_OK, "version stderr: {err}");
+        assert_eq!(out.trim(), rupdf_core::version_banner("rupdf"));
+        assert!(out.contains(rupdf_core::BUILD_VERSION));
+        assert!(out.contains(rupdf_core::RELEASE_DATE));
+
+        let (code, jout, err) = exec(&["version", "--json"]);
+        assert_eq!(code, EXIT_OK, "version json stderr: {err}");
+        let j: Value = serde_json::from_str(&jout).expect("version json");
+        assert_eq!(j["version"], rupdf_core::BUILD_VERSION);
+        assert_eq!(j["release_date"], rupdf_core::RELEASE_DATE);
+
+        let (code, rout, err) = exec(&["raster", "--version"]);
+        assert_eq!(code, EXIT_OK, "raster version stderr: {err}");
+        assert_eq!(rout.trim(), rupdf_core::version_banner("rupdf-raster"));
+    }
+
+    #[test]
+    fn redact_s01_af_only_attachments_and_post_save_verification() {
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, Object as PdfObj, PdfString, Stream};
+
+        let tmp = TempDir::new("audit_s01_af_redact");
+        let src_pdf = tmp.file("af_src.pdf");
+        let leaked_pdf = tmp.file("leaked.pdf");
+        let scrubbed_pdf = tmp.file("scrubbed.pdf");
+
+        // Build a PDF with `/Catalog /AF` and `/Page /AF` attachments NOT listed in
+        // `/Names /EmbeddedFiles`.
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut font = Dict::new();
+        font.set("Type", PdfObj::name("Font"));
+        font.set("Subtype", PdfObj::name("Type1"));
+        font.set("BaseFont", PdfObj::name("Helvetica"));
+        let font_ref = edit.add(font);
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut resources = Dict::new();
+        resources.set("Font", fonts);
+
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 20 80 Td (Public and TOPSECRET line) Tj ET".to_vec(),
+        ));
+
+        let make_filespec = |edit: &mut Edit, name: &str, body: &[u8]| {
+            let mut ef_stream_dict = Dict::new();
+            ef_stream_dict.set("Type", PdfObj::name("EmbeddedFile"));
+            ef_stream_dict.set("Subtype", PdfObj::name("text/plain"));
+            let ef_ref = edit.add(Stream::new(ef_stream_dict, body.to_vec()));
+            let mut ef_dict = Dict::new();
+            ef_dict.set("F", PdfObj::Reference(ef_ref));
+            ef_dict.set("UF", PdfObj::Reference(ef_ref));
+            let mut fs_dict = Dict::new();
+            fs_dict.set("Type", PdfObj::name("Filespec"));
+            fs_dict.set("F", PdfString::from_text(name));
+            fs_dict.set("UF", PdfString::from_text(name));
+            fs_dict.set("AFRelationship", PdfObj::name("Supplement"));
+            fs_dict.set("EF", ef_dict);
+            edit.add(fs_dict)
+        };
+
+        let cat_af_ref = make_filespec(&mut edit, "catalog_secret.txt", b"Contains TOPSECRET data");
+        let page_af_ref = make_filespec(&mut edit, "page_secret.txt", b"Page TOPSECRET note");
+
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(300),
+                PdfObj::Int(120),
+            ],
+        );
+        page.set("Resources", resources);
+        page.set("Contents", content_ref);
+        page.set("AF", vec![PdfObj::Reference(page_af_ref)]);
+        edit.insert_page(0, page).expect("insert page");
+        edit.update_root(|root| root.set("AF", vec![PdfObj::Reference(cat_af_ref)]));
+        save(&edit.commit(), &src_pdf, &WriteOptions::default()).expect("save af_src");
+
+        // 1. `--preview` must detect BOTH `/Catalog /AF` and `/Page /AF` attachments.
+        let (code, pout, perr) = exec(&[
+            "redact",
+            "--preview",
+            "--text",
+            "TOPSECRET",
+            "--json",
+            &src_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "preview stderr: {perr}");
+        let pj: Value = serde_json::from_str(&pout).expect("preview json");
+        let uninspected: Vec<String> = pj["uninspected_attachments"]
+            .as_array()
+            .expect("uninspected array")
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            uninspected.iter().any(|n| n.contains("catalog_secret.txt")),
+            "missing /Catalog /AF in preview: {uninspected:?}"
+        );
+        assert!(
+            uninspected.iter().any(|n| n.contains("page_secret.txt")),
+            "missing /Page /AF in preview: {uninspected:?}"
+        );
+
+        // 2. Without `--scrub-attachments`, post-save verification detects TOPSECRET surviving in
+        //    `/AF`, deletes `leaked.pdf`, prints diagnostic error, and exits 3.
+        let (code, lout, lerr) = exec(&[
+            "redact",
+            "--text",
+            "TOPSECRET",
+            "--json",
+            "-o",
+            &leaked_pdf,
+            &src_pdf,
+        ]);
+        assert_eq!(code, EXIT_CHECK_FAILED, "expected exit 3: {lerr}");
+        assert!(
+            !fs::exists(&leaked_pdf).unwrap_or(false),
+            "post-save verification must delete unsafe output file"
+        );
+        let lj: Value = serde_json::from_str(&lout).expect("leaked json");
+        assert_eq!(lj["written"], false);
+        assert_eq!(lj["verification_failed"], true);
+
+        // 3. With `--scrub-attachments`, both `/Catalog /AF` and `/Page /AF` are scrubbed,
+        //    post-save verification passes, and output contains zero TOPSECRET bytes.
+        let (code, sout, serr) = exec(&[
+            "redact",
+            "--text",
+            "TOPSECRET",
+            "--scrub-attachments",
+            "--json",
+            "-o",
+            &scrubbed_pdf,
+            &src_pdf,
+        ]);
+        assert_eq!(code, EXIT_OK, "scrubbed /AF stderr: {serr}");
+        let sj: Value = serde_json::from_str(&sout).expect("scrubbed json");
+        assert_eq!(sj["written"], true);
+        assert_eq!(sj["verification_failed"], false);
+        assert_eq!(sj["uninspected_attachments"], serde_json::json!([]));
+        let scrubbed_bytes = fs::read(&scrubbed_pdf).expect("read scrubbed");
+        assert!(
+            !scrubbed_bytes
+                .windows(b"TOPSECRET".len())
+                .any(|w| w == b"TOPSECRET"),
+            "TOPSECRET must not survive anywhere in scrubbed PDF"
+        );
+    }
+
+    #[test]
+    fn s16_empty_xlsx_expired_cert_pdfa_extended_and_parallel_draw_match_single_thread() {
+        use rupdf_pdf::protect::{Ed25519CmsSigner, Ed25519Keypair, Signer};
+
+        let tmp = TempDir::new("audit_s16_and_draw_mt");
+        let markup = tmp.file("plain.txt");
+        let pdf = tmp.file("plain.pdf");
+        fs::write(
+            &markup,
+            "%%MediaBox 0 0 240 160\n\
+             %%Font F1 Helvetica\n\
+             BT /F1 12 Tf 20 120 Td (Simple narrative without any tables.) Tj ET\n",
+        )
+        .expect("write markup");
+        assert_eq!(exec(&["create", "-o", &pdf, &markup]).0, EXIT_OK);
+
+        // 1. S-16: Converting a non-table PDF to `.xlsx` emits a clear warning and respects
+        //    `--strict-warnings`.
+        let xlsx_out = tmp.file("empty.xlsx");
+        let (code, out, err) = exec(&["convert", "--json", "-o", &xlsx_out, &pdf]);
+        assert_eq!(code, EXIT_OK, "xlsx convert stderr: {err}");
+        assert!(
+            err.to_ascii_lowercase().contains("no tables detected"),
+            "expected empty xlsx warning on stderr: {err}"
+        );
+        let j: Value = serde_json::from_str(&out).expect("xlsx json");
+        assert!(
+            j["warnings"].as_array().expect("warnings").iter().any(|w| w
+                .as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("no tables detected"))),
+            "JSON warnings missing empty xlsx notice: {out}"
+        );
+
+        let xlsx_strict = tmp.file("empty_strict.xlsx");
+        let (strict_code, _, strict_err) =
+            exec(&["convert", "--strict-warnings", "-o", &xlsx_strict, &pdf]);
+        assert_eq!(
+            strict_code, EXIT_CHECK_FAILED,
+            "strict-warnings must fail on empty xlsx: {strict_err}"
+        );
+
+        // 2. S-16: `--pdfa 1a|2a|4e` work cleanly on `validate` and `convert`.
+        for (level, label) in [("1a", "PDF/A-1a"), ("2a", "PDF/A-2a"), ("4e", "PDF/A-4e")] {
+            let (vcode, vout, verr) = exec(&["validate", "--pdfa", level, "--json", &pdf]);
+            assert!(
+                vcode == EXIT_OK || vcode == EXIT_CHECK_FAILED,
+                "validate --pdfa {level} must not be usage error: {verr}"
+            );
+            let vj: Value = serde_json::from_str(&vout).expect("validate json");
+            assert_eq!(vj["pdf_a"], label);
+        }
+        let pdfa2a_out = tmp.file("out_2a.pdf");
+        let (ccode, _, cerr) = exec(&["convert", "--pdfa", "2a", "-o", &pdfa2a_out, &pdf]);
+        assert_eq!(ccode, EXIT_OK, "convert --pdfa 2a stderr: {cerr}");
+        assert!(
+            fs::read(&pdfa2a_out)
+                .expect("read 2a")
+                .starts_with(b"%PDF-")
+        );
+
+        // 3. S-16: Signing with an expired certificate emits warning on stderr + JSON and fails
+        //    with exit 3 under `--strict-warnings`.
+        let seed = [0x42_u8; 32];
+        let seed_hex = "42".repeat(32);
+        let keypair = Ed25519Keypair::from_seed(seed);
+        let expired_signer =
+            Ed25519CmsSigner::self_signed(keypair, "Expired Test Signer", 946_684_800, 978_307_200)
+                .expect("self-signed expired cert");
+        let cert_path = tmp.file("expired.der");
+        fs::write(&cert_path, expired_signer.certificates()[0].der()).expect("write cert");
+        let signed_out = tmp.file("signed_expired.pdf");
+        let (scode, sout, serr) = exec(&[
+            "sign",
+            "--ed25519",
+            "--ed25519-seed",
+            &seed_hex,
+            "--cert",
+            &cert_path,
+            "--json",
+            "-o",
+            &signed_out,
+            &pdf,
+        ]);
+        assert_eq!(scode, EXIT_OK, "expired sign stderr: {serr}");
+        assert!(
+            serr.contains("warning:") && serr.contains("expired"),
+            "expected expired certificate warning on stderr: {serr}"
+        );
+        let sj: Value = serde_json::from_str(&sout).expect("sign json");
+        assert!(
+            sj["warnings"]
+                .as_array()
+                .expect("warnings")
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("expired"))),
+            "JSON warnings missing expired cert notice: {sout}"
+        );
+
+        let signed_strict = tmp.file("signed_strict.pdf");
+        let (strict_sign_code, _, strict_sign_err) = exec(&[
+            "sign",
+            "--strict-warnings",
+            "--ed25519",
+            "--ed25519-seed",
+            &seed_hex,
+            "--cert",
+            &cert_path,
+            "-o",
+            &signed_strict,
+            &pdf,
+        ]);
+        assert_eq!(
+            strict_sign_code, EXIT_CHECK_FAILED,
+            "strict-warnings must fail when signing with expired cert: {strict_sign_err}"
+        );
+
+        // 4. P-5 / Section 10.4: Multi-threaded `draw` streaming ordered PPM bytes to stdout
+        //    matches single-threaded `draw -T 1` byte-for-byte.
+        let mt_pdf = tmp.file("mt.pdf");
+        let mut page_files = Vec::with_capacity(4);
+        for p in 1..=4 {
+            use std::fmt::Write as _;
+            let mut page_src = String::from("%%MediaBox 0 0 180 120\n%%Font F1 Helvetica\n");
+            if p == 3 {
+                // Make page 3 heavier so heavy-first scheduling reorders work internally while
+                // streaming stdout in exact 1..=4 page order.
+                for i in 0..80 {
+                    let _ = writeln!(
+                        page_src,
+                        "0.2 0.4 0.7 rg {} {} 8 8 re f",
+                        (i * 7) % 160,
+                        (i * 11) % 100
+                    );
+                }
+            }
+            let _ = writeln!(page_src, "BT /F1 12 Tf 20 80 Td (Page {p}) Tj ET");
+            let page_file = tmp.file(&format!("mt_p{p}.txt"));
+            fs::write(&page_file, page_src).expect("write mt page markup");
+            page_files.push(page_file);
+        }
+        let mut create_args: Vec<&str> = vec!["create", "-o", &mt_pdf];
+        for pf in &page_files {
+            create_args.push(pf.as_str());
+        }
+        assert_eq!(exec(&create_args).0, EXIT_OK);
+
+        let run_raw = |extra: &[&str]| -> (u8, Vec<u8>, String) {
+            let mut argv: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+            argv.push(mt_pdf.clone());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = {
+                let mut io = RunIo::new(&mut out, &mut err, "rupdf");
+                run_cli_with_io(&argv, &mut io)
+            };
+            (code, out, String::from_utf8_lossy(&err).into_owned())
+        };
+
+        let (c1, ppm_t1, e1) = run_raw(&["draw", "-T", "1", "-r", "72", "-F", "ppm"]);
+        assert_eq!(c1, EXIT_OK, "draw -T 1 stderr: {e1}");
+        let (c4, ppm_t4, e4) = run_raw(&["draw", "-T", "4", "-r", "72", "-F", "ppm"]);
+        assert_eq!(c4, EXIT_OK, "draw -T 4 stderr: {e4}");
+        assert!(!ppm_t1.is_empty());
+        assert_eq!(
+            ppm_t4, ppm_t1,
+            "multi-threaded ordered stdout PPM must match single-threaded render byte-for-byte"
         );
     }
 }

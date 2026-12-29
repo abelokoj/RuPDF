@@ -232,7 +232,67 @@ impl std::fmt::Debug for SignOptions<'_> {
     }
 }
 
+/// Result of signing a PDF document via [`sign_document_with_report`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SignResult {
+    /// The signed PDF file snapshot (exact signed bytes are available via [`File::source`]).
+    pub file: File,
+    /// Non-fatal warnings recorded during signing (for example when the signing certificate is
+    /// expired or not yet valid at the signing time).
+    pub warnings: Vec<String>,
+}
+
+fn format_utc_timestamp(unix_seconds: i64) -> String {
+    PdfDate::from_unix(unix_seconds).map_or_else(
+        || unix_seconds.to_string(),
+        |d| {
+            format!(
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+                d.year, d.month, d.day, d.hour, d.minute, d.second
+            )
+        },
+    )
+}
+
+fn check_signing_certificate_validity(certs: &[Certificate], signing_time: i64) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let now_str = format_utc_timestamp(signing_time);
+    for (idx, cert) in certs.iter().enumerate() {
+        let (not_before, not_after) = cert.validity();
+        let role = if idx == 0 {
+            "signing certificate"
+        } else {
+            "chain certificate"
+        };
+        let label = {
+            let subj = cert.subject();
+            if subj.is_empty() {
+                cert.common_name()
+            } else {
+                subj
+            }
+        };
+        if signing_time > not_after {
+            warnings.push(format!(
+                "{role} '{label}' expired on {} (signing time: {now_str})",
+                format_utc_timestamp(not_after)
+            ));
+        } else if signing_time < not_before {
+            warnings.push(format!(
+                "{role} '{label}' is not yet valid until {} (signing time: {now_str})",
+                format_utc_timestamp(not_before)
+            ));
+        }
+    }
+    warnings
+}
+
 /// Signs `file` incrementally with `signer` and returns the signed [`File`].
+///
+/// Any non-fatal warnings (such as signing with an expired or not-yet-valid certificate) are
+/// recorded on [`File::diagnostics`]. Use [`sign_document_with_report`] to inspect those warnings
+/// directly in a structured [`SignResult`].
 ///
 /// The exact signed PDF bytes are available via [`File::source`] on the returned snapshot.
 ///
@@ -246,6 +306,20 @@ pub fn sign_document(
     signer: &dyn Signer,
     options: &SignOptions<'_>,
 ) -> Result<File, ProtectError> {
+    sign_document_with_report(file, signer, options).map(|result| result.file)
+}
+
+/// Signs `file` incrementally with `signer` and returns both the signed [`File`] and any
+/// structured signing warnings (such as signing with an expired or not-yet-valid certificate).
+///
+/// # Errors
+///
+/// Returns the same errors as [`sign_document`].
+pub fn sign_document_with_report(
+    file: &File,
+    signer: &dyn Signer,
+    options: &SignOptions<'_>,
+) -> Result<SignResult, ProtectError> {
     if signer.algorithm().digest() == DigestAlgorithm::Sha1 {
         return Err(ProtectError::Unsupported("new signatures with SHA-1"));
     }
@@ -319,6 +393,7 @@ pub fn sign_document(
     }
 
     let signing_time = options.signing_time.unwrap_or_else(current_unix_time);
+    let warnings = check_signing_certificate_validity(signer.certificates(), signing_time);
     let reserved = options.reserved_bytes.max(MIN_RESERVED_BYTES);
     let signer_cn = signer.certificates()[0].common_name();
 
@@ -536,7 +611,14 @@ pub fn sign_document(
         signed = add_document_timestamp(&signed, ts_source, reserved, options.password.as_deref())?;
     }
 
-    Ok(signed)
+    for warning in &warnings {
+        signed.diagnostics().warn(warning.clone());
+    }
+
+    Ok(SignResult {
+        file: signed,
+        warnings,
+    })
 }
 
 /// Appends validation data (`/DSS` and `/VRI`) for every signature in `file` as an incremental
@@ -2609,6 +2691,74 @@ mod tests {
             !attack_reports[0].later_changes.allowed_by_locks,
             "overlay attack must be rejected: {:?}",
             attack_reports[0].later_changes
+        );
+    }
+
+    #[test]
+    fn signing_with_expired_or_future_certificate_records_structured_warning() {
+        let doc = page_file("", "BT /F1 12 Tf (Contract) Tj ET", "");
+        let signer = testing::signer();
+
+        // 1. Inside validity window -> zero warnings.
+        let valid = sign_document_with_report(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                signing_time: Some(testing::NOW),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs with valid cert");
+        assert!(
+            valid.warnings.is_empty(),
+            "valid cert must emit no warnings, got {:?}",
+            valid.warnings
+        );
+
+        // 2. Past `not_after` -> expired certificate warning in both `SignResult` and diagnostics.
+        let expired = sign_document_with_report(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                signing_time: Some(testing::NOW + 2 * testing::YEAR),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs with expired cert");
+        assert!(
+            expired
+                .warnings
+                .iter()
+                .any(|w| w.contains("signing certificate") && w.contains("expired on")),
+            "expected expired certificate warning, got {:?}",
+            expired.warnings
+        );
+        let diags = expired.file.diagnostics().take();
+        assert!(
+            diags.iter().any(|w| w.contains("expired on")),
+            "expected expired warning in File::diagnostics, got {diags:?}"
+        );
+
+        // 3. Before `not_before` -> not-yet-valid certificate warning.
+        let not_yet_valid = sign_document_with_report(
+            &doc,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                signing_time: Some(testing::NOW - 2 * testing::YEAR),
+                ..SignOptions::default()
+            },
+        )
+        .expect("signs with not-yet-valid cert");
+        assert!(
+            not_yet_valid
+                .warnings
+                .iter()
+                .any(|w| w.contains("signing certificate") && w.contains("not yet valid until")),
+            "expected not-yet-valid certificate warning, got {:?}",
+            not_yet_valid.warnings
         );
     }
 }

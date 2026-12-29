@@ -114,8 +114,17 @@ impl PageWriter for XlsxWriter {
 
     fn finish(mut self: Box<Self>) -> Result<(), OutputError> {
         let extracted = self.tables.into_tables();
+        let has_cells = extracted
+            .iter()
+            .any(|table| table.cells.iter().any(|cell| !cell.text.trim().is_empty()));
         let mut sst = SharedStrings::default();
         let mut sheets: Vec<(String, String)> = Vec::new();
+
+        if extracted.is_empty() || !has_cells {
+            self.context
+                .diagnostics
+                .warn("No tables detected; generated an empty XLSX workbook");
+        }
 
         if extracted.is_empty() {
             sheets.push(("Sheet1".to_owned(), empty_sheet_xml()));
@@ -653,5 +662,26 @@ mod tests {
         .expect("UTF-8");
         assert!(sheet.contains("r=\"B2\" s=\"8\"><v>45306</v>"), "{sheet}");
         assert!(sheet.contains("r=\"C2\" t=\"b\"><v>1</v>"), "{sheet}");
+    }
+
+    #[test]
+    fn xlsx_warns_when_no_tables_are_detected() {
+        let empty = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 200.0)).finish();
+        let (sink, buffer) = Sink::memory();
+        let opts = WriterOptions::default();
+        let diagnostics = opts.diagnostics.clone();
+        let mut writer = create_writer(OutputFormat::Xlsx, opts, sink).expect("writer");
+        writer.add_page(&empty).expect("empty page");
+        writer.finish().expect("finish");
+
+        let warnings = diagnostics.take();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("No tables detected; generated an empty XLSX workbook")),
+            "expected empty XLSX warning, got: {warnings:?}"
+        );
+        let zip = archive::open(buffer.take().into()).expect("ZIP");
+        assert!(zip.contains("xl/worksheets/sheet1.xml"));
     }
 }

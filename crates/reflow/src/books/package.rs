@@ -51,7 +51,7 @@ impl Package {
         }
         let old = ["WordDocument", "Workbook", "Book", "PowerPoint Document"];
         if old.iter().any(|name| archive.contains(name)) {
-            return Err(ReflowError::Unsupported(
+            return Err(ReflowError::unsupported(
                 "binary office files from before 2007",
             ));
         }

@@ -1,5 +1,6 @@
 //! Why a document could not be opened.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
@@ -15,7 +16,7 @@ pub enum ReflowError {
     /// The data is too damaged to show anything.
     Corrupt(&'static str),
     /// The document needs something this library does not support.
-    Unsupported(&'static str),
+    Unsupported(Cow<'static, str>),
     /// The document is protected by copy protection or encryption.
     Encrypted,
     /// A size or nesting limit was reached.
@@ -26,6 +27,14 @@ pub enum ReflowError {
     Archive(ArchiveError),
     /// An image cannot be decoded.
     Codec(CodecError),
+}
+
+impl ReflowError {
+    /// Creates a [`Self::Unsupported`] error from a static or owned description.
+    #[must_use]
+    pub fn unsupported(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::Unsupported(message.into())
+    }
 }
 
 impl fmt::Display for ReflowError {

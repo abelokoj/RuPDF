@@ -21,41 +21,52 @@ use rupdf_reflow::html::StoryError;
 use rupdf_render::{PixmapError, RenderError};
 
 create_exception!(
-    _rupdf,
+    _pyrupdf,
     RuPdfError,
     PyException,
     "Base exception raised by `RuPDF` operations."
 );
 create_exception!(
-    _rupdf,
+    _pyrupdf,
     PasswordRequiredError,
     RuPdfError,
     "Raised when an encrypted document requires a password."
 );
 create_exception!(
-    _rupdf,
+    _pyrupdf,
     WrongPasswordError,
     RuPdfError,
     "Raised when a supplied password is rejected."
 );
 create_exception!(
-    _rupdf,
+    _pyrupdf,
     CancelledError,
     RuPdfError,
     "Raised when an operation is cancelled via a `CancelToken`."
 );
 create_exception!(
-    _rupdf,
+    _pyrupdf,
     LimitExceededError,
     RuPdfError,
     "Raised when a configured memory, bitmap, or nesting limit is exceeded."
 );
 create_exception!(
-    _rupdf,
+    _pyrupdf,
     UnsupportedFormatError,
     RuPdfError,
     "Raised when a document or media format is unrecognized or unsupported."
 );
+
+/// Validates that a resolution value in dots per inch is finite and strictly positive.
+pub(crate) fn validate_dpi(dpi: f32) -> PyResult<f32> {
+    if dpi.is_finite() && dpi > 0.0 {
+        Ok(dpi)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "dpi must be a positive finite number, got {dpi}"
+        )))
+    }
+}
 
 /// Registers all `RuPDF` exception classes onto `m`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

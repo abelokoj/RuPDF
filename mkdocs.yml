@@ -3,7 +3,7 @@ site_description: >-
   100% pure-Rust, memory-safe multi-format document engine (PDF, Office, e-books,
   vector, raster, OCR, barcodes, MCP, and desktop viewer) with zero C/C++ engine dependencies.
 site_author: RuPDF Contributors
-site_url: https://rupdf.readthedocs.io/
+site_url: https://abelokoj.github.io/RuPDF/
 repo_name: abelokoj/RuPDF
 repo_url: https://github.com/abelokoj/RuPDF
 edit_uri: edit/main/docs/
@@ -164,4 +164,4 @@ nav:
   - Migration:
       - From MuPDF: migration/from-mupdf.md
   - Publishing:
-      - Read the Docs Setup: publishing/readthedocs.md
+      - Docs Hosting (GitHub Pages & RTD): publishing/readthedocs.md

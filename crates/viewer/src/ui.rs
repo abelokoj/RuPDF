@@ -23,6 +23,62 @@ use crate::tabs::{
 };
 use crate::tiles::{PreviewKey, ThumbnailKey, TileBitmap, visible_tile_specs};
 
+/// Ordered full-name toolbar button labels rendered across the viewer chrome (Section 11.8).
+pub const TOOLBAR_BUTTON_LABELS: &[&str] = &[
+    "Open",
+    "Save",
+    "<",
+    ">",
+    "-",
+    "+",
+    "Fit Width",
+    "Fit Page",
+    "Rotate",
+    "Mode",
+    "Dark",
+    "Outline",
+    "Thumbnails",
+    "Layers",
+    "Search",
+    "Annotate",
+    "Forms",
+    "Redact",
+    "Signatures",
+    "History",
+    "Scripts",
+    "Color",
+    "Alt Text",
+    "Media",
+    "Contrast",
+    "Help",
+];
+
+/// Maximum number of wrapped toolbar rows permitted at narrow window widths.
+const MAX_TOOLBAR_ROWS: usize = 4;
+
+/// Computes how many rows of [`TOOLBAR_HEIGHT`] are required to lay out [`TOOLBAR_BUTTON_LABELS`]
+/// without horizontal clipping at `window_width` and `ui_scale`.
+#[must_use]
+pub(crate) fn toolbar_row_count(window_width: u32, ui_scale: f32) -> usize {
+    let w = window_width.max(1) as i32;
+    let scale = ui_scale.clamp(0.75, 3.0);
+    let font_scale = scale.round().clamp(1.0, 3.0) as i32;
+    let pad_x = 10 * font_scale;
+    let gap = 4 * font_scale;
+    let margin = 6;
+    let mut rows = 1_usize;
+    let mut x = margin;
+    for label in TOOLBAR_BUTTON_LABELS {
+        let bw = (label.len() as i32 * 6 * font_scale) + pad_x;
+        if x > margin && x + bw > w - margin {
+            rows += 1;
+            x = margin;
+        }
+        x += bw + gap;
+    }
+    rows.clamp(1, MAX_TOOLBAR_ROWS)
+}
+
 /// Color palette for the viewer UI frame (supports dark slate default and high-contrast mode).
 #[derive(Debug, Clone, Copy)]
 pub struct UiTheme {
@@ -1166,7 +1222,7 @@ impl UiCompositor {
         let is_presentation = app.active_tab().is_some_and(|t| t.presentation_mode);
         if !is_presentation {
             let tab_h = (TAB_BAR_HEIGHT * scale).round();
-            let tool_h = (TOOLBAR_HEIGHT * scale).round();
+            let tool_h = app.toolbar_height();
             let status_h = (STATUS_BAR_HEIGHT * scale).round();
 
             // 2. Tab bar
@@ -1916,32 +1972,48 @@ impl UiCompositor {
             (">", UiHitTarget::Action(Action::NextPage)),
             ("-", UiHitTarget::Action(Action::ZoomOut)),
             ("+", UiHitTarget::Action(Action::ZoomIn)),
-            ("FitW", UiHitTarget::Action(Action::FitWidth)),
-            ("FitP", UiHitTarget::Action(Action::FitPage)),
-            ("Rot", UiHitTarget::Action(Action::RotateCw)),
+            ("Fit Width", UiHitTarget::Action(Action::FitWidth)),
+            ("Fit Page", UiHitTarget::Action(Action::FitPage)),
+            ("Rotate", UiHitTarget::Action(Action::RotateCw)),
             ("Mode", UiHitTarget::Action(Action::CycleViewMode)),
             ("Dark", UiHitTarget::Action(Action::ToggleDarkMode)),
-            ("Outl", UiHitTarget::Panel(PanelKind::Outline)),
-            ("Thmb", UiHitTarget::Panel(PanelKind::Thumbnails)),
-            ("Layr", UiHitTarget::Panel(PanelKind::Layers)),
-            ("Find", UiHitTarget::Panel(PanelKind::Search)),
-            ("Ann", UiHitTarget::Panel(PanelKind::Annotations)),
-            ("Form", UiHitTarget::Panel(PanelKind::Forms)),
-            ("Rdct", UiHitTarget::Panel(PanelKind::Redaction)),
-            ("Sig", UiHitTarget::Panel(PanelKind::Signatures)),
-            ("Hist", UiHitTarget::Panel(PanelKind::History)),
-            ("JS", UiHitTarget::Panel(PanelKind::JsConsole)),
-            ("Colr", UiHitTarget::Panel(PanelKind::Color)),
-            ("Alt", UiHitTarget::Panel(PanelKind::AltText)),
-            ("Med", UiHitTarget::Panel(PanelKind::Media)),
-            ("HC", UiHitTarget::ToggleHighContrast),
-            ("?", UiHitTarget::Action(Action::ToggleHelp)),
+            ("Outline", UiHitTarget::Panel(PanelKind::Outline)),
+            ("Thumbnails", UiHitTarget::Panel(PanelKind::Thumbnails)),
+            ("Layers", UiHitTarget::Panel(PanelKind::Layers)),
+            ("Search", UiHitTarget::Panel(PanelKind::Search)),
+            ("Annotate", UiHitTarget::Panel(PanelKind::Annotations)),
+            ("Forms", UiHitTarget::Panel(PanelKind::Forms)),
+            ("Redact", UiHitTarget::Panel(PanelKind::Redaction)),
+            ("Signatures", UiHitTarget::Panel(PanelKind::Signatures)),
+            ("History", UiHitTarget::Panel(PanelKind::History)),
+            ("Scripts", UiHitTarget::Panel(PanelKind::JsConsole)),
+            ("Color", UiHitTarget::Panel(PanelKind::Color)),
+            ("Alt Text", UiHitTarget::Panel(PanelKind::AltText)),
+            ("Media", UiHitTarget::Panel(PanelKind::Media)),
+            ("Contrast", UiHitTarget::ToggleHighContrast),
+            ("Help", UiHitTarget::Action(Action::ToggleHelp)),
         ];
 
-        let mut x = 6_i32;
+        let scale = app.ui_scale.clamp(0.75, 3.0);
+        let row_h = (TOOLBAR_HEIGHT * scale).round().max(1.0) as i32;
+        let pad_x = 10 * font_scale;
+        let gap = 4 * font_scale;
+        let margin = 6;
+        let mut x = margin;
+        let mut row = 0_usize;
+
         for (label, target) in buttons {
-            let bw = (label.len() as i32 * 6 * font_scale) + 12;
-            if x + bw > w - 4 {
+            let bw = (label.len() as i32 * 6 * font_scale) + pad_x;
+            if x > margin && x + bw > w - margin {
+                row += 1;
+                if row >= MAX_TOOLBAR_ROWS {
+                    break;
+                }
+                x = margin;
+            }
+            let ry0 = y0 + (row as i32) * row_h;
+            let ry1 = (ry0 + row_h).min(y1);
+            if ry1 <= ry0 + 8 {
                 break;
             }
             let is_active = matches!(target, UiHitTarget::Panel(p) if app.active_panel == Some(*p));
@@ -1955,22 +2027,27 @@ impl UiCompositor {
             } else {
                 theme.text
             };
-            fb.fill_rect(x, y0 + 4, x + bw, y1 - 4, bg);
-            fb.stroke_rect(x, y0 + 4, x + bw, y1 - 4, 1, theme.border);
+            fb.fill_rect(x, ry0 + 4, x + bw, ry1 - 4, bg);
+            fb.stroke_rect(x, ry0 + 4, x + bw, ry1 - 4, 1, theme.border);
             self.draw_str(
                 fb,
-                x + 6,
-                y0 + (y1 - y0 - 7 * font_scale) / 2,
+                x + 5 * font_scale,
+                ry0 + (ry1 - ry0 - 7 * font_scale) / 2,
                 label,
                 font_scale,
                 x + bw - 2,
                 fg,
             );
             layout.regions.push(UiHitRegion {
-                rect: Rect::new(x as f32, (y0 + 4) as f32, (x + bw) as f32, (y1 - 4) as f32),
+                rect: Rect::new(
+                    x as f32,
+                    (ry0 + 4) as f32,
+                    (x + bw) as f32,
+                    (ry1 - 4) as f32,
+                ),
                 target: target.clone(),
             });
-            x += bw + 4;
+            x += bw + gap;
         }
     }
 
@@ -4447,5 +4524,68 @@ mod tests {
                 .as_deref(),
             Some("sig1")
         );
+    }
+
+    #[test]
+    fn toolbar_uses_full_readable_labels_and_wraps_without_clipping() {
+        for cryptic in [
+            "Colr", "Rdct", "Layr", "Outl", "Thmb", "Ann", "Sig", "Hist", "Med", "Rot", "FitW",
+            "FitP", "HC", "JS",
+        ] {
+            assert!(
+                !TOOLBAR_BUTTON_LABELS.contains(&cryptic),
+                "cryptic toolbar label {cryptic:?} must be replaced with a readable full name"
+            );
+        }
+        for clear in [
+            "Color",
+            "Redact",
+            "Layers",
+            "Outline",
+            "Thumbnails",
+            "Annotate",
+            "Signatures",
+            "History",
+            "Media",
+            "Rotate",
+            "Fit Width",
+            "Fit Page",
+            "Contrast",
+            "Help",
+        ] {
+            assert!(
+                TOOLBAR_BUTTON_LABELS.contains(&clear),
+                "missing clear toolbar label {clear:?}"
+            );
+        }
+
+        let comp = UiCompositor::new();
+        for (width, height, expected_min_rows) in [(1280_u32, 720_u32, 1_usize), (960, 520, 2)] {
+            let mut app = ViewerApp::new(ViewerConfig::default());
+            app.resize(width, height);
+            assert!(toolbar_row_count(width, 1.0) >= expected_min_rows);
+            let mut fb = Framebuffer::new(width, height);
+            let layout = comp.compose(&app, &mut fb);
+            for target in [
+                UiHitTarget::Panel(PanelKind::Color),
+                UiHitTarget::Panel(PanelKind::Redaction),
+                UiHitTarget::Panel(PanelKind::Layers),
+                UiHitTarget::Panel(PanelKind::Media),
+                UiHitTarget::ToggleHighContrast,
+                UiHitTarget::Action(Action::ToggleHelp),
+            ] {
+                let region = layout
+                    .regions
+                    .iter()
+                    .find(|r| r.target == target)
+                    .unwrap_or_else(|| {
+                        panic!("toolbar target {target:?} clipped at {width}x{height}")
+                    });
+                assert!(
+                    region.rect.y1 <= layout.canvas_rect.y0,
+                    "toolbar button {target:?} overlapped document canvas at {width}x{height}"
+                );
+            }
+        }
     }
 }

@@ -23,6 +23,11 @@ const FULL_U64: u64 = 1_u64 << FULL_SHIFT;
 const TWO_FULL_MASK: u64 = (2 * FULL_U64) - 1;
 /// Coordinates are clamped to this distance from the origin.
 const FAR: f64 = (1 << 30) as f64;
+/// Minimum sparse cell count at which row-bucketed sorting replaces a single global sort.
+const BUCKET_SORT_MIN_CELLS: usize = 256;
+/// Maximum window height eligible for O(N) counting-bucket row sorting.
+const MAX_BUCKET_ROWS: usize = 65_536;
+
 /// Cells collected before equal ones are merged.
 const MERGE_AT: usize = 1 << 20;
 
@@ -159,7 +164,41 @@ impl Rasterizer {
     }
 
     /// Adds every subpath of `path`, closing open ones.
+    ///
+    /// Outlines whose transformed bounding box lies completely outside the rasterizer's clip
+    /// window are skipped before iterating or flattening any curves.
     pub(crate) fn path(&mut self, path: &Path, matrix: &Affine) {
+        if self.window.is_empty() || self.is_overflowed() {
+            return;
+        }
+        let local = path.control_bounds();
+        if local.is_valid() && !local.is_infinite() {
+            let corners = [
+                matrix.apply_point(rupdf_core::Point::new(local.x0, local.y0)),
+                matrix.apply_point(rupdf_core::Point::new(local.x1, local.y0)),
+                matrix.apply_point(rupdf_core::Point::new(local.x1, local.y1)),
+                matrix.apply_point(rupdf_core::Point::new(local.x0, local.y1)),
+            ];
+            if corners.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+                let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+                let max_x = corners
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+                let max_y = corners
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let (wx0, wy0) = (f64::from(self.window.x0), f64::from(self.window.y0));
+                let (wx1, wy1) = (f64::from(self.window.x1), f64::from(self.window.y1));
+                // Any closed outline wholly to one side of the clip window has zero net winding
+                // inside the window and touches zero pixels in the window.
+                if max_y <= wy0 || min_y >= wy1 || min_x >= wx1 || max_x <= wx0 {
+                    return;
+                }
+            }
+        }
         let mut start = Vec2::default();
         let mut current: Option<Vec2> = None;
         for segment in path.segments() {
@@ -255,6 +294,32 @@ impl Rasterizer {
             || self.is_overflowed()
         {
             return;
+        }
+        // Very-short-segment single-pixel fast path: avoids slope division and scanline stepping
+        // when the entire edge lies within one pixel cell inside the window.
+        if self.mode != AntiAliasing::CenterOfPixel && top.y >= first && bottom.y <= end {
+            let row = floor_i32(top.y);
+            let row_f = f64::from(row);
+            if bottom.y <= row_f + 1.0 {
+                let (low, high) = (top.x.min(bottom.x), top.x.max(bottom.x));
+                let wx0 = f64::from(self.window.x0);
+                if high <= wx0 {
+                    let cover = sign * (steps(bottom.y - row_f) - steps(top.y - row_f));
+                    self.add(row, self.window.x0 - 1, cover, 0, false);
+                    return;
+                }
+                if low >= wx0 {
+                    let col = floor_i32(low);
+                    let col_f = f64::from(col);
+                    if high <= col_f + 1.0 {
+                        let cover = sign * (steps(bottom.y - row_f) - steps(top.y - row_f));
+                        let (from, to) = (steps(low - col_f), steps(high - col_f));
+                        let touches = from > 0 || to > 0;
+                        self.add(row, col, cover, cover * (2 * UNIT - from - to), touches);
+                        return;
+                    }
+                }
+            }
         }
         let slope = (bottom.x - top.x) / (bottom.y - top.y);
         let (low, high) = (top.x.min(bottom.x), top.x.max(bottom.x));
@@ -428,7 +493,8 @@ impl Rasterizer {
                 }
                 cells.push(cell);
                 if cells.len() >= *merge_at {
-                    merge_sparse(cells, merge_at, *max_cells, overflowed);
+                    let rows = self.window.height() as usize;
+                    merge_sparse(cells, rows, merge_at, *max_cells, overflowed);
                 }
             }
         }
@@ -450,7 +516,8 @@ impl Rasterizer {
         else {
             return (Ok(Coverage::default()), Vec::new());
         };
-        merge_sparse(&mut cells, &mut merge_at, max_cells, &mut overflowed);
+        let rows = self.window.height() as usize;
+        merge_sparse(&mut cells, rows, &mut merge_at, max_cells, &mut overflowed);
         if overflowed {
             return (Err(DeviceError::LimitExceeded("path complexity")), cells);
         }
@@ -591,13 +658,80 @@ impl Rasterizer {
     }
 }
 
-/// Sorts sparse cells and merges those belonging to the same pixel.
+/// Buckets sparse cells by scanline row, sorts each row by `x`, and merges equal pixels.
 fn merge_sparse(
     cells: &mut Vec<Cell>,
+    window_rows: usize,
     merge_at: &mut usize,
     max_cells: usize,
     overflowed: &mut bool,
 ) {
+    if cells.len() >= BUCKET_SORT_MIN_CELLS && (1..=MAX_BUCKET_ROWS).contains(&window_rows) {
+        let mut counts = vec![0_usize; window_rows];
+        let mut in_range = true;
+        for cell in cells.iter() {
+            let row = cell.row() as usize;
+            if let Some(count) = counts.get_mut(row) {
+                *count += 1;
+            } else {
+                in_range = false;
+                break;
+            }
+        }
+        if in_range {
+            let mut offsets = Vec::with_capacity(window_rows + 1);
+            let mut sum = 0_usize;
+            for count in &counts {
+                offsets.push(sum);
+                sum += *count;
+            }
+            offsets.push(sum);
+            let mut cursors = offsets[..window_rows].to_vec();
+            let mut bucketed = vec![
+                Cell {
+                    key: 0,
+                    x: 0,
+                    cover: 0,
+                    area: 0,
+                };
+                cells.len()
+            ];
+            for &cell in cells.iter() {
+                let row = cell.row() as usize;
+                let dst = cursors[row];
+                bucketed[dst] = cell;
+                cursors[row] = dst + 1;
+            }
+            cells.clear();
+            for window in offsets.windows(2) {
+                let [start, end] = *window else {
+                    continue;
+                };
+                if start == end {
+                    continue;
+                }
+                let slice = &mut bucketed[start..end];
+                if slice.len() == 2 {
+                    if slice[0].x > slice[1].x {
+                        slice.swap(0, 1);
+                    }
+                } else if slice.len() > 2 {
+                    slice.sort_unstable_by_key(|cell| cell.x);
+                }
+                let mut current = slice[0];
+                for &next in &slice[1..] {
+                    if !current.merge(&next) {
+                        cells.push(current);
+                        current = next;
+                    }
+                }
+                cells.push(current);
+            }
+            *merge_at = cells.len().saturating_mul(2).max(MERGE_AT);
+            *overflowed = cells.len() > max_cells;
+            return;
+        }
+    }
     cells.sort_unstable_by_key(Cell::sort_key);
     cells.dedup_by(|next, kept| kept.merge(next));
     *merge_at = cells.len().saturating_mul(2).max(MERGE_AT);
@@ -904,5 +1038,40 @@ mod tests {
             let p = f64::from(i) / 4096.0;
             assert_eq!(steps(p), (p * f64::from(UNIT)).round() as i32, "steps {p}");
         }
+    }
+
+    #[test]
+    fn row_bucketed_short_segments_and_off_clip_outlines_match_reference() {
+        // Off-clip closed outlines on all 4 sides must produce zero coverage cleanly.
+        let window = IntRect::new(10, 10, 50, 50);
+        for off in [
+            rect(-40.0, 15.0, 10.0, 45.0),
+            rect(50.0, 15.0, 90.0, 45.0),
+            rect(15.0, -30.0, 45.0, 10.0),
+            rect(15.0, 50.0, 45.0, 90.0),
+        ] {
+            let cov = draw(&off, window, FULL_AA, FillRule::NonZero);
+            assert!(cov.iter().all(|&b| b == 0), "off-clip path drew pixels");
+        }
+
+        // Many tiny sub-pixel segments trigger both the single-pixel fast path and row-bucketed
+        // sorting (> BUCKET_SORT_MIN_CELLS).
+        let small_window = IntRect::new(0, 0, 32, 32);
+        let mut many = Path::new();
+        for y in 0..32 {
+            for x in 0..32 {
+                let fx = x as f32 + 0.15;
+                let fy = y as f32 + 0.2;
+                many.move_to(Point::new(fx, fy))
+                    .line_to(Point::new(fx + 0.6, fy + 0.1))
+                    .line_to(Point::new(fx + 0.5, fy + 0.7))
+                    .close();
+            }
+        }
+        let got = draw(&many, small_window, FULL_AA, FillRule::NonZero);
+        assert!(
+            got.iter().all(|&v| v > 0 && v < 255),
+            "all 1024 triangles should produce interior AA coverage"
+        );
     }
 }

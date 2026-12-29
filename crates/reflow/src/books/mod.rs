@@ -51,7 +51,7 @@ pub enum PageProgression {
 /// Fails if the format is unknown or belongs to another crate, or if its reader fails.
 pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocument>, ReflowError> {
     let format = DocumentFormat::detect(&data, None)
-        .ok_or(ReflowError::Unsupported("unknown kind of file"))?;
+        .ok_or_else(|| ReflowError::unsupported("unknown kind of file"))?;
     open_as(format, data, options)
 }
 
@@ -102,7 +102,7 @@ pub fn open_as(
             }
             open_as(format, data, options)
         }
-        _ => Err(ReflowError::Unsupported("this format has its own reader")),
+        _ => Err(ReflowError::unsupported("this format has its own reader")),
     }
 }
 
@@ -133,9 +133,8 @@ pub fn unpack(
             name
         }
     });
-    let format = DocumentFormat::detect(&data, hint).ok_or(ReflowError::Unsupported(
-        "unknown kind of file in gzip data",
-    ))?;
+    let format = DocumentFormat::detect(&data, hint)
+        .ok_or_else(|| ReflowError::unsupported("unknown kind of file in gzip data"))?;
     Ok((format, data))
 }
 

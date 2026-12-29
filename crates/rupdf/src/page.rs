@@ -4,7 +4,10 @@ use std::sync::{Arc, OnceLock};
 
 use rupdf_color::{ColorSpace, Separations};
 use rupdf_core::{CancelToken, Diagnostics, IntRect, Limits, Matrix, Rect};
-use rupdf_display::{DisplayList, Link, PageOptions, PageParts, Usage};
+use rupdf_display::{
+    DEFAULT_MAX_CHARS, DEFAULT_MAX_EVENTS, DEFAULT_MAX_FORM_EXPANSIONS, DisplayList, Link,
+    PageOptions, PageParts, Usage,
+};
 #[cfg(feature = "pdf")]
 use rupdf_pdf::content::{PageChange, Presentation, Transition as PdfTransition};
 #[cfg(feature = "pdf")]
@@ -53,6 +56,12 @@ pub struct RenderConfig {
     pub separations: Separations,
     /// Whether PDF overprint flags are honored.
     pub overprint: OverprintMode,
+    /// When `true`, maps 100% built-in `DeviceCMYK` black `(0, 0, 0, 1)` to pure black `(0, 0, 0)`
+    /// instead of standard coated-paper offset ink (~`(35, 31, 32)`).
+    ///
+    /// Embedded CMYK ICC profiles and `DefaultCMYK` / `OutputIntent` profiles always take
+    /// precedence regardless of this toggle. Defaults to `false`.
+    pub pure_black_cmyk: bool,
     /// Sample bit depth (8 or 16 bits per channel).
     pub depth: Depth,
     /// Whether an alpha channel is included in the output [`Pixmap`].
@@ -99,6 +108,7 @@ impl Default for RenderConfig {
             proof_space: defaults.proof_space,
             separations: defaults.separations,
             overprint: defaults.overprint,
+            pure_black_cmyk: defaults.pure_black_cmyk,
             depth: defaults.depth,
             alpha: defaults.alpha,
             background: defaults.background,
@@ -268,6 +278,7 @@ impl RenderConfig {
         options.proof_space = self.proof_space.clone();
         options.separations = self.separations.clone();
         options.overprint = self.overprint;
+        options.pure_black_cmyk = self.pure_black_cmyk;
         options.depth = self.depth;
         options.alpha = self.alpha;
         options.background = self.background;
@@ -342,8 +353,7 @@ impl Page {
         if let Some(cached) = self.cached_default_list.get() {
             return Ok(Arc::clone(cached));
         }
-        let mut options = DisplayOptions::default();
-        options.cancel = self.document.cancel_token().clone();
+        let options = self.default_display_options(self.document.cancel_token());
         let list = self.document.display_list_for(self.index, &options)?;
         let _ = self.cached_default_list.set(Arc::clone(&list));
         Ok(list)
@@ -351,17 +361,27 @@ impl Page {
 
     /// Returns the recorded [`DisplayList`] for this page with custom [`DisplayOptions`].
     ///
+    /// Interpretation budgets (`max_form_expansions`, `max_events`, `max_chars`) are capped by the
+    /// parent document's [`Limits`] so hostile nested Form `XObject` streams abort before
+    /// allocating a full [`DisplayList`].
+    ///
     /// # Errors
     ///
-    /// Returns [`Error`] if interpreting the page fails or is cancelled.
+    /// Returns [`Error`] if interpreting the page fails, exceeds limits, or is cancelled.
     pub fn display_list_with(&self, options: &DisplayOptions) -> Result<Arc<DisplayList>, Error> {
         options.cancel.check()?;
-        let is_default_view = options.usage == Usage::View && options.parts == PageParts::All;
-        if is_default_view && let Some(cached) = self.cached_default_list.get() {
+        let effective = apply_document_budgets(options, self.document.limits());
+        let default_opts = self.default_display_options(&effective.cancel);
+        let matches_default_budgets = effective.usage == Usage::View
+            && effective.parts == PageParts::All
+            && effective.max_form_expansions == default_opts.max_form_expansions
+            && effective.max_events == default_opts.max_events
+            && effective.max_chars == default_opts.max_chars;
+        if matches_default_budgets && let Some(cached) = self.cached_default_list.get() {
             return Ok(Arc::clone(cached));
         }
-        let list = self.document.display_list_for(self.index, options)?;
-        if is_default_view {
+        let list = self.document.display_list_for(self.index, &effective)?;
+        if matches_default_budgets && !effective.skip_system_fonts {
             let _ = self.cached_default_list.set(Arc::clone(&list));
         }
         Ok(list)
@@ -430,16 +450,39 @@ impl Page {
 
     /// Extracts structured text from this page with an explicit [`CancelToken`].
     ///
+    /// Populates interpretation-time Form `XObject`, event, and character budgets from the
+    /// document's [`Limits`] and `options.tuning` before building the [`DisplayList`], and skips
+    /// host system-font discovery when PDF metrics and Unicode maps suffice.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error`] if page interpretation or extraction is cancelled or fails.
+    /// Returns [`Error`] if page interpretation or extraction exceeds limits, is cancelled, or
+    /// fails.
     pub fn text_with(
         &self,
         options: &TextOptions,
         cancel: &CancelToken,
     ) -> Result<TextPage, Error> {
-        let mut page_opts = DisplayOptions::default();
-        page_opts.cancel = cancel.clone();
+        let mut page_opts = self.default_display_options(cancel);
+        page_opts.skip_system_fonts = !options.accurate_bboxes
+            && !options.accurate_ascenders
+            && !options.accurate_side_bearings
+            && !options.recover_text;
+        if options.tuning.max_characters > 0 {
+            page_opts.max_chars = Some(
+                page_opts
+                    .max_chars
+                    .map_or(options.tuning.max_characters, |v| {
+                        v.min(options.tuning.max_characters)
+                    }),
+            );
+        }
+        if options.tuning.max_events > 0 {
+            page_opts.max_events =
+                Some(page_opts.max_events.map_or(options.tuning.max_events, |v| {
+                    v.min(options.tuning.max_events)
+                }));
+        }
         let list = self.display_list_with(&page_opts)?;
         Ok(TextPage::from_display_list(&list, options, cancel)?)
     }
@@ -547,6 +590,12 @@ impl Page {
             .page_change_since(earlier, self.index, options)
     }
 
+    fn default_display_options(&self, cancel: &CancelToken) -> DisplayOptions {
+        let mut options = DisplayOptions::default();
+        options.cancel = cancel.clone();
+        apply_document_budgets(&options, self.document.limits())
+    }
+
     fn prepare_renderer(
         &self,
         config: &RenderConfig,
@@ -555,18 +604,42 @@ impl Page {
             .cancel
             .clone()
             .unwrap_or_else(|| self.document.cancel_token().clone());
+        let effective_limits = config.limits.unwrap_or_else(|| self.document.limits());
         let mut page_opts = DisplayOptions::default();
         page_opts.usage = config.usage;
         page_opts.parts = config.parts;
         page_opts.cancel = cancel.clone();
+        let page_opts = apply_document_budgets(&page_opts, effective_limits);
         let list = self.display_list_with(&page_opts)?;
         let render_opts = config.to_render_options(
             list.bounds(),
-            self.document.limits(),
+            effective_limits,
             &cancel,
             self.document.diagnostics(),
             self.document.svg_glyphs(),
         );
         Ok((list, Renderer::new(render_opts)))
     }
+}
+
+/// Applies document-level [`Limits`] caps onto `options`'s interpretation budgets.
+fn apply_document_budgets(options: &DisplayOptions, limits: Limits) -> DisplayOptions {
+    let (doc_forms, doc_events, doc_chars) = budgets_from_limits(limits);
+    let mut effective = options.clone();
+    effective.max_form_expansions = effective.max_form_expansions.map(|v| v.min(doc_forms));
+    effective.max_events = effective.max_events.map(|v| v.min(doc_events));
+    effective.max_chars = effective.max_chars.map(|v| v.min(doc_chars));
+    effective
+}
+
+/// Derives per-page interpretation budgets `(max_form_expansions, max_events, max_chars)` from
+/// document [`Limits`].
+fn budgets_from_limits(limits: Limits) -> (usize, usize, usize) {
+    let form_expansions = limits
+        .max_depth
+        .saturating_mul(16)
+        .clamp(16, DEFAULT_MAX_FORM_EXPANSIONS);
+    let event_budget = (limits.max_decoded_stream / 256).clamp(1_024, DEFAULT_MAX_EVENTS);
+    let char_budget = (limits.max_decoded_stream / 256).clamp(1_024, DEFAULT_MAX_CHARS);
+    (form_expansions, event_budget, char_budget)
 }

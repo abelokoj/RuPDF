@@ -356,7 +356,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
              Exit codes: 0 = valid, 3 = violations found.\n\
              \n\
              Options:\n\
-               --pdfa <level>   PDF/A profile: 1b, 2b, 2u, 3b, 4, 4f\n\
+               --pdfa <level>   PDF/A profile: 1b, 1a, 2b, 2u, 2a, 3b, 3u, 3a, 4, 4e, 4f\n\
                --pdfua <level>  PDF/UA profile: 1, 2\n\
                --level <prof>   Extended profile: 1a, 2a, 3a, 3u, 4e, 4f, wtpdf, wtpdf-reuse, pdfx-1a, pdfx-3, pdfx-4\n\
                --policy <json>  JSON file listing declarative policy rules to evaluate\n\
@@ -371,20 +371,30 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
 
     let input = &parsed.positionals()[0];
     let mut target = Conformance::default();
+    let mut pdfa_extended: Option<ExtendedProfile> = None;
     if let Some(pdfa) = parsed.long_value("pdfa") {
-        target.pdf_a = Some(match pdfa.trim().to_ascii_lowercase().as_str() {
-            "1b" | "pdf/a-1b" | "a-1b" | "pdfa-1b" => PdfALevel::A1b,
-            "2b" | "pdf/a-2b" | "a-2b" | "pdfa-2b" => PdfALevel::A2b,
-            "2u" | "pdf/a-2u" | "a-2u" | "pdfa-2u" => PdfALevel::A2u,
-            "3b" | "pdf/a-3b" | "a-3b" | "pdfa-3b" => PdfALevel::A3b,
-            "4" | "pdf/a-4" | "a-4" | "pdfa-4" => PdfALevel::A4,
-            "4f" | "pdf/a-4f" | "a-4f" | "pdfa-4f" => PdfALevel::A4f,
+        match pdfa.trim().to_ascii_lowercase().as_str() {
+            "1b" | "pdf/a-1b" | "a-1b" | "pdfa-1b" => target.pdf_a = Some(PdfALevel::A1b),
+            "1a" | "pdf/a-1a" | "a-1a" | "pdfa-1a" => target.pdf_a = Some(PdfALevel::A1a),
+            "2b" | "pdf/a-2b" | "a-2b" | "pdfa-2b" => target.pdf_a = Some(PdfALevel::A2b),
+            "2u" | "pdf/a-2u" | "a-2u" | "pdfa-2u" => target.pdf_a = Some(PdfALevel::A2u),
+            "2a" | "pdf/a-2a" | "a-2a" | "pdfa-2a" => target.pdf_a = Some(PdfALevel::A2a),
+            "3b" | "pdf/a-3b" | "a-3b" | "pdfa-3b" => target.pdf_a = Some(PdfALevel::A3b),
+            "3u" | "pdf/a-3u" | "a-3u" | "pdfa-3u" => {
+                pdfa_extended = Some(ExtendedProfile::PdfA3u);
+            }
+            "3a" | "pdf/a-3a" | "a-3a" | "pdfa-3a" => {
+                pdfa_extended = Some(ExtendedProfile::PdfA3a);
+            }
+            "4" | "pdf/a-4" | "a-4" | "pdfa-4" => target.pdf_a = Some(PdfALevel::A4),
+            "4e" | "pdf/a-4e" | "a-4e" | "pdfa-4e" => target.pdf_a = Some(PdfALevel::A4e),
+            "4f" | "pdf/a-4f" | "a-4f" | "pdfa-4f" => target.pdf_a = Some(PdfALevel::A4f),
             _ => {
                 return Err(CliError::usage(format!(
-                    "unknown --pdfa profile {pdfa:?}; expected 1b, 2b, 2u, 3b, 4, or 4f"
+                    "unknown --pdfa profile {pdfa:?}; expected 1b, 1a, 2b, 2u, 2a, 3b, 3u, 3a, 4, 4e, or 4f"
                 )));
             }
-        });
+        }
     }
     if let Some(pdfua) = parsed.long_value("pdfua") {
         target.pdf_ua = Some(match pdfua.trim().to_ascii_lowercase().as_str() {
@@ -402,6 +412,15 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
         .long_value("level")
         .map(parse_extended_profile)
         .transpose()?;
+    let mut extended_profiles: Vec<ExtendedProfile> = Vec::new();
+    if let Some(profile) = pdfa_extended {
+        extended_profiles.push(profile);
+    }
+    if let Some(profile) = extended_profile
+        && !extended_profiles.contains(&profile)
+    {
+        extended_profiles.push(profile);
+    }
     let policy_rules = parsed
         .long_value("policy")
         .map(load_policy_rules)
@@ -436,14 +455,17 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
     }
 
     let report = validate_pdf_detailed(&doc, target)?;
-    let extended_report = match (extended_profile, doc.as_pdf()) {
-        (Some(profile), Some(pdf)) => {
-            Some((profile, check_extended_conformance(pdf.file(), profile)))
-        }
-        (Some(_), None) => {
-            return Err(CliError::usage("--level requires a PDF document"));
-        }
-        (None, _) => None,
+    let extended_reports = if extended_profiles.is_empty() {
+        Vec::new()
+    } else if let Some(pdf) = doc.as_pdf() {
+        extended_profiles
+            .iter()
+            .map(|&profile| (profile, check_extended_conformance(pdf.file(), profile)))
+            .collect()
+    } else {
+        return Err(CliError::usage(
+            "PDF/A or --level conformance checks require a PDF document",
+        ));
     };
     let policy_report = match (policy_rules.as_deref(), doc.as_pdf()) {
         (Some(rules), Some(pdf)) => Some(check_policy(pdf.file(), rules)),
@@ -453,12 +475,15 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
         (None, _) => None,
     };
 
-    let extended_valid = extended_report
-        .as_ref()
-        .is_none_or(|(_, rep)| rep.is_conformant());
+    let extended_valid = extended_reports.iter().all(|(_, rep)| rep.is_conformant());
     let policy_valid = policy_report.as_ref().is_none_or(|rep| rep.passed);
     let valid = report.is_valid() && extended_valid && policy_valid;
     let exit_code = if valid { EXIT_OK } else { EXIT_CHECK_FAILED };
+
+    let display_profile_label = extended_profile
+        .or(pdfa_extended)
+        .map(|p| p.label().to_owned())
+        .unwrap_or_else(|| report.conformance.conformance.to_string());
 
     if json_mode {
         let mut violations: Vec<Value> = report
@@ -474,7 +499,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
                 })
             })
             .collect();
-        if let Some((_, ref ext_rep)) = extended_report {
+        for (_, ext_rep) in &extended_reports {
             for v in &ext_rep.violations {
                 violations.push(json!({
                     "standard": v.standard,
@@ -517,7 +542,10 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
             "command": "validate",
             "input": input,
             "valid": valid,
-            "pdf_a": target.pdf_a.map(PdfALevel::label),
+            "pdf_a": target
+                .pdf_a
+                .map(PdfALevel::label)
+                .or_else(|| pdfa_extended.map(ExtendedProfile::label)),
             "pdf_ua": target.pdf_ua.map(PdfUaLevel::label),
             "level": extended_profile.map(ExtendedProfile::label),
             "violation_count": violations.len(),
@@ -529,13 +557,7 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
             "output": fixed_output,
         }))?;
     } else if valid {
-        writeln!(
-            io.stdout,
-            "valid: {input} ({})",
-            extended_profile
-                .map(|p| p.label().to_owned())
-                .unwrap_or_else(|| report.conformance.conformance.to_string())
-        )?;
+        writeln!(io.stdout, "valid: {input} ({display_profile_label})")?;
         if !metadata_fixes.is_empty() {
             writeln!(
                 io.stdout,
@@ -553,15 +575,12 @@ pub(crate) fn run_validate(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8>
             .iter()
             .filter(|v| v.standard != "PDF" || report.syntax.problems.is_empty())
             .collect();
-        if let Some((_, ref ext_rep)) = extended_report {
+        for (_, ext_rep) in &extended_reports {
             profile_violations.extend(ext_rep.violations.iter());
         }
         writeln!(
             io.stdout,
-            "invalid: {input} ({}) -- {} syntax issue(s), {} conformance violation(s)",
-            extended_profile
-                .map(|p| p.label().to_owned())
-                .unwrap_or_else(|| report.conformance.conformance.to_string()),
+            "invalid: {input} ({display_profile_label}) -- {} syntax issue(s), {} conformance violation(s)",
             report.syntax.problems.len(),
             profile_violations.len()
         )?;

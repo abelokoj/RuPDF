@@ -26,8 +26,8 @@ use serde_json::json;
 use crate::error::{CliError, CliResult, EXIT_OK};
 use crate::output_fmt::RunIo;
 
-/// Package version reported by `rupdf -v` / `rupdf version`.
-pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Package build version reported by `rupdf -v` / `rupdf version`.
+pub(crate) const VERSION: &str = rupdf_core::BUILD_VERSION;
 
 /// Renders the top-level CLI usage banner.
 pub(crate) fn top_level_usage(program_name: &str) -> String {
@@ -60,7 +60,7 @@ Core document commands:
 
 Extended document commands:
 \tcompare   -- compare two documents by structured text and rendered pixels (exit 3 on diff)
-\tvalidate  -- check PDF structure plus PDF/A (1b/2b/2u/3b/4) and PDF/UA (1/2) (exit 3 on fail)
+\tvalidate  -- check PDF structure plus PDF/A (1b/1a/2b/2u/2a/3b/3u/3a/4/4e/4f) and PDF/UA (1/2) (exit 3 on fail)
 \tocr       -- run selective or full parallel OCR with local models or built-in template engine
 \tform      -- import or export AcroForm fields and annotations in FDF or XFDF format
 \tattach    -- manage embedded files, Factur-X/ZUGFeRD invoices, and PDF portfolios
@@ -148,14 +148,11 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
                 io.write_json(&json!({
                     "program": io.program,
                     "version": VERSION,
+                    "release_date": rupdf_core::RELEASE_DATE,
                     "commands": 43,
                 }))?;
             } else {
-                writeln!(
-                    io.stdout,
-                    "{} version {VERSION} (RuPDF pure-Rust)",
-                    io.program
-                )?;
+                writeln!(io.stdout, "{}", rupdf_core::version_banner(&io.program))?;
             }
             Ok(EXIT_OK)
         }

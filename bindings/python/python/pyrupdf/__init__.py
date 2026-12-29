@@ -5,7 +5,7 @@ conversion, PDF saving, OCR, barcode decoding, comparison, validation) release t
 Python GIL so multi-threaded Python workloads scale linearly across CPU cores.
 """
 
-from ._rupdf import (
+from ._pyrupdf import (
     Annotation,
     Archive,
     Barcode,
@@ -58,15 +58,19 @@ from ._rupdf import (
     open,
     open_bytes,
     reflow_document,
+    release_date,
     validate_pdf,
     version,
 )
 
 __version__: str = version()
+__release_date__: str = release_date()
 
 __all__ = [
     "__version__",
+    "__release_date__",
     "version",
+    "release_date",
     "open",
     "open_bytes",
     "compare_documents",

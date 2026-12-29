@@ -93,6 +93,145 @@ fn conversion_presets_parse_and_build_valid_options_without_features() {
     eps_writer.finish().expect("finish eps");
     let eps = String::from_utf8(buf.take()).expect("ASCII EPS");
     assert!(eps.starts_with("%!PS-Adobe-3.0 EPSF-3.0\n"), "{eps}");
+
+    // Version metadata re-exports from rupdf-core.
+    assert!(!crate::BUILD_VERSION.is_empty());
+    assert_eq!(crate::RELEASE_DATE.len(), 10);
+    assert_eq!(
+        crate::version_banner("rupdf"),
+        format!("rupdf {} ({})", crate::BUILD_VERSION, crate::RELEASE_DATE)
+    );
+}
+
+#[test]
+fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
+    use std::sync::Mutex;
+
+    use rupdf_core::Limits;
+    use rupdf_stext::StextOptions;
+
+    struct RecordingDoc {
+        list: Arc<DisplayList>,
+        seen: Mutex<Vec<PageOptions>>,
+    }
+
+    impl PagedDocument for RecordingDoc {
+        fn format(&self) -> DocumentFormat {
+            DocumentFormat::Pdf
+        }
+
+        fn page_count(&self, _cancel: &CancelToken) -> Result<usize, PageError> {
+            Ok(1)
+        }
+
+        fn page_size(&self, page: usize) -> Result<(f32, f32), PageError> {
+            if page != 0 {
+                return Err(PageError::NoSuchPage(page));
+            }
+            Ok((100.0, 100.0))
+        }
+
+        fn display_list(
+            &self,
+            page: usize,
+            options: &PageOptions,
+        ) -> Result<Arc<DisplayList>, PageError> {
+            options.cancel.check()?;
+            if page != 0 {
+                return Err(PageError::NoSuchPage(page));
+            }
+            self.seen
+                .lock()
+                .expect("recording lock")
+                .push(options.clone());
+            Ok(Arc::clone(&self.list))
+        }
+
+        fn links(&self, _page: usize) -> Result<Vec<rupdf_display::Link>, PageError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let list = Arc::new(DisplayList::builder(Rect::new(0.0, 0.0, 100.0, 100.0)).finish());
+    let rec = Arc::new(RecordingDoc {
+        list,
+        seen: Mutex::new(Vec::new()),
+    });
+
+    let mut limits = Limits::default();
+    limits.max_depth = 8; // -> 8 * 16 = 128 form expansions
+    limits.max_decoded_stream = 512 * 1024; // -> 2048 events/chars
+    let mut open_opts = OpenOptions::default();
+    open_opts.limits = limits;
+
+    let doc = Document::from_paged_document(Arc::clone(&rec) as Arc<dyn PagedDocument>, &open_opts);
+    let page = doc.page(0).expect("page 0");
+
+    // 1. Plain text extraction sets `skip_system_fonts = true` and enforces document + tuning budgets.
+    let mut stext = StextOptions::default();
+    stext.tuning.max_characters = 1_500;
+    let _ = page.text(&stext).expect("text");
+
+    // 2. Subsequent `display_list()` must NOT reuse the skip_system_fonts text pass, and must apply limits.
+    let _ = page.display_list().expect("display_list");
+
+    // 3. Text extraction with `accurate_bboxes = true` keeps `skip_system_fonts = false`.
+    let mut accurate = StextOptions::default();
+    accurate.accurate_bboxes = true;
+    accurate.tuning.max_characters = 900;
+    let _ = page.text(&accurate).expect("accurate text");
+
+    let recorded = rec.seen.lock().expect("recording lock");
+    assert_eq!(recorded.len(), 3, "expected 3 interpretation calls");
+
+    assert!(recorded[0].skip_system_fonts);
+    assert_eq!(recorded[0].max_form_expansions, Some(128));
+    assert_eq!(recorded[0].max_events, Some(2_048));
+    assert_eq!(recorded[0].max_chars, Some(1_500));
+
+    assert!(!recorded[1].skip_system_fonts);
+    assert_eq!(recorded[1].max_form_expansions, Some(128));
+    assert_eq!(recorded[1].max_events, Some(2_048));
+    assert_eq!(recorded[1].max_chars, Some(2_048));
+
+    assert!(!recorded[2].skip_system_fonts);
+    assert_eq!(recorded[2].max_chars, Some(900));
+}
+
+#[test]
+fn render_config_threads_pure_black_cmyk_toggle() {
+    let mut b = DisplayList::builder(Rect::new(0.0, 0.0, 16.0, 16.0));
+    let mut r = Path::new();
+    r.rect(Rect::new(0.0, 0.0, 16.0, 16.0));
+    b.push(Event::FillPath {
+        path: Arc::new(r),
+        rule: FillRule::NonZero,
+        transform: Matrix::IDENTITY,
+        paint: Paint::cmyk(0.0, 0.0, 0.0, 1.0),
+    });
+    let doc = Document::from_paged_document(
+        Arc::new(SinglePageStub(Arc::new(b.finish()))),
+        &OpenOptions::default(),
+    );
+    let page = doc.page(0).expect("page 0");
+
+    // Default (`pure_black_cmyk == false`): coated-paper offset black (~35, 31, 32).
+    let default_cfg = RenderConfig::for_dpi(72.0);
+    assert!(!default_cfg.pure_black_cmyk);
+    let ink_pix = page.render(&default_cfg).expect("default cmyk render");
+    let ink_row = ink_pix.row_8(8).expect("row 8");
+    let ink_rgb = &ink_row[24..27];
+    assert!(
+        ink_rgb[0] > 15 && ink_rgb[1] > 15 && ink_rgb[2] > 15,
+        "expected offset-ink dark charcoal by default, got {ink_rgb:?}"
+    );
+
+    // Opt-in `pure_black_cmyk = true`: pure (0, 0, 0) black.
+    let mut pure_cfg = RenderConfig::for_dpi(72.0);
+    pure_cfg.pure_black_cmyk = true;
+    let pure_pix = page.render(&pure_cfg).expect("pure black cmyk render");
+    let pure_row = pure_pix.row_8(8).expect("row 8");
+    assert_eq!(&pure_row[24..27], &[0, 0, 0]);
 }
 
 #[cfg(not(feature = "pdf"))]
@@ -803,6 +942,130 @@ mod pdf_tests {
         .expect("gzipped PDF opens");
         assert_eq!(unpacked_pdf.format(), DocumentFormat::Pdf);
         assert_eq!(unpacked_pdf.page_count(), 1);
+    }
+
+    #[test]
+    fn pdf_writer_accepts_pdfa_1a_2a_and_4e_levels() {
+        for (spec, expected) in [
+            ("pdfa=1a", PdfALevel::A1a),
+            ("pdfa=2a", PdfALevel::A2a),
+            ("pdfa=4e", PdfALevel::A4e),
+            ("pdfa=pdf/a-4e", PdfALevel::A4e),
+        ] {
+            let (sink, _buf) = Sink::memory();
+            let opts = WriterOptions::parse(spec).expect("valid pdfa option");
+            let writer = create_writer(OutputFormat::Pdf, opts, sink);
+            assert!(writer.is_ok(), "expected {spec} ({expected:?}) to succeed");
+        }
+        let (sink, _buf) = Sink::memory();
+        let bad = WriterOptions::parse("pdfa=9z").expect("parses option string");
+        assert!(matches!(
+            create_writer(OutputFormat::Pdf, bad, sink),
+            Err(Error::Option(_))
+        ));
+    }
+
+    #[test]
+    fn convert_tableless_pdf_to_xlsx_emits_empty_workbook_warning() {
+        let pdf_bytes = build_pdf_bytes(&[("Plain prose without any tables", [0.0, 0.0, 0.0])]);
+        let doc = Document::from_bytes(Arc::from(pdf_bytes), None, &test_open_options())
+            .expect("source PDF opens");
+        let (sink, buf) = Sink::memory();
+        let writer_opts = WriterOptions::default();
+        let diagnostics = writer_opts.diagnostics.clone();
+        convert_document(&doc, OutputFormat::Xlsx, writer_opts, sink, None).expect("convert xlsx");
+        let warnings = diagnostics.take();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("No tables detected; generated an empty XLSX workbook")),
+            "expected empty XLSX warning, got: {warnings:?}"
+        );
+        assert!(buf.take().starts_with(b"PK\x03\x04"));
+    }
+
+    #[test]
+    fn nested_form_xobject_bomb_aborts_during_page_text_interpretation() {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets: Vec<usize> = Vec::new();
+        let push_obj = |out: &mut Vec<u8>, offs: &mut Vec<usize>, num: usize, body: &str| {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            1,
+            "<< /Type /Catalog /Pages 2 0 R >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            2,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F0 5 0 R >> >> /Contents 4 0 R >>",
+        );
+        let page_stream = "/F0 Do\n";
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            4,
+            &format!(
+                "<< /Length {} >>\nstream\n{page_stream}endstream",
+                page_stream.len()
+            ),
+        );
+
+        let depth = 15_usize;
+        for level in 0..depth {
+            let obj_num = 5 + level;
+            let (resources, body) = if level + 1 < depth {
+                let next = level + 1;
+                (
+                    format!("<< /XObject << /F{next} {} 0 R >> >>", 5 + next),
+                    format!("/F{next} Do /F{next} Do\n"),
+                )
+            } else {
+                ("<< >>".to_owned(), "0 0 1 1 re f\n".to_owned())
+            };
+            push_obj(
+                &mut pdf,
+                &mut offsets,
+                obj_num,
+                &format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources {resources} /Length {} >>\nstream\n{body}endstream",
+                    body.len()
+                ),
+            );
+        }
+
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let doc = Document::from_bytes(Arc::from(pdf), None, &test_open_options())
+            .expect("synthetic nested-form PDF opens");
+        let page = doc.page(0).expect("page 0");
+        assert!(matches!(
+            page.text(&StextOptions::default()),
+            Err(Error::LimitExceeded(_))
+        ));
     }
 }
 

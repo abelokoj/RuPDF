@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -15,8 +18,8 @@ jobs:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt
       - name: Check workspace formatting
@@ -35,9 +38,9 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux desktop libraries for rupdf-viewer
         if: runner.os == 'Linux'
         run: |
@@ -54,11 +57,11 @@ jobs:
     name: ARM64 & Feature Matrix
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install ARM64 cross-linker, QEMU user emulator, and Linux desktop libraries
         run: |
           sudo apt-get update
@@ -89,11 +92,11 @@ jobs:
     name: Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Linux desktop libraries for rupdf-viewer
         run: |
           sudo apt-get update
@@ -107,21 +110,21 @@ jobs:
     name: Cargo Deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
 
   binding-cpp-csharp:
     name: Bindings (C, C++, C#)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: bindings/cpp
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: "8.0.x"
       - name: Lint, build, and test rupdf-c
@@ -164,14 +167,14 @@ jobs:
     name: Bindings (Python)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: bindings/python
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Lint, build, and test Python extension
@@ -183,19 +186,20 @@ jobs:
           python -m pip install --upgrade pip maturin pytest
           maturin develop
           pytest -v
+          python -c "import pyrupdf; print('pyrupdf', pyrupdf.__version__, pyrupdf.__release_date__); assert len(pyrupdf.__version__) > 0"
 
   binding-java:
     name: Bindings (Java)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: bindings/java
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "21"
@@ -221,20 +225,81 @@ jobs:
             --class-path target/java-classes \
             --select-class org.rupdf.RuPdfTest \
             --fail-if-no-tests
+      - name: Verify standalone Java JAR auto-extracts bundled native library (S-07)
+        working-directory: bindings/java
+        run: |
+          set -euo pipefail
+          rm -rf target/jar-stage /tmp/java-smoke
+          mkdir -p target/jar-stage/META-INF/native/linux-x86_64 /tmp/java-smoke
+          cp -R target/java-classes/org target/jar-stage/
+          cp target/debug/librupdf_java.so target/jar-stage/META-INF/native/linux-x86_64/librupdf_java.so
+          jar cf /tmp/java-smoke/rupdf-java.jar -C target/jar-stage .
+          cat << 'EOF' > /tmp/java-smoke/SmokeExample.java
+          import java.nio.charset.StandardCharsets;
+          import java.util.List;
+          import org.rupdf.BarcodeInfo;
+          import org.rupdf.Context;
+          import org.rupdf.Document;
+          import org.rupdf.Page;
+          import org.rupdf.Pixmap;
+          import org.rupdf.StructuredText;
+
+          public class SmokeExample {
+              public static void main(String[] args) {
+                  String ver = Context.version();
+                  if (ver == null || ver.isBlank()) {
+                      throw new AssertionError("Empty version");
+                  }
+                  byte[] pdf = (
+                      "%PDF-1.7\n" +
+                      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" +
+                      "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n" +
+                      "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n" +
+                      "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n" +
+                      "5 0 obj << /Length 44 >> stream\n" +
+                      "BT /F1 18 Tf 10 60 Td (Hello Java JAR) Tj ET\n" +
+                      "endstream endobj\n" +
+                      "startxref\n0\n%%EOF\n"
+                  ).getBytes(StandardCharsets.US_ASCII);
+                  try (Document doc = Document.openDocument(pdf, "smoke.pdf");
+                       Page page = doc.loadPage(0);
+                       StructuredText st = page.toStructuredText()) {
+                      if (doc.countPages() != 1) {
+                          throw new AssertionError("Expected 1 page");
+                      }
+                      String text = st.asText();
+                      if (!text.contains("Hello Java JAR")) {
+                          throw new AssertionError("Unexpected text: " + text);
+                      }
+                  }
+                  BarcodeInfo encoded = BarcodeInfo.encode(BarcodeInfo.FORMAT_QR, "https://github.com/abelokoj/RuPDF");
+                  try (Pixmap pm = encoded.toPixmap(4)) {
+                      List<BarcodeInfo> decoded = BarcodeInfo.decode(pm);
+                      if (decoded.isEmpty() || !decoded.get(0).getText().contains("RuPDF")) {
+                          throw new AssertionError("Expected decoded QR barcode");
+                      }
+                      System.out.println("Java standalone JAR smoke OK: " + ver + " / " + decoded.get(0).getFormat() + "=" + decoded.get(0).getText());
+                  }
+              }
+          }
+          EOF
+          javac -cp /tmp/java-smoke/rupdf-java.jar /tmp/java-smoke/SmokeExample.java
+          java -ea -cp /tmp/java-smoke/rupdf-java.jar:/tmp/java-smoke SmokeExample
+          rm -rf /tmp/java-smoke target/jar-stage
 
   binding-wasm:
     name: Bindings (WASM & TypeScript)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: bindings/wasm
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Lint, build wasm32 binary, and run host unit tests
@@ -260,6 +325,10 @@ jobs:
             WBG_BIN=wasm-bindgen
           fi
           "$WBG_BIN" --version
+          "$WBG_BIN" --target web --out-dir pkg \
+            target/wasm32-unknown-unknown/release/rupdf_wasm.wasm
+          "$WBG_BIN" --target bundler --out-dir pkg-bundler \
+            target/wasm32-unknown-unknown/release/rupdf_wasm.wasm
           "$WBG_BIN" --target nodejs --out-dir pkg-node \
             target/wasm32-unknown-unknown/release/rupdf_wasm.wasm
           printf '{"type":"commonjs"}\n' > pkg-node/package.json
@@ -269,17 +338,80 @@ jobs:
           npm install
           npm run typecheck
           npm run build:ts
+          test -f dist/index.js
+          test -f dist/pool.js
+          test -f dist/worker.js
           npm test
           node --test tests/wasm_live.test.mjs
+      - name: Verify @rupdf/wasm isolated consumer install and import (S-03)
+        working-directory: bindings/wasm
+        run: |
+          set -euo pipefail
+          cp ../../LICENSE LICENSE
+          TARBALL=$(npm pack --silent)
+          rm -f LICENSE
+          rm -rf /tmp/wasm-smoke
+          mkdir -p /tmp/wasm-smoke
+          (
+            cd /tmp/wasm-smoke
+            npm init -y >/dev/null
+            npm install "${GITHUB_WORKSPACE}/bindings/wasm/${TARBALL}"
+            node --input-type=module -e '
+              import assert from "node:assert/strict";
+              import { initRuPdf, Document, ColorSpace, Matrix, version, releaseDate } from "@rupdf/wasm";
+              await initRuPdf();
+              assert.ok(version().length > 0);
+              assert.match(releaseDate(), /^\d{4}-\d{2}-\d{2}$/);
+              const pdf = new TextEncoder().encode(
+                "%PDF-1.7\n" +
+                "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n" +
+                "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >> endobj\n" +
+                "3 0 obj << /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n" +
+                "4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n" +
+                "5 0 obj << /Length 42 >> stream\n" +
+                "BT /F1 18 Tf 10 60 Td (Hello Consumer) Tj ET\n" +
+                "endstream endobj\n" +
+                "startxref\n0\n%%EOF\n"
+              );
+              const doc = Document.openDocument(pdf, "consumer.pdf");
+              try {
+                assert.equal(doc.countPages(), 1);
+                const page = doc.loadPage(0);
+                try {
+                  const st = page.toStructuredText();
+                  try {
+                    assert.ok(st.asText().includes("Hello Consumer"));
+                  } finally {
+                    st.destroy();
+                  }
+                  const cs = ColorSpace.DeviceRGB;
+                  const pix = page.toPixmap(Matrix.identity(), cs, false, true);
+                  try {
+                    assert.equal(pix.getWidth(), 200);
+                    assert.equal(pix.getHeight(), 100);
+                  } finally {
+                    pix.destroy();
+                    cs.destroy();
+                  }
+                } finally {
+                  page.destroy();
+                }
+              } finally {
+                doc.destroy();
+              }
+              console.log("WASM consumer smoke OK:", version(), releaseDate());
+            '
+          )
+          rm -rf /tmp/wasm-smoke "${TARBALL}"
 
   parity:
     name: Differential Parity & Final Gates
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: "21"
@@ -293,7 +425,7 @@ jobs:
           sudo mkdir -p /opt/mupdf-1.28.7 /opt/pdfium
           sudo chown -R "$(id -u):$(id -g)" /opt/mupdf-1.28.7 /opt/pdfium
       - name: Cache MuPDF 1.28.7 mutool binary
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /opt/mupdf-1.28.7
           key: mupdf-1.28.7-linux-x64-v1
@@ -316,7 +448,7 @@ jobs:
           echo "MUTOOL_BIN=/opt/mupdf-1.28.7/mutool" >> "$GITHUB_ENV"
           echo "RUPDF_REQUIRE_MUPDF_1_28_7=1" >> "$GITHUB_ENV"
       - name: Cache PDFium prebuilt libraries
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /opt/pdfium
           key: pdfium-linux-x64-v1
@@ -537,7 +669,7 @@ jobs:
           /opt/pdfium/pdfium-oracle version
           echo "PDFIUM_BIN=/opt/pdfium/pdfium-oracle" >> "$GITHUB_ENV"
       - name: Cache external public test corpus
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: parity/files
           key: external-corpus-v1-${{ hashFiles('parity/external_corpus.tsv') }}
@@ -561,10 +693,42 @@ jobs:
         run: target/release/rupdf-parity corpus make
       - name: Run live differential parity and qpdf structural validation
         run: target/release/rupdf-parity ci-report --dpi 150 --out-dir target/parity
-      - name: Score PDF/A and PDF/UA validator accuracy on veraPDF fixtures
+      - name: Score PDF/A and PDF/UA validator accuracy on local veraPDF fixtures
         run: target/release/rupdf-parity verapdf-accuracy --dir parity/files/verapdf --out-dir target/parity --min-recall 1.0 --max-fp-rate 0.0
+      - name: Cache full public veraPDF corpus (S-04)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /tmp/verapdf-full-corpus
+          key: verapdf-full-corpus-v1
+      - name: Score PDF/A and PDF/UA validator accuracy on full public veraPDF corpus (S-04)
+        run: |
+          set -euo pipefail
+          if [ ! -f /tmp/verapdf-full-corpus/.ready-v1 ]; then
+            rm -rf /tmp/verapdf-full-corpus /tmp/verapdf-git
+            mkdir -p /tmp/verapdf-full-corpus/staged
+            git clone --depth=1 https://github.com/veraPDF/veraPDF-corpus.git /tmp/verapdf-git
+            for suite in PDF_A-1b PDF_A-2b PDF_A-4 PDF_UA-1 PDF_UA-2; do
+              if [ -d "/tmp/verapdf-git/${suite}" ]; then
+                cp -R "/tmp/verapdf-git/${suite}" "/tmp/verapdf-full-corpus/staged/${suite}"
+              fi
+            done
+            rm -rf /tmp/verapdf-git
+            touch /tmp/verapdf-full-corpus/.ready-v1
+          fi
+          mkdir -p target/parity/verapdf-full
+          target/release/rupdf-parity verapdf-accuracy \
+            --dir /tmp/verapdf-full-corpus/staged \
+            --out-dir target/parity/verapdf-full \
+            --min-recall 0.45 \
+            --max-fp-rate 0.10 | tee target/parity/verapdf-full/summary.txt
+          {
+            echo "### Full veraPDF Corpus Validator Score (S-04)"
+            echo '```text'
+            grep -E '^(profile|PDF/|TOTAL)' target/parity/verapdf-full/summary.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Run CI performance benchmarks (C-30)
-        run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 2.0
+        run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 1.15
       - name: Validate PDF/A-2b output with veraPDF (WRT-05)
         run: |
           set -euo pipefail
@@ -654,9 +818,10 @@ jobs:
           fi
       - name: Upload differential parity and final gate artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: differential-parity-report
           path: |
             target/parity/*.tsv
+            target/parity/verapdf-full/*.tsv
             target/parity/ci-summary.md

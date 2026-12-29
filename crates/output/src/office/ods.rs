@@ -64,6 +64,14 @@ impl PageWriter for OdsWriter {
 
     fn finish(mut self: Box<Self>) -> Result<(), OutputError> {
         let tables = self.tables.into_tables();
+        let has_cells = tables
+            .iter()
+            .any(|table| table.cells.iter().any(|cell| !cell.text.trim().is_empty()));
+        if tables.is_empty() || !has_cells {
+            self.context
+                .diagnostics
+                .warn("No tables detected; generated an empty ODS spreadsheet");
+        }
         let content = build_content_xml(&tables, self.detect_numbers, self.one_sheet);
         let meta = meta_xml(&self.info);
         self.zip
@@ -465,6 +473,25 @@ mod tests {
         assert!(
             content.contains("fo:background-color=\"#e8eef5\""),
             "{content}"
+        );
+    }
+
+    #[test]
+    fn ods_warns_when_no_tables_are_detected() {
+        let empty = DisplayList::builder(Rect::new(0.0, 0.0, 200.0, 200.0)).finish();
+        let (sink, _buffer) = Sink::memory();
+        let opts = WriterOptions::default();
+        let diagnostics = opts.diagnostics.clone();
+        let mut writer = create_writer(OutputFormat::Ods, opts, sink).expect("writer");
+        writer.add_page(&empty).expect("empty page");
+        writer.finish().expect("finish");
+
+        let warnings = diagnostics.take();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("No tables detected; generated an empty ODS spreadsheet")),
+            "expected empty ODS warning, got: {warnings:?}"
         );
     }
 }

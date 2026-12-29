@@ -12,19 +12,19 @@
 
 Независимый, на 100 % безопасный по памяти (`#![forbid(unsafe_code)]`) движок для работы с документами, созданный с нуля на чистом Rust без C/C++-зависимостей ядра. Он охватывает PDF, Office, электронные книги, EPS, SVG, OCR, штрихкоды, вымарывание данных (redaction), электронные подписи и RAG через модульные крейты `rupdf` и `ruoffice`. Рабочее пространство включает CLI из 43 подкоманд, нативный GPU-просмотрщик, браузерный WebViewer, изолированный MCP-сервер и шесть нативных языковых привязок.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="Релиз v0.1.0-beta.1"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.2-168349?style=flat-square&logo=github&logoColor=white" alt="Релиз v0.1.0-beta.2"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android и WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="Статус CI"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
 <a href="../getting-started/supported-formats.md"><img src="https://img.shields.io/badge/Formats-29%2B_In_%2F_35%2B_Out-0F766E?style=flat-square" alt="29+ входных и 35+ выходных форматов"></a>
 <a href="#build-it-yourself"><img src="https://img.shields.io/badge/Rust-1.93%2B_(2024)-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.93+ (Edition 2024)"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Docs-rupdf.readthedocs.io-DC2626?style=flat-square&logo=readthedocs&logoColor=white" alt="Read the Docs"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="Документация"></a>
 <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="Лицензия AGPL-3.0-or-later"></a>
 
 <a href="#why-it-exists">Зачем это нужно</a> · <a href="#overview">Обзор</a> · <a href="#independent-benchmarks">Бенчмарки</a> · <a href="#download">Скачать</a> · <a href="#the-tour">Возможности</a> · <a href="#security-and-safety">Безопасность</a> · <a href="#cli-and-sdks">CLI и SDK</a> · <a href="#faq">FAQ</a> · <a href="#build-it-yourself">Сборка</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.1-168349?style=for-the-badge&logo=github&logoColor=white" alt="Скачать v0.1.0-beta.1"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Docs-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Читать документацию"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.2-168349?style=for-the-badge&logo=github&logoColor=white" alt="Скачать v0.1.0-beta.2"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="Читать документацию"></a>
 
 </div>
 
@@ -38,7 +38,7 @@
 
 **RuPDF** предлагает чистый подход с нуля. Каждый парсер, кодек изображений, конвейер управления цветом ICC, движок OpenType-шейпинга, программный растеризатор, движок вёрстки Office и электронных книг, кодек штрихкодов, среда OCR и криптографический модуль подписи находятся внутри единого `#![forbid(unsafe_code)]` рабочего пространства на чистом Rust. Движок не имеет зависимостей на C/C++ и предоставляет неизменяемые снимки документов `Send + Sync`. Один движок лежит в основе мультикомандной CLI из 43 подкоманд, нативного GPU-просмотрщика, браузерного WebViewer, изолированного MCP-сервера, модульных Rust-крейтов (`rupdf` и `ruoffice`) и шести нативных языковых привязок.
 
-> **Статус бета-версии (`v0.1.0-beta.1`):** Рендерер, восстановление повреждённых файлов, движок вымарывания (redaction) и модуль проверки подписей RuPDF прошли независимое тестирование в сравнении с MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf и pyHanko. Публичные API и проверки соответствия PDF/A продолжают развиваться. Для юридически значимой архивной сертификации PDF/A запускайте внешний [`veraPDF`](https://verapdf.org/) совместно с RuPDF.
+> **Статус бета-версии (`v0.1.0-beta.2`):** Рендерер, восстановление повреждённых файлов, движок вымарывания (redaction) и модуль проверки подписей RuPDF прошли независимый аудит 28–29 декабря 2026 г. в сравнении с MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf и pyHanko. Публичные API и проверки соответствия PDF/A продолжают развиваться, а пакеты на crates.io, PyPI (`pyrupdf`), npm и NuGet ещё не опубликованы. Для юридически значимой архивной сертификации PDF/A запускайте внешний [`veraPDF`](https://verapdf.org/) совместно с RuPDF.
 
 ---
 
@@ -50,8 +50,8 @@ RuPDF объединяет документы с фиксированной вё
 
 <table>
 <tr>
-<td width="33%" valign="top"><h3>⚡ Безопасная скорость уровня C/C++</h3><p><b>0.21%</b> доля изолированных визуальных отклонений на 572 ранее не встречавшихся PDF, наравне с PDFium и hayro, и <b>0 сбоев</b> на 3 000 повреждённых файлов. Занимает <b>#1</b> на 1 200 книжных страницах (<code>21.2 s</code>, без времени запуска) и работает <b>в 2.55&times; быстрее</b> MuPDF CLI в 8 потоков.</p></td>
-<td width="33%" valign="top"><h3>🔐 Безопасность и настоящее вымарывание</h3><p>Глобальная политика <code>#![forbid(unsafe_code)]</code> и отсутствие C/C++-движков, жёсткие лимиты <code>Limits</code>/<code>--timeout</code>, очистка <b>36/39</b> мест скрытия данных при вымарывании (включая <code>--scrub-attachments</code>) и выявление <b>16/16</b> атак с подделкой подписей.</p></td>
+<td width="33%" valign="top"><h3>⚡ Безопасная скорость уровня C/C++</h3><p><b>0.21%</b> доля изолированных визуальных отклонений на 572 PDF, наравне с PDFium и hayro, при <b>0 сбоев</b> на 5 000 повреждённых файлов. Наравне с MuPDF и PDFium на 1 200 книжных страницах (<code>27.7 s</code>, чистая работа) и <b>в ~2.5&times; быстрее</b> MuPDF CLI в 8 потоков.</p></td>
+<td width="33%" valign="top"><h3>🔐 Безопасность и настоящее вымарывание</h3><p>Глобальная политика <code>#![forbid(unsafe_code)]</code> и отсутствие C/C++-движков, лимиты времени интерпретации <code>Limits</code>/<code>--timeout</code>, очистка <b>36/39</b> мест по умолчанию (плюс очистка <code>/AF</code> и проверка после сохранения в <code>beta.2</code>) и выявление <b>16/16</b> атак с подделкой подписей.</p></td>
 <td width="33%" valign="top"><h3>🖥️ Один движок повсюду</h3><p>Из <b>29+</b> входных в <b>35+</b> выходных форматов (PDF, Office, EPS, электронные книги, OCR, 21 штрихкод), модульный <code>rupdf</code> и компактный <code>ruoffice</code>, CLI с 43 подкомандами, настольный GPU-просмотрщик, браузерный WebViewer, MCP-сервер и 6 нативных SDK.</p></td>
 </tr>
 </table>
@@ -65,7 +65,7 @@ RuPDF объединяет документы с фиксированной вё
 | ✍️ **Редактирование, подписи и вымарывание** | Неизменяемые снимки `Edit`/`History`, AcroForms и XFDF/FDF/`multifill`, удаляемые штампы и сквозная нумерация Бейтса (Bates), подписи PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`) и Ed25519, электронные счета Factur-X/ZUGFeRD и настоящее удаление данных из потоков контента с `--scrub-attachments`. |
 | 🔍 **Текст, таблицы и RAG** | Извлечение в порядке чтения и порядке потока контента (`--order stream`), 5-стратегическое распознавание таблиц с оценкой качества, чанкинг для RAG с контекстом заголовков (`rupdf chunks`, а также `tsv`, `hocr`, `alto`, `exact-html`), триграммный и OCR-устойчивый нечёткий поиск, а также извлечение MathML/графиков/пар «ключ–значение» через `rupdf intel`. |
 | 🏷️ **OCR и 21 формат штрихкодов** | Офлайн-выборочный нейросетевой OCR на чистом Rust (`ocrs`/`rten` и Safetensors) с созданием текстовых слоёв `ocr.pdf`, а также кодирование/декодирование всех 21 1D/2D-символогий ISO/IEC и SMPTE с автоматическим выравниванием наклона и удалением шума. |
-| 🧩 **Модульные крейты и SDK** | 7 аддитивных Cargo-фич в `rupdf` + лёгкий офисный крейт `ruoffice`, мультикомандная CLI (43 подкоманды), изолированный MCP-сервер с 11 инструментами (`rupdf-mcp`), а также привязки C11, C++20, .NET 8, Python (`abi3-py39`), Java, Android 4-ABI AAR, Apple iOS/macOS XCFramework и `@rupdf/wasm`. |
+| 🧩 **Модульные крейты и SDK** | 7 аддитивных Cargo-фич в `rupdf` + лёгкий офисный крейт `ruoffice`, мультикомандная CLI (43 подкоманды), изолированный MCP-сервер с 11 инструментами (`rupdf-mcp`), а также привязки C11, C++20, .NET 8, Python (`pyrupdf` `abi3-py39`), Java, Android 4-ABI AAR, Apple iOS/macOS XCFramework и `@rupdf/wasm`. |
 
 ---
 
@@ -73,18 +73,20 @@ RuPDF объединяет документы с фиксированной вё
 
 ## 📊 Независимые бенчмарки
 
-Все замеры выполнены на **реальных ранее не встречавшихся PDF-файлах**, никогда не использовавшихся при разработке RuPDF (28 декабря 2026 г., AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, вывод 150 DPI без сжатия). **Время запуска процесса исключено**, чтобы честно сравнивать установившуюся производительность библиотек. Полная методика, доверительные интервалы, оговорки и наборы регрессионных CI-тестов приведены в разделе [Benchmarks &amp; Verification](../benchmarks/index.md).
+Независимый аудит измерил релизные бинарники 29 декабря 2026 г. (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, вывод 150 DPI без сжатия, медиана из 3 прогонов, 2 прогона для длинных книг). Ниже приведены как **чистое время работы** (без старта), так и **один запуск на файл**. Эти файлы были не видены 28 декабря, а найденные замечания легли в основу `v0.1.0-beta.2`, поэтому будущие релизы будут проверяться на отдельном свежем корпусе. См. [Benchmarks &amp; Verification](../benchmarks/index.md) для доверительных интервалов, оговорок и CI-порогов.
 
-| Бенчмарк | RuPDF `0.1.0` | MuPDF `1.28.7` | PDFium `162.0` | Другие движки |
+| Бенчмарк | RuPDF `beta` | MuPDF `1.28.7` | PDFium `162.0` | Другие движки |
 |---|---|---|---|---|
-| **Визуальная точность** (572 новых PDF из GovDocs1 + SafeDocs, 1 031 страница, доля изолированных отклонений, чем меньше, тем лучше) | **`0.21%`** (2 стр., **98.9%** совпадение с MuPDF) | `0.42%` (4 стр.) | `0.21%` (2 стр.) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.55%` (15 стр.) |
-| **Объёмные книги** (12 &times; 100 страниц = 1 200 страниц, без старта) | **`21.2 s` (#1)** | `21.5 s` | `23.8 s` | hayro `33.7 s`, Poppler `44.3 s`, Xpdf `51.1 s` |
-| **Смешанные файлы** (40 файлов &le;8 стр., без старта) | `12.4 s` (`1.11x` MuPDF, `1.09x` PDFium) | `11.6 s` | **`10.2 s`** | hayro `13.5 s`, Xpdf `19.8 s`, Poppler `21.3 s`. В 3&ndash;7&times; быстрее Ghostscript/pdf.js/PDFBox |
-| **Многопоточность** (8 потоков, 300 страниц, включая старт) | **`3.1 s`** (**в 2.55&times; быстрее** MuPDF CLI) | `7.9 s` | Однопоточный | RuPDF в 1 поток `9.3 s` против MuPDF в 1 поток `11.8 s` |
-| **Повреждённые PDF** (3 000 случайно испорченных файлов) | **`0` падений / `0` зависаний** (`2,585` открыто, `415` отклонено) | `0` падений (`1,748` открыто) | `0` падений (`1,746` открыто) | Poppler `1` падение, hayro `612` падений |
-| **Пик ОЗУ при DoS-рендеринге** (16 вредоносных файлов) | **`532 MB`** | — | `5.1 GB` | Типичное ОЗУ на 40 файлах: RuPDF `32 MB` против PDFBox `247 MB`, pdf.js `514 MB` |
-| **Полнота вымарывания (redaction)** (39 мест скрытия данных) | **`36 / 39`** очищено | — | — | PyMuPDF `19 / 39` по умолчанию, `25 / 39` с доп. очисткой |
-| **Подделка подписей** (16 атак с модификацией/подменой) | **`16 / 16`** выявлено | — | — | На уровне `pyHanko 0.38.2` (`16/16`) |
+| **Визуальная точность** (572 PDF из GovDocs1 + SafeDocs, 1 031 страница, доля изолированных отклонений, чем меньше, тем лучше) | **`0.21%`** (2/952 стр., **98.9%** совпадение с MuPDF) | `0.41%` (4/965 стр.) | `0.21%` (2/967 стр.) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.54%` (15/973 стр.) |
+| **Объёмные книги** (12 &times; 100 страниц = 1 200 страниц, чистая работа) | `27.7 s` (наравне) | `27.8 s` | `28.1 s` | hayro `39.8 s`, Poppler `50.3 s`, Xpdf `57.9 s` |
+| **Смешанные файлы, чистая работа** (40 файлов &le;8 стр., без старта) | `11.7 s` (`1.13x` MuPDF, `1.04x` PDFium) | `11.0 s` | **`10.7 s`** | hayro `13.3 s`, Xpdf `17.7 s`, Poppler `19.8 s` |
+| **Смешанные файлы, 1 старт/файл** (40 файлов &le;8 стр., со стартом) | `12.0 s` (`1.13x` MuPDF, `0.82x` PDFium) | **`11.2 s`** | `13.4 s` | hayro `13.4 s`, Xpdf `19.2 s`, Poppler `21.7 s` |
+| **Время запуска** (пустая страница / поиск невстроенных шрифтов) | `5 ms` / `9 ms` | `5 ms` / `13 ms` | **`3 ms`** / `94 ms` | hayro `4 ms` / **`4 ms`**, Poppler `21 ms` / `48 ms`, Xpdf `37 ms` / `38 ms` |
+| **Многопоточность** (8 потоков, 300 страниц, медиана из 3 запусков, только CLI) | **`3.7 s`** (**в ~2.5&times; быстрее** MuPDF CLI) | `9.0 s` | Однопоточный | В 1 поток `9.6 s` против MuPDF CLI `13.0 s` (вызовы библиотеки MuPDF могут распараллеливать страницы напрямую) |
+| **Повреждённые PDF** (5 000 случайно испорченных файлов) | **`0` падений / `0` зависаний** (`4,330` открыто, `670` отклонено) | `0` падений (`2,919` открыто) | `0` падений (`2,892` открыто, `1` &gt;15 s) | Poppler `1` падение (`2` &gt;15 s), hayro `986` падений. 37% из 260 файлов, открытых только в RuPDF, отрендерились пустыми с предупреждениями |
+| **Пик ОЗУ при DoS-рендеринге** (16 вредоносных файлов) | **`532 MB`** | — | `5.1 GB` | Типичное ОЗУ на 40 файлах составляет `31 MB` у RuPDF против `24 MB` у MuPDF/PDFium и `20 MB` у Xpdf |
+| **Полнота вымарывания (redaction)** (39 мест скрытия, режим по умолчанию) | **`36 / 39`** очищено *(без `--scrub-attachments`)* | — | — | PyMuPDF `19 / 39` по умолчанию, `25 / 39` дополнительно. `beta.2` исправляет очистку `/AF` и добавляет проверку после сохранения |
+| **Подделка подписей** (16 атак с модификацией/подменой) | **`16 / 16`** выявлено | — | — | На уровне `pyHanko 0.38.2` (`21/21` валидных + поддельных) |
 
 ---
 
@@ -92,29 +94,31 @@ RuPDF объединяет документы с фиксированной вё
 
 ## 📥 Скачать и установить
 
-Автоматизированные сборки GitHub Actions ([`release.yml`](../../.github/workflows/release.yml)) публикуют 74 проверенных артефакта (73 пакета + `SHA256SUMS.txt`) для **`v0.1.0-beta.1`** на странице **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1)**:
+Автоматизированные сборки GitHub Actions ([`release.yml`](../../.github/workflows/release.yml)) публикуют проверенные артефакты и `SHA256SUMS.txt` для **`v0.1.0-beta.2`** на странице **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2)** после чистых дымовых тестов в Debian 12, Node 22, JVM 17 и Python:
 
-| Платформа / Цель | Форматы пакетов (`v0.1.0-beta.1`) | Примечания |
+| Платформа / Цель | Форматы пакетов (`v0.1.0-beta.2`) | Примечания |
 |---|---|---|
-| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` и `.zip`, отдельный `RuPDF-Viewer-*.msi`/`.zip`, динамический `rupdf-c-sdk-*.zip` и статический `rupdf-c-static-*.zip` | Мультикомандный `rupdf.exe` + обёртка `rupdf-raster.cmd` + `rupdf-mcp.exe`. Включены шаблоны Winget (`packaging/winget/`) и Scoop (`packaging/scoop/`) |
+| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` и `.zip`, отдельный `RuPDF-Viewer-*.msi`/`.zip`, динамический `rupdf-c-sdk-*.zip` и статический `rupdf-c-static-*.zip` | Мультикомандный `rupdf.exe` + обёртка `rupdf-raster.cmd` + `rupdf-mcp.exe` со встроенным `VERSIONINFO` и датой релиза. Включены шаблоны Winget и Scoop |
 | **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI `.tar.gz`, `RuPDF-Viewer-*.dmg`, динамический и статический C/C++ SDK `.tar.gz` | Нативные сборки для Apple Silicon, Intel и Universal2. Шаблоны Homebrew formula и cask в `packaging/homebrew/` |
-| **Linux** (`x86_64`, `aarch64`, статический `musl`, `i686`, `armv7`) | CLI и отдельный `rupdf-viewer` в `.tar.gz`, `.deb`, `.rpm`, динамический и статический C/C++ SDK `.tar.gz` | Статические musl-бинарники не требуют системных библиотек. Шаблоны AppImage и Flatpak в `packaging/linux/` |
-| **Apple iOS и macOS SDK** | `rupdf-v0.1.0-beta.1-apple-xcframework.zip` | Пакет SwiftPM (`Package.swift`, `RuPDF.xcframework` для iOS, Simulator, macOS, `opt-level = "s"`), обёртка Swift и пример на SwiftUI |
-| **Android SDK** (API 24+) | `rupdf-v0.1.0-beta.1-android.aar` | Включает все 4 ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `opt-level = "s"`) + zero-copy `AndroidDrawDevice` + пример на Jetpack Compose |
-| **Пакеты для языков** | Python `cp39-abi3` wheels + sdist, `.NET 8` multi-RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` + чистый `-sources.jar` + JNI-бандл, `rupdf-wasm-*.tar.gz` | Готовые сборки для Linux/macOS/Windows. Проверяйте каждый файл по `SHA256SUMS.txt` |
+| **Linux** (`x86_64`, `aarch64`, статический `musl`, `i686`, `armv7`) | CLI и отдельный `rupdf-viewer` в `.tar.gz`, `.deb`, `.rpm`, динамический и статический C/C++ SDK `.tar.gz` | Настольные сборки ориентированы на `glibc 2.35+` (Debian 12/13, Ubuntu 22.04+, RHEL 9/10) наряду со статическими `musl`-сборками без зависимостей. Включены шаблоны AppImage и Flatpak |
+| **Apple iOS и macOS SDK** | `rupdf-v0.1.0-beta.2-apple-xcframework.zip` | Пакет SwiftPM (`Package.swift`, `RuPDF.xcframework` для iOS, Simulator, macOS, `opt-level = "s"`), обёртка Swift и пример на SwiftUI |
+| **Android SDK** (API 24+) | `rupdf-v0.1.0-beta.2-android.aar` | Включает все 4 ABI (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `opt-level = "s"`) + zero-copy `AndroidDrawDevice` + пример на Jetpack Compose |
+| **Пакеты для языков** | Python `pyrupdf` `cp39-abi3` wheels + чистый sdist, `.NET 8` multi-RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` (автоматически распаковывает встроенные JNI-библиотеки) + `-sources.jar`, `rupdf-wasm-*.tar.gz` | Готовые сборки для Linux/macOS/Windows. Проверяйте каждый файл по `SHA256SUMS.txt` |
 
 ### Rust (Cargo, Edition 2024, MSRV 1.93)
+
+Во время бета-цикла крейты ещё не опубликованы на crates.io, поэтому пока подключайте зафиксированный Git-тег релиза:
 
 ```toml
 [dependencies]
 # Полный движок (фичи по умолчанию: pdf, ebooks, office, ocr, barcode, js, sevenz)
-rupdf = "0.1"
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 
 # Минимальная сборка только для PDF (аддитивные фичи, отключайте ненужное):
-# rupdf = { version = "0.1", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
 
 # Компактный родственный крейт только для Office (без зависимостей JS, OCR и штрихкодов):
-# ruoffice = "0.1"
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 ```
 
 Подробности о флагах кросс-компиляции, сборке под Android с `cargo-ndk` и шаблонах пакетных менеджеров в `packaging/` см. в полном [Руководстве по установке](../getting-started/installation.md).
@@ -134,12 +138,12 @@ rupdf = "0.1"
 ### 🔄 Универсальная конвертация, Office и EPS
 
 - **Из 29+ входных форматов в 35+ выходных.** Открывайте форматы с фиксированной и перекомпонуемой вёрсткой, архивы, изображения и офисные документы через единый `Document` API. Сохраняйте в PDF, EPS, SVG, PNG, JPEG, JP2, многостраничный TIFF, PSD, PWG/URF/PCL/PCLm/PostScript, Markdown, HTML/XHTML, CSV, DOCX/ODT, XLSX/ODS, PPTX или EPUB, либо выбирайте готовые профили через `rupdf convert --preset <archive|print|web|rag|editable>`.
-- **Нативное чтение и запись EPS.** `DocumentFormat::Eps` декодирует ASCII-заголовки `%!PS-Adobe-` EPSF и бинарные заголовки DOS EPS с помощью ограниченного парсера графического подмножества PostScript на чистом Rust, а `OutputFormat::Eps` формирует чистый `%!PS-Adobe-3.0 EPSF-3.0` с точными `%%BoundingBox` и `%%HiResBoundingBox`.
+- **Ограниченное чтение и запись EPS.** `DocumentFormat::Eps` декодирует ASCII-заголовки `%!PS-Adobe-` EPSF и бинарные DOS EPS в ограниченном подмножестве PostScript (`copy` и лимитированный поток управления с именем неподдерживаемого оператора). `OutputFormat::Eps` формирует чистый `%!PS-Adobe-3.0 EPSF-3.0` с точными `%%BoundingBox` и `%%HiResBoundingBox`.
 - **Лёгкий крейт `ruoffice`, HTML `Story` и шаблоны Mustache.** Подключайте `ruoffice`, если нужны только DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX или устаревший Office без зависимостей JS, OCR и штрихкодов. Создавайте многостраничные PDF из HTML5/CSS/Taffy через `Story` либо заполняйте HTML- и Word-шаблоны `.docx` в формате Mustache командой `rupdf template`.
 
 ### 🔍 Извлечение текста, OCR и штрихкоды
 
-- **Структурированный текст с управляемым порядком.** Извлекайте семантический текст, стили и точные четырёхугольники символов в режимах `ReadingOrder::Automatic`, `Layout`, `Tags` или в исходном порядке потока контента (`--order <auto|stream|layout|visual|tags>`). Отточия (ряды точек) и номера страниц сохраняются по умолчанию, пока удаление колонтитулов не запрошено явно.
+- **Структурированный текст с управляемым порядком.** Извлекайте семантический текст, стили и точные четырёхугольники символов в режимах `ReadingOrder::Automatic`, `Layout`, `Tags` или в исходном порядке потока контента (`--order <auto|stream|layout|visual|tags>`). Версия `0.1.0-beta.2` добавляет сохранение глифов «пробел + точка», трекинг разрядки букв, объединение фрагментов на общей базовой линии и постраничный выбор порядка обычного текста.
 - **Таблицы, чанки для RAG и интеллектуальный анализ документов.** Запускайте 5-стратегическое извлечение таблиц (`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`) и RAG-чанкинг с контекстом заголовков (`rupdf chunks`, а также `tsv`, `hocr`, `alto`, `exact-html`). Дополнительно доступны постоянный триграммный и OCR-нечёткий поиск (`rupdf grep`), а также извлечение структуры, таблиц из диаграмм, пар «ключ–значение» и MathML (`rupdf intel`).
 - **Офлайн-OCR на чистом Rust и 21 формат штрихкодов.** Превращайте отсканированные страницы или растровые области в PDF с текстовым слоем `ocr.pdf` при помощи локальных весов `.rten` (`ocrs`/`rten`) или Safetensors без скрытых загрузок из сети. Кодируйте и декодируйте все 21 1D/2D-символогию ISO/IEC и SMPTE с автоматической коррекцией наклона (deskew) и подавлением точечного шума (despeckle).
 
@@ -156,9 +160,9 @@ rupdf = "0.1"
 Любой недоверенный документ рассматривается как враждебный ввод на каждом уровне рабочего пространства.
 
 - **Безопасность на этапе компиляции и отказ от C/C++-движков.** Все 20 крейтов рабочего пространства требуют `#![forbid(unsafe_code)]` и `#![forbid(unsafe_op_in_unsafe_fn)]`, а `cargo deny` запрещает `cc`, `cmake` и `bindgen` для ядра, CLI, MCP-сервера и WebAssembly.
-- **Жёсткие лимиты ресурсов, таймауты и строгие предупреждения.** `Limits` и `CancelToken` ограничивают декодируемые потоки, размеры и коэффициент сжатия изображений до выделения памяти, вложенное раскрытие Form XObject, количество символов, глубину рекурсии и выполнение JS. В CLI добавлены глобальный сторожевой таймер `--timeout <secs>` и флаг `--strict-warnings`, не позволяющие пустым или повреждённым страницам и неподдерживаемым кодекам (например, AVIF) завершаться без ошибки.
-- **Настоящее вымарывание и безопасное шифрование по умолчанию.** `rupdf redact` переписывает потоки контента, очищает пиксели растров и нормализует прямые и типографские кавычки и тире. Команда предупреждает о `uninspected_attachments`, поддерживает `--scrub-attachments` и возвращает код выхода `3` при нуле совпадений или наличии непроверенных вложений. Указание `-U` или `-O` в `rupdf clean` без `-E` автоматически включает безопасный `aes-256` (`aes-256-gcm` задокументирован как экспериментальное расширение ISO/TS 32003 с ограниченной поддержкой сторонних просмотрщиков).
-- **Непрерывный фаззинг и нагрузочное тестирование.** 13 целей libFuzzer в `fuzz/fuzz_targets/`, CI-проверка fuzz-smoke на 2 500 итераций, soak-тест на 1 000 документов и `0` падений на 3 000 случайно повреждённых PDF. Подробнее см. в документе [Модель безопасности и надёжности](../reference/security-and-safety.md).
+- **Жёсткие лимиты ресурсов, таймауты и строгие предупреждения.** `Limits` и `CancelToken` ограничивают потоки, размеры и сжатие изображений до аллокации, раскрытия Form XObject, события, число символов, рекурсию и JS. В CLI добавлены глобальный сторожевой таймер `--timeout <secs>` и флаг `--strict-warnings`, не позволяющие пустым или повреждённым страницам, пустым файлам `.xlsx`, просроченным сертификатам подписи и неподдерживаемым кодекам (например, AVIF) проходить незамеченными.
+- **Настоящее вымарывание и безопасное шифрование по умолчанию.** `rupdf redact` переписывает потоки контента, очищает пиксели растров и нормализует прямые и типографские кавычки и тире. Команда предупреждает о `uninspected_attachments` (включая файлы `/AF` на уровне документа и страниц) и удаляет ссылки на вложения вместе с потоками `/EF` при флаге `--scrub-attachments`. Обязательное повторное сканирование после сохранения удаляет выходной файл и завершает процесс с кодом `3`, если хотя бы один удаляемый термин уцелел. Указание `-U` или `-O` в `rupdf clean` без `-E` автоматически включает безопасный `aes-256` (`aes-256-gcm` задокументирован как экспериментальное расширение ISO/TS 32003 с ограниченной поддержкой сторонних просмотрщиков).
+- **Непрерывный фаззинг, нагрузочное тестирование и сообщения об уязвимостях.** Тринадцать целей libFuzzer в `fuzz/fuzz_targets/`, CI-проверка fuzz-smoke на 2 500 итераций, soak-тест на 1 000 документов и `0` падений на 5 000 случайно повреждённых PDF защищают безопасность парсеров. Подробнее см. в документе [Модель безопасности и надёжности](../reference/security-and-safety.md) или сообщайте об уязвимостях приватно через [`SECURITY.md`](../../SECURITY.md).
 
 <details>
 <summary><b>20 крейтов рабочего пространства в деталях</b></summary>
@@ -244,12 +248,14 @@ let doc = OfficeDocument::open_with("proposal.docx", &open_opts)?;
 std::fs::write("proposal.pdf", doc.to_pdf()?)?;
 ```
 
-### Python
+### Python (`pyrupdf`)
+
+Официальный Python-пакет RuPDF называется **`pyrupdf`** (не `rupdf`, поскольку это имя на PyPI принадлежит другому проекту). Установите готовый wheel из GitHub Releases (или выполните `pip install pyrupdf`, когда откроется публикация на PyPI):
 
 ```python
-import rupdf
+import pyrupdf
 
-with rupdf.open("report.pdf") as doc:
+with pyrupdf.open("report.pdf") as doc:
     page = doc[0]
     page.render(dpi=150.0).save("page-1.png")
     print(page.get_text("markdown"))
@@ -274,7 +280,7 @@ const pngBytes = pix.asPNG();
 
 | Экосистема | Путь и пакет | Быстрая сборка / установка | Руководство |
 |---|---|---|---|
-| **Python 3.9+** | `bindings/python` (`rupdf`, освобождающий GIL `abi3-py39`) | `pip install rupdf-*.whl` или `cd bindings/python && maturin develop --release` | [Справочник Python](../reference/python.md) |
+| **Python 3.9+** | `bindings/python` (`pyrupdf`, освобождающий GIL `abi3-py39`) | `pip install pyrupdf-*.whl` или `cd bindings/python && maturin develop --release` | [Справочник Python](../reference/python.md) |
 | **WASM / TypeScript** | `bindings/wasm` (`@rupdf/wasm`, Web Worker `RenderPool`) | `cd bindings/wasm && npm install && npm run build:wasm && npm run build:ts` | [Справочник WASM и TS](../reference/wasm-typescript.md) |
 | **Браузерный WebViewer** | `apps/webviewer/` (стартовый просмотрщик без фреймворков) | `cd apps/webviewer && npm install && npm start` | [Справочник WASM и TS](../reference/wasm-typescript.md) |
 | **Apple iOS и macOS** | `bindings/ios` (`RuPDF.xcframework`, SwiftPM + пример SwiftUI) | Подключите распакованный `rupdf-*-apple-xcframework` как зависимость Swift Package | [Java, Android и iOS](../reference/java-android.md) |
@@ -305,25 +311,25 @@ const pngBytes = pix.asPNG();
 <details>
 <summary><b>Как RuPDF выглядит в сравнении с MuPDF, PDFium и Poppler?</b></summary>
 <br>
-На 572 ранее не встречавшихся веб-PDF из GovDocs1 и SafeDocs (1 031 страница) RuPDF показал долю изолированных визуальных отклонений <code>0.21%</code> и <code>98.9%</code> совпадения с MuPDF. Этот результат равен PDFium и hayro и превосходит MuPDF 1.28.7 (<code>0.42%</code>) и Poppler (<code>1.55%</code>). Без учёта времени запуска процесса RuPDF занял 1-е место на 12 книгах по 100 страниц (<code>21.2 s</code> против MuPDF <code>21.5 s</code> и PDFium <code>23.8 s</code>). На 40 смешанных файлах он уложился в <code>12.4 s</code>, оставшись в пределах ~10% от MuPDF и PDFium. В 8 потоков он оказался в 2.55&times; быстрее MuPDF CLI (<code>3.1 s</code> против <code>7.9 s</code>) и не дал ни одного падения (<code>0</code>) на 3 000 повреждённых PDF. Полные данные и оговорки см. в <a href="../benchmarks/index.md">Benchmarks &amp; Verification</a>.
+На 572 веб-PDF из GovDocs1 и SafeDocs (1 031 страница) RuPDF показал долю изолированных визуальных отклонений <code>0.21%</code> и <code>98.9%</code> совпадения с MuPDF. Этот результат равен PDFium и hayro, опережая MuPDF 1.28.7 (<code>0.41%</code>) и Poppler (<code>1.54%</code>). На 12 книгах по 100 страниц (чистая работа) RuPDF шёл вровень с MuPDF и PDFium (<code>27.7 s</code> против <code>27.8 s</code> и <code>28.1 s</code>). На 40 смешанных файлах MuPDF и PDFium немного впереди по чистой работе (<code>11.0 s</code> и <code>10.7 s</code> против <code>11.7 s</code> у RuPDF), тогда как по времени на файл RuPDF опережает PDFium (<code>12.0 s</code> против <code>13.4 s</code>). В 8 потоков RuPDF работал в ~2.5&times; быстрее MuPDF CLI (<code>3.7 s</code> против <code>9.0 s</code>, только CLI) и не дал ни одного падения (<code>0</code>) на 5 000 повреждённых PDF. Полные данные и оговорки см. в <a href="../benchmarks/index.md">Benchmarks &amp; Verification</a>.
 </details>
 
 <details>
 <summary><b>Достаточно ли PDF/A-валидатора RuPDF для юридически значимой архивной сертификации?</b></summary>
 <br>
-Самого по себе на данный момент недостаточно. Валидатор RuPDF проверяет структурный синтаксис и основные правила ISO 19005/14289, включая схемы и свойства XMP, <code>pdfaid</code>, <code>Interpolate</code>, ключи аннотаций <code>/F</code> и <code>/AP</code>, <code>/CIDSet</code>, передаточные функции, прозрачность и перекодирование LZW в Flate. При отсутствии ошибок он сообщает <i>"no issues detected by RuPDF's built-in checks"</i>. Для юридически обязывающей архивной сертификации запускайте внешний <a href="https://verapdf.org/"><code>veraPDF</code></a> вместе с RuPDF.
+Самого по себе на данный момент недостаточно. RuPDF проверяет структурный синтаксис и правила PDF/A (<code>1b</code>, <code>1a</code>, <code>2b</code>, <code>2u</code>, <code>2a</code>, <code>3b</code>, <code>4</code>, <code>4e</code>, <code>4f</code>) и PDF/UA, включая типы значений свойств XMP и виды RDF-контейнеров. CI непрерывно отслеживает точность на всём публичном корпусе <code>veraPDF</code>. При отсутствии ошибок валидатор сообщает <i>"no issues detected by RuPDF's built-in checks"</i>. Для юридически обязывающей архивной сертификации запускайте внешний <a href="https://verapdf.org/"><code>veraPDF</code></a> вместе с RuPDF.
 </details>
 
 <details>
 <summary><b>Как RuPDF защищает серверы от вредоносных PDF и неполного вымарывания?</b></summary>
 <br>
-Все 20 крейтов рабочего пространства запрещают <code>unsafe</code>-код и применяют <code>Limits</code> вместе с кооперативными бюджетами <code>CancelToken</code>. Они ограничивают число пикселей и степень сжатия изображений до выделения памяти, вложенные Form XObject и число символов на страницу наряду с CLI-флагами <code>--timeout &lt;secs&gt;</code> и <code>--strict-warnings</code>. На 16 вредоносных DoS-файлах пиковое потребление памяти RuPDF при отрисовке составило <code>532 MB</code> против <code>5.1 GB</code> у PDFium. Для задач приватности <code>rupdf redact</code> очищает <code>36/39</code> мест скрытия данных, поддерживает <code>--scrub-attachments</code> и нормализует типографские кавычки и тире. Кроме того, команда завершается с кодом <code>3</code>, если совпадений не найдено или остались непроверенные вложения.
+Все 20 крейтов рабочего пространства запрещают <code>unsafe</code>-код и применяют <code>Limits</code> вместе с кооперативными бюджетами <code>CancelToken</code>. Они ограничивают число пикселей и степень сжатия изображений до выделения памяти, раскрытие Form XObject при интерпретации, события отрисовки и число символов на страницу наряду с CLI-флагами <code>--timeout &lt;secs&gt;</code> и <code>--strict-warnings</code>. На 16 вредоносных DoS-файлах пиковое потребление памяти RuPDF при отрисовке составило <code>532 MB</code> против <code>5.1 GB</code> у PDFium. Для задач приватности <code>rupdf redact</code> очистил <code>36/39</code> мест скрытия данных в режиме по умолчанию, удаляет вложения <code>/AF</code> и <code>/EF</code> с <code>--scrub-attachments</code> и выполняет обязательную проверку файла после сохранения. Если уцелел удаляемый термин, не найдено совпадений или остались непроверенные вложения, команда завершается с кодом <code>3</code>.
 </details>
 
 <details>
 <summary><b>Для каких платформ и языковых привязок доступны готовые бинарники?</b></summary>
 <br>
-Каждый релиз на GitHub включает готовые архивы и установщики CLI, MCP и Viewer для Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) и Linux (<code>x86_64</code>, <code>aarch64</code>, статический <code>musl</code>, <code>i686</code>, <code>armv7</code>). Релизы также поставляют динамические и статические C/C++ SDK, Python-колеса <code>cp39-abi3</code>, Android AAR для 4 ABI и пакет Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package. Завершают матрицу мульти-RID NuGet-пакет для .NET 8, Java JAR с мультиплатформенными нативными JNI-библиотеками и архив <code>@rupdf/wasm</code> для web/bundler/Node.
+Каждый релиз на GitHub включает готовые архивы и установщики CLI, MCP и Viewer для Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) и Linux (<code>glibc 2.35+</code> для <code>x86_64</code>/<code>aarch64</code>/<code>i686</code>/<code>armv7</code> плюс статический <code>musl</code>). Релизы также поставляют динамические и статические C/C++ SDK, Python-колеса <code>pyrupdf</code> <code>cp39-abi3</code>, Android AAR для 4 ABI и пакет Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package. Завершают матрицу мульти-RID NuGet-пакет для .NET 8, Java JAR с автоматическим извлечением встроенных нативных JNI-библиотек и архив <code>@rupdf/wasm</code> для web/bundler/Node.
 </details>
 
 <details>
@@ -365,7 +371,7 @@ cargo doc --workspace --no-deps
 RuPDF/
 ├── .cargo/                     # Конфигурация Cargo и алиасы
 ├── .github/
-│   └── workflows/              # Пайплайны CI, wild-corpus (1 017 PDF), фаззинга и релиза из 27 задач
+│   └── workflows/              # Пайплайны CI, документации GitHub Pages, wild-corpus (1 017 PDF), фаззинга и релиза
 ├── apps/
 │   └── webviewer/              # Интерактивный браузерный WebViewer без фреймворков (@rupdf/wasm + RenderPool)
 ├── assets/                     # SVG-логотип Folded-Forge R и фирменный стиль
@@ -374,7 +380,7 @@ RuPDF/
 │   ├── csharp/                 # Привязка .NET 8 C# с поддержкой NativeAOT (`RuPDF.csproj`)
 │   ├── ios/                    # Пакет SwiftPM (`Package.swift`), обёртка Swift и пример SwiftUI
 │   ├── java/                   # JNI-привязка JVM 17+, 4-ABI Android AAR и пример Jetpack Compose
-│   ├── python/                 # Pure-Rust `abi3-py39` PyO3 wheel (`rupdf`)
+│   ├── python/                 # Pure-Rust `abi3-py39` PyO3 wheel (`pyrupdf`)
 │   └── wasm/                   # WebAssembly + TypeScript SDK (`@rupdf/wasm`) и Web Worker `RenderPool`
 ├── crates/                     # 20 `#![forbid(unsafe_code)]` крейтов на чистом Rust
 │   ├── barcode/                # 21 кодек 1D/2D-штрихкодов на чистом Rust + deskew/despeckle
@@ -399,18 +405,19 @@ RuPDF/
 │   └── xtask/                  # Верификация рабочего пространства и автоматизация внешних корпусов
 ├── docs/
 │   ├── images/                 # Адаптивные тёмные/светлые SVG-баннеры Folded-Forge для главной страницы
-│   └── ...                     # 25-страничный портал Read the Docs / Material for MkDocs и локализованные README
+│   └── ...                     # 25-страничный портал GitHub Pages / Material for MkDocs и локализованные README
 ├── fuzz/                       # 13 изолированных целей libFuzzer
 ├── packaging/                  # Windows WiX MSI, macOS Info.plist, Linux RPM/AppImage/Flatpak, Homebrew, Winget, Scoop
 ├── parity/                     # Зафиксированный SHA-256 манифест внешнего корпуса паритета и фикстуры
 ├── tools/                      # Вспомогательные скрипты для дифференциальных оракулов
-├── .readthedocs.yaml           # Конфигурация Read the Docs v2
+├── .readthedocs.yaml           # Опциональная конфигурация зеркала Read the Docs v2
 ├── Cargo.toml                  # Манифест рабочего пространства из 20 крейтов и линты forbid(unsafe_code)
 ├── CONTRIBUTING.md             # Правила независимой реализации и чек-лист для PR
 ├── LICENSE                     # GNU Affero General Public License v3.0 или более поздняя
+├── SECURITY.md                 # Политика сообщений об уязвимостях и поддерживаемые версии
 ├── THIRD_PARTY_NOTICES.md      # Полные сведения о зависимостях, шрифтах, CMap и списках глифов
 ├── deny.toml                   # Политика отсутствия C/C++-сборок и белый список лицензий SPDX
-├── mkdocs.yml                  # Конфигурация Material for MkDocs (https://rupdf.readthedocs.io/)
+├── mkdocs.yml                  # Конфигурация Material for MkDocs (https://abelokoj.github.io/RuPDF/)
 └── rust-toolchain.toml         # Зафиксированный стабильный тулчейн Rust + компоненты rustfmt/clippy
 ```
 
@@ -422,7 +429,7 @@ RuPDF/
 
 ## 📜 Благодарности и лицензия
 
-RuPDF является независимой реализацией. Участники изучают открытые спецификации и существующие движки, не копируя чужой код. Полные правила участия приведены в [`CONTRIBUTING.md`](../../CONTRIBUTING.md), а исчерпывающие сведения о сторонних крейтах, шрифтах, CMap и списках глифов находятся в [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md). Полный портал пользовательской и API-документации размещён по адресу **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)** (исходные файлы в [`docs/index.md`](../index.md)).
+RuPDF является независимой реализацией. Участники изучают открытые спецификации и существующие движки, не копируя чужой код. Полные правила участия приведены в [`CONTRIBUTING.md`](../../CONTRIBUTING.md), политика сообщений об уязвимостях находится в [`SECURITY.md`](../../SECURITY.md), а сведения о сторонних крейтах, шрифтах, CMap и списках глифов находятся в [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md). Полный портал пользовательской и API-документации размещён по адресу **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)** (исходные файлы в [`docs/index.md`](../index.md)).
 
 - **[HarfRust](https://github.com/harfbuzz/harfrust)**, **[read-fonts &amp; skrifa](https://github.com/googlefonts/fontations)** и **[fontique](https://github.com/linebender/parley)** обеспечивают OpenType-шейпинг, декодирование контуров и обнаружение системных шрифтов на чистом Rust.
 - **[html5ever](https://github.com/servo/html5ever)**, **[Taffy](https://github.com/DioxusLabs/taffy)** и **[comrak](https://github.com/kivikakk/comrak)** отвечают за вёрстку HTML5, CSS Flexbox/Grid и CommonMark.

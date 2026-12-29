@@ -638,9 +638,10 @@ export interface OcrResult {
 
 /** Shape of the compiled `wasm-bindgen` JS glue module (`../pkg/rupdf_wasm.js`). */
 export interface WasmBindingsModule {
-  default?: (input?: unknown) => Promise<{ memory: WebAssembly.Memory }>;
+  default?: ((input?: unknown) => Promise<{ memory: WebAssembly.Memory }>) | WasmBindingsModule;
   memory?: WebAssembly.Memory;
   version(): string;
+  releaseDate?(): string;
   Cookie: new () => RawCookie;
   Archive: {
     new (): RawArchive;

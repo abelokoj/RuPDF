@@ -15,7 +15,7 @@ use super::annotation::AppearanceBuilder;
 use super::diff::{self, PageChange};
 use super::error::page_error;
 use super::info::{self, Presentation};
-use super::interpret::{Frame, Interpreter, Stop};
+use super::interpret::{Frame, InterpretBudgets, Interpreter, Stop};
 use super::layers::{LayerAudience, LayerState, Layers};
 use super::read;
 use super::state::GraphicsState;
@@ -265,15 +265,20 @@ impl PdfDocument {
             page_content(file, &page).map_err(page_error)?
         };
         let layers = self.layers.for_usage(file, options.usage);
-        let defaults = self.loader.page_color_spaces(page.dict(), &resources);
+        let loader = self
+            .loader
+            .with_skip_system_fonts(options.skip_system_fonts);
+        let budgets = InterpretBudgets::from_options(options);
+        let defaults = loader.page_color_spaces(page.dict(), &resources);
 
         if options.parts != PageParts::Annotations && page_has_transparency_group(file, &page) {
             let mut interpreter = Interpreter::new(
-                &self.loader,
+                &loader,
                 &self.programs,
                 layers,
                 &options.cancel,
                 bounds,
+                budgets,
             );
             if defaults != DefaultColorSpaces::default() {
                 interpreter.set_defaults(defaults);
@@ -282,13 +287,17 @@ impl PdfDocument {
             let mut frame = Frame::new(GraphicsState::new(to_page), Arc::clone(&resources));
             frame.struct_parents = file.get(page.dict(), "StructParents").as_int();
             interpreter.run_page(&content, frame);
-            blend_page(&mut interpreter, start, &page, &resources, bounds);
-            if options.parts != PageParts::Contents {
+            if interpreter.stopped.is_none() {
+                blend_page(&mut interpreter, start, &page, &resources, bounds);
+            }
+            if options.parts != PageParts::Contents && interpreter.stopped.is_none() {
                 let builder = self.appearances.as_deref();
                 interpreter.draw_annotations(&page, to_page, &resources, options.usage, builder);
             }
-            if interpreter.stopped == Some(Stop::Cancelled) {
-                return Err(PageError::Cancelled);
+            match interpreter.stopped {
+                Some(Stop::Cancelled) => return Err(PageError::Cancelled),
+                Some(Stop::BudgetExceeded(what)) => return Err(PageError::LimitExceeded(what)),
+                _ => {}
             }
             for event in interpreter.into_events() {
                 options.cancel.check()?;
@@ -302,11 +311,12 @@ impl PdfDocument {
         }
 
         let mut interpreter = Interpreter::new_direct(
-            &self.loader,
+            &loader,
             &self.programs,
             layers,
             &options.cancel,
             bounds,
+            budgets,
             device,
         );
         if defaults != DefaultColorSpaces::default() {
@@ -321,8 +331,10 @@ impl PdfDocument {
             let builder = self.appearances.as_deref();
             interpreter.draw_annotations(&page, to_page, &resources, options.usage, builder);
         }
-        if interpreter.stopped == Some(Stop::Cancelled) {
-            return Err(PageError::Cancelled);
+        match interpreter.stopped {
+            Some(Stop::Cancelled) => return Err(PageError::Cancelled),
+            Some(Stop::BudgetExceeded(what)) => return Err(PageError::LimitExceeded(what)),
+            _ => {}
         }
         if let Some(err) = interpreter.take_device_error() {
             return Err(PageError::Document(Box::new(err)));
@@ -345,14 +357,19 @@ impl PdfDocument {
         };
 
         let layers = self.layers.for_usage(file, options.usage);
+        let loader = self
+            .loader
+            .with_skip_system_fonts(options.skip_system_fonts);
+        let budgets = InterpretBudgets::from_options(options);
         let mut interpreter = Interpreter::new(
-            &self.loader,
+            &loader,
             &self.programs,
             layers,
             &options.cancel,
             bounds,
+            budgets,
         );
-        let defaults = self.loader.page_color_spaces(page.dict(), &resources);
+        let defaults = loader.page_color_spaces(page.dict(), &resources);
         if defaults != DefaultColorSpaces::default() {
             interpreter.set_defaults(defaults);
         }
@@ -361,14 +378,18 @@ impl PdfDocument {
             let mut frame = Frame::new(GraphicsState::new(to_page), Arc::clone(&resources));
             frame.struct_parents = file.get(page.dict(), "StructParents").as_int();
             interpreter.run_page(&content, frame);
-            blend_page(&mut interpreter, start, &page, &resources, bounds);
+            if interpreter.stopped.is_none() {
+                blend_page(&mut interpreter, start, &page, &resources, bounds);
+            }
         }
-        if options.parts != PageParts::Contents {
+        if options.parts != PageParts::Contents && interpreter.stopped.is_none() {
             let builder = self.appearances.as_deref();
             interpreter.draw_annotations(&page, to_page, &resources, options.usage, builder);
         }
-        if interpreter.stopped == Some(Stop::Cancelled) {
-            return Err(PageError::Cancelled);
+        match interpreter.stopped {
+            Some(Stop::Cancelled) => return Err(PageError::Cancelled),
+            Some(Stop::BudgetExceeded(what)) => return Err(PageError::LimitExceeded(what)),
+            _ => {}
         }
         let events = interpreter.into_events();
         let mut list = DisplayList::builder_with_capacity(bounds, events.len());
@@ -700,3 +721,174 @@ const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}
     assert_shared::<PdfDocument>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::syntax::{Edit, Stream};
+
+    struct CountingDevice(usize);
+
+    impl Device for CountingDevice {
+        fn event(&mut self, _event: &Event) -> Result<(), DeviceError> {
+            self.0 += 1;
+            Ok(())
+        }
+    }
+
+    fn build_exponential_nested_form_bomb(levels: usize) -> PdfDocument {
+        let mut edit = Edit::new(&File::empty());
+        let mut font = Dict::new();
+        font.set("Type", Object::name("Font"));
+        font.set("Subtype", Object::name("Type1"));
+        font.set("BaseFont", Object::name("Helvetica"));
+        font.set("Encoding", Object::name("WinAnsiEncoding"));
+        let font_ref = edit.add(font);
+
+        // Leaf form draws one text glyph.
+        let mut leaf_res = Dict::new();
+        let mut leaf_fonts = Dict::new();
+        leaf_fonts.set("F1", font_ref);
+        leaf_res.set("Font", leaf_fonts);
+        let mut leaf_dict = Dict::new();
+        leaf_dict.set("Type", Object::name("XObject"));
+        leaf_dict.set("Subtype", Object::name("Form"));
+        leaf_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(100),
+            ],
+        );
+        leaf_dict.set("Resources", leaf_res);
+        let mut child_ref = edit.add(Stream::new(
+            leaf_dict,
+            b"BT /F1 12 Tf 0 0 Td (A) Tj ET".to_vec(),
+        ));
+
+        // Each level invokes the next level twice -> 2^levels total form expansions.
+        for _ in 0..levels {
+            let mut xobjs = Dict::new();
+            xobjs.set("X", child_ref);
+            let mut res = Dict::new();
+            res.set("XObject", xobjs);
+            let mut form_dict = Dict::new();
+            form_dict.set("Type", Object::name("XObject"));
+            form_dict.set("Subtype", Object::name("Form"));
+            form_dict.set(
+                "BBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(100),
+                    Object::Int(100),
+                ],
+            );
+            form_dict.set("Resources", res);
+            child_ref = edit.add(Stream::new(form_dict, b"/X Do /X Do".to_vec()));
+        }
+
+        let mut page_xobjs = Dict::new();
+        page_xobjs.set("X", child_ref);
+        let mut page_res = Dict::new();
+        page_res.set("XObject", page_xobjs);
+        let content_ref = edit.add(Stream::new(Dict::new(), b"/X Do".to_vec()));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", page_res);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("inserts page");
+        PdfDocument::from(edit.commit())
+    }
+
+    #[test]
+    fn exponential_nested_form_bomb_aborts_immediately_with_limit_exceeded() {
+        // 20 nested levels = 2^20 (> 1,000,000) form expansions in ~2 KB of PDF.
+        let doc = build_exponential_nested_form_bomb(20);
+        let opts = PageOptions::default();
+
+        let err = doc
+            .display_list(0, &opts)
+            .expect_err("form bomb must fail in display_list");
+        assert!(
+            matches!(err, PageError::LimitExceeded(msg) if msg.contains("form")),
+            "expected LimitExceeded for form expansions in display_list, got {err:?}"
+        );
+
+        let mut dev = CountingDevice(0);
+        let stream_err = doc
+            .interpret_into(0, &opts, &mut dev)
+            .expect_err("form bomb must fail in interpret_into");
+        assert!(
+            matches!(stream_err, PageError::LimitExceeded(msg) if msg.contains("form")),
+            "expected LimitExceeded for form expansions in interpret_into, got {stream_err:?}"
+        );
+    }
+
+    #[test]
+    fn char_and_event_budgets_abort_during_interpretation() {
+        let mut edit = Edit::new(&File::empty());
+        let mut font = Dict::new();
+        font.set("Type", Object::name("Font"));
+        font.set("Subtype", Object::name("Type1"));
+        font.set("BaseFont", Object::name("Helvetica"));
+        font.set("Encoding", Object::name("WinAnsiEncoding"));
+        let font_ref = edit.add(font);
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 10 100 Td (Hello World 1234567890) Tj ET \
+              0 0 10 10 re f 20 20 10 10 re f 40 40 10 10 re f"
+                .to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+        let doc = PdfDocument::from(edit.commit());
+
+        let mut char_opts = PageOptions::default();
+        char_opts.max_chars = Some(5);
+        assert!(matches!(
+            doc.display_list(0, &char_opts),
+            Err(PageError::LimitExceeded(msg)) if msg.contains("character")
+        ));
+
+        let mut event_opts = PageOptions::default();
+        event_opts.max_events = Some(2);
+        assert!(matches!(
+            doc.display_list(0, &event_opts),
+            Err(PageError::LimitExceeded(msg)) if msg.contains("event")
+        ));
+
+        let mut skip_opts = PageOptions::default();
+        skip_opts.skip_system_fonts = true;
+        let list = doc
+            .display_list(0, &skip_opts)
+            .expect("skip_system_fonts decodes normally");
+        assert!(!list.is_empty());
+    }
+}

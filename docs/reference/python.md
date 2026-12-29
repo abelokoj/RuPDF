@@ -1,6 +1,11 @@
-# Python Bindings (`rupdf`)
+# Python Bindings (`pyrupdf`)
 
-The native Python package (`bindings/python`, built with PyO3 `abi3-py39` and Maturin) ships complete PEP 484 type stubs (`py.typed` + `__init__.pyi`) and **releases the Python GIL** across all heavy operations (opening, rendering, text extraction, parallel search, format conversion, saving, OCR, barcode decoding, comparison, and validation) so `ThreadPoolExecutor` workloads scale linearly across CPU cores.
+The official Python distribution for RuPDF is **`pyrupdf`** (`bindings/python`, built with PyO3 `abi3-py39` and Maturin).
+
+!!! info "Why `pyrupdf` instead of `rupdf`?"
+    The package name `rupdf` on PyPI already belongs to an unrelated project. To avoid install collisions and follow the MuPDF &rarr; PyMuPDF convention, RuPDF's official Python package and module name is **`pyrupdf`** (`pip install pyrupdf`, `import pyrupdf`).
+
+`pyrupdf` ships complete PEP 484 type stubs (`py.typed` + `__init__.pyi`) and **releases the Python GIL** across all heavy operations (opening, rendering, text extraction, parallel search, format conversion, saving, OCR, barcode decoding, comparison, and validation) so `ThreadPoolExecutor` workloads scale linearly across CPU cores.
 
 ---
 
@@ -8,18 +13,19 @@ The native Python package (`bindings/python`, built with PyO3 `abi3-py39` and Ma
 
 | Function | Signature | Description |
 |---|---|---|
-| `rupdf.version()` | `() -> str` | Library version string (also `rupdf.__version__`). |
-| `rupdf.open(...)` | `(path=None, *, stream=None, filetype=None, password=None, width=None, height=None, font_size=None, user_css=None, max_memory=None, cancel=None) -> Document` | Open a document from disk (`PathLike`), bytes (`stream`), or create an empty PDF if both are omitted. |
-| `rupdf.open_bytes(...)` | `(data, hint=None, *, password=None, cancel=None) -> Document` | Open a document directly from `bytes` with optional filename/extension/MIME hint. |
-| `rupdf.compare_documents(...)` | `(left, right, mode="both", dpi=150.0) -> ComparisonReport` | Parallel text and/or visual comparison (`mode`: `"text"`, `"visual"`, `"both"`). |
-| `rupdf.validate_pdf(...)` | `(doc, pdf_a=None, pdf_ua=None) -> ValidationReport` | Structural plus optional PDF/A (`"1b"`, `"2b"`, `"2u"`, `"3b"`, `"4"`, `"4f"`) and PDF/UA (`"1"`, `"2"`) validation. |
-| `rupdf.reflow_document(...)` | `(doc, width=420.0, height=595.0, font_size=12.0, continuous=False) -> Document` | Convert a fixed-layout document into a reflowable HTML book. |
+| `pyrupdf.version()` | `() -> str` | Build version string (also `pyrupdf.__version__`, e.g. `0.1.0-beta.2`). |
+| `pyrupdf.release_date()` | `() -> str` | UTC build/release date string (`YYYY-MM-DD`, also `pyrupdf.__release_date__`). |
+| `pyrupdf.open(...)` | `(path=None, *, stream=None, filetype=None, password=None, width=None, height=None, font_size=None, user_css=None, max_memory=None, cancel=None) -> Document` | Open a document from disk (`PathLike`), bytes (`stream`), or create an empty PDF if both are omitted. |
+| `pyrupdf.open_bytes(...)` | `(data, hint=None, *, password=None, cancel=None) -> Document` | Open a document directly from `bytes` with optional filename/extension/MIME hint. |
+| `pyrupdf.compare_documents(...)` | `(left, right, mode="both", dpi=150.0) -> ComparisonReport` | Parallel text and/or visual comparison (`mode`: `"text"`, `"visual"`, `"both"`). |
+| `pyrupdf.validate_pdf(...)` | `(doc, pdf_a=None, pdf_ua=None) -> ValidationReport` | Structural plus optional PDF/A (`"1b"`, `"1a"`, `"2b"`, `"2u"`, `"2a"`, `"3b"`, `"4"`, `"4e"`, `"4f"`) and PDF/UA (`"1"`, `"2"`) validation. |
+| `pyrupdf.reflow_document(...)` | `(doc, width=420.0, height=595.0, font_size=12.0, continuous=False) -> Document` | Convert a fixed-layout document into a reflowable HTML book. |
 
 ---
 
 ## Exception Hierarchy
 
-All exceptions inherit from `rupdf.RuPdfError(Exception)`:
+All exceptions inherit from `pyrupdf.RuPdfError(Exception)`:
 
 - `PasswordRequiredError` — Encrypted PDF accessed before authentication.
 - `WrongPasswordError` — Authentication failed with an incorrect password.
@@ -27,13 +33,15 @@ All exceptions inherit from `rupdf.RuPdfError(Exception)`:
 - `LimitExceededError` — Document exceeded a configured resource limit (`max_memory`, stream size, depth).
 - `UnsupportedFormatError` — Format unrecognized or unsupported for the operation.
 
+Passing an invalid `dpi` value (`<= 0`, `NaN`, or `inf`) to `render`, `get_pixmap`, or comparison functions raises standard Python `ValueError` rather than silently falling back to `72.0`.
+
 ---
 
 ## Core Classes
 
 ### Document, Page & Pixmap
 
-- **`Document`** — Context manager (`with rupdf.open(...) as doc:`), supports `len(doc)`, indexing `doc[0]` / negative indices `doc[-1]`, slicing `doc[0:3]`, and iteration `for page in doc:`. Key members: `format`, `page_count`, `needs_password`, `is_encrypted`, `is_reflowable`, `is_pdf`, `permissions`, `metadata`, `authenticate(pw)`, `layout(...)`, `reflow(...)`, `outline()`, `get_toc()`, `page_label(i)`, `load_page(i)`, `search_all(needle, options=None, cancel=None)`, `convert_to_file(...)`, `convert_to_bytes(...)`, `save(...)`, `tobytes(...)`, `as_pdf()`, `validate_pdf(...)`, `compare(...)`, `take_warnings()`.
+- **`Document`** — Context manager (`with pyrupdf.open(...) as doc:`), supports `len(doc)`, indexing `doc[0]` / negative indices `doc[-1]`, slicing `doc[0:3]`, and iteration `for page in doc:`. Key members: `format`, `page_count`, `needs_password`, `is_encrypted`, `is_reflowable`, `is_pdf`, `permissions`, `metadata`, `authenticate(pw)`, `layout(...)`, `reflow(...)`, `outline()`, `get_toc()`, `page_label(i)`, `load_page(i)`, `search_all(needle, options=None, cancel=None)`, `convert_to_file(...)`, `convert_to_bytes(...)`, `save(...)`, `tobytes(...)`, `as_pdf()`, `validate_pdf(...)`, `compare(...)`, `take_warnings()`.
 - **`Page`** — `number`/`index`, `rect`/`bounds`, `width`, `height`, `display_list()`, `render(dpi=72.0, rotation=0.0, matrix=None, colorspace=None, alpha=False, transparent=False, clip=None, anti_aliasing=8, bits_per_sample=8, cancel=None)`, `get_pixmap(...)`, `get_textpage(preserve_whitespace=False, tables=True, cancel=None)`, `get_text(format="text", ...)`, `search_for(needle, options=None)`, `get_links()`.
 - **`Pixmap`** — `width`, `height`, `n`, `stride`, `samples` (`bytes`), `samples_mv` (zero-copy `memoryview`), `colorspace`, `resolution`, `pixel(x, y)`, `clear()`, `invert()`, `invert_luminance()`, `gamma(g)`, `tint(black, white)`, `convert(cs)`, `to_opaque()`, `crop(irect)`, `subsample(shift)`, `deskew()`, `autowarp()`, `to_png()`, `to_jpeg(quality=85)`, `tobytes(output="png", quality=85)`, `save(path, quality=85)`.
 
@@ -64,9 +72,9 @@ All exceptions inherit from `rupdf.RuPdfError(Exception)`:
 
 ```python
 from concurrent.futures import ThreadPoolExecutor
-import rupdf
+import pyrupdf
 
-with rupdf.open("large-manual.pdf") as doc:
+with pyrupdf.open("large-manual.pdf") as doc:
     def render_one(idx: int) -> tuple[int, bytes]:
         # GIL is released inside render() and to_png()
         return idx, doc[idx].render(dpi=150.0).to_png()
@@ -82,9 +90,9 @@ for idx, png in results:
 ### Extract Tables, Edit Forms, Redact & Validate
 
 ```python
-import rupdf
+import pyrupdf
 
-with rupdf.open("statement.pdf") as doc:
+with pyrupdf.open("statement.pdf") as doc:
     # Extract every detected table as CSV
     for page in doc:
         for i, table in enumerate(page.get_textpage().tables()):
@@ -92,7 +100,7 @@ with rupdf.open("statement.pdf") as doc:
 
     # Edit, redact a sensitive area, and save compressed + encrypted
     pdf = doc.as_pdf()
-    pdf.redact(0, rupdf.Rect(50, 120, 260, 145), overlay_text="[REDACTED]")
+    pdf.redact(0, pyrupdf.Rect(50, 120, 260, 145), overlay_text="[REDACTED]")
     pdf.save(
         "statement-redacted.pdf",
         garbage=4,
@@ -102,6 +110,6 @@ with rupdf.open("statement.pdf") as doc:
         owner_password="admin",
     )
 
-    report = rupdf.validate_pdf(doc, pdf_a="2b")
+    report = pyrupdf.validate_pdf(doc, pdf_a="2b")
     print("Valid PDF/A-2b:", report.is_valid, report.violations)
 ```

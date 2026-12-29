@@ -12,19 +12,19 @@
 
 C/C++ エンジン依存ゼロの純 Rust でゼロから構築された、独立実装かつ 100% メモリ安全（`#![forbid(unsafe_code)]`）なマルチフォーマット文書エンジンです。モジュール化された `rupdf` と `ruoffice` クレートを通じて、PDF・Office・電子書籍・EPS・SVG・OCR・バーコード・墨消し・電子署名・RAG に対応します。43 サブコマンドの CLI、ネイティブ GPU デスクトップビューア、ブラウザ WebViewer、サンドボックス化 MCP サーバー、および 6 言語のネイティブバインディングを同梱しています。
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.1-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.1"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.2-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.2"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
 <a href="../getting-started/supported-formats.md"><img src="https://img.shields.io/badge/Formats-29%2B_In_%2F_35%2B_Out-0F766E?style=flat-square" alt="29+ Input and 35+ Output Formats"></a>
 <a href="#build-it-yourself"><img src="https://img.shields.io/badge/Rust-1.93%2B_(2024)-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.93+ (Edition 2024)"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Docs-rupdf.readthedocs.io-DC2626?style=flat-square&logo=readthedocs&logoColor=white" alt="Read the Docs"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="ドキュメント"></a>
 <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="License AGPL-3.0-or-later"></a>
 
 <a href="#why-it-exists">開発の背景</a> · <a href="#overview">概要</a> · <a href="#independent-benchmarks">ベンチマーク</a> · <a href="#download">ダウンロード</a> · <a href="#the-tour">機能ツアー</a> · <a href="#security-and-safety">セキュリティ</a> · <a href="#cli-and-sdks">CLI &amp; SDK</a> · <a href="#faq">FAQ</a> · <a href="#build-it-yourself">ビルド</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.1-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.1 をダウンロード"></a>
-<a href="https://rupdf.readthedocs.io/"><img src="https://img.shields.io/badge/Read_Docs-rupdf.readthedocs.io-1E293B?style=for-the-badge&logo=readthedocs&logoColor=white" alt="ドキュメントを読む"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.2-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.2 をダウンロード"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="ドキュメントを読む"></a>
 
 </div>
 
@@ -38,7 +38,7 @@ C/C++ エンジン依存ゼロの純 Rust でゼロから構築された、独�
 
 **RuPDF** は白紙からの設計を選びました。すべてのパーサー、画像コーデック、ICC カラーパイプライン、OpenType シェーパー、ソフトウェアラスタライザー、Office/電子書籍レイアウトエンジン、バーコードコーデック、OCR ランタイム、暗号署名モジュールを、`#![forbid(unsafe_code)]` を強制した単一の純 Rust ワークスペースに統合しました。エンジンは C/C++ 依存ゼロで、`Send + Sync` な不変ドキュメントスナップショットを提供します。単一のエンジンで、43 サブコマンドのマルチコール CLI、ネイティブ GPU デスクトップビューア、ブラウザ WebViewer、サンドボックス化 MCP サーバー、モジュール式 Rust クレート（`rupdf`・`ruoffice`）、および 6 言語のネイティブバインディングを駆動します。
 
-> **ベータ版ステータス（`v0.1.0-beta.1`）：** RuPDF のレンダラー、破損ファイル復旧、墨消しエンジン、電子署名検証は、MuPDF・PDFium・Poppler・Xpdf・hayro・Ghostscript・pdf.js・PDFBox・PyMuPDF・qpdf・pyHanko と独立ベンチマークで比較検証済みです。公開 API と PDF/A 適合性検査は現在も成熟途上です。法的効力のある PDF/A アーカイブ認証には、外部の [`veraPDF`](https://verapdf.org/) を併用してください。
+> **ベータ版ステータス（`v0.1.0-beta.2`）：** RuPDF のレンダラー、破損ファイル復旧、墨消しエンジン、電子署名検証は、2026 年 12 月 28–29 日に MuPDF・PDFium・Poppler・Xpdf・hayro・Ghostscript・pdf.js・PDFBox・PyMuPDF・qpdf・pyHanko と独立監査で比較検証済みです。公開 API と PDF/A 適合性検査は現在も成熟途上であり、crates.io・PyPI（`pyrupdf`）・npm・NuGet への公開はまだ行っていません。法的効力のある PDF/A アーカイブ認証には、外部の [`veraPDF`](https://verapdf.org/) を併用してください。
 
 ---
 
@@ -50,8 +50,8 @@ RuPDF は、固定レイアウト文書、リフロー型電子書籍、現行�
 
 <table>
 <tr>
-<td width="33%" valign="top"><h3>⚡ C/C++ 級の安全な高速性</h3><p>未知の 572 PDF で単独視覚異常率 <b>0.21%</b>（PDFium・hayro と同率）、3,000 件の破損ファイルで <b>0 クラッシュ</b>を記録。1,200 ページの長編書籍で<b>第 1 位</b>（起動時間除外 <code>21.2 s</code>）、8 スレッドで MuPDF CLI より <b>2.55&times; 高速</b>です。</p></td>
-<td width="33%" valign="top"><h3>🔐 セキュリティと真の墨消し</h3><p>全ワークスペースで <code>#![forbid(unsafe_code)]</code> と C/C++ エンジン排除を徹底。厳格な <code>Limits</code>/<code>--timeout</code> 上限、<b>36/39</b> 箇所の秘匿情報を完全除去（<code>--scrub-attachments</code> 対応）、<b>16/16</b> 件の署名改ざん攻撃を検出。</p></td>
+<td width="33%" valign="top"><h3>⚡ C/C++ 級の安全な高速性</h3><p>572 PDF で単独視覚異常率 <b>0.21%</b>（PDFium・hayro と同率）、5,000 件の破損ファイルで <b>0 クラッシュ</b>を記録。1,200 ページの長編書籍で MuPDF・PDFium と並び（純処理 <code>27.7 s</code>）、8 スレッドで MuPDF CLI より <b>~2.5&times; 高速</b>です。</p></td>
+<td width="33%" valign="top"><h3>🔐 セキュリティと真の墨消し</h3><p>全ワークスペースで <code>#![forbid(unsafe_code)]</code> と C/C++ エンジン排除を徹底。解釈時 <code>Limits</code>/<code>--timeout</code> 上限、標準モードで <b>36/39</b> 箇所を除去（<code>beta.2</code> で <code>/AF</code> 除去と保存後スキャンを追加）、<b>16/16</b> 件の署名改ざん攻撃を検出。</p></td>
 <td width="33%" valign="top"><h3>🖥️ 1 つのエンジンをどこでも</h3><p><b>29+</b> 入力から <b>35+</b> 出力（PDF・Office・EPS・電子書籍・OCR・21 種バーコード）、モジュール式 <code>rupdf</code> &amp; 軽量 <code>ruoffice</code> クレート、43 サブコマンド CLI、GPU ビューア、WebViewer、MCP、6 種のネイティブ SDK。</p></td>
 </tr>
 </table>
@@ -65,7 +65,7 @@ RuPDF は、固定レイアウト文書、リフロー型電子書籍、現行�
 | ✍️ **編集・電子署名・墨消し** | 不変スナップショット `Edit`/`History`、AcroForm &amp; XFDF/FDF/`multifill` 一括入力、着脱可能なスタンプ &amp; Bates 番号、PAdES（`B-B`/`B-T`/`B-LT`/`B-LTA`）&amp; Ed25519 署名、Factur-X/ZUGFeRD 電子請求書、`--scrub-attachments` 対応のコンテンツストリーム完全墨消し。 |
 | 🔍 **テキスト・表抽出 &amp; RAG** | 読み順およびコンテンツストリーム順（`--order stream`）テキスト抽出、5 戦略スコアリング表検出、見出し階層付き RAG チャンク分割（`rupdf chunks`、`tsv`/`hocr`/`alto`/`exact-html` 含む）、トライグラム &amp; OCR ファジー検索、MathML/グラフ/キーバリュー抽出（`rupdf intel`）。 |
 | 🏷️ **OCR &amp; 21 種バーコード** | 純 Rust オフラインニューラル（`ocrs`/`rten` &amp; Safetensors）選択的 OCR による検索可能 `ocr.pdf` 生成、および傾斜・ノイズ耐性フォールバック付きの全 21 種 ISO/IEC・SMPTE 1D/2D バーコードエンコード/デコード。 |
-| 🧩 **モジュール式クレート &amp; SDK** | `rupdf` の 7 つの加算的 Cargo フィーチャ + 軽量 `ruoffice` クレート、43 サブコマンドのマルチコール CLI、11 ツールのサンドボックス化 MCP サーバー（`rupdf-mcp`）、さらに C11・C++20・.NET 8・Python（`abi3-py39`）・Java・Android 4-ABI AAR・Apple iOS/macOS XCFramework・`@rupdf/wasm`。 |
+| 🧩 **モジュール式クレート &amp; SDK** | `rupdf` の 7 つの加算的 Cargo フィーチャ + 軽量 `ruoffice` クレート、43 サブコマンドのマルチコール CLI、11 ツールのサンドボックス化 MCP サーバー（`rupdf-mcp`）、さらに C11・C++20・.NET 8・Python（`pyrupdf` `abi3-py39`）・Java・Android 4-ABI AAR・Apple iOS/macOS XCFramework・`@rupdf/wasm`。 |
 
 ---
 
@@ -73,18 +73,20 @@ RuPDF は、固定レイアウト文書、リフロー型電子書籍、現行�
 
 ## 📊 独立ベンチマーク
 
-すべてのベンチマークは RuPDF の開発中に一切チューニングへ使用していない**未知の実世界 PDF** で計測しました（2026 年 12 月 28 日、AMD Ryzen 7 6800H、Ubuntu 26.04/WSL、150 DPI 非圧縮出力）。定常スループットを公平に比較するため**プロセス起動時間を除外**しています。詳細な手法、信頼区間、留意点、CI 回帰スイートは[ベンチマークと検証](../benchmarks/index.md)をご覧ください。
+独立監査は 2026 年 12 月 29 日に `v0.1.0-beta.1` リリースバイナリを計測しました（AMD Ryzen 7 6800H、Ubuntu 26.04/WSL、150 DPI 非圧縮出力、3 回計測の中央値、長編書籍は 2 回計測）。下表には**純処理時間**（起動時間除外）と**ファイル毎のプロセス起動込み**の両方を掲載しています。これらのファイルは 12 月 28 日時点では未知であり、その後の監査知見が `v0.1.0-beta.2` の修正に活かされたため、今後のリリースは別途確保した新規コーパスで評価します。信頼区間、留意点、CI ゲートは[ベンチマークと検証](../benchmarks/index.md)をご覧ください。
 
-| ベンチマーク | RuPDF `0.1.0` | MuPDF `1.28.7` | PDFium `162.0` | その他のエンジン |
+| ベンチマーク | RuPDF `beta` | MuPDF `1.28.7` | PDFium `162.0` | その他のエンジン |
 |---|---|---|---|---|
-| **視覚的正確性**（未知の GovDocs1 + SafeDocs PDF 572 件・1,031 ページ、単独異常率、低いほど優秀） | **`0.21%`**（2 ページ、MuPDF 一致率 **98.9%**） | `0.42%`（4 ページ） | `0.21%`（2 ページ） | Xpdf `0.00%`、hayro `0.21%`、Poppler `1.55%`（15 ページ） |
-| **長編書籍**（12 冊 &times; 100 ページ = 1,200 ページ、起動時間除外） | **`21.2 s`（1 位）** | `21.5 s` | `23.8 s` | hayro `33.7 s`、Poppler `44.3 s`、Xpdf `51.1 s` |
-| **混在ファイル**（40 ファイル &le;8 ページ、起動時間除外） | `12.4 s`（MuPDF 比 `1.11x`、PDFium 比 `1.09x`） | `11.6 s` | **`10.2 s`** | hayro `13.5 s`、Xpdf `19.8 s`、Poppler `21.3 s`。Ghostscript/pdf.js/PDFBox より 3&ndash;7&times; 高速 |
-| **マルチスレッド**（8 スレッド、300 ページ、起動時間込み） | **`3.1 s`**（MuPDF CLI より **2.55&times; 高速**） | `7.9 s` | シングルスレッド | RuPDF 1 スレッド `9.3 s` vs MuPDF 1 スレッド `11.8 s` |
-| **破損 PDF**（ランダム破損ファイル 3,000 件） | **`0` クラッシュ / `0` ハング**（`2,585` 件読込、`415` 件安全拒否） | `0` クラッシュ（`1,748` 件読込） | `0` クラッシュ（`1,746` 件読込） | Poppler `1` クラッシュ、hayro `612` クラッシュ |
-| **敵対的 DoS 描画ピークメモリ**（16 件の敵対的ファイル） | **`532 MB`** | — | `5.1 GB` | 40 件通常時の典型メモリ：RuPDF `32 MB` vs PDFBox `247 MB`、pdf.js `514 MB` |
-| **墨消しの網羅性**（39 箇所の秘匿箇所） | **`36 / 39`** 除去 | — | — | PyMuPDF 標準 `19 / 39`、追加クリーンアップ `25 / 39` |
-| **署名改ざん検出**（16 種の偽造・改ざん攻撃） | **`16 / 16`** 検出 | — | — | `pyHanko 0.38.2` と同率（`16/16`） |
+| **視覚的正確性**（GovDocs1 + SafeDocs PDF 572 件・1,031 ページ、単独異常率、低いほど優秀） | **`0.21%`**（2/952 ページ、MuPDF 一致率 **98.9%**） | `0.41%`（4/965 ページ） | `0.21%`（2/967 ページ） | Xpdf `0.00%`、hayro `0.21%`、Poppler `1.54%`（15/973 ページ） |
+| **長編書籍**（12 冊 &times; 100 ページ = 1,200 ページ、純処理のみ） | `27.7 s`（同率） | `27.8 s` | `28.1 s` | hayro `39.8 s`、Poppler `50.3 s`、Xpdf `57.9 s` |
+| **混在ファイル（純処理）**（40 ファイル &le;8 ページ、起動時間除外） | `11.7 s`（MuPDF 比 `1.13x`、PDFium 比 `1.04x`） | `11.0 s` | **`10.7 s`** | hayro `13.3 s`、Xpdf `17.7 s`、Poppler `19.8 s` |
+| **混在ファイル（1 起動/件）**（40 ファイル &le;8 ページ、起動時間込み） | `12.0 s`（MuPDF 比 `1.13x`、PDFium 比 `0.82x`） | **`11.2 s`** | `13.4 s` | hayro `13.4 s`、Xpdf `19.2 s`、Poppler `21.7 s` |
+| **起動時間**（白紙ページ / 未埋込フォントスキャン） | `5 ms` / `9 ms` | `5 ms` / `13 ms` | **`3 ms`** / `94 ms` | hayro `4 ms` / **`4 ms`**、Poppler `21 ms` / `48 ms`、Xpdf `37 ms` / `38 ms` |
+| **マルチスレッド**（8 スレッド、300 ページ、3 回中央値、CLI のみ比較） | **`3.7 s`**（MuPDF CLI より **~2.5&times; 高速**） | `9.0 s` | シングルスレッド | 1 スレッド `9.6 s` vs MuPDF CLI `13.0 s`（MuPDF ライブラリ利用時はページ並列化可能） |
+| **破損 PDF**（ランダム破損ファイル 5,000 件） | **`0` クラッシュ / `0` ハング**（`4,330` 件読込、`670` 件安全拒否） | `0` クラッシュ（`2,919` 件読込） | `0` クラッシュ（`2,892` 件読込、`1` 件 &gt;15 s） | Poppler `1` クラッシュ（`2` 件 &gt;15 s）、hayro `986` クラッシュ。RuPDF のみ開いた 260 件中 37% は警告付きで白紙描画 |
+| **敵対的 DoS 描画ピークメモリ**（16 件の敵対的ファイル） | **`532 MB`** | — | `5.1 GB` | 40 件通常時の典型メモリ：RuPDF `31 MB` vs MuPDF/PDFium `24 MB`、Xpdf `20 MB` |
+| **墨消しの網羅性**（39 箇所の秘匿箇所、標準モード） | **`36 / 39`** 除去 *（`--scrub-attachments` なし）* | — | — | PyMuPDF 標準 `19 / 39`、追加クリーンアップ `25 / 39`。`beta.2` で `/AF` 除去修正と保存後検証を追加 |
+| **署名改ざん検出**（16 種の偽造・改ざん攻撃） | **`16 / 16`** 検出 | — | — | `pyHanko 0.38.2` と同率（`21/21` 正常 + 改ざん） |
 
 ---
 
@@ -92,29 +94,31 @@ RuPDF は、固定レイアウト文書、リフロー型電子書籍、現行�
 
 ## 📥 ダウンロード &amp; インストール
 
-GitHub Actions 自動ビルド（[`release.yml`](../../.github/workflows/release.yml)）により、**`v0.1.0-beta.1`** の検証済み成果物 74 点（73 パッケージ + `SHA256SUMS.txt`）が **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.1)** で公開されています：
+GitHub Actions 自動ビルド（[`release.yml`](../../.github/workflows/release.yml)）により、クリーンな Debian 12・Node 22・JVM 17・Python コンシューマースモークテストを通過した **`v0.1.0-beta.2`** の検証済み成果物と `SHA256SUMS.txt` が **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2)** で公開されています：
 
-| プラットフォーム / ターゲット | パッケージ形式（`v0.1.0-beta.1`） | 備考 |
+| プラットフォーム / ターゲット | パッケージ形式（`v0.1.0-beta.2`） | 備考 |
 |---|---|---|
-| **Windows**（`x64`, `x86`, `arm64`） | CLI `.msi` &amp; `.zip`、専用 `RuPDF-Viewer-*.msi`/`.zip`、共有 `rupdf-c-sdk-*.zip` &amp; 静的 `rupdf-c-static-*.zip` | マルチコール `rupdf.exe` + `rupdf-raster.cmd` シム + `rupdf-mcp.exe`。Winget（`packaging/winget/`）&amp; Scoop（`packaging/scoop/`）マニフェスト同梱 |
+| **Windows**（`x64`, `x86`, `arm64`） | CLI `.msi` &amp; `.zip`、専用 `RuPDF-Viewer-*.msi`/`.zip`、共有 `rupdf-c-sdk-*.zip` &amp; 静的 `rupdf-c-static-*.zip` | マルチコール `rupdf.exe` + `rupdf-raster.cmd` シム + `rupdf-mcp.exe`（`VERSIONINFO` とリリース日を埋め込み）。Winget &amp; Scoop テンプレート同梱 |
 | **macOS**（`arm64`, `x86_64`, `Universal2`） | CLI `.tar.gz`、`RuPDF-Viewer-*.dmg`、共有 &amp; 静的 C/C++ SDK `.tar.gz` | ネイティブ Apple Silicon・Intel・Universal2 ビルド。`packaging/homebrew/` に Homebrew formula &amp; cask テンプレート収録 |
-| **Linux**（`x86_64`, `aarch64`, 静的 `musl`, `i686`, `armv7`） | CLI &amp; 専用 `rupdf-viewer` `.tar.gz`、`.deb`、`.rpm`、共有 &amp; 静的 C/C++ SDK `.tar.gz` | 静的 musl バイナリはランタイム依存ゼロ。`packaging/linux/` に AppImage &amp; Flatpak テンプレート収録 |
-| **Apple iOS &amp; macOS SDK** | `rupdf-v0.1.0-beta.1-apple-xcframework.zip` | SwiftPM パッケージ（`Package.swift`、iOS・Simulator・macOS 向け `RuPDF.xcframework`、`opt-level = "s"`）、Swift ラッパー、SwiftUI サンプル |
-| **Android SDK**（API 24+） | `rupdf-v0.1.0-beta.1-android.aar` | 全 4 ABI（`arm64-v8a`・`armeabi-v7a`・`x86_64`・`x86`、`opt-level = "s"`）+ ゼロコピー `AndroidDrawDevice` + Jetpack Compose サンプル |
-| **各言語パッケージ** | Python `cp39-abi3` wheel + sdist、`.NET 8` マルチ RID `RuPDF.0.1.0.nupkg`、Java `rupdf-java-0.1.0.jar` + 軽量 `-sources.jar` + JNI バンドル、`rupdf-wasm-*.tar.gz` | Linux/macOS/Windows 向けビルド済み。すべてのファイルは `SHA256SUMS.txt` で検証可能 |
+| **Linux**（`x86_64`, `aarch64`, 静的 `musl`, `i686`, `armv7`） | CLI &amp; 専用 `rupdf-viewer` `.tar.gz`、`.deb`、`.rpm`、共有 &amp; 静的 C/C++ SDK `.tar.gz` | デスクトップビルドは `glibc 2.35+`（Debian 12/13・Ubuntu 22.04+・RHEL 9/10）対象で、依存ゼロの静的 `musl` バイナリも提供。AppImage &amp; Flatpak テンプレート収録 |
+| **Apple iOS &amp; macOS SDK** | `rupdf-v0.1.0-beta.2-apple-xcframework.zip` | SwiftPM パッケージ（`Package.swift`、iOS・Simulator・macOS 向け `RuPDF.xcframework`、`opt-level = "s"`）、Swift ラッパー、SwiftUI サンプル |
+| **Android SDK**（API 24+） | `rupdf-v0.1.0-beta.2-android.aar` | 全 4 ABI（`arm64-v8a`・`armeabi-v7a`・`x86_64`・`x86`、`opt-level = "s"`）+ ゼロコピー `AndroidDrawDevice` + Jetpack Compose サンプル |
+| **各言語パッケージ** | Python `pyrupdf` `cp39-abi3` wheel + クリーン sdist、`.NET 8` マルチ RID `RuPDF.0.1.0.nupkg`、Java `rupdf-java-0.1.0.jar`（同梱ネイティブ自動展開）+ `-sources.jar`、`rupdf-wasm-*.tar.gz` | Linux/macOS/Windows 向けビルド済み。すべてのファイルは `SHA256SUMS.txt` で検証可能 |
 
 ### Rust（Cargo, Edition 2024, MSRV 1.93）
+
+ベータ期間中は crates.io へ未公開のため、固定した Git リリースタグを指定して依存してください：
 
 ```toml
 [dependencies]
 # フルエンジン（デフォルト機能：pdf, ebooks, office, ocr, barcode, js, sevenz）
-rupdf = "0.1"
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 
 # 最小 PDF 専用ビルド（加算的フィーチャ、不要な機能を除外可能）：
-# rupdf = { version = "0.1", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
 
 # 軽量 Office 専用クレート（JS・OCR・バーコード依存なし）：
-# ruoffice = "0.1"
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 ```
 
 クロスコンパイル手順、Android `cargo-ndk` ビルド、`packaging/` の各種パッケージマネージャテンプレートは[インストールガイド](../getting-started/installation.md)を参照してください。
@@ -134,12 +138,12 @@ rupdf = "0.1"
 ### 🔄 ユニバーサル変換・Office・EPS
 
 - **29+ 入力フォーマットから 35+ 出力へ。** 単一の `Document` API で固定レイアウト、リフロー文書、アーカイブ、画像、Office ファイルを開けます。PDF・EPS・SVG・PNG・JPEG・JP2・マルチページ TIFF・PSD・PWG/URF/PCL/PCLm/PostScript・Markdown・HTML/XHTML・CSV・DOCX/ODT・XLSX/ODS・PPTX・EPUB へ出力でき、`rupdf convert --preset <archive|print|web|rag|editable>` による目的別プリセットも利用できます。
-- **ネイティブ EPS 読み書き。** `DocumentFormat::Eps` は ASCII `%!PS-Adobe-` EPSF とバイナリ DOS EPS ヘッダーを上限保護付きの純 Rust PostScript グラフィックスサブセットリーダーで復号し、`OutputFormat::Eps` は正確な `%%BoundingBox` / `%%HiResBoundingBox` 付きの `%!PS-Adobe-3.0 EPSF-3.0` を出力します。
+- **上限保護付き純 Rust EPS 読み書き。** `DocumentFormat::Eps` は ASCII `%!PS-Adobe-` EPSF とバイナリ DOS EPS ヘッダーを上限保護付きの PostScript グラフィックスサブセット（`copy` およびステップ数・深度上限付き制御フローに対応し、未対応オペレーター名を明示）で復号します。`OutputFormat::Eps` は正確な `%%BoundingBox` / `%%HiResBoundingBox` 付きの `%!PS-Adobe-3.0 EPSF-3.0` を出力します。
 - **軽量 `ruoffice` クレート、HTML `Story`、Mustache テンプレート。** DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX/レガシー Office のみ必要な場合は `ruoffice` により JS・OCR・バーコード依存を省けます。`Story` による HTML5/CSS/Taffy ページネーション PDF 生成や、`rupdf template` による Mustache HTML / Word `.docx` テンプレート展開も備えています。
 
 ### 🔍 テキスト抽出・OCR・バーコード
 
-- **順序指定可能な構造化テキスト抽出。** `ReadingOrder::Automatic`・`Layout`・`Tags` またはコンテンツストリーム順（`--order <auto|stream|layout|visual|tags>`）でスタイルや精密な文字クワッド付きテキストを抽出します。ヘッダー/フッター除去を明示しない限り、リーダー点線やページ番号もデフォルトで保持します。
+- **順序指定可能な構造化テキスト抽出。** `ReadingOrder::Automatic`・`Layout`・`Tags` またはコンテンツストリーム順（`--order <auto|stream|layout|visual|tags>`）でスタイルや精密な文字クワッド付きテキストを抽出します。バージョン `0.1.0-beta.2` では空白・ドットグリフ保持、字間トラッキング、ベースライン行結合、ページ単位のプレーンテキスト順序付けを追加しました。
 - **表抽出・RAG チャンク・ドキュメントインテリジェンス。** 5 戦略スコアリング表検出（`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`）と見出し階層付き RAG チャンク分割（`rupdf chunks` および `tsv`, `hocr`, `alto`, `exact-html`）を実行します。永続トライグラム・OCR ファジー検索（`rupdf grep`）とレイアウト・グラフ表変換・キーバリュー・MathML 抽出（`rupdf intel`）も提供します。
 - **オフライン純 Rust OCR &amp; 21 種バーコード。** ローカル `.rten`（`ocrs`/`rten`）または Safetensors モデル（自動ダウンロード一切なし）を用いてスキャンページや画像領域を検索可能 `ocr.pdf` に変換します。全 21 種の ISO/IEC・SMPTE 1D/2D バーコードを純 Rust で生成・復号し、傾きやノイズのある画像には自動デスキューとノイズ除去フォールバックが働きます。
 
@@ -156,9 +160,9 @@ rupdf = "0.1"
 ワークスペース全体で、外部からのすべての文書を敵対的入力として扱います。
 
 - **コンパイル時メモリ安全性と C/C++ エンジン排除ポリシー。** 全 20 クレートで `#![forbid(unsafe_code)]` と `#![forbid(unsafe_op_in_unsafe_fn)]` を強制し、`cargo deny` がコアエンジン・CLI・MCP・WebAssembly ターゲットでの `cc`・`cmake`・`bindgen` を禁止します。
-- **厳格なリソース上限・タイムアウト・厳密警告。** `Limits` と `CancelToken` がデコード済みストリーム、割り当て前の画像サイズ/圧縮比、ネストした Form XObject 展開、ページあたり文字数、再帰深度、JS 実行量を制限します。CLI の `--timeout <secs>` ウォッチドッグと `--strict-warnings` により、空の破損ページや未対応デコーダー（AVIF など）を黙って通過させません。
-- **真の墨消しと安全な暗号化デフォルト。** `rupdf redact` はコンテンツストリームを書き換え、ラスター画素を塗りつぶし、引用符・ダッシュ記号を正規化します。`uninspected_attachments` を警告し、`--scrub-attachments` に対応し、0 件一致または未検査添付ファイルが残る場合は終了コード `3` を返します。`rupdf clean` で `-E` なしに `-U`/`-O` を渡すと自動的に `aes-256` が適用されます（`aes-256-gcm` はサードパーティ互換性が限定的な実験的 ISO/TS 32003 拡張として明記）。
-- **継続的ファジングと敵対的ソークテスト。** `fuzz/fuzz_targets/` に 13 の libFuzzer ターゲット、CI に 2,500 イテレーションの fuzz-smoke と 1,000 文書ソークゲートを備え、3,000 件のランダム破損 PDF で `0` クラッシュを達成しています。詳細は[セキュリティ &amp; 安全性モデル](../reference/security-and-safety.md)をご覧ください。
+- **厳格なリソース上限・タイムアウト・厳密警告。** `Limits` と `CancelToken` がデコード済みストリーム、割り当て前の画像サイズ/圧縮比、解釈時の Form XObject 展開、表示イベント、ページあたり文字数、再帰深度、JS 実行量を制限します。CLI の `--timeout <secs>` ウォッチドッグと `--strict-warnings` により、空の破損ページ、空の `.xlsx` 出力、期限切れ署名証明書、未対応デコーダー（AVIF など）を黙って通過させません。
+- **真の墨消しと安全な暗号化デフォルト。** `rupdf redact` はコンテンツストリームを書き換え、ラスター画素を塗りつぶし、引用符・ダッシュ記号を正規化します。`uninspected_attachments`（文書・ページ `/AF` 添付を含む）を警告し、`--scrub-attachments` で添付リンクと基盤 `/EF` ストリームを除去します。保存後の再オープン強制スキャンで墨消し語句が残存していれば出力を削除して終了コード `3` で終了します。`rupdf clean` で `-E` なしに `-U`/`-O` を渡すと自動的に `aes-256` が適用されます（`aes-256-gcm` はサードパーティ互換性が限定的な実験的 ISO/TS 32003 拡張として明記）。
+- **継続的ファジング・ソークテスト・脆弱性報告。** `fuzz/fuzz_targets/` に 13 の libFuzzer ターゲット、CI に 2,500 イテレーションの fuzz-smoke と 1,000 文書ソークゲートを備え、5,000 件のランダム破損 PDF で `0` クラッシュを達成しています。詳細は[セキュリティ &amp; 安全性モデル](../reference/security-and-safety.md)を、脆弱性の非公開報告は [`SECURITY.md`](../../SECURITY.md) をご覧ください。
 
 <details>
 <summary><b>20 ワークスペースクレート一覧</b></summary>
@@ -244,12 +248,14 @@ let doc = OfficeDocument::open_with("proposal.docx", &open_opts)?;
 std::fs::write("proposal.pdf", doc.to_pdf()?)?;
 ```
 
-### Python
+### Python（`pyrupdf`）
+
+RuPDF の公式 Python パッケージ名は **`pyrupdf`** です（PyPI 上の無関係な別プロジェクトである `rupdf` ではありません）。GitHub Releases からリリース wheel をインストールしてください（PyPI 公開後は `pip install pyrupdf` で導入できます）：
 
 ```python
-import rupdf
+import pyrupdf
 
-with rupdf.open("report.pdf") as doc:
+with pyrupdf.open("report.pdf") as doc:
     page = doc[0]
     page.render(dpi=150.0).save("page-1.png")
     print(page.get_text("markdown"))
@@ -274,7 +280,7 @@ const pngBytes = pix.asPNG();
 
 | エコシステム | パス &amp; パッケージ | クイックビルド / インストール | ガイド |
 |---|---|---|---|
-| **Python 3.9+** | `bindings/python`（`rupdf`、GIL 解放 `abi3-py39`） | `pip install rupdf-*.whl` または `cd bindings/python && maturin develop --release` | [Python リファレンス](../reference/python.md) |
+| **Python 3.9+** | `bindings/python`（`pyrupdf`、GIL 解放 `abi3-py39`） | `pip install pyrupdf-*.whl` または `cd bindings/python && maturin develop --release` | [Python リファレンス](../reference/python.md) |
 | **WASM / TypeScript** | `bindings/wasm`（`@rupdf/wasm`、Web Worker `RenderPool`） | `cd bindings/wasm && npm install && npm run build:wasm && npm run build:ts` | [WASM &amp; TS リファレンス](../reference/wasm-typescript.md) |
 | **ブラウザ WebViewer** | `apps/webviewer/`（フレームワーク不要スタータービューア） | `cd apps/webviewer && npm install && npm start` | [WASM &amp; TS リファレンス](../reference/wasm-typescript.md) |
 | **Apple iOS &amp; macOS** | `bindings/ios`（`RuPDF.xcframework`、SwiftPM + SwiftUI サンプル） | 解凍した `rupdf-*-apple-xcframework` を Swift Package 依存に追加 | [Java・Android・iOS](../reference/java-android.md) |
@@ -305,25 +311,25 @@ const pngBytes = pix.asPNG();
 <details>
 <summary><b>MuPDF・PDFium・Poppler と比べてどうですか？</b></summary>
 <br>
-未知の GovDocs1・SafeDocs ウェブ PDF 572 件（1,031 ページ）において、RuPDF は単独視覚異常率 <code>0.21%</code> と MuPDF 一致率 <code>98.9%</code> を記録しました。PDFium・hayro と同率で、MuPDF 1.28.7（<code>0.42%</code>）および Poppler（<code>1.55%</code>）を上回ります。プロセス起動時間を除外すると、12 冊 &times; 100 ページの長編書籍で 1 位（<code>21.2 s</code> vs MuPDF <code>21.5 s</code>、PDFium <code>23.8 s</code>）でした。40 件の混在ファイルでは <code>12.4 s</code> で完了し、MuPDF・PDFium の ~10% 圏内を維持しました。8 スレッド時は MuPDF CLI より 2.55&times; 高速（<code>3.1 s</code> vs <code>7.9 s</code>）で、3,000 件の破損 PDF で <code>0</code> クラッシュを達成しました。詳細は <a href="../benchmarks/index.md">ベンチマークと検証</a> をご覧ください。
+GovDocs1・SafeDocs ウェブ PDF 572 件（1,031 ページ）において、RuPDF は単独視覚異常率 <code>0.21%</code> と MuPDF 一致率 <code>98.9%</code> を記録しました。PDFium・hayro と同率で、MuPDF 1.28.7（<code>0.41%</code>）および Poppler（<code>1.54%</code>）を上回ります。12 冊 &times; 100 ページの長編書籍（純処理時間）では MuPDF・PDFium と並びました（<code>27.7 s</code> vs <code>27.8 s</code>・<code>28.1 s</code>）。40 件の混在ファイルでは純処理時間で MuPDF・PDFium がわずかに先行し（<code>11.0 s</code>・<code>10.7 s</code> vs RuPDF <code>11.7 s</code>）、ファイル毎の起動込みでは RuPDF が PDFium を上回りました（<code>12.0 s</code> vs <code>13.4 s</code>）。8 スレッド時は MuPDF CLI より ~2.5&times; 高速（<code>3.7 s</code> vs <code>9.0 s</code>、CLI のみ比較）で、5,000 件の破損 PDF で <code>0</code> クラッシュを達成しました。詳細は <a href="../benchmarks/index.md">ベンチマークと検証</a> をご覧ください。
 </details>
 
 <details>
 <summary><b>RuPDF の PDF/A 検証器だけで法的効力のあるアーカイブ認証は足りますか？</b></summary>
 <br>
-現時点では単独では十分ではありません。RuPDF の検証器は構文チェックに加え、XMP スキーマとプロパティ、<code>pdfaid</code>、<code>Interpolate</code>、注釈 <code>/F</code> と <code>/AP</code>、<code>/CIDSet</code>、伝達関数、透明度、LZW から Flate への再エンコードといった主要な ISO 19005/14289 規則を検査します。問題がなければ<i>「RuPDF の組み込みチェックでは問題は検出されませんでした」</i>と報告します。法的効力のあるアーカイブ準拠には外部の <a href="https://verapdf.org/"><code>veraPDF</code></a> を併用してください。
+現時点では単独では十分ではありません。RuPDF の検証器は構造構文に加え、PDF/A（<code>1b</code>, <code>1a</code>, <code>2b</code>, <code>2u</code>, <code>2a</code>, <code>3b</code>, <code>4</code>, <code>4e</code>, <code>4f</code>）および PDF/UA 規則（XMP プロパティ値型や RDF コンテナ種別を含む）を検査します。CI は公開 <code>veraPDF</code> コーパス全体に対する精度を継続追跡しています。問題がなければ<i>「RuPDF の組み込みチェックでは問題は検出されませんでした」</i>と報告します。法的効力のあるアーカイブ準拠には外部の <a href="https://verapdf.org/"><code>veraPDF</code></a> を併用してください。
 </details>
 
 <details>
 <summary><b>敵対的 PDF や不完全な墨消しからサーバーをどう守りますか？</b></summary>
 <br>
-全 20 ワークスペースクレートで <code>unsafe</code> コードを禁止し、<code>Limits</code> と協調的 <code>CancelToken</code> の予算制御を強制します。割り当て前画像ピクセル・圧縮比上限、ネストした Form XObject・ページ文字数上限に加え、CLI の <code>--timeout &lt;secs&gt;</code> および <code>--strict-warnings</code> で保護します。16 件の敵対的 DoS ファイルでは PDFium の <code>5.1 GB</code> に対して RuPDF の描画ピークメモリは <code>532 MB</code> に収まりました。プライバシー保護では <code>rupdf redact</code> が <code>36/39</code> 箇所を除去し、<code>--scrub-attachments</code> と引用符/ダッシュ正規化に対応します。一致 0 件または未検査添付ファイルが残る場合は終了コード <code>3</code> を返します。
+全 20 ワークスペースクレートで <code>unsafe</code> コードを禁止し、<code>Limits</code> と協調的 <code>CancelToken</code> の予算制御を強制します。割り当て前画像ピクセル・圧縮比上限、解釈時の Form XObject・表示イベント・ページ文字数上限に加え、CLI の <code>--timeout &lt;secs&gt;</code> および <code>--strict-warnings</code> で保護します。16 件の敵対的 DoS ファイルでは PDFium の <code>5.1 GB</code> に対して RuPDF の描画ピークメモリは <code>532 MB</code> に収まりました。プライバシー保護では <code>rupdf redact</code> が標準モードで <code>36/39</code> 箇所を除去し、<code>--scrub-attachments</code> で <code>/AF</code>・<code>/EF</code> 添付を剥離したうえで保存後の再オープン強制スキャンを実行します。墨消し語句の残存、一致 0 件、または未検査添付ファイルが残る場合は終了コード <code>3</code> を返します。
 </details>
 
 <details>
 <summary><b>どのプラットフォームと言語バインディングにビルド済みバイナリがありますか？</b></summary>
 <br>
-GitHub Releases では、Windows（<code>x64</code>, <code>x86</code>, <code>arm64</code>）・macOS（<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>）・Linux（<code>x86_64</code>, <code>aarch64</code>, 静的 <code>musl</code>, <code>i686</code>, <code>armv7</code>）向けの CLI・MCP・Viewer アーカイブおよびインストーラーを提供しています。さらに C/C++ 共有・静的 SDK、Python <code>cp39-abi3</code> wheel、4-ABI Android AAR、Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package も同梱されます。マルチ RID .NET 8 NuGet、マルチプラットフォーム JNI 付き Java JAR、web/bundler/Node 向け <code>@rupdf/wasm</code> ターボールも揃っています。
+GitHub Releases では、Windows（<code>x64</code>, <code>x86</code>, <code>arm64</code>）・macOS（<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>）・Linux（<code>x86_64</code>/<code>aarch64</code>/<code>i686</code>/<code>armv7</code> 向け <code>glibc 2.35+</code> および静的 <code>musl</code>）の CLI・MCP・Viewer アーカイブおよびインストーラーを提供しています。さらに C/C++ 共有・静的 SDK、Python <code>pyrupdf</code> <code>cp39-abi3</code> wheel、4-ABI Android AAR、Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package も同梱されます。マルチ RID .NET 8 NuGet、同梱 JNI ネイティブを自動展開する Java JAR、web/bundler/Node 向け <code>@rupdf/wasm</code> ターボールも揃っています。
 </details>
 
 <details>
@@ -365,7 +371,7 @@ cargo doc --workspace --no-deps
 RuPDF/
 ├── .cargo/                     # Cargo 設定とエイリアス
 ├── .github/
-│   └── workflows/              # CI、1,017 PDF ワイルドコーパス、ファジング、27 ジョブのリリースワークフロー
+│   └── workflows/              # CI、GitHub Pages ドキュメント、1,017 PDF ワイルドコーパス、ファジング、リリースワークフロー
 ├── apps/
 │   └── webviewer/              # フレームワーク不要のブラウザ WebViewer（@rupdf/wasm + RenderPool）
 ├── assets/                     # Folded-Forge R ブランドマーク SVG とアイデンティティシート
@@ -374,7 +380,7 @@ RuPDF/
 │   ├── csharp/                 # Native AOT 対応 .NET 8 C# バインディング (`RuPDF.csproj`)
 │   ├── ios/                    # SwiftPM パッケージ (`Package.swift`)、Swift ラッパー、SwiftUI サンプル
 │   ├── java/                   # JVM 17+ JNI バインディング、4-ABI Android AAR、Jetpack Compose サンプル
-│   ├── python/                 # 純 Rust `abi3-py39` PyO3 wheel (`rupdf`)
+│   ├── python/                 # 純 Rust `abi3-py39` PyO3 wheel (`pyrupdf`)
 │   └── wasm/                   # WebAssembly + TypeScript SDK (`@rupdf/wasm`) & Web Worker `RenderPool`
 ├── crates/                     # 20 個の `#![forbid(unsafe_code)]` 純 Rust ワークスペースクレート
 │   ├── barcode/                # 21 種の純 Rust 1D/2D バーコードコーデック + デスキュー/デスペックル
@@ -399,18 +405,19 @@ RuPDF/
 │   └── xtask/                  # ワークスペース検証と外部コーパス自動化
 ├── docs/
 │   ├── images/                 # ダーク/ライト自動切替 Folded-Forge SVG ホームページバナー
-│   └── ...                     # 25 ページの Read the Docs / Material for MkDocs ポータル & 多言語 README
+│   └── ...                     # 25 ページの GitHub Pages / Material for MkDocs ポータル & 多言語 README
 ├── fuzz/                       # 13 個の独立 libFuzzer ハーネス
 ├── packaging/                  # Windows WiX MSI、macOS Info.plist、Linux RPM/AppImage/Flatpak、Homebrew、Winget、Scoop
 ├── parity/                     # SHA-256 固定の外部パリティコーパスマニフェスト & フィクスチャ
 ├── tools/                      # 差分オラクル補助ツール
-├── .readthedocs.yaml           # Read the Docs v2 設定
+├── .readthedocs.yaml           # 任意 Read the Docs v2 ミラー設定
 ├── Cargo.toml                  # 20 クレートワークスペースマニフェスト & forbid(unsafe_code) リント
 ├── CONTRIBUTING.md             # 独立実装ガイドライン & PR チェックリスト
 ├── LICENSE                     # GNU Affero General Public License v3.0 or later
+├── SECURITY.md                 # 脆弱性報告ポリシー & サポート対象バージョン
 ├── THIRD_PARTY_NOTICES.md      # 依存関係・フォント・CMap・グリフリスト帰属一覧
 ├── deny.toml                   # C/C++ ゼロビルドポリシー & SPDX ライセンス許可リスト
-├── mkdocs.yml                  # Material for MkDocs 設定（https://rupdf.readthedocs.io/）
+├── mkdocs.yml                  # Material for MkDocs 設定（https://abelokoj.github.io/RuPDF/）
 └── rust-toolchain.toml         # 固定 stable Rust ツールチェーン & rustfmt/clippy コンポーネント
 ```
 
@@ -422,7 +429,7 @@ RuPDF/
 
 ## 📜 クレジット &amp; ライセンス
 
-RuPDF は独立実装です。コントリビューターは公開仕様と既存エンジンを研究しつつ、コードを一切コピーせずに実装します。コントリビューション規約は [`CONTRIBUTING.md`](../../CONTRIBUTING.md)、サードパーティクレート・フォント・CMap・グリフリストの帰属表示は [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) に記載しています。完全なユーザー &amp; API ドキュメントは **[https://rupdf.readthedocs.io/](https://rupdf.readthedocs.io/)**（ソースは [`docs/index.md`](../index.md)）で公開しています。
+RuPDF は独立実装です。コントリビューターは公開仕様と既存エンジンを研究しつつ、コードを一切コピーせずに実装します。コントリビューション規約は [`CONTRIBUTING.md`](../../CONTRIBUTING.md)、セキュリティ脆弱性報告ポリシーは [`SECURITY.md`](../../SECURITY.md)、サードパーティクレート・フォント・CMap・グリフリストの帰属表示は [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) に記載しています。完全なユーザー &amp; API ドキュメントは **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)**（ソースは [`docs/index.md`](../index.md)）で公開しています。
 
 - **[HarfRust](https://github.com/harfbuzz/harfrust)**、**[read-fonts &amp; skrifa](https://github.com/googlefonts/fontations)**、**[fontique](https://github.com/linebender/parley)** による純 Rust の OpenType シェーピング、輪郭デコード、ホストフォント探索。
 - **[html5ever](https://github.com/servo/html5ever)**、**[Taffy](https://github.com/DioxusLabs/taffy)**、**[comrak](https://github.com/kivikakk/comrak)** による HTML5、CSS Flexbox/Grid、CommonMark レイアウト。

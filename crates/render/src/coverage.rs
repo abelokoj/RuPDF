@@ -61,6 +61,29 @@ impl Coverage {
         self.area
     }
 
+    /// Returns `true` when every pixel of `area` has full coverage (`255`).
+    pub(crate) fn is_solid_rect(&self, area: IntRect) -> bool {
+        if area.is_empty() {
+            return true;
+        }
+        if area.x0 < self.area.x0
+            || area.y0 < self.area.y0
+            || area.x1 > self.area.x1
+            || area.y1 > self.area.y1
+        {
+            return false;
+        }
+        for y in area.y0..area.y1 {
+            let covered = self.row(y).iter().any(|span| {
+                span.fill == Fill::Uniform(255) && span.x0 <= area.x0 && span.x1 >= area.x1
+            });
+            if !covered {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Rough memory use in bytes.
     pub(crate) fn bytes(&self) -> usize {
         size_of::<Self>()
@@ -132,13 +155,26 @@ impl Coverage {
             match cover {
                 Cover::Uniform(255) => {}
                 Cover::Uniform(value) => {
-                    for o in &mut out[from..to] {
+                    let (chunks, tail) = out[from..to].as_chunks_mut::<16>();
+                    for chunk in chunks {
+                        for o in chunk.iter_mut() {
+                            *o = scale(*o, value);
+                        }
+                    }
+                    for o in tail {
                         *o = scale(*o, value);
                     }
                 }
                 Cover::Values(values) => {
-                    for (o, value) in out[from..to].iter_mut().zip(values) {
-                        *o = scale(*o, *value);
+                    let (dst_chunks, dst_tail) = out[from..to].as_chunks_mut::<16>();
+                    let (src_chunks, src_tail) = values.as_chunks::<16>();
+                    for (dst, src) in dst_chunks.iter_mut().zip(src_chunks) {
+                        for i in 0..16 {
+                            dst[i] = scale(dst[i], src[i]);
+                        }
+                    }
+                    for (o, &value) in dst_tail.iter_mut().zip(src_tail) {
+                        *o = scale(*o, value);
                     }
                 }
             }
@@ -266,21 +302,52 @@ impl CoverageBuilder {
         self.out.values.push(value);
     }
 
-    /// Adds pixels from `x0` on.
+    /// Adds pixels from `x0` on, scanning 16-byte runs for zero/full chunks.
     pub(crate) fn dense(&mut self, x0: i32, values: &[u8]) {
         let mut x = x0;
-        for run in values.chunk_by(|a, b| a == b) {
-            let Ok(len) = i32::try_from(run.len()) else {
-                return;
-            };
-            if run.len() >= MIN_UNIFORM {
-                self.uniform(x, x + len, run[0]);
-            } else if run[0] != 0 {
-                for offset in 0..len {
-                    self.value(x + offset, run[0]);
+        let mut pos = 0_usize;
+        while pos < values.len() {
+            let rem = &values[pos..];
+            if rem.len() >= 16 {
+                let first = rem[0];
+                if (first == 0 || first == 255) && rem[..16] == [first; 16] {
+                    let mut len = 16_usize;
+                    while pos + len + 16 <= values.len()
+                        && values[pos + len..pos + len + 16] == [first; 16]
+                    {
+                        len += 16;
+                    }
+                    while pos + len < values.len() && values[pos + len] == first {
+                        len += 1;
+                    }
+                    let Ok(span_len) = i32::try_from(len) else {
+                        return;
+                    };
+                    if first == 255 {
+                        self.uniform(x, x + span_len, 255);
+                    }
+                    x += span_len;
+                    pos += len;
+                    continue;
                 }
             }
-            x += len;
+            let first = rem[0];
+            let mut len = 1_usize;
+            while len < rem.len() && rem[len] == first {
+                len += 1;
+            }
+            let Ok(span_len) = i32::try_from(len) else {
+                return;
+            };
+            if len >= MIN_UNIFORM {
+                self.uniform(x, x + span_len, first);
+            } else if first != 0 {
+                for offset in 0..span_len {
+                    self.value(x + offset, first);
+                }
+            }
+            x += span_len;
+            pos += len;
         }
     }
 

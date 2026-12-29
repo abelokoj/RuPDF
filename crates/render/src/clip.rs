@@ -10,12 +10,15 @@ use crate::coverage::{Cover, Coverage, scale};
 use crate::inks::Solid;
 use crate::layer::{Colors, Layer, Mixing, RowBuffer, RowSource, Run};
 
+/// Maximum deferred non-rectangular clip masks kept before collapsing into one intersection.
+const MAX_DEFERRED_CLIPS: usize = 8;
+
 /// The pixels that may be painted.
 #[derive(Debug, Clone)]
 pub(crate) struct Clip {
     pub(crate) area: IntRect,
-    /// Product of all clips that are not whole pixels.
-    shape: Option<Arc<Coverage>>,
+    /// Non-rectangular clip masks kept lazily until painting touches their area.
+    shapes: Vec<Arc<Coverage>>,
     /// Product of all soft masks.
     opacity: Option<Arc<Coverage>>,
 }
@@ -24,28 +27,49 @@ impl Clip {
     pub(crate) const fn new(area: IntRect) -> Self {
         Self {
             area,
-            shape: None,
+            shapes: Vec::new(),
             opacity: None,
         }
     }
 
     pub(crate) fn intersect_area(&mut self, area: IntRect) {
         self.area = self.area.intersect(area);
+        if self.area.is_empty() {
+            self.shapes.clear();
+            self.opacity = None;
+        }
     }
 
     pub(crate) fn intersect_shape(&mut self, coverage: Coverage) {
         self.intersect_area(coverage.area());
-        self.shape = Some(product(self.shape.as_deref(), coverage));
+        if self.area.is_empty() || coverage.is_solid_rect(self.area) {
+            return;
+        }
+        if self.shapes.len() >= MAX_DEFERRED_CLIPS {
+            let mut merged = coverage;
+            for existing in self.shapes.drain(..) {
+                merged = existing.intersect(&merged);
+            }
+            self.intersect_area(merged.area());
+            if !self.area.is_empty() && !merged.is_solid_rect(self.area) {
+                self.shapes.push(Arc::new(merged));
+            }
+        } else {
+            self.shapes.push(Arc::new(coverage));
+        }
     }
 
     pub(crate) fn intersect_opacity(&mut self, coverage: Coverage) {
         self.intersect_area(coverage.area());
+        if self.area.is_empty() {
+            return;
+        }
         self.opacity = Some(product(self.opacity.as_deref(), coverage));
     }
 
     /// Whether no non-rectangular clip shape or soft mask is active.
-    pub(crate) const fn is_unmasked(&self) -> bool {
-        self.shape.is_none() && self.opacity.is_none()
+    pub(crate) fn is_unmasked(&self) -> bool {
+        self.shapes.is_empty() && self.opacity.is_none()
     }
 }
 
@@ -226,10 +250,14 @@ impl Brush {
         if let Some(object) = &object {
             area = area.intersect(object.area());
         }
-        let shape = clip.shape.as_deref().map(Placed::new);
+        if area.is_empty() {
+            return;
+        }
         let opacity = clip.opacity.as_deref().map(Placed::new);
         let range = (area.x0, area.x1);
         let is_split = layer.tracks_shape() && opacity.is_some();
+        let mask_count =
+            usize::from(object.is_some()) + clip.shapes.len() + usize::from(opacity.is_some());
         for y in area.y0..area.y1 {
             let mut run = |x0: i32, x1: i32, shape: Cover<'_>, opacity: Cover<'_>| {
                 let run = Run {
@@ -241,42 +269,46 @@ impl Brush {
                 };
                 paint_run(layer, &mut self.buffer, &run, source, mixing);
             };
-            let masks = [object, shape, opacity];
-            let mut present = masks.iter().flatten();
-            match (present.next(), present.next()) {
-                (None, _) => run(area.x0, area.x1, Cover::FULL, Cover::FULL),
-                (Some(only), None) if !is_split => {
+            if mask_count == 0 {
+                run(area.x0, area.x1, Cover::FULL, Cover::FULL);
+            } else if mask_count == 1 && !is_split {
+                let only = object
+                    .or_else(|| clip.shapes.first().map(|s| Placed::new(s)))
+                    .or(opacity);
+                if let Some(only) = only {
                     only.spans_within(y, range, |x0, x1, cover| {
                         run(x0, x1, cover, Cover::FULL);
                     });
                 }
-                _ => {
-                    let width = area.width() as usize;
-                    self.shape.clear();
-                    self.shape.resize(width, 255);
-                    self.opacity.clear();
-                    self.opacity.resize(width, 255);
-                    for mask in [object, shape].iter().flatten() {
-                        multiply(mask, y, area.x0, &mut self.shape);
+            } else {
+                let width = area.width() as usize;
+                self.shape.clear();
+                self.shape.resize(width, 255);
+                self.opacity.clear();
+                self.opacity.resize(width, 255);
+                if let Some(obj) = &object {
+                    multiply(obj, y, area.x0, &mut self.shape);
+                }
+                for mask in &clip.shapes {
+                    multiply(&Placed::new(mask), y, area.x0, &mut self.shape);
+                }
+                if let Some(mask) = &opacity {
+                    let target = if is_split {
+                        &mut self.opacity
+                    } else {
+                        &mut self.shape
+                    };
+                    multiply(mask, y, area.x0, target);
+                }
+                let mut x = area.x0;
+                for part in self.shape.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+                    let start = x.abs_diff(area.x0) as usize;
+                    let end = x + part.len() as i32;
+                    if part[0] != 0 {
+                        let opacity = &self.opacity[start..start + part.len()];
+                        run(x, end, Cover::Values(part), Cover::Values(opacity));
                     }
-                    if let Some(mask) = &opacity {
-                        let target = if is_split {
-                            &mut self.opacity
-                        } else {
-                            &mut self.shape
-                        };
-                        multiply(mask, y, area.x0, target);
-                    }
-                    let mut x = area.x0;
-                    for part in self.shape.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
-                        let start = x.abs_diff(area.x0) as usize;
-                        let end = x + part.len() as i32;
-                        if part[0] != 0 {
-                            let opacity = &self.opacity[start..start + part.len()];
-                            run(x, end, Cover::Values(part), Cover::Values(opacity));
-                        }
-                        x = end;
-                    }
+                    x = end;
                 }
             }
         }
@@ -306,9 +338,8 @@ impl Brush {
         if area.is_empty() {
             return;
         }
-        let shape = clip.shape.as_deref().map(Placed::new);
         let opacity = clip.opacity.as_deref().map(Placed::new);
-        if shape.is_none() && opacity.is_none() {
+        if clip.shapes.is_empty() && opacity.is_none() {
             for y in area.y0..area.y1 {
                 let run = Run {
                     y,
@@ -328,8 +359,8 @@ impl Brush {
             self.shape.resize(width, cover);
             self.opacity.clear();
             self.opacity.resize(width, 255);
-            if let Some(mask) = &shape {
-                multiply(mask, y, area.x0, &mut self.shape);
+            for mask in &clip.shapes {
+                multiply(&Placed::new(mask), y, area.x0, &mut self.shape);
             }
             if let Some(mask) = &opacity {
                 let target = if is_split {
@@ -441,5 +472,20 @@ mod tests {
             dy: 0,
         };
         assert_eq!(paint(&clip, Some(placed)), [0, 0, 0, 7, 8, 9]);
+    }
+
+    #[test]
+    fn solid_rect_clip_stays_unmasked_and_nested_clips_compose_lazily() {
+        let mut clip = Clip::new(IntRect::new(0, 0, 6, 1));
+        // A full-coverage rectangular mask keeps the clip in fast `IntRect` mode.
+        clip.intersect_shape(mask(1, &[255, 255, 255, 255]));
+        assert!(clip.is_unmasked());
+        assert_eq!(clip.area, IntRect::new(1, 0, 5, 1));
+
+        // Multiple non-rectangular masks compose accurately without eager full-page merges.
+        clip.intersect_shape(mask(0, &[255, 128, 255, 200, 255, 0]));
+        clip.intersect_shape(mask(0, &[255, 255, 128, 128, 0, 0]));
+        assert!(!clip.is_unmasked());
+        assert_eq!(paint(&clip, None), [0, 128, 128, scale(200, 128), 0, 0]);
     }
 }

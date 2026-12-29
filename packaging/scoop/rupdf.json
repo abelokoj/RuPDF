@@ -1,19 +1,19 @@
 {
-  "version": "0.1.0-beta.1",
-  "description": "Pure-Rust multi-format document engine CLI (rupdf, rupdf-raster) and MCP server (rupdf-mcp)",
+  "version": "0.1.0-beta.2",
+  "description": "Pure-Rust multi-format document engine CLI (rupdf, rupdf-raster) and MCP server (rupdf-mcp) — Released 2026-12-29",
   "homepage": "https://github.com/abelokoj/RuPDF",
   "license": "AGPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.1/rupdf-v0.1.0-beta.1-windows-x64.zip",
+      "url": "https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.2/rupdf-v0.1.0-beta.2-windows-x64.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     "32bit": {
-      "url": "https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.1/rupdf-v0.1.0-beta.1-windows-x86.zip",
+      "url": "https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.2/rupdf-v0.1.0-beta.2-windows-x86.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     "arm64": {
-      "url": "https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.1/rupdf-v0.1.0-beta.1-windows-arm64.zip",
+      "url": "https://github.com/abelokoj/RuPDF/releases/download/v0.1.0-beta.2/rupdf-v0.1.0-beta.2-windows-arm64.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },

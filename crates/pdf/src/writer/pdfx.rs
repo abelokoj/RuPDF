@@ -199,19 +199,15 @@ impl Default for PdfXOptions {
 #[must_use]
 pub fn check_extended_conformance(file: &File, profile: ExtendedProfile) -> ConformanceReport {
     match profile {
-        ExtendedProfile::PdfA1a => {
-            check_pdfa_extended(file, profile, PdfALevel::A1b, 1, "A", true, true)
-        }
-        ExtendedProfile::PdfA2a => {
-            check_pdfa_extended(file, profile, PdfALevel::A2u, 2, "A", true, true)
-        }
+        ExtendedProfile::PdfA1a => check_conformance(file, Conformance::pdf_a(PdfALevel::A1a)),
+        ExtendedProfile::PdfA2a => check_conformance(file, Conformance::pdf_a(PdfALevel::A2a)),
         ExtendedProfile::PdfA3a => {
             check_pdfa_extended(file, profile, PdfALevel::A3b, 3, "A", true, true)
         }
         ExtendedProfile::PdfA3u => {
             check_pdfa_extended(file, profile, PdfALevel::A3b, 3, "U", false, true)
         }
-        ExtendedProfile::PdfA4e => check_pdfa4e(file),
+        ExtendedProfile::PdfA4e => check_conformance(file, Conformance::pdf_a(PdfALevel::A4e)),
         ExtendedProfile::PdfA4f => check_conformance(file, Conformance::pdf_a(PdfALevel::A4f)),
         ExtendedProfile::WtpdfAccessibility => check_wtpdf(file, profile, WtpdfGoal::Accessibility),
         ExtendedProfile::WtpdfReuse => check_wtpdf(file, profile, WtpdfGoal::Reuse),
@@ -547,13 +543,10 @@ fn check_pdfa_extended(
         v.standard = std_name;
     }
 
-    // Verify exact XMP pdfaid:part and pdfaid:conformance.
+    // Verify exact case-sensitive XMP pdfaid:part and pdfaid:conformance.
     if let Some(packet) = XmpPacket::from_file(file) {
         let part_ok = packet.pdfa_part == Some(expected_part);
-        let conf_ok = packet
-            .pdfa_conformance
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case(expected_conf));
+        let conf_ok = packet.pdfa_conformance.as_deref() == Some(expected_conf);
         if !part_ok || !conf_ok {
             push_violation(
                 &mut report,
@@ -621,84 +614,6 @@ fn check_pdfa_extended(
                 },
                 "Level A requires a non-empty /StructTreeRoot logical structure tree",
                 None,
-            );
-        }
-    }
-
-    report
-}
-
-fn check_pdfa4e(file: &File) -> ConformanceReport {
-    let std_name = ExtendedProfile::PdfA4e.label();
-    // Start from PDF/A-4f base because PDF/A-4e permits embedded files via /AF as well as
-    // engineering 3D / RichMedia annotations (ISO 19005-4, 6.9).
-    let mut report = check_conformance(file, Conformance::pdf_a(PdfALevel::A4f));
-    report.violations.retain(|v| {
-        let is_pdfaid = (v.clause == "ISO 19005-1, 6.7.11" || v.clause == "ISO 19005-4, 6.7.3")
-            && v.message.contains("XMP pdfaid identification");
-        let is_engineering_annot = v.clause == "ISO 19005-4, 6.3.1"
-            && (v.message.contains("/3D") || v.message.contains("/RichMedia"));
-        !is_pdfaid && !is_engineering_annot
-    });
-    for v in &mut report.violations {
-        v.standard = std_name;
-    }
-
-    if let Some(packet) = XmpPacket::from_file(file) {
-        let part_ok = packet.pdfa_part == Some(4);
-        let conf_ok = packet
-            .pdfa_conformance
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("E"));
-        let rev_ok = packet.pdfa_rev.as_deref() == Some("2020");
-        if !part_ok || !conf_ok || !rev_ok {
-            push_violation(
-                &mut report,
-                std_name,
-                "ISO 19005-4, 6.7.3",
-                format!(
-                    "XMP pdfaid identification must specify part=4, conformance=E, rev=2020 for PDF/A-4e (found part={:?}, conformance={:?}, rev={:?})",
-                    packet.pdfa_part, packet.pdfa_conformance, packet.pdfa_rev
-                ),
-                None,
-            );
-        }
-    }
-
-    // Validate engineering 3D and RichMedia annotations (ISO 19005-4, 6.9.2).
-    for id in file.object_ids().into_iter().take(MAX_WALK) {
-        let obj = file.object(id);
-        let Some(dict) = obj.as_dict() else {
-            continue;
-        };
-        let subtype_obj = file.get(dict, "Subtype");
-        let Some(subtype) = subtype_obj.as_name() else {
-            continue;
-        };
-        if *subtype == "3D" {
-            let stream_ok = match file.get(dict, "3DD") {
-                Object::Stream(stream) => file
-                    .get(&stream.dict, "Subtype")
-                    .as_name()
-                    .is_some_and(|s| matches!(s.as_bytes(), b"U3D" | b"PRC")),
-                _ => false,
-            };
-            if !stream_ok {
-                push_violation(
-                    &mut report,
-                    std_name,
-                    "ISO 19005-4, 6.9.2",
-                    "3D annotation /3DD stream must specify /Subtype /U3D or /PRC in PDF/A-4e",
-                    Some(id),
-                );
-            }
-        } else if *subtype == "RichMedia" && !dict.contains_key("RichMediaContent") {
-            push_violation(
-                &mut report,
-                std_name,
-                "ISO 19005-4, 6.9.3",
-                "RichMedia annotation must contain a /RichMediaContent dictionary in PDF/A-4e",
-                Some(id),
             );
         }
     }

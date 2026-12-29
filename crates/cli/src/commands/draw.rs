@@ -1,11 +1,12 @@
 //! `rupdf draw` -- multi-format renderer, text extractor, and OCR runner.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File as FsFile};
 use std::io::{BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Sender, channel, sync_channel};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -17,7 +18,7 @@ use rupdf_codec::image::encode::{
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile, SeparationBehavior, Separations};
 use rupdf_core::options::Options;
-use rupdf_core::{CancelToken, ColorRgba8, Limits, Matrix, Point, Quad, Rect};
+use rupdf_core::{CancelToken, ColorRgba8, IntRect, Limits, Matrix, Point, Quad, Rect};
 use rupdf_display::{
     Device, DeviceError, DisplayList, Event, Group, Link, PageError, PageOptions, PageParts,
     PagedDocument, Paint, ReplayOptions, Tile, Usage,
@@ -30,6 +31,7 @@ use rupdf_ocr::{
 };
 use rupdf_output::{OutputFormat, PageExtras, PagePattern, Sink, WriterOptions, create_writer};
 use rupdf_pdf::content::{LayerState, LayerVisibility};
+use rupdf_pdf::syntax::Object;
 use rupdf_pdf::{ObjRef, PdfDocument};
 use rupdf_render::{
     AlphaChannel, AntiAliasing, Background, Depth, Dithering, Halftone, OverprintMode, PixelFormat,
@@ -613,10 +615,25 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             let discard_output = output_path.is_some_and(is_null_output)
                 || (output_path.is_none() && (show_md5 || show_timing || json_mode));
 
-            let indexed_pages: Vec<(usize, usize)> =
-                selected_pages.iter().copied().enumerate().collect();
             let total_selected = selected_pages.len();
-            let use_parallel = indexed_pages.len() > 1 && threads != Some(1) && !parallel_interpret;
+            let mut indexed_pages: Vec<(usize, usize)> = Vec::with_capacity(total_selected);
+            indexed_pages.extend(selected_pages.iter().copied().enumerate());
+            let worker_count = effective_worker_threads(threads);
+            let pdf_direct = custom_pdf.as_ref().or_else(|| doc.as_pdf());
+            let page_weights: Vec<usize> = indexed_pages
+                .iter()
+                .map(|&(_, page_idx)| {
+                    pdf_direct.map_or(0, |pdf| estimate_pdf_page_weight(pdf, page_idx))
+                })
+                .collect();
+            let allow_band_split = eff_band.is_none() && !no_display_list && worker_count > 1;
+            let use_parallel = !parallel_interpret
+                && worker_count > 1
+                && (indexed_pages.len() > 1
+                    || (allow_band_split
+                        && page_weights
+                            .first()
+                            .is_some_and(|&w| w >= BAND_SPLIT_MIN_WEIGHT)));
             let force_whole = low_memory || threads == Some(1) || use_parallel;
 
             let mut base_render_opts = RenderOptions::default();
@@ -645,8 +662,6 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             let base_renderer = Renderer::new(base_render_opts.clone());
             let renderer_cache: Mutex<HashMap<RendererCacheKey, Renderer>> =
                 Mutex::new(HashMap::new());
-            let pixmap_reuse: Mutex<Option<Pixmap>> = Mutex::new(None);
-            let scratch_reuse: Mutex<Vec<RenderScratch>> = Mutex::new(Vec::new());
 
             let get_renderer = |transform: Matrix,
                                 separations: Option<Separations>,
@@ -685,7 +700,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             let finalize_pixmap = |(seq, page_idx): (usize, usize),
                                    mut pixmap: Pixmap,
                                    renderer: &Renderer,
-                                   t0: Instant|
+                                   t0: Instant,
+                                   reuse_pixmap: &mut Option<Pixmap>|
              -> CliResult<(usize, PageRenderOutcome)> {
                 if eff_spots
                     && !pixmap.format().spots.is_empty()
@@ -732,7 +748,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 let mut written_path: Option<String> = None;
                 let mut stdout_bytes: Vec<u8> = Vec::new();
                 if discard_output {
-                    *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(pixmap);
+                    *reuse_pixmap = Some(pixmap);
                 } else if let Some((raw_out, ref pat)) = pattern {
                     let dest = resolve_draw_page_path(pat, raw_out, seq, page_idx, total_selected);
                     if let Some(parent) = dest.parent()
@@ -749,20 +765,23 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         eff_dpi_x,
                         &mut file_out,
                     )? {
-                        *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(reusable);
+                        *reuse_pixmap = Some(reusable);
                     }
                     file_out.flush()?;
                     written_path = Some(dest.display().to_string());
                 } else if output_path == Some("-") || output_path.is_none() {
-                    if matches!(
+                    let reserve_hint = if matches!(
                         fmt,
                         OutputFormat::Pnm
                             | OutputFormat::Pgm
                             | OutputFormat::Ppm
                             | OutputFormat::Pam
                     ) {
-                        stdout_bytes.reserve(bytes_len.saturating_add(64));
-                    }
+                        bytes_len.saturating_add(64)
+                    } else {
+                        (bytes_len / 4).max(4_096)
+                    };
+                    stdout_bytes.reserve(reserve_hint);
                     if let Some(reusable) = write_pixmap_format(
                         pixmap,
                         fmt,
@@ -771,10 +790,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         eff_dpi_x,
                         &mut stdout_bytes,
                     )? {
-                        *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(reusable);
+                        *reuse_pixmap = Some(reusable);
                     }
                 } else {
-                    *pixmap_reuse.lock().expect("pixmap reuse lock poisoned") = Some(pixmap);
+                    *reuse_pixmap = Some(pixmap);
                 }
 
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -795,10 +814,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 ))
             };
 
-            let render_with_list = |(seq, page_idx): (usize, usize),
-                                    list: Arc<DisplayList>,
-                                    t0: Instant|
-             -> CliResult<(usize, PageRenderOutcome)> {
+            let build_list_renderer = |list: &DisplayList| -> Renderer {
                 let transform = compute_transform(
                     list.bounds(),
                     eff_dpi_x,
@@ -814,14 +830,22 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 });
 
                 let (separations, spot_names) = if eff_spots {
-                    let seps = collect_spot_separations(&list);
+                    let seps = collect_spot_separations(list);
                     let names: Vec<String> = seps.spots().map(|s| s.name().to_owned()).collect();
                     (Some(seps), names)
                 } else {
                     (None, Vec::new())
                 };
 
-                let renderer = get_renderer(transform, separations, spot_names);
+                get_renderer(transform, separations, spot_names)
+            };
+
+            let render_with_list = |(seq, page_idx): (usize, usize),
+                                    list: Arc<DisplayList>,
+                                    t0: Instant,
+                                    bufs: &mut WorkerBufs|
+             -> CliResult<(usize, PageRenderOutcome)> {
+                let renderer = build_list_renderer(&list);
 
                 // Stream bands directly into band encoders when -B is requested without MD5 or
                 // full-page photo/spot post-processing.
@@ -899,28 +923,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 } else if let Some(bh) = eff_band {
                     render_banded_into_pixmap(&renderer, &list, bh)?
                 } else {
-                    let mut reuse_slot = pixmap_reuse
-                        .lock()
-                        .expect("pixmap reuse lock poisoned")
-                        .take();
-                    let mut scratch = scratch_reuse
-                        .lock()
-                        .expect("scratch reuse lock poisoned")
-                        .pop()
-                        .unwrap_or_default();
-                    let rendered =
-                        renderer.render_reusing_with_scratch(&list, &mut scratch, &mut reuse_slot);
-                    scratch_reuse
-                        .lock()
-                        .expect("scratch reuse lock poisoned")
-                        .push(scratch);
-                    rendered?
+                    renderer.render_reusing_with_scratch(
+                        &list,
+                        &mut bufs.scratch,
+                        &mut bufs.pixmap,
+                    )?
                 };
                 drop(list);
-                finalize_pixmap((seq, page_idx), pixmap, &renderer, t0)
+                finalize_pixmap((seq, page_idx), pixmap, &renderer, t0, &mut bufs.pixmap)
             };
 
-            let pdf_direct = custom_pdf.as_ref().or_else(|| doc.as_pdf());
             let can_stream_pdf = pdf_direct.is_some()
                 && page_box_name.is_none()
                 && clip_rect.is_none()
@@ -929,77 +941,69 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 && eff_band.is_none()
                 && !eff_spots;
 
-            let render_fn =
-                |(seq, page_idx): (usize, usize)| -> CliResult<(usize, PageRenderOutcome)> {
-                    let t0 = Instant::now();
-                    if can_stream_pdf && let Some(pdf) = pdf_direct {
-                        let file = pdf.file();
-                        let page = file.page(page_idx)?;
-                        let bounds = page.geometry(file).bounds();
-                        let transform = compute_transform(
-                            bounds,
-                            eff_dpi_x,
-                            eff_dpi_y,
-                            eff_rotation,
-                            eff_width,
-                            eff_height,
-                            fit_exact,
-                        )
-                        .unwrap_or_else(|| {
-                            let s = eff_dpi_x / 72.0;
-                            Matrix::scale(s, s)
-                        });
-                        let renderer = get_renderer(transform, None, Vec::new());
-                        if no_display_list || renderer.is_single_tile(bounds) {
-                            let mut page_opts = PageOptions::default();
-                            page_opts.usage = Usage::View;
-                            page_opts.parts = PageParts::All;
-                            page_opts.cancel = doc.cancel_token().clone();
+            let render_fn = |(seq, page_idx): (usize, usize),
+                             bufs: &mut WorkerBufs|
+             -> CliResult<(usize, PageRenderOutcome)> {
+                let t0 = Instant::now();
+                if can_stream_pdf && let Some(pdf) = pdf_direct {
+                    let file = pdf.file();
+                    let page = file.page(page_idx)?;
+                    let bounds = page.geometry(file).bounds();
+                    let transform = compute_transform(
+                        bounds,
+                        eff_dpi_x,
+                        eff_dpi_y,
+                        eff_rotation,
+                        eff_width,
+                        eff_height,
+                        fit_exact,
+                    )
+                    .unwrap_or_else(|| {
+                        let s = eff_dpi_x / 72.0;
+                        Matrix::scale(s, s)
+                    });
+                    let renderer = get_renderer(transform, None, Vec::new());
+                    if no_display_list || renderer.is_single_tile(bounds) {
+                        let mut page_opts = PageOptions::default();
+                        page_opts.usage = Usage::View;
+                        page_opts.parts = PageParts::All;
+                        page_opts.cancel = doc.cancel_token().clone();
 
-                            let mut reuse_slot = pixmap_reuse
-                                .lock()
-                                .expect("pixmap reuse lock poisoned")
-                                .take();
-                            let mut scratch = scratch_reuse
-                                .lock()
-                                .expect("scratch reuse lock poisoned")
-                                .pop()
-                                .unwrap_or_default();
-                            let rendered = renderer.render_into_reusing(
-                                bounds,
-                                &mut scratch,
-                                &mut reuse_slot,
-                                |device| {
-                                    pdf.interpret_into(page_idx, &page_opts, device).map_err(
-                                        |err| match err {
-                                            PageError::Cancelled => DeviceError::Cancelled,
-                                            PageError::LimitExceeded(what) => {
-                                                DeviceError::LimitExceeded(what)
-                                            }
-                                            other => DeviceError::Other(Box::new(other)),
-                                        },
-                                    )
-                                },
-                            );
-                            scratch_reuse
-                                .lock()
-                                .expect("scratch reuse lock poisoned")
-                                .push(scratch);
-                            let pixmap = rendered?;
-                            return finalize_pixmap((seq, page_idx), pixmap, &renderer, t0);
-                        }
+                        let pixmap = renderer.render_into_reusing(
+                            bounds,
+                            &mut bufs.scratch,
+                            &mut bufs.pixmap,
+                            |device| {
+                                pdf.interpret_into(page_idx, &page_opts, device)
+                                    .map_err(|err| match err {
+                                        PageError::Cancelled => DeviceError::Cancelled,
+                                        PageError::LimitExceeded(what) => {
+                                            DeviceError::LimitExceeded(what)
+                                        }
+                                        other => DeviceError::Other(Box::new(other)),
+                                    })
+                            },
+                        )?;
+                        return finalize_pixmap(
+                            (seq, page_idx),
+                            pixmap,
+                            &renderer,
+                            t0,
+                            &mut bufs.pixmap,
+                        );
                     }
-                    let list = load_page_list(
-                        &doc,
-                        custom_pdf.as_ref(),
-                        page_idx,
-                        page_box_name,
-                        clip_rect,
-                        clip_filter,
-                        disable_icc,
-                    )?;
-                    render_with_list((seq, page_idx), list, t0)
-                };
+                }
+                let list = load_page_list(
+                    &doc,
+                    custom_pdf.as_ref(),
+                    page_idx,
+                    page_box_name,
+                    clip_rect,
+                    clip_filter,
+                    disable_icc,
+                )?;
+                render_with_list((seq, page_idx), list, t0, bufs)
+            };
 
             let mut blank_pages: Vec<usize> = Vec::new();
             let mut handle_outcome =
@@ -1080,20 +1084,291 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     Ok(())
                 };
 
+            let streaming_stdout = !json_mode
+                && !discard_output
+                && (output_path == Some("-") || output_path.is_none());
+
             if use_parallel {
-                let outcomes: Vec<(usize, Result<PageRenderOutcome, CliError>)> =
-                    run_with_threads(threads, || {
-                        indexed_pages
-                            .par_iter()
-                            .map(|&(seq, idx)| match render_fn((seq, idx)) {
-                                Ok((i, out)) => (i, Ok(out)),
-                                Err(err) => (idx, Err(err)),
-                            })
-                            .collect()
-                    });
-                for (page_idx, res) in outcomes {
-                    handle_outcome(page_idx, res)?;
-                }
+                let scheduled = schedule_pages_heavy_first(&indexed_pages, &page_weights);
+                let spawn_count = if allow_band_split {
+                    worker_count
+                } else {
+                    worker_count.min(indexed_pages.len())
+                };
+
+                let queue = Arc::new((
+                    Mutex::new(DrawQueueState {
+                        pages: VecDeque::from(scheduled),
+                        bands: VecDeque::new(),
+                        pending_splits: 0,
+                        aborted: false,
+                    }),
+                    Condvar::new(),
+                ));
+
+                std::thread::scope(|scope| -> CliResult<()> {
+                    let (tx, rx) = channel::<(usize, usize, Result<PageRenderOutcome, CliError>)>();
+                    let render_fn_ref = &render_fn;
+                    let render_with_list_ref = &render_with_list;
+                    let build_list_renderer_ref = &build_list_renderer;
+                    let finalize_pixmap_ref = &finalize_pixmap;
+                    let doc_ref = &doc;
+                    let custom_pdf_ref = custom_pdf.as_ref();
+
+                    for _ in 0..spawn_count {
+                        let queue_ref = Arc::clone(&queue);
+                        let worker_tx = tx.clone();
+                        scope.spawn(move || {
+                            let mut bufs = WorkerBufs::default();
+                            let run_band = |task: BandTask,
+                                            bufs: &mut WorkerBufs,
+                                            tx_out: &Sender<(
+                                usize,
+                                usize,
+                                Result<PageRenderOutcome, CliError>,
+                            )>| {
+                                let BandTask {
+                                    job,
+                                    band_idx,
+                                    band_rect,
+                                } = task;
+                                let part_res =
+                                    render_band_slice(&job.renderer, &job.list, band_rect);
+                                let finished = {
+                                    let mut accum =
+                                        job.completed.lock().expect("band job lock poisoned");
+                                    match part_res {
+                                        Ok(pm) => {
+                                            if let Some(slot) = accum.bands.get_mut(band_idx) {
+                                                *slot = Some(pm);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            if accum.failed.is_none() {
+                                                accum.failed = Some(err);
+                                            }
+                                        }
+                                    }
+                                    accum.remaining = accum.remaining.saturating_sub(1);
+                                    if accum.remaining == 0 {
+                                        let bands = std::mem::take(&mut accum.bands);
+                                        let failed = accum.failed.take();
+                                        Some((bands, failed))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some((bands, failed)) = finished {
+                                    let outcome_res =
+                                        match failed {
+                                            Some(err) => Err(err),
+                                            None => assemble_band_pixmaps(
+                                                job.full_area,
+                                                bands,
+                                                job.renderer.options().limits.max_bitmap,
+                                                &mut bufs.pixmap,
+                                            )
+                                            .and_then(|whole| {
+                                                finalize_pixmap_ref(
+                                                    (job.seq, job.page_idx),
+                                                    whole,
+                                                    &job.renderer,
+                                                    job.started,
+                                                    &mut bufs.pixmap,
+                                                )
+                                                .map(|(_, out)| out)
+                                            }),
+                                        };
+                                    let _ = tx_out.send((job.seq, job.page_idx, outcome_res));
+                                }
+                            };
+
+                            loop {
+                                let claimed = {
+                                    let (lock, cvar) = &*queue_ref;
+                                    let mut st = lock.lock().expect("draw queue lock poisoned");
+                                    loop {
+                                        if st.aborted {
+                                            break DrawClaim::Done;
+                                        }
+                                        if let Some(band) = st.bands.pop_front() {
+                                            break DrawClaim::Band(band);
+                                        }
+                                        if let Some((seq, page_idx, weight)) = st.pages.pop_front()
+                                        {
+                                            let remaining_pages = st.pages.len();
+                                            let want_split = allow_band_split
+                                                && remaining_pages + 1 < spawn_count
+                                                && (weight >= BAND_SPLIT_MIN_WEIGHT
+                                                    || remaining_pages == 0);
+                                            if want_split {
+                                                st.pending_splits += 1;
+                                            }
+                                            break DrawClaim::Page {
+                                                seq,
+                                                page_idx,
+                                                remaining_pages,
+                                                want_split,
+                                            };
+                                        }
+                                        if st.pending_splits > 0 {
+                                            st = cvar.wait(st).expect("draw queue lock poisoned");
+                                            continue;
+                                        }
+                                        break DrawClaim::Done;
+                                    }
+                                };
+
+                                match claimed {
+                                    DrawClaim::Done => break,
+                                    DrawClaim::Band(task) => run_band(task, &mut bufs, &worker_tx),
+                                    DrawClaim::Page {
+                                        seq,
+                                        page_idx,
+                                        remaining_pages: _,
+                                        want_split: false,
+                                    } => {
+                                        let res = render_fn_ref((seq, page_idx), &mut bufs)
+                                            .map(|(_, out)| out);
+                                        if worker_tx.send((seq, page_idx, res)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    DrawClaim::Page {
+                                        seq,
+                                        page_idx,
+                                        remaining_pages,
+                                        want_split: true,
+                                    } => {
+                                        let t0 = Instant::now();
+                                        let guard = PendingSplitGuard::new(&queue_ref);
+                                        let list = match load_page_list(
+                                            doc_ref,
+                                            custom_pdf_ref,
+                                            page_idx,
+                                            page_box_name,
+                                            clip_rect,
+                                            clip_filter,
+                                            disable_icc,
+                                        ) {
+                                            Ok(l) => l,
+                                            Err(err) => {
+                                                drop(guard);
+                                                let _ = worker_tx.send((seq, page_idx, Err(err)));
+                                                continue;
+                                            }
+                                        };
+                                        let renderer = build_list_renderer_ref(&list);
+                                        let full_area = renderer.area(&list);
+                                        let num_bands = if !full_area.is_empty()
+                                            && full_area.height() >= BAND_SPLIT_MIN_HEIGHT
+                                            && list.len() >= BAND_SPLIT_MIN_EVENTS
+                                        {
+                                            let free_threads = spawn_count
+                                                .saturating_sub(remaining_pages)
+                                                .clamp(2, MAX_BANDS_PER_PAGE);
+                                            let max_by_height = (full_area.height()
+                                                / BAND_SPLIT_MIN_STRIP_HEIGHT)
+                                                as usize;
+                                            free_threads.min(max_by_height).max(1)
+                                        } else {
+                                            1
+                                        };
+
+                                        if num_bands > 1 {
+                                            let band_rects =
+                                                compute_horizontal_bands(full_area, num_bands);
+                                            let actual_bands = band_rects.len();
+                                            let job = Arc::new(BandPageJob {
+                                                seq,
+                                                page_idx,
+                                                list,
+                                                renderer,
+                                                full_area,
+                                                started: t0,
+                                                completed: Mutex::new(BandJobAccum {
+                                                    bands: vec![None; actual_bands],
+                                                    remaining: actual_bands,
+                                                    failed: None,
+                                                }),
+                                            });
+                                            let mut extra_tasks =
+                                                Vec::with_capacity(actual_bands.saturating_sub(1));
+                                            for (band_idx, &band_rect) in
+                                                band_rects.iter().enumerate().skip(1)
+                                            {
+                                                extra_tasks.push(BandTask {
+                                                    job: Arc::clone(&job),
+                                                    band_idx,
+                                                    band_rect,
+                                                });
+                                            }
+                                            guard.release_with_bands(extra_tasks);
+                                            run_band(
+                                                BandTask {
+                                                    job,
+                                                    band_idx: 0,
+                                                    band_rect: band_rects[0],
+                                                },
+                                                &mut bufs,
+                                                &worker_tx,
+                                            );
+                                        } else {
+                                            drop(guard);
+                                            let res = render_with_list_ref(
+                                                (seq, page_idx),
+                                                list,
+                                                t0,
+                                                &mut bufs,
+                                            )
+                                            .map(|(_, out)| out);
+                                            if worker_tx.send((seq, page_idx, res)).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    drop(tx);
+
+                    let mut pending: BTreeMap<usize, (usize, Result<PageRenderOutcome, CliError>)> =
+                        BTreeMap::new();
+                    let mut next_seq = 0_usize;
+                    let mut fatal_err: Option<CliError> = None;
+
+                    for (seq, page_idx, res) in rx {
+                        if fatal_err.is_some() {
+                            continue;
+                        }
+                        pending.insert(seq, (page_idx, res));
+                        while let Some((p_idx, p_res)) = pending.remove(&next_seq) {
+                            next_seq += 1;
+                            if let Err(err) = handle_outcome(p_idx, p_res) {
+                                let (lock, cvar) = &*queue;
+                                let mut st = lock.lock().expect("draw queue lock poisoned");
+                                st.aborted = true;
+                                cvar.notify_all();
+                                fatal_err = Some(err);
+                                break;
+                            }
+                            if streaming_stdout && let Err(err) = io.stdout.flush() {
+                                let (lock, cvar) = &*queue;
+                                let mut st = lock.lock().expect("draw queue lock poisoned");
+                                st.aborted = true;
+                                cvar.notify_all();
+                                fatal_err = Some(err.into());
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(err) = fatal_err {
+                        return Err(err);
+                    }
+                    Ok(())
+                })?;
             } else if parallel_interpret && indexed_pages.len() > 1 {
                 std::thread::scope(|scope| -> CliResult<()> {
                     let (tx, rx) = sync_channel::<((usize, usize), CliResult<Arc<DisplayList>>)>(1);
@@ -1116,19 +1391,27 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             }
                         }
                     });
+                    let mut bufs = WorkerBufs::default();
                     for ((seq, idx), list_res) in rx {
                         let t0 = Instant::now();
                         let res = list_res
-                            .and_then(|list| render_with_list((seq, idx), list, t0))
+                            .and_then(|list| render_with_list((seq, idx), list, t0, &mut bufs))
                             .map(|(_, out)| out);
                         handle_outcome(idx, res)?;
+                        if streaming_stdout {
+                            io.stdout.flush()?;
+                        }
                     }
                     Ok(())
                 })?;
             } else {
+                let mut bufs = WorkerBufs::default();
                 for &(seq, idx) in &indexed_pages {
-                    let res = render_fn((seq, idx)).map(|(_, out)| out);
+                    let res = render_fn((seq, idx), &mut bufs).map(|(_, out)| out);
                     handle_outcome(idx, res)?;
+                    if streaming_stdout {
+                        io.stdout.flush()?;
+                    }
                 }
             }
             for w in render_diagnostics.take() {
@@ -1505,6 +1788,222 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+/// Minimum rendered pixel height before splitting a tail page into parallel horizontal bands.
+const BAND_SPLIT_MIN_HEIGHT: u32 = 256;
+
+/// Minimum height of each parallel band strip in pixels so scheduling overhead stays negligible.
+const BAND_SPLIT_MIN_STRIP_HEIGHT: u32 = 64;
+
+/// Minimum display-list event count before splitting a tail page across idle worker threads.
+const BAND_SPLIT_MIN_EVENTS: usize = 64;
+
+/// Minimum estimated `PDF` page content byte weight to treat a page as heavy for band splitting.
+const BAND_SPLIT_MIN_WEIGHT: usize = 8_192;
+
+/// Upper bound on parallel bands created for a single page.
+const MAX_BANDS_PER_PAGE: usize = 16;
+
+/// Per-worker reusable [`Pixmap`] and [`RenderScratch`] buffers (`P-5`), avoiding lock contention
+/// and per-page allocations across threads.
+#[derive(Default)]
+struct WorkerBufs {
+    pixmap: Option<Pixmap>,
+    scratch: RenderScratch,
+}
+
+struct BandPageJob {
+    seq: usize,
+    page_idx: usize,
+    list: Arc<DisplayList>,
+    renderer: Renderer,
+    full_area: IntRect,
+    started: Instant,
+    completed: Mutex<BandJobAccum>,
+}
+
+struct BandJobAccum {
+    bands: Vec<Option<Pixmap>>,
+    remaining: usize,
+    failed: Option<CliError>,
+}
+
+struct BandTask {
+    job: Arc<BandPageJob>,
+    band_idx: usize,
+    band_rect: IntRect,
+}
+
+struct DrawQueueState {
+    pages: VecDeque<(usize, usize, usize)>,
+    bands: VecDeque<BandTask>,
+    pending_splits: usize,
+    aborted: bool,
+}
+
+enum DrawClaim {
+    Band(BandTask),
+    Page {
+        seq: usize,
+        page_idx: usize,
+        remaining_pages: usize,
+        want_split: bool,
+    },
+    Done,
+}
+
+/// Panic-safe guard decrementing `pending_splits` and waking sleeping workers if a split attempt
+/// exits early or encounters an error.
+struct PendingSplitGuard<'a> {
+    queue: &'a (Mutex<DrawQueueState>, Condvar),
+    armed: bool,
+}
+
+impl<'a> PendingSplitGuard<'a> {
+    const fn new(queue: &'a (Mutex<DrawQueueState>, Condvar)) -> Self {
+        Self { queue, armed: true }
+    }
+
+    fn release_with_bands(mut self, extra_bands: Vec<BandTask>) {
+        let (lock, cvar) = self.queue;
+        let mut st = lock.lock().expect("draw queue lock poisoned");
+        for task in extra_bands {
+            st.bands.push_back(task);
+        }
+        st.pending_splits = st.pending_splits.saturating_sub(1);
+        self.armed = false;
+        cvar.notify_all();
+    }
+}
+
+impl Drop for PendingSplitGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let (lock, cvar) = self.queue;
+            let mut st = lock.lock().expect("draw queue lock poisoned");
+            st.pending_splits = st.pending_splits.saturating_sub(1);
+            cvar.notify_all();
+        }
+    }
+}
+
+fn effective_worker_threads(threads: Option<usize>) -> usize {
+    match threads {
+        Some(n) => n.max(1),
+        None => std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+    }
+}
+
+/// Estimates relative page render cost from `PDF` `/Contents` stream byte sizes and `/XObject`
+/// count so heavier pages start first and do not tail-stall multi-threaded rendering.
+fn estimate_pdf_page_weight(pdf: &PdfDocument, page_idx: usize) -> usize {
+    let file = pdf.file();
+    let Ok(page) = file.page(page_idx) else {
+        return 0;
+    };
+    let mut weight = match file.get(page.dict(), "Contents") {
+        Object::Stream(stream) => stream.data.len(),
+        Object::Array(items) => items
+            .iter()
+            .filter_map(|item| match file.resolve(item) {
+                Object::Stream(stream) => Some(stream.data.len()),
+                _ => None,
+            })
+            .fold(0_usize, usize::saturating_add),
+        _ => 0,
+    };
+    if let Object::Dict(resources) = file.get(page.dict(), "Resources")
+        && let Object::Dict(xobjects) = file.get(&resources, "XObject")
+    {
+        weight = weight.saturating_add(xobjects.len().saturating_mul(4_096));
+    }
+    weight
+}
+
+/// Orders `(seq, page_idx)` entries heaviest-first by `weights`, breaking ties by ascending `seq`
+/// so uniform-weight documents stream out in document order.
+pub(crate) fn schedule_pages_heavy_first(
+    indexed_pages: &[(usize, usize)],
+    weights: &[usize],
+) -> Vec<(usize, usize, usize)> {
+    let mut scheduled: Vec<(usize, usize, usize)> = Vec::with_capacity(indexed_pages.len());
+    for (&(seq, page_idx), &weight) in indexed_pages.iter().zip(weights.iter()) {
+        scheduled.push((seq, page_idx, weight));
+    }
+    scheduled.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    scheduled
+}
+
+/// Partitions `area` vertically into `num_bands` contiguous, non-empty horizontal strips.
+pub(crate) fn compute_horizontal_bands(area: IntRect, num_bands: usize) -> Vec<IntRect> {
+    if area.is_empty() {
+        return Vec::new();
+    }
+    if num_bands <= 1 {
+        return vec![area];
+    }
+    let total_h = area.height();
+    let count = u32::try_from(num_bands)
+        .unwrap_or(u32::MAX)
+        .min(total_h)
+        .max(1);
+    let base = total_h / count;
+    let rem = total_h % count;
+    let mut bands = Vec::with_capacity(count as usize);
+    let mut y = area.y0;
+    for i in 0..count {
+        let h = base + u32::from(i < rem);
+        let y1 = y.saturating_add_unsigned(h).min(area.y1);
+        bands.push(IntRect { y0: y, y1, ..area });
+        y = y1;
+    }
+    bands
+}
+
+fn render_band_slice(
+    renderer: &Renderer,
+    list: &DisplayList,
+    band_rect: IntRect,
+) -> CliResult<Pixmap> {
+    let mut band_opts = renderer.options().clone();
+    band_opts.area = Some(band_rect);
+    band_opts.splitting = Splitting::Whole;
+    let band_renderer = renderer.with_options_sharing_cache(band_opts);
+    let mut band_pm: Option<Pixmap> = None;
+    band_renderer.render_bands(list, band_rect.height().max(1), |pm| {
+        band_pm = Some(pm);
+        Ok(())
+    })?;
+    band_pm.ok_or_else(|| CliError::runtime("band slice produced no pixels"))
+}
+
+fn assemble_band_pixmaps(
+    full_area: IntRect,
+    bands: Vec<Option<Pixmap>>,
+    max_bitmap: usize,
+    reuse: &mut Option<Pixmap>,
+) -> CliResult<Pixmap> {
+    let mut iter = bands.into_iter();
+    let first = iter
+        .next()
+        .flatten()
+        .ok_or_else(|| CliError::runtime("banded parallel render produced no pixels"))?;
+    let mut whole = if let Some(mut existing) = reuse.take()
+        && existing.reset_cleared(full_area, first.format(), Background::Paper)
+    {
+        existing
+    } else {
+        Pixmap::new(full_area, first.format().clone(), max_bitmap)?
+    };
+    whole.set_resolution(first.resolution());
+    whole.copy_from(&first)?;
+    for part in iter {
+        let band =
+            part.ok_or_else(|| CliError::runtime("missing band slice in parallel render"))?;
+        whole.copy_from(&band)?;
+    }
+    Ok(whole)
 }
 
 /// Clip/mask filtering triggered by `-K` (drop text clips) and `-KK` (drop all clips and soft masks).
@@ -3561,5 +4060,68 @@ mod tests {
             resolve_draw_page_path(&literal, "single.png", 0, 37, 1),
             PathBuf::from("single.png")
         );
+    }
+
+    #[test]
+    fn heavy_first_scheduler_and_band_split_preserve_order_and_exact_pixels() {
+        // 1. Heavier pages start first; equal-weight pages preserve ascending seq order.
+        let indexed = [(0, 0), (1, 1), (2, 2), (3, 3)];
+        let weights = [1_000, 1_000, 90_000, 15_000];
+        let scheduled = schedule_pages_heavy_first(&indexed, &weights);
+        assert_eq!(
+            scheduled,
+            vec![(2, 2, 90_000), (3, 3, 15_000), (0, 0, 1_000), (1, 1, 1_000)]
+        );
+
+        // 2. Horizontal band partitioning covers the full height without gaps or overlap.
+        let full = IntRect::new(0, 0, 200, 303);
+        let rects = compute_horizontal_bands(full, 4);
+        assert_eq!(rects.len(), 4);
+        assert_eq!(rects[0].y0, 0);
+        assert_eq!(rects.last().expect("last band").y1, 303);
+        for pair in rects.windows(2) {
+            assert_eq!(pair[0].y1, pair[1].y0);
+        }
+
+        // 3. Band-split parallel slices assemble to pixel-for-pixel identical output vs whole render.
+        let bounds = Rect::new(0.0, 0.0, 120.0, 180.0);
+        let mut builder = DisplayList::builder(bounds);
+        for i in 0..80 {
+            let mut p = CorePath::new();
+            let y = (i as f32) * 2.1;
+            p.rect(Rect::new((i % 7) as f32 * 12.0, y, 105.0, y + 6.5));
+            builder.push(Event::FillPath {
+                path: Arc::new(p),
+                rule: FillRule::NonZero,
+                transform: Matrix::IDENTITY,
+                paint: Paint::rgb(
+                    ((i * 19) % 255) as f32 / 255.0,
+                    ((i * 43) % 255) as f32 / 255.0,
+                    ((i * 71) % 255) as f32 / 255.0,
+                )
+                .with_alpha(0.75),
+            });
+        }
+        let list = Arc::new(builder.finish());
+        let mut opts = RenderOptions::for_resolution(144.0);
+        opts.splitting = Splitting::Whole;
+        let renderer = Renderer::new(opts);
+        let whole = renderer.render(&list).expect("whole render");
+
+        let area = renderer.area(&list);
+        let bands: Vec<Option<Pixmap>> = compute_horizontal_bands(area, 4)
+            .into_iter()
+            .map(|r| Some(render_band_slice(&renderer, &list, r).expect("band render")))
+            .collect();
+        let mut reuse = None;
+        let assembled = assemble_band_pixmaps(
+            area,
+            bands,
+            renderer.options().limits.max_bitmap,
+            &mut reuse,
+        )
+        .expect("assemble bands");
+        assert_eq!(pixmap_md5(&assembled), pixmap_md5(&whole));
+        assert!(assembled == whole);
     }
 }

@@ -9,13 +9,13 @@ RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32
 RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and accessible **PDF/UA** (ISO 14289) profiles, plus **WTPDF** and custom declarative JSON compliance policies.
 
 !!! note "Built-In Validator Scope"
-    RuPDF's built-in validator checks structural syntax plus core PDF/A and PDF/UA rules (XMP metadata schema/property alignment, `pdfaid` part/conformance, `Interpolate` flags, annotation `/F` print flags and `/AP` appearance streams, `/CIDSet` completeness, graphics-state `/TR`/`/TR2` transfer functions, transparency rules, and LZW-to-Flate re-encoding during conversion). When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
+    RuPDF's built-in validator checks structural syntax plus PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules — including XMP specification property value-type and RDF container-kind validation, `pdfaid`, `Interpolate` flags, annotation `/F` print flags and `/AP` appearance streams, `/CIDSet`, transfer functions, transparency, and narrowed PDF/UA-1 structure/alt-text/role checks — tracked continuously in CI against the full public `veraPDF` corpus. When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
 
 ### Supported Profiles
 
 | Standard | Validation Levels | Conversion (`rupdf pdfa`) / Writer (`PdfWriter`) |
 |---|---|---|
-| **PDF/A** | `1b`, `2b`, `2u`, `3b`, `4`, `4f` (`--pdfa`), plus extended `1a`, `2a`, `3a`, `3u`, `4e`, `4f` (`--level`) | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `3u`, `3a`, `4`, `4e`, `4f` |
+| **PDF/A** | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f` (`--pdfa`), plus `3a`, `3u` (`--level`) | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `3u`, `3a`, `4`, `4e`, `4f` |
 | **PDF/UA** | `1`, `2` (`--pdfua`) | `PdfWriter` with `PdfUaLevel::Ua1` / `Ua2`, plus `rupdf tag --auto` auto-tagging |
 | **WTPDF** | `wtpdf`, `wtpdf-reuse` (`--level`) | Structural tag tree & metadata remediation |
 | **Custom Policy** | `--policy <rules.json>` (`check_policy`) | Declarative organizational checks |
@@ -79,7 +79,7 @@ rupdf validate --level pdfx-4 press.pdf
 
 RuPDF implements pure-Rust cryptographic signing and verification (ISO 32000-2 §12.8 and ETSI EN 319 142-1):
 
-- **Secure defaults:** New signatures default to **SHA-256** (`PAdES B-B`). Legacy SHA-1 signatures are verified with a warning and **refused** for creating new signatures.
+- **Secure defaults:** New signatures default to **SHA-256** (`PAdES B-B`). Legacy SHA-1 signatures are verified with a warning and **refused** for creating new signatures. Signing with an expired or not-yet-valid certificate emits a structured warning (and exits `3` when `--strict-warnings` is active).
 - **Profiles (`--level`):** `cms`, `b-b` (default), `b-t` (RFC 3161 timestamp), `b-lt` (`/DSS` validation data), and `b-lta` (long-term archival document timestamp).
 - **Algorithms & Signers:** PKCS#12 (`.pfx`/`.p12`) RSA/ECDSA, PureEdDSA **Ed25519** (`--ed25519`), or pluggable external HSM/KMS signing helpers (`--external-signer`).
 - **Verification & Trust Anchors:** Verify byte-range coverage, certificate chains against PEM roots (`--ca`) or EU Trusted Lists / LOTL XML (`--lotl`), offline CRL/OCSP files (`--crl`, `--ocsp-response`), or opt-in live AIA/OCSP/CRL fetches (`--aia`, `--revocation`).
@@ -135,10 +135,11 @@ rupdf clean -D -p "owner456" protected.pdf decrypted.pdf
 Drawing a black rectangle over sensitive text in a PDF does **not** remove the underlying characters — anyone can still copy or extract them. RuPDF's **`redact`** engine performs **true redaction** (`rupdf_pdf::protect::redact`):
 
 - Parses and rewrites page content streams, splitting text runs (`Tj`/`TJ`) and removing glyph operators that intersect redaction areas.
-- Scrubs intersecting pixels inside raster images (blackening redacted regions in the decoded image data rather than merely overlaying vector shapes) and removes intersecting vector paths and annotations.
+- Scrubs intersecting pixels inside raster images (blackening redacted regions in the decoded image data rather than merely overlaying vector shapes, and emitting a warning if a redacted image XObject is shared across pages) and removes intersecting vector paths and annotations.
 - Normalizes straight/curly apostrophes &amp; quotes (`'`/`’`/`‘`, `"`/`“`/`”`) and dash variants (`-`/`–`/`—`/`‐`) so searching `O'Neil` matches `O’Neil`.
-- Inspects and warns loudly about embedded attachments (`uninspected_attachments` in stderr and JSON), provides **`--scrub-attachments`** to strip embedded files during redaction, and returns exit code **`3`** if `0` matches are found (unless `--allow-empty` is passed) or if uninspected attachments remain.
-- Supports dry-run previews (`--preview`), literal text (`--text`), regular expressions (`--regex`), built-in **PII detectors** (`--pii email,card,ssn,phone,iban,ipv4,all`), explicit page coordinates (`--rect`), optional overlay text (`--overlay`), and post-redaction verification (`verify_text_absent`).
+- Inspects and warns loudly about embedded attachments across `/Names/EmbeddedFiles`, `/FileAttachment` annotations, and document/page `/AF` associated files (`uninspected_attachments` in stderr and JSON), provides **`--scrub-attachments`** to strip every attachment link and nullify underlying `/EF` stream objects, and returns exit code **`3`** if `0` matches are found (unless `--allow-empty` is passed) or if uninspected attachments remain.
+- Runs a **mandatory post-save re-open verification scan** (`verify_redacted_bytes`) across all streams, XObjects, metadata, annotations, bookmarks, and attachments (decoded as UTF-8, UTF-16BE/LE, and plain text). If any redacted term survives, the CLI deletes the output file and fails with exit code `3`.
+- Supports dry-run previews (`--preview`), literal text (`--text`), regular expressions (`--regex`), built-in **PII detectors** (`--pii email,card,ssn,phone,iban,ipv4,all`), explicit page coordinates (`--rect`), optional overlay text (`--overlay`), and metadata stripping (`strip_metadata`).
 
 ```bash
 # 1. Preview all matched PII regions without modifying the file

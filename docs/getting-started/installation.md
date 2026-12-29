@@ -2,21 +2,24 @@
 
 RuPDF ships prebuilt beta binaries and installers on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), modular Rust crates (`rupdf` and `ruoffice`), package-manager manifests, a browser starter WebViewer (`apps/webviewer/`), and native bindings for Python, C/C++, C# (.NET 8), Java, Android, Apple iOS/macOS, and WebAssembly/TypeScript.
 
-## Prebuilt Beta Releases (`v0.1.0-beta.1`)
+## Prebuilt Beta Releases (`v0.1.0-beta.2`)
 
-Download signed-checksum release artifacts directly from **[github.com/abelokoj/RuPDF/releases](https://github.com/abelokoj/RuPDF/releases)** and verify against `SHA256SUMS.txt`:
+Download verified release artifacts directly from **[github.com/abelokoj/RuPDF/releases](https://github.com/abelokoj/RuPDF/releases)** and check every download against `SHA256SUMS.txt`:
 
 | Platform | Artifacts Included |
 |---|---|
-| **Windows** (`x64`, `x86`, `arm64`) | CLI archive (`rupdf` + `rupdf-raster` shim + `rupdf-mcp`), dedicated desktop GUI installer (`RuPDF-Viewer-*.msi` / `.zip`), shared C/C++ SDK (`rupdf-c-sdk-*.zip`), static C/C++ archive (`rupdf-c-static-*.zip`), plus Winget (`packaging/winget/RuPDF.RuPDF.yaml`) &amp; Scoop (`packaging/scoop/rupdf.json`) manifest templates |
+| **Windows** (`x64`, `x86`, `arm64`) | CLI archive (`rupdf` + `rupdf-raster` shim + `rupdf-mcp`), dedicated desktop GUI installer (`RuPDF-Viewer-*.msi` / `.zip`), shared C/C++ SDK (`rupdf-c-sdk-*.zip`), static C/C++ archive (`rupdf-c-static-*.zip`), plus Winget (`packaging/winget/RuPDF.RuPDF.yaml`) &amp; Scoop (`packaging/scoop/rupdf.json`) templates. All binaries embed Win32 `VERSIONINFO` metadata and report version + release date via `--version` (not Authenticode-signed yet during beta). |
 | **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI tarballs (`rupdf` + `rupdf-raster` symlink + `rupdf-mcp`), `RuPDF-Viewer-*.dmg`, shared &amp; static C/C++ SDKs, plus Homebrew formula (`packaging/homebrew/rupdf.rb`) &amp; cask (`packaging/homebrew/rupdf-viewer.rb`) templates |
-| **Linux** (`x86_64`, `aarch64`, static `musl`, `i686`, `armv7`) | CLI tarballs, dedicated `rupdf-viewer` tarballs, `.deb` (`amd64`/`arm64`/`i386`/`armhf`), `.rpm` (`x86_64`/`aarch64`), shared &amp; static C/C++ SDKs, plus AppImage (`packaging/linux/appimage/AppRun`) &amp; Flatpak (`packaging/linux/flatpak/org.rupdf.Viewer.yml`) templates |
+| **Linux** (`x86_64`, `aarch64`, static `musl`, `i686`, `armv7`) | Built against **`glibc 2.35+`** (runs on Debian 12/13, Ubuntu 22.04/24.04/26.04, RHEL 9/10) plus zero-dependency static `musl` binaries. Includes CLI tarballs, dedicated `rupdf-viewer` tarballs, `.deb` (`amd64`/`arm64`/`i386`/`armhf`, with `libc6 (>= 2.35)` metadata and desktop icon), `.rpm` (`x86_64`/`aarch64`), shared &amp; static C/C++ SDKs, plus AppImage &amp; Flatpak templates |
 | **Apple iOS / macOS** | `rupdf-<tag>-apple-xcframework.zip` (`RuPDF.xcframework` + `Package.swift` + Swift wrapper + SwiftUI sample) |
 | **Android (API 24+)** | `rupdf-<tag>-android.aar` bundling all **4 ABIs** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) |
-| **Python 3.9+** | `cp39-abi3` wheels for Linux (`manylinux` + `musllinux`), Windows (`x64`/`x86`/`arm64`), macOS (`arm64`/`x86_64`), plus `sdist` |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf` `cp39-abi3` wheels for Linux (`manylinux` + `musllinux`), Windows (`x64`/`x86`/`arm64`), macOS (`arm64`/`x86_64`), plus clean `sdist` |
 | **WebAssembly / TS** | `rupdf-wasm-<tag>.tar.gz` (`web`, `bundler`, and `nodejs` targets + TypeScript declarations) |
 | **.NET 8 (C#)** | Multi-RID `RuPDF.<version>.nupkg` (`win-x64/x86/arm64`, `linux-x64/arm64/arm`, `osx-x64/arm64`) |
-| **Java (JVM 17+)** | `rupdf-*.jar`, clean `-sources.jar`, `-javadoc.jar`, and `rupdf-java-natives-<tag>.tar.gz` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0.jar` (bundles native JNI libs with automatic extraction on `Context.init()`), clean `-sources.jar`, `-javadoc.jar`, and `rupdf-java-natives-<tag>.tar.gz` |
+
+!!! note "Package Registry Pre-Publication Status"
+    During the `v0.1.0-beta.2` pre-release cycle, packages are distributed via **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases)** and Git dependencies until crates.io, PyPI (`pyrupdf`), npm (`@rupdf/wasm`), and NuGet (`RuPDF`) publication is enabled. Avoid running `pip install rupdf`: the `rupdf` name on PyPI belongs to an unrelated third-party project.
 
 ---
 
@@ -31,11 +34,11 @@ Download signed-checksum release artifacts directly from **[github.com/abelokoj/
 
 ### Unified `rupdf` Crate & Modular Cargo Features
 
-Add `rupdf` to your `Cargo.toml` (all seven additive features are enabled in `default` for out-of-the-box completeness):
+Add `rupdf` from Git in your `Cargo.toml` until crates.io publication is enabled (all seven additive features are enabled in `default` for out-of-the-box completeness):
 
 ```toml
 [dependencies]
-rupdf = "0.1"
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 ```
 
 Or pick only the subsystems your application needs with `default-features = false`:
@@ -43,7 +46,7 @@ Or pick only the subsystems your application needs with `default-features = fals
 ```toml
 [dependencies]
 # Minimal PDF-only engine (no e-books, Office, OCR, barcodes, JS, or 7z)
-rupdf = { version = "0.1", default-features = false, features = ["pdf"] }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
 ```
 
 | Feature | Default | Enables |
@@ -62,10 +65,10 @@ If you only need to read, render, extract tables/text from, template, or convert
 
 ```toml
 [dependencies]
-ruoffice = "0.1"
+ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
 
 # Or disable PDF export to omit `rupdf-pdf` as well:
-# ruoffice = { version = "0.1", default-features = false }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false }
 ```
 
 | Feature (`ruoffice`) | Default | Enables |
@@ -122,16 +125,16 @@ Build and install workspace binaries directly with Cargo:
 
 ---
 
-## Python (`rupdf`)
+## Python (`pyrupdf`)
 
-Requires **Python 3.9+** (`abi3-py39` wheel, releases the GIL for multi-threaded parallelism).
+Requires **Python 3.9+** (`abi3-py39` wheel, releases the GIL for multi-threaded parallelism). The official package name is **`pyrupdf`** (not `rupdf`, which belongs to an unrelated project on PyPI).
 
 === "Prebuilt Beta Wheel"
 
-    Download the wheel matching your OS/architecture from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) and install with `pip`:
+    Download the wheel matching your OS/architecture from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) and install with `pip` (once published on PyPI, `pip install pyrupdf` will install directly):
 
     ```bash
-    pip install rupdf-0.1.0-cp39-abi3-*.whl
+    pip install pyrupdf-0.1.0b2-cp39-abi3-*.whl
     ```
 
 === "From Source (Maturin)"
@@ -147,13 +150,13 @@ Requires **Python 3.9+** (`abi3-py39` wheel, releases the GIL for multi-threaded
     ```bash
     cd bindings/python
     maturin build --release
-    pip install target/wheels/rupdf-*.whl
+    pip install target/wheels/pyrupdf-*.whl
     ```
 
 === "Verify Installation"
 
     ```bash
-    python -c "import rupdf; print(rupdf.__version__)"
+    python -c "import pyrupdf; print(pyrupdf.__version__, pyrupdf.__release_date__)"
     ```
 
 ---

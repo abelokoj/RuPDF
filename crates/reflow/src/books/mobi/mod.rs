@@ -125,10 +125,10 @@ pub fn page_progression(data: Arc<[u8]>) -> Result<PageProgression, ReflowError>
 
 fn read_records(data: Arc<[u8]>) -> Result<Records, ReflowError> {
     if data.starts_with(b"TPZ") {
-        return Err(ReflowError::Unsupported("Topaz books"));
+        return Err(ReflowError::unsupported("Topaz books"));
     }
     if data.starts_with(b"CONT") || data.starts_with(b"\xEADRMION\xEE") {
-        return Err(ReflowError::Unsupported("KFX books"));
+        return Err(ReflowError::unsupported("KFX books"));
     }
     Records::parse(data).ok_or(ReflowError::Corrupt("list of the records"))
 }
@@ -325,7 +325,7 @@ impl Header {
                 (_, Some(huffman)) => huffman.unpack(record, &mut text, limit)?,
                 (NONE, _) => text.extend_from_slice(record),
                 (PALMDOC, _) => compression::palmdoc(record, &mut text),
-                _ => return Err(ReflowError::Unsupported("compression of the book")),
+                _ => return Err(ReflowError::unsupported("compression of the book")),
             }
             if text.len() > limit {
                 return Err(ReflowError::LimitExceeded("text of the book"));

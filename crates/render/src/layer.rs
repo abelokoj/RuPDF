@@ -139,6 +139,8 @@ pub(crate) struct Layer {
     /// Where the group has painted, when a knockout group needs to know.
     shape: Option<Plane>,
     is_knockout: bool,
+    /// Bounding box of pixels painted into this layer, or `None` while still untouched.
+    dirty: Option<IntRect>,
 }
 
 impl Layer {
@@ -151,6 +153,7 @@ impl Layer {
             own_alpha: None,
             shape: None,
             is_knockout: false,
+            dirty: None,
         }
     }
 
@@ -163,6 +166,63 @@ impl Layer {
     ) -> Result<Self, PixmapError> {
         let format = inks.format(AlphaChannel::Premultiplied, depth);
         Ok(Self::page(Pixmap::new(area, format, limit)?, inks))
+    }
+
+    /// Creates an isolated non-knockout group layer backed by an already-zeroed recycled pixmap.
+    pub(crate) fn from_recycled_isolated(pixmap: Pixmap, inks: Arc<Inks>) -> Self {
+        Self::page(pixmap, inks)
+    }
+
+    /// Records that pixels inside `rect` were written to this layer.
+    #[inline]
+    pub(crate) fn mark_dirty(&mut self, rect: IntRect) {
+        let rect = rect.intersect(self.area());
+        if !rect.is_empty() {
+            self.dirty = Some(match self.dirty {
+                Some(existing) => existing.union(rect),
+                None => rect,
+            });
+        }
+    }
+
+    /// Returns the painted bounding rectangle of this layer, or `None` if nothing was painted.
+    #[inline]
+    pub(crate) const fn dirty(&self) -> Option<IntRect> {
+        self.dirty
+    }
+
+    /// Returns the underlying pixmap after clearing only its painted dirty rectangle back to zero,
+    /// when this layer is a plain isolated transparent group eligible for buffer recycling.
+    pub(crate) fn into_recycled_pixmap(mut self) -> Option<Pixmap> {
+        if self.backdrop.is_some()
+            || self.own_alpha.is_some()
+            || self.shape.is_some()
+            || self.is_knockout
+        {
+            return None;
+        }
+        if let Some(dirty) = self.dirty {
+            let area = dirty.intersect(self.area());
+            if !area.is_empty() {
+                match self.depth() {
+                    Depth::Eight => {
+                        for y in area.y0..area.y1 {
+                            if let Some(row) = self.pixmap.part_mut::<u8>(y, area.x0, area.x1) {
+                                row.fill(0);
+                            }
+                        }
+                    }
+                    Depth::Sixteen => {
+                        for y in area.y0..area.y1 {
+                            if let Some(row) = self.pixmap.part_mut::<u16>(y, area.x0, area.x1) {
+                                row.fill(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(self.pixmap)
     }
 
     /// Creates the layer of a group drawn on this one.
@@ -230,6 +290,9 @@ impl Layer {
 
     /// Paints one run.
     pub(crate) fn composite(&mut self, run: &Run<'_>, colors: Colors<'_>, mixing: Mixing) {
+        if run.x0 < run.x1 {
+            self.mark_dirty(IntRect::new(run.x0, run.y, run.x1, run.y + 1));
+        }
         match self.depth() {
             Depth::Eight => self.composite_8(run, colors, mixing),
             Depth::Sixteen => self.composite_in::<u16>(run, colors, mixing),
@@ -576,7 +639,15 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                 if c0 == c1 && c1 == c2 && c2 == c3 {
                                     pixels.fill(c0);
                                 } else {
-                                    for p in pixels.as_chunks_mut::<4>().0 {
+                                    let tile: [u8; 16] = [
+                                        c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2, c3, c0, c1, c2,
+                                        c3,
+                                    ];
+                                    let (blocks, tail) = pixels.as_chunks_mut::<16>();
+                                    for block in blocks {
+                                        *block = tile;
+                                    }
+                                    for p in tail.as_chunks_mut::<4>().0 {
                                         p[0] = c0;
                                         p[1] = c1;
                                         p[2] = c2;
@@ -584,7 +655,16 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                                     }
                                 }
                             } else {
-                                for p in pixels.as_chunks_mut::<4>().0 {
+                                let (blocks, tail) = pixels.as_chunks_mut::<16>();
+                                for block in blocks {
+                                    for px in block.as_chunks_mut::<4>().0 {
+                                        px[0] = c0.saturating_add(px[0].mul(kept));
+                                        px[1] = c1.saturating_add(px[1].mul(kept));
+                                        px[2] = c2.saturating_add(px[2].mul(kept));
+                                        px[3] = c3.saturating_add(px[3].mul(kept));
+                                    }
+                                }
+                                for p in tail.as_chunks_mut::<4>().0 {
                                     p[0] = c0.saturating_add(p[0].mul(kept));
                                     p[1] = c1.saturating_add(p[1].mul(kept));
                                     p[2] = c2.saturating_add(p[2].mul(kept));
@@ -598,7 +678,13 @@ fn paint_over_8(pixels: &mut [u8], channels: usize, run: &Run<'_>, colors: Color
                             if kept == 0 {
                                 pixels.fill(c0);
                             } else {
-                                for p in pixels {
+                                let (blocks, tail) = pixels.as_chunks_mut::<16>();
+                                for block in blocks {
+                                    for p in block.iter_mut() {
+                                        *p = c0.saturating_add(p.mul(kept));
+                                    }
+                                }
+                                for p in tail {
                                     *p = c0.saturating_add(p.mul(kept));
                                 }
                             }
@@ -1389,5 +1475,36 @@ mod tests {
         let table = std::array::from_fn(|i| 255 - i as u8);
         let mask = layer.to_mask(MaskSource::Luminosity, Some(&table));
         assert!(mask.area().is_empty());
+    }
+
+    #[test]
+    fn dirty_rect_tracks_painted_region_and_recycling_zeroes_only_dirty_area() {
+        let inks = inks(&ColorSpace::device_gray());
+        let area = IntRect::new(0, 0, 8, 8);
+        let mut layer =
+            Layer::transparent(area, Arc::clone(&inks), Depth::Eight, LIMIT).expect("small layer");
+        assert!(layer.dirty().is_none());
+
+        let black = solid(0.0, 1.0);
+        let run = Run {
+            y: 3,
+            x0: 2,
+            x1: 5,
+            shape: Cover::FULL,
+            opacity: Cover::FULL,
+        };
+        layer.composite(&run, Colors::Solid(&black), mixing(BlendMode::Normal));
+        assert_eq!(layer.dirty(), Some(IntRect::new(2, 3, 5, 4)));
+
+        let recycled = layer
+            .into_recycled_pixmap()
+            .expect("isolated group pixmap is recyclable");
+        let Samples::Eight(bytes) = recycled.samples() else {
+            panic!("expected 8-bit recycled pixmap");
+        };
+        assert!(
+            bytes.iter().all(|&b| b == 0),
+            "recycled pixmap must be cleanly zeroed"
+        );
     }
 }

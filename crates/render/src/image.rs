@@ -329,6 +329,36 @@ impl Loader<'_> {
         if let Some(prepared) = self.cache.images.get(&key) {
             return Ok(prepared);
         }
+        // Fast path for 1-bit monochrome scans/stencils: box-downsample directly from packed
+        // bit rows using 64-bit `count_ones()` without expanding to one byte per pixel.
+        if image.bits_per_component() == 1
+            && (size.0 < image.width() || size.1 < image.height())
+            && self.validate_source_dimensions(image, 0).is_ok()
+            && let Some(packed) =
+                image.decode_packed_1bit(self.options.limits.max_bitmap, &self.options.cancel)?
+        {
+            let (width, height) = (packed.width as usize, packed.height as usize);
+            let row_bytes = width.div_ceil(8);
+            if width > 0
+                && height > 0
+                && row_bytes
+                    .checked_mul(height)
+                    .is_some_and(|need| need <= packed.data.len())
+            {
+                let target = shrunk_size((width, height), size);
+                let samples = shrink_packed_1bit(&packed.data, (width, height), target);
+                let prepared = Prepared {
+                    width: target.0,
+                    height: target.1,
+                    channels: 1,
+                    is_opaque: false,
+                    samples: Samples::Eight(samples),
+                    _image: image.clone(),
+                };
+                let cost = prepared.bytes();
+                return Ok(self.cache.images.insert(key, Arc::new(prepared), cost));
+            }
+        }
         let raster = self.decode(image, reduction(image, size))?;
         if raster.components != 1 {
             return Err(ImageSourceError::Invalid("mask with several components"));
@@ -433,18 +463,63 @@ impl Loader<'_> {
         size: (u32, u32),
         conversion: &Conversion<'_>,
     ) -> Result<Prepared, ImageSourceError> {
-        let reduce = reduction(image, size);
-        let raster = self.decode(image, reduce)?;
         let source = &conversion.source;
         let components = source.components();
+        let colorants = conversion.inks.colorants();
+        let is_index = source.kind() == ColorSpaceKind::Indexed;
+        // Fast path for 1-bit monochrome scans (e.g. 400 DPI fax/JBIG2 pages drawn at 150 DPI):
+        // box-downsample packed bits directly with `u64::count_ones()` before color conversion,
+        // avoiding an intermediate full-resolution 1-byte-per-pixel expansion.
+        if image.bits_per_component() == 1
+            && components == 1
+            && !is_index
+            && image.matte().is_none()
+            && (size.0 < image.width() || size.1 < image.height())
+            && self.validate_source_dimensions(image, 0).is_ok()
+            && let Some(packed) =
+                image.decode_packed_1bit(self.options.limits.max_bitmap, &self.options.cancel)?
+        {
+            let (width, height) = (packed.width as usize, packed.height as usize);
+            let row_bytes = width.div_ceil(8);
+            if width > 0
+                && height > 0
+                && row_bytes
+                    .checked_mul(height)
+                    .is_some_and(|need| need <= packed.data.len())
+            {
+                let target = shrunk_size((width, height), size);
+                let bytes = target
+                    .0
+                    .checked_mul(target.1)
+                    .and_then(|pixels| pixels.checked_mul(colorants + 1))
+                    .and_then(|samples| samples.checked_mul(size_of::<S>()));
+                if bytes.is_none_or(|bytes| bytes > self.options.limits.max_bitmap) {
+                    return Err(ImageSourceError::Codec(CodecError::LimitExceeded));
+                }
+                let shrunk_u8 = shrink_packed_1bit(&packed.data, (width, height), target);
+                let samples: Vec<S> = shrunk_u8.into_iter().map(S::from_u8).collect();
+                let mut converted = vec![S::default(); target.0 * target.1 * (colorants + 1)];
+                conversion
+                    .link
+                    .convert_samples_opaque(source, &samples, &mut converted, colorants);
+                return Ok(Prepared {
+                    width: target.0,
+                    height: target.1,
+                    channels: colorants + 1,
+                    is_opaque: true,
+                    samples: S::store(converted),
+                    _image: image.clone(),
+                });
+            }
+        }
+        let reduce = reduction(image, size);
+        let raster = self.decode(image, reduce)?;
         if usize::from(raster.components) != components {
             return Err(ImageSourceError::Invalid("wrong number of components"));
         }
         let (mut width, mut height) = (raster.width as usize, raster.height as usize);
         let target = shrunk_size((width, height), size);
-        let colorants = conversion.inks.colorants();
         // Checked before anything of this size is allocated.
-        let is_index = source.kind() == ColorSpaceKind::Indexed;
         let pixels = if is_index {
             width * height
         } else {
@@ -658,6 +733,117 @@ impl Reach {
     }
 }
 
+/// Counts `1` bits in bit range `start..end` (MSB-first, bit 0 is the MSB of byte 0) of `row`
+/// using 64-bit `u64::count_ones()` popcount across full 8-byte words.
+#[inline]
+fn count_ones_bit_range(row: &[u8], start: usize, end: usize) -> u32 {
+    if start >= end {
+        return 0;
+    }
+    let first_word = start / 64;
+    let last_word = (end - 1) / 64;
+    let start_bit = start % 64;
+    let end_bit = ((end - 1) % 64) + 1;
+    let load_word = |word_idx: usize| -> u64 {
+        let byte_off = word_idx * 8;
+        if let Some(slice) = row.get(byte_off..byte_off + 8) {
+            u64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ])
+        } else {
+            let mut buf = [0_u8; 8];
+            if let Some(tail) = row.get(byte_off..) {
+                let avail = tail.len().min(8);
+                buf[..avail].copy_from_slice(&tail[..avail]);
+            }
+            u64::from_be_bytes(buf)
+        }
+    };
+    let lo_mask = if end_bit == 64 {
+        u64::MAX
+    } else {
+        u64::MAX << (64 - end_bit)
+    };
+    if first_word == last_word {
+        let hi_mask = u64::MAX >> start_bit;
+        return (load_word(first_word) & hi_mask & lo_mask).count_ones();
+    }
+    let mut total = (load_word(first_word) & (u64::MAX >> start_bit)).count_ones();
+    for word_idx in (first_word + 1)..last_word {
+        total += load_word(word_idx).count_ones();
+    }
+    total += (load_word(last_word) & lo_mask).count_ones();
+    total
+}
+
+/// Box-downsamples tightly packed MSB-first 1-bit rows (`width.div_ceil(8)` bytes per row)
+/// directly to 8-bit grayscale (`0..=255`) using 64-bit popcount (`u64::count_ones()`).
+fn shrink_packed_1bit(
+    packed: &[u8],
+    (width, height): (usize, usize),
+    (new_width, new_height): (usize, usize),
+) -> Vec<u8> {
+    let row_bytes = width.div_ceil(8);
+    let columns = Reach::all(width, new_width);
+    let rows = Reach::all(height, new_height);
+    let scale = (new_width as f32 / width as f32) * (new_height as f32 / height as f32) * 255.0;
+    let mut out = Vec::with_capacity(new_width * new_height);
+    let mut line = vec![0.0_f32; new_width];
+    let mut sums = vec![0.0_f32; new_width];
+    let mut loaded = None;
+    for reach in &rows {
+        sums.fill(0.0);
+        for y in reach.first..reach.end {
+            if loaded != Some(y) {
+                let start = y * row_bytes;
+                let row = packed.get(start..start + row_bytes).unwrap_or(&[]);
+                average_packed_1bit_row(row, &columns, &mut line);
+                loaded = Some(y);
+            }
+            add_weighted_f32(&mut sums, &line, reach.weight(y));
+        }
+        out.extend(
+            sums.iter()
+                .map(|&sum| (sum * scale).clamp(0.0, 255.0).round() as u8),
+        );
+    }
+    out
+}
+
+#[inline]
+fn bit_at(row: &[u8], x: usize) -> f32 {
+    let byte = row.get(x >> 3).copied().unwrap_or(0);
+    f32::from((byte >> (7 - (x & 7))) & 1)
+}
+
+fn average_packed_1bit_row(row: &[u8], columns: &[Reach], line: &mut [f32]) {
+    for (reach, dst) in columns.iter().zip(line.iter_mut()) {
+        if reach.first + 1 >= reach.end {
+            *dst = bit_at(row, reach.first) * reach.first_weight;
+        } else {
+            let interior = count_ones_bit_range(row, reach.first + 1, reach.end - 1) as f32;
+            *dst = bit_at(row, reach.first) * reach.first_weight
+                + interior
+                + bit_at(row, reach.end - 1) * reach.last_weight;
+        }
+    }
+}
+
+/// Vectorization-friendly `sums[i] += weight * line[i]` over 8-float chunks (100% safe Rust).
+#[inline]
+fn add_weighted_f32(sums: &mut [f32], line: &[f32], weight: f32) {
+    let (sum_chunks, sum_rem) = sums.as_chunks_mut::<8>();
+    let (line_chunks, line_rem) = line.as_chunks::<8>();
+    for (s, l) in sum_chunks.iter_mut().zip(line_chunks) {
+        for i in 0..8 {
+            s[i] += weight * l[i];
+        }
+    }
+    for (s, l) in sum_rem.iter_mut().zip(line_rem) {
+        *s += weight * *l;
+    }
+}
+
 /// Shrinks interleaved pixels by averaging all source pixels under each new one.
 fn shrink<S: Sample>(
     samples: Cow<'_, [S]>,
@@ -684,10 +870,7 @@ fn shrink<S: Sample>(
                 average_row(row, channels, &columns, &mut line);
                 loaded = Some(y);
             }
-            let weight = reach.weight(y);
-            for (sum, value) in sums.iter_mut().zip(&line) {
-                *sum += weight * value;
-            }
+            add_weighted_f32(&mut sums, &line, reach.weight(y));
         }
         out.extend(sums.iter().map(|sum| S::from_unit(sum * scale)));
     }
@@ -695,15 +878,87 @@ fn shrink<S: Sample>(
 }
 
 fn average_row<S: Sample>(row: &[S], channels: usize, columns: &[Reach], line: &mut [f32]) {
-    for (reach, out) in columns.iter().zip(line.chunks_exact_mut(channels)) {
-        out.fill(0.0);
-        let pixels = row
-            .get(reach.first * channels..reach.end * channels)
-            .unwrap_or(&[]);
-        for (index, pixel) in pixels.chunks_exact(channels).enumerate() {
-            let weight = reach.weight(reach.first + index);
-            for (sum, sample) in out.iter_mut().zip(pixel) {
-                *sum += weight * sample.to_unit();
+    match channels {
+        1 => {
+            for (reach, out) in columns.iter().zip(line.iter_mut()) {
+                let pixels = row.get(reach.first..reach.end).unwrap_or(&[]);
+                let mut sum = 0.0_f32;
+                if let Some((&first, rest)) = pixels.split_first() {
+                    sum += reach.first_weight * first.to_unit();
+                    if let Some((&last, middle)) = rest.split_last() {
+                        for &sample in middle {
+                            sum += sample.to_unit();
+                        }
+                        sum += reach.last_weight * last.to_unit();
+                    }
+                }
+                *out = sum;
+            }
+        }
+        3 => {
+            for (reach, out) in columns.iter().zip(line.as_chunks_mut::<3>().0.iter_mut()) {
+                let pixels = row
+                    .get(reach.first * 3..reach.end * 3)
+                    .unwrap_or(&[])
+                    .as_chunks::<3>()
+                    .0;
+                let mut acc = [0.0_f32; 3];
+                if let Some((first, rest)) = pixels.split_first() {
+                    for c in 0..3 {
+                        acc[c] += reach.first_weight * first[c].to_unit();
+                    }
+                    if let Some((last, middle)) = rest.split_last() {
+                        for pixel in middle {
+                            for c in 0..3 {
+                                acc[c] += pixel[c].to_unit();
+                            }
+                        }
+                        for c in 0..3 {
+                            acc[c] += reach.last_weight * last[c].to_unit();
+                        }
+                    }
+                }
+                *out = acc;
+            }
+        }
+        4 => {
+            for (reach, out) in columns.iter().zip(line.as_chunks_mut::<4>().0.iter_mut()) {
+                let pixels = row
+                    .get(reach.first * 4..reach.end * 4)
+                    .unwrap_or(&[])
+                    .as_chunks::<4>()
+                    .0;
+                let mut acc = [0.0_f32; 4];
+                if let Some((first, rest)) = pixels.split_first() {
+                    for c in 0..4 {
+                        acc[c] += reach.first_weight * first[c].to_unit();
+                    }
+                    if let Some((last, middle)) = rest.split_last() {
+                        for pixel in middle {
+                            for c in 0..4 {
+                                acc[c] += pixel[c].to_unit();
+                            }
+                        }
+                        for c in 0..4 {
+                            acc[c] += reach.last_weight * last[c].to_unit();
+                        }
+                    }
+                }
+                *out = acc;
+            }
+        }
+        _ => {
+            for (reach, out) in columns.iter().zip(line.chunks_exact_mut(channels)) {
+                out.fill(0.0);
+                let pixels = row
+                    .get(reach.first * channels..reach.end * channels)
+                    .unwrap_or(&[]);
+                for (index, pixel) in pixels.chunks_exact(channels).enumerate() {
+                    let weight = reach.weight(reach.first + index);
+                    for (sum, sample) in out.iter_mut().zip(pixel) {
+                        *sum += weight * sample.to_unit();
+                    }
+                }
             }
         }
     }
@@ -1912,5 +2167,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shrink_packed_1bit_matches_expanded_byte_shrink_across_ratios() {
+        for &((w, h), (nw, nh)) in &[
+            ((400, 300), (150, 113)),
+            ((257, 193), (64, 48)),
+            ((128, 64), (17, 13)),
+            ((65, 33), (20, 11)),
+        ] {
+            let row_bytes = w.div_ceil(8);
+            let mut packed = vec![0_u8; row_bytes * h];
+            let mut expanded = vec![0_u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    // Deterministic high-frequency + block pattern crossing 64-bit word boundaries.
+                    let bit = ((x * 7 + y * 13 + (x / 19) * (y / 11)) % 5) < 2;
+                    if bit {
+                        packed[y * row_bytes + (x >> 3)] |= 1_u8 << (7 - (x & 7));
+                        expanded[y * w + x] = 255;
+                    }
+                }
+            }
+            let fast = shrink_packed_1bit(&packed, (w, h), (nw, nh));
+            let reference = shrink(Cow::Borrowed(&expanded), (w, h), 1, (nw, nh));
+            assert_eq!(fast.len(), reference.len());
+            for (idx, (&a, &b)) in fast.iter().zip(reference.iter()).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "({w}x{h} -> {nw}x{nh}) px {idx}: packed={a} vs ref={b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn loader_uses_packed_1bit_fast_path_without_calling_byte_decode() {
+        use rupdf_display::PackedBitmap;
+
+        struct PackedOnly {
+            width: u32,
+            height: u32,
+            data: Vec<u8>,
+        }
+
+        impl ImageSource for PackedOnly {
+            fn decode(
+                &self,
+                _: ImageRequest,
+                _: &CancelToken,
+            ) -> Result<Arc<Raster>, ImageSourceError> {
+                panic!("byte decode should be bypassed when decode_packed_1bit succeeds");
+            }
+
+            fn decode_packed_1bit(
+                &self,
+                _: usize,
+                _: &CancelToken,
+            ) -> Result<Option<PackedBitmap>, ImageSourceError> {
+                Ok(Some(PackedBitmap {
+                    width: self.width,
+                    height: self.height,
+                    data: self.data.clone(),
+                }))
+            }
+        }
+
+        let (w, h) = (320_u32, 240_u32);
+        let row_bytes = (w as usize).div_ceil(8);
+        let data = vec![0xAA_u8; row_bytes * h as usize];
+        let image = Image::new(
+            (w, h),
+            1,
+            ImageKind::Stencil,
+            Arc::new(PackedOnly {
+                width: w,
+                height: h,
+                data,
+            }),
+        );
+        let options = RenderOptions::default();
+        let cache = RenderCache::new(0);
+        let loader = Loader {
+            options: &options,
+            cache: &cache,
+            depth: Depth::Eight,
+        };
+        let prepared = loader.mask(&image, (120, 90)).expect("packed 1-bit shrink");
+        assert_eq!((prepared.width, prepared.height), (120, 90));
+        let Samples::Eight(bytes) = &prepared.samples else {
+            panic!("expected 8-bit mask");
+        };
+        // 0xAA checkerboard averages to ~50% gray (~128).
+        assert!(
+            bytes.iter().all(|&b| b.abs_diff(128) <= 6),
+            "{:?}",
+            &bytes[..16]
+        );
     }
 }

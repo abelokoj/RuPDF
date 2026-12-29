@@ -173,17 +173,17 @@ impl ExtendedPdfAProfile {
 
     fn validate(self, file: &File) -> Vec<ConformanceViolation> {
         match self {
+            Self::A1a => check_conformance(file, Conformance::pdf_a(PdfALevel::A1a)).violations,
             Self::A1b => check_conformance(file, Conformance::pdf_a(PdfALevel::A1b)).violations,
+            Self::A2a => check_conformance(file, Conformance::pdf_a(PdfALevel::A2a)).violations,
             Self::A2b => check_conformance(file, Conformance::pdf_a(PdfALevel::A2b)).violations,
             Self::A2u => check_conformance(file, Conformance::pdf_a(PdfALevel::A2u)).violations,
             Self::A3b => check_conformance(file, Conformance::pdf_a(PdfALevel::A3b)).violations,
             Self::A4 => check_conformance(file, Conformance::pdf_a(PdfALevel::A4)).violations,
+            Self::A4e => check_conformance(file, Conformance::pdf_a(PdfALevel::A4e)).violations,
             Self::A4f => check_conformance(file, Conformance::pdf_a(PdfALevel::A4f)).violations,
-            Self::A1a => check_extended_conformance(file, ExtendedProfile::PdfA1a).violations,
-            Self::A2a => check_extended_conformance(file, ExtendedProfile::PdfA2a).violations,
             Self::A3a => check_extended_conformance(file, ExtendedProfile::PdfA3a).violations,
             Self::A3u => check_extended_conformance(file, ExtendedProfile::PdfA3u).violations,
-            Self::A4e => check_extended_conformance(file, ExtendedProfile::PdfA4e).violations,
         }
     }
 }

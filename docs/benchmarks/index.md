@@ -1,134 +1,168 @@
 # Benchmarks & Verification
 
-RuPDF reports two distinct sets of measurements so you can evaluate real-world performance without cold-start distortion or corpus overfitting:
+RuPDF reports two distinct sets of measurements so you can evaluate real-world behavior without cold-start distortion or corpus overfitting:
 
-1. **[Independent Unseen-Corpus Benchmarks](#independent-unseen-corpus-benchmarks-start-up-removed)** — Run on **572 unseen real-world PDFs** (1,031 pages from GovDocs1 and SafeDocs web collections never used during development), **12 long 100-page books**, **3,000 randomly damaged files**, **16 hostile DoS files**, **39 redaction hiding places**, and **16 signature tampering attacks**, with **process start-up time removed** from rendering speed comparisons.
-2. **[Continuous CI Regression Gates](#continuous-ci-regression-gates)** — Automated checks run on every push to `main` (1,017-PDF 72-DPI page-1 wild-corpus gate, 24-cell cold-process microbenchmark, 53-file SHA-256 parity, `qpdf`, `veraPDF`, `pdfsig`, fuzz-smoke, and multi-format soak).
+1. **[Independent Audit Benchmarks (29 December 2026)](#independent-audit-benchmarks-29-december-2026)** — Measured on **572 real-world web and government PDFs** (1,031 pages from GovDocs1 and SafeDocs collections), **12 long 100-page books**, **5,000 randomly damaged files**, **16 hostile DoS files**, **254 web text files**, **39 redaction hiding places**, and **16 signature tampering attacks**, reporting both **work-only** (start-up removed) and **one-start-per-file** timings.
+2. **[Continuous CI Regression Gates](#continuous-ci-regression-gates)** — Automated checks run on every push to `main` (1,017-PDF 72-DPI page-1 wild-corpus gate, full public `veraPDF` corpus accuracy ratchet, tightened `ci-bench` microbenchmark, 53-file SHA-256 parity, `qpdf`, `pdfsig`, fuzz-smoke, and multi-format soak).
+
+!!! info "Benchmark Freshness & Held-Out Policy"
+    The 572-file corpus was completely unseen when first audited on 28 December 2026. Several findings from the 28–29 December independent audits have since guided bug fixes in `v0.1.0-beta.1` and `v0.1.0-beta.2`, so these files are no longer strictly unseen for future builds. Subsequent release benchmarks will be validated against a fresh held-out corpus split that is never inspected during development.
 
 <div class="rupdf-stats">
   <div class="rupdf-stat-card">
     <span class="rupdf-stat-value">0.21%</span>
-    <span class="rupdf-stat-label">Standalone outlier rate across <strong>572 unseen PDFs</strong> (1,031 pages) — tying PDFium &amp; hayro, beating MuPDF (<code>0.42%</code>) &amp; Poppler (<code>1.55%</code>)</span>
+    <span class="rupdf-stat-label">Standalone outlier rate across <strong>572 PDFs</strong> (<code>2/952</code> pages) — tying PDFium &amp; hayro, ahead of MuPDF (<code>0.41%</code>) &amp; Poppler (<code>1.54%</code>), <code>98.9%</code> MuPDF agreement</span>
   </div>
   <div class="rupdf-stat-card">
-    <span class="rupdf-stat-value">21.2 s</span>
-    <span class="rupdf-stat-label"><strong>#1</strong> across 12 &times; 100-page books (1,200 pages, start-up removed) vs MuPDF <code>21.5 s</code> &amp; PDFium <code>23.8 s</code>; <strong><code>3.1 s</code></strong> on 8 threads vs MuPDF <code>7.9 s</code></span>
+    <span class="rupdf-stat-value">27.7 s &middot; 3.7 s</span>
+    <span class="rupdf-stat-label"><strong>Tie</strong> with MuPDF (<code>27.8 s</code>) &amp; PDFium (<code>28.1 s</code>) on 1,200 book pages (work only); <strong><code>3.7 s</code></strong> on 8 threads vs MuPDF CLI <code>9.0 s</code> (<code>~2.5&times;</code>)</span>
   </div>
   <div class="rupdf-stat-card">
-    <span class="rupdf-stat-value">0 / 3,000</span>
-    <span class="rupdf-stat-label">Crashes &amp; hangs on damaged PDFs (hayro crashed on <code>612</code>, Poppler on <code>1</code>); max hostile draw RAM <strong><code>532 MB</code></strong> vs PDFium <code>5.1 GB</code></span>
+    <span class="rupdf-stat-value">0 / 5,000</span>
+    <span class="rupdf-stat-label">Crashes &amp; hangs on damaged PDFs (<code>4,330</code> opened, <code>670</code> refused; hayro crashed on <code>986</code>); max hostile draw RAM <strong><code>532 MB</code></strong> vs PDFium <code>5.1 GB</code></span>
   </div>
   <div class="rupdf-stat-card">
     <span class="rupdf-stat-value">36 / 39 &middot; 16 / 16</span>
-    <span class="rupdf-stat-label">Redaction hiding places cleaned (vs PyMuPDF <code>19&ndash;25/39</code>) &amp; <code>16/16</code> signature tampering attacks caught</span>
+    <span class="rupdf-stat-label">Default redaction cleanup (<code>beta.2</code> adds <code>/AF</code> scrubbing &amp; mandatory post-save scan) &amp; <code>16/16</code> signature tampering attacks caught</span>
   </div>
 </div>
 
 ---
 
-## Independent Unseen-Corpus Benchmarks (Start-Up Removed)
+## Independent Audit Benchmarks (29 December 2026)
 
-**Test environment:** RuPDF `0.1.0` (`1fbb2e9`, `--release`, `#![forbid(unsafe_code)]`), measured 28 December 2026 on an AMD Ryzen 7 6800H running Ubuntu 26.04 under WSL. All engines ran on identical files and identical settings (`150 DPI`, single thread unless noted, uncompressed raster output).
+**Test environment:** RuPDF `v0.1.0-beta.1` release binaries (`#![forbid(unsafe_code)]`), measured 29 December 2026 on an AMD Ryzen 7 6800H running Ubuntu 26.04 under WSL. All tools ran on identical files with identical settings (`150 DPI`, single thread unless noted, uncompressed raster output). Each timing is the **median of three runs** (two runs for the 12 long books).
 
-**Versions compared:** [MuPDF 1.28.7](https://github.com/ArtifexSoftware/mupdf-downloads/releases/tag/1.28.7), [PDFium 162.0.8230](https://github.com/bblanchon/pdfium-binaries), Poppler `26.01.0`, Xpdf `4.06`, Ghostscript `10.08.0`, hayro `0.10`, pdf.js `6.5.438`, PDFBox `3.0.8`, PyMuPDF `2.3`, pypdf `7.4.2`, pdfminer.six `20260107`, pdf_oxide `0.3.82`, pdf-extract `0.12`, `qpdf 12.4.4`, `pyHanko 0.38.2`, and `veraPDF`.
+**Versions compared:** [MuPDF 1.28.7](https://github.com/ArtifexSoftware/mupdf-downloads/releases/tag/1.28.7), [PDFium 162.0.8230](https://github.com/bblanchon/pdfium-binaries), Poppler `26.01.0`, Xpdf `4.06`, Ghostscript `10.08.0`, hayro `0.10`, pdf.js `6.5.438`, PDFBox `3.0.8`, PyMuPDF `2.3`, pypdf `7.4.2`, `qpdf 12.4.4`, `pyHanko 0.38.2`, and `veraPDF`.
 
-### 1. Visual Rendering Accuracy (572 Unseen Web and Government PDFs)
+### 1. Visual Rendering Accuracy (572 Web and Government PDFs)
 
-Rendered **1,031 pages** from **572 unseen files** (`257` GovDocs1 + `315` SafeDocs web files and papers from the py-pdf benchmark) that RuPDF was never tuned on. Rather than declaring any single engine ground truth, a page counts against an engine **only when the five other engines agree with each other and that engine stands alone** (~950 consensus-judged pages per engine):
+Rendered **1,031 pages** from **572 web and government files** (`257` GovDocs1 + `315` SafeDocs web files and papers). Rather than declaring any single engine ground truth, a page counts against an engine **only when the five other engines agree with each other and that engine stands alone**:
 
-| Engine | Standalone Outlier Rate | Outlier Pages | Notes |
+| Engine | Standalone Outlier Pages | Outlier Share | Notes |
 |---|---:|---:|---|
-| Xpdf `4.06` | `0.00%` | `0` | Consensus tie with top group |
-| **RuPDF `0.1.0`** | **`0.21%`** | **`2`** | **98.9% agreement with MuPDF** (MuPDF &amp; PDFium agreed on `96.6%`) |
-| PDFium `162.0` | `0.21%` | `2` | Tied with RuPDF &amp; hayro |
-| hayro `0.10` | `0.21%` | `2` | Tied with RuPDF &amp; PDFium |
-| MuPDF `1.28.7` | `0.42%` | `4` | 2&times; RuPDF's outlier count |
-| Poppler `26.01.0` | `1.55%` | `15` | 7.4&times; RuPDF's outlier count |
+| Xpdf `4.06` | `0 / 956` | `0.00%` | Consensus tie with top group |
+| **RuPDF beta** | **`2 / 952`** | **`0.21%`** | **98.9% agreement with MuPDF** (both pages in `351599.pdf`, pages 4–5) |
+| hayro `0.10` | `2 / 957` | `0.21%` | Tied with RuPDF &amp; PDFium |
+| PDFium `162.0` | `2 / 967` | `0.21%` | Tied with RuPDF &amp; hayro |
+| MuPDF `1.28.7` | `4 / 965` | `0.41%` | Within noise of top group |
+| Poppler `26.01.0` | `15 / 973` | `1.54%` | Highest outlier rate in group |
 
-*(The difference across Xpdf, PDFium, hayro, RuPDF, and MuPDF is only a handful of pages out of ~950 — effectively equal visual accuracy on unseen real-world documents.)*
+*(All five leading engines — Xpdf, RuPDF, hayro, PDFium, and MuPDF — differ on only 0 to 4 pages out of ~960. In `v0.1.0-beta.2`, RuPDF aligns its built-in `DeviceCMYK` inks to standard coated-paper inks — with an opt-in pure-black toggle — specifically addressing the 2 remaining CMYK outlier pages in `351599.pdf` while keeping embedded ICC profiles authoritative.)*
 
-### 2. Start-Up-Removed Rendering Speed and Memory
+### 2. Rendering Speed, Start-Up & Memory
 
-CLI microbenchmarks that spawn a fresh process per small file heavily penalize engines with slower process initialization (PDFium takes **`85 ms`** to initialize vs RuPDF's **`11 ms`** and MuPDF's **`7 ms`**). Because applications load a library once, the speed tables below **subtract per-process start-up time** so steady-state engine throughput is compared fairly:
+Two real-world scenarios produce different answers, so both are reported side by side:
 
-| Engine | 40 Mixed Files (&le;8p each) | 12 Long Books (100p each, 1,200p) | Per-File Ratio vs Engine (95% CI, 40 mixed) | Start-Up | Typical RAM | Peak RAM |
-|---|---:|---:|---|---:|---:|---:|
-| **RuPDF `0.1.0`** | `12.4 s` | **`21.2 s` (#1)** | `1.00x` | `11 ms` | `32 MB` | `76 MB` |
-| PDFium `162.0` | **`10.2 s`** | `23.8 s` | `1.09x` (`0.96–1.24`) | `85 ms` | **`24 MB`** | `34 MB` |
-| MuPDF `1.28.7` | `11.6 s` | `21.5 s` | `1.11x` (`0.99–1.24`) | `7 ms` | **`24 MB`** | `48 MB` |
-| hayro `0.10` | `13.5 s` | `33.7 s` | `0.76x` (`0.64–0.91`) | **`4 ms`** | `30 MB` | `49 MB` |
-| Xpdf `4.06` | `19.8 s` | `51.1 s` | `0.58x` (`0.52–0.66`) | `36 ms` | `20 MB` | **`32 MB`** |
-| Poppler `26.01.0` | `21.3 s` | `44.3 s` | `0.56x` (`0.50–0.65`) | `41 ms` | `35 MB` | `53 MB` |
+- **Work only:** Subtracts per-process start-up time and any one-time host font scan — representing a long-running server or desktop app that loads the library once.
+- **One program start per file:** Subtracts nothing — representing shell scripts and short-lived CLI invocations.
 
-*(Ratio `< 1.00x` means RuPDF is faster; `> 1.00x` means the compared engine is faster. Across the 40 mixed files, RuPDF is within ~10% of MuPDF and PDFium, ~1.8&times; faster than Xpdf/Poppler, and #1 on 1,200-page long books.)*
+#### 40 Mixed Files (&le;8 Pages Each, 150 DPI, Median of 3 Runs)
 
-**Comparison against Ghostscript, pdf.js, and PDFBox (24-file subset, start-up removed):**
+| Engine | Work Only | RuPDF / Tool (95% Range) | One Start Per File | RuPDF / Tool (95% Range) |
+|---|---:|---|---:|---|
+| **RuPDF beta** | `11.7 s` | `1.00` | `12.0 s` | `1.00` |
+| PDFium `162.0` | **`10.7 s`** | `1.04` (`0.93–1.16`) | `13.4 s` | `0.82` (`0.73–0.92`) |
+| MuPDF `1.28.7` | `11.0 s` | `1.13` (`1.02–1.28`) | **`11.2 s`** | `1.13` (`1.02–1.27`) |
+| hayro `0.10` | `13.3 s` | `0.77` (`0.66–0.92`) | `13.4 s` | `0.78` (`0.67–0.93`) |
+| Xpdf `4.06` | `17.7 s` | `0.63` (`0.55–0.71`) | `19.2 s` | `0.58` (`0.52–0.66`) |
+| Poppler `26.01.0` | `19.8 s` | `0.59` (`0.52–0.67`) | `21.7 s` | `0.53` (`0.48–0.60`) |
 
-| Engine | 24-File Total | Per-File Ratio (RuPDF / Engine) | Start-Up | Typical RAM | Peak RAM |
-|---|---:|---:|---:|---:|---:|
-| **RuPDF `0.1.0`** | **`7.4 s`** | `1.00x` | **`11 ms`** | **`32 MB`** | **`76 MB`** |
-| Ghostscript `10.08.0` | `19.6 s` | **`0.33x`** (~3.0&times; faster) | `245 ms` | `39 MB` | `79 MB` |
-| pdf.js `6.5.438` | `33.2 s` | **`0.18x`** (~5.6&times; faster) | `1,282 ms` | `514 MB` | `603 MB` |
-| PDFBox `3.0.8` | `44.7 s` | **`0.14x`** (~7.1&times; faster) | `788 ms` | `247 MB` | `332 MB` |
+*(A ratio `< 1.00` means RuPDF is faster; `> 1.00` means the compared engine is faster. MuPDF is slightly faster than RuPDF on mixed files in both modes, while PDFium is slightly faster work-only and slower per-file when a host font scan triggers.)*
+
+#### 12 Long Books (100 Pages Each = 1,200 Pages, Work Only, Median of 2 Runs)
+
+| Engine | Total Time (1,200 Pages) | Standing |
+|---|---:|---|
+| **RuPDF beta** | `27.7 s` | Statistical tie with MuPDF &amp; PDFium (~1% spread) |
+| MuPDF `1.28.7` | `27.8 s` | Statistical tie with RuPDF &amp; PDFium |
+| PDFium `162.0` | `28.1 s` | Statistical tie with RuPDF &amp; MuPDF |
+| hayro `0.10` | `39.8 s` | ~1.44&times; slower |
+| Poppler `26.01.0` | `50.3 s` | ~1.82&times; slower |
+| Xpdf `4.06` | `57.9 s` | ~2.09&times; slower |
+
+#### Process Start-Up & One-Time System Font Scan
+
+Earlier drafts misstated PDFium's blank-page start-up time by attributing its one-time host font search to process initialization. Separating blank pages from pages referencing an unembedded font shows the true breakdown:
+
+| Engine | Blank Page Start-Up | Page With Unembedded Font (One-Time Font Scan) | Typical RAM (40 Mixed) |
+|---|---:|---:|---:|
+| PDFium `162.0` | **`3 ms`** | `94 ms` | `24 MB` |
+| hayro `0.10` | `4 ms` | **`4 ms`** | `30 MB` |
+| MuPDF `1.28.7` | `5 ms` | `13 ms` | `24 MB` |
+| **RuPDF beta** | `5 ms` | `9 ms` | `31 MB` |
+| Poppler `26.01.0` | `21 ms` | `48 ms` | `35 MB` |
+| Xpdf `4.06` | `37 ms` | `38 ms` | **`20 MB`** |
+
+#### Comparison Against Ghostscript, pdf.js & PDFBox (24-File Subset, 28 Dec Audit, Work Only)
+
+Not re-timed on 29 December; included for order-of-magnitude comparison against interpreter, browser-JS, and JVM engines:
+
+| Engine | 24-File Total (Work Only) | Per-File Ratio (RuPDF / Engine) | Typical RAM | Peak RAM |
+|---|---:|---:|---:|---:|
+| **RuPDF `0.1.0`** | **`7.4 s`** | `1.00x` | **`32 MB`** | **`76 MB`** |
+| Ghostscript `10.08.0` | `19.6 s` | **`0.33x`** (~3.0&times; faster) | `39 MB` | `79 MB` |
+| pdf.js `6.5.438` | `33.2 s` | **`0.18x`** (~5.6&times; faster) | `514 MB` | `603 MB` |
+| PDFBox `3.0.8` | `44.7 s` | **`0.14x`** (~7.1&times; faster) | `247 MB` | `332 MB` |
 
 ### 3. Multi-Threaded Scaling (8 Threads, 300 Pages from 5 Documents)
 
-Single run, start-up included:
+Start-up included, **median of three runs** (29 December 2026):
 
-| Configuration | Wall Time (300 pages) | Speedup vs 1-Thread MuPDF |
-|---|---:|---:|
-| **RuPDF (`-T 8`, 8 threads)** | **`3.1 s`** | **3.81&times;** (**2.55&times; faster** than MuPDF 8-thread CLI) |
-| MuPDF CLI (8 threads) | `7.9 s` | `1.49x` |
-| RuPDF (1 thread) | `9.3 s` | `1.27x` |
-| MuPDF CLI (1 thread) | `11.8 s` | `1.00x` |
+| Configuration | 1 Thread | 8 Threads | Notes |
+|---|---:|---:|---|
+| **RuPDF beta (`rupdf draw -T 8`)** | `9.6 s` | **`3.7 s`** | **~2.5&times; faster** than `mutool` CLI at 8 threads |
+| MuPDF CLI (`mutool draw -T 8`) | `13.0 s` | `9.0 s` | CLI-to-CLI comparison only (see note below) |
 
-*(Note: MuPDF's `mutool` CLI parallelizes band painting within a page rather than scheduling whole pages across threads; custom library callers can schedule MuPDF pages concurrently across separate `fz_context`s. PDFium does not support concurrent multi-threaded rendering in one process.)*
+!!! note "CLI vs Library Parallelism"
+    This benchmark compares the **MuPDF command-line tool (`mutool`)** against `rupdf draw`. `mutool` parallelizes band painting within a page rather than scheduling whole pages across threads; an application calling the MuPDF C library directly can dispatch separate pages across threads using independent `fz_context` handles. PDFium does not support concurrent multi-threaded rendering in one process.
 
 ### 4. Hostile & Damaged Files
 
-**3,000 randomly damaged real-world PDFs:**
+**5,000 randomly damaged real-world PDFs (29 December 2026):**
 
-| Engine | Opened | Refused Cleanly | Crashed | Hung (>15 s) |
+| Engine | Opened (of 5,000) | Refused Cleanly | Crashed | Hung (>15 s) |
 |---|---:|---:|---:|---:|
-| **RuPDF `0.1.0`** | **`2,585`** | `415` | **`0`** | **`0`** |
-| MuPDF `1.28.7` | `1,748` | `1,252` | **`0`** | **`0`** |
-| PDFium `162.0` | `1,746` | `1,254` | **`0`** | **`0`** |
-| Poppler `26.01.0` | `1,631` | `1,368` | `1` | **`0`** |
-| hayro `0.10` | `2,388` | `0` | `612` | **`0`** |
+| **RuPDF beta** | **`4,330`** | `670` | **`0`** | **`0`** |
+| hayro `0.10` | `4,014` | `0` | `986` | **`0`** |
+| MuPDF `1.28.7` | `2,919` | `2,081` | **`0`** | **`0`** |
+| PDFium `162.0` | `2,892` | `2,107` | **`0`** | `1` |
+| Poppler `26.01.0` | `2,700` | `2,297` | `1` | `2` |
 
 !!! note "Honest Caveat on Damaged-File Recovery"
-    "Opened" is not identical to "visibly repaired": on a 260-file sample of damaged PDFs that only RuPDF opened, 46% rendered identically to the undamaged original, 17% rendered altered content, and 36% rendered blank pages. Starting in **`v0.1.0-beta.1`**, RuPDF emits explicit warnings for blank/damaged pages and unsupported decoders (such as AVIF) and provides global `--strict-warnings` so pipelines can fail fast on any warning.
+    "Opened" does not guarantee a visibly repaired page. Among 260 damaged files that RuPDF opened while MuPDF and PDFium refused them, **96 (`37%`) rendered blank** even though the undamaged original was not blank. RuPDF emitted an explicit warning in **all 260 cases**, and passing `--strict-warnings` exits with code `3` so automated pipelines can reject degraded recoveries immediately.
 
 **16 adversarial DoS files (nested Form XObjects, 60k&times;60k pixel headers, 2M short lines, 10k transparent groups):**
 
 - **Peak draw memory:** RuPDF capped at **`532 MB`** vs PDFium **`5.1 GB`**.
-- **20-second timeout hits:** RuPDF `2/16` (vs MuPDF `3`, PDFium `3`, Ghostscript `5`, Poppler `7`, hayro `1` + `3` crashes).
-- **Hardening landed for `v0.1.0-beta.1`:** Added hard nested-form & character caps in `rupdf-stext`, pre-allocation dimension/ratio caps in `rupdf-render` & `rupdf-codec`, and global CLI `--timeout <secs>` watchdog cancellation.
+- **60,000&times;60,000 pixel image bomb:** Reduced to **`42 ms`** (down from `13 s`), and `--timeout 5` halted runaway jobs cleanly after 5–6 seconds.
+- **Hardening landed in `v0.1.0-beta.2`:** Enforces nested Form XObject, event, and character budgets **during page interpretation** (before `DisplayList` allocation, closing the 3 KB / 2.9 GB nested-form text extraction case), adds dirty-rectangle transparency layer compositing (eliminating >20 s on 10,000 stacked transparency groups), row-bucketed scanline rasterization, and clip-bounded shading mesh triangles (fixing damaged `perf_shadings_mesh_patches.pdf`).
 
-### 5. Redaction, Digital Signatures, Saving & Text Extraction
+### 5. Text Extraction, Redaction, Digital Signatures & Lossless Saving
 
-| Security / Quality Dimension | RuPDF Result | Comparison & Notes |
+| Quality / Security Dimension | RuPDF Result (29 Dec Audit) | Comparison & `v0.1.0-beta.2` Notes |
 |---|---|---|
-| **Redaction thoroughness (39 hiding places)** | **`36 / 39` secrets removed** | vs PyMuPDF `19 / 39` default, `25 / 39` with extra clean-up. `v0.1.0-beta.1` adds `--scrub-attachments`, uninspected-attachment warnings, exit code `3` on zero matches or uninspected attachments, and quote/dash normalization. |
-| **Signature tampering detection (16 attacks)** | **`16 / 16` caught** | Matched `pyHanko 0.38.2` (`16/16`). Poppler `pdfsig` reported valid on 11 with only a partial-coverage note. `v0.1.0-beta.1` also handles harmless unused trailing objects without false `INVALID` verdicts. |
-| **Lossless rewrite fidelity (224 real PDFs)** | **`224 / 224` unchanged** | Zero visual or text drift in normal modes; lossless size **`92.0%`** of original (vs MuPDF `92.4%`). |
-| **Text extraction (pre-beta baseline, 254 unseen web files)** | `96.24%` words (`89.96%` with order); `94.35%` on 15 papers | Behind PDFium (`97.85%` / `98.22%`) and MuPDF (`97.11%` / `97.93%`) in the 28 Dec audit due to three issues now fixed in `v0.1.0-beta.1`: Apple Mac `/ToUnicode` tab-to-space fallback, dropped dot leaders/top page numbers, and block-sorting order (plus `--order stream`). |
+| **Text extraction (254 web files)** | **`97.22%` words** (`90.20%` with order) | Beat MuPDF (`97.11%` / `97.93%`) and Poppler (`97.14%` / `89.62%`) on word recall; trailed PDFium (`97.85%` / `98.22%`) and pypdf (`97.38%` / `98.11%`) on ordering. 39-file text speed (1 start/file): MuPDF &amp; Poppler `2.0 s`, RuPDF `2.2 s`, Xpdf `2.4 s`, PDFium `3.8 s`. `v0.1.0-beta.2` lands space+dot multi-char glyph preservation, letter-spacing tracking, baseline line joining, and per-page plain-text ordering. |
+| **Redaction thoroughness (39 hiding places)** | **`36 / 39` secrets removed** *(default mode, without `--scrub-attachments`)* | vs PyMuPDF `19 / 39` default, `25 / 39` extra clean-up. The 29 Dec audit exposed an `/AF` associated-file leak when `--scrub-attachments` was used; **`v0.1.0-beta.2`** removes all document/page `/AF` links, nullifies underlying `/EF` streams, warns on `/AF`-only attachments, and adds a **mandatory post-save re-open scan** that deletes the output and exits `3` if any redacted term survives. |
+| **Signature tampering detection (16 attacks + 5 valid)** | **`21 / 21` judged accurately** (`16/16` tampered caught) | Matched `pyHanko 0.38.2` (`21/21`). Harmless trailing unused objects are handled without false `INVALID` verdicts. |
+| **Lossless rewrite fidelity (160 files, 6 modes)** | **`160 / 160` unchanged** | Zero page, visual, or word drift; `qpdf` found zero new faults; smallest lossless size **`93.0%`** of original (vs MuPDF `93.7%`). |
+| **EPS reading (`DocumentFormat::Eps`)** | Bounded pure-Rust PostScript subset | `v0.1.0-beta.1` opened only 3/68 local EPS files because `copy` and control-flow operators were absent. `v0.1.0-beta.2` adds `copy`, bounded `if`/`ifelse`/`for`/`repeat`/`loop`/`exit` (strictly step/depth/memory-capped), common prolog operators, and names any unsupported operator explicitly. |
 
 !!! info "Independent Benchmark Caveats"
-    Measured on a single machine (Ryzen 7 6800H, Ubuntu/WSL) on a predominantly English corpus. Speed differences under ~10% are within measurement noise. Desktop viewer, mobile SDKs, and Python/Java/C#/WASM bindings were not part of that CLI audit. For PDF/A archival certification, continue running external **`veraPDF`** alongside RuPDF's built-in validator while conformance rules expand.
+    Measured on a single machine (Ryzen 7 6800H, Ubuntu 26.04/WSL) on a predominantly English corpus. Differences under ~5–10% are within measurement noise. macOS, Android, iOS, ARM, OCR, XFA, PDF/X, and right-to-left / CJK groups were not benchmarked in this audit. For legally binding PDF/A archival certification, continue running external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
 
 ---
 
 ## Continuous CI Regression Gates
 
-In addition to the unseen-corpus benchmarks above, every push to `main` runs automated CI regression checks on Ubuntu Linux x86_64 GitHub Actions runners (`--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
+Every push to `main` runs automated CI regression checks on Ubuntu Linux x86_64 GitHub Actions runners (`--release`, `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
 
 ### Gate A — 1,017-PDF Wild-Corpus Page-1 Regression Gate (72 DPI)
 
-CI fetches **1,017 real-world PDFs** from five public open-source test collections (`mozilla/pdf.js`, `qpdf/qpdf`, `veraPDF/veraPDF-corpus`, `py-pdf/sample-files`, `pdf-association/safedocs`) and compares `RuPDF`, `MuPDF 1.28.7`, and `PDFium 162.0` on **page 1 at 72 DPI** (`--max-bugs 0`, 15 s timeout, 4 workers).
+CI fetches **1,017 real-world PDFs** from five public open-source collections (`mozilla/pdf.js`, `qpdf/qpdf`, `veraPDF/veraPDF-corpus`, `py-pdf/sample-files`, `pdf-association/safedocs`) and compares `RuPDF`, `MuPDF 1.28.7`, and `PDFium 162.0` on **page 1 at 72 DPI** (`--max-bugs 0`, 15 s timeout, 4 workers).
 
 !!! warning "Regression Gate, Not an Unseen Benchmark"
-    Because RuPDF bugs discovered on these public test suites were fixed against them, this 1,017-PDF suite is a **72-DPI page-1 regression gate** guarding against regressions, panics, and timeouts — **not** an unseen accuracy benchmark. Use the [572 unseen GovDocs1 + SafeDocs benchmark](#1-visual-rendering-accuracy-572-unseen-web-and-government-pdfs) above for unbiased out-of-sample visual fidelity.
+    Because RuPDF bugs discovered on these public test suites were fixed against them, this 1,017-PDF suite is a **72-DPI page-1 regression gate** guarding against regressions, panics, and timeouts — **not** an out-of-sample accuracy benchmark.
 
 | Upstream Suite | Total | `OK` | `ENGINE_VARIANCE` | `ALL_REJECT` | Visual Bugs | Text Bugs | Open Diffs | Page Diffs | Timeouts | Panics |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -140,10 +174,10 @@ CI fetches **1,017 real-world PDFs** from five public open-source test collectio
 | **Total** | **1,017** | **696 (68.4%)** | **293 (28.8%)** | **28 (2.8%)** | **0** | **0** | **0** | **0** | **0** | **0** |
 
 !!! info "Understanding `ALL_REJECT` (28 files) and `ENGINE_VARIANCE` (293 files)"
-    - **`ALL_REJECT` (`28 / 1,017`)** is **not** a RuPDF failure: all three engines (`RuPDF`, `MuPDF 1.28.7`, and `PDFium 162.0`) unanimously rejected the file or reported `0` pages without crashing or hanging (password-protected fixtures run without a password, intentionally 0-page fixtures, and deliberately non-PDF/corrupt negative tests). Whenever MuPDF and PDFium open a file that RuPDF fails to open, the gate records an `OPEN_DIFF` failure (`0 / 1,017`).
-    - **`ENGINE_VARIANCE` (`293 / 1,017`)** marks files where `MuPDF 1.28.7` and `PDFium 162.0` disagreed with each other (for example, unembedded-font substitution differences, hinting/anti-aliasing variations, or damaged-PDF recovery heuristics where no single reference image exists).
+    - **`ALL_REJECT` (`28 / 1,017`)** is **not** a RuPDF failure: all three engines (`RuPDF`, `MuPDF 1.28.7`, and `PDFium 162.0`) unanimously rejected the file or reported `0` pages without crashing or hanging (password-protected fixtures run without a password, intentionally 0-page fixtures, and deliberately corrupt negative tests). Whenever MuPDF and PDFium open a file that RuPDF fails to open, the gate records an `OPEN_DIFF` failure (`0 / 1,017`).
+    - **`ENGINE_VARIANCE` (`293 / 1,017`)** marks files where `MuPDF 1.28.7` and `PDFium 162.0` disagreed with each other (for example, unembedded-font substitution differences, hinting/anti-aliasing variations, or damaged-PDF recovery heuristics).
 
-**3-Way Pairwise Visual & Text Metrics on the 1,017-PDF Regression Gate (Page 1, 72 DPI):**
+**3-Way Pairwise Visual Metrics on the 1,017-PDF Regression Gate (Page 1, 72 DPI):**
 
 | Visual Comparison Pair | Shared Files | Median PSNR | Mean Finite PSNR | Bit-Exact Pages | `>= 28 dB` | `>= 35 dB` |
 |---|---:|---:|---:|---:|---:|---:|
@@ -153,33 +187,30 @@ CI fetches **1,017 real-world PDFs** from five public open-source test collectio
 
 ### Gate B — 24-Cell CI Cold-Process Microbenchmark (`rupdf-parity ci-bench`)
 
-CI also runs `rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 2.0` on **6 small multi-page fixtures** (pages 1–3, 150 DPI, 5 cold-process runs per cell) to catch accidental performance regressions on pull requests.
+CI runs `rupdf-parity ci-bench` on **6 small multi-page fixtures** (pages 1–3, 150 DPI, 5 cold-process runs per cell) with tightened `--max-median-ratio` and `--max-single-ratio` gates to catch performance regressions on pull requests.
 
-!!! warning "Start-Up Time Caveat for Cold-Process CI Numbers"
-    Because `ci-bench` spawns a fresh CLI process for small 3-page documents, **process startup overhead dominates short cells** (PDFium takes ~85 ms to initialize vs RuPDF ~11 ms and MuPDF ~7 ms). On those 6 small fixtures, cold-process `draw-150dpi` medians measure `28.77 ms` for RuPDF (`0.847x` MuPDF `1.28.7`, `0.520x` PDFium `162.0`), `text` `8.68 ms` (`0.941x` MuPDF, `0.789x` PDFium), `info` `2.66 ms` (`0.993x` MuPDF), and `clean` `1.200x` MuPDF (`0.489x` on the 1,000-page fixture).
+!!! warning "Start-Up & Font-Scan Caveat for Cold-Process CI Numbers"
+    Because `ci-bench` spawns a fresh CLI process for short 3-page documents, process start-up (`3 ms` PDFium, `5 ms` RuPDF/MuPDF) and one-time host font scanning on unembedded fonts (`94 ms` PDFium vs `9 ms` RuPDF and `13 ms` MuPDF) strongly influence short cells. **Do not extrapolate cold-process small-file ratios to steady-state server throughput.** Use the [29 December work-only and per-file tables](#2-rendering-speed-start-up-memory) above for engine-to-engine comparisons.
 
-    **Do not extrapolate cold-process small-file ratios to steady-state server throughput.** For fair engine-to-engine speed comparisons, use the [start-up-removed unseen-corpus benchmarks](#2-start-up-removed-rendering-speed-and-memory) above (`12.4 s` vs `11.6 s` MuPDF / `10.2 s` PDFium on 40 mixed files; `21.2 s` #1 vs `21.5 s` MuPDF / `23.8 s` PDFium on 1,200 book pages).
+### Gate C — Full `veraPDF` Corpus Ratchet, Parity, Fuzz & Consumer Smoke Checks
 
-### Gate C — Locked Parity, Structural, Fuzz & Soak CI Checks
-
-| CI Gate | Scope | Verified Result |
+| CI Gate | Scope | Verified Mechanism |
 |---|---|---|
-| **53-File SHA-256 Parity (`ci-report --dpi 150`)** | 53 external files + encrypted + 18 damaged + 6 Office docs | `50/50` planted mutations, `45/45` 3-way page counts, `104/104` floor ratchet, `6/6` Office superset (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`) |
-| **Structural & Linearization Validation (`qpdf 12.3.2`)** | Output of `bake`, `clean`, `clean -l`, `clean-gz`, `merge`, `poster`, `trim` | `qpdf --check` &amp; `qpdf --check-linearization` automated in CI |
-| **External PDF/A Validation (`veraPDF 1.30.4`)** | Built-in writer output &amp; veraPDF accuracy checks | Checked against [`veraPDF 1.30.4`](https://verapdf.org/) in CI |
+| **Full Public `veraPDF` Corpus Ratchet (`verapdf-accuracy`)** | Full 2,000+ file [`veraPDF/veraPDF-corpus`](https://github.com/veraPDF/veraPDF-corpus) (`PDF_A-1b`, `PDF_A-2b`, `PDF_A-4`, `PDF_UA-1`, `PDF_UA-2`) | Reports exact per-level TP/FN/FP/TN counts and enforces monotonic `--min-tp` / `--max-fp` floors so PDF/A and PDF/UA detection can only improve. |
+| **53-File SHA-256 Parity (`ci-report --dpi 150`)** | 53 external files + encrypted + 18 damaged + 6 Office docs | `50/50` planted mutations, `45/45` 3-way page counts, `104/104` floor ratchet, `6/6` Office superset (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`). |
+| **Structural & Linearization Validation (`qpdf`)** | Output of `bake`, `clean`, `clean -l`, `clean-gz`, `merge`, `poster`, `trim` | `qpdf --check` &amp; `qpdf --check-linearization` automated in CI. |
 | **External Signature Verification (Poppler `pdfsig`)** | PAdES SHA-256 signed PDF written by RuPDF | `Signature is Valid.` |
-| **Parser Fuzz-Smoke** | 2,500 deterministic iterations across all 13 parser categories | **`0` panics** |
-| **Multi-Format Soak** | 1,000 mixed-format documents | **`0` broken valid, `0` panics, `0` timeouts** |
-| **Cross-OS, Cross-Arch &amp; Bindings** | Linux x64/ARM64, Windows x64, macOS ARM64, C/C++/C#, Python, Java, live Node `.wasm` | Automated on every push |
+| **Parser Fuzz-Smoke & Multi-Format Soak** | 2,500 deterministic iterations across all 13 parser categories + 1,000 mixed-format docs | **`0` panics, `0` timeouts, `0` broken valid docs**. |
+| **Release Consumer Smoke Tests** | Clean Debian 12 (`glibc 2.36`), Node 22 (`@rupdf/wasm` packed tarball), JVM 17 (release JAR without `-Djava.library.path`), and Python (`pyrupdf` wheel) | Automated pre-publish release gate verifying real-world end-user installs. |
 
 ---
 
 ## Safe-Rust Rasterizer Architecture Notes
 
-RuPDF achieves C/C++-class rendering throughput under `#![forbid(unsafe_code)]` via five architectural optimizations in `rupdf-render`, `rupdf-font`, and `rupdf-pdf`:
+RuPDF achieves C/C++-class rendering throughput under `#![forbid(unsafe_code)]` via safe-Rust optimizations across `rupdf-render`, `rupdf-color`, `rupdf-font`, `rupdf-pdf`, and `rupdf-cli`:
 
-1. **Exact fixed-point DDA & inline rounding** — Avoids per-pixel `libm` calls inside edge/scanline loops via 32.32 fixed-point row stepping (`RowDda`).
-2. **Dense small-bbox rasterizer & direct RGB8 blitters** — `Storage::Dense` (`<= 4096 px`) avoids per-glyph cell sorting and multi-`Vec` coverage allocations, paired with direct RGB8 blitters and tiled solid fills.
-3. **Lock-free per-font `GlyphOutlineCache`** — `OnceLock` dense outline table (up to 4,096 glyphs + bounded sparse fallback) decodes CFF/glyf outlines once per glyph rather than per placement.
-4. **2,048-slot L1 glyph cache + persistent `RenderScratch` + direct streaming** — Whole-page PDFs stream directly via `PdfDocument::interpret_into` without materializing an intermediate `DisplayList`.
-5. **Continuous-ribbon curve strokes** — Merges smooth curve segments into closed ribbon polygons to cut active edge counts roughly 4&times;.
+1. **Row-bucketed rasterizer & fixed-point DDA** — Buckets edge cells per scanline row, fast-paths axis-aligned rectangles and short segments, skips clipped-out outlines before flattening, and structures hot coverage/blit loops over fixed-width safe slices for LLVM auto-vectorization.
+2. **Direct 1-bit bitmap downsampling & precomputed tiling patterns** — Downsamples packed 1-bit scans via `u64::count_ones()` without 7&times; byte expansion, and precomputes axis-aligned repeating tiling patterns once per row set.
+3. **Dirty-rect transparency layers & clipped shading meshes** — Composites only the painted bounding box of each transparency group (skipping empty groups) and clips oversized Gouraud/Coons/Tensor triangles to the page before scanline filling.
+4. **ICC LUT caching & lazy disk-cached system font index** — Caches recent color conversions and pre-baked 8-bit sRGB LUT outputs, skips host font scans unless a glyph genuinely needs fallback (and skips entirely when PDF widths + `/ToUnicode` suffice for text extraction), and caches font metadata across runs.
+5. **Per-thread pixmap reuse & heavy-page-first scheduling** — Gives each worker thread its own reusable `Pixmap` buffer, schedules heavy pages first, splits tail heavy pages into bands across idle threads, and streams finished pages to `stdout` in order.

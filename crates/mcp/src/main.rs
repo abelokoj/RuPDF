@@ -28,7 +28,7 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "-v" | "--version" => {
-                println!("rupdf-mcp {}", env!("CARGO_PKG_VERSION"));
+                println!("{}", rupdf_core::version_banner("rupdf-mcp"));
                 return ExitCode::SUCCESS;
             }
             "--root" => {

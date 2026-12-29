@@ -46,12 +46,15 @@ struct Cluster {
     u0: f32,
     u1: f32,
     size: f32,
+    /// First non-whitespace character of the cluster, or its first character if all are spaces.
     first: char,
+    /// Whether every character in the cluster is whitespace.
+    is_blank: bool,
 }
 
 impl Cluster {
     fn is_space(&self) -> bool {
-        self.first.is_whitespace()
+        self.is_blank
     }
 }
 
@@ -138,13 +141,16 @@ fn split_directions(chars: &[RawChar], rules: LineRules<'_>) -> Vec<Direction> {
             );
         }
         let (u0, u1) = advance_of(chars, &cluster, direction.frame);
+        let is_blank = chars
+            .get(cluster.clone())
+            .is_none_or(|slice| slice.iter().all(|raw| raw.ch.c.is_whitespace()));
         let run = Run {
             u0,
             u1,
             v: direction.frame.v(first.pen),
             size: first.ch.size,
             node: node.1,
-            is_blank: first.ch.c.is_whitespace(),
+            is_blank,
             chars: cluster,
         };
         match direction.runs.last_mut() {
@@ -336,12 +342,18 @@ fn add_lines(
                 break;
             };
             let (u0, u1) = advance_of(chars, &range, *frame);
+            let slice = chars.get(range.clone()).unwrap_or_default();
+            let first_non_space = slice
+                .iter()
+                .map(|raw| raw.ch.c)
+                .find(|c| !c.is_whitespace());
             clusters.push(Cluster {
                 chars: range,
                 u0,
                 u1,
                 size: first.ch.size,
-                first: first.ch.c,
+                first: first_non_space.unwrap_or(first.ch.c),
+                is_blank: first_non_space.is_none(),
             });
         }
     }
@@ -421,7 +433,19 @@ fn add_lines(
     finish(&mut piece);
 }
 
-/// Returns the letter spacing of a line, in em: the gap that most neighboring letters have.
+/// Smallest median alphabetic gap, in em, that counts as intentional letter tracking.
+const MIN_TRACKING: f32 = 0.08;
+/// Greatest allowed spread between the lower quartile and median of alphabetic gaps for a line
+/// to be treated as uniformly letter-spaced rather than separate narrow-column tokens.
+const MAX_TRACKING_SPREAD: f32 = 0.08;
+/// Extra gap, in em, required above a line's detected letter tracking to split words.
+const TRACKED_WORD_MARGIN: f32 = 0.08;
+
+/// Returns the extra gap allowance, in em, added to [`Tuning::space_gap`] for a tracked line.
+///
+/// Only triggers when neighboring alphabetic letters show consistent positive spacing in
+/// `[MIN_TRACKING, tuning.max_tracking]`, avoiding false merges on normal prose, numeric strips,
+/// or irregular multi-column rows.
 fn tracking(clusters: &[Cluster], tuning: &Tuning, gaps: &mut Vec<f32>) -> f32 {
     if tuning.max_tracking <= 0.0 {
         return 0.0;
@@ -429,8 +453,8 @@ fn tracking(clusters: &[Cluster], tuning: &Tuning, gaps: &mut Vec<f32>) -> f32 {
     gaps.clear();
     for pair in clusters.windows(2) {
         if let [a, b] = pair
-            && a.first.is_alphanumeric()
-            && b.first.is_alphanumeric()
+            && a.first.is_alphabetic()
+            && b.first.is_alphabetic()
         {
             gaps.push((b.u0 - a.u1) / a.size.min(b.size));
         }
@@ -438,9 +462,17 @@ fn tracking(clusters: &[Cluster], tuning: &Tuning, gaps: &mut Vec<f32>) -> f32 {
     if gaps.len() < tuning.tracking_samples {
         return 0.0;
     }
-    let kth = gaps.len() / 4;
-    let (_, quartile, _) = gaps.select_nth_unstable_by(kth, f32::total_cmp);
-    quartile.clamp(0.0, tuning.max_tracking)
+    gaps.sort_by(f32::total_cmp);
+    let q1 = gaps[gaps.len() / 4];
+    let median = gaps[gaps.len() / 2];
+    if median < MIN_TRACKING
+        || median > tuning.max_tracking
+        || q1 < 0.0
+        || (median - q1) > MAX_TRACKING_SPREAD
+    {
+        return 0.0;
+    }
+    (median + TRACKED_WORD_MARGIN - tuning.space_gap).max(0.0)
 }
 
 /// Makes a line of clusters sorted by position, or `None` if there are none.
@@ -472,7 +504,14 @@ fn make_line(
         u0 = u0.min(cluster.u0);
         u1 = u1.max(cluster.u1);
         if let Some(before) = previous.filter(|_| !rules.options.inhibit_spaces)
-            && is_gap(before, cluster, spacing, tuning)
+            && is_gap(
+                chars,
+                before,
+                cluster,
+                spacing,
+                rules.options.preserve_whitespace,
+                tuning,
+            )
             && let Some(raw) = chars.get(before.chars.end - 1)
         {
             let start = line_chars.len();
@@ -517,9 +556,30 @@ fn make_line(
 }
 
 /// Returns `true` when the gap between two clusters stands for a space.
-fn is_gap(before: &Cluster, after: &Cluster, spacing: f32, tuning: &Tuning) -> bool {
+fn is_gap(
+    chars: &[RawChar],
+    before: &Cluster,
+    after: &Cluster,
+    spacing: f32,
+    preserve_whitespace: bool,
+    tuning: &Tuning,
+) -> bool {
     if before.is_space() || after.is_space() {
         return false;
+    }
+    if !preserve_whitespace {
+        let before_ends_space = before
+            .chars
+            .end
+            .checked_sub(1)
+            .and_then(|idx| chars.get(idx))
+            .is_some_and(|raw| raw.ch.c.is_whitespace());
+        let after_starts_space = chars
+            .get(after.chars.start)
+            .is_some_and(|raw| raw.ch.c.is_whitespace());
+        if before_ends_space || after_starts_space {
+            return false;
+        }
     }
     let least = if is_ideographic(before.first) && is_ideographic(after.first) {
         tuning.ideograph_space_gap
@@ -788,7 +848,8 @@ mod tests {
         let text: String = lines[0].letters().collect();
         assert_eq!(text, "AAA BBB CCC");
 
-        // Uniform 0.16 em gaps and 0.278 em word gaps are not collapsed by tracking.
+        // Uniform 0.16 em letter tracking with 0.278 em word gaps joins letters into words
+        // while keeping the word boundary intact.
         let mut tracked = Vec::new();
         let mut tx = 0.0_f32;
         for (i, ch) in "REASONSAND".chars().enumerate() {
@@ -801,7 +862,37 @@ mod tests {
         let tracked_lines = build(&tracked, rules, &CancelToken::new()).expect("not cancelled");
         assert_eq!(tracked_lines.len(), 1);
         let tracked_text: String = tracked_lines[0].letters().collect();
-        assert_eq!(tracked_text, "R E A S O N S A N D");
+        assert_eq!(tracked_text, "REASONS AND");
+
+        // Widely tracked single-word headings (e.g. `DEPARTAMENTO` at 0.22 em) join cleanly,
+        // while evenly spaced digit strips stay separated.
+        let mut heading = Vec::new();
+        let mut hx = 0.0_f32;
+        for (i, ch) in "DEPARTAMENTO".chars().enumerate() {
+            if i > 0 {
+                hx += 2.2;
+            }
+            heading.push(make_raw_char(ch, hx, hx + 6.5, i as u32));
+            hx += 6.5;
+        }
+        let heading_lines = build(&heading, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(heading_lines.len(), 1);
+        let heading_text: String = heading_lines[0].letters().collect();
+        assert_eq!(heading_text, "DEPARTAMENTO");
+
+        let mut digits = Vec::new();
+        let mut dx = 0.0_f32;
+        for (i, ch) in "12345678".chars().enumerate() {
+            if i > 0 {
+                dx += 2.5;
+            }
+            digits.push(make_raw_char(ch, dx, dx + 5.5, i as u32));
+            dx += 5.5;
+        }
+        let digit_lines = build(&digits, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(digit_lines.len(), 1);
+        let digit_text: String = digit_lines[0].letters().collect();
+        assert_eq!(digit_text, "1 2 3 4 5 6 7 8");
 
         // Dotted leader TOC (`-190` between dots, `-250` between words) keeps words separated
         // both with default tuning and when a caller opts into `max_tracking`.
@@ -826,7 +917,7 @@ mod tests {
         }
         lx += 2.5;
         toc.push(make_raw_char('5', lx, lx + 5.0, lseq));
-        for max_tracking in [0.0, 0.5] {
+        for max_tracking in [0.0, 0.3, 0.5] {
             let mut opts = StextOptions::default();
             opts.tuning.max_tracking = max_tracking;
             let custom = LineRules {
@@ -845,5 +936,51 @@ mod tests {
                 "max_tracking={max_tracking}: {toc_text:?}"
             );
         }
+    }
+
+    #[test]
+    fn space_prefixed_multi_char_glyph_clusters_are_not_dropped() {
+        let options = StextOptions::default();
+        let rules = LineRules {
+            options: &options,
+            tags: None,
+        };
+
+        // Simulates a font whose single dot-leader glyph maps to `" ."` (`starts = true` on `' '`
+        // and `starts = false` on `'.'`), as in `safedocs-6222237`.
+        let mut chars = Vec::new();
+        let mut x = 50.0_f32;
+        let mut seq = 0_u32;
+        for ch in "Chapter".chars() {
+            chars.push(make_raw_char(ch, x, x + 5.0, seq));
+            x += 5.0;
+            seq += 1;
+        }
+        for _ in 0..12 {
+            let sp = make_raw_char(' ', x, x + 4.0, seq);
+            let mut dot = make_raw_char('.', x + 4.0, x + 7.0, seq);
+            dot.starts = false;
+            chars.push(sp);
+            chars.push(dot);
+            x += 7.0;
+            seq += 1;
+        }
+        x += 3.0;
+        let sp_num = make_raw_char(' ', x, x + 3.0, seq);
+        let mut num = make_raw_char('2', x + 3.0, x + 8.0, seq);
+        num.starts = false;
+        chars.push(sp_num);
+        chars.push(num);
+
+        let built = build(&chars, rules, &CancelToken::new()).expect("not cancelled");
+        assert_eq!(built.len(), 1);
+        let text: String = built[0].letters().collect();
+        assert_eq!(
+            text.chars().filter(|&c| c == '.').count(),
+            12,
+            "every space+dot multi-char glyph must be preserved: {text:?}"
+        );
+        assert!(text.starts_with("Chapter "), "got {text:?}");
+        assert!(text.ends_with(" 2"), "got {text:?}");
     }
 }

@@ -149,7 +149,21 @@ pub(crate) fn blit_dense_rgb8_black(
         let dst_off = (dst_y0 + row) * target.stride + dst_x0;
         let covs = &alpha[src_off..src_off + span_w];
         let pixels = &mut samples[dst_off..dst_off + row_bytes];
-        for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs) {
+        let (px_blocks, px_tail) = pixels.as_chunks_mut::<12>();
+        let (cov_blocks, cov_tail) = covs.as_chunks::<4>();
+        for (block, &c) in px_blocks.iter_mut().zip(cov_blocks) {
+            if u32::from_ne_bytes(c) == 0 {
+                continue;
+            }
+            for i in 0..4 {
+                let inv = 255 - c[i];
+                let base = i * 3;
+                block[base] = block[base].mul(inv);
+                block[base + 1] = block[base + 1].mul(inv);
+                block[base + 2] = block[base + 2].mul(inv);
+            }
+        }
+        for (p, &cov) in px_tail.as_chunks_mut::<3>().0.iter_mut().zip(cov_tail) {
             let inv = 255 - cov;
             p[0] = p[0].mul(inv);
             p[1] = p[1].mul(inv);
@@ -399,6 +413,9 @@ impl RasterDevice {
                                                 rgb,
                                             );
                                         }
+                                        self.layer.mark_dirty(
+                                            area.translate(dx, dy).intersect(target.clip),
+                                        );
                                     }
                                 }
                                 MaskData::Sparse(coverage) => {
@@ -453,6 +470,9 @@ impl RasterDevice {
                                                 rgb,
                                             );
                                         }
+                                        self.layer.mark_dirty(
+                                            area.translate(dx, dy).intersect(target.clip),
+                                        );
                                     }
                                 }
                                 MaskData::Sparse(coverage) => {
@@ -855,6 +875,7 @@ impl RasterDevice {
                     }
                 }
             }
+            layer.mark_dirty(area);
         }
         let bounds = paint_bounds(nodes, matrix, 0);
         let area = pixel_bounds(bounds, Matrix::IDENTITY, self.clip.area);

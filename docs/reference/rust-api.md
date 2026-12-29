@@ -195,8 +195,9 @@ Configures opening documents from disk (`Document::open_with`) or memory (`Docum
 
 ### Comparison, Validation, Reflow & One-Call Editing
 
+- **`BUILD_VERSION`**, **`RELEASE_DATE`**, &amp; **`version_banner(bin_name)`** — Shared build version (`0.1.0-beta.2`) and UTC release date (`YYYY-MM-DD`) re-exported from `rupdf-core` across `rupdf`, `ruoffice`, binaries, and language bindings.
 - **`compare_documents(&left, &right, &CompareOptions) -> Result<ComparisonReport, Error>`** — Parallel per-page text LCS diff and shift-tolerant connected-component visual diff (`CompareMode::TextOnly`, `VisualOnly`, `TextAndVisual`), with optional highlighted `diff_pixmap`.
-- **`validate_pdf(&doc, Conformance)`** & **`validate_pdf_detailed(&doc, Conformance) -> Result<ValidationReport, Error>`** — Combines structural `syntax::check` with `PDF/A` and `PDF/UA` conformance checks.
+- **`validate_pdf(&doc, Conformance)`** & **`validate_pdf_detailed(&doc, Conformance) -> Result<ValidationReport, Error>`** — Combines structural `syntax::check` with `PDF/A` (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and `PDF/UA` (`1`, `2`) conformance checks.
 - **`reflow_document(&doc, &Layout, &OpenOptions)`** & **`reflow_document_with(..., &ReflowOptions)`** — Converts fixed-layout documents into reflowable HTML `Book`s (`ReflowMode::PerPage` or `Continuous`).
 - **`insert_text`**, **`insert_htmlbox`**, **`insert_image`**, **`add_detected_web_links`** — High-level immutable PDF editing helpers in `rupdf`.
 

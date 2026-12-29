@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rupdf_core::{CancelToken, Cancelled, Rect};
 
+use crate::blocks::try_join_colinear;
 use crate::cover::{Cover, Span};
 use crate::frame::shared;
 use crate::letters::list_marker;
-use crate::raw::{RawBlock, RawContent, RawText, Rule};
+use crate::raw::{RawBlock, RawContent, RawLine, RawText, Rule};
 use crate::tags::Tags;
-use crate::{ReadingOrder, StextOptions, Style, TextRole, Tuning};
+use crate::{StextOptions, Style, TextRole, Tuning};
 
 /// Greatest number of times an area is divided into smaller ones.
 const MAX_DEPTH: usize = 64;
@@ -49,6 +50,75 @@ pub(crate) struct Page<'page> {
     /// Structure elements, if they decide the order.
     pub(crate) tags: Option<&'page Tags>,
     pub(crate) options: &'page StextOptions,
+    /// Whether blocks should follow content-stream painting order rather than geometric layout.
+    pub(crate) use_stream: bool,
+}
+
+/// Decides per page whether untagged plain-text extraction should follow content-stream painting
+/// order instead of geometric layout order.
+///
+/// Returns `true` when painting order progresses smoothly downward (allowing rare forward column
+/// breaks), and `false` when it jumps upward repeatedly or into an earlier column.
+pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
+    if lines.len() < 3 {
+        return true;
+    }
+    let mut ordered: Vec<&RawLine> = lines.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then_with(|| a.v.total_cmp(&b.v))
+            .then_with(|| a.u0.total_cmp(&b.u0))
+    });
+    let (rtl_chars, ltr_chars) = ordered.iter().fold((0_usize, 0_usize), |(r, l), line| {
+        if line.is_rtl || line.is_vertical {
+            (r + line.chars.len(), l)
+        } else {
+            (r, l + line.chars.len())
+        }
+    });
+    let is_rtl = rtl_chars > ltr_chars;
+    let page_height = bounds.height().max(1.0);
+    let mut transitions = 0_usize;
+    let mut upward_jumps = 0_usize;
+    let mut backward_upward_jumps = 0_usize;
+    let mut major_same_col_upward = 0_usize;
+    let mut major_wrong_column_jumps = 0_usize;
+    for pair in ordered.windows(2) {
+        let [prev, curr] = pair else {
+            continue;
+        };
+        if !prev.is_level() || !curr.is_level() {
+            continue;
+        }
+        transitions += 1;
+        let max_size = prev.size.max(curr.size).max(1.0);
+        let dy = prev.v - curr.v;
+        if dy > 1.5 * max_size {
+            upward_jumps += 1;
+            let forward_column = if is_rtl {
+                curr.u1 <= prev.u0 + 0.5 * max_size
+            } else {
+                curr.u0 >= prev.u1 - 0.5 * max_size
+            };
+            if !forward_column {
+                backward_upward_jumps += 1;
+                let overlaps_x = shared((prev.u0, prev.u1), (curr.u0, curr.u1)) > 0.0;
+                if dy > 0.25 * page_height {
+                    if overlaps_x {
+                        major_same_col_upward += 1;
+                    } else {
+                        major_wrong_column_jumps += 1;
+                    }
+                }
+            }
+        }
+    }
+    !(major_wrong_column_jumps >= 1
+        || major_same_col_upward >= 2
+        || backward_upward_jumps >= 3
+        || (upward_jumps >= 2 && transitions > 0 && upward_jumps * 4 >= transitions)
+        || (upward_jumps >= 6 && upward_jumps * 8 >= transitions))
 }
 
 /// A block during ordering.
@@ -82,7 +152,7 @@ pub(crate) fn arrange(
         .enumerate()
         .map(|(index, block)| slot(index, block, body_size, tuning))
         .collect();
-    let order = if page.options.reading_order == ReadingOrder::Stream {
+    let order = if page.use_stream {
         slots.sort_by_key(|slot| slot.seq);
         vec![(Part::Body, slots)]
     } else {
@@ -109,9 +179,52 @@ pub(crate) fn arrange(
         })
         .filter(|region| !region.blocks.is_empty())
         .collect();
+    if !page.use_stream {
+        merge_colinear_blocks(&mut regions, !page.options.table_hunt, tuning);
+    }
     set_roles(&mut regions, page.tags, body_size, tuning);
     insert_vectors(&mut regions, vectors);
     Ok(regions)
+}
+
+/// Joins consecutive single-line text blocks in the same region that share a horizontal baseline
+/// (for example, a page number and running title like `"1536"` and `"Federal Register / Vol. 63"`).
+fn merge_colinear_blocks(regions: &mut [Region], merge_body: bool, tuning: &Tuning) {
+    for region in regions {
+        let allow_region = matches!(region.part, Part::Header | Part::Footer)
+            || (merge_body && region.part == Part::Body);
+        if !allow_region || region.blocks.len() < 2 {
+            continue;
+        }
+        let blocks = std::mem::take(&mut region.blocks);
+        let mut merged: Vec<RawBlock> = Vec::with_capacity(blocks.len());
+        for mut block in blocks {
+            let can_try = merged
+                .last()
+                .and_then(RawBlock::as_text)
+                .is_some_and(|text| text.lines.len() == 1)
+                && block.as_text().is_some_and(|text| text.lines.len() == 1);
+            if can_try
+                && let Some(prev) = merged.last_mut()
+                && let (RawContent::Text(prev_text), RawContent::Text(curr_text)) =
+                    (&mut prev.content, &mut block.content)
+                && let Some(curr_line) = curr_text.lines.pop()
+            {
+                match try_join_colinear(&mut prev_text.lines[0], curr_line, tuning) {
+                    Ok(()) => {
+                        prev.bbox = prev.bbox.enclose(prev_text.lines[0].bbox);
+                        prev.seq = prev.seq.min(block.seq);
+                        continue;
+                    }
+                    Err(curr_line) => {
+                        curr_text.lines.push(curr_line);
+                    }
+                }
+            }
+            merged.push(block);
+        }
+        region.blocks = merged;
+    }
 }
 
 fn slot(index: usize, block: &RawBlock, body_size: f32, tuning: &Tuning) -> Slot {
@@ -921,6 +1034,7 @@ mod tests {
             rules: &[],
             tags: None,
             options: &options,
+            use_stream: false,
         };
         let layout = Layout {
             size: 10.0,
@@ -1002,6 +1116,7 @@ mod tests {
             rules: &[],
             tags: None,
             options: &options,
+            use_stream: false,
         };
         let mut slots = [
             text_slot(0, 50.0, 30.0, 200.0, 42.0),

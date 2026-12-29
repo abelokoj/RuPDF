@@ -254,7 +254,7 @@ impl DjVuDocument {
                 )?;
             }
             _ => {
-                return Err(ReflowError::Unsupported("unsupported DjVu FORM type"));
+                return Err(ReflowError::unsupported("unsupported DjVu FORM type"));
             }
         }
 
@@ -394,13 +394,13 @@ impl DjVuDocument {
         }
 
         if has_sjbz {
-            return Err(ReflowError::Unsupported(
+            return Err(ReflowError::unsupported(
                 "DjVu JB2 (Sjbz) bitonal mask compression is not supported",
             )
             .into());
         }
         if fg_jpeg.is_some() || !fg_iw44.is_empty() {
-            return Err(ReflowError::Unsupported(
+            return Err(ReflowError::unsupported(
                 "DjVu foreground layer (FG44/FGjp) requires JB2 (Sjbz) mask support",
             )
             .into());

@@ -96,7 +96,8 @@ pub use recolor::{RecolorOptions, recolor};
 pub use redact::{
     AttachmentCheck, RedactAnnotations, RedactGraphicsMode, RedactImageMode, RedactOptions,
     RedactOverlay, RedactTextMode, RedactionArea, RedactionReport, apply_redact_annotations,
-    redact, verify_text_absent,
+    collect_all_attachment_names, redact, verify_redacted_bytes,
+    verify_redacted_bytes_with_options, verify_text_absent,
 };
 pub use redact_search::{
     IccRecolorOptions, InkCoverage, OutputIntentSubtype, PiiPattern, RedactionPreviewMatch,
@@ -107,11 +108,11 @@ pub use resubset::{FormFontPolicy, ResubsetOptions, ResubsetReport, resubset_fon
 pub use sign::{
     ByteRangeCoverage, Certificate, CertificateChain, Certification, ChainEnd, ChainProblem,
     DigestAlgorithm, FieldLock, KeySigner, LaterChanges, RevisionChange, RevisionDiff,
-    RevisionInfo, RevocationStatus, SignOptions, SignatureAlgorithm, SignatureCheck,
+    RevisionInfo, RevocationStatus, SignOptions, SignResult, SignatureAlgorithm, SignatureCheck,
     SignatureLevel, SignatureReport, Signer, TimestampReport, TimestampSource, ValidationRequest,
     ValidationSource, VerifyOptions, VisibleAppearance, add_document_timestamp, add_ltv,
     clear_signature, diff_revisions, extract_revision, open_revision, revisions, sign_document,
-    verify, verify_signature,
+    sign_document_with_report, verify, verify_signature,
 };
 pub use trim::{PageBox, TrimOptions, TrimOutside, TrimReport, trim};
 pub use trust_lotl::{
@@ -151,6 +152,7 @@ const _: () = {
     assert_shared::<RevisionDiff>();
     assert_shared::<RevisionInfo>();
     assert_shared::<SignOptions<'static>>();
+    assert_shared::<SignResult>();
     assert_shared::<SignatureAlgorithm>();
     assert_shared::<SignatureCheck>();
     assert_shared::<SignatureLevel>();

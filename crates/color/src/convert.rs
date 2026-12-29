@@ -19,8 +19,12 @@ const SHARED_CACHE_BYTES: usize = 64 << 20;
 const GRID_POINTS: [usize; 2] = [33, 17];
 /// Entries of the tables from light to device values.
 const ENCODE_STEPS: usize = 4096;
-/// Colors a row conversion remembers when it has no table.
-const MEMO_SLOTS: usize = 1024;
+/// Direct-mapped recent-color cache size for 8-bit pixel conversion.
+const FAST_CACHE_SLOTS: usize = 256;
+/// Minimum pixels in a row call before initializing the 256-entry direct-mapped cache.
+const FAST_CACHE_MIN_PIXELS: usize = 8;
+/// Empty-slot sentinel for [`FastColorCache`] (never equals any packed 32-bit pixel key).
+const EMPTY_COLOR_KEY: u64 = u64::MAX;
 
 /// Colorants that rows carry after the color components, such as alpha.
 ///
@@ -190,7 +194,13 @@ impl Converter {
                 }
             });
         } else if let Some(shaper) = link.shaper() {
-            rows.each(input, output, |color, out| shaper.convert(color, out));
+            convert_8_cached(&rows, input, output, |color, out| {
+                shaper.convert(color, out)
+            });
+        } else if let Some(grid8) = link.grid8() {
+            convert_8_cached(&rows, input, output, |color, out| {
+                grid8.eval_8(link, color, out);
+            });
         } else {
             link.convert_rows(&rows, input, output);
         }
@@ -255,6 +265,7 @@ struct Link {
     byte_table: OnceLock<Box<[u8]>>,
     shaper: OnceLock<Option<Shaper>>,
     grid: OnceLock<Option<Grid>>,
+    grid8: OnceLock<Option<Grid8>>,
 }
 
 impl Link {
@@ -269,6 +280,7 @@ impl Link {
             byte_table: OnceLock::new(),
             shaper: OnceLock::new(),
             grid: OnceLock::new(),
+            grid8: OnceLock::new(),
         })
     }
 
@@ -373,6 +385,11 @@ impl Link {
     /// The interpolation grid, for smooth conversions of three or four components.
     fn grid(&self) -> Option<&Grid> {
         self.grid.get_or_init(|| Grid::new(self)).as_ref()
+    }
+
+    /// Pre-baked 8-bit output grid, avoiding per-pixel transfer-curve evaluation.
+    fn grid8(&self) -> Option<&Grid8> {
+        self.grid8.get_or_init(|| Grid8::new(self)).as_ref()
     }
 
     /// Converts rows through the grid, or color by color when there is none.
@@ -577,6 +594,275 @@ impl Codec {
                 }
             });
         });
+    }
+}
+
+/// Colors a row conversion remembers when it has no table.
+const MEMO_SLOTS: usize = 1024;
+
+/// Packs up to four 8-bit source components into a single cache key.
+#[inline]
+fn pack_key_8(color: &[u8]) -> u64 {
+    match color {
+        [a, b, c] => u64::from(u32::from_le_bytes([*a, *b, *c, 0])),
+        [a, b, c, d] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
+        _ => {
+            let mut bytes = [0_u8; 4];
+            let n = color.len().min(4);
+            bytes[..n].copy_from_slice(&color[..n]);
+            u64::from(u32::from_le_bytes(bytes))
+        }
+    }
+}
+
+/// Converts 8-bit pixels using a 1-entry last-color cache backed by a 256-entry direct-mapped
+/// stack cache on multi-pixel runs.
+fn convert_8_cached(
+    rows: &Rows,
+    input: &[u8],
+    output: &mut [u8],
+    mut compute: impl FnMut(&[u8], &mut [u8]),
+) {
+    let pixels = (input.len() / rows.source.max(1)).min(output.len() / rows.target.max(1));
+    if rows.source_colors > 4 || rows.target_colors > 4 {
+        rows.each(input, output, compute);
+        return;
+    }
+    let out_len = rows.target_colors;
+    let mut last_key = EMPTY_COLOR_KEY;
+    let mut last_val = [0_u8; 4];
+    if pixels < FAST_CACHE_MIN_PIXELS {
+        rows.each(input, output, |color, out| {
+            let key = pack_key_8(color);
+            if key == last_key {
+                out.copy_from_slice(&last_val[..out_len]);
+                return;
+            }
+            compute(color, out);
+            last_key = key;
+            last_val[..out_len].copy_from_slice(out);
+        });
+        return;
+    }
+    let mut keys = [EMPTY_COLOR_KEY; FAST_CACHE_SLOTS];
+    let mut vals = [[0_u8; 4]; FAST_CACHE_SLOTS];
+    rows.each(input, output, |color, out| {
+        let key = pack_key_8(color);
+        if key == last_key {
+            out.copy_from_slice(&last_val[..out_len]);
+            return;
+        }
+        let slot = (((key as u32).wrapping_mul(0x9E37_79B1)) >> 24) as usize;
+        if keys[slot] == key {
+            let hit = vals[slot];
+            out.copy_from_slice(&hit[..out_len]);
+            last_key = key;
+            last_val = hit;
+            return;
+        }
+        compute(color, out);
+        let mut stored = [0_u8; 4];
+        stored[..out_len].copy_from_slice(out);
+        keys[slot] = key;
+        vals[slot] = stored;
+        last_key = key;
+        last_val = stored;
+    });
+}
+
+/// Pre-baked interpolation grid storing final encoded destination values (15-bit fixed-point per
+/// channel) so 8-bit photo and graphic pixels skip per-pixel transfer-curve evaluation.
+struct Grid8 {
+    dims: usize,
+    points: usize,
+    nodes: Vec<AtomicU64>,
+    source: Vec<(f32, f32)>,
+    target: Vec<(f32, f32)>,
+}
+
+impl Grid8 {
+    const MAX_OUTPUTS: usize = 4;
+    const FILLED: u64 = 1 << 63;
+    const BITS: usize = 15;
+    const LEVELS: u64 = (1 << Self::BITS) - 1;
+    const TO_BYTE: f32 = 255.0 / Self::LEVELS as f32;
+
+    fn new(link: &Link) -> Option<Self> {
+        let dims = link.from.components();
+        let points = match dims {
+            3 => GRID_POINTS[0],
+            4 => GRID_POINTS[1],
+            _ => return None,
+        };
+        if !matches!(link.plan, Plan::Connect { .. })
+            || link.to.kind() == ColorSpaceKind::Indexed
+            || link.to.components() > Self::MAX_OUTPUTS
+        {
+            return None;
+        }
+        let count = points.checked_pow(dims as u32)?;
+        let codec = Codec::new(link);
+        Some(Self {
+            dims,
+            points,
+            nodes: (0..count).map(|_| AtomicU64::new(0)).collect(),
+            source: codec.source,
+            target: codec.target,
+        })
+    }
+
+    #[inline]
+    fn accumulate(sums: &mut [f32; Self::MAX_OUTPUTS], node: u64, weight: f32, channels: usize) {
+        for (i, sum) in sums.iter_mut().take(channels).enumerate() {
+            *sum += weight * ((node >> (Self::BITS * i)) & Self::LEVELS) as f32;
+        }
+    }
+
+    fn eval_8(&self, link: &Link, color: &[u8], out: &mut [u8]) {
+        let channels = out.len().min(Self::MAX_OUTPUTS);
+        let mut sums = [0.0_f32; Self::MAX_OUTPUTS];
+        let scale = (self.points - 1) as f32 / 255.0;
+        let max_cell = self.points - 2;
+        if self.dims == 3 && color.len() >= 3 {
+            let p0 = f32::from(color[0]) * scale;
+            let p1 = f32::from(color[1]) * scale;
+            let p2 = f32::from(color[2]) * scale;
+            let c0 = (p0 as usize).min(max_cell);
+            let c1 = (p1 as usize).min(max_cell);
+            let c2 = (p2 as usize).min(max_cell);
+            let s1 = self.points;
+            let s0 = s1 * s1;
+            let base = c0 * s0 + c1 * s1 + c2;
+            let mut steps = [
+                (p0 - c0 as f32, s0),
+                (p1 - c1 as f32, s1),
+                (p2 - c2 as f32, 1),
+            ];
+            if steps[0].0 < steps[1].0 {
+                steps.swap(0, 1);
+            }
+            if steps[1].0 < steps[2].0 {
+                steps.swap(1, 2);
+            }
+            if steps[0].0 < steps[1].0 {
+                steps.swap(0, 1);
+            }
+            let w0 = 1.0 - steps[0].0;
+            let w1 = steps[0].0 - steps[1].0;
+            let w2 = steps[1].0 - steps[2].0;
+            let w3 = steps[2].0;
+            let mut idx = base;
+            if w0 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w0, channels);
+            }
+            idx += steps[0].1;
+            if w1 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w1, channels);
+            }
+            idx += steps[1].1;
+            if w2 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w2, channels);
+            }
+            idx += steps[2].1;
+            if w3 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w3, channels);
+            }
+        } else if self.dims == 4 && color.len() >= 4 {
+            let p0 = f32::from(color[0]) * scale;
+            let p1 = f32::from(color[1]) * scale;
+            let p2 = f32::from(color[2]) * scale;
+            let p3 = f32::from(color[3]) * scale;
+            let c0 = (p0 as usize).min(max_cell);
+            let c1 = (p1 as usize).min(max_cell);
+            let c2 = (p2 as usize).min(max_cell);
+            let c3 = (p3 as usize).min(max_cell);
+            let s2 = self.points;
+            let s1 = s2 * s2;
+            let s0 = s1 * s2;
+            let base = c0 * s0 + c1 * s1 + c2 * s2 + c3;
+            let mut steps = [
+                (p0 - c0 as f32, s0),
+                (p1 - c1 as f32, s1),
+                (p2 - c2 as f32, s2),
+                (p3 - c3 as f32, 1),
+            ];
+            if steps[0].0 < steps[1].0 {
+                steps.swap(0, 1);
+            }
+            if steps[2].0 < steps[3].0 {
+                steps.swap(2, 3);
+            }
+            if steps[0].0 < steps[2].0 {
+                steps.swap(0, 2);
+            }
+            if steps[1].0 < steps[3].0 {
+                steps.swap(1, 3);
+            }
+            if steps[1].0 < steps[2].0 {
+                steps.swap(1, 2);
+            }
+            let w0 = 1.0 - steps[0].0;
+            let w1 = steps[0].0 - steps[1].0;
+            let w2 = steps[1].0 - steps[2].0;
+            let w3 = steps[2].0 - steps[3].0;
+            let w4 = steps[3].0;
+            let mut idx = base;
+            if w0 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w0, channels);
+            }
+            idx += steps[0].1;
+            if w1 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w1, channels);
+            }
+            idx += steps[1].1;
+            if w2 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w2, channels);
+            }
+            idx += steps[2].1;
+            if w3 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w3, channels);
+            }
+            idx += steps[3].1;
+            if w4 > 0.0 {
+                Self::accumulate(&mut sums, self.node(link, idx), w4, channels);
+            }
+        }
+        for (o, sum) in out.iter_mut().take(channels).zip(sums) {
+            *o = u8::from_f32(sum * Self::TO_BYTE);
+        }
+    }
+
+    fn node(&self, link: &Link, index: usize) -> u64 {
+        let Some(cell) = self.nodes.get(index) else {
+            return 0;
+        };
+        let stored = cell.load(Ordering::Relaxed);
+        if stored & Self::FILLED != 0 {
+            return stored;
+        }
+        let mut input = [0.0; 4];
+        let mut rem = index;
+        let denom = (self.points - 1) as f32;
+        for axis in (0..self.dims).rev() {
+            let point = rem % self.points;
+            rem /= self.points;
+            let (lo, hi) = self.source[axis];
+            input[axis] = lo + (hi - lo) * (point as f32 / denom);
+        }
+        let color = &input[..self.dims];
+        let mut levels = [0.0; Self::MAX_OUTPUTS];
+        let result = &mut levels[..self.target.len()];
+        link.eval(color, result);
+        for (value, (lo, hi)) in result.iter_mut().zip(&self.target) {
+            *value = (*value - lo) / (hi - lo) * Self::LEVELS as f32;
+        }
+        let mut packed = Self::FILLED;
+        for (i, level) in levels.iter().enumerate() {
+            let level = clean(level.round(), 0.0, Self::LEVELS as f32) as u64;
+            packed |= level << (Self::BITS * i);
+        }
+        cell.store(packed, Ordering::Relaxed);
+        packed
     }
 }
 
@@ -932,5 +1218,58 @@ mod tests {
             panic!("expected a conversion through XYZ");
         };
         assert_eq!((scale, offset), ([1.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn fast_cache_and_prebaked_grid8_match_single_pixel_conversion() {
+        let link = converter(&ColorSpace::device_cmyk(), &ColorSpace::device_rgb());
+        assert!(link.0.grid8().is_some());
+        // Build a row with repeated runs and revisiting palette entries to exercise both the
+        // 1-entry last-color cache and the 256-entry direct-mapped cache.
+        let palette: [[u8; 4]; 6] = [
+            [0, 0, 0, 255],
+            [255, 0, 0, 0],
+            [0, 255, 0, 0],
+            [0, 0, 255, 0],
+            [40, 120, 180, 30],
+            [0, 0, 0, 128],
+        ];
+        let mut row_in = Vec::with_capacity(64 * 4);
+        for i in 0..64 {
+            let color = palette[(i / 3) % palette.len()];
+            row_in.extend_from_slice(&color);
+        }
+        let mut row_out = vec![0_u8; 64 * 3];
+        link.convert_samples_8(&row_in, &mut row_out);
+        for (idx, chunk) in row_in.as_chunks::<4>().0.iter().enumerate() {
+            let mut single = [0_u8; 3];
+            link.convert_samples_8(chunk.as_slice(), &mut single);
+            assert_eq!(&row_out[idx * 3..idx * 3 + 3], &single, "pixel {idx}");
+        }
+
+        // Also test 3D Lab -> sRGB through pre-baked 33^3 Grid8.
+        let lab = ColorSpace::lab(D50, [0.0; 3], [-100.0, 100.0, -100.0, 100.0]);
+        let lab_link = converter(&lab, &ColorSpace::device_rgb());
+        assert!(lab_link.0.grid8().is_some());
+        let lab_pixels: Vec<u8> = (0..32_u8)
+            .flat_map(|i| [i.wrapping_mul(7), i.wrapping_mul(13), i.wrapping_mul(19)])
+            .collect();
+        let mut lab_out = vec![0_u8; 32 * 3];
+        lab_link.convert_samples_8(&lab_pixels, &mut lab_out);
+        for (idx, px) in lab_pixels.as_chunks::<3>().0.iter().enumerate() {
+            let mut exact = [0.0; 3];
+            let l = f32::from(px[0]) / 255.0 * 100.0;
+            let a = -100.0 + f32::from(px[1]) / 255.0 * 200.0;
+            let b = -100.0 + f32::from(px[2]) / 255.0 * 200.0;
+            lab_link.convert(&[l, a, b], &mut exact);
+            let got = &lab_out[idx * 3..idx * 3 + 3];
+            for (g, e) in got.iter().zip(exact) {
+                let err = (f32::from(*g) - e * 255.0).abs();
+                assert!(
+                    err < 4.0,
+                    "3D Lab pixel {idx}: got {got:?}, exact {exact:?}"
+                );
+            }
+        }
     }
 }

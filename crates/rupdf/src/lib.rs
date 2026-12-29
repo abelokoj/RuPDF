@@ -64,8 +64,8 @@ pub use rupdf_stext as stext;
 pub use rupdf_color::{ColorParams, ColorSpace, RenderingIntent, Separations};
 pub use rupdf_core::options::{OptionError, Options};
 pub use rupdf_core::{
-    CancelToken, Cancelled, ColorRgba8, Diagnostics, DocumentFormat, IntRect, Limits, Matrix, Path,
-    PathSegment, Point, Quad, Rect,
+    BUILD_VERSION, CancelToken, Cancelled, ColorRgba8, Diagnostics, DocumentFormat, IntRect,
+    Limits, Matrix, Path, PathSegment, Point, Quad, RELEASE_DATE, Rect, version_banner,
 };
 pub use rupdf_display::{
     BlendMode, Destination, DestinationView, Device, DisplayList, Event, FillRule, Layout, Link,

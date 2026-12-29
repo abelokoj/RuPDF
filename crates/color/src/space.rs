@@ -113,7 +113,9 @@ struct Inner {
 enum Data {
     Gray(GrayModel, Option<CieParameters>),
     Rgb(Box<MatrixModel>, Option<CieParameters>),
-    Cmyk,
+    Cmyk {
+        pure_black: bool,
+    },
     Lab {
         cie: CieParameters,
         /// White-relative values to D50 XYZ, and back.
@@ -172,8 +174,22 @@ static BGR: LazyLock<ColorSpace> = LazyLock::new(|| {
     let data = Data::Rgb(Box::new(MatrixModel::srgb()), None);
     ColorSpace::new(ColorSpaceKind::Bgr, 3, &[], data)
 });
-static CMYK: LazyLock<ColorSpace> =
-    LazyLock::new(|| ColorSpace::new(ColorSpaceKind::Cmyk, 4, &[], Data::Cmyk));
+static CMYK: LazyLock<ColorSpace> = LazyLock::new(|| {
+    ColorSpace::new(
+        ColorSpaceKind::Cmyk,
+        4,
+        &[],
+        Data::Cmyk { pure_black: false },
+    )
+});
+static CMYK_PURE_BLACK: LazyLock<ColorSpace> = LazyLock::new(|| {
+    ColorSpace::new(
+        ColorSpaceKind::Cmyk,
+        4,
+        &[b"pure-black"],
+        Data::Cmyk { pure_black: true },
+    )
+});
 
 /// Makes the next number for a tint transform.
 fn next_transform_id() -> u64 {
@@ -234,10 +250,19 @@ impl ColorSpace {
         BGR.clone()
     }
 
-    /// Device CMYK, shown with a built-in model of offset printing inks.
+    /// Device CMYK, shown with a built-in model of coated-paper offset printing inks.
     #[must_use]
     pub fn device_cmyk() -> Self {
         CMYK.clone()
+    }
+
+    /// Device CMYK with coated-paper C/M/Y inks and pure `(0, 0, 0)` black for 100% K.
+    ///
+    /// Use this opt-in variant when crisp black text on screen is preferred over print-ink
+    /// charcoal simulation. Embedded CMYK ICC profiles always override built-in device CMYK.
+    #[must_use]
+    pub fn device_cmyk_pure_black() -> Self {
+        CMYK_PURE_BLACK.clone()
     }
 
     /// CIE L*a*b* relative to `white`.
@@ -568,7 +593,7 @@ impl ColorSpace {
     #[must_use]
     pub fn is_cmyk(&self) -> bool {
         match &self.0.data {
-            Data::Cmyk => true,
+            Data::Cmyk { .. } => true,
             Data::Icc(profile) => profile.space() == IccSpace::Cmyk,
             _ => false,
         }
@@ -583,7 +608,7 @@ impl ColorSpace {
     pub fn to_icc(&self, version: IccVersion) -> Option<Vec<u8>> {
         let (description, model) = match (&self.0.data, self.0.kind) {
             (Data::Icc(profile), _) => return Some(profile.data().to_vec()),
-            (Data::Cmyk, _) => return Some(default_cmyk_profile(version).to_vec()),
+            (Data::Cmyk { .. }, _) => return Some(default_cmyk_profile(version).to_vec()),
             (Data::Gray(_, None), _) => (
                 "Gray with sRGB tone curve",
                 ProfileModel::Gray {
@@ -660,7 +685,7 @@ impl ColorSpace {
     pub(crate) fn polarity(&self) -> Option<Polarity> {
         match &self.0.data {
             Data::Gray(..) | Data::Rgb(..) => Some(Polarity::Additive),
-            Data::Cmyk | Data::Tint(_) => Some(Polarity::Subtractive),
+            Data::Cmyk { .. } | Data::Tint(_) => Some(Polarity::Subtractive),
             Data::Icc(profile) => match profile.space() {
                 IccSpace::Gray | IccSpace::Rgb => Some(Polarity::Additive),
                 IccSpace::Cmyk | IccSpace::Cmy => Some(Polarity::Subtractive),
@@ -745,10 +770,10 @@ impl ColorSpace {
                 }
                 model.to_xyz(rgb)
             }
-            Data::Cmyk => {
+            Data::Cmyk { pure_black } => {
                 let mut inks = [0.0; 4];
                 copy(&mut inks, color);
-                cmyk::to_xyz(inks)
+                cmyk::to_xyz_with_options(inks, *pure_black)
             }
             Data::Lab { to_d50, .. } => mul_vec(to_d50, lab_to_relative(first_three(color))),
             Data::Icc(profile) => profile.to_xyz(color, intent),
@@ -784,8 +809,8 @@ impl ColorSpace {
                 }
                 None => false,
             },
-            Data::Cmyk => {
-                copy(out, &cmyk::from_xyz(xyz));
+            Data::Cmyk { pure_black } => {
+                copy(out, &cmyk::from_xyz_with_options(xyz, *pure_black));
                 true
             }
             Data::Lab { from_d50, .. } => {

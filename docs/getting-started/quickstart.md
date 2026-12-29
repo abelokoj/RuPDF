@@ -86,10 +86,10 @@ This walkthrough performs five everyday document operations in your choice of **
 === "Python"
 
     ```python
-    import rupdf
+    import pyrupdf
 
     # 1. Open with automatic resource cleanup
-    with rupdf.open("report.pdf") as doc:
+    with pyrupdf.open("report.pdf") as doc:
         # 2. Inspect metadata & page count
         print(f"Format: {doc.format}, Pages: {len(doc)}, Title: {doc.metadata.get('title')}")
 
@@ -200,14 +200,14 @@ When opening a password-protected PDF without providing a password upfront, RuPD
 === "Python"
 
     ```python
-    import rupdf
+    import pyrupdf
 
     # Option A: Keyword argument
-    with rupdf.open("secret.pdf", password="open-sesame") as doc:
+    with pyrupdf.open("secret.pdf", password="open-sesame") as doc:
         print(len(doc))
 
     # Option B: Interactive unlock
-    with rupdf.open("secret.pdf") as doc:
+    with pyrupdf.open("secret.pdf") as doc:
         if doc.needs_password:
             assert doc.authenticate("open-sesame")
     ```

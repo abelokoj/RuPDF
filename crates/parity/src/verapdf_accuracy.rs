@@ -53,16 +53,16 @@ impl TargetProfile {
 
     fn validate(self, file: &File) -> ConformanceReport {
         match self {
-            Self::PdfA1a => check_extended_conformance(file, ExtendedProfile::PdfA1a),
+            Self::PdfA1a => check_conformance(file, Conformance::pdf_a(PdfALevel::A1a)),
             Self::PdfA1b => check_conformance(file, Conformance::pdf_a(PdfALevel::A1b)),
-            Self::PdfA2a => check_extended_conformance(file, ExtendedProfile::PdfA2a),
+            Self::PdfA2a => check_conformance(file, Conformance::pdf_a(PdfALevel::A2a)),
             Self::PdfA2b => check_conformance(file, Conformance::pdf_a(PdfALevel::A2b)),
             Self::PdfA2u => check_conformance(file, Conformance::pdf_a(PdfALevel::A2u)),
             Self::PdfA3a => check_extended_conformance(file, ExtendedProfile::PdfA3a),
             Self::PdfA3b => check_conformance(file, Conformance::pdf_a(PdfALevel::A3b)),
             Self::PdfA3u => check_extended_conformance(file, ExtendedProfile::PdfA3u),
             Self::PdfA4 => check_conformance(file, Conformance::pdf_a(PdfALevel::A4)),
-            Self::PdfA4e => check_extended_conformance(file, ExtendedProfile::PdfA4e),
+            Self::PdfA4e => check_conformance(file, Conformance::pdf_a(PdfALevel::A4e)),
             Self::PdfA4f => check_conformance(file, Conformance::pdf_a(PdfALevel::A4f)),
             Self::PdfUa1 => check_conformance(file, Conformance::pdf_ua(PdfUaLevel::Ua1)),
             Self::PdfUa2 => check_conformance(file, Conformance::pdf_ua(PdfUaLevel::Ua2)),
@@ -139,12 +139,17 @@ impl ConfusionCounts {
     }
 }
 
+const DEFAULT_MAX_MISMATCHES: usize = 50;
+
 #[derive(Debug)]
 struct Options {
     dir: PathBuf,
     out_dir: Option<PathBuf>,
+    min_tp: Option<usize>,
+    max_fp: Option<usize>,
     min_recall: Option<f64>,
     max_fp_rate: Option<f64>,
+    max_mismatches: usize,
 }
 
 /// Runs `rupdf-parity verapdf-accuracy`.
@@ -158,6 +163,7 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let mut total = ConfusionCounts::default();
     let mut rows: Vec<[String; 8]> = Vec::new();
     let mut mismatches: Vec<String> = Vec::new();
+    let mut fp_by_clause: BTreeMap<String, usize> = BTreeMap::new();
 
     for path in files {
         let Some(profile) = detect_profile(&path) else {
@@ -204,6 +210,10 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             .or_default()
             .record(expected, actual_pass);
 
+        if verdict == "FP" {
+            let key = format!("{} [{}]", profile.label(), first_clause);
+            *fp_by_clause.entry(key).or_default() += 1;
+        }
         if matches!(verdict, "FP" | "FN") {
             mismatches.push(format!(
                 "  [{verdict}] {} ({}) expected={} actual={} violations={} {}",
@@ -270,9 +280,19 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         format_rate(total.fp_rate()),
     );
 
-    if !mismatches.is_empty() {
-        println!("mismatches ({}):", mismatches.len());
-        for line in &mismatches {
+    if !fp_by_clause.is_empty() {
+        let mut sorted: Vec<(&String, &usize)> = fp_by_clause.iter().collect();
+        sorted.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        println!("false positives by clause:");
+        for (clause, count) in sorted.iter().take(15) {
+            println!("  {count:>4}  {clause}");
+        }
+    }
+
+    if !mismatches.is_empty() && options.max_mismatches > 0 {
+        let shown = mismatches.len().min(options.max_mismatches);
+        println!("mismatches (showing {shown} of {}):", mismatches.len());
+        for line in mismatches.iter().take(shown) {
             println!("{line}");
         }
     }
@@ -295,6 +315,28 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             ],
             rows,
         )?;
+    }
+
+    enforce_thresholds(total, &options)
+}
+
+fn enforce_thresholds(total: ConfusionCounts, options: &Options) -> Result<(), String> {
+    if let Some(min_tp) = options.min_tp
+        && total.tp < min_tp
+    {
+        return Err(format!(
+            "veraPDF true positives {} is below threshold --min-tp {} (FN={})",
+            total.tp, min_tp, total.fn_count
+        ));
+    }
+
+    if let Some(max_fp) = options.max_fp
+        && total.fp > max_fp
+    {
+        return Err(format!(
+            "veraPDF false positives {} exceeds threshold --max-fp {} (TN={})",
+            total.fp, max_fp, total.tn
+        ));
     }
 
     if let Some(min_recall) = options.min_recall
@@ -323,8 +365,11 @@ pub(crate) fn run(root: &Path, args: &[&str]) -> Result<(), String> {
 fn parse_args(root: &Path, args: &[&str]) -> Result<Options, String> {
     let mut dir = root.join(DEFAULT_DIR);
     let mut out_dir = None;
+    let mut min_tp = None;
+    let mut max_fp = None;
     let mut min_recall = None;
     let mut max_fp_rate = None;
+    let mut max_mismatches = DEFAULT_MAX_MISMATCHES;
 
     let mut i = 0;
     while let Some(&arg) = args.get(i) {
@@ -333,24 +378,28 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<Options, String> {
                 let raw = args
                     .get(i + 1)
                     .ok_or_else(|| "expected a path after --dir".to_owned())?;
-                let candidate = PathBuf::from(raw);
-                dir = if candidate.is_absolute() {
-                    candidate
-                } else {
-                    root.join(candidate)
-                };
+                dir = resolve_path(root, raw);
                 i += 2;
             }
             "--out-dir" => {
                 let raw = args
                     .get(i + 1)
                     .ok_or_else(|| "expected a path after --out-dir".to_owned())?;
-                let candidate = PathBuf::from(raw);
-                out_dir = Some(if candidate.is_absolute() {
-                    candidate
-                } else {
-                    root.join(candidate)
-                });
+                out_dir = Some(resolve_path(root, raw));
+                i += 2;
+            }
+            "--min-tp" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "expected an integer count after --min-tp".to_owned())?;
+                min_tp = Some(parse_usize_flag(raw, "--min-tp")?);
+                i += 2;
+            }
+            "--max-fp" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "expected an integer count after --max-fp".to_owned())?;
+                max_fp = Some(parse_usize_flag(raw, "--max-fp")?);
                 i += 2;
             }
             "--min-recall" => {
@@ -367,16 +416,65 @@ fn parse_args(root: &Path, args: &[&str]) -> Result<Options, String> {
                 max_fp_rate = Some(parse_ratio(raw, "--max-fp-rate")?);
                 i += 2;
             }
-            other => return Err(format!("unknown verapdf-accuracy option '{other}'")),
+            "--max-mismatches" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| "expected an integer after --max-mismatches".to_owned())?;
+                max_mismatches = parse_usize_flag(raw, "--max-mismatches")?;
+                i += 2;
+            }
+            other => {
+                if let Some(raw) = other.strip_prefix("--dir=") {
+                    dir = resolve_path(root, raw);
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--out-dir=") {
+                    out_dir = Some(resolve_path(root, raw));
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--min-tp=") {
+                    min_tp = Some(parse_usize_flag(raw, "--min-tp")?);
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--max-fp=") {
+                    max_fp = Some(parse_usize_flag(raw, "--max-fp")?);
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--min-recall=") {
+                    min_recall = Some(parse_ratio(raw, "--min-recall")?);
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--max-fp-rate=") {
+                    max_fp_rate = Some(parse_ratio(raw, "--max-fp-rate")?);
+                    i += 1;
+                } else if let Some(raw) = other.strip_prefix("--max-mismatches=") {
+                    max_mismatches = parse_usize_flag(raw, "--max-mismatches")?;
+                    i += 1;
+                } else {
+                    return Err(format!("unknown verapdf-accuracy option '{other}'"));
+                }
+            }
         }
     }
 
     Ok(Options {
         dir,
         out_dir,
+        min_tp,
+        max_fp,
         min_recall,
         max_fp_rate,
+        max_mismatches,
     })
+}
+
+fn resolve_path(root: &Path, raw: &str) -> PathBuf {
+    let candidate = PathBuf::from(raw);
+    if candidate.is_absolute() {
+        candidate
+    } else {
+        root.join(candidate)
+    }
+}
+
+fn parse_usize_flag(raw: &str, flag: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid integer value '{raw}' for {flag}"))
 }
 
 fn parse_ratio(raw: &str, flag: &str) -> Result<f64, String> {
@@ -523,5 +621,25 @@ mod tests {
         assert!((counts.recall().expect("recall") - (2.0 / 3.0)).abs() < 1e-9);
         assert!((counts.precision().expect("precision") - (2.0 / 3.0)).abs() < 1e-9);
         assert!((counts.fp_rate().expect("fp_rate") - 0.25).abs() < 1e-9);
+
+        let opts = parse_args(
+            Path::new("."),
+            &[
+                "--min-tp",
+                "2",
+                "--max-fp",
+                "1",
+                "--min-recall=0.6",
+                "--max-fp-rate=0.3",
+            ],
+        )
+        .expect("parses ratchet args");
+        assert!(enforce_thresholds(counts, &opts).is_ok());
+
+        let strict_tp = parse_args(Path::new("."), &["--min-tp", "3"]).expect("parses");
+        assert!(enforce_thresholds(counts, &strict_tp).is_err());
+
+        let strict_fp = parse_args(Path::new("."), &["--max-fp", "0"]).expect("parses");
+        assert!(enforce_thresholds(counts, &strict_fp).is_err());
     }
 }

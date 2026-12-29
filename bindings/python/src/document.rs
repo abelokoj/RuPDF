@@ -22,7 +22,7 @@ use rupdf_pdf::syntax::{EncryptionMethod, EncryptionSettings, Permissions};
 use rupdf_render::{AlphaChannel, AntiAliasing, Background, Depth};
 use rupdf_stext::{SearchOptions, StextOptions};
 
-use crate::error::{map_archive_err, map_output_err, map_rupdf_err};
+use crate::error::{map_archive_err, map_output_err, map_rupdf_err, validate_dpi};
 use crate::geometry::{PyIRect, PyMatrix, PyQuad, PyRect};
 use crate::graphics::{PyColorSpace, PyDisplayList, PyPixmap};
 use crate::pdf::PyPdfDocument;
@@ -379,7 +379,8 @@ impl PyPage {
         bits_per_sample: u8,
         cancel: Option<&PyCancelToken>,
     ) -> PyResult<PyPixmap> {
-        let mut cfg = RenderConfig::for_dpi(dpi).with_rotation(rotation);
+        let valid_dpi = validate_dpi(dpi)?;
+        let mut cfg = RenderConfig::for_dpi(valid_dpi).with_rotation(rotation);
         if let Some(m) = matrix {
             cfg = cfg.with_transform(m.inner);
         }
@@ -1086,13 +1087,12 @@ impl PyDocument {
         let left = self.require_open()?.clone();
         let right = other.require_open()?.clone();
         let compare_mode = parse_compare_mode(mode)?;
+        let valid_dpi = validate_dpi(dpi)?;
         let report = py
             .allow_threads(move || {
                 let mut opts = CompareOptions::default();
                 opts.mode = compare_mode;
-                if dpi.is_finite() && dpi > 0.0 {
-                    opts.dpi = dpi;
-                }
+                opts.dpi = valid_dpi;
                 compare_documents(&left, &right, &opts)
             })
             .map_err(map_rupdf_err)?;
@@ -1328,22 +1328,20 @@ pub(crate) fn parse_conformance(
     pdf_a: Option<&str>,
     pdf_ua: Option<&str>,
 ) -> PyResult<Conformance> {
-    let a = match pdf_a {
-        None | Some("") | Some("none") => None,
-        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "1b" | "pdf/a-1b" => Some(PdfALevel::A1b),
-            "2b" | "pdf/a-2b" => Some(PdfALevel::A2b),
-            "2u" | "pdf/a-2u" => Some(PdfALevel::A2u),
-            "3b" | "pdf/a-3b" => Some(PdfALevel::A3b),
-            "4" | "pdf/a-4" => Some(PdfALevel::A4),
-            _ => return Err(PyValueError::new_err(format!("unknown PDF/A level: {s}"))),
-        },
+    let a = match pdf_a.map(str::trim) {
+        None | Some("") => None,
+        Some(s) if s.eq_ignore_ascii_case("none") => None,
+        Some(s) => Some(
+            PdfALevel::parse_label(s)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown PDF/A level: {s}")))?,
+        ),
     };
-    let ua = match pdf_ua {
-        None | Some("") | Some("none") => None,
-        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "1" | "pdf/ua-1" => Some(PdfUaLevel::Ua1),
-            "2" | "pdf/ua-2" => Some(PdfUaLevel::Ua2),
+    let ua = match pdf_ua.map(str::trim) {
+        None | Some("") => None,
+        Some(s) if s.eq_ignore_ascii_case("none") => None,
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "1" | "ua1" | "ua-1" | "pdf/ua-1" | "pdfua-1" => Some(PdfUaLevel::Ua1),
+            "2" | "ua2" | "ua-2" | "pdf/ua-2" | "pdfua-2" => Some(PdfUaLevel::Ua2),
             _ => return Err(PyValueError::new_err(format!("unknown PDF/UA level: {s}"))),
         },
     };

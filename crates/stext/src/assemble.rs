@@ -63,8 +63,20 @@ pub(crate) fn build(
         lines = found.rest;
     }
     cancel.check()?;
-    let mut text = if options.reading_order == ReadingOrder::Stream {
-        blocks::build_stream(lines, tuning)
+    let use_stream = match options.reading_order {
+        ReadingOrder::Stream => true,
+        ReadingOrder::Automatic if !tags_decide && is_plain_text(options) => {
+            order::prefer_stream_order(&lines, page.bounds)
+        }
+        ReadingOrder::Automatic | ReadingOrder::Layout | ReadingOrder::Tags => false,
+    };
+    let mut text = if use_stream {
+        let join = if options.reading_order == ReadingOrder::Stream {
+            blocks::StreamJoin::Exact
+        } else {
+            blocks::StreamJoin::CoLinear
+        };
+        blocks::build_stream(lines, tuning, join)
     } else {
         blocks::build(lines, tuning)
     };
@@ -78,6 +90,7 @@ pub(crate) fn build(
         rules: &shapes.rules,
         tags: tags_decide.then_some(&tags),
         options,
+        use_stream,
     };
     let regions = order::arrange(blocks, &facts, cancel)?;
     let mut builder = Builder { page, options };
@@ -100,6 +113,17 @@ pub(crate) fn build(
     let mut page = builder.page;
     page.structure = tags.into_elements();
     Ok(page)
+}
+
+/// Returns `true` for plain-text extraction (no semantic, table, style, image, or structural
+/// layout options enabled).
+const fn is_plain_text(options: &StextOptions) -> bool {
+    !options.table_hunt
+        && !options.paragraph_break
+        && !options.structured
+        && !options.segment
+        && !options.preserve_images
+        && !options.collect_styles
 }
 
 /// Returns `true` when most of the text that is not decoration has tags.

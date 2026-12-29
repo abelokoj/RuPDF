@@ -15,7 +15,7 @@ use rupdf_pdf::protect::{
     ExternalSigner, HttpFetcher, KeySigner, SignOptions, SignatureAlgorithm, SignatureCheck,
     SignatureLevel, SignatureReport, Signer, TimestampSource, ValidationRequest, ValidationSource,
     VerifyOptions, VisibleAppearance, add_document_timestamp, clear_signature,
-    parse_trust_list_xml, sign_document, verify,
+    parse_trust_list_xml, sign_document_with_report, verify,
 };
 use rupdf_pdf::syntax::write::{WriteMode, WriteOptions, replace_file, save, write as write_pdf};
 use rupdf_pdf::syntax::{
@@ -65,6 +65,7 @@ const SIGN_LONG: &[LongFlag] = &[
     LongFlag::switch("mac-verify"),
     LongFlag::value("mac-key"),
     LongFlag::value("mac-location"),
+    LongFlag::switch("strict-warnings"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
 ];
@@ -515,6 +516,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
     let parsed = ParsedArgs::parse(args, &spec)?;
     let json_mode = parsed.json || io.global_json;
+    if parsed.has_long("strict-warnings") {
+        io.strict_warnings = true;
+    }
 
     if parsed.help || parsed.positionals().is_empty() {
         write_help(io)?;
@@ -1097,7 +1101,12 @@ fn run_sign_with_signer(
         });
     }
 
-    let mut signed = sign_document(file, signer, &sign_opts)?;
+    let sign_result = sign_document_with_report(file, signer, &sign_opts)?;
+    let mut signed = sign_result.file;
+    let warnings = sign_result.warnings;
+    for warning in &warnings {
+        io.emit_warning(warning.clone())?;
+    }
     if is_lt_level && has_offline_revocation {
         signed = append_offline_dss_material(
             &signed,
@@ -1126,6 +1135,7 @@ fn run_sign_with_signer(
             "level": format!("{level:?}"),
             "digest": digest_label,
             "bytes": signed.source().len(),
+            "warnings": warnings,
         }))?;
     }
     Ok(())
@@ -1447,6 +1457,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --mac-verify            Verify an embedded ISO/TS 32004 /MAC code (requires --mac-key, exit 3 on mismatch)\n\
            --mac-key <hex|file>    32-byte key (64 hex chars or 32-byte file) for --mac-embed / --mac-verify\n\
            --mac-location <loc>    Where to embed /MAC: encrypt or catalog (default: encrypt if encrypted, else catalog)\n\
+           --strict-warnings       Exit non-zero (3) when any warning (e.g. expired cert) is emitted\n\
            --json                  Emit JSON verification or signing report",
         io.program
     )?;

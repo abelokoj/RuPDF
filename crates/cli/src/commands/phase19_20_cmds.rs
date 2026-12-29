@@ -26,9 +26,10 @@ use rupdf_pdf::interactive::{
     AutoTagOptions, TagEditor, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
 };
 use rupdf_pdf::protect::{
-    ActionPolicy, ExtendedPdfAProfile, IccRecolorOptions, PdfAConvertOptions, PiiPattern,
-    RedactOptions, RedactOverlay, RedactionArea, RedactionPreviewMatch, RedactionQuery,
-    convert_to_pdfa, preview_redaction_matches, recolor_to_icc_profile, redact,
+    ActionPolicy, AttachmentCheck, ExtendedPdfAProfile, IccRecolorOptions, PdfAConvertOptions,
+    PiiPattern, RedactOptions, RedactOverlay, RedactionArea, RedactionPreviewMatch, RedactionQuery,
+    collect_all_attachment_names, convert_to_pdfa, preview_redaction_matches,
+    recolor_to_icc_profile, redact, verify_redacted_bytes_with_options,
 };
 use rupdf_pdf::resource::Loader;
 use rupdf_pdf::syntax::write::{WriteOptions, save};
@@ -104,67 +105,10 @@ pub(crate) fn literal_to_typographic_regex(literal: &str) -> String {
     out
 }
 
-/// Collects names of embedded files and `/FileAttachment` annotations in `file`.
+/// Collects display names of embedded files, `/Catalog /AF`, page `/AF`, object `/AF`, and
+/// `/FileAttachment` annotations in `file`.
 fn collect_file_attachment_names(file: &File) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut push_unique = |label: String| {
-        let display = if label.trim().is_empty() {
-            "<unnamed attachment>".to_owned()
-        } else {
-            label
-        };
-        if !names.contains(&display) {
-            names.push(display);
-        }
-    };
-    for (tree_name, spec) in file.attachments() {
-        let label = if !spec.name.is_empty() {
-            spec.name.clone()
-        } else {
-            tree_name
-        };
-        push_unique(label);
-    }
-    for page_index in 0..file.page_count() {
-        let Ok(page) = file.page(page_index) else {
-            continue;
-        };
-        let annots = file.get(page.dict(), "Annots");
-        let Some(items) = annots.as_array() else {
-            continue;
-        };
-        for item in items {
-            let resolved = file.resolve(item);
-            let Some(dict) = resolved.as_dict() else {
-                continue;
-            };
-            let is_file_att = file
-                .get(dict, "Subtype")
-                .as_name()
-                .is_some_and(|n| n.as_bytes() == b"FileAttachment");
-            if !is_file_att {
-                continue;
-            }
-            let fs_obj = file.get(dict, "FS");
-            let fs_name = fs_obj
-                .as_dict()
-                .and_then(|fs_dict| {
-                    let uf = file.get(fs_dict, "UF");
-                    if let Some(s) = uf.as_string() {
-                        return Some(s.to_text());
-                    }
-                    let f = file.get(fs_dict, "F");
-                    f.as_string().map(|s| s.to_text())
-                })
-                .or_else(|| {
-                    let t = file.get(dict, "T");
-                    t.as_string().map(|s| s.to_text())
-                })
-                .unwrap_or_else(|| format!("page {} attachment", page_index + 1));
-            push_unique(fs_name);
-        }
-    }
-    names
+    collect_all_attachment_names(file)
 }
 
 // =========================================================================
@@ -347,6 +291,14 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         }
     }
 
+    let mut verify_terms: Vec<String> = redact_opts.extra_terms.clone();
+    for literal in parsed.long_values("text") {
+        let trimmed = literal.trim();
+        if !trimmed.is_empty() && !verify_terms.iter().any(|t| t == trimmed) {
+            verify_terms.push(trimmed.to_owned());
+        }
+    }
+
     let initial_attachments = collect_file_attachment_names(&file);
     let can_scrub_attachments_only =
         scrub_attachments && !redact_opts.extra_terms.is_empty() && !initial_attachments.is_empty();
@@ -386,6 +338,54 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             report.uninspected_attachments.join(", ")
         ));
     }
+
+    // S-01: Mandatory post-save re-open verification over the serialized on-disk PDF bytes
+    // (scanning pages, metadata, structure, `/AF`, `/EmbeddedFiles`, `/FileAttachment`, and raw
+    // streams). If any redacted term survives anywhere, delete the unsafe output file immediately.
+    let saved_bytes = fs::read(output_path)?;
+    if let Err(verify_err) = verify_redacted_bytes_with_options(
+        &saved_bytes,
+        &verify_terms,
+        AttachmentCheck::Include,
+        password,
+        &cancel,
+    ) {
+        let _ = fs::remove_file(output_path);
+        let hint = if scrub_attachments {
+            "output deleted because redacted text survived verification"
+        } else {
+            "output deleted because redacted text survived verification (pass --scrub-attachments to scrub embedded/associated files)"
+        };
+        let detail = format!("post-save redaction verification failed: {verify_err}; {hint}");
+        warnings.push(detail.clone());
+        for warning in &warnings {
+            io.emit_warning(warning.clone())?;
+        }
+        if json_mode {
+            io.write_json(&json!({
+                "command": "redact",
+                "input": input_path,
+                "output": output_path,
+                "written": false,
+                "verification_failed": true,
+                "verification_error": detail,
+                "matches": preview_matches.len(),
+                "areas_applied": all_areas.len(),
+                "removed_glyphs": report.removed_glyphs,
+                "blanked_images": report.blanked_images,
+                "removed_images": report.removed_images,
+                "removed_paths": report.removed_paths,
+                "removed_annotations": report.removed_annotations,
+                "removed_attachments": report.removed_attachments,
+                "uninspected_attachments": report.uninspected_attachments,
+                "warnings": warnings,
+            }))?;
+        } else {
+            writeln!(io.stderr, "error: {detail}")?;
+        }
+        return Ok(EXIT_CHECK_FAILED);
+    }
+
     for warning in &warnings {
         io.emit_warning(warning.clone())?;
     }
@@ -402,6 +402,7 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             "input": input_path,
             "output": output_path,
             "written": true,
+            "verification_failed": false,
             "matches": preview_matches.len(),
             "areas_applied": all_areas.len(),
             "removed_glyphs": report.removed_glyphs,

@@ -55,22 +55,22 @@ In MuPDF's C API, callers manage per-thread `fz_context*` handles, manual `fz_tr
 
 ---
 
-## Python Migration: PyMuPDF (`fitz`) &rarr; `rupdf`
+## Python Migration: PyMuPDF (`fitz`) &rarr; `pyrupdf`
 
-RuPDF's Python package preserves familiar workflows while adding GIL release on every heavy call, PEP 484 stubs, and immutable snapshot safety:
+RuPDF's official Python package is **`pyrupdf`** (`pip install pyrupdf`, mirroring MuPDF &rarr; PyMuPDF because `rupdf` on PyPI belongs to an unrelated project). It preserves familiar workflows while adding GIL release on every heavy call, PEP 484 stubs, and immutable snapshot safety:
 
-| Operation | PyMuPDF (`fitz`) | RuPDF (`rupdf`) |
+| Operation | PyMuPDF (`fitz`) | RuPDF (`pyrupdf`) |
 |---|---|---|
-| Import & open | `import fitz; doc = fitz.open("a.pdf")` | `import rupdf; doc = rupdf.open("a.pdf")` |
-| Open from bytes | `fitz.open(stream=data, filetype="pdf")` | `rupdf.open(stream=data, filetype="pdf")` or `rupdf.open_bytes(data, "a.pdf")` |
+| Import & open | `import fitz; doc = fitz.open("a.pdf")` | `import pyrupdf; doc = pyrupdf.open("a.pdf")` |
+| Open from bytes | `fitz.open(stream=data, filetype="pdf")` | `pyrupdf.open(stream=data, filetype="pdf")` or `pyrupdf.open_bytes(data, "a.pdf")` |
 | Render page at 150 DPI | `pix = doc[0].get_pixmap(dpi=150)` | `pix = doc[0].render(dpi=150.0)` *(or `doc[0].get_pixmap(dpi=150.0)`)* |
 | Save PNG | `pix.save("p1.png")` | `pix.save("p1.png")` |
 | Extract text / Markdown | `doc[0].get_text("text")` | `doc[0].get_text("text")` / `doc[0].get_textpage().extract_markdown()` |
 | Extract tables | `doc[0].find_tables()` | `doc[0].get_textpage().tables()` |
 | Search page / whole doc | `doc[0].search_for("term")` | `doc[0].search_for("term")` / `doc.search_all("term")` *(parallel!)* |
 | Edit / redact / save | `doc.save("out.pdf", garbage=4, deflate=True)` | `pdf = doc.as_pdf(); pdf.redact(...); pdf.save("out.pdf", garbage=4, compress=True)` |
-| Validate PDF/A | *(external tool)* | `rupdf.validate_pdf(doc, pdf_a="2b")` |
-| Compare two PDFs | *(manual pixel diff)* | `rupdf.compare_documents(doc_a, doc_b, dpi=150.0)` |
+| Validate PDF/A | *(external tool)* | `pyrupdf.validate_pdf(doc, pdf_a="2b")` |
+| Compare two PDFs | *(manual pixel diff)* | `pyrupdf.compare_documents(doc_a, doc_b, dpi=150.0)` |
 
 ---
 

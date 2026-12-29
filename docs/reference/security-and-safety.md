@@ -35,7 +35,7 @@ RuPDF's `deny.toml` enforces a strict zero-C/C++ supply-chain gate in CI across 
 
 Adversarial documents frequently attempt denial-of-service via zip bombs, recursive Form XObjects, 100,000 × 100,000 pixel images, or infinite JS loops. RuPDF bounds every stage with:
 
-1. **`Limits`** (`rupdf_core::Limits`) — Caps decoded streams (`max_decoded_stream`, default 512 MiB), image/page bitmaps (`max_bitmap`, default 512 MiB), pre-allocation image dimensions &amp; decompression ratios (`rupdf-render` &amp; `rupdf-codec`), nested Form XObject / per-page character expansion (`rupdf-stext`), cache memory (`max_cache`, default 256 MiB), recursion depth (`max_depth`, default 256), sampled functions (`max_function_samples`, default 100 MiB), and JS execution (`max_script_steps` / `max_script_memory`). Tighten these freely for multi-tenant server workloads (e.g. 64 MiB bitmap cap, 64 nesting depth).
+1. **`Limits`** (`rupdf_core::Limits`) — Caps decoded streams (`max_decoded_stream`, default 512 MiB), image/page bitmaps (`max_bitmap`, default 512 MiB), pre-allocation image dimensions &amp; decompression ratios (`rupdf-render` &amp; `rupdf-codec`), **interpretation-time** nested Form XObject expansions, display events, and per-page characters (`DisplayOptions::{max_form_expansions, max_events, max_chars}` enforced before `DisplayList` allocation), cache memory (`max_cache`, default 256 MiB), recursion depth (`max_depth`, default 256), sampled functions (`max_function_samples`, default 100 MiB), and JS execution (`max_script_steps` / `max_script_memory`). Tighten these freely for multi-tenant server workloads (e.g. 64 MiB bitmap cap, 64 nesting depth).
 2. **`CancelToken` &amp; CLI `--timeout`** (`rupdf_core::CancelToken`) — Atomic, `Send + Sync` cooperative cancellation checked inside stream decoders, page interpreters, rasterizer scanlines/tiles, text extractors, searchers, and PDF writers. Pass global `rupdf --timeout <secs>` on the CLI (or wire a deadline thread to `cancel.cancel()` in Rust) to enforce hard SLA deadlines cleanly.
 3. **Strict warning escalation (`--strict-warnings`)** — Blank/damaged recovery pages and unsupported decoders (such as AVIF) emit explicit diagnostics rather than failing silently; enable `--strict-warnings` in server pipelines to fail fast.
 4. **Zero silent network access** — Document opening, HTML/SVG/EPUB parsing, and OCR never make outbound HTTP requests. Remote I/O is strictly opt-in (`rupdf-viewer` HTTP URLs, `rupdf sign --tsa` / `--aia` / `--revocation`).
@@ -56,8 +56,9 @@ Adversarial documents frequently attempt denial-of-service via zip bombs, recurs
 Unlike superficial visual overlays, `rupdf redact` (`rupdf_pdf::protect::redact`):
 
 - Removes redacted glyphs directly from rewritten content streams (`Tj`/`TJ`), preventing text copy or search recovery.
-- Scrubs pixels inside raster images intersecting any redaction area.
-- Removes intersecting annotations, reports any `uninspected_attachments` loudly in stderr/JSON, supports `--scrub-attachments` to remove embedded files, returns exit code `3` when zero matches are found (unless `--allow-empty`) or uninspected attachments remain, and supports post-redaction verification (`verify_text_absent`) plus metadata stripping (`strip_metadata`).
+- Scrubs pixels inside raster images intersecting any redaction area (emitting a structured warning when a redacted raster image XObject is shared across multiple pages).
+- Removes intersecting annotations, reports any `uninspected_attachments` (including `/Names/EmbeddedFiles`, `/FileAttachment` annotations, and document/page `/AF` associated files) loudly in stderr/JSON, supports `--scrub-attachments` to remove all links (`/Names/EmbeddedFiles`, catalog `/AF`, page `/AF`, `/FileAttachment`) and nullify the underlying `/EF` embedded stream objects, and returns exit code `3` when zero matches are found (unless `--allow-empty`) or uninspected attachments remain.
+- Runs a **mandatory post-save re-open verification scan** (`verify_redacted_bytes`) walking every content stream, XObject, metadata packet, annotation, bookmark, and embedded attachment (decoded as UTF-8, UTF-16BE/LE, and raw plain text) on the written PDF bytes. If any redacted term survives, the CLI deletes the output file and exits with code `3`.
 
 ---
 
@@ -92,3 +93,9 @@ RuPDF maintains **13 dedicated libFuzzer targets** under `fuzz/fuzz_targets/` co
 | `js_guard` | Metered JS parser, step cap, memory cap, recursion guard |
 
 In addition, every CI commit runs a deterministic **2,500-iteration fuzz-smoke gate** across all 13 parser categories (`0` panics) and a **1,000-document multi-format soak gate** (`0` broken valid docs, `0` panics, `0` timeouts).
+
+---
+
+## Reporting Security Vulnerabilities
+
+Please report suspected security vulnerabilities privately via **[GitHub Security Advisories](https://github.com/abelokoj/RuPDF/security/advisories/new)** rather than opening a public issue. See [`SECURITY.md`](https://github.com/abelokoj/RuPDF/blob/main/SECURITY.md) for supported versions, scope, and response timelines.
