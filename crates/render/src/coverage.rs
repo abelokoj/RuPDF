@@ -74,10 +74,36 @@ impl Coverage {
             return false;
         }
         for y in area.y0..area.y1 {
-            let covered = self.row(y).iter().any(|span| {
-                span.fill == Fill::Uniform(255) && span.x0 <= area.x0 && span.x1 >= area.x1
-            });
-            if !covered {
+            let mut cursor = area.x0;
+            for span in self.row(y) {
+                if span.x1 <= area.x0 {
+                    continue;
+                }
+                if span.x0 > cursor {
+                    return false;
+                }
+                let start = span.x0.max(cursor);
+                let end = span.x1.min(area.x1);
+                if start < end {
+                    let all_full = match self.cover(span) {
+                        Cover::Uniform(v) => v == 255,
+                        Cover::Values(vals) => {
+                            let lo = start.abs_diff(span.x0) as usize;
+                            let hi = end.abs_diff(span.x0) as usize;
+                            vals.get(lo..hi)
+                                .is_some_and(|slice| slice.iter().all(|&v| v == 255))
+                        }
+                    };
+                    if !all_full {
+                        return false;
+                    }
+                    cursor = end;
+                    if cursor >= area.x1 {
+                        break;
+                    }
+                }
+            }
+            if cursor < area.x1 {
                 return false;
             }
         }

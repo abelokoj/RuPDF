@@ -161,8 +161,10 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
     let mut limits = Limits::default();
     limits.max_depth = 8; // -> 8 * 16 = 128 form expansions
     limits.max_decoded_stream = 512 * 1024; // -> 2048 events/chars
-    let mut open_opts = OpenOptions::default();
-    open_opts.limits = limits;
+    let open_opts = OpenOptions {
+        limits,
+        ..OpenOptions::default()
+    };
 
     let doc = Document::from_paged_document(Arc::clone(&rec) as Arc<dyn PagedDocument>, &open_opts);
     let page = doc.page(0).expect("page 0");
@@ -176,8 +178,10 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
     let _ = page.display_list().expect("display_list");
 
     // 3. Text extraction with `accurate_bboxes = true` keeps `skip_system_fonts = false`.
-    let mut accurate = StextOptions::default();
-    accurate.accurate_bboxes = true;
+    let mut accurate = StextOptions {
+        accurate_bboxes: true,
+        ..StextOptions::default()
+    };
     accurate.tuning.max_characters = 900;
     let _ = page.text(&accurate).expect("accurate text");
 

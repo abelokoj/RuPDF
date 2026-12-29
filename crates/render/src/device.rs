@@ -2034,7 +2034,12 @@ mod tests {
             model: ProfileModel::Cmyk,
         });
         let icc_cmyk = ColorSpace::from_icc(&icc_bytes, 4).expect("valid CMYK ICC");
+        let icc_default = render_cmyk(icc_cmyk.clone(), false);
         let icc_with_toggle = render_cmyk(icc_cmyk, true);
+        assert_eq!(
+            icc_with_toggle, icc_default,
+            "pure_black_cmyk must not alter embedded CMYK ICC rendering"
+        );
         assert!(
             icc_with_toggle[0] >= 25 && icc_with_toggle[0] <= 40,
             "embedded ICC must take precedence over pure_black_cmyk: {icc_with_toggle:?}"

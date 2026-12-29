@@ -28,6 +28,11 @@ pub(super) const MAX_STEPS: usize = 20_000_000;
 /// Events recorded for one page.
 const MAX_EVENTS: usize = 8_000_000;
 
+/// Flat transparency groups permitted on one page before treating it as a resource bomb.
+/// Kept well above nested Form `XObject` expansion limits so legitimate multi-group pages
+/// (such as `perf_transparency_alpha.pdf`) render cleanly via dirty-rect layers.
+const MAX_TRANSPARENCY_GROUPS: usize = 250_000;
+
 /// Operations of forms kept for the next time the form is drawn.
 const MAX_KEPT_OPERATIONS: usize = 500_000;
 
@@ -802,11 +807,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
 
     pub(super) fn begin_group(&mut self, group: Group) {
         self.transparency_groups += 1;
-        if self
-            .budgets
-            .max_form_expansions
-            .is_some_and(|max| self.transparency_groups > max.max(4_096))
-        {
+        if self.transparency_groups > MAX_TRANSPARENCY_GROUPS {
             self.stop(Stop::BudgetExceeded("page transparency groups"));
             return;
         }

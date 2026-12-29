@@ -787,9 +787,16 @@ pub fn verify_text_absent(
         check_all_attachments_absent(file, &check_str, cancel)?;
     }
 
-    // 7. Indirect object auxiliary text/XML/embedded streams (including unreachable objects so
-    // dead revisions or orphaned attachment streams cannot slip past verification).
-    for id in file.object_ids() {
+    // 7. Indirect object auxiliary text/XML/embedded streams. When `file` has uncommitted
+    // in-memory edits (`file.is_changed()`), restrict to reachable objects so replaced orphan
+    // objects waiting for garbage-collected compaction do not false-positive; on saved files,
+    // inspect every object (including unreachable dead/orphaned attachment streams).
+    let ids_to_scan = if file.is_changed() {
+        reachable_object_ids(file)
+    } else {
+        file.object_ids()
+    };
+    for id in ids_to_scan {
         cancel.check()?;
         let obj = file.object(id);
         match obj {
@@ -6542,13 +6549,17 @@ mod tests {
                 let mut annot = Dict::new();
                 annot.set("Type", Object::name("Annot"));
                 annot.set("Subtype", Object::name("FileAttachment"));
+                // Place the FileAttachment annotation at the bottom-right corner (PDF y = 2..15,
+                // top-down y = 85..98), outside the redacted text band (top-down y = 20..75), so
+                // plain redaction (`scrub_attachments = false`) leaves the attachment intact and
+                // must report it in `uninspected_attachments`.
                 annot.set(
                     "Rect",
                     vec![
                         Object::Int(120),
-                        Object::Int(10),
+                        Object::Int(2),
                         Object::Int(140),
-                        Object::Int(30),
+                        Object::Int(15),
                     ],
                 );
                 annot.set("FS", fs_ref);
@@ -6582,7 +6593,7 @@ mod tests {
         for (label, mode) in modes {
             let file = build_fixture(mode);
             let loader = test_loader(file.clone());
-            let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 80.0));
+            let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
 
             // 1. Plain redact (scrub_attachments = false) must flag the attachment as uninspected
             // across ALL 7 rows (including Doc /AF only and Page /AF only).

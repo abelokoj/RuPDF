@@ -450,18 +450,36 @@ pub fn convert_to_pdfa(
     }
 
     // 3. Add or validate GTS_PDFA1 /OutputIntents without wiping existing non-PDF/A intents
-    // (such as GTS_PDFX), and inject /DefaultCMYK or /DefaultRGB on mixed RGB+CMYK pages.
+    // (such as GTS_PDFX), sharing the same `/DestOutputProfile` indirect stream when a compatible
+    // non-PDF/A OutputIntent already exists (ISO 19005-2/4, 6.2.2), and inject /DefaultCMYK or
+    // /DefaultRGB on mixed RGB+CMYK pages.
     let device_usage = detect_device_colors(edit.file());
-    let (icc_bytes, icc_space, icc_id) = choose_output_intent(
-        options.output_intent_icc.as_deref(),
-        target.icc_version(),
-        &device_usage,
-    )?;
+    let shared_existing = if options.output_intent_icc.is_none() {
+        find_compatible_non_pdfa_output_intent(edit.file(), target.part() == 1)
+    } else {
+        None
+    };
+    let (icc_bytes, icc_space, icc_id, reused_icc_ref) = match shared_existing {
+        Some((icc_ref, bytes, space, id)) => (bytes, space, id, Some(icc_ref)),
+        None => {
+            let (bytes, space, id) = choose_output_intent(
+                options.output_intent_icc.as_deref(),
+                target.icc_version(),
+                &device_usage,
+            )?;
+            (bytes, space, id, None)
+        }
+    };
     if !has_compatible_pdfa_output_intent(edit.file(), target.part() == 1, icc_space) {
-        let mut icc_dict = Dict::new();
-        icc_dict.set("N", icc_space.components() as i64);
-        icc_dict.set("Filter", Object::name("FlateDecode"));
-        let icc_ref = edit.add(Stream::new(icc_dict, encode_flate(&icc_bytes, FLATE_LEVEL)));
+        let icc_ref = match reused_icc_ref {
+            Some(existing_ref) => existing_ref,
+            None => {
+                let mut icc_dict = Dict::new();
+                icc_dict.set("N", icc_space.components() as i64);
+                icc_dict.set("Filter", Object::name("FlateDecode"));
+                edit.add(Stream::new(icc_dict, encode_flate(&icc_bytes, FLATE_LEVEL)))
+            }
+        };
 
         let mut oi = Dict::new();
         oi.set("Type", Object::name("OutputIntent"));
@@ -1576,6 +1594,53 @@ fn choose_output_intent(
         });
         Ok((bytes, IccSpace::Rgb, "sRGB IEC61966-2.1".to_owned()))
     }
+}
+
+/// Finds an existing non-`GTS_PDFA1` `/OutputIntents` entry (such as `GTS_PDFX`) whose
+/// indirect `/DestOutputProfile` ICC profile is valid for `target` so the new `GTS_PDFA1` intent
+/// can share the exact same `/DestOutputProfile` stream per ISO 19005-2/4, 6.2.2.
+fn find_compatible_non_pdfa_output_intent(
+    file: &File,
+    require_v2: bool,
+) -> Option<(ObjRef, Vec<u8>, IccSpace, String)> {
+    let Object::Array(intents) = file.get(&file.root(), "OutputIntents") else {
+        return None;
+    };
+    for item in intents.iter() {
+        let resolved = file.resolve(item);
+        let Some(dict) = resolved.as_dict() else {
+            continue;
+        };
+        if file
+            .get(dict, "S")
+            .as_name()
+            .is_some_and(|n| *n == "GTS_PDFA1")
+        {
+            continue;
+        }
+        let Some(dest_ref) = dict.get("DestOutputProfile").and_then(Object::as_reference) else {
+            continue;
+        };
+        let Object::Stream(stream) = file.object(dest_ref) else {
+            continue;
+        };
+        let bytes = file.stream_bytes(&stream).data;
+        let Ok(profile) = IccProfile::parse(&bytes) else {
+            continue;
+        };
+        if require_v2 && profile.version().0 >= 4 {
+            continue;
+        }
+        let id = read::text(file, dict, "OutputConditionIdentifier")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| match profile.space() {
+                IccSpace::Cmyk => "FOGRA39".to_owned(),
+                IccSpace::Gray => "Gray".to_owned(),
+                _ => "sRGB IEC61966-2.1".to_owned(),
+            });
+        return Some((dest_ref, bytes, profile.space(), id));
+    }
+    None
 }
 
 fn has_compatible_pdfa_output_intent(

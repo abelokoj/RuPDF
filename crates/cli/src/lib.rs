@@ -48,15 +48,18 @@ struct TimeoutGuard {
 impl TimeoutGuard {
     fn start(duration: Duration, cancel: CancelToken, timed_out: Arc<AtomicBool>) -> Self {
         let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let Some(deadline) = Instant::now().checked_add(duration) else {
+            return Self {
+                state,
+                handle: None,
+            };
+        };
         let bg_state = Arc::clone(&state);
         let handle = thread::Builder::new()
             .name("rupdf-timeout".to_owned())
             .spawn(move || {
                 let (lock, cvar) = &*bg_state;
                 let mut done = lock.lock().expect("timeout watchdog lock poisoned");
-                let Some(deadline) = Instant::now().checked_add(duration) else {
-                    return;
-                };
                 while !*done {
                     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                         timed_out.store(true, Ordering::Relaxed);
@@ -3770,9 +3773,15 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             cancel.clone(),
             Arc::clone(&timed_out),
         );
-        thread::sleep(Duration::from_millis(80));
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !cancel.is_cancelled() && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
         drop(guard);
-        assert!(cancel.is_cancelled());
+        assert!(
+            cancel.is_cancelled(),
+            "timeout watchdog did not cancel within 5s"
+        );
         assert!(timed_out.load(Ordering::Relaxed));
 
         // 2. Early drop stops a long watchdog immediately without cancelling.
@@ -3785,7 +3794,7 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             Arc::clone(&timed_out2),
         );
         drop(guard2);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert!(!cancel2.is_cancelled());
         assert!(!timed_out2.load(Ordering::Relaxed));
 

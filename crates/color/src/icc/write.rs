@@ -16,8 +16,8 @@ const CMYK_A2B_POINTS: usize = 11;
 const CMYK_B2A_POINTS: usize = 25;
 /// Uniform `a*` and `b*` step (in `L*a*b*` units) across the inner nodes of [`CMYK_B2A_POINTS`].
 const CMYK_AB_STEP: f32 = 7.0;
-/// Grid index where `a* = 0` sits in [`CMYK_B2A_POINTS`].
-const CMYK_A_ZERO_INDEX: usize = 12;
+/// Grid index where `a* = 0` sits in [`CMYK_B2A_POINTS`] (shifted positive toward magenta).
+const CMYK_A_ZERO_INDEX: usize = 11;
 /// Grid index where `b* = 0` sits in [`CMYK_B2A_POINTS`] (shifted positive toward yellow).
 const CMYK_B_ZERO_INDEX: usize = 9;
 /// D50 as `s15Fixed16` numbers, exactly as ICC.1, 7.2.16 prints it.
@@ -389,7 +389,7 @@ static CMYK_GRIDS: LazyLock<CmykGrids> = LazyLock::new(|| {
         for &a in &a_coords {
             for &b in &b_coords {
                 let inks = if il == 0 && a == 0.0 && b == 0.0 {
-                    [0.0, 0.0, 0.0, 1.0]
+                    [1.0, 1.0, 1.0, 1.0]
                 } else if il == CMYK_B2A_POINTS - 1 && a == 0.0 && b == 0.0 {
                     [0.0, 0.0, 0.0, 0.0]
                 } else {

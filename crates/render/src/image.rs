@@ -2255,16 +2255,33 @@ mod tests {
             cache: &cache,
             depth: Depth::Eight,
         };
+        // 4:1 exact box shrink of 0xAA (10101010) averages every 4 bits to exact 50% (128).
+        let exact = loader.mask(&image, (80, 60)).expect("packed 1-bit 4:1");
+        assert_eq!((exact.width, exact.height), (80, 60));
+        let Samples::Eight(exact_bytes) = &exact.samples else {
+            panic!("expected 8-bit mask");
+        };
+        assert!(
+            exact_bytes.iter().all(|&b| b.abs_diff(128) <= 1),
+            "{:?}",
+            &exact_bytes[..16]
+        );
+
+        // Fractional 8:3 shrink (320 -> 120) against period-2 0xAA produces exact repeating
+        // box averages (5/8, 4/8, 3/8) * 255 = [159, 128, 96].
         let prepared = loader.mask(&image, (120, 90)).expect("packed 1-bit shrink");
         assert_eq!((prepared.width, prepared.height), (120, 90));
         let Samples::Eight(bytes) = &prepared.samples else {
             panic!("expected 8-bit mask");
         };
-        // 0xAA checkerboard averages to ~50% gray (~128).
-        assert!(
-            bytes.iter().all(|&b| b.abs_diff(128) <= 6),
-            "{:?}",
-            &bytes[..16]
-        );
+        let expected_phase = [159_u8, 128, 96];
+        for (idx, &b) in bytes.iter().enumerate() {
+            let want = expected_phase[(idx % 120) % 3];
+            assert!(
+                b.abs_diff(want) <= 1,
+                "px {idx}: got {b}, want ~{want} (row head: {:?})",
+                &bytes[..12]
+            );
+        }
     }
 }

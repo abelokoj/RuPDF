@@ -769,11 +769,25 @@ fn check_pdf_a_file(
     };
     collect_af(root);
 
-    // Pre-collect all `/SMask` and `/Mask` target image IDs so soft-mask DeviceGray streams never
-    // trigger false uncalibrated-color alarms regardless of indirect object order.
+    // Pre-collect all `/SMask` and `/Mask` target image IDs (so soft-mask DeviceGray streams never
+    // trigger false uncalibrated-color alarms regardless of indirect object order) and all
+    // referenced `/Metadata` stream IDs (so unreferenced orphan XMP streams left behind by
+    // in-memory edits are not validated as live non-catalog metadata).
+    let mut referenced_meta_ids: HashSet<u32> = HashSet::new();
     let all_ids = file.object_ids();
     for &id in all_ids.iter().take(MAX_WALK) {
-        if let Object::Stream(stream) = file.object(id)
+        let obj = file.object(id);
+        let obj_dict = match &obj {
+            Object::Dict(d) => Some(d.as_ref()),
+            Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        };
+        if let Some(d) = obj_dict
+            && let Some(meta_ref) = d.get("Metadata").and_then(Object::as_reference)
+        {
+            referenced_meta_ids.insert(meta_ref.number);
+        }
+        if let Object::Stream(stream) = &obj
             && stream
                 .dict
                 .get("Subtype")
@@ -941,8 +955,11 @@ fn check_pdf_a_file(
                     );
                 }
             }
-            // Validate non-catalog embedded XMP `/Metadata` streams too (pages, images, forms).
-            if dict.is_type("Metadata") && catalog_meta_id != Some(id) {
+            // Validate referenced non-catalog embedded XMP `/Metadata` streams too (pages, images, forms).
+            if dict.is_type("Metadata")
+                && catalog_meta_id != Some(id)
+                && referenced_meta_ids.contains(&id.number)
+            {
                 let meta_clause = match part {
                     1 => "ISO 19005-1, 6.7.2",
                     4 => "ISO 19005-4, 6.7.2",

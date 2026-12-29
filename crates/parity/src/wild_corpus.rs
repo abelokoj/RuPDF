@@ -157,6 +157,10 @@ struct ClassifyInput {
     word_ru_mu: Option<f64>,
     word_ru_pf: Option<f64>,
     word_mu_pf: Option<f64>,
+    /// True when `RuPDF`'s extracted text matches the oracles once whitespace is collapsed and
+    /// `RuPDF` joined heavily single-letter-spaced (tracked) words that both oracles split apart
+    /// (for example `"REASONS AND"` vs `"R E A S O N S A N D"`).
+    tracking_improved: bool,
 }
 
 /// Compact per-file 3-way measurement record retained for TSV and Markdown summaries.
@@ -594,6 +598,18 @@ fn evaluate_single_pdf(
     let word_ru_mu = compare_text_pair(rupdf_out.text.as_deref(), mupdf_out.text.as_deref());
     let word_ru_pf = compare_text_pair(rupdf_out.text.as_deref(), pdfium_out.text.as_deref());
     let word_mu_pf = compare_text_pair(mupdf_out.text.as_deref(), pdfium_out.text.as_deref());
+    let tracking_improved = match (
+        rupdf_out.text.as_deref(),
+        mupdf_out.text.as_deref(),
+        pdfium_out.text.as_deref(),
+    ) {
+        (Some(ru), Some(mu), Some(pf)) => {
+            is_tracking_join_improvement(ru, mu) && is_tracking_join_improvement(ru, pf)
+        }
+        (Some(ru), Some(mu), None) => is_tracking_join_improvement(ru, mu),
+        (Some(ru), None, Some(pf)) => is_tracking_join_improvement(ru, pf),
+        _ => false,
+    };
 
     let class = classify_file(ClassifyInput {
         has_mutool: ctx.mutool.is_some(),
@@ -612,6 +628,7 @@ fn evaluate_single_pdf(
         word_ru_mu,
         word_ru_pf,
         word_mu_pf,
+        tracking_improved,
     });
 
     let _ = fs::remove_dir_all(worker_dir);
@@ -656,6 +673,54 @@ fn compare_ppm_pair(lhs: &[u8], rhs: &[u8]) -> (Option<Option<f64>>, Option<f64>
 fn compare_text_pair(lhs: Option<&[u8]>, rhs: Option<&[u8]>) -> Option<f64> {
     let (a, b) = (lhs?, rhs?);
     Some(compute_text_stats(a, b).word_similarity_pct)
+}
+
+/// Returns whether `rupdf` extracted the same non-whitespace characters as `oracle` while
+/// rejoining single-letter-spaced (tracked) words that `oracle` emitted as separated 1-char
+/// alphabetic tokens (for example `"REASONS AND"` vs `"R E A S O N S A N D"`).
+fn is_tracking_join_improvement(rupdf: &[u8], oracle: &[u8]) -> bool {
+    let ru_text = String::from_utf8_lossy(rupdf);
+    let or_text = String::from_utf8_lossy(oracle);
+
+    let ru_compact: String = ru_text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    let or_compact: String = or_text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if ru_compact.is_empty() || ru_compact != or_compact {
+        return false;
+    }
+
+    let token_stats = |s: &str| -> (usize, usize) {
+        let mut total = 0usize;
+        let mut single_alpha = 0usize;
+        for tok in s.split_whitespace() {
+            total += 1;
+            let mut chars = tok.chars();
+            if let Some(ch) = chars.next()
+                && chars.next().is_none()
+                && ch.is_alphabetic()
+            {
+                single_alpha += 1;
+            }
+        }
+        (total, single_alpha)
+    };
+
+    let (ru_total, ru_single) = token_stats(&ru_text);
+    let (or_total, or_single) = token_stats(&or_text);
+    if or_total == 0 || ru_total == 0 || ru_total >= or_total || or_single < 4 {
+        return false;
+    }
+
+    let or_ratio = or_single as f64 / or_total as f64;
+    let ru_ratio = ru_single as f64 / ru_total as f64;
+    or_ratio >= 0.35 && ru_ratio + 0.25 <= or_ratio
 }
 
 fn run_rupdf(ctx: &WildContext<'_>, pdf_str: &str, work_dir: &Path) -> EngineOutcome {
@@ -1061,6 +1126,9 @@ fn classify_file(input: ClassifyInput) -> DocClass {
         (false, false) => false,
     };
     if text_bug {
+        if input.tracking_improved {
+            return DocClass::EngineVariance;
+        }
         return DocClass::TextBug;
     }
 
@@ -1669,6 +1737,7 @@ mod tests {
             word_ru_mu: Some(98.0),
             word_ru_pf: Some(97.0),
             word_mu_pf: Some(99.0),
+            tracking_improved: false,
         }
     }
 
@@ -1760,6 +1829,27 @@ mod tests {
         text_bug.word_ru_pf = Some(45.0);
         text_bug.word_mu_pf = Some(92.0);
         assert_eq!(classify_file(text_bug), DocClass::TextBug);
+
+        let mut tracking_variance = text_bug;
+        tracking_variance.tracking_improved = true;
+        assert_eq!(classify_file(tracking_variance), DocClass::EngineVariance);
+
+        assert!(is_tracking_join_improvement(
+            b"REASONS AND\n",
+            b"R E A S O N S A N D\n"
+        ));
+        assert!(is_tracking_join_improvement(
+            b"TRACK TACK",
+            b"T R A C K T A C K"
+        ));
+        assert!(!is_tracking_join_improvement(
+            b"WRONG TEXT",
+            b"R E A S O N S A N D"
+        ));
+        assert!(!is_tracking_join_improvement(
+            b"REASONS AND",
+            b"REASONS AND"
+        ));
 
         let mut variance = base_input();
         variance.psnr_ru_mu = Some(Some(18.0));

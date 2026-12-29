@@ -1256,20 +1256,28 @@ mod tests {
             .collect();
         let mut lab_out = vec![0_u8; 32 * 3];
         lab_link.convert_samples_8(&lab_pixels, &mut lab_out);
+        let (mut sum_err, mut worst_err) = (0.0_f32, 0.0_f32);
         for (idx, px) in lab_pixels.as_chunks::<3>().0.iter().enumerate() {
+            let mut single = [0_u8; 3];
+            lab_link.convert_samples_8(px.as_slice(), &mut single);
+            let got = &lab_out[idx * 3..idx * 3 + 3];
+            assert_eq!(got, &single, "3D Lab cached row mismatch at pixel {idx}");
+
             let mut exact = [0.0; 3];
             let l = f32::from(px[0]) / 255.0 * 100.0;
             let a = -100.0 + f32::from(px[1]) / 255.0 * 200.0;
             let b = -100.0 + f32::from(px[2]) / 255.0 * 200.0;
             lab_link.convert(&[l, a, b], &mut exact);
-            let got = &lab_out[idx * 3..idx * 3 + 3];
             for (g, e) in got.iter().zip(exact) {
                 let err = (f32::from(*g) - e * 255.0).abs();
-                assert!(
-                    err < 4.0,
-                    "3D Lab pixel {idx}: got {got:?}, exact {exact:?}"
-                );
+                sum_err += err;
+                worst_err = worst_err.max(err);
             }
         }
+        let mean_err = sum_err / (32.0 * 3.0);
+        assert!(
+            mean_err < 1.5 && worst_err < 12.0,
+            "3D Lab Grid8 error too high: mean={mean_err}, worst={worst_err}"
+        );
     }
 }

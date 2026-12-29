@@ -2542,7 +2542,7 @@ ocr.pdf	output format	12	done	rupdf_ocr::pipeline::OcrOutputFormat::OcrPdf
 mutool run JavaScript	binding	11	done	rupdf_cli::commands::run_cmd::run	
 Java	binding	14	done	bindings/java/java/org/rupdf/Document.java::Document	
 WASM and TypeScript	binding	14	done	bindings/wasm/ts/index.ts::Document	
-Python	binding	14	done	bindings/python/python/rupdf/__init__.pyi::Document	
+Python	binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Document	
 C	binding	14	done	bindings/cpp/include/rupdf.h::rupdf_document	
 C++	binding	14	done	bindings/cpp/include/rupdf.hpp::Document	
 C#	binding	14	done	bindings/csharp/src/Document.cs::Document	
@@ -2877,40 +2877,40 @@ Story	wasm binding	14	done	bindings/wasm/ts/index.ts::Story
 StrokeState	wasm binding	14	done	bindings/wasm/ts/index.ts::StrokeState	
 StructuredText	wasm binding	14	done	bindings/wasm/ts/index.ts::StructuredText	
 Text	wasm binding	14	done	bindings/wasm/ts/index.ts::Text	
-Annotation	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Annotation	
-Archive	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Archive	
-Barcode	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Barcode	
-CancelToken	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::CancelToken	
-ColorSpace	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::ColorSpace	
-ComparisonReport	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::ComparisonReport	
-Device	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Device	
-DisplayList	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::DisplayList	
-Document	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Document	
-DocumentWriter	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::DocumentWriter	
-DrawDevice	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::DrawDevice	
-Font	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Font	
-IRect	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::IRect	
-Image	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Image	
-Link	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Link	
-Matrix	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Matrix	
-OutlineItem	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::OutlineItem	
-Page	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Page	
-Path	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Path	
-PdfDocument	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::PdfDocument	
-PdfGraftMap	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::PdfGraftMap	
-PdfObject	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::PdfObject	
-Pixmap	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Pixmap	
-Point	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Point	
-Quad	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Quad	
-Rect	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Rect	
-Shade	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Shade	
-Story	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Story	
-StrokeState	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::StrokeState	
-Table	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Table	
-Text	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Text	
-TextPage	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::TextPage	
-ValidationReport	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::ValidationReport	
-Widget	python binding	14	done	bindings/python/python/rupdf/__init__.pyi::Widget	
+Annotation	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Annotation	
+Archive	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Archive	
+Barcode	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Barcode	
+CancelToken	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::CancelToken	
+ColorSpace	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::ColorSpace	
+ComparisonReport	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::ComparisonReport	
+Device	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Device	
+DisplayList	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::DisplayList	
+Document	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Document	
+DocumentWriter	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::DocumentWriter	
+DrawDevice	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::DrawDevice	
+Font	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Font	
+IRect	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::IRect	
+Image	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Image	
+Link	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Link	
+Matrix	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Matrix	
+OutlineItem	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::OutlineItem	
+Page	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Page	
+Path	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Path	
+PdfDocument	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::PdfDocument	
+PdfGraftMap	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::PdfGraftMap	
+PdfObject	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::PdfObject	
+Pixmap	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Pixmap	
+Point	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Point	
+Quad	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Quad	
+Rect	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Rect	
+Shade	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Shade	
+Story	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Story	
+StrokeState	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::StrokeState	
+Table	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Table	
+Text	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Text	
+TextPage	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::TextPage	
+ValidationReport	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::ValidationReport	
+Widget	python binding	14	done	bindings/python/python/pyrupdf/__init__.pyi::Widget	
 rupdf_annot	c binding	14	done	bindings/cpp/include/rupdf.h::rupdf_annot	
 rupdf_cancel_token	c binding	14	done	bindings/cpp/include/rupdf.h::rupdf_cancel_token	
 rupdf_context	c binding	14	done	bindings/cpp/include/rupdf.h::rupdf_context	
