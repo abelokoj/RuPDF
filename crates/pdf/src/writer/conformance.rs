@@ -16,7 +16,9 @@ use rupdf_font::{Font, GlyphId};
 use super::options::{Conformance, PdfALevel, PdfUaLevel, Trapped};
 use super::xmp::{XmpPacket, parse_xmp_date, validate_xmp_for_pdfa};
 use crate::content::{Operation, OperationParser, PathPainting, Properties};
-use crate::syntax::{Dict, File, ObjRef, Object, PdfDate, PdfVersion, Stream, read_name_tree};
+use crate::syntax::{
+    Dict, File, ObjRef, Object, PdfDate, PdfString, PdfVersion, Stream, read_name_tree,
+};
 
 /// Maximum objects walked in structure or resource graphs to guard against cycles.
 const MAX_WALK: usize = 100_000;
@@ -2294,8 +2296,14 @@ fn type0_has_predefined_unicode_mapping(file: &File, dict: &Dict) -> bool {
         && let Some(cid_dict) = file.resolve(first).as_dict()
         && let Some(csi) = file.get(cid_dict, "CIDSystemInfo").as_dict()
     {
-        let reg = file.get(csi, "Registry").as_string().map(|s| s.to_text());
-        let ord = file.get(csi, "Ordering").as_string().map(|s| s.to_text());
+        let reg = file
+            .get(csi, "Registry")
+            .as_string()
+            .map(PdfString::to_text);
+        let ord = file
+            .get(csi, "Ordering")
+            .as_string()
+            .map(PdfString::to_text);
         if reg.as_deref() == Some("Adobe")
             && matches!(ord.as_deref(), Some("Japan1" | "GB1" | "CNS1" | "Korea1"))
         {
@@ -2316,17 +2324,18 @@ fn check_type0_cmap_cidsysteminfo(
     let Object::Stream(cmap_stream) = file.get(dict, "Encoding") else {
         return;
     };
-    let Some(cmap_csi) = file.get(&cmap_stream.dict, "CIDSystemInfo").as_dict() else {
+    let csi_obj = file.get(&cmap_stream.dict, "CIDSystemInfo");
+    let Some(cmap_csi) = csi_obj.as_dict() else {
         return;
     };
     let cmap_reg = file
         .get(cmap_csi, "Registry")
         .as_string()
-        .map(|s| s.to_text());
+        .map(PdfString::to_text);
     let cmap_ord = file
         .get(cmap_csi, "Ordering")
         .as_string()
-        .map(|s| s.to_text());
+        .map(PdfString::to_text);
     if let Object::Array(descendants) = file.get(dict, "DescendantFonts")
         && let Some(first) = descendants.first()
         && let Some(cid_dict) = file.resolve(first).as_dict()
@@ -2335,11 +2344,11 @@ fn check_type0_cmap_cidsysteminfo(
         let cid_reg = file
             .get(cid_csi, "Registry")
             .as_string()
-            .map(|s| s.to_text());
+            .map(PdfString::to_text);
         let cid_ord = file
             .get(cid_csi, "Ordering")
             .as_string()
-            .map(|s| s.to_text());
+            .map(PdfString::to_text);
         if cmap_reg.is_some() && cid_reg.is_some() && (cmap_reg != cid_reg || cmap_ord != cid_ord) {
             report.push(
                 std_name,
@@ -4445,7 +4454,7 @@ mod tests {
     use rupdf_color::{IccVersion, ProfileModel, ProfileSpec, write_profile};
 
     use super::*;
-    use crate::syntax::{Edit, OpenOptions, PdfString};
+    use crate::syntax::{Edit, OpenOptions};
 
     fn make_pdfa4_file(
         with_rev: bool,

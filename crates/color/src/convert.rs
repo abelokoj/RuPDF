@@ -195,7 +195,7 @@ impl Converter {
             });
         } else if let Some(shaper) = link.shaper() {
             convert_8_cached(&rows, input, output, |color, out| {
-                shaper.convert(color, out)
+                shaper.convert(color, out);
             });
         } else if let Some(grid8) = link.grid8() {
             convert_8_cached(&rows, input, output, |color, out| {

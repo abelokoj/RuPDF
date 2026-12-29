@@ -6161,7 +6161,7 @@ mod tests {
             "q /Sh1 sh Q",
             "",
         ));
-        let mut pdf_spec = crate::syntax::FileSpec::default();
+        let mut pdf_spec = FileSpec::default();
         pdf_spec.name = "nested.pdf".to_owned();
         pdf_spec.mime_type = Some("application/pdf".to_owned());
         edit.attach_file(&pdf_spec, b"%PDF-1.7\n%%EOF\n");
@@ -6527,12 +6527,9 @@ mod tests {
             );
             let mut edit = Edit::new(&base);
             let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
-            let spec = FileSpec {
-                name: "memo.txt".to_owned(),
-                mime_type: Some("text/plain".to_owned()),
-                relationship: Some(Name::new("Supplement")),
-                ..FileSpec::default()
-            };
+            let mut spec = FileSpec::new("memo.txt");
+            spec.mime_type = Some("text/plain".to_owned());
+            spec.relationship = Some(Name::new("Supplement"));
             let fs_ref = match mode {
                 Mode::ListOnly | Mode::ListAndDocAf | Mode::ListAndPageAf => {
                     edit.attach_file(&spec, payload.as_bytes())

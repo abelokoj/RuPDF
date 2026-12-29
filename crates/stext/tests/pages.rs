@@ -1063,11 +1063,17 @@ fn space_dot_glyph_toc_and_baseline_header_join_cleanly() {
     );
 
     // Check both default plain-text Automatic order and explicit Layout order.
+    let list = canvas.list.finish();
     for order in [ReadingOrder::Automatic, ReadingOrder::Layout] {
-        let page = canvas.page(&StextOptions {
-            reading_order: order,
-            ..StextOptions::default()
-        });
+        let page = TextPage::from_display_list(
+            &list,
+            &StextOptions {
+                reading_order: order,
+                ..StextOptions::default()
+            },
+            &CancelToken::new(),
+        )
+        .expect("a page");
         let extracted = lines(&page);
         assert_eq!(
             extracted.first().map(String::as_str),
@@ -1109,7 +1115,9 @@ fn automatic_plain_text_switches_to_layout_when_stream_jumps_upward_repeatedly()
     canvas.text(50.0, 270.0, 10.0, "Detail two");
     canvas.text(50.0, 390.0, 10.0, "Detail three");
 
-    let page = canvas.page(&StextOptions::default());
+    let list = canvas.list.finish();
+    let page = TextPage::from_display_list(&list, &StextOptions::default(), &CancelToken::new())
+        .expect("a page");
     let extracted = lines(&page);
     assert_eq!(
         extracted,
@@ -1129,10 +1137,15 @@ fn automatic_plain_text_switches_to_layout_when_stream_jumps_upward_repeatedly()
     );
 
     // Explicit `ReadingOrder::Stream` still preserves raw content-stream painting order.
-    let stream_page = canvas.page(&StextOptions {
-        reading_order: ReadingOrder::Stream,
-        ..StextOptions::default()
-    });
+    let stream_page = TextPage::from_display_list(
+        &list,
+        &StextOptions {
+            reading_order: ReadingOrder::Stream,
+            ..StextOptions::default()
+        },
+        &CancelToken::new(),
+    )
+    .expect("a page");
     assert_eq!(
         lines(&stream_page)[..4],
         [

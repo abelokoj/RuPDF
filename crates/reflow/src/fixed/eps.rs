@@ -2005,7 +2005,7 @@ impl Interpreter<'_> {
             }
             "currentlinejoin" => {
                 let n = match self.state.stroke.join {
-                    LineJoin::Miter | LineJoin::MiterXps => 0.0,
+                    LineJoin::Miter | LineJoin::MiterClip => 0.0,
                     LineJoin::Round => 1.0,
                     LineJoin::Bevel => 2.0,
                 };
@@ -4794,7 +4794,9 @@ showpage\n\
 
         // Unsupported operator error ALWAYS includes the exact offending operator name.
         let unknown = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n1 2 mystery_ps_op\n";
-        let err = open(Arc::from(&unknown[..]), &opts).expect_err("unknown op fails");
+        let err = open(Arc::from(&unknown[..]), &opts)
+            .err()
+            .expect("unknown op fails");
         assert!(matches!(err, ReflowError::Unsupported(_)));
         assert!(
             err.to_string().contains("mystery_ps_op"),
@@ -4803,7 +4805,9 @@ showpage\n\
 
         // Filesystem `status` with string filename is refused and names `status`.
         let fs_probe = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 10 10\n(/etc/passwd) status\n";
-        let fs_err = open(Arc::from(&fs_probe[..]), &opts).expect_err("fs status fails");
+        let fs_err = open(Arc::from(&fs_probe[..]), &opts)
+            .err()
+            .expect("fs status fails");
         assert!(matches!(fs_err, ReflowError::Unsupported(_)));
         assert!(
             fs_err.to_string().contains("status"),

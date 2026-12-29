@@ -960,8 +960,7 @@ mod tests {
             e: 0.25,
             f: 0.5,
         };
-        let mut fast_int =
-            AveragedRows::new(Arc::clone(&cell), to_cell_int, (3.0, 4.0), Depth::Eight);
+        let fast_int = AveragedRows::new(Arc::clone(&cell), to_cell_int, (3.0, 4.0), Depth::Eight);
         assert!(fast_int.baked_tile.is_some());
         let mut slow_int =
             AveragedRows::new(Arc::clone(&cell), to_cell_int, (3.0, 4.0), Depth::Eight);

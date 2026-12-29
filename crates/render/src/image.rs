@@ -2171,12 +2171,13 @@ mod tests {
 
     #[test]
     fn shrink_packed_1bit_matches_expanded_byte_shrink_across_ratios() {
-        for &((w, h), (nw, nh)) in &[
+        let cases: [((usize, usize), (usize, usize)); 4] = [
             ((400, 300), (150, 113)),
             ((257, 193), (64, 48)),
             ((128, 64), (17, 13)),
             ((65, 33), (20, 11)),
-        ] {
+        ];
+        for ((w, h), (nw, nh)) in cases {
             let row_bytes = w.div_ceil(8);
             let mut packed = vec![0_u8; row_bytes * h];
             let mut expanded = vec![0_u8; w * h];
