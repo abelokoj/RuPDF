@@ -480,7 +480,9 @@ fn ensure_pdfa3_output_intent_and_id(edit: &mut Edit, seed_label: &str) {
             })
         });
     if !has_pdfa_oi {
-        let spec = crate::writer::OutputIntentSpec::srgb(IccVersion::V4);
+        // ISO 19005-3 caps ICC profiles at v4.2.0; synthesized `IccVersion::V2` (v2.4.0) is
+        // valid under both PDF/A-3b and `veraPDF --flavour 3b`.
+        let spec = crate::writer::OutputIntentSpec::srgb(IccVersion::V2);
         let mut icc_dict = Dict::new();
         icc_dict.set("N", 3);
         icc_dict.set("Alternate", Object::name("DeviceRGB"));
@@ -658,5 +660,97 @@ mod tests {
         let xmp_str = String::from_utf8(embedded.stream_bytes(&xmp).data).expect("UTF-8");
         assert!(xmp_str.contains("fx:DocumentFileName>factur-x.xml<"));
         assert!(xmp_str.contains("fx:ConformanceLevel>EN 16931<"));
+    }
+
+    #[test]
+    fn embed_invoice_succeeds_after_bake_collection_and_attachment_delete() {
+        use std::sync::Arc;
+
+        use rupdf_core::{CancelToken, Rect};
+
+        use crate::interactive::{
+            AnnotationEdit, AnnotationKind, Appearances, FieldKind, FieldValue, FormEdit,
+            InteractiveAppearances, WritePolicy,
+        };
+        use crate::protect::attachments::{
+            Collection, CollectionView, attach_file, remove_attachment, set_collection,
+        };
+        use crate::protect::bake::{BakeOptions, bake};
+        use crate::resource::LoaderOptions;
+        use crate::writer::{Conformance, PdfALevel, check_conformance};
+
+        let base = page_file("", "", "");
+        let mut edit = Edit::new(&base);
+        let mut looks = Appearances::new(LoaderOptions::default());
+        let field = FormEdit::new(&mut edit)
+            .create_field(
+                0,
+                "account.id",
+                FieldKind::Text,
+                Rect::new(20.0, 20.0, 180.0, 44.0),
+                &mut looks,
+            )
+            .expect("creates text widget");
+        FormEdit::new(&mut edit)
+            .set_value(
+                field,
+                &FieldValue::Text("ACC-500".into()),
+                WritePolicy::EnforceReadOnly,
+                &mut looks,
+            )
+            .expect("sets widget value");
+        AnnotationEdit::create(
+            &mut edit,
+            0,
+            AnnotationKind::Square,
+            Rect::new(20.0, 55.0, 100.0, 90.0),
+        )
+        .and_then(|mut annot| {
+            annot.set_contents("Stamp box");
+            annot.finish(&mut looks)
+        })
+        .expect("creates square annotation");
+        looks.finish(&mut edit).expect("embeds widget fonts");
+        let with_interactive = edit.commit();
+
+        let bake_opts = BakeOptions {
+            annotations: true,
+            forms: true,
+            appearance_builder: Some(Arc::new(InteractiveAppearances::new(
+                LoaderOptions::default(),
+            ))),
+            ..BakeOptions::default()
+        };
+        let (baked, _) =
+            bake(&with_interactive, &bake_opts, &CancelToken::new()).expect("bakes cleanly");
+
+        let mut spec = FileSpec::new("spec.json");
+        spec.mime_type = Some("application/json".to_owned());
+        let with_file = attach_file(&baked, &spec, br#"{"v":1}"#, None);
+        let col = Collection {
+            view: CollectionView::Tile,
+            initial_document: Some("spec.json".to_owned()),
+            ..Collection::default()
+        };
+        let with_col = set_collection(&with_file, &col);
+        let (after_del, removed) = remove_attachment(&with_col, "spec.json");
+        assert!(removed);
+
+        let inv_opts = EmbedInvoiceOptions::new(
+            InvoiceStandard::FacturX,
+            InvoiceProfile::En16931,
+            SAMPLE_FACTUR_X.to_vec(),
+        );
+        let embedded = embed_invoice(&after_del, &inv_opts)
+            .expect("embed_invoice must satisfy PDF/A-3b after bake + collection + delete");
+        let report = check_conformance(&embedded, Conformance::pdf_a(PdfALevel::A3b));
+        assert!(
+            report.is_conformant(),
+            "PDF/A-3b check must pass cleanly: {report}"
+        );
+        let info = read_invoice(&embedded)
+            .expect("reads invoice")
+            .expect("invoice present");
+        assert_eq!(info.invoice_number.as_deref(), Some("INV-2026-0042"));
     }
 }

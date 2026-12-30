@@ -146,13 +146,15 @@ impl PdfALevel {
     }
 
     /// Returns the preferred ICC profile version for embedded profiles.
+    ///
+    /// ISO 19005-1 forbids ICC v4, and ISO 19005-2/3 cap ICC at v4.2.0 while synthesized
+    /// `IccVersion::V4` profiles carry version 4.4.0; using `IccVersion::V2` (v2.4.0) for parts
+    /// 1 through 3 ensures full conformance with `veraPDF`.
     #[must_use]
     pub const fn icc_version(self) -> IccVersion {
         match self {
-            Self::A1a | Self::A1b => IccVersion::V2,
-            Self::A2a | Self::A2b | Self::A2u | Self::A3b | Self::A4 | Self::A4e | Self::A4f => {
-                IccVersion::V4
-            }
+            Self::A1a | Self::A1b | Self::A2a | Self::A2b | Self::A2u | Self::A3b => IccVersion::V2,
+            Self::A4 | Self::A4e | Self::A4f => IccVersion::V4,
         }
     }
 }

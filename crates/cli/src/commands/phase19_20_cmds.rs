@@ -231,7 +231,7 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let cancel = io.cancel_token();
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let file = File::open(
-        raw,
+        Arc::clone(&raw),
         &OpenOptions {
             password: password.map(str::to_owned),
             cancel: cancel.clone(),
@@ -318,19 +318,6 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     }
 
     let (redacted_file, report) = redact(&file, &loader, &all_areas, &redact_opts, &cancel)?;
-    let any_non_page_scrub = report.removed_attachments > 0
-        || report.scrubbed_metadata_entries > 0
-        || report.scrubbed_structure_entries > 0;
-    if all_areas.is_empty() && !any_non_page_scrub && !term_present_in_input && !allow_empty {
-        return emit_redact_no_matches(
-            io,
-            input_path,
-            output_path,
-            &report.uninspected_attachments,
-            scrub_attachments,
-            json_mode,
-        );
-    }
     save(&redacted_file, output_path, &WriteOptions::default())?;
 
     let mut warnings = report.warnings.clone();

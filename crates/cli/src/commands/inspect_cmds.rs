@@ -999,7 +999,6 @@ pub(crate) fn run_cmapdump(args: &[String], io: &mut RunIo<'_>) -> CliResult<()>
     }
 
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
-    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
     let format_arg = parsed
         .value('F')
         .or_else(|| parsed.long_value("format"))

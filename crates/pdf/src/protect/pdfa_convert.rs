@@ -137,11 +137,14 @@ impl ExtendedPdfAProfile {
     }
 
     /// Returns the preferred `ICC` profile version for output intents.
+    ///
+    /// ISO 19005-1 forbids ICC v4 and ISO 19005-2/3 cap ICC at v4.2.0, while synthesized
+    /// `IccVersion::V4` profiles carry version 4.4.0; parts 1 through 3 therefore emit ICC v2.4.
     #[must_use]
     pub const fn icc_version(self) -> IccVersion {
         match self {
-            Self::A1b | Self::A1a => IccVersion::V2,
-            _ => IccVersion::V4,
+            Self::A4 | Self::A4e | Self::A4f => IccVersion::V4,
+            _ => IccVersion::V2,
         }
     }
 
@@ -451,22 +454,19 @@ pub fn convert_to_pdfa(
     // /DefaultRGB on mixed RGB+CMYK pages.
     let device_usage = detect_device_colors(edit.file());
     let shared_existing = if options.output_intent_icc.is_none() {
-        find_compatible_non_pdfa_output_intent(edit.file(), target.part() == 1)
+        find_compatible_non_pdfa_output_intent(edit.file(), target)
     } else {
         None
     };
     let (icc_bytes, icc_space, icc_id, reused_icc_ref) = match shared_existing {
         Some((icc_ref, bytes, space, id)) => (bytes, space, id, Some(icc_ref)),
         None => {
-            let (bytes, space, id) = choose_output_intent(
-                options.output_intent_icc.as_deref(),
-                target.icc_version(),
-                &device_usage,
-            )?;
+            let (bytes, space, id) =
+                choose_output_intent(options.output_intent_icc.as_deref(), target, &device_usage)?;
             (bytes, space, id, None)
         }
     };
-    if !has_compatible_pdfa_output_intent(edit.file(), target.part() == 1, icc_space) {
+    if !has_compatible_pdfa_output_intent(edit.file(), target, icc_space) {
         let icc_ref = match reused_icc_ref {
             Some(existing_ref) => existing_ref,
             None => {
@@ -1561,19 +1561,34 @@ fn inject_default_device_colorspace(
     }
 }
 
+fn is_icc_version_allowed_for_pdfa(bytes: &[u8], part: u8) -> bool {
+    if bytes.len() < 10 {
+        return false;
+    }
+    let major = bytes[8];
+    let minor_bcd = bytes[9];
+    match part {
+        1 => major < 4,
+        2 | 3 => major < 4 || (major == 4 && minor_bcd <= 0x20),
+        _ => major < 4 || (major == 4 && minor_bcd <= 0x40),
+    }
+}
+
 fn choose_output_intent(
     custom_icc: Option<&[u8]>,
-    icc_version: IccVersion,
+    target: ExtendedPdfAProfile,
     usage: &DeviceColorUsage,
 ) -> Result<(Vec<u8>, IccSpace, String), ProtectError> {
     if let Some(bytes) = custom_icc {
         let profile = IccProfile::parse(bytes).map_err(|_| {
             ProtectError::InvalidInput("output_intent_icc is not a valid ICC profile")
         })?;
-        if icc_version == IccVersion::V2 && profile.version().0 >= 4 {
-            return Err(ProtectError::InvalidInput(
-                "PDF/A-1 requires an ICC v2 output intent profile",
-            ));
+        if !is_icc_version_allowed_for_pdfa(bytes, target.part()) {
+            return Err(ProtectError::InvalidInput(if target.part() == 1 {
+                "PDF/A-1 requires an ICC v2 output intent profile"
+            } else {
+                "output_intent_icc version exceeds the ICC limit permitted by the target PDF/A part"
+            }));
         }
         let id = match profile.space() {
             IccSpace::Cmyk => "Custom CMYK".to_owned(),
@@ -1583,6 +1598,7 @@ fn choose_output_intent(
         return Ok((bytes.to_vec(), profile.space(), id));
     }
 
+    let icc_version = target.icc_version();
     if usage.cmyk && !usage.rgb {
         let bytes = write_profile(&ProfileSpec {
             version: icc_version,
@@ -1605,7 +1621,7 @@ fn choose_output_intent(
 /// can share the exact same `/DestOutputProfile` stream per ISO 19005-2/4, 6.2.2.
 fn find_compatible_non_pdfa_output_intent(
     file: &File,
-    require_v2: bool,
+    target: ExtendedPdfAProfile,
 ) -> Option<(ObjRef, Vec<u8>, IccSpace, String)> {
     let Object::Array(intents) = file.get(&file.root(), "OutputIntents") else {
         return None;
@@ -1632,7 +1648,7 @@ fn find_compatible_non_pdfa_output_intent(
         let Ok(profile) = IccProfile::parse(&bytes) else {
             continue;
         };
-        if require_v2 && profile.version().0 >= 4 {
+        if !is_icc_version_allowed_for_pdfa(&bytes, target.part()) {
             continue;
         }
         let id = read::text(file, dict, "OutputConditionIdentifier")
@@ -1649,12 +1665,13 @@ fn find_compatible_non_pdfa_output_intent(
 
 fn has_compatible_pdfa_output_intent(
     file: &File,
-    require_v2: bool,
+    target: ExtendedPdfAProfile,
     wanted_space: IccSpace,
 ) -> bool {
     let Object::Array(intents) = file.get(&file.root(), "OutputIntents") else {
         return false;
     };
+    let part = target.part();
     let mut pdfa_count = 0usize;
     let mut compatible = false;
     let mut shared_profile: Option<ObjRef> = None;
@@ -1665,7 +1682,7 @@ fn has_compatible_pdfa_output_intent(
         };
         if let Some(dest_ref) = dict.get("DestOutputProfile").and_then(Object::as_reference) {
             if let Some(prev) = shared_profile {
-                if prev != dest_ref && !require_v2 {
+                if prev != dest_ref && part >= 2 {
                     return false;
                 }
             } else {
@@ -1685,11 +1702,12 @@ fn has_compatible_pdfa_output_intent(
         if !has_oci {
             return false;
         }
-        if let Object::Stream(stream) = file.get(dict, "DestOutputProfile")
-            && let Ok(profile) = IccProfile::parse(&file.stream_bytes(&stream).data)
-        {
-            let version_ok = !require_v2 || profile.version().0 < 4;
-            if version_ok && profile.space() == wanted_space {
+        if let Object::Stream(stream) = file.get(dict, "DestOutputProfile") {
+            let bytes = file.stream_bytes(&stream).data;
+            if is_icc_version_allowed_for_pdfa(&bytes, part)
+                && let Ok(profile) = IccProfile::parse(&bytes)
+                && profile.space() == wanted_space
+            {
                 compatible = true;
             }
         }
@@ -3900,7 +3918,7 @@ mod tests {
         // Add a pre-existing GTS_PDFX OutputIntent and comma-containing Author.
         let mut edit = Edit::new(&base);
         let cmyk_icc = write_profile(&ProfileSpec {
-            version: IccVersion::V4,
+            version: IccVersion::V2,
             description: "FOGRA39",
             model: ProfileModel::Cmyk,
         });
