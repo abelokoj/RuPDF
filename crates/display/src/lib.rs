@@ -19,9 +19,9 @@ mod trace;
 pub use bounds::BoundsDevice;
 pub use device::{Device, DeviceError, TeeDevice};
 pub use document::{
-    DEFAULT_MAX_CHARS, DEFAULT_MAX_EVENTS, DEFAULT_MAX_FORM_EXPANSIONS, Destination,
-    DestinationView, Layout, Link, LinkTarget, MetadataKey, OutlineItem, PageError, PageOptions,
-    PageParts, PagedDocument, Usage,
+    DEFAULT_MAX_CHARS, DEFAULT_MAX_EVENTS, DEFAULT_MAX_FORM_EXPANSIONS,
+    DEFAULT_MAX_NESTED_FORM_EXPANSIONS, Destination, DestinationView, Layout, Link, LinkTarget,
+    MetadataKey, OutlineItem, PageError, PageOptions, PageParts, PagedDocument, Usage,
 };
 
 /// Alias for [`PageOptions`] controlling page interpretation and [`DisplayList`] construction.

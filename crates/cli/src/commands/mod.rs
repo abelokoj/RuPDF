@@ -83,11 +83,12 @@ Extended document commands:
 \txfa       -- list, export datasets XML from, or render XFA forms to HTML/PDF
 
 Global options (before <command>):
-\t--json              Emit machine-readable JSON output on stdout
-\t--strict-warnings   Exit with code 3 when any warning is emitted
-\t--timeout <secs>    Cancel the command cooperatively after <secs> seconds
-\t--font-dir <dir>    Add external font search directory (repeatable)
-\t--cmap-dir <dir>    Add external CMap search directory (repeatable)
+\t--json                      Emit machine-readable JSON output on stdout
+\t--strict-warnings           Exit with code 3 when any warning is emitted
+\t--timeout <secs>            Cancel the command cooperatively after <secs> seconds
+\t--max-form-expansions <N>   Override per-page Form XObject expansion limit (default: 1000000)
+\t--font-dir <dir>            Add external font search directory (repeatable)
+\t--cmap-dir <dir>            Add external CMap search directory (repeatable)
 
 Global notes:
 \tPass --json on any command for machine-readable output.

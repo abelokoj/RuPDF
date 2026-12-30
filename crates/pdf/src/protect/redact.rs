@@ -480,9 +480,20 @@ pub fn redact(
             scrub_structure_tree(&mut edit, &scrub_terms, &redacted_mcids_by_page);
     }
 
-    // 4. Scrub metadata (/Info, XMP, page/image /Metadata), outlines, form fields, and JS.
-    if options.scrub_metadata && !scrub_terms.is_empty() {
-        report.scrubbed_metadata_entries += scrub_metadata_and_navigation(&mut edit, &scrub_terms);
+    // 4. Scrub metadata (/Info, XMP, page/image /Metadata), JPEG image metadata markers,
+    // outlines, destinations/actions, OCG layer names, page labels, form fields, and JS.
+    if options.scrub_metadata {
+        let match_only_terms = if areas.is_empty() {
+            Some(scrub_terms.as_slice())
+        } else {
+            None
+        };
+        report.scrubbed_metadata_entries +=
+            sanitize_jpeg_image_metadata(&mut edit, match_only_terms);
+        if !scrub_terms.is_empty() {
+            report.scrubbed_metadata_entries +=
+                scrub_metadata_and_navigation(&mut edit, &scrub_terms);
+        }
     }
 
     // 5. Scrub attachments on request.
@@ -715,18 +726,18 @@ pub fn verify_text_absent(
         }
     }
 
-    // 2. Form fields (values, default values, choice /Opt arrays).
+    // 2. Form fields (values, default values, rich values — including stream-valued /V, /DV,
+    // /RV — and choice /Opt arrays).
     for field in read_fields(file) {
         cancel.check()?;
-        if let Some(text) = file
-            .resolve(&field.value)
-            .as_string()
-            .map(PdfString::to_text)
-        {
+        if let Some(text) = field_value_text(file, &field.value) {
             check_str(&format!("form field {}", field.name), &text)?;
         }
-        if let Some(text) = read::text(file, &field.dict, "DV") {
+        if let Some(text) = field_value_text(file, &file.get(&field.dict, "DV")) {
             check_str(&format!("form field {} default value", field.name), &text)?;
+        }
+        if let Some(text) = field_value_text(file, &file.get(&field.dict, "RV")) {
+            check_str(&format!("form field {} rich value", field.name), &text)?;
         }
         for opt_text in choice_opt_texts(file, &field.dict) {
             check_str(&format!("form field {} /Opt", field.name), &opt_text)?;
@@ -780,17 +791,22 @@ pub fn verify_text_absent(
         check_struct_node(file, dict, &mut seen, 0, &check_str)?;
     }
 
+    // 5b. Destinations, link targets, actions, OCG layer names, and page label prefixes.
+    check_destinations_and_actions_absent(file, &check_str, cancel)?;
+    check_ocg_and_page_labels_absent(file, &check_str, cancel)?;
+
     // 6. Attachments (including `/Names /EmbeddedFiles`, `/Catalog /AF`, `/Page /AF`,
     // `/FileAttachment` annotations, and any other `/AF` / `/EF` embedded streams) if requested.
     let ef_stream_nums = collect_all_ef_stream_nums(file);
+    let content_stream_nums = collect_content_stream_nums(file);
     if attachments == AttachmentCheck::Include {
         check_all_attachments_absent(file, &check_str, cancel)?;
     }
 
-    // 7. Indirect object auxiliary text/XML/embedded streams. When `file` has uncommitted
-    // in-memory edits (`file.is_changed()`), restrict to reachable objects so replaced orphan
-    // objects waiting for garbage-collected compaction do not false-positive; on saved files,
-    // inspect every object (including unreachable dead/orphaned attachment streams).
+    // 7. Indirect object auxiliary text/XML/embedded streams and raw image metadata/bytes. When
+    // `file` has uncommitted in-memory edits (`file.is_changed()`), restrict to reachable objects
+    // so replaced orphan objects waiting for garbage-collected compaction do not false-positive;
+    // on saved files, inspect every object (including unreachable dead/orphaned streams).
     let ids_to_scan = if file.is_changed() {
         reachable_object_ids(file)
     } else {
@@ -805,20 +821,22 @@ pub fn verify_text_absent(
                 let obj_type = read::name(file, &stream.dict, "Type");
                 let is_embedded_file = obj_type.as_deref() == Some("EmbeddedFile")
                     || ef_stream_nums.contains(&id.number);
-                if subtype.as_deref() == Some("Image")
-                    && let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata")
-                {
-                    let data = file.stream_bytes(&img_xmp).data;
-                    let text = String::from_utf8_lossy(&data);
-                    check_str(
-                        &format!("image {} /Metadata", id.number),
-                        &extract_xmp_text_values(&text),
-                    )?;
+                if subtype.as_deref() == Some("Image") {
+                    if let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata") {
+                        let data = file.stream_bytes(&img_xmp).data;
+                        let text = String::from_utf8_lossy(&data);
+                        check_str(
+                            &format!("image {} /Metadata", id.number),
+                            &extract_xmp_text_values(&text),
+                        )?;
+                    }
+                    check_image_stream_raw_absent(file, id, &stream, &folded_terms, &check_str)?;
+                    continue;
                 }
                 if matches!(obj_type.as_deref(), Some("XRef" | "ObjStm" | "Metadata"))
                     || matches!(
                         subtype.as_deref(),
-                        Some("Image" | "Type1C" | "CIDFontType0C" | "OpenType")
+                        Some("Type1C" | "CIDFontType0C" | "OpenType")
                     )
                     || stream.dict.contains_key("Length1")
                 {
@@ -837,34 +855,53 @@ pub fn verify_text_absent(
                     continue;
                 }
                 let decoded = file.stream_bytes(&stream);
-                // If it begins like XML/HTML (e.g. XFA packet), inspect its extracted text values;
-                // otherwise inspect any PDF string literals inside it.
+                let place = format!("stream object {}", id.number);
                 let trimmed_bytes = trim_ascii_ws(&decoded.data);
                 if trimmed_bytes.starts_with(b"<")
                     && let Ok(xml_text) = std::str::from_utf8(&decoded.data)
                 {
-                    check_str(
-                        &format!("stream object {}", id.number),
-                        &extract_xmp_text_values(xml_text),
-                    )?;
-                } else {
-                    scan_pdf_strings_in_bytes(
-                        &decoded.data,
-                        false,
-                        &format!("stream object {}", id.number),
-                        &check_str,
-                    )?;
+                    check_str(&place, &extract_xmp_text_values(xml_text))?;
+                } else if content_stream_nums.contains(&id.number)
+                    || subtype.as_deref() == Some("Form")
+                {
+                    scan_pdf_strings_in_bytes(&decoded.data, false, &place, &check_str)?;
+                } else if !looks_like_binary_stream(&decoded.data) {
+                    // Non-content auxiliary streams (such as stream-valued AcroForm /V, /DV, /RV,
+                    // JavaScript streams, or custom text streams) are scanned as full UTF-8,
+                    // UTF-16BE/LE, and Latin-1/Windows-1252 text as well as PDF string literals.
+                    check_attachment_payload_absent(&place, &decoded.data, &check_str)?;
+                    scan_pdf_strings_in_bytes(&decoded.data, false, &place, &check_str)?;
                 }
             }
-            Object::Dict(dict)
+            Object::Dict(dict) => {
                 if attachments == AttachmentCheck::Include
-                    && (dict.is_type("Filespec") || dict.contains_key("EF")) =>
-            {
-                for key in ["UF", "F", "Unix", "DOS", "Mac", "Desc"] {
-                    if let Some(text) = read::text(file, &dict, key) {
-                        check_str(&format!("filespec object {} /{key}", id.number), &text)?;
+                    && (dict.is_type("Filespec") || dict.contains_key("EF"))
+                {
+                    for key in ["UF", "F", "Unix", "DOS", "Mac", "Desc"] {
+                        if let Some(text) = read::text(file, &dict, key) {
+                            check_str(&format!("filespec object {} /{key}", id.number), &text)?;
+                        }
                     }
                 }
+                if dict.contains_key("FT") {
+                    for key in ["V", "DV", "RV", "TU"] {
+                        if let Some(text) = field_value_text(file, &file.get(&dict, key)) {
+                            check_str(&format!("field object {} /{key}", id.number), &text)?;
+                        }
+                    }
+                }
+                if dict.is_type("OCG")
+                    && let Some(name) = read::text(file, &dict, "Name")
+                {
+                    check_str(&format!("OCG object {} /Name", id.number), &name)?;
+                }
+                check_dict_dest_and_action_absent(
+                    file,
+                    &dict,
+                    &format!("object {}", id.number),
+                    &check_str,
+                    0,
+                )?;
             }
             _ => {}
         }
@@ -996,20 +1033,21 @@ fn verify_non_page_places_absent(
     if check_meta {
         for field in read_fields(file) {
             cancel.check()?;
-            if let Some(text) = file
-                .resolve(&field.value)
-                .as_string()
-                .map(PdfString::to_text)
-            {
+            if let Some(text) = field_value_text(file, &field.value) {
                 check_str(&format!("form field {}", field.name), &text)?;
             }
-            if let Some(text) = read::text(file, &field.dict, "DV") {
+            if let Some(text) = field_value_text(file, &file.get(&field.dict, "DV")) {
                 check_str(&format!("form field {} default value", field.name), &text)?;
+            }
+            if let Some(text) = field_value_text(file, &file.get(&field.dict, "RV")) {
+                check_str(&format!("form field {} rich value", field.name), &text)?;
             }
             for opt_text in choice_opt_texts(file, &field.dict) {
                 check_str(&format!("form field {} /Opt", field.name), &opt_text)?;
             }
         }
+        check_destinations_and_actions_absent(file, &check_str, cancel)?;
+        check_ocg_and_page_labels_absent(file, &check_str, cancel)?;
         if let Object::Dict(info) = file.get(file.trailer(), "Info") {
             for (key, value) in info.iter() {
                 if *key == "CreationDate" || *key == "ModDate" {
@@ -1360,8 +1398,14 @@ fn scan_raw_pdf_bytes(
                 last_dict_key = None;
             }
             Token::Name(name) => {
+                let name_text = name.to_text().into_owned();
+                let skip = current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
+                // Check user-data PDF Name values such as `/Dest /secret` or `/D /secret` even in
+                // stale/dead revisions, without false-positiving on standard PDF dictionary keys.
+                if !skip && matches!(last_dict_key.as_deref(), Some("Dest" | "D")) {
+                    check_str("raw file bytes destination name", &name_text)?;
+                }
                 if in_dict_depth == 1 {
-                    let name_text = name.to_text().into_owned();
                     if in_filter_array {
                         last_dict_filters.push(name_text);
                     } else if last_dict_key.as_deref() == Some("Filter") {
@@ -1371,7 +1415,7 @@ fn scan_raw_pdf_bytes(
                         last_dict_key = Some(name_text);
                     }
                 } else if in_dict_depth > 1 {
-                    last_dict_key = Some(name.to_text().into_owned());
+                    last_dict_key = Some(name_text);
                 }
             }
             Token::String(s) => {
@@ -3637,22 +3681,23 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
         }
     }
 
-    // 3. Form field values (/V, /DV, /RV, /TU, choice /Opt), widget /Kids /AP, and /AcroForm /XFA.
+    // 3. Form field values (/V, /DV, /RV — including stream-valued fields — /TU, choice /Opt),
+    // widget /Kids /AP, and /AcroForm /XFA.
     let mut scrubbed_any_field = false;
+    let mut seen_field_ids: HashSet<u32> = HashSet::new();
     let fields = read_fields(edit.file());
     for field in fields {
         let Some(field_id) = field.id else {
             continue;
         };
+        seen_field_ids.insert(field_id.number);
         let file = edit.file().clone();
-        let val_hit = file
-            .resolve(&field.value)
-            .as_string()
-            .is_some_and(|s| contains_any_term(&s.to_text(), terms));
-        let dv_hit =
-            read::text(&file, &field.dict, "DV").is_some_and(|s| contains_any_term(&s, terms));
-        let rv_hit =
-            read::text(&file, &field.dict, "RV").is_some_and(|s| contains_any_term(&s, terms));
+        let val_hit =
+            field_value_text(&file, &field.value).is_some_and(|s| contains_any_term(&s, terms));
+        let dv_obj = file.get(&field.dict, "DV");
+        let dv_hit = field_value_text(&file, &dv_obj).is_some_and(|s| contains_any_term(&s, terms));
+        let rv_obj = file.get(&field.dict, "RV");
+        let rv_hit = field_value_text(&file, &rv_obj).is_some_and(|s| contains_any_term(&s, terms));
         let tu_hit =
             read::text(&file, &field.dict, "TU").is_some_and(|s| contains_any_term(&s, terms));
         let filtered_opt = scrub_choice_opt(&file, &field.dict, terms);
@@ -3663,6 +3708,21 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
                 read::array(&file, &field.dict, "Kids")
             } else {
                 Vec::new()
+            };
+            let v_stream_ref = if val_hit {
+                field.dict.get("V").and_then(Object::as_reference)
+            } else {
+                None
+            };
+            let dv_stream_ref = if dv_hit {
+                field.dict.get("DV").and_then(Object::as_reference)
+            } else {
+                None
+            };
+            let rv_stream_ref = if rv_hit {
+                field.dict.get("RV").and_then(Object::as_reference)
+            } else {
+                None
             };
             let _ = edit.update_dict(field_id, |dict| {
                 if val_hit {
@@ -3691,6 +3751,14 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
                     count += 1;
                 }
             });
+            for sref in [v_stream_ref, dv_stream_ref, rv_stream_ref]
+                .into_iter()
+                .flatten()
+            {
+                if matches!(file.object(sref), Object::Stream(_)) {
+                    edit.set(sref, Stream::new(Dict::new(), Vec::new()));
+                }
+            }
             for kid in kids {
                 if let Some(kid_id) = kid.as_reference() {
                     let _ = edit.update_dict(kid_id, |d| {
@@ -3700,9 +3768,59 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
             }
         }
     }
+    // Also scrub any indirect field dictionary carrying `/FT` not returned as a leaf by `read_fields`.
+    let snap = edit.file().clone();
+    for id in reachable_object_ids(&snap) {
+        if seen_field_ids.contains(&id.number) {
+            continue;
+        }
+        let obj = snap.object(id);
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        if !dict.contains_key("FT") {
+            continue;
+        }
+        let mut to_remove: Vec<&'static str> = Vec::new();
+        let mut nullify_refs: Vec<ObjRef> = Vec::new();
+        for key in ["V", "DV", "RV", "TU"] {
+            if field_value_text(&snap, &snap.get(dict, key))
+                .is_some_and(|s| contains_any_term(&s, terms))
+            {
+                to_remove.push(key);
+                if let Some(sref) = dict.get(key).and_then(Object::as_reference)
+                    && matches!(snap.object(sref), Object::Stream(_))
+                {
+                    nullify_refs.push(sref);
+                }
+            }
+        }
+        if !to_remove.is_empty() {
+            scrubbed_any_field = true;
+            let _ = edit.update_dict(id, |d| {
+                for key in &to_remove {
+                    d.remove(key);
+                    if *key == "V" {
+                        d.remove("AP");
+                    }
+                    count += 1;
+                }
+            });
+            for sref in nullify_refs {
+                edit.set(sref, Stream::new(Dict::new(), Vec::new()));
+            }
+        }
+    }
 
     // 4. Document-level JavaScript (`/OpenAction` and `/Names /JavaScript`).
     count += scrub_javascript_entries(edit, terms);
+
+    // 4b. Link targets, named destinations (`/Dests`, `/Names /Dests`, `/Dest`, `/A /D`, `/A /URI`).
+    count += scrub_destinations_and_actions(edit, terms);
+
+    // 4c. Optional-content (OCG) layer names and `/PageLabels` prefixes.
+    count += scrub_ocg_layer_names(edit, terms);
+    count += scrub_page_labels(edit, terms);
 
     // 5. Check or strip `/AcroForm /XFA` if any field was scrubbed or XFA contains a redacted term.
     let snap = edit.file().clone();
@@ -3863,15 +3981,1299 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// Extracts text from an AcroForm field value (`/V`, `/DV`, `/RV`, `/TU`), supporting PDF
+/// strings, stream-valued text fields (UTF-8, UTF-16BE/LE, or Windows-1252), names, and arrays.
+fn field_value_text(file: &File, obj: &Object) -> Option<String> {
+    match file.resolve(obj) {
+        Object::String(s) => Some(s.to_text()),
+        Object::Name(n) => Some(n.to_text().into_owned()),
+        Object::Stream(stream) => {
+            let decoded = file.stream_bytes(&stream);
+            decode_plain_text_bytes(&decoded.data)
+        }
+        Object::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .filter_map(|item| field_value_text(file, item))
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n"))
+        }
+        _ => None,
+    }
+}
+
+/// Decodes raw plain-text bytes (UTF-8, UTF-16BE/LE with or without BOM, or Windows-1252).
+fn decode_plain_text_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_bytes(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_bytes(rest, false);
+    }
+    let utf8_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if !utf8_slice.contains(&0)
+        && let Ok(text) = std::str::from_utf8(utf8_slice)
+    {
+        return Some(text.to_owned());
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+        if let Some(text) = decode_utf16_bytes(bytes, true)
+            && !text.contains('\0')
+        {
+            return Some(text);
+        }
+        if let Some(text) = decode_utf16_bytes(bytes, false)
+            && !text.contains('\0')
+        {
+            return Some(text);
+        }
+    }
+    if !looks_like_binary_stream(bytes) {
+        return Some(decode_windows_1252(bytes));
+    }
+    None
+}
+
+/// Collects indirect object numbers of known PDF content streams (page `/Contents`, Form
+/// `XObject`s, Tiling Patterns, and annotation `/AP` streams) so auxiliary plain-text stream
+/// checks do not false-positive on standard PDF graphics operators.
+fn collect_content_stream_nums(file: &File) -> HashSet<u32> {
+    let mut nums = HashSet::new();
+    for page_index in 0..file.page_count() {
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        if let Some(contents) = page.dict().get("Contents") {
+            if let Some(r) = contents.as_reference() {
+                nums.insert(r.number);
+            } else if let Object::Array(arr) = file.resolve(contents) {
+                for item in arr.iter() {
+                    if let Some(r) = item.as_reference() {
+                        nums.insert(r.number);
+                    }
+                }
+            }
+        }
+        for annot in read::array(file, page.dict(), "Annots") {
+            let resolved = file.resolve(&annot);
+            let Some(adict) = resolved.as_dict() else {
+                continue;
+            };
+            if let Some(ap) = file.get(adict, "AP").as_dict() {
+                for key in ["N", "R", "D"] {
+                    if let Some(entry) = ap.get(key) {
+                        collect_ap_stream_nums(file, entry, &mut nums, 0);
+                    }
+                }
+            }
+        }
+    }
+    for id in file.object_ids() {
+        if let Object::Stream(stream) = file.object(id)
+            && (read::name(file, &stream.dict, "Subtype").as_deref() == Some("Form")
+                || file.get(&stream.dict, "PatternType").as_int() == Some(1))
+        {
+            nums.insert(id.number);
+        }
+    }
+    nums
+}
+
+fn collect_ap_stream_nums(file: &File, entry: &Object, out: &mut HashSet<u32>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    if let Some(r) = entry.as_reference()
+        && matches!(file.object(r), Object::Stream(_))
+    {
+        out.insert(r.number);
+        return;
+    }
+    if let Object::Dict(dict) = file.resolve(entry) {
+        for (_, val) in dict.iter() {
+            collect_ap_stream_nums(file, val, out, depth + 1);
+        }
+    }
+}
+
+/// Strips JPEG `COM` (`0xFFFE`), `APP1` EXIF/XMP (`0xFFE1`), `APP12` (`0xFFEC`), and `APP13`
+/// IPTC/Photoshop (`0xFFED`) metadata markers (plus any trailing data after `EOI`) while
+/// preserving image pixel and color-profile segments (`SOI`, `APP0`, `APP2`, `APP14`, `DQT`,
+/// `DHT`, `SOF*`, `DRI`, `SOS` + entropy scan data, `EOI`) byte-for-byte.
+///
+/// Returns `Some(cleaned)` when at least one metadata segment or trailing byte was removed, or
+/// `None` when the JPEG is already clean or malformed.
+fn strip_jpeg_metadata_markers(jpeg: &[u8]) -> Option<Vec<u8>> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(jpeg.len());
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    let mut pos = 2_usize;
+    let mut stripped = false;
+
+    while pos < jpeg.len() {
+        // Expect a 0xFF marker prefix; bail safely without modifying malformed data.
+        if jpeg[pos] != 0xFF {
+            return None;
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            return None;
+        }
+        let marker = jpeg[pos];
+        pos += 1;
+
+        // EOI: stop immediately; any bytes after EOI are stripped trailing data.
+        if marker == 0xD9 {
+            out.extend_from_slice(&[0xFF, 0xD9]);
+            if pos < jpeg.len() {
+                stripped = true;
+            }
+            break;
+        }
+        // Standalone markers with no length payload (TEM, RST0..RST7, SOI).
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            out.extend_from_slice(&[0xFF, marker]);
+            continue;
+        }
+        // Variable-length segment: 2-byte big-endian length includes the 2 length bytes itself.
+        if pos + 2 > jpeg.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > jpeg.len() {
+            return None;
+        }
+        let seg_end = pos + seg_len;
+
+        if marker == 0xDA {
+            // SOS: copy header, then copy entropy-coded scan until the next real marker.
+            out.extend_from_slice(&[0xFF, 0xDA]);
+            out.extend_from_slice(&jpeg[pos..seg_end]);
+            pos = seg_end;
+            let scan_start = pos;
+            while pos < jpeg.len() {
+                if jpeg[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                let ff_start = pos;
+                while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                    pos += 1;
+                }
+                if pos >= jpeg.len() {
+                    break;
+                }
+                let next = jpeg[pos];
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    // Byte-stuffed literal 0xFF or RSTn restart marker inside entropy scan.
+                    pos += 1;
+                    continue;
+                }
+                // Found next real marker starting at `ff_start`.
+                out.extend_from_slice(&jpeg[scan_start..ff_start]);
+                pos = ff_start;
+                break;
+            }
+            if pos >= jpeg.len() {
+                out.extend_from_slice(&jpeg[scan_start..]);
+                break;
+            }
+        } else if matches!(marker, 0xFE | 0xE1 | 0xEC | 0xED) {
+            // Strip COM, APP1 (EXIF/XMP), APP12, and APP13 (IPTC/Photoshop).
+            stripped = true;
+            pos = seg_end;
+        } else {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&jpeg[pos..seg_end]);
+            pos = seg_end;
+        }
+    }
+
+    stripped.then_some(out)
+}
+
+/// Extracts payloads of all JPEG `COM` (`0xFFFE`) and `APP1..APP15` (`0xFFE1..0xFFEF`) markers
+/// plus any trailing bytes after `EOI` (`0xFFD9`) for post-redaction verification.
+fn extract_jpeg_metadata_segments(jpeg: &[u8]) -> Vec<&[u8]> {
+    let mut segments = Vec::new();
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return segments;
+    }
+    let mut pos = 2_usize;
+    while pos < jpeg.len() {
+        if jpeg[pos] != 0xFF {
+            break;
+        }
+        while pos < jpeg.len() && jpeg[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= jpeg.len() {
+            break;
+        }
+        let marker = jpeg[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            if pos < jpeg.len() {
+                segments.push(&jpeg[pos..]);
+            }
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > jpeg.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([jpeg[pos], jpeg[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > jpeg.len() {
+            break;
+        }
+        let payload = &jpeg[pos + 2..pos + seg_len];
+        pos += seg_len;
+        if marker == 0xDA {
+            while pos < jpeg.len() {
+                if jpeg[pos] != 0xFF {
+                    pos += 1;
+                    continue;
+                }
+                let ff_start = pos;
+                while pos < jpeg.len() && jpeg[pos] == 0xFF {
+                    pos += 1;
+                }
+                if pos >= jpeg.len() {
+                    break;
+                }
+                let next = jpeg[pos];
+                if next == 0x00 || (0xD0..=0xD7).contains(&next) {
+                    pos += 1;
+                    continue;
+                }
+                pos = ff_start;
+                break;
+            }
+        } else if marker == 0xFE || (0xE1..=0xEF).contains(&marker) {
+            segments.push(payload);
+        }
+    }
+    segments
+}
+
+/// Strips JPEG `COM`/`APP1`/`APP12`/`APP13` markers from `DCTDecode` image streams in the
+/// document so embedded camera/EXIF/XMP/IPTC/comment metadata cannot survive redaction.
+///
+/// When `match_only_terms` is `Some(terms)`, only JPEGs whose metadata segments contain one of
+/// `terms` are rewritten (avoiding spurious rewrites when running empty-area term-only searches
+/// that find no matches). When `None`, every JPEG's metadata markers are stripped unconditionally.
+fn sanitize_jpeg_image_metadata(edit: &mut Edit, match_only_terms: Option<&[String]>) -> usize {
+    let snap = edit.file().clone();
+    let mut sanitized = 0_usize;
+    for id in reachable_object_ids(&snap) {
+        let Object::Stream(stream) = snap.object(id) else {
+            continue;
+        };
+        if read::name(&snap, &stream.dict, "Subtype").as_deref() != Some("Image") {
+            continue;
+        }
+        let partly = snap.stream_partly_decoded(&stream);
+        let is_dct = partly.image.as_ref().is_some_and(|f| f.name == "DCTDecode");
+        if !is_dct || partly.decoded.error.is_some() {
+            continue;
+        }
+        if let Some(terms) = match_only_terms {
+            if terms.is_empty() {
+                continue;
+            }
+            let has_match = extract_jpeg_metadata_segments(&partly.decoded.data)
+                .into_iter()
+                .any(|seg| {
+                    decode_plain_text_bytes(seg).is_some_and(|text| contains_any_term(&text, terms))
+                        || contains_any_term(&decode_windows_1252(seg), terms)
+                });
+            if !has_match {
+                continue;
+            }
+        }
+        let Some(clean_jpeg) = strip_jpeg_metadata_markers(&partly.decoded.data) else {
+            continue;
+        };
+        let filters = snap.stream_filters(&stream);
+        if filters.len() == 1 && filters[0].name == "DCTDecode" {
+            edit.set(id, Stream::new(stream.dict.clone(), clean_jpeg));
+        } else if filters.len() == 2
+            && filters[0].name == "FlateDecode"
+            && filters[0].params.is_empty()
+            && filters[1].name == "DCTDecode"
+        {
+            let recompressed = encode_flate(&clean_jpeg, FLATE_LEVEL);
+            edit.set(id, Stream::new(stream.dict.clone(), recompressed));
+        } else {
+            let mut new_dict = stream.dict.clone();
+            new_dict.set("Filter", Object::name("DCTDecode"));
+            if let Some(img_filter) = partly.image
+                && !img_filter.params.is_empty()
+            {
+                new_dict.set("DecodeParms", img_filter.params);
+            } else {
+                new_dict.remove("DecodeParms");
+            }
+            new_dict.remove("DP");
+            edit.set(id, Stream::new(new_dict, clean_jpeg));
+        }
+        sanitized += 1;
+    }
+    sanitized
+}
+
+/// Inspects raw bytes and embedded metadata markers (JPEG `COM`/`APP*`/trailing data) of an
+/// image stream so no hidden comment or EXIF/IPTC/XMP secret can survive verification.
+fn check_image_stream_raw_absent(
+    file: &File,
+    id: ObjRef,
+    stream: &Stream,
+    folded_terms: &[String],
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    let partly = file.stream_partly_decoded(stream);
+    let owned_raw: Vec<u8>;
+    let raw_image: &[u8] = if partly.decoded.error.is_none() && !partly.decoded.data.is_empty() {
+        &partly.decoded.data
+    } else {
+        owned_raw = file.stream_raw(stream);
+        &owned_raw
+    };
+
+    // 1. Check all JPEG COM/APP* markers and trailing data after EOI unconditionally.
+    if raw_image.starts_with(&[0xFF, 0xD8]) {
+        for segment in extract_jpeg_metadata_segments(raw_image) {
+            check_attachment_payload_absent(
+                &format!("image {} JPEG metadata", id.number),
+                segment,
+                check_str,
+            )?;
+        }
+    }
+
+    // 2. Scan raw image bytes for ASCII/UTF-8 and UTF-16BE/LE occurrences of redacted terms
+    // (length >= 4 bytes to avoid accidental random-entropy collisions in compressed pixels).
+    for term in folded_terms {
+        if term.len() < 4 {
+            continue;
+        }
+        let needle_bytes = term.as_bytes();
+        if raw_image
+            .windows(needle_bytes.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_bytes))
+        {
+            return Err(ProtectError::TextRemains(format!(
+                "image {} raw bytes ({term})",
+                id.number
+            )));
+        }
+        let utf16_be: Vec<u8> = term.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let utf16_le: Vec<u8> = term.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        if (utf16_be.len() >= 8
+            && raw_image
+                .windows(utf16_be.len())
+                .any(|w| w.eq_ignore_ascii_case(&utf16_be)))
+            || (utf16_le.len() >= 8
+                && raw_image
+                    .windows(utf16_le.len())
+                    .any(|w| w.eq_ignore_ascii_case(&utf16_le)))
+        {
+            return Err(ProtectError::TextRemains(format!(
+                "image {} raw UTF-16 bytes ({term})",
+                id.number
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Scrubs redacted terms inside named destinations (`/Dests`, `/Names /Dests`), `/Dest` entries,
+/// and action dictionaries (`/A /D`, `/A /URI`, `/A /F`, `/A /UF`, `/OpenAction`, `/Next`).
+fn scrub_destinations_and_actions(edit: &mut Edit, terms: &[String]) -> usize {
+    let mut count = 0_usize;
+    let mut rename_map: HashMap<String, String> = HashMap::new();
+    let mut next_dest_id = 1_usize;
+
+    let mut alloc_neutral = |old: &str| -> String {
+        if let Some(existing) = rename_map.get(old) {
+            return existing.clone();
+        }
+        let fresh = format!("redacted_dest_{next_dest_id}");
+        next_dest_id += 1;
+        rename_map.insert(old.to_owned(), fresh.clone());
+        fresh
+    };
+
+    // 1. Catalog `/Dests` dictionary (PDF Name keys -> destinations).
+    let snap = edit.file().clone();
+    if let Some(dests_entry) = snap.root().get("Dests").cloned() {
+        let dests_ref = dests_entry.as_reference();
+        if let Some(dests_dict) = snap.resolve(&dests_entry).as_dict() {
+            let mut new_dests = Dict::new();
+            let mut changed = false;
+            for (key, val) in dests_dict.iter() {
+                let key_text = key.to_text();
+                if contains_any_term(&key_text, terms) {
+                    let neutral = alloc_neutral(&key_text);
+                    new_dests.insert(Name::new(neutral), val.clone());
+                    changed = true;
+                    count += 1;
+                } else {
+                    new_dests.insert(key.clone(), val.clone());
+                }
+            }
+            if changed {
+                match dests_ref {
+                    Some(id) => edit.set(id, new_dests),
+                    None => edit.update_root(|r| r.set("Dests", new_dests)),
+                }
+            }
+        }
+    }
+
+    // 2. Catalog `/Names /Dests` name tree (PDF String keys -> destinations).
+    let snap = edit.file().clone();
+    if let Some(names_entry) = snap.root().get("Names").cloned()
+        && let Some(names_dict) = snap.resolve(&names_entry).as_dict()
+        && let Some(dests_tree) = names_dict.get("Dests")
+    {
+        let entries = read_name_tree(&snap, dests_tree);
+        if entries
+            .iter()
+            .any(|(k, _)| contains_any_term(&k.to_text(), terms))
+        {
+            let mut rebuilt: Vec<(String, Object)> = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let key_text = k.to_text();
+                if contains_any_term(&key_text, terms) {
+                    let neutral = alloc_neutral(&key_text);
+                    rebuilt.push((neutral, v));
+                    count += 1;
+                } else {
+                    rebuilt.push((key_text, v));
+                }
+            }
+            rebuilt.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            let mut arr: Vec<Object> = Vec::with_capacity(rebuilt.len() * 2);
+            for (k, v) in rebuilt {
+                arr.push(PdfString::from_text(&k).into());
+                arr.push(v);
+            }
+            let mut tree_dict = Dict::new();
+            tree_dict.set("Names", arr);
+            let new_tree_ref = edit.add(tree_dict);
+            let mut new_names = names_dict.clone();
+            new_names.set("Dests", new_tree_ref);
+            match names_entry.as_reference() {
+                Some(id) => edit.set(id, new_names),
+                None => edit.update_root(|r| r.set("Names", new_names)),
+            }
+        }
+    }
+
+    // 3. Walk Catalog and every reachable indirect dictionary for `/Dest`, `/D`, `/URI`, `/F`,
+    // `/UF`, and inline `/A`, `/OpenAction`, `/Next`, `/AA`, `/Annots` sub-dictionaries.
+    let snap = edit.file().clone();
+    if let Some(root_ref) = snap.trailer().get("Root").and_then(Object::as_reference) {
+        let root_dict = snap.root();
+        let (updated_root, modified) =
+            scrub_dest_and_action_dict(&root_dict, terms, &rename_map, &mut count, 0);
+        if modified {
+            edit.set(root_ref, updated_root);
+        }
+    }
+    let snap = edit.file().clone();
+    for id in reachable_object_ids(&snap) {
+        let obj = snap.object(id);
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        let (updated, modified) =
+            scrub_dest_and_action_dict(dict, terms, &rename_map, &mut count, 0);
+        if modified {
+            edit.set(id, updated);
+        }
+    }
+
+    count
+}
+
+fn scrub_dest_and_action_dict(
+    dict: &Dict,
+    terms: &[String],
+    rename_map: &HashMap<String, String>,
+    count: &mut usize,
+    depth: usize,
+) -> (Dict, bool) {
+    if depth > 32 {
+        return (dict.clone(), false);
+    }
+    let mut updated = dict.clone();
+    let mut modified = false;
+
+    let scrub_target_obj = |val: &Object, count: &mut usize| -> Option<Option<Object>> {
+        match val {
+            Object::Name(name) => {
+                let text = name.to_text();
+                if let Some(neutral) = rename_map.get(text.as_ref()) {
+                    *count += 1;
+                    Some(Some(Object::name(neutral.clone())))
+                } else if contains_any_term(&text, terms) {
+                    *count += 1;
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            Object::String(s) => {
+                let text = s.to_text();
+                if let Some(neutral) = rename_map.get(&text) {
+                    *count += 1;
+                    Some(Some(PdfString::from_text(neutral).into()))
+                } else if contains_any_term(&text, terms) {
+                    *count += 1;
+                    Some(None)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(dest) = dict.get("Dest")
+        && let Some(replacement) = scrub_target_obj(dest, count)
+    {
+        match replacement {
+            Some(obj) => updated.set("Dest", obj),
+            None => {
+                updated.remove("Dest");
+            }
+        }
+        modified = true;
+    }
+
+    let is_action = dict.is_type("Action") || dict.contains_key("S");
+    if is_action {
+        if let Some(d_val) = dict.get("D")
+            && let Some(replacement) = scrub_target_obj(d_val, count)
+        {
+            match replacement {
+                Some(obj) => updated.set("D", obj),
+                None => {
+                    updated.remove("D");
+                }
+            }
+            modified = true;
+        }
+        if let Some(Object::String(uri)) = dict.get("URI")
+            && contains_any_term(&uri.to_text(), terms)
+        {
+            updated.remove("URI");
+            *count += 1;
+            modified = true;
+        }
+        for key in ["F", "UF"] {
+            if let Some(Object::String(s)) = dict.get(key)
+                && contains_any_term(&s.to_text(), terms)
+            {
+                updated.remove(key);
+                *count += 1;
+                modified = true;
+            }
+        }
+    }
+
+    // Recurse into inline sub-dictionaries and arrays (`/A`, `/OpenAction`, `/Next`, `/AA`, `/Annots`).
+    for key in ["A", "OpenAction", "Next", "AA"] {
+        match dict.get(key) {
+            Some(Object::Dict(sub)) => {
+                let (new_sub, sub_mod) =
+                    scrub_dest_and_action_dict(sub, terms, rename_map, count, depth + 1);
+                if sub_mod {
+                    updated.set(key, new_sub);
+                    modified = true;
+                }
+            }
+            Some(Object::Array(items)) => {
+                let mut new_items = Vec::with_capacity(items.len());
+                let mut arr_mod = false;
+                for item in items.iter() {
+                    if let Object::Dict(sub) = item {
+                        let (new_sub, sub_mod) =
+                            scrub_dest_and_action_dict(sub, terms, rename_map, count, depth + 1);
+                        if sub_mod {
+                            new_items.push(new_sub.into());
+                            arr_mod = true;
+                        } else {
+                            new_items.push(item.clone());
+                        }
+                    } else {
+                        new_items.push(item.clone());
+                    }
+                }
+                if arr_mod {
+                    updated.set(key, new_items);
+                    modified = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Object::Array(annots)) = dict.get("Annots") {
+        let mut new_annots = Vec::with_capacity(annots.len());
+        let mut arr_mod = false;
+        for item in annots.iter() {
+            if let Object::Dict(sub) = item {
+                let (new_sub, sub_mod) =
+                    scrub_dest_and_action_dict(sub, terms, rename_map, count, depth + 1);
+                if sub_mod {
+                    new_annots.push(new_sub.into());
+                    arr_mod = true;
+                } else {
+                    new_annots.push(item.clone());
+                }
+            } else {
+                new_annots.push(item.clone());
+            }
+        }
+        if arr_mod {
+            updated.set("Annots", new_annots);
+            modified = true;
+        }
+    }
+
+    (updated, modified)
+}
+
+/// Scrubs matching terms inside optional-content layer (`/OCG`) names, `/OCProperties /D`,
+/// `/OCProperties /Configs`, and `/Order` display label strings.
+fn scrub_ocg_layer_names(edit: &mut Edit, terms: &[String]) -> usize {
+    let mut count = 0_usize;
+    let snap = edit.file().clone();
+
+    // 1. Indirect `/Type /OCG` dictionaries.
+    for id in reachable_object_ids(&snap) {
+        let obj = snap.object(id);
+        let Some(dict) = obj.as_dict() else {
+            continue;
+        };
+        if dict.is_type("OCG")
+            && let Some(name) = read::text(&snap, dict, "Name")
+            && contains_any_term(&name, terms)
+        {
+            let _ = edit.update_dict(id, |d| {
+                d.set("Name", PdfString::from_text("[Redacted]"));
+            });
+            count += 1;
+        }
+    }
+
+    // 2. Catalog `/OCProperties` (`/OCGs` inline dicts, `/D`, and `/Configs`).
+    let snap = edit.file().clone();
+    let Some(oc_entry) = snap.root().get("OCProperties").cloned() else {
+        return count;
+    };
+    let oc_ref = oc_entry.as_reference();
+    let oc_resolved = snap.resolve(&oc_entry);
+    let Some(oc_dict) = oc_resolved.as_dict() else {
+        return count;
+    };
+    let mut new_oc = oc_dict.clone();
+    let mut oc_changed = false;
+
+    if let Some(Object::Array(ocgs)) = oc_dict.get("OCGs") {
+        let mut new_ocgs = Vec::with_capacity(ocgs.len());
+        let mut arr_changed = false;
+        for item in ocgs.iter() {
+            match item {
+                Object::Reference(id) => {
+                    if let Some(d) = snap.object(*id).as_dict()
+                        && let Some(name) = read::text(&snap, d, "Name")
+                        && contains_any_term(&name, terms)
+                    {
+                        let _ = edit.update_dict(*id, |ocg| {
+                            ocg.set("Name", PdfString::from_text("[Redacted]"));
+                        });
+                        count += 1;
+                    }
+                    new_ocgs.push(item.clone());
+                }
+                Object::Dict(d) => {
+                    if let Some(name) = read::text(&snap, d, "Name")
+                        && contains_any_term(&name, terms)
+                    {
+                        let mut upd = Dict::clone(d);
+                        upd.set("Name", PdfString::from_text("[Redacted]"));
+                        new_ocgs.push(upd.into());
+                        arr_changed = true;
+                        count += 1;
+                    } else {
+                        new_ocgs.push(item.clone());
+                    }
+                }
+                _ => new_ocgs.push(item.clone()),
+            }
+        }
+        if arr_changed {
+            new_oc.set("OCGs", new_ocgs);
+            oc_changed = true;
+        }
+    }
+
+    if let Some(d_entry) = oc_dict.get("D").cloned()
+        && let Some(updated_d) = scrub_oc_config_entry(edit, &snap, &d_entry, terms, &mut count)
+    {
+        new_oc.set("D", updated_d);
+        oc_changed = true;
+    }
+
+    if let Some(Object::Array(configs)) = oc_dict.get("Configs") {
+        let mut new_cfgs = Vec::with_capacity(configs.len());
+        let mut cfgs_changed = false;
+        for cfg in configs.iter() {
+            if let Some(updated_cfg) = scrub_oc_config_entry(edit, &snap, cfg, terms, &mut count) {
+                new_cfgs.push(updated_cfg);
+                cfgs_changed = true;
+            } else {
+                new_cfgs.push(cfg.clone());
+            }
+        }
+        if cfgs_changed {
+            new_oc.set("Configs", new_cfgs);
+            oc_changed = true;
+        }
+    }
+
+    if oc_changed {
+        match oc_ref {
+            Some(id) => edit.set(id, new_oc),
+            None => edit.update_root(|r| r.set("OCProperties", new_oc)),
+        }
+    }
+    count
+}
+
+fn scrub_oc_config_entry(
+    edit: &mut Edit,
+    snap: &File,
+    entry: &Object,
+    terms: &[String],
+    count: &mut usize,
+) -> Option<Object> {
+    let resolved = snap.resolve(entry);
+    let dict = resolved.as_dict()?;
+    let mut upd = dict.clone();
+    let mut changed = false;
+    if let Some(name) = read::text(snap, dict, "Name")
+        && contains_any_term(&name, terms)
+    {
+        upd.set("Name", PdfString::from_text("[Redacted]"));
+        changed = true;
+        *count += 1;
+    }
+    if let Some(order_entry) = dict.get("Order")
+        && let Object::Array(order) = snap.resolve(order_entry)
+    {
+        let (new_order, order_changed) = scrub_oc_order_array(snap, &order, terms, count, 0);
+        if order_changed {
+            upd.set("Order", new_order);
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    if let Some(id) = entry.as_reference() {
+        edit.set(id, upd);
+        None
+    } else {
+        Some(upd.into())
+    }
+}
+
+fn scrub_oc_order_array(
+    snap: &File,
+    items: &[Object],
+    terms: &[String],
+    count: &mut usize,
+    depth: usize,
+) -> (Vec<Object>, bool) {
+    if depth > 32 {
+        return (items.to_vec(), false);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut changed = false;
+    for item in items {
+        match snap.resolve(item) {
+            Object::String(s) if contains_any_term(&s.to_text(), terms) => {
+                out.push(PdfString::from_text("[Redacted]").into());
+                changed = true;
+                *count += 1;
+            }
+            Object::Array(nested) => {
+                let (new_nested, nested_changed) =
+                    scrub_oc_order_array(snap, &nested, terms, count, depth + 1);
+                if nested_changed {
+                    out.push(new_nested.into());
+                    changed = true;
+                } else {
+                    out.push(item.clone());
+                }
+            }
+            _ => out.push(item.clone()),
+        }
+    }
+    (out, changed)
+}
+
+/// Scrubs matching terms inside Catalog `/PageLabels` number-tree `/P` prefix strings.
+fn scrub_page_labels(edit: &mut Edit, terms: &[String]) -> usize {
+    let snap = edit.file().clone();
+    let Some(labels_entry) = snap.root().get("PageLabels").cloned() else {
+        return 0;
+    };
+    let mut count = 0_usize;
+    let mut seen = HashSet::new();
+    if let Some(updated) =
+        scrub_page_labels_node(edit, &snap, &labels_entry, terms, &mut seen, &mut count, 0)
+    {
+        edit.update_root(|r| r.set("PageLabels", updated));
+    }
+    count
+}
+
+fn scrub_page_labels_node(
+    edit: &mut Edit,
+    snap: &File,
+    node: &Object,
+    terms: &[String],
+    seen: &mut HashSet<u32>,
+    count: &mut usize,
+    depth: usize,
+) -> Option<Object> {
+    if depth > 32 {
+        return None;
+    }
+    if let Some(id) = node.as_reference()
+        && !seen.insert(id.number)
+    {
+        return None;
+    }
+    let resolved = snap.resolve(node);
+    let dict = resolved.as_dict()?;
+    let mut upd = dict.clone();
+    let mut changed = false;
+
+    if let Some(nums_entry) = dict.get("Nums")
+        && let Object::Array(nums) = snap.resolve(nums_entry)
+    {
+        let mut new_nums = nums.to_vec();
+        let mut nums_changed = false;
+        let mut idx = 0_usize;
+        while idx + 1 < new_nums.len() {
+            let label_obj = &new_nums[idx + 1];
+            let label_ref = label_obj.as_reference();
+            if let Some(label_dict) = snap.resolve(label_obj).as_dict()
+                && let Some(prefix) = read::text(snap, label_dict, "P")
+                && contains_any_term(&prefix, terms)
+            {
+                let mut new_label = label_dict.clone();
+                new_label.remove("P");
+                *count += 1;
+                if let Some(lid) = label_ref {
+                    edit.set(lid, new_label);
+                } else {
+                    new_nums[idx + 1] = new_label.into();
+                    nums_changed = true;
+                }
+            }
+            idx += 2;
+        }
+        if nums_changed {
+            upd.set("Nums", new_nums);
+            changed = true;
+        }
+    }
+
+    if let Some(kids_entry) = dict.get("Kids")
+        && let Object::Array(kids) = snap.resolve(kids_entry)
+    {
+        let mut new_kids = kids.to_vec();
+        let mut kids_changed = false;
+        for kid in &mut new_kids {
+            if let Some(new_kid) =
+                scrub_page_labels_node(edit, snap, kid, terms, seen, count, depth + 1)
+            {
+                *kid = new_kid;
+                kids_changed = true;
+            }
+        }
+        if kids_changed {
+            upd.set("Kids", new_kids);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    if let Some(id) = node.as_reference() {
+        edit.set(id, upd);
+        None
+    } else {
+        Some(upd.into())
+    }
+}
+
+fn check_destinations_and_actions_absent(
+    file: &File,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let root = file.root();
+    if let Object::Dict(dests) = file.get(&root, "Dests") {
+        for (key, _) in dests.iter() {
+            cancel.check()?;
+            check_str("catalog /Dests key", &key.to_text())?;
+        }
+    }
+    if let Object::Dict(names) = file.get(&root, "Names") {
+        let dests_tree = file.get(&names, "Dests");
+        for (key, _) in read_name_tree(file, &dests_tree) {
+            cancel.check()?;
+            check_str("catalog /Names /Dests key", &key.to_text())?;
+        }
+    }
+    check_dict_dest_and_action_absent(file, &root, "catalog", check_str, 0)?;
+    for page_index in 0..file.page_count() {
+        cancel.check()?;
+        let Ok(page) = file.page(page_index) else {
+            continue;
+        };
+        for item in read::array(file, page.dict(), "Annots") {
+            let resolved = file.resolve(&item);
+            if let Some(adict) = resolved.as_dict() {
+                check_dict_dest_and_action_absent(
+                    file,
+                    adict,
+                    &format!("page {} annotation", page_index + 1),
+                    check_str,
+                    0,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_dict_dest_and_action_absent(
+    file: &File,
+    dict: &Dict,
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    depth: usize,
+) -> Result<(), ProtectError> {
+    if depth > 32 {
+        return Ok(());
+    }
+    if let Some(dest) = dict.get("Dest") {
+        match file.resolve(dest) {
+            Object::Name(n) => check_str(&format!("{place} /Dest"), &n.to_text())?,
+            Object::String(s) => check_str(&format!("{place} /Dest"), &s.to_text())?,
+            _ => {}
+        }
+    }
+    if dict.is_type("Action") || dict.contains_key("S") {
+        if let Some(d_val) = dict.get("D") {
+            match file.resolve(d_val) {
+                Object::Name(n) => check_str(&format!("{place} action /D"), &n.to_text())?,
+                Object::String(s) => check_str(&format!("{place} action /D"), &s.to_text())?,
+                _ => {}
+            }
+        }
+        if let Some(uri) = read::text(file, dict, "URI") {
+            check_str(&format!("{place} action /URI"), &uri)?;
+        }
+        for key in ["F", "UF"] {
+            if let Some(val) = read::text(file, dict, key) {
+                check_str(&format!("{place} action /{key}"), &val)?;
+            }
+        }
+    }
+    for key in ["A", "OpenAction", "Next", "AA"] {
+        if let Some(entry) = dict.get(key) {
+            match file.resolve(entry) {
+                Object::Dict(sub) => {
+                    check_dict_dest_and_action_absent(
+                        file,
+                        &sub,
+                        &format!("{place} /{key}"),
+                        check_str,
+                        depth + 1,
+                    )?;
+                }
+                Object::Array(items) => {
+                    for item in items.iter() {
+                        if let Object::Dict(sub) = file.resolve(item) {
+                            check_dict_dest_and_action_absent(
+                                file,
+                                &sub,
+                                &format!("{place} /{key}"),
+                                check_str,
+                                depth + 1,
+                            )?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_ocg_and_page_labels_absent(
+    file: &File,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let root = file.root();
+    if let Object::Dict(oc) = file.get(&root, "OCProperties") {
+        for item in read::array(file, &oc, "OCGs") {
+            cancel.check()?;
+            if let Some(d) = file.resolve(&item).as_dict()
+                && let Some(name) = read::text(file, d, "Name")
+            {
+                check_str("OCG layer /Name", &name)?;
+            }
+        }
+        if let Object::Dict(d_cfg) = file.get(&oc, "D") {
+            if let Some(name) = read::text(file, &d_cfg, "Name") {
+                check_str("/OCProperties /D /Name", &name)?;
+            }
+            if let Object::Array(order) = file.get(&d_cfg, "Order") {
+                check_oc_order_absent(file, &order, check_str, 0)?;
+            }
+        }
+        for cfg in read::array(file, &oc, "Configs") {
+            if let Some(cdict) = file.resolve(&cfg).as_dict() {
+                if let Some(name) = read::text(file, cdict, "Name") {
+                    check_str("/OCProperties /Configs /Name", &name)?;
+                }
+                if let Object::Array(order) = file.get(cdict, "Order") {
+                    check_oc_order_absent(file, &order, check_str, 0)?;
+                }
+            }
+        }
+    }
+    if let Some(labels) = root.get("PageLabels") {
+        let mut seen = HashSet::new();
+        check_page_labels_node_absent(file, labels, &mut seen, check_str, cancel, 0)?;
+    }
+    Ok(())
+}
+
+fn check_oc_order_absent(
+    file: &File,
+    items: &[Object],
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    depth: usize,
+) -> Result<(), ProtectError> {
+    if depth > 32 {
+        return Ok(());
+    }
+    for item in items {
+        match file.resolve(item) {
+            Object::String(s) => check_str("/OCProperties /Order label", &s.to_text())?,
+            Object::Array(nested) => check_oc_order_absent(file, &nested, check_str, depth + 1)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_page_labels_node_absent(
+    file: &File,
+    node: &Object,
+    seen: &mut HashSet<u32>,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+    depth: usize,
+) -> Result<(), ProtectError> {
+    if depth > 32 {
+        return Ok(());
+    }
+    cancel.check()?;
+    if let Some(id) = node.as_reference()
+        && !seen.insert(id.number)
+    {
+        return Ok(());
+    }
+    let resolved = file.resolve(node);
+    let Some(dict) = resolved.as_dict() else {
+        return Ok(());
+    };
+    if let Object::Array(nums) = file.get(dict, "Nums") {
+        let mut idx = 0_usize;
+        while idx + 1 < nums.len() {
+            if let Some(label_dict) = file.resolve(&nums[idx + 1]).as_dict()
+                && let Some(prefix) = read::text(file, label_dict, "P")
+            {
+                check_str("/PageLabels /P", &prefix)?;
+            }
+            idx += 2;
+        }
+    }
+    if let Object::Array(kids) = file.get(dict, "Kids") {
+        for kid in kids.iter() {
+            check_page_labels_node_absent(file, kid, seen, check_str, cancel, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Windows-1252 `0x80..=0x9F` code point table for legacy single-byte Latin-1 / CP1252 text.
+const WIN1252_EXTRA: [char; 32] = [
+    '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+    '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+];
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x80..=0x9F).contains(&b) {
+            out.push(WIN1252_EXTRA[usize::from(b - 0x80)]);
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+fn looks_like_binary_stream(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    // Check common binary container / image / font / archive magic signatures.
+    let magic_hit = bytes.starts_with(b"%PDF-")
+        || bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+        || bytes.starts_with(&[0x1F, 0x8B])
+        || bytes.starts_with(b"BZh")
+        || bytes.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0x00])
+        || bytes.starts_with(&[b'7', b'z', 0xBC, 0xAF])
+        || bytes.starts_with(b"Rar!")
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"RIFF")
+        || bytes.starts_with(b"II*\x00")
+        || bytes.starts_with(b"MM\x00*")
+        || bytes.starts_with(b"\x7FELF")
+        || bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0])
+        || bytes.starts_with(b"\x00asm")
+        || bytes.get(36..40) == Some(b"acsp");
+    if magic_hit {
+        return true;
+    }
+    // Allow UTF-16 BOM text streams (handled separately by UTF-16 decoders).
+    if bytes.starts_with(&[0xFE, 0xFF]) || bytes.starts_with(&[0xFF, 0xFE]) {
+        return false;
+    }
+    if bytes.contains(&0) {
+        // Still allow BOM-less UTF-16 ASCII streams.
+        if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
+            let pairs = bytes.as_chunks::<2>().0;
+            let sample = pairs.len().min(128);
+            let be = pairs[..sample]
+                .iter()
+                .filter(|&&[hi, lo]| hi == 0 && (lo.is_ascii_graphic() || lo.is_ascii_whitespace()))
+                .count();
+            let le = pairs[..sample]
+                .iter()
+                .filter(|&&[lo, hi]| hi == 0 && (lo.is_ascii_graphic() || lo.is_ascii_whitespace()))
+                .count();
+            if be * 10 >= sample * 7 || le * 10 >= sample * 7 {
+                return false;
+            }
+        }
+        return true;
+    }
+    // Reject streams with disallowed C0 control bytes outside TAB/LF/VT/FF/CR/ESC.
+    let bad_ctrl = bytes
+        .iter()
+        .take(4096)
+        .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B))
+        .count();
+    bad_ctrl > 0
+}
+
+fn is_known_binary_attachment(label: &str, spec: &FileSpec, bytes: &[u8]) -> bool {
+    if is_pdf_payload(label, spec, bytes) {
+        return true;
+    }
+    const BINARY_EXTS: &[&str] = &[
+        ".pdf", ".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".gz", ".tgz",
+        ".bz2", ".xz", ".zst", ".7z", ".rar", ".tar", ".png", ".jpg", ".jpeg", ".gif", ".webp",
+        ".bmp", ".tif", ".tiff", ".ico", ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".avi", ".mov",
+        ".exe", ".dll", ".so", ".dylib", ".wasm", ".bin", ".class", ".jar", ".pyc", ".ttf", ".otf",
+        ".woff", ".woff2", ".doc", ".xls", ".ppt",
+    ];
+    for candidate in [label, spec.name.as_str()] {
+        let lower = candidate.to_ascii_lowercase();
+        if BINARY_EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            return true;
+        }
+    }
+    if let Some(mime) = spec.mime_type.as_deref() {
+        let lower = mime.to_ascii_lowercase();
+        if lower.starts_with("image/")
+            || lower.starts_with("audio/")
+            || lower.starts_with("video/")
+            || lower.starts_with("font/")
+            || lower.starts_with("application/vnd.openxmlformats-")
+            || lower.starts_with("application/vnd.ms-")
+            || lower.starts_with("application/vnd.oasis.opendocument.")
+            || matches!(
+                lower.as_str(),
+                "application/pdf"
+                    | "application/zip"
+                    | "application/gzip"
+                    | "application/x-gzip"
+                    | "application/octet-stream"
+                    | "application/msword"
+            )
+        {
+            return true;
+        }
+    }
+    looks_like_binary_stream(bytes)
+}
+
 /// Decodes text attachment payloads encoded as UTF-8 (with optional BOM), UTF-16BE, UTF-16LE
-/// (with or without BOM), or plain ASCII text, returning `None` for binary or embedded PDF data.
+/// (with or without BOM), plain ASCII, or single-byte Latin-1 / Windows-1252 text, returning
+/// `None` for binary archives, images, or embedded PDF data.
 fn decode_attachment_text(
     label: &str,
     spec: &FileSpec,
     bytes: &[u8],
     has_decode_error: bool,
 ) -> Option<String> {
-    if has_decode_error || is_pdf_payload(label, spec, bytes) {
+    if has_decode_error || is_known_binary_attachment(label, spec, bytes) {
         return None;
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
@@ -3909,7 +5311,8 @@ fn decode_attachment_text(
             return Some(text);
         }
     }
-    None
+    // Printable single-byte Latin-1 / Windows-1252 text (already screened for binary headers/NULs).
+    Some(decode_windows_1252(bytes))
 }
 
 fn is_pdf_payload(label: &str, spec: &FileSpec, bytes: &[u8]) -> bool {
@@ -3959,7 +5362,7 @@ fn check_attachment_payload_absent(
         }
         return Ok(());
     }
-    // Check BOM-less UTF-16BE and UTF-16LE representations as well as lossy ASCII text.
+    // Check BOM-less UTF-16BE, UTF-16LE, and Windows-1252/Latin-1 single-byte representations.
     if data.len() >= 4 && data.len().is_multiple_of(2) {
         if let Some(text) = decode_utf16_bytes(data, true) {
             check_str(place, &text)?;
@@ -3968,8 +5371,8 @@ fn check_attachment_payload_absent(
             check_str(place, &text)?;
         }
     }
-    let lossy = String::from_utf8_lossy(data);
-    check_str(place, &lossy)?;
+    let latin1 = decode_windows_1252(data);
+    check_str(place, &latin1)?;
     Ok(())
 }
 
@@ -6725,5 +8128,451 @@ mod tests {
             "expected shared raster image warning mentioning page 2, got {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn redacts_link_target_and_named_destination_names_and_catches_leaks() {
+        let secret = "LINK_SECRET_4242";
+        let base = page_file(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+            &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+            "",
+        );
+        let mut edit = Edit::new(&base);
+        let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
+
+        // 1. Catalog `/Dests` dict with Name key containing the secret.
+        let mut dests = Dict::new();
+        dests.set(
+            secret,
+            vec![Object::Reference(page_id), Object::name("Fit")],
+        );
+        let dests_ref = edit.add(dests);
+
+        // 2. Catalog `/Names /Dests` name tree with String key containing the secret.
+        let mut names_dests = Dict::new();
+        names_dests.set(
+            "Names",
+            vec![
+                PdfString::from_text(&format!("named_{secret}")).into(),
+                vec![Object::Reference(page_id), Object::name("Fit")].into(),
+            ],
+        );
+        let names_dests_ref = edit.add(names_dests);
+        let mut names = Dict::new();
+        names.set("Dests", names_dests_ref);
+        let names_ref = edit.add(names);
+
+        edit.update_root(|root| {
+            root.set("Dests", dests_ref);
+            root.set("Names", names_ref);
+        });
+
+        // 3. Link annotations placed OUTSIDE the redaction box using `/Dest /<secret>`,
+        // `/A << /S /GoTo /D /<secret> >>`, and `/A << /S /URI /URI (https://example.com/<secret>) >>`.
+        let mut link_dest = Dict::new();
+        link_dest.set("Type", Object::name("Annot"));
+        link_dest.set("Subtype", Object::name("Link"));
+        link_dest.set(
+            "Rect",
+            vec![
+                Object::Int(120),
+                Object::Int(2),
+                Object::Int(150),
+                Object::Int(12),
+            ],
+        );
+        link_dest.set("Dest", Object::name(secret));
+        let link_dest_ref = edit.add(link_dest);
+
+        let mut goto_act = Dict::new();
+        goto_act.set("Type", Object::name("Action"));
+        goto_act.set("S", Object::name("GoTo"));
+        goto_act.set("D", Object::name(secret));
+        let mut link_goto = Dict::new();
+        link_goto.set("Type", Object::name("Annot"));
+        link_goto.set("Subtype", Object::name("Link"));
+        link_goto.set(
+            "Rect",
+            vec![
+                Object::Int(155),
+                Object::Int(2),
+                Object::Int(175),
+                Object::Int(12),
+            ],
+        );
+        link_goto.set("A", goto_act);
+        let link_goto_ref = edit.add(link_goto);
+
+        let mut uri_act = Dict::new();
+        uri_act.set("Type", Object::name("Action"));
+        uri_act.set("S", Object::name("URI"));
+        uri_act.set(
+            "URI",
+            PdfString::from_text(&format!("https://x.test/{secret}")),
+        );
+        let mut link_uri = Dict::new();
+        link_uri.set("Type", Object::name("Annot"));
+        link_uri.set("Subtype", Object::name("Link"));
+        link_uri.set(
+            "Rect",
+            vec![
+                Object::Int(180),
+                Object::Int(2),
+                Object::Int(198),
+                Object::Int(12),
+            ],
+        );
+        link_uri.set("A", uri_act);
+        let link_uri_ref = edit.add(link_uri);
+
+        edit.update_dict(page_id, |p| {
+            p.set(
+                "Annots",
+                vec![
+                    Object::Reference(link_dest_ref),
+                    Object::Reference(link_goto_ref),
+                    Object::Reference(link_uri_ref),
+                ],
+            );
+        })
+        .expect("sets annots");
+
+        let file = edit.commit();
+        let raw_before = write(&file, &WriteOptions::default()).expect("writes");
+        // Verify `verify_redacted_bytes` catches the unredacted link-target secret.
+        assert!(matches!(
+            verify_redacted_bytes(&raw_before, &[secret.to_owned()]),
+            Err(ProtectError::TextRemains(_))
+        ));
+
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            extra_terms: vec![secret.to_owned()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, _) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+        verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+            .expect("all link target & destination names must be scrubbed");
+        assert!(
+            !clean
+                .source()
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "raw bytes must not retain link target secret"
+        );
+    }
+
+    #[test]
+    fn redacts_stream_valued_form_field_v_dv_rv_and_catches_leaks() {
+        let secret = "STREAM_FIELD_SECRET_9911";
+        let base = page_file(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+            &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+            "",
+        );
+        let mut edit = Edit::new(&base);
+        let v_stream = edit.add(Stream::new(
+            Dict::new(),
+            format!("Plain stream value containing {secret} without parens").into_bytes(),
+        ));
+        let dv_stream = edit.add(Stream::new(
+            Dict::new(),
+            format!("Default stream value {secret}").into_bytes(),
+        ));
+        let mut field = Dict::new();
+        field.set("FT", Object::name("Tx"));
+        field.set("T", PdfString::from_text("Notes"));
+        field.set("V", v_stream);
+        field.set("DV", dv_stream);
+        let field_ref = edit.add(field);
+        let mut acro = Dict::new();
+        acro.set("Fields", vec![Object::Reference(field_ref)]);
+        edit.update_root(|r| r.set("AcroForm", acro));
+        let file = edit.commit();
+
+        // Even if the page content were empty, verify_redacted_bytes MUST catch stream-valued /V.
+        let mut only_field = Edit::new(&page_file("", "BT ET", ""));
+        let s_ref = only_field.add(Stream::new(
+            Dict::new(),
+            format!("Stream value {secret}").into_bytes(),
+        ));
+        let mut f = Dict::new();
+        f.set("FT", Object::name("Tx"));
+        f.set("T", PdfString::from_text("Bio"));
+        f.set("V", s_ref);
+        let f_ref = only_field.add(f);
+        let mut af = Dict::new();
+        af.set("Fields", vec![Object::Reference(f_ref)]);
+        only_field.update_root(|r| r.set("AcroForm", af));
+        let only_field_bytes =
+            write(&only_field.commit(), &WriteOptions::default()).expect("writes");
+        assert!(matches!(
+            verify_redacted_bytes(&only_field_bytes, &[secret.to_owned()]),
+            Err(ProtectError::TextRemains(_))
+        ));
+
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            extra_terms: vec![secret.to_owned()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, _) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+        verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+            .expect("stream-valued /V and /DV must be scrubbed");
+        assert!(
+            !clean
+                .source()
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "raw bytes must not retain stream-valued field secret"
+        );
+    }
+
+    #[test]
+    fn strips_jpeg_com_and_app_metadata_markers_preserving_image_bytes_and_catches_leaks() {
+        let secret = "JPEG_COMMENT_SECRET_5512";
+        // Build a synthetic JPEG with SOI, APP0 (keep), COM (strip), APP1 EXIF (strip),
+        // APP2 ICC (keep), SOS + byte-stuffed 0xFF 0x00 + RST0 + entropy bytes (keep), EOI.
+        let mut jpeg = Vec::new();
+        jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        let app0_payload = b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0";
+        jpeg.extend_from_slice(&[0xFF, 0xE0]);
+        jpeg.extend_from_slice(&((app0_payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(app0_payload);
+        let com_payload = format!("Author comment: {secret}");
+        jpeg.extend_from_slice(&[0xFF, 0xFE]); // COM
+        jpeg.extend_from_slice(&((com_payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(com_payload.as_bytes());
+        let app1_payload = format!("Exif\0\0{secret}");
+        jpeg.extend_from_slice(&[0xFF, 0xE1]); // APP1
+        jpeg.extend_from_slice(&((app1_payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(app1_payload.as_bytes());
+        let app2_payload = b"ICC_PROFILE\0\x01\x01KEEP";
+        jpeg.extend_from_slice(&[0xFF, 0xE2]); // APP2 (must survive!)
+        jpeg.extend_from_slice(&((app2_payload.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(app2_payload);
+        let sos_header = [0x01_u8, 0x01, 0x00, 0x00, 0x3F, 0x00];
+        let entropy = [0x12_u8, 0x34, 0xFF, 0x00, 0x56, 0xFF, 0xD0, 0x78, 0x9A];
+        jpeg.extend_from_slice(&[0xFF, 0xDA]);
+        jpeg.extend_from_slice(&((sos_header.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&sos_header);
+        jpeg.extend_from_slice(&entropy);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
+
+        // 1. Direct unit check of JPEG marker stripper.
+        let stripped = strip_jpeg_metadata_markers(&jpeg).expect("strips COM and APP1");
+        assert!(stripped.starts_with(&[0xFF, 0xD8]));
+        assert!(stripped.ends_with(&[0xFF, 0xD9]));
+        assert!(
+            stripped
+                .windows(app0_payload.len())
+                .any(|w| w == app0_payload)
+        );
+        assert!(
+            stripped
+                .windows(app2_payload.len())
+                .any(|w| w == app2_payload)
+        );
+        assert!(stripped.windows(entropy.len()).any(|w| w == entropy));
+        assert!(
+            !stripped
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "stripped JPEG must not contain secret"
+        );
+        // Second pass is idempotent (returns None).
+        assert!(strip_jpeg_metadata_markers(&stripped).is_none());
+
+        // 2. End-to-end PDF redaction + verify_redacted_bytes check.
+        let base = page_file(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+            &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+            "",
+        );
+        let mut edit = Edit::new(&base);
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 1);
+        img_dict.set("Height", 1);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("ColorSpace", Object::name("DeviceRGB"));
+        img_dict.set("Filter", Object::name("DCTDecode"));
+        let img_ref = edit.add(Stream::new(img_dict, jpeg.clone()));
+        let pid = edit.file().page(0).expect("p0").id().expect("pid");
+        edit.update_dict(pid, |p| {
+            let mut xobjs = Dict::new();
+            xobjs.set("Im1", img_ref);
+            let mut res = p
+                .get("Resources")
+                .and_then(Object::as_dict)
+                .cloned()
+                .unwrap_or_default();
+            res.set("XObject", xobjs);
+            p.set("Resources", res);
+        })
+        .expect("adds image");
+        let file = edit.commit();
+
+        // Unredacted JPEG COM secret alone MUST be caught by verify_redacted_bytes.
+        let mut only_jpeg = Edit::new(&page_file("", "BT ET", ""));
+        let mut idict = Dict::new();
+        idict.set("Type", Object::name("XObject"));
+        idict.set("Subtype", Object::name("Image"));
+        idict.set("Width", 1);
+        idict.set("Height", 1);
+        idict.set("BitsPerComponent", 8);
+        idict.set("ColorSpace", Object::name("DeviceRGB"));
+        idict.set("Filter", Object::name("DCTDecode"));
+        let jref = only_jpeg.add(Stream::new(idict, jpeg));
+        let pid2 = only_jpeg.file().page(0).expect("p0").id().expect("pid");
+        only_jpeg
+            .update_dict(pid2, |p| {
+                let mut xo = Dict::new();
+                xo.set("Im1", jref);
+                let mut r = Dict::new();
+                r.set("XObject", xo);
+                p.set("Resources", r);
+            })
+            .expect("sets img");
+        let only_jpeg_bytes = write(&only_jpeg.commit(), &WriteOptions::default()).expect("writes");
+        assert!(matches!(
+            verify_redacted_bytes(&only_jpeg_bytes, &[secret.to_owned()]),
+            Err(ProtectError::TextRemains(_))
+        ));
+
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            extra_terms: vec![secret.to_owned()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, _) =
+            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
+        verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+            .expect("JPEG COM/APP1 metadata must be stripped");
+    }
+
+    #[test]
+    fn scrubs_ocg_layer_names_and_page_label_prefixes_instead_of_refusing() {
+        let secret = "LAYER_LABEL_SECRET_8181";
+        let base = page_file(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+            &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+            "",
+        );
+        let mut edit = Edit::new(&base);
+
+        // OCG layer + /OCProperties /D /Name & /Order group string containing secret.
+        let mut ocg = Dict::new();
+        ocg.set("Type", Object::name("OCG"));
+        ocg.set("Name", PdfString::from_text(&format!("Layer {secret}")));
+        let ocg_ref = edit.add(ocg);
+        let mut d_cfg = Dict::new();
+        d_cfg.set("Name", PdfString::from_text(&format!("Config {secret}")));
+        d_cfg.set(
+            "Order",
+            vec![
+                PdfString::from_text(&format!("Group {secret}")).into(),
+                Object::Reference(ocg_ref),
+            ],
+        );
+        let mut oc_props = Dict::new();
+        oc_props.set("OCGs", vec![Object::Reference(ocg_ref)]);
+        oc_props.set("D", d_cfg);
+
+        // /PageLabels number tree with /P prefix containing secret.
+        let mut label_dict = Dict::new();
+        label_dict.set("S", Object::name("D"));
+        label_dict.set("P", PdfString::from_text(&format!("{secret}-")));
+        let mut page_labels = Dict::new();
+        page_labels.set("Nums", vec![Object::Int(0), label_dict.into()]);
+
+        edit.update_root(|root| {
+            root.set("OCProperties", oc_props);
+            root.set("PageLabels", page_labels);
+        });
+        let file = edit.commit();
+
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            extra_terms: vec![secret.to_owned()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, _) = redact(&file, &loader, &[area], &opts, &CancelToken::default())
+            .expect("must scrub OCG names and PageLabels instead of refusing");
+        verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+            .expect("OCG names and page label prefixes must pass post-save verification");
+    }
+
+    #[test]
+    fn scrubs_latin1_text_attachment_while_keeping_binary_zip_and_pdf_uninspected() {
+        let secret = "LATIN1_SECRET_3344";
+        let base = page_file(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+            &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+            "",
+        );
+        let mut edit = Edit::new(&base);
+
+        // 1. Latin-1 (ISO-8859-1 / Windows-1252) text attachment with non-UTF-8 byte 0xE9 ('é').
+        let mut latin1_bytes = b"Confidentiel caf\xE9 ".to_vec();
+        latin1_bytes.extend_from_slice(secret.as_bytes());
+        latin1_bytes.push(b'\n');
+        let mut txt_spec = FileSpec::new("notes_latin1.txt");
+        txt_spec.mime_type = Some("text/plain".to_owned());
+        edit.attach_file(&txt_spec, &latin1_bytes);
+
+        // 2. Binary ZIP attachment (PK\x03\x04 magic) must stay classified as binary/uninspected.
+        let zip_bytes = b"PK\x03\x04\x14\x00\x00\x00\x08\x00dummyzipdata";
+        let mut zip_spec = FileSpec::new("archive.zip");
+        zip_spec.mime_type = Some("application/zip".to_owned());
+        edit.attach_file(&zip_spec, zip_bytes);
+
+        let file = edit.commit();
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
+        let opts = RedactOptions {
+            default_overlay: None,
+            scrub_attachments: true,
+            extra_terms: vec![secret.to_owned()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, report) = redact(&file, &loader, &[area], &opts, &CancelToken::default())
+            .expect("must scrub Latin-1 text attachment cleanly");
+        assert_eq!(report.removed_attachments, 1);
+        assert!(
+            !report
+                .uninspected_attachments
+                .iter()
+                .any(|n| n == "notes_latin1.txt"),
+            "Latin-1 text attachment must be scrubbed, not left uninspected: {:?}",
+            report.uninspected_attachments
+        );
+        assert!(
+            report
+                .uninspected_attachments
+                .iter()
+                .any(|n| n == "archive.zip"),
+            "binary ZIP attachment must stay reported in uninspected_attachments: {:?}",
+            report.uninspected_attachments
+        );
+        verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+            .expect("post-save verification must pass after Latin-1 attachment scrubbing");
     }
 }

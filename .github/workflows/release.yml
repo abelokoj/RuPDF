@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-beta.2)'
+        description: 'Release tag name (e.g. v0.1.0-beta.3)'
         type: string
         required: true
-        default: 'v0.1.0-beta.2'
+        default: 'v0.1.0-beta.3'
       draft:
         description: 'Create as a private Draft Release'
         type: boolean
@@ -37,11 +37,14 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       semver: ${{ steps.meta.outputs.semver }}
       build_version: ${{ steps.meta.outputs.build_version }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      rpm_version: ${{ steps.meta.outputs.rpm_version }}
+      msi_version: ${{ steps.meta.outputs.msi_version }}
       release_date: ${{ steps.meta.outputs.release_date }}
       is_draft: ${{ steps.meta.outputs.is_draft }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
     steps:
-      - name: Compute release tag, semver, build version, release date, and visibility flags
+      - name: Compute release tag, semver, build version, package versions, release date, and visibility flags
         id: meta
         shell: bash
         run: |
@@ -68,9 +71,30 @@ jobs:
             exit 1
           fi
 
+          # T-08: Debian and RPM sort '~' strictly before empty string so 0.1.0~beta.3 < 0.1.0.
+          DEB_VERSION="$(printf '%s' "${BUILD_VERSION}" | sed 's/-/~/; s/-/./g')"
+          RPM_VERSION="${DEB_VERSION}"
+          if [[ "${BUILD_VERSION}" == *-* ]]; then
+            dpkg --compare-versions "${DEB_VERSION}" lt "${SEMVER}"
+          fi
+
+          # T-08: Numeric 4-part MSI version (paired with AllowSameVersionUpgrades="yes" in WiX).
+          if [[ "${BUILD_VERSION}" =~ -([A-Za-z]+)\.?([0-9]+)$ ]]; then
+            PRE_NUM=$((10#${BASH_REMATCH[2]}))
+            if [ "${PRE_NUM}" -gt 65535 ]; then
+              PRE_NUM=65535
+            fi
+            MSI_VERSION="${SEMVER}.${PRE_NUM}"
+          else
+            MSI_VERSION="${SEMVER}.0"
+          fi
+
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
           echo "semver=${SEMVER}" >> "${GITHUB_OUTPUT}"
           echo "build_version=${BUILD_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "deb_version=${DEB_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "rpm_version=${RPM_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "msi_version=${MSI_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "release_date=${RELEASE_DATE}" >> "${GITHUB_OUTPUT}"
           echo "is_draft=${IS_DRAFT}" >> "${GITHUB_OUTPUT}"
           echo "is_prerelease=${IS_PRERELEASE}" >> "${GITHUB_OUTPUT}"
@@ -80,6 +104,8 @@ jobs:
             echo "- Tag: \`${TAG}\`"
             echo "- Build Version: \`${BUILD_VERSION}\`"
             echo "- Semver: \`${SEMVER}\`"
+            echo "- DEB / RPM Version: \`${DEB_VERSION}\`"
+            echo "- MSI Version: \`${MSI_VERSION}\`"
             echo "- Release Date (UTC): \`${RELEASE_DATE}\`"
             echo "- Draft: \`${IS_DRAFT}\`"
             echo "- Prerelease: \`${IS_PRERELEASE}\`"
@@ -188,6 +214,7 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           SEMVER: ${{ needs.prepare.outputs.semver }}
+          MSI_VERSION: ${{ needs.prepare.outputs.msi_version }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           TARGET: ${{ matrix.target }}
@@ -257,7 +284,7 @@ jobs:
 
           wix build packaging/windows/rupdf.wxs `
             -arch $env:ARCH `
-            -d "Version=$env:SEMVER" `
+            -d "Version=$env:MSI_VERSION" `
             -d "BuildVersion=$env:BUILD_VERSION" `
             -d "ReleaseDate=$env:RELEASE_DATE" `
             -d "BinDir=$cliBinAbs" `
@@ -268,7 +295,7 @@ jobs:
 
           wix build packaging/windows/rupdf-viewer.wxs `
             -arch $env:ARCH `
-            -d "Version=$env:SEMVER" `
+            -d "Version=$env:MSI_VERSION" `
             -d "BuildVersion=$env:BUILD_VERSION" `
             -d "ReleaseDate=$env:RELEASE_DATE" `
             -d "BinDir=$viewerBinAbs" `
@@ -853,6 +880,8 @@ jobs:
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           VER: ${{ needs.prepare.outputs.semver }}
+          DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
+          RPM_VERSION: ${{ needs.prepare.outputs.rpm_version }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           TARGET: ${{ matrix.target }}
@@ -918,7 +947,7 @@ jobs:
             install -m 0644 LICENSE "${DEB_STAGE}/usr/share/doc/rupdf/copyright"
             cat << EOF > "${DEB_STAGE}/DEBIAN/control"
           Package: rupdf
-          Version: ${BUILD_VERSION}
+          Version: ${DEB_VERSION}
           Section: utils
           Priority: optional
           Architecture: ${DEB_ARCH}
@@ -933,7 +962,7 @@ jobs:
           EOF
             chmod 0755 "${DEB_STAGE}/DEBIAN"
             chmod 0644 "${DEB_STAGE}/DEBIAN/control"
-            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${BUILD_VERSION}_${DEB_ARCH}.deb"
+            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${DEB_VERSION}_${DEB_ARCH}.deb"
 
             if [ "${WITH_VIEWER}" = "true" ]; then
               VIEWER_DEB="stage/deb-viewer"
@@ -949,7 +978,7 @@ jobs:
               install -m 0644 LICENSE "${VIEWER_DEB}/usr/share/doc/rupdf-viewer/copyright"
               cat << EOF > "${VIEWER_DEB}/DEBIAN/control"
           Package: rupdf-viewer
-          Version: ${BUILD_VERSION}
+          Version: ${DEB_VERSION}
           Section: graphics
           Priority: optional
           Architecture: ${DEB_ARCH}
@@ -963,7 +992,7 @@ jobs:
           EOF
               chmod 0755 "${VIEWER_DEB}/DEBIAN"
               chmod 0644 "${VIEWER_DEB}/DEBIAN/control"
-              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${BUILD_VERSION}_${DEB_ARCH}.deb"
+              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${DEB_VERSION}_${DEB_ARCH}.deb"
             fi
           fi
 
@@ -972,7 +1001,7 @@ jobs:
             rpmbuild -bb packaging/linux/rupdf.spec \
               --target "${RPM_ARCH}" \
               --define "_topdir ${PWD}/stage/rpmbuild" \
-              --define "_version ${VER}" \
+              --define "_version ${RPM_VERSION}" \
               --define "_build_version ${BUILD_VERSION}" \
               --define "_release_date ${RELEASE_DATE}" \
               --define "_bindir ${STAGE_BIN}" \
@@ -981,6 +1010,13 @@ jobs:
               --define "_licensefile ${PWD}/LICENSE" \
               --define "_has_viewer ${HAS_VIEWER}"
             find stage/rpmbuild/RPMS -name '*.rpm' -exec cp -v {} out/ \;
+            for rpm_file in out/*.rpm; do
+              rpm_ver=$(rpm -qp --qf '%{VERSION}' "${rpm_file}")
+              if [ "${rpm_ver}" != "${RPM_VERSION}" ]; then
+                echo "ERROR: ${rpm_file} Version='${rpm_ver}', expected '${RPM_VERSION}'" >&2
+                exit 1
+              fi
+            done
           fi
 
           if [ "${WITH_C_JAVA}" = "true" ]; then
@@ -1577,10 +1613,12 @@ jobs:
           name: release-python-linux-x86_64
           path: smoke-assets/python
 
-      - name: Smoke-test Linux CLI tarball and .deb on clean Debian 12 (S-02)
+      - name: Smoke-test Linux CLI tarball and .deb on clean Debian 12 (S-02, T-08)
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+          DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
         run: |
@@ -1588,6 +1626,8 @@ jobs:
           docker run --rm \
             -v "${PWD}/smoke-assets/linux:/assets:ro" \
             -e "TAG=${TAG}" \
+            -e "SEMVER=${SEMVER}" \
+            -e "DEB_VERSION=${DEB_VERSION}" \
             -e "BUILD_VERSION=${BUILD_VERSION}" \
             -e "RELEASE_DATE=${RELEASE_DATE}" \
             debian:12-slim bash -euo pipefail -c '
@@ -1618,10 +1658,15 @@ jobs:
               /tmp/cli-tar/rupdf-raster -o /tmp/work/page.png /tmp/work/sample.pdf
               test -s /tmp/work/page.png
 
-              dpkg -i "/assets/rupdf_${BUILD_VERSION}_amd64.deb"
+              dpkg -i "/assets/rupdf_${DEB_VERSION}_amd64.deb"
+              INSTALLED_VER=$(dpkg-query -W -f="${Version}" rupdf)
+              test "${INSTALLED_VER}" = "${DEB_VERSION}"
+              if [[ "${BUILD_VERSION}" == *-* ]]; then
+                dpkg --compare-versions "${INSTALLED_VER}" lt "${SEMVER}"
+              fi
               /usr/bin/rupdf --version | grep -Fq "${BUILD_VERSION}"
               /usr/bin/rupdf-raster --version
-              echo "Debian 12 CLI tarball + .deb smoke OK"
+              echo "Debian 12 CLI tarball + .deb smoke OK (${INSTALLED_VER})"
             '
 
       - name: Smoke-test @rupdf/wasm tarball in clean Node 22 consumer (S-03)
@@ -1724,7 +1769,13 @@ jobs:
           }
           JAVAEOF
               javac -cp "${JAR}" /tmp/java-smoke/Smoke.java
-              java -ea -cp "${JAR}:/tmp/java-smoke" Smoke
+              rm -rf /tmp/java-smoke/tmpdir
+              mkdir -p /tmp/java-smoke/tmpdir
+              java -ea -Djava.io.tmpdir=/tmp/java-smoke/tmpdir -cp "${JAR}:/tmp/java-smoke" Smoke
+              java -ea -Djava.io.tmpdir=/tmp/java-smoke/tmpdir -cp "${JAR}:/tmp/java-smoke" Smoke
+              CACHED_COUNT=$(find /tmp/java-smoke/tmpdir/rupdf-native -type f -name "librupdf_java.so" | wc -l)
+              echo "Cached native library files after 2 JVM runs: ${CACHED_COUNT}"
+              test "${CACHED_COUNT}" -eq 1
             '
 
       - name: Smoke-test pyrupdf wheel and clean sdist on clean Debian 12 Python (S-08, S-13, S-16)
@@ -1826,6 +1877,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
+          DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
@@ -1867,8 +1919,8 @@ jobs:
             - Dedicated GUI Viewer: \`RuPDF-Viewer-${TAG}-macos-<arch>.dmg\`
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-macos-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-macos-<arch>.tar.gz\`
           - **Linux** (built on Ubuntu 22.04 / glibc 2.35+ for Debian 12/13, Ubuntu 22.04+, RHEL 9/10; plus static musl x86_64 & aarch64, 32-bit i686, 32-bit ARMv7):
-            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_${BUILD_VERSION}_<arch>.deb\`, and \`rupdf-*.rpm\`
-            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_${BUILD_VERSION}_<arch>.deb\`, and \`rupdf-viewer-*.rpm\` (includes Folded-Forge SVG desktop icon)
+            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_${DEB_VERSION}_<arch>.deb\`, and \`rupdf-*.rpm\`
+            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_${DEB_VERSION}_<arch>.deb\`, and \`rupdf-viewer-*.rpm\` (includes Folded-Forge SVG desktop icon)
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-linux-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-linux-<arch>.tar.gz\`
 
           ## Mobile SDKs

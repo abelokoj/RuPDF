@@ -1,0 +1,49 @@
+name: Feature Request
+description: Suggest a new capability, format improvement, or API enhancement for RuPDF
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Suggest a feature or improvement for RuPDF. Check the [documentation](https://abelokoj.github.io/RuPDF/) first to confirm whether the feature already exists.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Area
+      options:
+        - CLI (rupdf / rupdf-raster)
+        - Desktop Viewer (rupdf-viewer)
+        - MCP Server (rupdf-mcp)
+        - Core Engine / Rendering / Standards
+        - Rust crate (rupdf)
+        - Python (pyrupdf)
+        - WebAssembly / TypeScript (@rupdf/wasm)
+        - Java / Android (org.rupdf)
+        - C / C++ / C# (rupdf_c / RuPDF)
+        - Apple Swift (RuPDF.xcframework)
+        - Packaging / Distribution
+        - Documentation
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What task or workflow is currently missing, slow, or inconvenient?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the CLI flag, API signature, or behavior you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Workarounds (Optional)
+      description: List any workarounds you currently use or alternative designs you considered.
+    validations:
+      required: false

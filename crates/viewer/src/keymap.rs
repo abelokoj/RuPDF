@@ -268,146 +268,148 @@ impl Default for Keymap {
     }
 }
 
+/// Canonical list of default viewer keyboard shortcuts backing [`Keymap::standard_defaults`].
+const STANDARD_DEFAULT_ENTRIES: &[(KeyChord, Action)] = &[
+    // 2.1 General, File & Dialog Controls
+    (KeyChord::bare(KeyCode::F1), Action::ToggleHelp),
+    (KeyChord::char('i'), Action::ToggleInfo),
+    (KeyChord::char('q'), Action::Quit),
+    (KeyChord::char('r'), Action::Reload),
+    (KeyChord::char('S'), Action::Save),
+    (KeyChord::ctrl(KeyCode::Char('s')), Action::Save),
+    (KeyChord::ctrl_shift(KeyCode::Char('s')), Action::SaveAs),
+    (KeyChord::bare(KeyCode::Escape), Action::Cancel),
+    // 2.2 Navigation, Scrolling, History & Bookmarks
+    (KeyChord::bare(KeyCode::Space), Action::ScrollPageDown),
+    (KeyChord::bare(KeyCode::PageDown), Action::ScrollPageDown),
+    (KeyChord::char('b'), Action::ScrollPageUp),
+    (KeyChord::bare(KeyCode::Backspace), Action::ScrollPageUp),
+    (KeyChord::bare(KeyCode::PageUp), Action::ScrollPageUp),
+    (KeyChord::char('j'), Action::PanDown),
+    (KeyChord::bare(KeyCode::Down), Action::PanDown),
+    (KeyChord::char('k'), Action::PanUp),
+    (KeyChord::bare(KeyCode::Up), Action::PanUp),
+    (KeyChord::char('h'), Action::PanLeft),
+    (KeyChord::bare(KeyCode::Left), Action::PanLeft),
+    (KeyChord::char('l'), Action::PanRight),
+    (KeyChord::bare(KeyCode::Right), Action::PanRight),
+    (KeyChord::char('.'), Action::NextPage),
+    (KeyChord::char(','), Action::PrevPage),
+    (KeyChord::char('g'), Action::GotoFirstOrPrefix),
+    (KeyChord::bare(KeyCode::Home), Action::GotoFirstOrPrefix),
+    (KeyChord::char('G'), Action::GotoLast),
+    (KeyChord::bare(KeyCode::End), Action::GotoLast),
+    (KeyChord::char('m'), Action::PushHistoryOrSetBookmark),
+    (KeyChord::char('t'), Action::HistoryBackOrJumpBookmark),
+    (KeyChord::char('T'), Action::HistoryForward),
+    // 2.3 Zoom, Fit, Rotation & Presentation Mode
+    (KeyChord::char('+'), Action::ZoomIn),
+    (KeyChord::char('='), Action::ZoomIn),
+    (KeyChord::char('-'), Action::ZoomOut),
+    (KeyChord::char('*'), Action::ZoomToPrefixOrReset),
+    (KeyChord::char('z'), Action::ZoomToPrefixOrReset),
+    (KeyChord::char('w'), Action::ShrinkwrapWindow),
+    (KeyChord::char('W'), Action::FitWidth),
+    (KeyChord::char('H'), Action::FitHeight),
+    (KeyChord::char('Z'), Action::FitPage),
+    (KeyChord::char('['), Action::RotateCcw),
+    (KeyChord::char(']'), Action::RotateCw),
+    (KeyChord::char('f'), Action::ToggleFullscreen),
+    (KeyChord::bare(KeyCode::F11), Action::ToggleFullscreen),
+    (KeyChord::char('p'), Action::TogglePresentation),
+    (KeyChord::char('v'), Action::CycleViewMode),
+    // 2.4 Search
+    (KeyChord::char('/'), Action::SearchForward),
+    (KeyChord::char('?'), Action::SearchBackward),
+    (KeyChord::char('n'), Action::SearchNext),
+    (KeyChord::char('N'), Action::SearchPrev),
+    (KeyChord::ctrl(KeyCode::Char('f')), Action::FocusSearch),
+    // 2.5 Color, Rendering & E-Book Toggles
+    (KeyChord::char('I'), Action::ToggleInvert),
+    (KeyChord::char('Y'), Action::ToggleDarkMode),
+    (KeyChord::char('C'), Action::ToggleTint),
+    (KeyChord::char('E'), Action::ToggleIcc),
+    (KeyChord::char('e'), Action::ToggleOverprint),
+    (KeyChord::char('A'), Action::CycleAntiAliasing),
+    (KeyChord::char('L'), Action::ToggleLinkHighlight),
+    (KeyChord::char('F'), Action::ToggleFormHighlight),
+    (KeyChord::char('<'), Action::DecreaseFontSize),
+    (KeyChord::char('>'), Action::IncreaseFontSize),
+    (KeyChord::ctrl(KeyCode::Char('r')), Action::TogglePdfReflow),
+    // 2.6 Panels, Editing & Developer Controls
+    (KeyChord::char('o'), Action::ToggleOutline),
+    (KeyChord::char('a'), Action::ToggleAnnotations),
+    (KeyChord::char('R'), Action::ToggleRedaction),
+    (KeyChord::char('y'), Action::ToggleLayers),
+    (KeyChord::char('u'), Action::Undo),
+    (KeyChord::ctrl(KeyCode::Char('z')), Action::Undo),
+    (KeyChord::char('U'), Action::Redo),
+    (KeyChord::ctrl(KeyCode::Char('y')), Action::Redo),
+    (KeyChord::char('`'), Action::ToggleJsConsole),
+    (KeyChord::bare(KeyCode::F12), Action::ToggleJsConsole),
+    (KeyChord::ctrl(KeyCode::Char('c')), Action::CopySelection),
+    // Superset panels, multi-tab & form navigation
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('t')),
+        Action::ToggleThumbnails,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('f')),
+        Action::ToggleForms,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('g')),
+        Action::ToggleSignatures,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('h')),
+        Action::ToggleHistory,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('c')),
+        Action::ToggleColorPanel,
+    ),
+    (KeyChord::ctrl(KeyCode::Char('t')), Action::OpenFileDialog),
+    (KeyChord::ctrl(KeyCode::Char('o')), Action::OpenFileDialog),
+    (KeyChord::ctrl(KeyCode::Char('w')), Action::CloseTab),
+    (KeyChord::ctrl(KeyCode::Tab), Action::NextTab),
+    (KeyChord::ctrl_shift(KeyCode::Tab), Action::PrevTab),
+    (KeyChord::bare(KeyCode::Tab), Action::FocusNextWidget),
+    (KeyChord::shift(KeyCode::Tab), Action::FocusPrevWidget),
+    // Phase 21 viewing, printing, canvas tools, and accessibility panels
+    (KeyChord::ctrl(KeyCode::Char('p')), Action::Print),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('n')),
+        Action::ToggleNightLight,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('m')),
+        Action::ToggleMarginAutoCrop,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('a')),
+        Action::ToggleAltText,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('e')),
+        Action::ToggleMediaPanel,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('r')),
+        Action::ReadAloudToggle,
+    ),
+    (
+        KeyChord::ctrl_shift(KeyCode::Char('k')),
+        Action::CycleCanvasTool,
+    ),
+];
+
 impl Keymap {
     /// Builds the complete default keymap covering all standard viewer shortcuts.
     #[must_use]
     pub fn standard_defaults() -> Self {
         let mut map = BTreeMap::new();
-        let entries: &[(KeyChord, Action)] = &[
-            // 2.1 General, File & Dialog Controls
-            (KeyChord::bare(KeyCode::F1), Action::ToggleHelp),
-            (KeyChord::char('i'), Action::ToggleInfo),
-            (KeyChord::char('q'), Action::Quit),
-            (KeyChord::char('r'), Action::Reload),
-            (KeyChord::char('S'), Action::Save),
-            (KeyChord::ctrl(KeyCode::Char('s')), Action::Save),
-            (KeyChord::ctrl_shift(KeyCode::Char('s')), Action::SaveAs),
-            (KeyChord::bare(KeyCode::Escape), Action::Cancel),
-            // 2.2 Navigation, Scrolling, History & Bookmarks
-            (KeyChord::bare(KeyCode::Space), Action::ScrollPageDown),
-            (KeyChord::bare(KeyCode::PageDown), Action::ScrollPageDown),
-            (KeyChord::char('b'), Action::ScrollPageUp),
-            (KeyChord::bare(KeyCode::Backspace), Action::ScrollPageUp),
-            (KeyChord::bare(KeyCode::PageUp), Action::ScrollPageUp),
-            (KeyChord::char('j'), Action::PanDown),
-            (KeyChord::bare(KeyCode::Down), Action::PanDown),
-            (KeyChord::char('k'), Action::PanUp),
-            (KeyChord::bare(KeyCode::Up), Action::PanUp),
-            (KeyChord::char('h'), Action::PanLeft),
-            (KeyChord::bare(KeyCode::Left), Action::PanLeft),
-            (KeyChord::char('l'), Action::PanRight),
-            (KeyChord::bare(KeyCode::Right), Action::PanRight),
-            (KeyChord::char('.'), Action::NextPage),
-            (KeyChord::char(','), Action::PrevPage),
-            (KeyChord::char('g'), Action::GotoFirstOrPrefix),
-            (KeyChord::bare(KeyCode::Home), Action::GotoFirstOrPrefix),
-            (KeyChord::char('G'), Action::GotoLast),
-            (KeyChord::bare(KeyCode::End), Action::GotoLast),
-            (KeyChord::char('m'), Action::PushHistoryOrSetBookmark),
-            (KeyChord::char('t'), Action::HistoryBackOrJumpBookmark),
-            (KeyChord::char('T'), Action::HistoryForward),
-            // 2.3 Zoom, Fit, Rotation & Presentation Mode
-            (KeyChord::char('+'), Action::ZoomIn),
-            (KeyChord::char('='), Action::ZoomIn),
-            (KeyChord::char('-'), Action::ZoomOut),
-            (KeyChord::char('*'), Action::ZoomToPrefixOrReset),
-            (KeyChord::char('z'), Action::ZoomToPrefixOrReset),
-            (KeyChord::char('w'), Action::ShrinkwrapWindow),
-            (KeyChord::char('W'), Action::FitWidth),
-            (KeyChord::char('H'), Action::FitHeight),
-            (KeyChord::char('Z'), Action::FitPage),
-            (KeyChord::char('['), Action::RotateCcw),
-            (KeyChord::char(']'), Action::RotateCw),
-            (KeyChord::char('f'), Action::ToggleFullscreen),
-            (KeyChord::bare(KeyCode::F11), Action::ToggleFullscreen),
-            (KeyChord::char('p'), Action::TogglePresentation),
-            (KeyChord::char('v'), Action::CycleViewMode),
-            // 2.4 Search
-            (KeyChord::char('/'), Action::SearchForward),
-            (KeyChord::char('?'), Action::SearchBackward),
-            (KeyChord::char('n'), Action::SearchNext),
-            (KeyChord::char('N'), Action::SearchPrev),
-            (KeyChord::ctrl(KeyCode::Char('f')), Action::FocusSearch),
-            // 2.5 Color, Rendering & E-Book Toggles
-            (KeyChord::char('I'), Action::ToggleInvert),
-            (KeyChord::char('Y'), Action::ToggleDarkMode),
-            (KeyChord::char('C'), Action::ToggleTint),
-            (KeyChord::char('E'), Action::ToggleIcc),
-            (KeyChord::char('e'), Action::ToggleOverprint),
-            (KeyChord::char('A'), Action::CycleAntiAliasing),
-            (KeyChord::char('L'), Action::ToggleLinkHighlight),
-            (KeyChord::char('F'), Action::ToggleFormHighlight),
-            (KeyChord::char('<'), Action::DecreaseFontSize),
-            (KeyChord::char('>'), Action::IncreaseFontSize),
-            (KeyChord::ctrl(KeyCode::Char('r')), Action::TogglePdfReflow),
-            // 2.6 Panels, Editing & Developer Controls
-            (KeyChord::char('o'), Action::ToggleOutline),
-            (KeyChord::char('a'), Action::ToggleAnnotations),
-            (KeyChord::char('R'), Action::ToggleRedaction),
-            (KeyChord::char('y'), Action::ToggleLayers),
-            (KeyChord::char('u'), Action::Undo),
-            (KeyChord::ctrl(KeyCode::Char('z')), Action::Undo),
-            (KeyChord::char('U'), Action::Redo),
-            (KeyChord::ctrl(KeyCode::Char('y')), Action::Redo),
-            (KeyChord::char('`'), Action::ToggleJsConsole),
-            (KeyChord::bare(KeyCode::F12), Action::ToggleJsConsole),
-            (KeyChord::ctrl(KeyCode::Char('c')), Action::CopySelection),
-            // Superset panels, multi-tab & form navigation
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('t')),
-                Action::ToggleThumbnails,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('f')),
-                Action::ToggleForms,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('g')),
-                Action::ToggleSignatures,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('h')),
-                Action::ToggleHistory,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('c')),
-                Action::ToggleColorPanel,
-            ),
-            (KeyChord::ctrl(KeyCode::Char('t')), Action::OpenFileDialog),
-            (KeyChord::ctrl(KeyCode::Char('o')), Action::OpenFileDialog),
-            (KeyChord::ctrl(KeyCode::Char('w')), Action::CloseTab),
-            (KeyChord::ctrl(KeyCode::Tab), Action::NextTab),
-            (KeyChord::ctrl_shift(KeyCode::Tab), Action::PrevTab),
-            (KeyChord::bare(KeyCode::Tab), Action::FocusNextWidget),
-            (KeyChord::shift(KeyCode::Tab), Action::FocusPrevWidget),
-            // Phase 21 viewing, printing, canvas tools, and accessibility panels
-            (KeyChord::ctrl(KeyCode::Char('p')), Action::Print),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('n')),
-                Action::ToggleNightLight,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('m')),
-                Action::ToggleMarginAutoCrop,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('a')),
-                Action::ToggleAltText,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('e')),
-                Action::ToggleMediaPanel,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('r')),
-                Action::ReadAloudToggle,
-            ),
-            (
-                KeyChord::ctrl_shift(KeyCode::Char('k')),
-                Action::CycleCanvasTool,
-            ),
-        ];
-        for &(chord, action) in entries {
+        for &(chord, action) in STANDARD_DEFAULT_ENTRIES {
             map.insert(chord.canonical(), action);
         }
         Self { bindings: map }
@@ -759,5 +761,50 @@ mod tests {
         assert_eq!(conflicts[0].incoming, Action::Quit);
         assert_eq!(merged.lookup(KeyChord::char('q')), Some(Action::Quit));
         assert!(!merged.help_entries().is_empty());
+    }
+
+    #[test]
+    fn standard_defaults_have_no_duplicate_key_chords() {
+        let mut seen: BTreeMap<KeyChord, Action> = BTreeMap::new();
+        for &(chord, action) in STANDARD_DEFAULT_ENTRIES {
+            let canonical = chord.canonical();
+            if let Some(prev) = seen.insert(canonical, action) {
+                panic!(
+                    "duplicate default key chord `{canonical}` bound to both {prev:?} and {action:?}"
+                );
+            }
+        }
+        let map = Keymap::standard_defaults();
+        assert_eq!(seen.len(), STANDARD_DEFAULT_ENTRIES.len());
+        assert_eq!(
+            map.lookup(KeyChord::char('f')),
+            Some(Action::ToggleFullscreen)
+        );
+        assert_eq!(
+            map.lookup(KeyChord::char('F')),
+            Some(Action::ToggleFormHighlight)
+        );
+        assert_eq!(
+            map.lookup(KeyChord::ctrl(KeyCode::Char('f'))),
+            Some(Action::FocusSearch)
+        );
+        assert_eq!(
+            map.lookup(KeyChord::ctrl_shift(KeyCode::Char('f'))),
+            Some(Action::ToggleForms)
+        );
+        assert_eq!(map.lookup(KeyChord::char('H')), Some(Action::FitHeight));
+        assert_eq!(map.lookup(KeyChord::char('h')), Some(Action::PanLeft));
+        assert_eq!(
+            map.lookup(KeyChord::ctrl_shift(KeyCode::Char('h'))),
+            Some(Action::ToggleHistory)
+        );
+        assert_eq!(
+            map.lookup(KeyChord::char('L')),
+            Some(Action::ToggleLinkHighlight)
+        );
+        assert_eq!(
+            map.lookup(KeyChord::char('a')),
+            Some(Action::ToggleAnnotations)
+        );
     }
 }

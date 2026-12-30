@@ -68,15 +68,102 @@ impl Cell {
     }
 }
 
+/// Sparse cell accumulation storage with reusable row-bucket scratch buffers.
+#[derive(Debug)]
+struct SparseStorage {
+    cells: Vec<Cell>,
+    scratch: Vec<Cell>,
+    row_counts: Vec<usize>,
+    row_offsets: Vec<usize>,
+    merge_at: usize,
+    max_cells: usize,
+    overflowed: bool,
+}
+
+impl SparseStorage {
+    /// Buckets sparse cells over their active `min_row..=max_row` band, sorts each row by `x`,
+    /// and merges equal pixels while reusing scratch allocations across repeated merges.
+    fn merge(&mut self, window_rows: usize) {
+        if self.cells.len() >= BUCKET_SORT_MIN_CELLS && (1..=MAX_BUCKET_ROWS).contains(&window_rows)
+        {
+            let mut min_row = usize::MAX;
+            let mut max_row = 0_usize;
+            for cell in &self.cells {
+                let row = cell.row() as usize;
+                min_row = min_row.min(row);
+                max_row = max_row.max(row);
+            }
+            if min_row <= max_row && max_row < window_rows {
+                let span = max_row - min_row + 1;
+                self.row_counts.clear();
+                self.row_counts.resize(span, 0);
+                for cell in &self.cells {
+                    self.row_counts[cell.row() as usize - min_row] += 1;
+                }
+                self.row_offsets.clear();
+                self.row_offsets.reserve(span + 1);
+                let mut sum = 0_usize;
+                for count in &mut self.row_counts {
+                    let c = *count;
+                    *count = sum;
+                    self.row_offsets.push(sum);
+                    sum += c;
+                }
+                self.row_offsets.push(sum);
+                let zero = Cell {
+                    key: 0,
+                    x: 0,
+                    cover: 0,
+                    area: 0,
+                };
+                self.scratch.resize(self.cells.len(), zero);
+                for &cell in &self.cells {
+                    let bucket = cell.row() as usize - min_row;
+                    let dst = self.row_counts[bucket];
+                    self.scratch[dst] = cell;
+                    self.row_counts[bucket] = dst + 1;
+                }
+                self.cells.clear();
+                for window in self.row_offsets.windows(2) {
+                    let [start, end] = *window else {
+                        continue;
+                    };
+                    if start == end {
+                        continue;
+                    }
+                    let slice = &mut self.scratch[start..end];
+                    if slice.len() == 2 {
+                        if slice[0].x > slice[1].x {
+                            slice.swap(0, 1);
+                        }
+                    } else if slice.len() > 2 {
+                        slice.sort_unstable_by_key(|cell| cell.x);
+                    }
+                    let mut current = slice[0];
+                    for &next in &slice[1..] {
+                        if !current.merge(&next) {
+                            self.cells.push(current);
+                            current = next;
+                        }
+                    }
+                    self.cells.push(current);
+                }
+                self.merge_at = self.cells.len().saturating_mul(2).max(MERGE_AT);
+                self.overflowed = self.cells.len() > self.max_cells;
+                return;
+            }
+        }
+        self.cells.sort_unstable_by_key(Cell::sort_key);
+        self.cells.dedup_by(|next, kept| kept.merge(next));
+        self.merge_at = self.cells.len().saturating_mul(2).max(MERGE_AT);
+        self.overflowed = self.cells.len() > self.max_cells;
+    }
+}
+
 /// Backing cell accumulation storage for a [`Rasterizer`].
 #[derive(Debug)]
 enum Storage {
-    Sparse {
-        cells: Vec<Cell>,
-        merge_at: usize,
-        max_cells: usize,
-        overflowed: bool,
-    },
+    Sparse(SparseStorage),
     Dense {
         /// Row-major `(cover, area)` accumulator with stride `w + 1`.
         ///
@@ -115,12 +202,15 @@ impl Rasterizer {
             window,
             mode,
             tolerance,
-            storage: Storage::Sparse {
+            storage: Storage::Sparse(SparseStorage {
                 cells,
+                scratch: Vec::new(),
+                row_counts: Vec::new(),
+                row_offsets: Vec::new(),
                 merge_at: MERGE_AT,
                 max_cells: (limit / size_of::<Cell>()).max(MERGE_AT),
                 overflowed: false,
-            },
+            }),
         }
     }
 
@@ -153,14 +243,27 @@ impl Rasterizer {
         }
     }
 
-    fn is_overflowed(&self) -> bool {
+    pub(crate) fn is_overflowed(&self) -> bool {
         matches!(
             self.storage,
-            Storage::Sparse {
+            Storage::Sparse(SparseStorage {
                 overflowed: true,
                 ..
-            }
+            })
         )
+    }
+
+    /// Reserves sparse cell capacity upfront for large multi-segment paths to avoid repeated
+    /// incremental reallocations.
+    pub(crate) fn reserve_segments(&mut self, segments: usize) {
+        if let Storage::Sparse(sparse) = &mut self.storage
+            && segments >= BUCKET_SORT_MIN_CELLS
+        {
+            let target = segments.saturating_mul(2).min(sparse.merge_at);
+            if target > sparse.cells.capacity() {
+                sparse.cells.reserve(target - sparse.cells.len());
+            }
+        }
     }
 
     /// Adds every subpath of `path`, closing open ones.
@@ -199,6 +302,7 @@ impl Rasterizer {
                 }
             }
         }
+        self.reserve_segments(path.segments().len());
         let mut start = Vec2::default();
         let mut current: Option<Vec2> = None;
         for segment in path.segments() {
@@ -295,14 +399,14 @@ impl Rasterizer {
         {
             return;
         }
-        // Very-short-segment single-pixel fast path: avoids slope division and scanline stepping
-        // when the entire edge lies within one pixel cell inside the window.
+        // Fast short-segment paths (sub-2px edges covering 1x1, 1x2, or 2x1 pixel cells):
+        // avoids scanline stepping and `piece()` dispatch while matching it bit-for-bit.
         if self.mode != AntiAliasing::CenterOfPixel && top.y >= first && bottom.y <= end {
             let row = floor_i32(top.y);
             let row_f = f64::from(row);
+            let (low, high) = (top.x.min(bottom.x), top.x.max(bottom.x));
+            let wx0 = f64::from(self.window.x0);
             if bottom.y <= row_f + 1.0 {
-                let (low, high) = (top.x.min(bottom.x), top.x.max(bottom.x));
-                let wx0 = f64::from(self.window.x0);
                 if high <= wx0 {
                     let cover = sign * (steps(bottom.y - row_f) - steps(top.y - row_f));
                     self.add(row, self.window.x0 - 1, cover, 0, false);
@@ -318,6 +422,60 @@ impl Rasterizer {
                         self.add(row, col, cover, cover * (2 * UNIT - from - to), touches);
                         return;
                     }
+                    // 1-row, 2-column crossing (`high > col_f + 1.0 && high <= col_f + 2.0`).
+                    if high <= col_f + 2.0 {
+                        let mid_x = col_f + 1.0;
+                        let (lx, ly, rx, ry, s) = if top.x <= bottom.x {
+                            (top.x, top.y - row_f, bottom.x, bottom.y - row_f, sign)
+                        } else {
+                            (bottom.x, bottom.y - row_f, top.x, top.y - row_f, -sign)
+                        };
+                        let y_left = steps(ly);
+                        let y_right = steps(ry);
+                        let y_mid = steps(ly + (mid_x - lx) * ((ry - ly) / (rx - lx)));
+                        let from = steps(lx - col_f);
+                        let cover_left = s * (y_mid - y_left);
+                        self.add(row, col, cover_left, cover_left * (UNIT - from), true);
+                        if col + 1 < self.window.x1 {
+                            let to = steps(rx - mid_x);
+                            let cover_right = s * (y_right - y_mid);
+                            self.add(
+                                row,
+                                col + 1,
+                                cover_right,
+                                cover_right * (2 * UNIT - to),
+                                to > 0,
+                            );
+                        }
+                        return;
+                    }
+                }
+            } else if bottom.y <= row_f + 2.0 && low >= wx0 {
+                let col = floor_i32(low);
+                let col_f = f64::from(col);
+                // 2-row, 1-column crossing (`row_f + 1.0 < bottom.y <= row_f + 2.0`).
+                if high <= col_f + 1.0 {
+                    let mid_y = row_f + 1.0;
+                    let mid_x = if top.x == bottom.x {
+                        top.x
+                    } else {
+                        (top.x + (mid_y - top.y) * ((bottom.x - top.x) / (bottom.y - top.y)))
+                            .clamp(low, high)
+                    };
+                    let f1 = steps(top.x - col_f);
+                    let t1 = steps(mid_x - col_f);
+                    let c1 = sign * (UNIT - steps(top.y - row_f));
+                    self.add(row, col, c1, c1 * (2 * UNIT - f1 - t1), f1 > 0 || t1 > 0);
+                    let t2 = steps(bottom.x - col_f);
+                    let c2 = sign * steps(bottom.y - mid_y);
+                    self.add(
+                        row + 1,
+                        col,
+                        c2,
+                        c2 * (2 * UNIT - t1 - t2),
+                        t1 > 0 || t2 > 0,
+                    );
+                    return;
                 }
             }
         }
@@ -471,14 +629,9 @@ impl Rasterizer {
                     slot.1 += i64::from(area);
                 }
             }
-            Storage::Sparse {
-                cells,
-                merge_at,
-                max_cells,
-                overflowed,
-            } => {
+            Storage::Sparse(sparse) => {
                 let touches = touches && self.mode == AntiAliasing::AnyPartOfPixel;
-                if (cover == 0 && !touches) || *overflowed {
+                if (cover == 0 && !touches) || sparse.overflowed {
                     return;
                 }
                 let key = (row.abs_diff(self.window.y0) << 1) | u32::from(touches);
@@ -488,13 +641,17 @@ impl Rasterizer {
                     cover,
                     area,
                 };
-                if cells.last_mut().is_some_and(|last| last.merge(&cell)) {
+                if sparse
+                    .cells
+                    .last_mut()
+                    .is_some_and(|last| last.merge(&cell))
+                {
                     return;
                 }
-                cells.push(cell);
-                if cells.len() >= *merge_at {
+                sparse.cells.push(cell);
+                if sparse.cells.len() >= sparse.merge_at {
                     let rows = self.window.height() as usize;
-                    merge_sparse(cells, rows, merge_at, *max_cells, overflowed);
+                    sparse.merge(rows);
                 }
             }
         }
@@ -507,20 +664,18 @@ impl Rasterizer {
 
     /// Returns the coverage and the underlying `cells` buffer for reuse.
     pub(crate) fn finish_reuse(self, rule: FillRule) -> (Result<Coverage, DeviceError>, Vec<Cell>) {
-        let Storage::Sparse {
-            mut cells,
-            mut merge_at,
-            max_cells,
-            mut overflowed,
-        } = self.storage
-        else {
+        let Storage::Sparse(mut sparse) = self.storage else {
             return (Ok(Coverage::default()), Vec::new());
         };
         let rows = self.window.height() as usize;
-        merge_sparse(&mut cells, rows, &mut merge_at, max_cells, &mut overflowed);
-        if overflowed {
-            return (Err(DeviceError::LimitExceeded("path complexity")), cells);
+        sparse.merge(rows);
+        if sparse.overflowed {
+            return (
+                Err(DeviceError::LimitExceeded("path complexity")),
+                sparse.cells,
+            );
         }
+        let cells = sparse.cells;
         let Some(first) = cells.first().map(Cell::row) else {
             return (Ok(Coverage::default()), cells);
         };
@@ -656,86 +811,6 @@ impl Rasterizer {
         };
         (area, alpha, cells)
     }
-}
-
-/// Buckets sparse cells by scanline row, sorts each row by `x`, and merges equal pixels.
-fn merge_sparse(
-    cells: &mut Vec<Cell>,
-    window_rows: usize,
-    merge_at: &mut usize,
-    max_cells: usize,
-    overflowed: &mut bool,
-) {
-    if cells.len() >= BUCKET_SORT_MIN_CELLS && (1..=MAX_BUCKET_ROWS).contains(&window_rows) {
-        let mut counts = vec![0_usize; window_rows];
-        let mut in_range = true;
-        for cell in cells.iter() {
-            let row = cell.row() as usize;
-            if let Some(count) = counts.get_mut(row) {
-                *count += 1;
-            } else {
-                in_range = false;
-                break;
-            }
-        }
-        if in_range {
-            let mut offsets = Vec::with_capacity(window_rows + 1);
-            let mut sum = 0_usize;
-            for count in &counts {
-                offsets.push(sum);
-                sum += *count;
-            }
-            offsets.push(sum);
-            let mut cursors = offsets[..window_rows].to_vec();
-            let mut bucketed = vec![
-                Cell {
-                    key: 0,
-                    x: 0,
-                    cover: 0,
-                    area: 0,
-                };
-                cells.len()
-            ];
-            for &cell in cells.iter() {
-                let row = cell.row() as usize;
-                let dst = cursors[row];
-                bucketed[dst] = cell;
-                cursors[row] = dst + 1;
-            }
-            cells.clear();
-            for window in offsets.windows(2) {
-                let [start, end] = *window else {
-                    continue;
-                };
-                if start == end {
-                    continue;
-                }
-                let slice = &mut bucketed[start..end];
-                if slice.len() == 2 {
-                    if slice[0].x > slice[1].x {
-                        slice.swap(0, 1);
-                    }
-                } else if slice.len() > 2 {
-                    slice.sort_unstable_by_key(|cell| cell.x);
-                }
-                let mut current = slice[0];
-                for &next in &slice[1..] {
-                    if !current.merge(&next) {
-                        cells.push(current);
-                        current = next;
-                    }
-                }
-                cells.push(current);
-            }
-            *merge_at = cells.len().saturating_mul(2).max(MERGE_AT);
-            *overflowed = cells.len() > max_cells;
-            return;
-        }
-    }
-    cells.sort_unstable_by_key(Cell::sort_key);
-    cells.dedup_by(|next, kept| kept.merge(next));
-    *merge_at = cells.len().saturating_mul(2).max(MERGE_AT);
-    *overflowed = cells.len() > max_cells;
 }
 
 impl Cell {
@@ -1073,5 +1148,40 @@ mod tests {
             got.iter().all(|&v| v > 0 && v < 255),
             "all 1024 triangles should produce interior AA coverage"
         );
+    }
+
+    #[test]
+    fn sub_2px_cross_border_segments_match_dense_and_reused_buckets() {
+        // Exercises 1x2 horizontal crossings, 2x1 vertical crossings, and sub-pixel diagonals
+        // across all four quadrants inside a sparse window with unused leading/trailing rows.
+        let window = IntRect::new(0, 0, 40, 200);
+        let mut path = Path::new();
+        for i in 0..400_u32 {
+            let x = (i % 34) as f32 + 1.35;
+            let y = 50.0 + ((i / 34) as f32) * 2.1 + 0.35;
+            // Diamond crossing 1 column border and 1 row border with sub-2px edges.
+            path.move_to(Point::new(x, y))
+                .line_to(Point::new(x + 1.25, y + 0.25))
+                .line_to(Point::new(x + 1.10, y + 1.35))
+                .line_to(Point::new(x - 0.15, y + 1.10))
+                .close();
+        }
+        let sparse = draw(&path, window, FULL_AA, FillRule::NonZero);
+        // Compare against subdividing every edge at its midpoint (forcing every edge into a
+        // different combination of 1x1 / 1x2 / 2x1 paths) and against exact Dense rasterization.
+        let tight = IntRect::new(0, 48, 38, 80);
+        let mut dense_rast = Rasterizer::with_dense(tight, FULL_AA, 0.05, Vec::new());
+        dense_rast.path(&path, &Affine::IDENTITY);
+        let mut dense_buf = Vec::new();
+        let (dense_area, _) = dense_rast.finish_dense_into(FillRule::NonZero, &mut dense_buf);
+        assert!(!dense_area.is_empty());
+        for y in dense_area.y0..dense_area.y1 {
+            for x in dense_area.x0..dense_area.x1 {
+                let s_val = sparse[(y as usize) * (window.width() as usize) + (x as usize)];
+                let d_val = dense_buf[(y - dense_area.y0) as usize * (dense_area.width() as usize)
+                    + (x - dense_area.x0) as usize];
+                assert_eq!(s_val, d_val, "mismatch at ({x}, {y})");
+            }
+        }
     }
 }

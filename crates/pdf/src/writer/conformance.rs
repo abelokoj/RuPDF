@@ -4,7 +4,7 @@
 //! its standard clause. [`PdfWriter`](super::PdfWriter) also tracks features while streaming pages
 //! and refuses to claim any conformance level whose requirements are not met.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -726,8 +726,10 @@ fn check_pdf_a_file(
 
     // OutputIntent validation (catalog-level, plus per-page overrides in PDF/A-4 per
     // ISO 19005-4, 6.2.2 and 6.2.4.3).
+    let mut checked_icc_ids: HashSet<u32> = HashSet::new();
+    let mut sep_tracker = SeparationTracker::default();
     let (catalog_oi_space, catalog_oi_v4) =
-        inspect_output_intents(file, root, pdf_a, std_name, report);
+        inspect_output_intents(file, root, pdf_a, std_name, &mut checked_icc_ids, report);
     if part == 1 && catalog_oi_v4 {
         report.push(
             std_name,
@@ -739,7 +741,8 @@ fn check_pdf_a_file(
 
     // Scan rendered pages, resources, annotations, and objects for forbidden filters,
     // object streams, transparency, transfer functions, image interpolation, annotations,
-    // fonts, CIDSet completeness, external files, ICC v4 profiles, and actions.
+    // fonts, CIDSet completeness, external files, ICC profiles, Separation/DeviceN consistency,
+    // content stream operators, and actions.
     let mut unvisited_device_gray = false;
     let mut unvisited_device_rgb = false;
     let mut unvisited_device_cmyk = false;
@@ -803,7 +806,7 @@ fn check_pdf_a_file(
         }
     }
 
-    let rendered_fonts = collect_rendered_font_ids(file);
+    let rendered_fonts = collect_rendered_fonts(file);
     let catalog_meta_id = root.get("Metadata").and_then(Object::as_reference);
 
     // Walk every page in the page tree first (honoring inherited `/Resources`, `/Default*`
@@ -829,19 +832,58 @@ fn check_pdf_a_file(
                 );
             }
             let page_oi_space = if part == 4 {
-                inspect_output_intents(file, page.dict(), pdf_a, std_name, report)
-                    .0
-                    .or(catalog_oi_space)
+                inspect_output_intents(
+                    file,
+                    page.dict(),
+                    pdf_a,
+                    std_name,
+                    &mut checked_icc_ids,
+                    report,
+                )
+                .0
+                .or(catalog_oi_space)
             } else {
                 catalog_oi_space
             };
+            let mut page_transparency = false;
+            let mut page_effective_space = page_oi_space;
             if let Some(group) = file.get(page.dict(), "Group").as_dict()
                 && file
                     .get(group, "S")
                     .as_name()
                     .is_some_and(|n| *n == "Transparency")
             {
+                page_transparency = true;
                 found_transparency = true;
+                if let Some(cs) = group.get("CS") {
+                    inspect_color_space_rules(
+                        file,
+                        cs,
+                        pdf_a,
+                        std_name,
+                        &mut checked_icc_ids,
+                        &mut sep_tracker,
+                        report,
+                        0,
+                    );
+                    let mut g = false;
+                    let mut r = false;
+                    let mut c = false;
+                    note_color_space(file, cs, &mut g, &mut r, &mut c);
+                    check_device_colors_dedup(
+                        report,
+                        &mut reported_color_spaces,
+                        std_name,
+                        pdf_a,
+                        g,
+                        r,
+                        c,
+                        page_oi_space,
+                    );
+                    if let Some(blend) = resolve_color_space_icc(file, cs) {
+                        page_effective_space = Some(blend);
+                    }
+                }
             }
             let inherited_res = page
                 .attribute("Resources")
@@ -855,16 +897,21 @@ fn check_pdf_a_file(
                 inherited_res.as_ref(),
                 pdf_a,
                 std_name,
+                page_effective_space,
+                &mut reported_color_spaces,
                 &mut visited_substreams,
                 &mut checked_extgstates,
+                &mut checked_icc_ids,
+                &mut sep_tracker,
                 &mut mask_image_ids,
                 &mut page_gray,
                 &mut page_rgb,
                 &mut page_cmyk,
-                &mut found_transparency,
+                &mut page_transparency,
                 &mut inline_flags,
                 report,
             );
+            found_transparency |= page_transparency;
             check_device_colors_dedup(
                 report,
                 &mut reported_color_spaces,
@@ -873,8 +920,20 @@ fn check_pdf_a_file(
                 page_gray,
                 page_rgb,
                 page_cmyk,
-                page_oi_space,
+                page_effective_space,
             );
+            if part >= 2 && page_transparency && page_effective_space.is_none() {
+                report.push(
+                    std_name,
+                    if part == 4 {
+                        "ISO 19005-4, 6.2.9"
+                    } else {
+                        "ISO 19005-2, 6.2.10"
+                    },
+                    "transparent page must specify a transparency /Group /CS or a GTS_PDFA1 OutputIntent",
+                    page.id(),
+                );
+            }
             check_page_annotations_pdfa(
                 file,
                 page.dict(),
@@ -1025,14 +1084,57 @@ fn check_pdf_a_file(
                 }
                 if dict.contains_key("SMask") {
                     found_transparency = true;
+                    if let Object::Stream(sm_stream) = file.get(dict, "SMask") {
+                        let clause_sm = if part == 1 {
+                            "ISO 19005-1, 6.4"
+                        } else if part == 4 {
+                            "ISO 19005-4, 6.2.9"
+                        } else {
+                            "ISO 19005-2, 6.2.10"
+                        };
+                        if let Some(cs_obj) = sm_stream.dict.get("ColorSpace")
+                            && file
+                                .resolve(cs_obj)
+                                .as_name()
+                                .is_none_or(|n| *n != "DeviceGray")
+                        {
+                            report.push(
+                                std_name,
+                                clause_sm,
+                                "image /SMask soft-mask stream must use /DeviceGray color space",
+                                Some(id),
+                            );
+                        }
+                        if sm_stream.dict.contains_key("SMask")
+                            || sm_stream.dict.contains_key("Mask")
+                        {
+                            report.push(
+                                std_name,
+                                clause_sm,
+                                "image /SMask stream must not itself contain /SMask or /Mask",
+                                Some(id),
+                            );
+                        }
+                    }
                 }
                 if !visited_substreams.contains(&id)
                     && !mask_image_ids.contains(&id.number)
                     && file.get(dict, "ImageMask").as_bool() != Some(true)
                 {
+                    let cs_obj = file.get(dict, "ColorSpace");
+                    inspect_color_space_rules(
+                        file,
+                        &cs_obj,
+                        pdf_a,
+                        std_name,
+                        &mut checked_icc_ids,
+                        &mut sep_tracker,
+                        report,
+                        0,
+                    );
                     note_color_space(
                         file,
-                        &file.get(dict, "ColorSpace"),
+                        &cs_obj,
                         &mut unvisited_device_gray,
                         &mut unvisited_device_rgb,
                         &mut unvisited_device_cmyk,
@@ -1042,10 +1144,38 @@ fn check_pdf_a_file(
             if dict
                 .get("Subtype")
                 .and_then(Object::as_name)
+                .is_some_and(|n| *n == "PS")
+            {
+                report.push(
+                    std_name,
+                    match part {
+                        1 => "ISO 19005-1, 6.2.5",
+                        4 => "ISO 19005-4, 6.2.6",
+                        _ => "ISO 19005-2, 6.2.7",
+                    },
+                    "PostScript XObject (/Subtype /PS) is forbidden in PDF/A",
+                    Some(id),
+                );
+            }
+            if dict
+                .get("Subtype")
+                .and_then(Object::as_name)
                 .is_some_and(|n| *n == "Form")
             {
                 if !file.get(dict, "PieceInfo").is_null() {
                     has_any_piece_info = true;
+                }
+                if dict.contains_key("Ref") {
+                    report.push(
+                        std_name,
+                        match part {
+                            1 => "ISO 19005-1, 6.2.6",
+                            4 => "ISO 19005-4, 6.2.6",
+                            _ => "ISO 19005-2, 6.2.6",
+                        },
+                        "reference Form XObject (/Ref) is forbidden in PDF/A",
+                        Some(id),
+                    );
                 }
                 if let Some(group) = file.get(dict, "Group").as_dict()
                     && file
@@ -1057,22 +1187,21 @@ fn check_pdf_a_file(
                 }
             }
             // ICC profile streams have /N in 1..=4 without /Subtype /Image.
-            if part == 1
-                && dict.contains_key("N")
+            if dict.contains_key("N")
                 && !dict.contains_key("Subtype")
                 && !dict.is_type("ObjStm")
+                && checked_icc_ids.insert(id.number)
             {
                 let data = file.stream_bytes(stream).data;
-                if let Ok(profile) = IccProfile::parse(&data)
-                    && profile.version().0 >= 4
-                {
-                    report.push(
-                        std_name,
-                        "ISO 19005-1, 6.2.2",
-                        format!(
-                            "embedded ICC profile uses ICC v4, which is forbidden in {std_name}"
-                        ),
+                if data.len() >= 128 && &data[36..40] == b"acsp" {
+                    validate_icc_profile_bytes(
+                        &data,
+                        file.get(dict, "N").as_int(),
+                        false,
+                        pdf_a,
                         Some(id),
+                        std_name,
+                        report,
                     );
                 }
             }
@@ -1169,6 +1298,13 @@ fn check_pdf_a_file(
             {
                 found_transparency = true;
             }
+            let orphan_oi = if part == 4 {
+                inspect_output_intents(file, dict, pdf_a, std_name, &mut checked_icc_ids, report)
+                    .0
+                    .or(catalog_oi_space)
+            } else {
+                catalog_oi_space
+            };
             let own_res = file.get(dict, "Resources").as_dict().cloned();
             let mut orphan_gray = false;
             let mut orphan_rgb = false;
@@ -1179,8 +1315,12 @@ fn check_pdf_a_file(
                 own_res.as_ref(),
                 pdf_a,
                 std_name,
+                orphan_oi,
+                &mut reported_color_spaces,
                 &mut visited_substreams,
                 &mut checked_extgstates,
+                &mut checked_icc_ids,
+                &mut sep_tracker,
                 &mut mask_image_ids,
                 &mut orphan_gray,
                 &mut orphan_rgb,
@@ -1189,13 +1329,6 @@ fn check_pdf_a_file(
                 &mut inline_flags,
                 report,
             );
-            let orphan_oi = if part == 4 {
-                inspect_output_intents(file, dict, pdf_a, std_name, report)
-                    .0
-                    .or(catalog_oi_space)
-            } else {
-                catalog_oi_space
-            };
             check_device_colors_dedup(
                 report,
                 &mut reported_color_spaces,
@@ -1210,8 +1343,10 @@ fn check_pdf_a_file(
         }
 
         // Check rendered fonts: embedding, CIDToGIDMap, CIDSystemInfo, CIDSet, ToUnicode.
-        if dict.is_type("Font") && rendered_fonts.contains(&id.number) {
-            check_font_dict(file, id, dict, pdf_a, std_name, report);
+        if (dict.is_type("Font") || dict.contains_key("Subtype"))
+            && rendered_fonts.indirect_ids.contains(&id.number)
+        {
+            check_font_dict(file, Some(id), dict, pdf_a, std_name, report);
         }
 
         // Check actions (skip non-action dictionaries that also carry an `/S` key).
@@ -1274,6 +1409,32 @@ fn check_pdf_a_file(
             None,
         );
     }
+    if let Some(op_name) = &inline_flags.undefined_operator {
+        report.push(
+            std_name,
+            match part {
+                1 => "ISO 19005-1, 6.2.1",
+                4 => "ISO 19005-4, 6.2.2",
+                _ => "ISO 19005-2, 6.2.2",
+            },
+            format!(
+                "content stream contains undefined PDF operator '{op_name}' (forbidden even inside BX/EX)"
+            ),
+            None,
+        );
+    }
+    if inline_flags.invalid_ri {
+        report.push(
+            std_name,
+            match part {
+                1 => "ISO 19005-1, 6.2.9",
+                4 => "ISO 19005-4, 6.2.4",
+                _ => "ISO 19005-2, 6.2.4",
+            },
+            "content stream `ri` rendering intent must be one of the 4 standard PDF intents",
+            None,
+        );
+    }
 
     if !pdf_a.allows_transparency() && found_transparency {
         report.push(
@@ -1296,6 +1457,12 @@ fn check_pdf_a_file(
         unvisited_device_cmyk,
         catalog_oi_space,
     );
+
+    // Check any direct/inline font dictionaries (for example inline fonts inside page
+    // `/Resources`, Form `XObject`s, or annotation `/AP` appearance streams).
+    for (owner, inline_dict) in &rendered_fonts.inline_dicts {
+        check_font_dict(file, *owner, inline_dict, pdf_a, std_name, report);
+    }
 
     // Check attachments in /Names /EmbeddedFiles.
     let attachments = file
@@ -1517,6 +1684,7 @@ fn inspect_output_intents(
     owner: &Dict,
     pdf_a: PdfALevel,
     std_name: &'static str,
+    checked_icc_ids: &mut HashSet<u32>,
     report: &mut ConformanceReport,
 ) -> (Option<IccSpace>, bool) {
     let clause = match pdf_a.part() {
@@ -1556,24 +1724,38 @@ fn inspect_output_intents(
                 continue;
             }
             pdfa_oi_count += 1;
+            let has_oci = file
+                .get(dict, "OutputConditionIdentifier")
+                .as_string()
+                .is_some_and(|s| !s.to_text().trim().is_empty());
+            if !has_oci {
+                report.push(
+                    std_name,
+                    clause,
+                    "GTS_PDFA1 OutputIntent must specify a non-empty /OutputConditionIdentifier",
+                    item.as_reference(),
+                );
+            }
+            let dest_obj_ref = dict.get("DestOutputProfile").and_then(Object::as_reference);
             if let Object::Stream(profile_stream) = file.get(dict, "DestOutputProfile") {
                 let bytes = file.stream_bytes(&profile_stream).data;
-                match IccProfile::parse(&bytes) {
-                    Ok(profile) => {
-                        if space.is_none() {
-                            space = Some(profile.space());
-                        }
-                        if profile.version().0 >= 4 {
-                            has_v4 = true;
-                        }
+                if dest_obj_ref.is_none_or(|r| checked_icc_ids.insert(r.number)) {
+                    validate_icc_profile_bytes(
+                        &bytes,
+                        file.get(&profile_stream.dict, "N").as_int(),
+                        true,
+                        pdf_a,
+                        dest_obj_ref.or_else(|| item.as_reference()),
+                        std_name,
+                        report,
+                    );
+                }
+                if let Ok(profile) = IccProfile::parse(&bytes) {
+                    if space.is_none() {
+                        space = Some(profile.space());
                     }
-                    Err(_) => {
-                        report.push(
-                            std_name,
-                            clause,
-                            "OutputIntent /DestOutputProfile is not a valid ICC profile",
-                            item.as_reference(),
-                        );
+                    if profile.version().0 >= 4 {
+                        has_v4 = true;
                     }
                 }
             }
@@ -1588,6 +1770,118 @@ fn inspect_output_intents(
         );
     }
     (space, has_v4)
+}
+
+/// Validates an embedded ICC profile stream header (signature, version cap, device class, color
+/// space vs `/N`, and full parseability) for both `OutputIntent` `/DestOutputProfile` and
+/// `ICCBased` color spaces (ISO 19005-1 6.2.2, ISO 19005-2/4 6.2.4.2).
+fn validate_icc_profile_bytes(
+    bytes: &[u8],
+    declared_n: Option<i64>,
+    is_output_intent: bool,
+    pdf_a: PdfALevel,
+    id: Option<ObjRef>,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let part = pdf_a.part();
+    let clause = if is_output_intent {
+        match part {
+            1 => "ISO 19005-1, 6.2.2",
+            4 => "ISO 19005-4, 6.2.2",
+            _ => "ISO 19005-2, 6.2.2",
+        }
+    } else {
+        match part {
+            1 => "ISO 19005-1, 6.2.2",
+            4 => "ISO 19005-4, 6.2.4.2",
+            _ => "ISO 19005-2, 6.2.4.2",
+        }
+    };
+    if bytes.len() < 128 || &bytes[36..40] != b"acsp" {
+        report.push(
+            std_name,
+            clause,
+            "embedded ICC profile stream has an invalid header or missing 'acsp' signature",
+            id,
+        );
+        return;
+    }
+
+    let major = bytes[8];
+    let minor_bcd = bytes[9];
+    let version_ok = match part {
+        1 => major < 4,
+        2 | 3 => major < 4 || (major == 4 && minor_bcd <= 0x20),
+        _ => major < 4 || (major == 4 && minor_bcd <= 0x40),
+    };
+    if !version_ok {
+        let minor_hi = minor_bcd >> 4;
+        let minor_lo = minor_bcd & 0x0F;
+        report.push(
+            std_name,
+            clause,
+            format!(
+                "embedded ICC profile version {major}.{minor_hi}.{minor_lo} exceeds the limit allowed in {std_name}"
+            ),
+            id,
+        );
+    }
+
+    let device_class = &bytes[12..16];
+    let class_ok = if is_output_intent {
+        matches!(device_class, b"prtr" | b"mntr")
+    } else {
+        matches!(device_class, b"mntr" | b"prtr" | b"scnr" | b"spac")
+    };
+    if !class_ok {
+        let class_str = String::from_utf8_lossy(device_class);
+        report.push(
+            std_name,
+            clause,
+            format!("embedded ICC profile has disallowed device class '{class_str}'"),
+            id,
+        );
+    }
+
+    let color_space = &bytes[16..20];
+    let expected_n: Option<i64> = match color_space {
+        b"GRAY" => Some(1),
+        b"RGB " => Some(3),
+        b"CMYK" => Some(4),
+        b"Lab " => Some(3),
+        _ => None,
+    };
+    if is_output_intent && !matches!(color_space, b"GRAY" | b"RGB " | b"CMYK") {
+        let cs_str = String::from_utf8_lossy(color_space);
+        report.push(
+            std_name,
+            clause,
+            format!(
+                "OutputIntent ICC profile must use GRAY, RGB, or CMYK color space, found '{cs_str}'"
+            ),
+            id,
+        );
+    }
+    if let (Some(decl), Some(exp)) = (declared_n, expected_n)
+        && decl != exp
+    {
+        report.push(
+            std_name,
+            clause,
+            format!("ICC profile stream /N ({decl}) does not match profile color space components ({exp})"),
+            id,
+        );
+    }
+
+    if IccProfile::parse(bytes).is_err() {
+        report.push(
+            std_name,
+            clause,
+            "embedded ICC profile stream could not be parsed as a valid ICC profile",
+            id,
+        );
+    }
 }
 
 fn check_optional_content_pdfa(
@@ -1637,15 +1931,56 @@ fn check_optional_content_pdfa(
             None,
         );
     }
-
-    let mut seen_names: HashSet<String> = HashSet::new();
-    if let Some(d_name) = file.get(d_dict, "Name").as_string() {
-        let s = d_name.to_text();
-        if !s.is_empty() {
-            seen_names.insert(s);
+    if file
+        .get(d_dict, "BaseState")
+        .as_name()
+        .is_some_and(|n| *n == "Unchanged")
+    {
+        report.push(
+            std_name,
+            clause,
+            "/OCProperties /D /BaseState must not be /Unchanged",
+            None,
+        );
+    }
+    if let Object::Array(ocgs) = file.get(oc, "OCGs") {
+        for ocg in ocgs.iter() {
+            let resolved = file.resolve(ocg);
+            if let Some(ocg_dict) = resolved.as_dict() {
+                let has_name = file
+                    .get(ocg_dict, "Name")
+                    .as_string()
+                    .is_some_and(|s| !s.to_text().trim().is_empty());
+                if !has_name {
+                    report.push(
+                        std_name,
+                        clause,
+                        "every optional content group in /OCProperties /OCGs must have a non-empty /Name",
+                        ocg.as_reference(),
+                    );
+                }
+            }
         }
     }
+
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let has_d_name = file
+        .get(d_dict, "Name")
+        .as_string()
+        .map(PdfString::to_text)
+        .filter(|s| !s.is_empty());
+    if let Some(d_name) = &has_d_name {
+        seen_names.insert(d_name.clone());
+    }
     if let Object::Array(configs) = file.get(oc, "Configs") {
+        if !configs.is_empty() && has_d_name.is_none() {
+            report.push(
+                std_name,
+                clause,
+                "/OCProperties /D configuration must specify a non-empty /Name when /Configs is present",
+                None,
+            );
+        }
         for cfg in configs.iter() {
             let resolved = file.resolve(cfg);
             let Some(cfg_dict) = resolved.as_dict() else {
@@ -1939,15 +2274,36 @@ fn check_extgstate_dict(
     report: &mut ConformanceReport,
 ) {
     let part = pdf_a.part();
-    if let Some(ca) = file.get(dict, "ca").as_f64()
-        && ca < 1.0 - 1e-6
-    {
-        *found_transparency = true;
+    let clause_trans = if part == 4 {
+        "ISO 19005-4, 6.2.9"
+    } else {
+        "ISO 19005-2, 6.2.10"
+    };
+    if let Some(ca) = file.get(dict, "ca").as_f64() {
+        if ca < 1.0 - 1e-6 {
+            *found_transparency = true;
+        }
+        if part >= 2 && !(0.0..=1.0).contains(&ca) {
+            report.push(
+                std_name,
+                clause_trans,
+                format!("ExtGState /ca alpha ({ca}) must be in 0.0..=1.0"),
+                id,
+            );
+        }
     }
-    if let Some(ca) = file.get(dict, "CA").as_f64()
-        && ca < 1.0 - 1e-6
-    {
-        *found_transparency = true;
+    if let Some(ca) = file.get(dict, "CA").as_f64() {
+        if ca < 1.0 - 1e-6 {
+            *found_transparency = true;
+        }
+        if part >= 2 && !(0.0..=1.0).contains(&ca) {
+            report.push(
+                std_name,
+                clause_trans,
+                format!("ExtGState /CA alpha ({ca}) must be in 0.0..=1.0"),
+                id,
+            );
+        }
     }
     if let Some(bm_raw) = dict.get("BM") {
         let bm_obj = file.resolve(bm_raw);
@@ -2014,33 +2370,49 @@ fn check_extgstate_dict(
             if part >= 2
                 && let Some(sm_dict) = resolved.as_dict()
             {
-                let clause_sm = if part == 4 {
-                    "ISO 19005-4, 6.2.8"
-                } else {
-                    "ISO 19005-2, 6.2.10"
-                };
+                let sm_s = file.get(sm_dict, "S").as_name().cloned();
+                let valid_sm_s = sm_s
+                    .as_ref()
+                    .is_some_and(|n| matches!(n.as_bytes(), b"Alpha" | b"Luminosity"));
+                if !valid_sm_s {
+                    report.push(
+                        std_name,
+                        clause_trans,
+                        "ExtGState /SMask /S subtype must be /Alpha or /Luminosity in PDF/A",
+                        id,
+                    );
+                }
                 if let Some(tr) = sm_dict.get("TR") {
                     let tr_res = file.resolve(tr);
                     if !tr_res.is_null() && tr_res.as_name().is_none_or(|n| *n != "Identity") {
                         report.push(
                             std_name,
-                            clause_sm,
+                            clause_trans,
                             "ExtGState /SMask /TR must be /Identity when present in PDF/A",
                             id,
                         );
                     }
                 }
                 if let Object::Stream(g_stream) = file.get(sm_dict, "G") {
-                    let has_trans_group = file
-                        .get(&g_stream.dict, "Group")
-                        .as_dict()
+                    let g_group = file.get(&g_stream.dict, "Group");
+                    let g_group_dict = g_group.as_dict();
+                    let has_trans_group = g_group_dict
                         .and_then(|g| file.get(g, "S").as_name().cloned())
                         .is_some_and(|s| s == "Transparency");
                     if !has_trans_group {
                         report.push(
                             std_name,
-                            clause_sm,
+                            clause_trans,
                             "ExtGState /SMask /G Form XObject must have /Group << /S /Transparency >>",
+                            id,
+                        );
+                    } else if sm_s.as_ref().is_some_and(|n| *n == "Luminosity")
+                        && g_group_dict.is_some_and(|g| file.get(g, "CS").is_null())
+                    {
+                        report.push(
+                            std_name,
+                            clause_trans,
+                            "Luminosity ExtGState /SMask /G transparency group must specify /CS",
                             id,
                         );
                     }
@@ -2332,7 +2704,7 @@ fn type0_has_predefined_unicode_mapping(file: &File, dict: &Dict) -> bool {
 
 fn check_type0_cmap_cidsysteminfo(
     file: &File,
-    id: ObjRef,
+    id: Option<ObjRef>,
     dict: &Dict,
     std_name: &'static str,
     clause: &'static str,
@@ -2374,7 +2746,7 @@ fn check_type0_cmap_cidsysteminfo(
                     "Type0 custom CMap /CIDSystemInfo ({:?}-{:?}) disagrees with descendant CIDFont ({:?}-{:?})",
                     cmap_reg, cmap_ord, cid_reg, cid_ord
                 ),
-                Some(id),
+                id,
             );
         }
     }
@@ -2433,7 +2805,7 @@ fn tounicode_has_forbidden_codepoints(file: &File, dict: &Dict) -> bool {
 
 fn check_font_dict(
     file: &File,
-    id: ObjRef,
+    id: Option<ObjRef>,
     dict: &Dict,
     pdf_a: PdfALevel,
     std_name: &'static str,
@@ -2460,7 +2832,7 @@ fn check_font_dict(
                 std_name,
                 unicode_clause,
                 "Type 3 font must include a /ToUnicode CMap",
-                Some(id),
+                id,
             );
         }
         return;
@@ -2474,14 +2846,14 @@ fn check_font_dict(
                     std_name,
                     unicode_clause,
                     "composite Type0 font must include a /ToUnicode CMap",
-                    Some(id),
+                    id,
                 );
             } else if tounicode_has_forbidden_codepoints(file, dict) {
                 report.push(
                     std_name,
                     unicode_clause,
                     "Type0 /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
-                    Some(id),
+                    id,
                 );
             }
         }
@@ -2506,7 +2878,7 @@ fn check_font_dict(
                 _ => "ISO 19005-2, 6.2.11.4",
             },
             format!("font '{name}' is not embedded"),
-            Some(id),
+            id,
         );
     }
     if *subtype == "CIDFontType2" {
@@ -2522,7 +2894,7 @@ fn check_font_dict(
                     _ => "ISO 19005-2, 6.2.11.3.2",
                 },
                 "CIDFontType2 font must specify /CIDToGIDMap as /Identity or a stream",
-                Some(id),
+                id,
             );
         }
     }
@@ -2549,7 +2921,7 @@ fn check_font_dict(
                     std_name,
                     unicode_clause,
                     "simple font /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
-                    Some(id),
+                    id,
                 );
             }
         } else if !has_standard_unicode_encoding(file, dict, subtype.as_bytes()) {
@@ -2557,7 +2929,7 @@ fn check_font_dict(
                 std_name,
                 unicode_clause,
                 "simple font without a standard Unicode-mappable encoding must include /ToUnicode",
-                Some(id),
+                id,
             );
         }
     }
@@ -2636,7 +3008,7 @@ fn check_device_colors_dedup(
 )]
 fn check_cid_set_completeness(
     file: &File,
-    font_id: ObjRef,
+    font_id: Option<ObjRef>,
     font_dict: &Dict,
     subtype: &[u8],
     fd: &Dict,
@@ -2654,18 +3026,13 @@ fn check_cid_set_completeness(
             std_name,
             clause,
             "/CIDSet in CIDFont descriptor must be a stream",
-            Some(font_id),
+            font_id,
         );
         return;
     };
     let cidset_bytes = file.stream_bytes(&cidset_stream).data;
     if cidset_bytes.is_empty() {
-        report.push(
-            std_name,
-            clause,
-            "CIDFont /CIDSet stream is empty",
-            Some(font_id),
-        );
+        report.push(std_name, clause, "CIDFont /CIDSet stream is empty", font_id);
         return;
     }
     let has_cid_bit = |cid: usize| -> bool {
@@ -2680,7 +3047,7 @@ fn check_cid_set_completeness(
             std_name,
             clause,
             "CIDFont /CIDSet is incomplete (missing CID 0)",
-            Some(font_id),
+            font_id,
         );
         return;
     }
@@ -2715,7 +3082,7 @@ fn check_cid_set_completeness(
                         std_name,
                         clause,
                         format!("CIDFont /CIDSet is incomplete (missing CID {cid})"),
-                        Some(font_id),
+                        font_id,
                     );
                     return;
                 }
@@ -2735,7 +3102,7 @@ fn check_cid_set_completeness(
                         std_name,
                         clause,
                         format!("CIDFont /CIDSet is incomplete (missing CID {gid})"),
-                        Some(font_id),
+                        font_id,
                     );
                     return;
                 }
@@ -3016,37 +3383,65 @@ fn check_pdf_ua_file(
         Some(sr) => inspect_structure_tree(file, sr, pdf_ua, std_name, report),
     };
 
-    // /Lang required on Catalog or on structure elements (ISO 14289-1, 7.2).
-    let has_catalog_lang = file
+    // /Lang required on Catalog (PDF/UA-2 ISO 14289-2 8.4.4, or PDF/UA-1 ISO 14289-1 7.2 when
+    // outlines exist or no structure element specifies /Lang) and must be a valid BCP 47 tag.
+    let lang_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.4"
+    } else {
+        "ISO 14289-1, 7.2"
+    };
+    let catalog_lang = file
         .get(root, "Lang")
         .as_string()
-        .is_some_and(|s| !s.to_text().trim().is_empty());
-    if !has_catalog_lang && !struct_info.has_lang {
+        .map(|s| s.to_text().trim().to_owned());
+    let has_catalog_lang = catalog_lang.as_deref().is_some_and(|s| !s.is_empty());
+    if let Some(lang) = &catalog_lang
+        && !lang.is_empty()
+        && !is_valid_bcp47_lang(lang)
+    {
         report.push(
             std_name,
-            if pdf_ua == PdfUaLevel::Ua2 {
-                "ISO 14289-2, 8.2.1"
-            } else {
-                "ISO 14289-1, 7.2"
-            },
+            lang_clause,
+            format!("catalog /Lang '{lang}' is not a valid BCP 47 language tag"),
+            None,
+        );
+    }
+    let has_outline_items = file
+        .get(root, "Outlines")
+        .as_dict()
+        .is_some_and(|o| !file.get(o, "First").is_null());
+    if pdf_ua == PdfUaLevel::Ua2 {
+        if !has_catalog_lang {
+            report.push(
+                std_name,
+                "ISO 14289-2, 8.4.4",
+                "PDF/UA-2 catalog must specify a primary natural language (/Lang)",
+                None,
+            );
+        }
+    } else if !has_catalog_lang && (!struct_info.has_lang || has_outline_items) {
+        report.push(
+            std_name,
+            "ISO 14289-1, 7.2",
             "document must specify a primary natural language (/Lang)",
             None,
         );
     }
 
-    // Check every page for untagged real content outside `/Artifact` or `/MCID` (ISO 14289-1, 7.1).
+    // Check every page for untagged real content outside `/Artifact` or `/MCID` (ISO 14289-1, 7.1)
+    // and validate any `/Lang` property tags inside marked-content `BDC` sequences.
     let mut reported_untagged_content = false;
+    let mut reported_bad_mc_lang = false;
     for page_idx in 0..file.page_count() {
-        if reported_untagged_content {
-            break;
-        }
         let Ok(page) = file.page(page_idx) else {
             continue;
         };
         let page_res = page
             .attribute("Resources")
             .and_then(|o| file.resolve(o).as_dict().cloned());
-        if page_has_untagged_real_content(file, page.dict(), page_res.as_ref()) {
+        if !reported_untagged_content
+            && page_has_untagged_real_content(file, page.dict(), page_res.as_ref())
+        {
             report.push(
                 std_name,
                 if pdf_ua == PdfUaLevel::Ua2 {
@@ -3062,101 +3457,37 @@ fn check_pdf_ua_file(
             );
             reported_untagged_content = true;
         }
+        if !reported_bad_mc_lang
+            && let Some(bad_lang) =
+                page_invalid_marked_content_lang(file, page.dict(), page_res.as_ref())
+        {
+            report.push(
+                std_name,
+                lang_clause,
+                format!("marked-content /Lang '{bad_lang}' is not a valid BCP 47 language tag"),
+                page.id(),
+            );
+            reported_bad_mc_lang = true;
+        }
     }
 
     // Scope font embedding & Unicode checks to fonts actually referenced in rendered content
     // (pages, Form XObjects, Tiling Patterns, Type 3 resources, and annotation /AP streams),
-    // excluding unused /AcroForm /DR default resource fonts (ISO 14289-1, 7.21.4.1).
-    let rendered_fonts = collect_rendered_font_ids(file);
+    // covering both indirect and direct inline font dictionaries while excluding unused
+    // /AcroForm /DR default resource fonts (ISO 14289-1, 7.21.4.1).
+    let rendered_fonts = collect_rendered_fonts(file);
+    for (owner, inline_dict) in &rendered_fonts.inline_dicts {
+        check_font_dict_pdfua(file, *owner, inline_dict, std_name, report);
+    }
     for id in file.object_ids().into_iter().take(MAX_WALK) {
         let obj = file.object(id);
         let Some(dict) = obj.as_dict() else {
             continue;
         };
-        if dict.is_type("Font") && rendered_fonts.contains(&id.number) {
-            let subtype = file.get(dict, "Subtype");
-            let Some(subtype) = subtype.as_name() else {
-                continue;
-            };
-            if *subtype == "Type0" {
-                check_type0_cmap_cidsysteminfo(
-                    file,
-                    id,
-                    dict,
-                    std_name,
-                    "ISO 14289-1, 7.21.3.1",
-                    report,
-                );
-                if !dict.contains_key("ToUnicode")
-                    && !type0_has_predefined_unicode_mapping(file, dict)
-                {
-                    report.push(
-                        std_name,
-                        "ISO 14289-1, 7.21.7",
-                        "Type0 font must provide a /ToUnicode CMap for PDF/UA",
-                        Some(id),
-                    );
-                } else if tounicode_has_forbidden_codepoints(file, dict) {
-                    report.push(
-                        std_name,
-                        "ISO 14289-1, 7.21.7",
-                        "Type0 /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
-                        Some(id),
-                    );
-                }
-            } else if matches!(
-                subtype.as_bytes(),
-                b"Type1" | b"TrueType" | b"MMType1" | b"CIDFontType0" | b"CIDFontType2"
-            ) {
-                let embedded = file
-                    .get(dict, "FontDescriptor")
-                    .as_dict()
-                    .is_some_and(|fd| {
-                        fd.contains_key("FontFile")
-                            || fd.contains_key("FontFile2")
-                            || fd.contains_key("FontFile3")
-                    });
-                if !embedded {
-                    report.push(
-                        std_name,
-                        "ISO 14289-1, 7.21.4.1",
-                        "all fonts must be embedded in PDF/UA",
-                        Some(id),
-                    );
-                }
-                if *subtype == "CIDFontType2" {
-                    let cid_map = file.get(dict, "CIDToGIDMap");
-                    let valid_cid_map = matches!(cid_map, Object::Stream(_))
-                        || cid_map.as_name().is_some_and(|n| *n == "Identity");
-                    if !valid_cid_map {
-                        report.push(
-                            std_name,
-                            "ISO 14289-1, 7.21.3.2",
-                            "CIDFontType2 font must specify /CIDToGIDMap as /Identity or a stream",
-                            Some(id),
-                        );
-                    }
-                }
-                if matches!(subtype.as_bytes(), b"Type1" | b"TrueType" | b"MMType1") {
-                    if dict.contains_key("ToUnicode") {
-                        if tounicode_has_forbidden_codepoints(file, dict) {
-                            report.push(
-                                std_name,
-                                "ISO 14289-1, 7.21.7",
-                                "font /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
-                                Some(id),
-                            );
-                        }
-                    } else if !has_standard_unicode_encoding(file, dict, subtype.as_bytes()) {
-                        report.push(
-                            std_name,
-                            "ISO 14289-1, 7.21.7",
-                            "simple font without a standard Unicode-mappable encoding must include /ToUnicode",
-                            Some(id),
-                        );
-                    }
-                }
-            }
+        if (dict.is_type("Font") || dict.contains_key("Subtype"))
+            && rendered_fonts.indirect_ids.contains(&id.number)
+        {
+            check_font_dict_pdfua(file, Some(id), dict, std_name, report);
         }
         // Check pages with annotations have /Tabs /S (PDF/UA-1), visible annotations are tagged
         // via OBJR, and link annotations have /Contents or an enclosing <Link> /Alt (PDF/UA-1).
@@ -3392,17 +3723,20 @@ fn inspect_structure_tree(
         return findings;
     };
 
-    // Stack carries `(object, ancestor_has_alt, enclosing_link_has_alt)`.
-    let mut stack: Vec<(Object, bool, bool)> = vec![(k.clone(), false, false)];
+    // Stack carries `(object, ancestor_has_alt, enclosing_link_has_alt, semantic_parent_role)`.
+    let mut stack: Vec<(Object, bool, bool, Option<String>)> =
+        vec![(k.clone(), false, false, None)];
     let mut visited = HashSet::new();
     let mut last_heading: Option<u8> = None;
     let mut saw_unnumbered_h = false;
     let mut saw_numbered_h = false;
     let mut reported_mixed_headings = false;
     let mut reported_unmapped_role = false;
+    let mut reported_bad_lang = false;
+    let mut reported_bad_containment = false;
     let mut steps = 0usize;
 
-    while let Some((item, ancestor_alt, in_link_with_alt)) = stack.pop() {
+    while let Some((item, ancestor_alt, in_link_with_alt, parent_role)) = stack.pop() {
         steps += 1;
         if steps > MAX_WALK {
             break;
@@ -3417,16 +3751,36 @@ fn inspect_structure_tree(
         match resolved {
             Object::Array(kids) => {
                 for kid in kids.iter().rev() {
-                    stack.push((kid.clone(), ancestor_alt, in_link_with_alt));
+                    stack.push((
+                        kid.clone(),
+                        ancestor_alt,
+                        in_link_with_alt,
+                        parent_role.clone(),
+                    ));
                 }
             }
             Object::Dict(dict) => {
-                if file
-                    .get(&dict, "Lang")
-                    .as_string()
-                    .is_some_and(|s| !s.to_text().trim().is_empty())
-                {
-                    findings.has_lang = true;
+                if let Some(lang_s) = file.get(&dict, "Lang").as_string() {
+                    let trimmed = lang_s.to_text();
+                    let trimmed = trimmed.trim();
+                    if !trimmed.is_empty() {
+                        findings.has_lang = true;
+                        if !reported_bad_lang && !is_valid_bcp47_lang(trimmed) {
+                            report.push(
+                                std_name,
+                                if pdf_ua == PdfUaLevel::Ua2 {
+                                    "ISO 14289-2, 8.4.4"
+                                } else {
+                                    "ISO 14289-1, 7.2"
+                                },
+                                format!(
+                                    "structure element /Lang '{trimmed}' is not a valid BCP 47 language tag"
+                                ),
+                                id,
+                            );
+                            reported_bad_lang = true;
+                        }
+                    }
                 }
                 // OBJR referencing an annotation in the structure tree.
                 if dict.is_type("OBJR")
@@ -3448,19 +3802,20 @@ fn inspect_structure_tree(
                         .is_some_and(|s| !s.to_text().trim().is_empty());
                 let effective_alt = ancestor_alt || own_alt;
                 let mut next_link_alt = in_link_with_alt;
+                let mut next_parent_role = parent_role.clone();
 
                 if let Some(s_name) = file.get(&dict, "S").as_name() {
                     let raw_name = s_name.to_text();
                     let role = resolve_role(file, role_map, raw_name.as_ref());
+                    let resolved_name =
+                        resolve_role_name(file, role_map, raw_name.as_ref(), pdf_ua);
                     let resolved_is_standard = match pdf_ua {
                         PdfUaLevel::Ua1 => {
-                            resolve_role_name(file, role_map, raw_name.as_ref(), pdf_ua)
-                                .is_some_and(|n| is_standard_pdf17_role(&n))
+                            resolved_name.as_deref().is_some_and(is_standard_pdf17_role)
                         }
                         PdfUaLevel::Ua2 => {
                             dict.contains_key("NS")
-                                || resolve_role_name(file, role_map, raw_name.as_ref(), pdf_ua)
-                                    .is_some_and(|n| is_standard_pdf20_role(&n))
+                                || resolved_name.as_deref().is_some_and(is_standard_pdf20_role)
                         }
                     };
                     if !resolved_is_standard && !reported_unmapped_role {
@@ -3478,6 +3833,42 @@ fn inspect_structure_tree(
                         );
                         reported_unmapped_role = true;
                     }
+                    // Validate strict Table and List containment hierarchy (ISO 14289-1, 7.2 / 7.5 / 7.6),
+                    // skipping transparent `NonStruct` wrappers.
+                    if !reported_bad_containment && let Some(std_role) = resolved_name.as_deref() {
+                        let bad_parent = match std_role {
+                            "TH" | "TD" => parent_role.as_deref() != Some("TR"),
+                            "TR" => !matches!(
+                                parent_role.as_deref(),
+                                Some("Table" | "THead" | "TBody" | "TFoot")
+                            ),
+                            "THead" | "TBody" | "TFoot" => parent_role.as_deref() != Some("Table"),
+                            "LI" => parent_role.as_deref() != Some("L"),
+                            "LBody" => parent_role.as_deref() != Some("LI"),
+                            _ => false,
+                        };
+                        if bad_parent {
+                            report.push(
+                                std_name,
+                                if pdf_ua == PdfUaLevel::Ua2 {
+                                    "ISO 14289-2, 8.2.5.26"
+                                } else {
+                                    "ISO 14289-1, 7.2"
+                                },
+                                format!(
+                                    "structure element <{std_role}> has invalid parent <{}>",
+                                    parent_role.as_deref().unwrap_or("StructTreeRoot")
+                                ),
+                                id,
+                            );
+                            reported_bad_containment = true;
+                        }
+                    }
+                    if let Some(std_role) = resolved_name
+                        && std_role != "NonStruct"
+                    {
+                        next_parent_role = Some(std_role);
+                    }
                     if role == Some(StructureRole::Link) && effective_alt {
                         next_link_alt = true;
                     }
@@ -3486,6 +3877,17 @@ fn inspect_structure_tree(
                             std_name,
                             "ISO 14289-1, 7.3",
                             "Figure structure element must provide /Alt or /ActualText",
+                            id,
+                        );
+                    }
+                    if pdf_ua == PdfUaLevel::Ua1
+                        && role == Some(StructureRole::Formula)
+                        && !effective_alt
+                    {
+                        report.push(
+                            std_name,
+                            "ISO 14289-1, 7.7",
+                            "Formula structure element must provide /Alt or /ActualText",
                             id,
                         );
                     }
@@ -3534,13 +3936,93 @@ fn inspect_structure_tree(
                     }
                 }
                 if let Some(kids) = dict.get("K") {
-                    stack.push((kids.clone(), effective_alt, next_link_alt));
+                    stack.push((kids.clone(), effective_alt, next_link_alt, next_parent_role));
                 }
             }
             _ => {}
         }
     }
     findings
+}
+
+/// Validates a BCP 47 / RFC 5646 language tag string (ISO 14289-1 7.2, ISO 14289-2 8.4.4).
+fn is_valid_bcp47_lang(tag: &str) -> bool {
+    let tag = tag.trim();
+    if tag.is_empty() || tag.len() > 64 {
+        return false;
+    }
+    let mut parts = tag.split('-');
+    let Some(primary) = parts.next() else {
+        return false;
+    };
+    let primary_ok = matches!(primary.len(), 2 | 3 | 5..=8)
+        && primary.bytes().all(|b| b.is_ascii_alphabetic())
+        || matches!(primary, "i" | "x" | "I" | "X");
+    if !primary_ok {
+        return false;
+    }
+    let mut saw_subtag = false;
+    for sub in parts {
+        saw_subtag = true;
+        if !(1..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return false;
+        }
+    }
+    if matches!(primary, "i" | "x" | "I" | "X") && !saw_subtag {
+        return false;
+    }
+    true
+}
+
+/// Scans a page's content stream `BDC` property dictionaries for malformed `/Lang` BCP 47 tags.
+fn page_invalid_marked_content_lang(
+    file: &File,
+    page: &Dict,
+    page_res: Option<&Dict>,
+) -> Option<String> {
+    let props_dict = page_res
+        .map(|r| file.get(r, "Properties"))
+        .and_then(|o| o.as_dict().cloned());
+    let contents = file.get(page, "Contents");
+    let streams: Vec<_> = match contents {
+        Object::Stream(s) => vec![s],
+        Object::Array(arr) => arr
+            .iter()
+            .filter_map(|o| match file.resolve(o) {
+                Object::Stream(s) => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    for stream in &streams {
+        let bytes = file.stream_bytes(stream).data;
+        for op in OperationParser::new(&bytes, 64) {
+            if let Operation::BeginMarked {
+                properties: Some(prop_obj),
+                ..
+            } = op
+            {
+                let resolved_dict = match prop_obj {
+                    Properties::Inline(d) => Some(Dict::clone(&d)),
+                    Properties::Named(name) => props_dict
+                        .as_ref()
+                        .and_then(|pd| pd.get_bytes(name.as_bytes()))
+                        .and_then(|v| file.resolve(v).as_dict().cloned()),
+                };
+                if let Some(d) = resolved_dict
+                    && let Some(lang) = file.get(&d, "Lang").as_string()
+                {
+                    let text = lang.to_text();
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && !is_valid_bcp47_lang(trimmed) {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_role_name(
@@ -3738,26 +4220,121 @@ fn heading_level(role: Option<StructureRole>) -> Option<u8> {
     }
 }
 
-/// Collects indirect object numbers of every font referenced by rendered content (page
-/// `/Resources`, Form `XObject`s, Tiling Patterns, Type 3 `/Resources`, and annotation `/AP`
-/// appearance streams) together with their `/DescendantFonts`, intentionally excluding unused
-/// `/AcroForm /DR` default resource fonts and orphan font objects.
-fn collect_rendered_font_ids(file: &File) -> HashSet<u32> {
-    let mut fonts = HashSet::new();
+fn check_font_dict_pdfua(
+    file: &File,
+    id: Option<ObjRef>,
+    dict: &Dict,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let subtype = file.get(dict, "Subtype");
+    let Some(subtype) = subtype.as_name() else {
+        return;
+    };
+    if *subtype == "Type0" {
+        check_type0_cmap_cidsysteminfo(file, id, dict, std_name, "ISO 14289-1, 7.21.3.1", report);
+        if !dict.contains_key("ToUnicode") && !type0_has_predefined_unicode_mapping(file, dict) {
+            report.push(
+                std_name,
+                "ISO 14289-1, 7.21.7",
+                "Type0 font must provide a /ToUnicode CMap for PDF/UA",
+                id,
+            );
+        } else if tounicode_has_forbidden_codepoints(file, dict) {
+            report.push(
+                std_name,
+                "ISO 14289-1, 7.21.7",
+                "Type0 /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
+                id,
+            );
+        }
+    } else if matches!(
+        subtype.as_bytes(),
+        b"Type1" | b"TrueType" | b"MMType1" | b"CIDFontType0" | b"CIDFontType2"
+    ) {
+        let embedded = file
+            .get(dict, "FontDescriptor")
+            .as_dict()
+            .is_some_and(|fd| {
+                fd.contains_key("FontFile")
+                    || fd.contains_key("FontFile2")
+                    || fd.contains_key("FontFile3")
+            });
+        if !embedded {
+            report.push(
+                std_name,
+                "ISO 14289-1, 7.21.4.1",
+                "all fonts must be embedded in PDF/UA",
+                id,
+            );
+        }
+        if *subtype == "CIDFontType2" {
+            let cid_map = file.get(dict, "CIDToGIDMap");
+            let valid_cid_map = matches!(cid_map, Object::Stream(_))
+                || cid_map.as_name().is_some_and(|n| *n == "Identity");
+            if !valid_cid_map {
+                report.push(
+                    std_name,
+                    "ISO 14289-1, 7.21.3.2",
+                    "CIDFontType2 font must specify /CIDToGIDMap as /Identity or a stream",
+                    id,
+                );
+            }
+        }
+        if matches!(subtype.as_bytes(), b"Type1" | b"TrueType" | b"MMType1") {
+            if dict.contains_key("ToUnicode") {
+                if tounicode_has_forbidden_codepoints(file, dict) {
+                    report.push(
+                        std_name,
+                        "ISO 14289-1, 7.21.7",
+                        "font /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
+                        id,
+                    );
+                }
+            } else if !has_standard_unicode_encoding(file, dict, subtype.as_bytes()) {
+                report.push(
+                    std_name,
+                    "ISO 14289-1, 7.21.7",
+                    "simple font without a standard Unicode-mappable encoding must include /ToUnicode",
+                    id,
+                );
+            }
+        }
+    }
+}
+
+/// Indirect font object numbers and direct inline font dictionaries referenced by rendered content.
+struct RenderedFonts {
+    indirect_ids: HashSet<u32>,
+    inline_dicts: Vec<(Option<ObjRef>, Dict)>,
+}
+
+/// Collects indirect object numbers and direct inline dictionaries of every font referenced by
+/// rendered content (page `/Resources`, Form `XObject`s, Tiling Patterns, Type 3 `/Resources`,
+/// `ExtGState` `/SMask` groups, and annotation `/AP` appearance streams) together with their
+/// `/DescendantFonts`, intentionally excluding unused `/AcroForm /DR` default resource fonts and
+/// orphan font objects.
+fn collect_rendered_fonts(file: &File) -> RenderedFonts {
+    let mut fonts = RenderedFonts {
+        indirect_ids: HashSet::new(),
+        inline_dicts: Vec::new(),
+    };
     let mut visited_streams: HashSet<u32> = HashSet::new();
 
     for page_idx in 0..file.page_count() {
         let Ok(page) = file.page(page_idx) else {
             continue;
         };
+        let page_id = page.id();
         if let Some(res) = page
             .attribute("Resources")
             .and_then(|o| file.resolve(o).as_dict().cloned())
         {
-            collect_fonts_in_resources(file, &res, &mut fonts, &mut visited_streams, 0);
+            collect_fonts_in_resources(file, &res, page_id, &mut fonts, &mut visited_streams, 0);
         }
         if let Object::Array(annots) = file.get(page.dict(), "Annots") {
             for annot_item in annots.iter() {
+                let annot_id = annot_item.as_reference().or(page_id);
                 let resolved = file.resolve(annot_item);
                 let Some(adict) = resolved.as_dict() else {
                     continue;
@@ -3769,7 +4346,14 @@ fn collect_rendered_font_ids(file: &File) -> HashSet<u32> {
                     let Some(entry) = ap.get(key) else {
                         continue;
                     };
-                    collect_fonts_in_ap_entry(file, entry, &mut fonts, &mut visited_streams, 0);
+                    collect_fonts_in_ap_entry(
+                        file,
+                        entry,
+                        annot_id,
+                        &mut fonts,
+                        &mut visited_streams,
+                        0,
+                    );
                 }
             }
         }
@@ -3780,13 +4364,15 @@ fn collect_rendered_font_ids(file: &File) -> HashSet<u32> {
 fn collect_fonts_in_ap_entry(
     file: &File,
     entry: &Object,
-    fonts: &mut HashSet<u32>,
+    fallback_owner: Option<ObjRef>,
+    fonts: &mut RenderedFonts,
     visited_streams: &mut HashSet<u32>,
     depth: usize,
 ) {
     if depth > 64 || visited_streams.len() > MAX_WALK {
         return;
     }
+    let owner = entry.as_reference().or(fallback_owner);
     if let Some(id) = entry.as_reference()
         && !visited_streams.insert(id.number)
     {
@@ -3795,12 +4381,19 @@ fn collect_fonts_in_ap_entry(
     match file.resolve(entry) {
         Object::Stream(stream) => {
             if let Some(res) = file.get(&stream.dict, "Resources").as_dict().cloned() {
-                collect_fonts_in_resources(file, &res, fonts, visited_streams, depth + 1);
+                collect_fonts_in_resources(file, &res, owner, fonts, visited_streams, depth + 1);
             }
         }
         Object::Dict(states) => {
             for (_, state_val) in states.iter() {
-                collect_fonts_in_ap_entry(file, state_val, fonts, visited_streams, depth + 1);
+                collect_fonts_in_ap_entry(
+                    file,
+                    state_val,
+                    owner,
+                    fonts,
+                    visited_streams,
+                    depth + 1,
+                );
             }
         }
         _ => {}
@@ -3810,7 +4403,8 @@ fn collect_fonts_in_ap_entry(
 fn collect_fonts_in_resources(
     file: &File,
     res: &Dict,
-    fonts: &mut HashSet<u32>,
+    owner: Option<ObjRef>,
+    fonts: &mut RenderedFonts,
     visited_streams: &mut HashSet<u32>,
     depth: usize,
 ) {
@@ -3819,16 +4413,20 @@ fn collect_fonts_in_resources(
     }
     if let Some(font_dict) = file.get(res, "Font").as_dict() {
         for (_, fval) in font_dict.iter() {
-            if let Some(fid) = fval.as_reference()
-                && !fonts.insert(fid.number)
-            {
-                continue;
+            if let Some(fid) = fval.as_reference() {
+                if !fonts.indirect_ids.insert(fid.number) {
+                    continue;
+                }
+            } else if let Object::Dict(inline_fd) = fval {
+                fonts.inline_dicts.push((owner, Dict::clone(inline_fd)));
             }
             if let Some(fd) = file.resolve(fval).as_dict() {
                 if let Object::Array(descendants) = file.get(fd, "DescendantFonts") {
                     for desc in descendants.iter() {
                         if let Some(did) = desc.as_reference() {
-                            fonts.insert(did.number);
+                            fonts.indirect_ids.insert(did.number);
+                        } else if let Object::Dict(inline_desc) = desc {
+                            fonts.inline_dicts.push((owner, Dict::clone(inline_desc)));
                         }
                     }
                 }
@@ -3838,7 +4436,14 @@ fn collect_fonts_in_resources(
                     .is_some_and(|n| *n == "Type3")
                     && let Some(t3_res) = file.get(fd, "Resources").as_dict().cloned()
                 {
-                    collect_fonts_in_resources(file, &t3_res, fonts, visited_streams, depth + 1);
+                    collect_fonts_in_resources(
+                        file,
+                        &t3_res,
+                        fval.as_reference().or(owner),
+                        fonts,
+                        visited_streams,
+                        depth + 1,
+                    );
                 }
             }
         }
@@ -3857,7 +4462,14 @@ fn collect_fonts_in_resources(
                     .is_some_and(|n| *n == "Form")
                 && let Some(xres) = file.get(&xstream.dict, "Resources").as_dict().cloned()
             {
-                collect_fonts_in_resources(file, &xres, fonts, visited_streams, depth + 1);
+                collect_fonts_in_resources(
+                    file,
+                    &xres,
+                    xval.as_reference().or(owner),
+                    fonts,
+                    visited_streams,
+                    depth + 1,
+                );
             }
         }
     }
@@ -3871,7 +4483,14 @@ fn collect_fonts_in_resources(
             if let Object::Stream(pstream) = file.resolve(pval)
                 && let Some(pres) = file.get(&pstream.dict, "Resources").as_dict().cloned()
             {
-                collect_fonts_in_resources(file, &pres, fonts, visited_streams, depth + 1);
+                collect_fonts_in_resources(
+                    file,
+                    &pres,
+                    pval.as_reference().or(owner),
+                    fonts,
+                    visited_streams,
+                    depth + 1,
+                );
             }
         }
     }
@@ -3890,7 +4509,14 @@ fn collect_fonts_in_resources(
                 if let Object::Stream(g_stream) = file.resolve(g)
                     && let Some(gres) = file.get(&g_stream.dict, "Resources").as_dict().cloned()
                 {
-                    collect_fonts_in_resources(file, &gres, fonts, visited_streams, depth + 1);
+                    collect_fonts_in_resources(
+                        file,
+                        &gres,
+                        g.as_reference().or(owner),
+                        fonts,
+                        visited_streams,
+                        depth + 1,
+                    );
                 }
             }
         }
@@ -3931,6 +4557,354 @@ fn note_color_space(file: &File, obj: &Object, gray: &mut bool, rgb: &mut bool, 
     }
 }
 
+#[derive(Default)]
+struct SeparationTracker {
+    seen: HashMap<String, (String, String)>,
+    reported: HashSet<String>,
+}
+
+fn resolve_color_space_icc(file: &File, obj: &Object) -> Option<IccSpace> {
+    match file.resolve(obj) {
+        Object::Name(n) => match n.as_bytes() {
+            b"DeviceGray" | b"G" => Some(IccSpace::Gray),
+            b"DeviceRGB" | b"RGB" => Some(IccSpace::Rgb),
+            b"DeviceCMYK" | b"CMYK" => Some(IccSpace::Cmyk),
+            _ => None,
+        },
+        Object::Array(arr) => {
+            let first = arr
+                .first()
+                .and_then(|o| file.resolve(o).as_name().cloned())?;
+            match first.as_bytes() {
+                b"DeviceGray" | b"G" | b"CalGray" => Some(IccSpace::Gray),
+                b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(IccSpace::Rgb),
+                b"DeviceCMYK" | b"CMYK" => Some(IccSpace::Cmyk),
+                b"ICCBased" => {
+                    let stream = match arr.get(1).map(|o| file.resolve(o)) {
+                        Some(Object::Stream(s)) => s,
+                        _ => return None,
+                    };
+                    match file.get(&stream.dict, "N").as_int() {
+                        Some(1) => Some(IccSpace::Gray),
+                        Some(3) => Some(IccSpace::Rgb),
+                        Some(4) => Some(IccSpace::Cmyk),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn color_space_signature(file: &File, obj: &Object, depth: usize) -> String {
+    if depth > 8 {
+        return "?".to_owned();
+    }
+    match file.resolve(obj) {
+        Object::Name(n) => n.to_text().into_owned(),
+        Object::Array(arr) => {
+            let Some(first) = arr.first().and_then(|o| file.resolve(o).as_name().cloned()) else {
+                return "[]".to_owned();
+            };
+            let tag = first.to_text();
+            match first.as_bytes() {
+                b"ICCBased" => {
+                    if let Some(arg) = arr.get(1) {
+                        if let Some(r) = arg.as_reference() {
+                            return format!("ICCBased:ref:{}", r.number);
+                        }
+                        if let Object::Stream(s) = file.resolve(arg) {
+                            let n = file.get(&s.dict, "N").as_int().unwrap_or(0);
+                            let data = file.stream_bytes(&s).data;
+                            return format!("ICCBased:{n}:len={}", data.len());
+                        }
+                    }
+                    "ICCBased".to_owned()
+                }
+                b"CalGray" | b"CalRGB" | b"Lab" => format!("{tag}:cal"),
+                b"Indexed" => {
+                    let base = arr
+                        .get(1)
+                        .map(|b| color_space_signature(file, b, depth + 1))
+                        .unwrap_or_default();
+                    format!("Indexed:{base}")
+                }
+                _ => tag.into_owned(),
+            }
+        }
+        _ => "other".to_owned(),
+    }
+}
+
+fn function_signature(file: &File, obj: &Object) -> String {
+    if let Some(r) = obj.as_reference() {
+        // Resolve so identical inline vs indirect function definitions compare by content when
+        // small, while distinct stream programs hash their decoded bytes.
+        match file.object(r) {
+            Object::Dict(d) => return format_function_dict(file, &d, None),
+            Object::Stream(s) => {
+                let data = file.stream_bytes(&s).data;
+                return format_function_dict(file, &s.dict, Some(&data));
+            }
+            _ => return format!("ref:{}", r.number),
+        }
+    }
+    match file.resolve(obj) {
+        Object::Dict(d) => format_function_dict(file, &d, None),
+        Object::Stream(s) => {
+            let data = file.stream_bytes(&s).data;
+            format_function_dict(file, &s.dict, Some(&data))
+        }
+        _ => "other".to_owned(),
+    }
+}
+
+fn format_function_dict(file: &File, dict: &Dict, stream_data: Option<&[u8]>) -> String {
+    let ftype = file.get(dict, "FunctionType").as_int().unwrap_or(-1);
+    let num_list = |key: &str| -> String {
+        match file.get(dict, key) {
+            Object::Array(arr) => arr
+                .iter()
+                .map(|o| {
+                    file.resolve(o)
+                        .as_f64()
+                        .map_or_else(|| "?".to_owned(), |v| format!("{v:.4}"))
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            _ => String::new(),
+        }
+    };
+    let n_exp = file
+        .get(dict, "N")
+        .as_f64()
+        .map_or_else(String::new, |v| format!("{v:.4}"));
+    let stream_sig = stream_data.map_or_else(String::new, |b| {
+        let h = rupdf_codec::crypto::sha256(b);
+        format!(":{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3])
+    });
+    format!(
+        "fn{ftype}:D[{}]:R[{}]:C0[{}]:C1[{}]:N{n_exp}{stream_sig}",
+        num_list("Domain"),
+        num_list("Range"),
+        num_list("C0"),
+        num_list("C1"),
+    )
+}
+
+/// Validates ICCBased profiles (`6.2.4.2`) and Separation/DeviceN colorant consistency (`6.2.4.4`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive color-space validator threads file, object, PDF/A profile, dedup sets, tracker, report, and depth"
+)]
+fn inspect_color_space_rules(
+    file: &File,
+    obj: &Object,
+    pdf_a: PdfALevel,
+    std_name: &'static str,
+    checked_icc_ids: &mut HashSet<u32>,
+    sep_tracker: &mut SeparationTracker,
+    report: &mut ConformanceReport,
+    depth: usize,
+) {
+    if depth > 16 {
+        return;
+    }
+    let Object::Array(arr) = file.resolve(obj) else {
+        return;
+    };
+    let Some(first) = arr.first().and_then(|o| file.resolve(o).as_name().cloned()) else {
+        return;
+    };
+    let part = pdf_a.part();
+    let sep_clause = match part {
+        1 => "ISO 19005-1, 6.2.3",
+        4 => "ISO 19005-4, 6.2.4.4",
+        _ => "ISO 19005-2, 6.2.4.4",
+    };
+
+    match first.as_bytes() {
+        b"ICCBased" => {
+            if let Some(arg) = arr.get(1) {
+                let stream_ref = arg.as_reference();
+                if stream_ref.is_none_or(|r| checked_icc_ids.insert(r.number))
+                    && let Object::Stream(s) = file.resolve(arg)
+                {
+                    let bytes = file.stream_bytes(&s).data;
+                    validate_icc_profile_bytes(
+                        &bytes,
+                        file.get(&s.dict, "N").as_int(),
+                        false,
+                        pdf_a,
+                        stream_ref,
+                        std_name,
+                        report,
+                    );
+                }
+            }
+        }
+        b"Indexed" | b"I" => {
+            if let Some(base) = arr.get(1) {
+                inspect_color_space_rules(
+                    file,
+                    base,
+                    pdf_a,
+                    std_name,
+                    checked_icc_ids,
+                    sep_tracker,
+                    report,
+                    depth + 1,
+                );
+            }
+        }
+        b"Separation" => {
+            if let Some(alt) = arr.get(2) {
+                inspect_color_space_rules(
+                    file,
+                    alt,
+                    pdf_a,
+                    std_name,
+                    checked_icc_ids,
+                    sep_tracker,
+                    report,
+                    depth + 1,
+                );
+            }
+            if let (Some(cname_obj), Some(alt), Some(tint)) = (arr.get(1), arr.get(2), arr.get(3))
+                && let Some(cname) = file.resolve(cname_obj).as_name()
+            {
+                let name = cname.to_text().into_owned();
+                if name != "All" && name != "None" {
+                    let sig = (
+                        color_space_signature(file, alt, 0),
+                        function_signature(file, tint),
+                    );
+                    if let Some(prev) = sep_tracker.seen.get(&name) {
+                        if *prev != sig && sep_tracker.reported.insert(name.clone()) {
+                            report.push(
+                                std_name,
+                                sep_clause,
+                                format!(
+                                    "Separation colorant '{name}' is defined with inconsistent alternate color space or tint transform"
+                                ),
+                                obj.as_reference(),
+                            );
+                        }
+                    } else {
+                        sep_tracker.seen.insert(name, sig);
+                    }
+                }
+            }
+        }
+        b"DeviceN" => {
+            if let Some(alt) = arr.get(2) {
+                inspect_color_space_rules(
+                    file,
+                    alt,
+                    pdf_a,
+                    std_name,
+                    checked_icc_ids,
+                    sep_tracker,
+                    report,
+                    depth + 1,
+                );
+            }
+            if let Some(attr_obj) = arr.get(4)
+                && let Some(attrs) = file.resolve(attr_obj).as_dict()
+            {
+                let mut process_components: HashSet<String> = HashSet::new();
+                if let Some(proc_dict) = file.get(attrs, "Process").as_dict() {
+                    if let Some(proc_cs) = proc_dict.get("ColorSpace") {
+                        inspect_color_space_rules(
+                            file,
+                            proc_cs,
+                            pdf_a,
+                            std_name,
+                            checked_icc_ids,
+                            sep_tracker,
+                            report,
+                            depth + 1,
+                        );
+                    }
+                    if let Object::Array(comps) = file.get(proc_dict, "Components") {
+                        for comp in comps.iter() {
+                            if let Some(n) = file.resolve(comp).as_name() {
+                                process_components.insert(n.to_text().into_owned());
+                            }
+                        }
+                    }
+                }
+                let colorants_obj = file.get(attrs, "Colorants");
+                let colorants_dict = colorants_obj.as_dict();
+                if let Some(cdict) = colorants_dict {
+                    for (key, val) in cdict.iter() {
+                        inspect_color_space_rules(
+                            file,
+                            val,
+                            pdf_a,
+                            std_name,
+                            checked_icc_ids,
+                            sep_tracker,
+                            report,
+                            depth + 1,
+                        );
+                        let valid_sep = matches!(
+                            file.resolve(val),
+                            Object::Array(sep_arr)
+                                if sep_arr.first().and_then(|o| file.resolve(o).as_name().cloned()).is_some_and(|n| n == "Separation")
+                        );
+                        if !valid_sep {
+                            report.push(
+                                std_name,
+                                sep_clause,
+                                format!(
+                                    "DeviceN /Colorants entry '{}' must be a Separation color space",
+                                    key.to_text()
+                                ),
+                                obj.as_reference(),
+                            );
+                        }
+                    }
+                }
+                let is_nchannel = file
+                    .get(attrs, "Subtype")
+                    .as_name()
+                    .is_some_and(|n| *n == "NChannel");
+                if is_nchannel
+                    && let Some(Object::Array(names)) = arr.get(1).map(|o| file.resolve(o))
+                {
+                    for item in names.iter() {
+                        if let Some(cname) = file.resolve(item).as_name() {
+                            let cname_str = cname.to_text();
+                            let is_standard_or_process = matches!(
+                                cname_str.as_ref(),
+                                "Cyan" | "Magenta" | "Yellow" | "Black" | "None" | "All"
+                            ) || process_components
+                                .contains(cname_str.as_ref());
+                            if !is_standard_or_process
+                                && !colorants_dict
+                                    .is_some_and(|cd| cd.contains_key(cname_str.as_ref()))
+                            {
+                                report.push(
+                                    std_name,
+                                    sep_clause,
+                                    format!(
+                                        "NChannel DeviceN spot colorant '{cname_str}' is missing from /Attributes /Colorants"
+                                    ),
+                                    obj.as_reference(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, Copy)]
 struct DefaultColorSpaces {
     gray: bool,
@@ -3943,6 +4917,87 @@ struct InlineImageFlags {
     interpolate: bool,
     lzw: bool,
     jpx_or_jbig2: bool,
+    undefined_operator: Option<String>,
+    invalid_ri: bool,
+}
+
+/// Returns whether `op` is a standard PDF content stream operator defined in ISO 32000-1 / -2.
+fn is_standard_pdf_operator(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"w" | b"J"
+            | b"j"
+            | b"M"
+            | b"d"
+            | b"ri"
+            | b"i"
+            | b"gs"
+            | b"q"
+            | b"Q"
+            | b"cm"
+            | b"m"
+            | b"l"
+            | b"c"
+            | b"v"
+            | b"y"
+            | b"h"
+            | b"re"
+            | b"S"
+            | b"s"
+            | b"f"
+            | b"F"
+            | b"f*"
+            | b"B"
+            | b"B*"
+            | b"b"
+            | b"b*"
+            | b"n"
+            | b"W"
+            | b"W*"
+            | b"BT"
+            | b"ET"
+            | b"Tc"
+            | b"Tw"
+            | b"Tz"
+            | b"TL"
+            | b"Tf"
+            | b"Tr"
+            | b"Ts"
+            | b"Td"
+            | b"TD"
+            | b"Tm"
+            | b"T*"
+            | b"Tj"
+            | b"TJ"
+            | b"'"
+            | b"\""
+            | b"d0"
+            | b"d1"
+            | b"CS"
+            | b"cs"
+            | b"SC"
+            | b"SCN"
+            | b"sc"
+            | b"scn"
+            | b"G"
+            | b"g"
+            | b"RG"
+            | b"rg"
+            | b"K"
+            | b"k"
+            | b"sh"
+            | b"BI"
+            | b"ID"
+            | b"EI"
+            | b"Do"
+            | b"MP"
+            | b"DP"
+            | b"BMC"
+            | b"BDC"
+            | b"EMC"
+            | b"BX"
+            | b"EX"
+    )
 }
 
 fn note_color_space_with_defaults(
@@ -3970,7 +5025,7 @@ fn note_color_space_with_defaults(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive conformance scan threads file, page/resource context, PDF/A target, visited sets, and color/transparency/interpolate flags"
+    reason = "recursive conformance scan threads file, page/resource context, PDF/A target, blending space, dedup sets, and color/transparency/inline flags"
 )]
 fn walk_page_and_nested_streams(
     file: &File,
@@ -3978,8 +5033,12 @@ fn walk_page_and_nested_streams(
     page_res: Option<&Dict>,
     pdf_a: PdfALevel,
     std_name: &'static str,
+    effective_space: Option<IccSpace>,
+    reported_color_spaces: &mut HashSet<&'static str>,
     visited: &mut HashSet<ObjRef>,
     checked_extgstates: &mut HashSet<u32>,
+    checked_icc_ids: &mut HashSet<u32>,
+    sep_tracker: &mut SeparationTracker,
     mask_image_ids: &mut HashSet<u32>,
     gray: &mut bool,
     rgb: &mut bool,
@@ -4010,8 +5069,12 @@ fn walk_page_and_nested_streams(
             res,
             pdf_a,
             std_name,
+            effective_space,
+            reported_color_spaces,
             visited,
             checked_extgstates,
+            checked_icc_ids,
+            sep_tracker,
             mask_image_ids,
             gray,
             rgb,
@@ -4054,8 +5117,12 @@ fn walk_page_and_nested_streams(
                     page_res,
                     pdf_a,
                     std_name,
+                    effective_space,
+                    reported_color_spaces,
                     visited,
                     checked_extgstates,
+                    checked_icc_ids,
+                    sep_tracker,
                     mask_image_ids,
                     gray,
                     rgb,
@@ -4071,7 +5138,7 @@ fn walk_page_and_nested_streams(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive appearance conformance scan threads file, entry/resources, PDF/A target, visited sets, and color/transparency/inline flags"
+    reason = "recursive appearance conformance scan threads file, entry/resources, PDF/A target, blending space, dedup sets, and flags"
 )]
 fn walk_appearance_entry(
     file: &File,
@@ -4079,8 +5146,12 @@ fn walk_appearance_entry(
     fallback_res: Option<&Dict>,
     pdf_a: PdfALevel,
     std_name: &'static str,
+    effective_space: Option<IccSpace>,
+    reported_color_spaces: &mut HashSet<&'static str>,
     visited: &mut HashSet<ObjRef>,
     checked_extgstates: &mut HashSet<u32>,
+    checked_icc_ids: &mut HashSet<u32>,
+    sep_tracker: &mut SeparationTracker,
     mask_image_ids: &mut HashSet<u32>,
     gray: &mut bool,
     rgb: &mut bool,
@@ -4102,8 +5173,13 @@ fn walk_appearance_entry(
                 fallback_res,
                 pdf_a,
                 std_name,
+                effective_space,
+                false,
+                reported_color_spaces,
                 visited,
                 checked_extgstates,
+                checked_icc_ids,
+                sep_tracker,
                 mask_image_ids,
                 gray,
                 rgb,
@@ -4128,8 +5204,13 @@ fn walk_appearance_entry(
                         fallback_res,
                         pdf_a,
                         std_name,
+                        effective_space,
+                        false,
+                        reported_color_spaces,
                         visited,
                         checked_extgstates,
+                        checked_icc_ids,
+                        sep_tracker,
                         mask_image_ids,
                         gray,
                         rgb,
@@ -4148,7 +5229,7 @@ fn walk_appearance_entry(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive form/pattern conformance scan threads file, stream/resources, PDF/A target, visited sets, flags, report, and depth"
+    reason = "recursive form/pattern conformance scan threads file, stream/resources, PDF/A target, blending space, alpha-mask flag, dedup sets, flags, report, and depth"
 )]
 fn walk_form_or_pattern_stream(
     file: &File,
@@ -4156,12 +5237,17 @@ fn walk_form_or_pattern_stream(
     fallback_res: Option<&Dict>,
     pdf_a: PdfALevel,
     std_name: &'static str,
+    parent_space: Option<IccSpace>,
+    ignore_device_colors: bool,
+    reported_color_spaces: &mut HashSet<&'static str>,
     visited: &mut HashSet<ObjRef>,
     checked_extgstates: &mut HashSet<u32>,
+    checked_icc_ids: &mut HashSet<u32>,
+    sep_tracker: &mut SeparationTracker,
     mask_image_ids: &mut HashSet<u32>,
-    gray: &mut bool,
-    rgb: &mut bool,
-    cmyk: &mut bool,
+    parent_gray: &mut bool,
+    parent_rgb: &mut bool,
+    parent_cmyk: &mut bool,
     transparency: &mut bool,
     inline_flags: &mut InlineImageFlags,
     report: &mut ConformanceReport,
@@ -4170,6 +5256,12 @@ fn walk_form_or_pattern_stream(
     if depth > 64 {
         return;
     }
+    let is_uncolored_pattern = file.get(&stream.dict, "PatternType").as_int() == Some(1)
+        && file.get(&stream.dict, "PaintType").as_int() == Some(2);
+    let skip_colors = ignore_device_colors || is_uncolored_pattern;
+
+    let mut local_space = parent_space;
+    let mut has_own_blending_space = false;
     if let Some(group) = file.get(&stream.dict, "Group").as_dict() {
         if file
             .get(group, "S")
@@ -4179,44 +5271,116 @@ fn walk_form_or_pattern_stream(
             *transparency = true;
         }
         if let Some(cs) = group.get("CS") {
-            note_color_space(file, cs, gray, rgb, cmyk);
+            inspect_color_space_rules(
+                file,
+                cs,
+                pdf_a,
+                std_name,
+                checked_icc_ids,
+                sep_tracker,
+                report,
+                0,
+            );
+            if !skip_colors {
+                let mut g = false;
+                let mut r = false;
+                let mut c = false;
+                note_color_space(file, cs, &mut g, &mut r, &mut c);
+                check_device_colors_dedup(
+                    report,
+                    reported_color_spaces,
+                    std_name,
+                    pdf_a,
+                    g,
+                    r,
+                    c,
+                    parent_space,
+                );
+            }
+            if let Some(blend) = resolve_color_space_icc(file, cs) {
+                local_space = Some(blend);
+                has_own_blending_space = true;
+            }
         }
     }
+
     let own_res = file.get(&stream.dict, "Resources").as_dict().cloned();
     let active_res = own_res.as_ref().or(fallback_res);
     let bytes = file.stream_bytes(stream).data;
-    scan_content_bytes(file, &bytes, active_res, gray, rgb, cmyk, inline_flags);
+
+    let mut local_gray = false;
+    let mut local_rgb = false;
+    let mut local_cmyk = false;
+    scan_content_bytes(
+        file,
+        &bytes,
+        active_res,
+        &mut local_gray,
+        &mut local_rgb,
+        &mut local_cmyk,
+        inline_flags,
+    );
     if let Some(res) = own_res.as_ref() {
         walk_resources_recursively(
             file,
             res,
             pdf_a,
             std_name,
+            local_space,
+            reported_color_spaces,
             visited,
             checked_extgstates,
+            checked_icc_ids,
+            sep_tracker,
             mask_image_ids,
-            gray,
-            rgb,
-            cmyk,
+            &mut local_gray,
+            &mut local_rgb,
+            &mut local_cmyk,
             transparency,
             inline_flags,
             report,
             depth + 1,
         );
     }
+
+    if !skip_colors {
+        if has_own_blending_space && local_space != parent_space {
+            // ISO 19005-2/4 6.2.4.3: device colors inside a transparency group with its own
+            // blending color space validate against that blending color space rather than leaking
+            // to the enclosing page's OutputIntent.
+            check_device_colors_dedup(
+                report,
+                reported_color_spaces,
+                std_name,
+                pdf_a,
+                local_gray,
+                local_rgb,
+                local_cmyk,
+                local_space,
+            );
+        } else {
+            *parent_gray |= local_gray;
+            *parent_rgb |= local_rgb;
+            *parent_cmyk |= local_cmyk;
+        }
+    }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive resource conformance scan threads file, resources, PDF/A target, visited sets, flags, report, and depth"
+    reason = "recursive resource conformance scan threads file, resources, PDF/A target, blending space, dedup sets, flags, report, and depth"
 )]
 fn walk_resources_recursively(
     file: &File,
     res: &Dict,
     pdf_a: PdfALevel,
     std_name: &'static str,
+    effective_space: Option<IccSpace>,
+    reported_color_spaces: &mut HashSet<&'static str>,
     visited: &mut HashSet<ObjRef>,
     checked_extgstates: &mut HashSet<u32>,
+    checked_icc_ids: &mut HashSet<u32>,
+    sep_tracker: &mut SeparationTracker,
     mask_image_ids: &mut HashSet<u32>,
     gray: &mut bool,
     rgb: &mut bool,
@@ -4231,6 +5395,20 @@ fn walk_resources_recursively(
     }
     let cs_obj = file.get(res, "ColorSpace");
     let cs_dict = cs_obj.as_dict();
+    if let Some(cs_map) = cs_dict {
+        for (_, cs_val) in cs_map.iter() {
+            inspect_color_space_rules(
+                file,
+                cs_val,
+                pdf_a,
+                std_name,
+                checked_icc_ids,
+                sep_tracker,
+                report,
+                0,
+            );
+        }
+    }
     let defaults = DefaultColorSpaces {
         gray: cs_dict.is_some_and(|d| d.contains_key("DefaultGray")),
         rgb: cs_dict.is_some_and(|d| d.contains_key("DefaultRGB")),
@@ -4251,6 +5429,10 @@ fn walk_resources_recursively(
                         if let Some(sm_dict) = sm_res.as_dict()
                             && let Some(g) = sm_dict.get("G")
                         {
+                            let is_alpha_mask = file
+                                .get(sm_dict, "S")
+                                .as_name()
+                                .is_some_and(|n| *n == "Alpha");
                             if let Some(gid) = g.as_reference()
                                 && !visited.insert(gid)
                             {
@@ -4263,8 +5445,13 @@ fn walk_resources_recursively(
                                     Some(res),
                                     pdf_a,
                                     std_name,
+                                    effective_space,
+                                    is_alpha_mask,
+                                    reported_color_spaces,
                                     visited,
                                     checked_extgstates,
+                                    checked_icc_ids,
+                                    sep_tracker,
                                     mask_image_ids,
                                     gray,
                                     rgb,
@@ -4286,6 +5473,16 @@ fn walk_resources_recursively(
             if let Some(sd) = file.resolve(sh_val).as_dict()
                 && let Some(cs) = sd.get("ColorSpace")
             {
+                inspect_color_space_rules(
+                    file,
+                    cs,
+                    pdf_a,
+                    std_name,
+                    checked_icc_ids,
+                    sep_tracker,
+                    report,
+                    0,
+                );
                 note_color_space_with_defaults(file, cs, defaults, gray, rgb, cmyk);
             }
         }
@@ -4305,8 +5502,13 @@ fn walk_resources_recursively(
                         Some(res),
                         pdf_a,
                         std_name,
+                        effective_space,
+                        false,
+                        reported_color_spaces,
                         visited,
                         checked_extgstates,
+                        checked_icc_ids,
+                        sep_tracker,
                         mask_image_ids,
                         gray,
                         rgb,
@@ -4322,10 +5524,52 @@ fn walk_resources_recursively(
                         && let Some(sd) = file.resolve(sh).as_dict()
                         && let Some(cs) = sd.get("ColorSpace")
                     {
+                        inspect_color_space_rules(
+                            file,
+                            cs,
+                            pdf_a,
+                            std_name,
+                            checked_icc_ids,
+                            sep_tracker,
+                            report,
+                            0,
+                        );
                         note_color_space_with_defaults(file, cs, defaults, gray, rgb, cmyk);
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    if let Some(font_dict) = file.get(res, "Font").as_dict() {
+        for (_, fval) in font_dict.iter() {
+            if let Some(fd) = file.resolve(fval).as_dict()
+                && file
+                    .get(fd, "Subtype")
+                    .as_name()
+                    .is_some_and(|n| *n == "Type3")
+                && let Some(t3_res) = file.get(fd, "Resources").as_dict().cloned()
+            {
+                walk_resources_recursively(
+                    file,
+                    &t3_res,
+                    pdf_a,
+                    std_name,
+                    effective_space,
+                    reported_color_spaces,
+                    visited,
+                    checked_extgstates,
+                    checked_icc_ids,
+                    sep_tracker,
+                    mask_image_ids,
+                    gray,
+                    rgb,
+                    cmyk,
+                    transparency,
+                    inline_flags,
+                    report,
+                    depth + 1,
+                );
             }
         }
     }
@@ -4345,8 +5589,13 @@ fn walk_resources_recursively(
                             Some(res),
                             pdf_a,
                             std_name,
+                            effective_space,
+                            false,
+                            reported_color_spaces,
                             visited,
                             checked_extgstates,
+                            checked_icc_ids,
+                            sep_tracker,
                             mask_image_ids,
                             gray,
                             rgb,
@@ -4374,6 +5623,16 @@ fn walk_resources_recursively(
                         if file.get(&xstream.dict, "ImageMask").as_bool() != Some(true)
                             && let Some(cs) = xstream.dict.get("ColorSpace")
                         {
+                            inspect_color_space_rules(
+                                file,
+                                cs,
+                                pdf_a,
+                                std_name,
+                                checked_icc_ids,
+                                sep_tracker,
+                                report,
+                                0,
+                            );
                             note_color_space_with_defaults(file, cs, defaults, gray, rgb, cmyk);
                         }
                     }
@@ -4465,6 +5724,24 @@ fn scan_content_bytes(
                         None => img_cs,
                     };
                     note_color_space_with_defaults(file, resolved_cs, defaults, gray, rgb, cmyk);
+                }
+            }
+            Operation::RenderingIntent(name) => {
+                if !matches!(
+                    name.as_bytes(),
+                    b"RelativeColorimetric"
+                        | b"AbsoluteColorimetric"
+                        | b"Perceptual"
+                        | b"Saturation"
+                ) {
+                    inline_flags.invalid_ri = true;
+                }
+            }
+            Operation::Other { operator, .. } => {
+                if inline_flags.undefined_operator.is_none()
+                    && !is_standard_pdf_operator(operator.as_bytes())
+                {
+                    inline_flags.undefined_operator = Some(operator.to_text().into_owned());
                 }
             }
             _ => {}
@@ -5083,6 +6360,329 @@ mod tests {
                 .iter()
                 .any(|v| v.clause == "ISO 19005-4, 6.7.3"),
             "expected PDF/A-4e pdfaid:conformance='E' violation: {r4e}"
+        );
+    }
+
+    #[test]
+    fn unembedded_inline_ap_font_is_caught_in_pdfa_and_pdfua() {
+        let base = make_pdfa4_file(false, false, &[]);
+        let mut edit = Edit::new(&base);
+
+        // Build an annotation with an inline (direct dictionary) unembedded Helvetica font inside
+        // /AP /N /Resources /Font — previously invisible to indirect-only font collection.
+        let mut inline_font = Dict::new();
+        inline_font.set("Type", Object::name("Font"));
+        inline_font.set("Subtype", Object::name("Type1"));
+        inline_font.set("BaseFont", Object::name("Helvetica"));
+        inline_font.set("Encoding", Object::name("WinAnsiEncoding"));
+
+        let mut fonts = Dict::new();
+        fonts.set("F1", inline_font);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+
+        let mut ap_dict = Dict::new();
+        ap_dict.set("Type", Object::name("XObject"));
+        ap_dict.set("Subtype", Object::name("Form"));
+        ap_dict.set("FormType", 1);
+        ap_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(20),
+            ],
+        );
+        ap_dict.set("Resources", res);
+        let ap_ref = edit.add(Stream::new(
+            ap_dict,
+            b"BT /F1 10 Tf (Signed) Tj ET".to_vec(),
+        ));
+
+        let mut ap = Dict::new();
+        ap.set("N", ap_ref);
+        let mut annot = Dict::new();
+        annot.set("Type", Object::name("Annot"));
+        annot.set("Subtype", Object::name("Widget"));
+        annot.set("F", 4);
+        annot.set(
+            "Rect",
+            vec![
+                Object::Int(10),
+                Object::Int(10),
+                Object::Int(110),
+                Object::Int(30),
+            ],
+        );
+        annot.set("AP", ap);
+        let annot_ref = edit.add(annot);
+
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+        edit.update_dict(page_id, |d| {
+            d.set("Annots", vec![Object::Reference(annot_ref)]);
+        })
+        .expect("attach annot");
+        let doc = edit.commit();
+
+        let pdfa_rep = check_conformance(&doc, Conformance::pdf_a(PdfALevel::A2b));
+        assert!(
+            pdfa_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-2, 6.2.11.4" && v.message.contains("Helvetica")),
+            "expected unembedded inline /AP font to fail PDF/A-2b: {pdfa_rep}"
+        );
+
+        let pdfua_rep = check_conformance(&doc, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            pdfua_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-1, 7.21.4.1"),
+            "expected unembedded inline /AP font to fail PDF/UA-1: {pdfua_rep}"
+        );
+    }
+
+    #[test]
+    fn transparency_blending_group_allows_matching_device_color_and_catches_missed_rules() {
+        // 1. Page has CMYK OutputIntent, and a Form XObject inside has an RGB ICCBased
+        // transparency blending group that draws DeviceRGB -> MUST PASS 6.2.4.3 in PDF/A-4!
+        let base = make_pdfa4_file(true, false, &[]);
+        let mut edit = Edit::new(&base);
+
+        let cmyk_icc = write_profile(&ProfileSpec {
+            version: IccVersion::V4,
+            description: "CMYK",
+            model: ProfileModel::Cmyk,
+        });
+        let mut cmyk_dict = Dict::new();
+        cmyk_dict.set("N", 4);
+        cmyk_dict.set("Filter", Object::name("FlateDecode"));
+        let cmyk_ref = edit.add(Stream::new(cmyk_dict, encode_flate(&cmyk_icc, 6)));
+
+        let mut cmyk_oi = Dict::new();
+        cmyk_oi.set("Type", Object::name("OutputIntent"));
+        cmyk_oi.set("S", Object::name("GTS_PDFA1"));
+        cmyk_oi.set("OutputConditionIdentifier", PdfString::from_text("FOGRA39"));
+        cmyk_oi.set("DestOutputProfile", cmyk_ref);
+        let cmyk_oi_ref = edit.add(cmyk_oi);
+        edit.update_root(|root| {
+            root.set("OutputIntents", vec![Object::Reference(cmyk_oi_ref)]);
+        });
+
+        let srgb_icc = write_profile(&ProfileSpec {
+            version: IccVersion::V4,
+            description: "sRGB",
+            model: ProfileModel::srgb(),
+        });
+        let mut srgb_dict = Dict::new();
+        srgb_dict.set("N", 3);
+        srgb_dict.set("Filter", Object::name("FlateDecode"));
+        let srgb_ref = edit.add(Stream::new(srgb_dict, encode_flate(&srgb_icc, 6)));
+
+        let mut group = Dict::new();
+        group.set("Type", Object::name("Group"));
+        group.set("S", Object::name("Transparency"));
+        group.set(
+            "CS",
+            vec![Object::name("ICCBased"), Object::Reference(srgb_ref)],
+        );
+
+        let mut form_dict = Dict::new();
+        form_dict.set("Type", Object::name("XObject"));
+        form_dict.set("Subtype", Object::name("Form"));
+        form_dict.set("FormType", 1);
+        form_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(50),
+                Object::Int(50),
+            ],
+        );
+        form_dict.set("Group", group);
+        let form_ref = edit.add(Stream::new(form_dict, b"1 0 0 rg 0 0 10 10 re f".to_vec()));
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Fm1", form_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let page_content = edit.add(Stream::new(Dict::new(), b"/Fm1 Do".to_vec()));
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", page_content);
+        })
+        .expect("update page");
+        let ok_doc = edit.commit();
+        let ok_rep = check_conformance(&ok_doc, Conformance::pdf_a(PdfALevel::A4));
+        assert!(
+            !ok_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.2.4.3"),
+            "DeviceRGB inside an RGB ICCBased transparency group must not false-alarm 6.2.4.3: {ok_rep}"
+        );
+
+        // 2. Undefined operator inside BX/EX (6.2.2) + inconsistent Separation definitions (6.2.4.4).
+        let mut edit2 = Edit::new(&ok_doc);
+        let mut tint1 = Dict::new();
+        tint1.set("FunctionType", 2);
+        tint1.set("Domain", vec![Object::Int(0), Object::Int(1)]);
+        tint1.set(
+            "C0",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(0),
+            ],
+        );
+        tint1.set(
+            "C1",
+            vec![
+                Object::Int(1),
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(0),
+            ],
+        );
+        tint1.set("N", 1);
+
+        let mut tint2 = Dict::new();
+        tint2.set("FunctionType", 2);
+        tint2.set("Domain", vec![Object::Int(0), Object::Int(1)]);
+        tint2.set(
+            "C0",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(0),
+            ],
+        );
+        tint2.set(
+            "C1",
+            vec![
+                Object::Int(0),
+                Object::Int(1),
+                Object::Int(0),
+                Object::Int(0),
+            ],
+        );
+        tint2.set("N", 1);
+
+        let mut cs_dict = Dict::new();
+        cs_dict.set(
+            "CS1",
+            vec![
+                Object::name("Separation"),
+                Object::name("SpotRed"),
+                Object::name("DeviceCMYK"),
+                Object::from(tint1),
+            ],
+        );
+        cs_dict.set(
+            "CS2",
+            vec![
+                Object::name("Separation"),
+                Object::name("SpotRed"),
+                Object::name("DeviceCMYK"),
+                Object::from(tint2),
+            ],
+        );
+        let mut res2 = Dict::new();
+        res2.set("ColorSpace", cs_dict);
+        let bad_content = edit2.add(Stream::new(
+            Dict::new(),
+            b"BX /BadOp 1 2 bogus_op EX /NotAnIntent ri".to_vec(),
+        ));
+        edit2
+            .update_dict(page_id, |d| {
+                d.set("Resources", res2);
+                d.set("Contents", bad_content);
+            })
+            .expect("update page 2");
+        let bad_doc = edit2.commit();
+        let bad_rep = check_conformance(&bad_doc, Conformance::pdf_a(PdfALevel::A4));
+        assert!(
+            bad_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.2.2"),
+            "expected undefined operator inside BX/EX to fail 6.2.2: {bad_rep}"
+        );
+        assert!(
+            bad_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.2.4"),
+            "expected invalid `ri` operator to fail 6.2.4: {bad_rep}"
+        );
+        assert!(
+            bad_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.2.4.4"),
+            "expected inconsistent Separation colorant to fail 6.2.4.4: {bad_rep}"
+        );
+    }
+
+    #[test]
+    fn pdfua_validates_bcp47_lang_and_table_containment() {
+        assert!(is_valid_bcp47_lang("en-US"));
+        assert!(is_valid_bcp47_lang("zh-Hans-CN"));
+        assert!(!is_valid_bcp47_lang("en_US"));
+        assert!(!is_valid_bcp47_lang("123"));
+
+        let base = make_pdfa4_file(true, false, &[]);
+        let mut edit = Edit::new(&base);
+        // Place a <TD> directly under <Document> (missing <TR> parent) and give Catalog an
+        // invalid BCP 47 tag `en_US`.
+        let mut td = Dict::new();
+        td.set("Type", Object::name("StructElem"));
+        td.set("S", Object::name("TD"));
+        let td_ref = edit.add(td);
+
+        let mut doc_el = Dict::new();
+        doc_el.set("Type", Object::name("StructElem"));
+        doc_el.set("S", Object::name("Document"));
+        doc_el.set("K", vec![Object::Reference(td_ref)]);
+        let doc_ref = edit.add(doc_el);
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", vec![Object::Reference(doc_ref)]);
+        let sr_ref = edit.add(sr);
+
+        let mut mark_info = Dict::new();
+        mark_info.set("Marked", true);
+        edit.update_root(|root| {
+            root.set("MarkInfo", mark_info);
+            root.set("Lang", PdfString::from_text("en_US"));
+            root.set("StructTreeRoot", sr_ref);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Lang Test".to_owned());
+        xmp.pdfua_part = Some(2);
+        xmp.pdfua_rev = Some("2024".to_owned());
+        xmp.write_to_edit(&mut edit);
+
+        let doc = edit.commit();
+        let rep = check_conformance(&doc, Conformance::pdf_ua(PdfUaLevel::Ua2));
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-2, 8.4.4"),
+            "expected invalid BCP 47 catalog /Lang violation: {rep}"
+        );
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.message.contains("<TD>") && v.message.contains("invalid parent")),
+            "expected <TD> containment violation: {rep}"
         );
     }
 }

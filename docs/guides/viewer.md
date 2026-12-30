@@ -58,7 +58,7 @@ rupdf-viewer [OPTIONS] --tabs <doc1> <doc2> ...
 ### Interactive Panels, Forms, Annotations & Redaction
 - **Outline (`o`)**, **Thumbnails (`Ctrl+Shift+T`)**, **Layers/OCG (`y`)**, **Search (`/` / `?` / `Ctrl+F`)**, **History (`Ctrl+Shift+H`)**, and **Color Panel (`Ctrl+Shift+C`)**.
 - **Annotations (`a`) & Canvas Tools (`Ctrl+Shift+K`).** Inspect, create, edit, and draw ink/measurement overlays with full snapshot `Undo` (`u` / `Ctrl+Z`) and `Redo` (`U` / `Ctrl+Y`).
-- **AcroForm Editing (`F` / `Ctrl+Shift+F`).** Tab through widgets (`Tab` / `Shift+Tab`), fill values, and save (`S` / `Ctrl+S` / `Ctrl+Shift+S`).
+- **AcroForm Editing (`Ctrl+Shift+F`).** Open the AcroForm Fields panel (or press `F` to highlight form fields on the page), tab through widgets (`Tab` / `Shift+Tab`), fill values, and save (`S` / `Ctrl+S` / `Ctrl+Shift+S`).
 - **Redaction (`R`).** Mark redaction regions and permanently apply content-stream scrubbing.
 - **Digital Signatures (`Ctrl+Shift+G`).** Inspect signature fields and verification status.
 - **Sandboxed JS Console (`` ` `` / `F12`).** Opt-in developer console with explicit user consent (`JsConsentState`).

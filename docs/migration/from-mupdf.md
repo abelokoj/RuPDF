@@ -45,7 +45,7 @@ In MuPDF's C API, callers manage per-thread `fz_context*` handles, manual `fz_tr
 | `fz_try` / `fz_catch` | `rupdf_error **out_err` + `rupdf_error_code` | `try { ... } catch (const rupdf::Error &)` | `Result<T, rupdf::Error>` |
 | `fz_open_document(ctx, path)` | `rupdf_document_open(ctx, path, opts, &err)` | `rupdf::Document::open(path, &ctx)` | `Document::open(path)?` |
 | `fz_count_pages(ctx, doc)` | `rupdf_document_page_count(doc, &err)` | `doc.page_count()` | `doc.page_count()` / `try_page_count(&cancel)` |
-| `fz_load_page(ctx, doc, i)` | `rupdf_document_load_page(doc, i, &err)` | `doc.load_page(i)` or `for (auto p : doc)` | `doc.page(i)?` |
+| `fz_load_page(ctx, doc, i)` | `rupdf_document_load_page(doc, i, &err)` | `doc.page(i)` or `for (auto p : doc)` | `doc.page(i)?` |
 | `fz_new_pixmap_from_page(...)` | `rupdf_page_render(page, &cfg, &err)` | `page.render(150.0f)` | `page.render(&RenderConfig::for_dpi(150.0))?` |
 | `fz_new_stext_page_from_page(...)` | `rupdf_page_text(page, opts, &err)` | `page.text()` | `page.text(&TextOptions::semantic())?` |
 | `pdf_document *` | `rupdf_pdf *` | `rupdf::PdfDocument` | `PdfFile` (`doc.pdf_file()`) + `Edit` |

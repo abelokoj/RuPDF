@@ -8,18 +8,17 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
 === "Desktop JVM (`org.rupdf`)"
 
-    The release JAR bundles prebuilt native JNI libraries under `META-INF/native/<os>-<arch>/`. When you call `Context.init()` (or open any document), RuPDF automatically detects the host OS and CPU architecture and extracts the matching native library to a temporary file (`deleteOnExit`). It then loads that library via `System.load(...)` before falling back to `System.loadLibrary("rupdf_java")`. No `-Djava.library.path` flag is required when using the release JAR.
+    The release JAR bundles prebuilt native JNI libraries under `META-INF/native/<os>-<arch>/`. When you call `Context.init()` or open any document, RuPDF detects your OS and CPU architecture and extracts the matching native library once to `<java.io.tmpdir>/rupdf-native/<version>-<sha16>/<libname>` (for example `%TEMP%\rupdf-native\...` on Windows). Subsequent runs verify the cached file's size and SHA-256 digest and load it directly, so repeated JVM runs never leak duplicate 48 MB temp libraries. No `-Djava.library.path` flag is required when using the release JAR.
 
-    To build the JNI library locally from source instead:
+    Maven Central coordinates are not published yet during beta. Place `rupdf-java-0.1.0-beta.3.jar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) in `libs/`, or build the JNI library locally from source:
 
     ```kotlin
     // Build the JNI library (`librupdf_java.{so,dylib}` / `rupdf_java.dll`) from Rust
     // cargo build --manifest-path bindings/java/Cargo.toml --release
 
     dependencies {
-        // Use the release JAR from GitHub Releases (e.g. files("libs/rupdf-java-0.1.0.jar"))
-        // until Maven Central publication is enabled:
-        implementation(files("libs/rupdf-java-0.1.0.jar"))
+        // Use the release JAR from GitHub Releases until Maven Central publication is enabled:
+        implementation(files("libs/rupdf-java-0.1.0-beta.3.jar"))
     }
 
     // Optional override when testing a locally compiled JNI binary:
@@ -30,12 +29,13 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
 === "Android 4-ABI AAR (`org.rupdf.android`)"
 
-    The Android library module (`bindings/java/android/build.gradle.kts`) bundles size-optimized (`opt-level = "s"`) native JNI libraries (`librupdf_java.so`) under `src/main/jniLibs/<abi>/` for all **4 ABIs** (**`arm64-v8a`**, **`armeabi-v7a`**, **`x86_64`**, and **`x86`**). It also includes ProGuard/R8 keep rules (`consumer-rules.pro`) and targets Java 17 bytecode with `minSdk = 24`:
+    The Android library module (`bindings/java/android/build.gradle.kts`) bundles size-optimized (`opt-level = "s"`) native JNI libraries (`librupdf_java.so`) under `src/main/jniLibs/<abi>/` for all **4 ABIs** (**`arm64-v8a`**, **`armeabi-v7a`**, **`x86_64`**, and **`x86`**). It also includes ProGuard/R8 keep rules (`consumer-rules.pro`) and targets Java 17 bytecode with `minSdk = 24`.
+
+    Maven Central coordinates (`org.rupdf.android:rupdf-android`) are **not published yet** during beta. Download `rupdf-v0.1.0-beta.3-android.aar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), place it in `app/libs/`, and depend on the local `.aar`:
 
     ```kotlin
     dependencies {
-        implementation("org.rupdf.android:rupdf-android:0.1.0")
-        // Or drop `rupdf-<tag>-android.aar` from GitHub Releases into app/libs/
+        implementation(files("libs/rupdf-v0.1.0-beta.3-android.aar"))
     }
     ```
 
@@ -161,7 +161,7 @@ RuPDF ships an official Swift Package in `bindings/ios/` (`Package.swift`, Swift
 - **iOS Simulator:** fat universal binary (`aarch64-apple-ios-sim` + `x86_64-apple-ios`)
 - **macOS:** fat universal binary (`aarch64-apple-darwin` + `x86_64-apple-darwin`)
 
-Prebuilt archives (`rupdf-<tag>-apple-xcframework.zip`) are published with every release on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases).
+Prebuilt archives (`rupdf-v0.1.0-beta.3-apple-xcframework.zip`) are published with every release on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases).
 
 ### Core Swift API (`bindings/ios/Sources/RuPDF/RuPDF.swift`)
 

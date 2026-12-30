@@ -8,10 +8,10 @@ RuPDF provides a stable **C11 ABI** (`rupdf.h`, `RUPDF_ABI_VERSION = 1`), a head
 
 ### Ownership & Memory Rules
 
-1. **Opaque handles:** Every pointer returned by a constructor or loader (`rupdf_context*`, `rupdf_document*`, `rupdf_page*`, `rupdf_pixmap*`, `rupdf_text_page*`, `rupdf_pdf*`, `rupdf_story*`, `rupdf_writer*`, etc.) must be released with its matching `rupdf_*_free()`. Passing `NULL` to any `*_free()` function is a safe no-op.
+1. **Opaque handles:** Every pointer returned by a constructor or loader (`rupdf_context*`, `rupdf_document*`, `rupdf_page*`, `rupdf_pixmap*`, `rupdf_text_page*`, `rupdf_pdf*`, `rupdf_story*`, `rupdf_writer*`) must be released with its matching `rupdf_*_free()`. Passing `NULL` to any `*_free()` function is a safe no-op.
 2. **Owned strings & byte buffers:** `char*` return values must be freed via `rupdf_string_free(ptr)`. Buffers returned via `(uint8_t **out_data, size_t *out_len)` must be freed via `rupdf_bytes_free(data, len)`.
 3. **Borrowed pointers:** `const char*` from `rupdf_version()`, `rupdf_error_message()`, `rupdf_last_error_message()`, and `const uint8_t*` from `rupdf_pixmap_samples()` are borrowed and must **not** be freed.
-4. **Thread safety:** Snapshot-backed handles (`rupdf_context`, `rupdf_document`, `rupdf_page`, `rupdf_display_list`, `rupdf_text_page`, `rupdf_pixmap`, `rupdf_cancel_token`, `rupdf_color_space`, `rupdf_archive`, `rupdf_ocr_engine`) are safe to share across threads without external locking. Mutable handles (`rupdf_pdf`, `rupdf_story`, `rupdf_writer`) require exclusive access during mutation.
+4. **Thread safety:** Snapshot-backed handles (`rupdf_context`, `rupdf_document`, `rupdf_page`, `rupdf_display_list`, `rupdf_text_page`, `rupdf_pixmap`, `rupdf_cancel_token`, `rupdf_color_space`, `rupdf_archive`, `rupdf_ocr_engine`) share safely across threads without locks. Mutable handles (`rupdf_pdf`, `rupdf_story`, `rupdf_writer`) require exclusive access during mutation.
 
 ### Error Handling
 
@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
 
 ## C++20 RAII Wrapper (`bindings/cpp/include/rupdf.hpp`)
 
-`rupdf.hpp` is a header-only C++20 wrapper (`CMakeLists.txt` sets `cxx_std_20`, using `std::span`, `std::optional`, and `std::string_view`) with move-only RAII types and typed `rupdf::Error` exceptions carrying `rupdf_error_code`.
+`rupdf.hpp` is a header-only C++20 wrapper (`CMakeLists.txt` sets `cxx_std_20`) built on `std::span`, `std::optional`, and `std::string_view`. It provides move-only RAII handles and typed `rupdf::Error` exceptions carrying `rupdf_error_code`.
 
 ### Key Classes in `namespace rupdf`
 

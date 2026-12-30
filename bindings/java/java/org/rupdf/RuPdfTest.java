@@ -3,6 +3,7 @@ package org.rupdf;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -303,5 +304,58 @@ class RuPdfTest {
         closed.close();
         closed.close();
         assertThrows(IllegalStateException.class, closed::getLength);
+    }
+
+    @Test
+    void deterministicNativeCacheReusesSingleFileAndHealsCorruption() throws Exception {
+        java.nio.file.Path cacheRoot = java.nio.file.Files.createTempDirectory("rupdf-cache-test-");
+        try {
+            byte[] payload = "rupdf-native-binary-payload-v0.1.0-beta.3".getBytes(StandardCharsets.UTF_8);
+
+            java.nio.file.Path first = Context.extractToDeterministicCache(
+                    cacheRoot, "0.1.0-beta.3", "rupdf_java.dll", payload);
+            assertNotNull(first);
+            assertTrue(java.nio.file.Files.isRegularFile(first));
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(first));
+            assertTrue(first.getParent().getFileName().toString().startsWith("0.1.0-beta.3-"));
+
+            java.nio.file.Path second = Context.extractToDeterministicCache(
+                    cacheRoot, "0.1.0-beta.3", "rupdf_java.dll", payload);
+            assertEquals(first, second);
+
+            java.nio.file.Path third = Context.extractToDeterministicCache(
+                    cacheRoot, "0.1.0-beta.3", "rupdf_java.dll", payload);
+            assertEquals(first, third);
+
+            // Verify only one file exists under cacheRoot (zero leaked temp files).
+            try (var walk = java.nio.file.Files.walk(cacheRoot)) {
+                long regularFiles = walk.filter(java.nio.file.Files::isRegularFile).count();
+                assertEquals(1L, regularFiles);
+            }
+
+            // Corrupt the cached file and confirm extraction repairs it deterministically.
+            java.nio.file.Files.write(first, "corrupt".getBytes(StandardCharsets.UTF_8));
+            java.nio.file.Path healed = Context.extractToDeterministicCache(
+                    cacheRoot, "0.1.0-beta.3", "rupdf_java.dll", payload);
+            assertEquals(first, healed);
+            assertArrayEquals(payload, java.nio.file.Files.readAllBytes(healed));
+
+            // Different bytes get a distinct hash-keyed directory.
+            byte[] updated = "rupdf-native-binary-payload-v0.1.0-beta.4".getBytes(StandardCharsets.UTF_8);
+            java.nio.file.Path newer = Context.extractToDeterministicCache(
+                    cacheRoot, "0.1.0-beta.3", "rupdf_java.dll", updated);
+            assertNotEquals(first, newer);
+            assertArrayEquals(updated, java.nio.file.Files.readAllBytes(newer));
+        } finally {
+            try (var walk = java.nio.file.Files.walk(cacheRoot)) {
+                walk.sorted(java.util.Comparator.reverseOrder())
+                        .forEach(p -> {
+                            try {
+                                java.nio.file.Files.deleteIfExists(p);
+                            } catch (Exception ignored) {
+                            }
+                        });
+            }
+        }
     }
 }

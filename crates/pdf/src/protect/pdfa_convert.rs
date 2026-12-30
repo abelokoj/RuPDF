@@ -7,7 +7,7 @@
 //! - [`check_policy`] evaluates declarative [`PolicyRule`] constraints and returns a [`PolicyReport`].
 //! - [`fix_metadata_sync`] repairs `/Info` to `XMP` discrepancies and normalizes malformed `XMP` dates.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use rupdf_codec::encode_flate;
 use rupdf_color::{IccProfile, IccSpace, IccVersion, ProfileModel, ProfileSpec, write_profile};
 use rupdf_core::Rect;
 use rupdf_font::encoding::{BaseEncoding, Encoding};
+use rupdf_font::subset::{CffContainer, CffKeying, CmapPolicy, EmbedOptions, font_file};
 use rupdf_font::{
     FallbackQuery, Font, FontFormat, FontLibrary, GlyphId, WritingMode, standard_font_name,
 };
@@ -24,14 +25,16 @@ use super::ProtectError;
 use super::metadata::{Trapped as ProtectTrapped, read_metadata};
 use super::read;
 use crate::content::{Operation, OperationParser};
-use crate::syntax::write::{EncryptionChange, WriteMode, WriteOptions, write as write_pdf_bytes};
+use crate::syntax::write::{
+    EncryptionChange, Garbage, WriteMode, WriteOptions, write as write_pdf_bytes,
+};
 use crate::syntax::{
     Dict, Edit, File, Name, ObjRef, Object, OpenOptions, PdfDate, PdfString, PdfVersion, Stream,
     read_name_tree,
 };
 use crate::writer::{
     Conformance, ConformanceViolation, ExtendedProfile, PdfALevel, Trapped as WriterTrapped,
-    XmpPacket, check_conformance, check_extended_conformance,
+    XmpPacket, check_conformance, check_extended_conformance, validate_xmp_for_pdfa,
 };
 
 /// Maximum indirect objects walked while scanning or converting a document.
@@ -168,6 +171,20 @@ impl ExtendedPdfAProfile {
             "4e" | "a4e" | "a-4e" | "pdf/a-4e" | "pdfa-4e" => Some(Self::A4e),
             "4f" | "a4f" | "a-4f" | "pdf/a-4f" | "pdfa-4f" => Some(Self::A4f),
             _ => None,
+        }
+    }
+
+    const fn xmp_validation_level(self) -> PdfALevel {
+        match self {
+            Self::A1a => PdfALevel::A1a,
+            Self::A1b => PdfALevel::A1b,
+            Self::A2a => PdfALevel::A2a,
+            Self::A2b => PdfALevel::A2b,
+            Self::A2u => PdfALevel::A2u,
+            Self::A3b | Self::A3u | Self::A3a => PdfALevel::A3b,
+            Self::A4 => PdfALevel::A4,
+            Self::A4e => PdfALevel::A4e,
+            Self::A4f => PdfALevel::A4f,
         }
     }
 
@@ -400,7 +417,6 @@ pub fn convert_to_pdfa(
     let target = options.target;
     let target_ver = target.pdf_version();
     let mut actions_taken: Vec<ConversionAction> = Vec::new();
-    let mut needs_rewrite = false;
     let orig_ver = file.version();
 
     let mut edit = Edit::new(file);
@@ -410,43 +426,23 @@ pub fn convert_to_pdfa(
     if was_encrypted {
         edit.set_trailer_entry("Encrypt", None);
         actions_taken.push(ConversionAction::RemovedEncryption);
-        needs_rewrite = true;
     }
 
-    // 2. Version compatibility.
+    // 2. Version compatibility (clean rewrite in step 10 sets the exact `%PDF-X.Y` header).
     if orig_ver != target_ver {
         if target_ver > orig_ver {
             edit.update_root(|root| {
                 root.set("Version", Object::name(target_ver.to_string()));
             });
         } else {
-            // Downgrading (for example 1.7 -> 1.4 for PDF/A-1b) requires rewriting the header.
             edit.update_root(|root| {
                 root.remove("Version");
             });
-            needs_rewrite = true;
         }
         actions_taken.push(ConversionAction::UpdatedPdfVersion {
             from: orig_ver,
             to: target_ver,
         });
-    }
-    if target.part() == 1 {
-        // PDF/A-1 forbids object streams and cross-reference streams.
-        let has_obj_or_xref_stm = edit
-            .file()
-            .object_ids()
-            .into_iter()
-            .take(MAX_WALK)
-            .any(|id| {
-                matches!(
-                    edit.file().object(id),
-                    Object::Stream(s) if s.dict.is_type("ObjStm") || s.dict.is_type("XRef")
-                )
-            });
-        if has_obj_or_xref_stm {
-            needs_rewrite = true;
-        }
     }
 
     // 3. Add or validate GTS_PDFA1 /OutputIntents without wiping existing non-PDF/A intents
@@ -534,7 +530,7 @@ pub fn convert_to_pdfa(
 
     // 4. Strip forbidden actions when ActionPolicy::StripForbidden is active.
     if options.strip_forbidden_actions == ActionPolicy::StripForbidden {
-        strip_forbidden_actions(&mut edit, &mut actions_taken);
+        strip_forbidden_actions(&mut edit, target, &mut actions_taken);
     }
 
     // 4b. Re-encode forbidden /LZWDecode streams as /FlateDecode.
@@ -543,11 +539,15 @@ pub fn convert_to_pdfa(
     // 4c. Disable /Interpolate true on Image XObjects.
     disable_image_interpolation(&mut edit, &mut actions_taken);
 
-    // 4d. Strip forbidden /TR, non-Default /TR2, and halftone /TransferFunction entries.
-    strip_transfer_functions(&mut edit, &mut actions_taken);
+    // 4d. Strip forbidden /TR, non-Default /TR2, halftone transfer functions, and repair invalid
+    // ExtGState /BM, /RI, /SMask /TR, and /HT entries.
+    strip_transfer_functions(&mut edit, target, &mut actions_taken);
 
     // 4e. Repair annotation /F flags and missing /AP appearance streams.
     repair_annotations_for_pdfa(&mut edit, target, &mut actions_taken);
+
+    // 4f. Remove forbidden `/AcroForm /NeedAppearances` and repair `/OCProperties` for PDF/A-2+.
+    repair_acroform_and_ocproperties(&mut edit, target);
 
     // 5. Try to embed unembedded fonts when a FontLibrary is provided.
     let mut extra_blockers: Vec<ConversionBlocker> = Vec::new();
@@ -600,26 +600,30 @@ pub fn convert_to_pdfa(
     // 9. Synchronize /Info and XMP /Metadata with pdfaid:part / conformance / rev.
     sync_info_and_xmp_for_pdfa(&mut edit, target, options, &mut actions_taken);
 
-    let mut converted_file = edit.commit();
+    // 9b. Strip non-conforming optional sub-object `/Metadata` streams (on images, forms, pages)
+    // so broken third-party XMP packets embedded inside assets cannot break PDF/A compliance.
+    strip_invalid_subobject_metadata(&mut edit, target);
 
-    // 10. Clean rewrite if encryption was removed, PDF/A-1 requires 1.4 without ObjStm, or
-    // header version needs exact update.
-    if needs_rewrite || (target.part() == 4 && converted_file.version() != PdfVersion::new(2, 0)) {
-        let mut raw = write_pdf_bytes(
-            &converted_file,
-            &WriteOptions {
-                mode: WriteMode::Rewrite,
-                encryption: EncryptionChange::Remove,
-                object_streams: false,
-                ..WriteOptions::default()
-            },
-        )?;
-        if raw.starts_with(b"%PDF-") && raw.len() >= 8 {
-            let ver_bytes = format!("{}.{}", target_ver.major, target_ver.minor);
-            raw[5..8].copy_from_slice(&ver_bytes.as_bytes()[..3]);
-        }
-        converted_file = File::open(Arc::from(raw), &OpenOptions::default())?;
+    let committed = edit.commit();
+
+    // 10. Always perform a clean rewrite with garbage collection, exact target `%PDF-X.Y` header,
+    // binary comment, and no object streams BEFORE running the final conformance self-check so
+    // the validated `File` matches on-disk bytes identically.
+    let mut raw = write_pdf_bytes(
+        &committed,
+        &WriteOptions {
+            mode: WriteMode::Rewrite,
+            encryption: EncryptionChange::Remove,
+            object_streams: false,
+            garbage: Garbage::Unused,
+            ..WriteOptions::default()
+        },
+    )?;
+    if raw.starts_with(b"%PDF-") && raw.len() >= 8 {
+        let ver_bytes = format!("{}.{}", target_ver.major, target_ver.minor);
+        raw[5..8].copy_from_slice(&ver_bytes.as_bytes()[..3]);
     }
+    let converted_file = File::open(Arc::from(raw), &OpenOptions::default())?;
 
     let remaining_violations = target.validate(&converted_file);
     let mut blockers: Vec<ConversionBlocker> = remaining_violations
@@ -1651,11 +1655,23 @@ fn has_compatible_pdfa_output_intent(
     let Object::Array(intents) = file.get(&file.root(), "OutputIntents") else {
         return false;
     };
+    let mut pdfa_count = 0usize;
+    let mut compatible = false;
+    let mut shared_profile: Option<ObjRef> = None;
     for item in intents.iter() {
         let resolved = file.resolve(item);
         let Some(dict) = resolved.as_dict() else {
             continue;
         };
+        if let Some(dest_ref) = dict.get("DestOutputProfile").and_then(Object::as_reference) {
+            if let Some(prev) = shared_profile {
+                if prev != dest_ref && !require_v2 {
+                    return false;
+                }
+            } else {
+                shared_profile = Some(dest_ref);
+            }
+        }
         if file
             .get(dict, "S")
             .as_name()
@@ -1663,43 +1679,54 @@ fn has_compatible_pdfa_output_intent(
         {
             continue;
         }
+        pdfa_count += 1;
+        let has_oci = read::text(file, dict, "OutputConditionIdentifier")
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_oci {
+            return false;
+        }
         if let Object::Stream(stream) = file.get(dict, "DestOutputProfile")
             && let Ok(profile) = IccProfile::parse(&file.stream_bytes(&stream).data)
         {
             let version_ok = !require_v2 || profile.version().0 < 4;
             if version_ok && profile.space() == wanted_space {
-                return true;
+                compatible = true;
             }
         }
     }
-    false
+    pdfa_count == 1 && compatible
 }
 
-fn is_forbidden_pdfa_action(name: &Name) -> bool {
-    matches!(
-        name.as_bytes(),
-        b"Launch"
-            | b"Sound"
-            | b"Movie"
-            | b"ResetForm"
-            | b"ImportData"
-            | b"JavaScript"
-            | b"SetState"
-            | b"NOP"
-    )
+fn is_forbidden_pdfa_action(name: &Name, target: ExtendedPdfAProfile) -> bool {
+    match name.as_bytes() {
+        b"Launch" | b"Sound" | b"Movie" | b"ResetForm" | b"ImportData" | b"JavaScript"
+        | b"SetState" | b"NOP" => true,
+        b"Hide" if target.part() >= 2 => true,
+        b"GoTo3DView" if target != ExtendedPdfAProfile::A4e => true,
+        _ => false,
+    }
 }
 
-fn forbidden_action_type_name(snap: &File, obj: &Object) -> Option<String> {
+fn forbidden_action_type_name(
+    snap: &File,
+    obj: &Object,
+    target: ExtendedPdfAProfile,
+) -> Option<String> {
     let resolved = snap.resolve(obj);
     let dict = resolved.as_dict()?;
     let s_obj = snap.get(dict, "S");
     let s = s_obj.as_name()?;
-    is_forbidden_pdfa_action(s).then(|| s.to_text().into_owned())
+    is_forbidden_pdfa_action(s, target).then(|| s.to_text().into_owned())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive /Next action-chain scrubber threads snapshot, target profile, forbidden set, actions log, and depth"
+)]
 fn clean_next_field(
     snap: &File,
     next_obj: &Object,
+    target: ExtendedPdfAProfile,
     forbidden_ids: &HashSet<u32>,
     actions_taken: &mut Vec<ConversionAction>,
     context_id: Option<ObjRef>,
@@ -1710,7 +1737,7 @@ fn clean_next_field(
     }
     match next_obj {
         Object::Reference(r) if forbidden_ids.contains(&r.number) => {
-            if let Some(name) = forbidden_action_type_name(snap, next_obj) {
+            if let Some(name) = forbidden_action_type_name(snap, next_obj, target) {
                 actions_taken.push(ConversionAction::StrippedForbiddenAction {
                     action_type: name,
                     object: Some(*r),
@@ -1726,6 +1753,7 @@ fn clean_next_field(
                 let (spliced, _) = clean_next_field(
                     snap,
                     &next_of_stripped,
+                    target,
                     forbidden_ids,
                     actions_taken,
                     context_id,
@@ -1738,7 +1766,7 @@ fn clean_next_field(
         }
         Object::Dict(dict) => {
             if let Some(s) = snap.get(dict, "S").as_name()
-                && is_forbidden_pdfa_action(s)
+                && is_forbidden_pdfa_action(s, target)
             {
                 actions_taken.push(ConversionAction::StrippedForbiddenAction {
                     action_type: s.to_text().into_owned(),
@@ -1748,6 +1776,7 @@ fn clean_next_field(
                     let (spliced, _) = clean_next_field(
                         snap,
                         next_of_stripped,
+                        target,
                         forbidden_ids,
                         actions_taken,
                         context_id,
@@ -1760,6 +1789,7 @@ fn clean_next_field(
             let (cleaned, changed) = strip_forbidden_in_dict(
                 snap,
                 dict,
+                target,
                 forbidden_ids,
                 actions_taken,
                 context_id,
@@ -1774,6 +1804,7 @@ fn clean_next_field(
                 let (cleaned_item, item_changed) = clean_next_field(
                     snap,
                     item,
+                    target,
                     forbidden_ids,
                     actions_taken,
                     context_id,
@@ -1800,9 +1831,14 @@ fn clean_next_field(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive action scrubber threads snapshot, dict, target profile, forbidden set, actions log, context, and depth"
+)]
 fn strip_forbidden_in_dict(
     snap: &File,
     dict: &Dict,
+    target: ExtendedPdfAProfile,
     forbidden_ids: &HashSet<u32>,
     actions_taken: &mut Vec<ConversionAction>,
     context_id: Option<ObjRef>,
@@ -1823,7 +1859,7 @@ fn strip_forbidden_in_dict(
     }
 
     if let Some(oa) = updated.get("OpenAction").cloned()
-        && let Some(action_type) = forbidden_action_type_name(snap, &oa)
+        && let Some(action_type) = forbidden_action_type_name(snap, &oa, target)
     {
         updated.remove("OpenAction");
         modified = true;
@@ -1834,7 +1870,7 @@ fn strip_forbidden_in_dict(
     }
 
     if let Some(a_obj) = updated.get("A").cloned()
-        && let Some(action_type) = forbidden_action_type_name(snap, &a_obj)
+        && let Some(action_type) = forbidden_action_type_name(snap, &a_obj, target)
     {
         updated.remove("A");
         modified = true;
@@ -1848,6 +1884,7 @@ fn strip_forbidden_in_dict(
         let (cleaned_next, next_changed) = clean_next_field(
             snap,
             &next_obj,
+            target,
             forbidden_ids,
             actions_taken,
             context_id,
@@ -1875,6 +1912,7 @@ fn strip_forbidden_in_dict(
         let (cleaned_val, val_changed) = strip_forbidden_in_object(
             snap,
             &val,
+            target,
             forbidden_ids,
             actions_taken,
             context_id,
@@ -1889,9 +1927,14 @@ fn strip_forbidden_in_dict(
     (updated, modified)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive action scrubber threads snapshot, object, target profile, forbidden set, actions log, context, and depth"
+)]
 fn strip_forbidden_in_object(
     snap: &File,
     obj: &Object,
+    target: ExtendedPdfAProfile,
     forbidden_ids: &HashSet<u32>,
     actions_taken: &mut Vec<ConversionAction>,
     context_id: Option<ObjRef>,
@@ -1905,6 +1948,7 @@ fn strip_forbidden_in_object(
             let (cleaned, changed) = strip_forbidden_in_dict(
                 snap,
                 dict,
+                target,
                 forbidden_ids,
                 actions_taken,
                 context_id,
@@ -1923,6 +1967,7 @@ fn strip_forbidden_in_object(
                 let (cleaned_item, item_changed) = strip_forbidden_in_object(
                     snap,
                     item,
+                    target,
                     forbidden_ids,
                     actions_taken,
                     context_id,
@@ -1941,7 +1986,11 @@ fn strip_forbidden_in_object(
     }
 }
 
-fn strip_forbidden_actions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+fn strip_forbidden_actions(
+    edit: &mut Edit,
+    target: ExtendedPdfAProfile,
+    actions_taken: &mut Vec<ConversionAction>,
+) {
     let snap = edit.file().clone();
     let root = snap.root();
 
@@ -1972,7 +2021,7 @@ fn strip_forbidden_actions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAc
         let obj = snap.object(id);
         if let Some(dict) = obj.as_dict()
             && let Some(s) = snap.get(dict, "S").as_name()
-            && is_forbidden_pdfa_action(s)
+            && is_forbidden_pdfa_action(s, target)
         {
             forbidden_ids.insert(id.number);
             forbidden_entries.push((id, s.to_text().into_owned()));
@@ -1991,6 +2040,7 @@ fn strip_forbidden_actions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAc
                 let (updated, modified) = strip_forbidden_in_dict(
                     &snap,
                     dict,
+                    target,
                     &forbidden_ids,
                     actions_taken,
                     Some(id),
@@ -2004,6 +2054,7 @@ fn strip_forbidden_actions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAc
                 let (updated, modified) = strip_forbidden_in_dict(
                     &snap,
                     &stream.dict,
+                    target,
                     &forbidden_ids,
                     actions_taken,
                     Some(id),
@@ -2019,6 +2070,7 @@ fn strip_forbidden_actions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAc
                 let (updated, modified) = strip_forbidden_in_object(
                     &snap,
                     &obj,
+                    target,
                     &forbidden_ids,
                     actions_taken,
                     Some(id),
@@ -2199,44 +2251,66 @@ fn embed_missing_fonts(
             continue;
         };
 
-        // PDF/A-1 (PDF 1.4) forbids OpenType font streams introduced in PDF 1.6.
-        if found.format() == FontFormat::OpenTypeCff && target.part() == 1 {
-            blockers.push(ConversionBlocker {
-                clause: "ISO 19005-1, 6.3.4",
-                reason: format!(
-                    "font '{base_name}' is OpenType/CFF, which cannot be embedded as /Subtype /OpenType in PDF/A-1"
-                ),
-                object: Some(font_id),
-            });
-            continue;
-        }
-
-        let (stream_key, stream_subtype, new_font_subtype): (&str, Option<&str>, &str) =
-            match found.format() {
-                FontFormat::TrueType => (
-                    "FontFile2",
-                    None,
-                    if is_cid { "CIDFontType2" } else { "TrueType" },
-                ),
-                FontFormat::Cff => (
-                    "FontFile3",
-                    Some(if is_cid { "CIDFontType0C" } else { "Type1C" }),
-                    if is_cid { "CIDFontType0" } else { "Type1" },
-                ),
-                FontFormat::OpenTypeCff => (
-                    "FontFile3",
-                    Some("OpenType"),
-                    if is_cid { "CIDFontType0" } else { "Type1" },
-                ),
-                _ => {
+        // Convert OpenType/CFF fonts (such as bundled URW Standard 14 fonts) into bare CFF
+        // (`Type1C` / `CIDFontType0C`) so they embed cleanly in every PDF/A part including 1b.
+        let mut embed_bytes = font_bytes;
+        let (stream_key, stream_subtype, new_font_subtype): (&str, Option<&str>, &str) = match found
+            .format()
+        {
+            FontFormat::TrueType => (
+                "FontFile2",
+                None,
+                if is_cid { "CIDFontType2" } else { "TrueType" },
+            ),
+            FontFormat::Cff => (
+                "FontFile3",
+                Some(if is_cid { "CIDFontType0C" } else { "Type1C" }),
+                if is_cid { "CIDFontType0" } else { "Type1" },
+            ),
+            FontFormat::OpenTypeCff => {
+                let all_glyphs: BTreeSet<u32> = (0..found.glyph_count()).collect();
+                let opts = EmbedOptions {
+                    cmap: CmapPolicy::Drop,
+                    keying: if is_cid {
+                        CffKeying::Identity
+                    } else {
+                        CffKeying::Preserve
+                    },
+                    container: CffContainer::Bare,
+                };
+                if let Ok(built) = font_file(&embed_bytes, 0, &all_glyphs, &opts) {
+                    embed_bytes = built.data;
+                    (
+                        "FontFile3",
+                        Some(if is_cid { "CIDFontType0C" } else { "Type1C" }),
+                        if is_cid { "CIDFontType0" } else { "Type1" },
+                    )
+                } else if target.part() == 1 {
                     blockers.push(ConversionBlocker {
-                        clause: font_clause,
-                        reason: format!("font '{base_name}' uses an unsupported embeddable format"),
-                        object: Some(font_id),
-                    });
+                            clause: "ISO 19005-1, 6.3.4",
+                            reason: format!(
+                                "font '{base_name}' is OpenType/CFF and could not be converted to bare CFF for PDF/A-1"
+                            ),
+                            object: Some(font_id),
+                        });
                     continue;
+                } else {
+                    (
+                        "FontFile3",
+                        Some("OpenType"),
+                        if is_cid { "CIDFontType0" } else { "Type1" },
+                    )
                 }
-            };
+            }
+            _ => {
+                blockers.push(ConversionBlocker {
+                    clause: font_clause,
+                    reason: format!("font '{base_name}' uses an unsupported embeddable format"),
+                    object: Some(font_id),
+                });
+                continue;
+            }
+        };
 
         let cache_tag = stream_subtype.unwrap_or("TT");
         let fstream_ref = if let Some(&cached) = stream_cache.get(&(found.id(), cache_tag)) {
@@ -2245,7 +2319,7 @@ fn embed_missing_fonts(
             let mut fstream_dict = Dict::new();
             // Only /FontFile2 carries /Length1; /FontFile3 must omit /Length1.
             if stream_key == "FontFile2" {
-                fstream_dict.set("Length1", read::count(font_bytes.len()));
+                fstream_dict.set("Length1", read::count(embed_bytes.len()));
             }
             if let Some(st) = stream_subtype {
                 fstream_dict.set("Subtype", Object::name(st));
@@ -2253,7 +2327,7 @@ fn embed_missing_fonts(
             fstream_dict.set("Filter", Object::name("FlateDecode"));
             let sref = edit.add(Stream::new(
                 fstream_dict,
-                encode_flate(&font_bytes, FLATE_LEVEL),
+                encode_flate(&embed_bytes, FLATE_LEVEL),
             ));
             stream_cache.insert((found.id(), cache_tag), sref);
             sref
@@ -2588,14 +2662,14 @@ fn sync_info_and_xmp_for_pdfa(
             edit.set_trailer_entry("Info", Some(info_ref.into()));
         }
     } else {
-        let mut info = match snap.get(snap.trailer(), "Info") {
-            Object::Dict(existing) => Dict::clone(&existing),
-            _ => Dict::new(),
-        };
+        // Rebuild `/Info` strictly from the 8 standard keys (plus `/Trapped` for PDF/A-2/3) so
+        // unmapped custom `/Info` entries (such as `/PTEX.Fullbanner` or `/Company`) never cause
+        // veraPDF Info/XMP sync failures (ISO 19005-1 6.7.3, ISO 19005-2 6.6.2.3.1).
+        let mut info = Dict::new();
         if let Some(t) = &title {
             info.set("Title", PdfString::from_text(t));
         }
-        if !xmp.creators.is_empty() && !info.contains_key("Author") {
+        if !xmp.creators.is_empty() {
             info.set("Author", PdfString::from_text(&xmp.creators.join("; ")));
         }
         if let Some(s) = &xmp.description {
@@ -2610,10 +2684,16 @@ fn sync_info_and_xmp_for_pdfa(
         if let Some(p) = &xmp.producer {
             info.set("Producer", PdfString::from_text(p));
         }
-        if let Some(d) = meta.creation_date {
+        let created_date = meta
+            .creation_date
+            .or_else(|| xmp.create_date.as_deref().and_then(parse_lenient_date));
+        if let Some(d) = created_date {
             info.set("CreationDate", d.to_pdf_string());
         }
-        if let Some(d) = meta.modification_date {
+        let modified_date = meta
+            .modification_date
+            .or_else(|| xmp.modify_date.as_deref().and_then(parse_lenient_date));
+        if let Some(d) = modified_date {
             info.set("ModDate", d.to_pdf_string());
         }
         if target.part() >= 2
@@ -2621,7 +2701,9 @@ fn sync_info_and_xmp_for_pdfa(
         {
             info.set("Trapped", Object::name(trapped));
         }
-        if !info.is_empty() {
+        if info.is_empty() {
+            edit.set_trailer_entry("Info", None);
+        } else {
             let info_ref = edit.add(info);
             edit.set_trailer_entry("Info", Some(info_ref.into()));
         }
@@ -2629,6 +2711,238 @@ fn sync_info_and_xmp_for_pdfa(
 
     xmp.write_to_edit(edit);
     actions_taken.push(ConversionAction::SynchronizedXmpAndInfo);
+}
+
+/// Removes non-conforming optional `/Metadata` streams attached to non-catalog objects (pages,
+/// images, forms) so broken embedded Adobe/third-party XMP metadata cannot fail PDF/A validation.
+fn strip_invalid_subobject_metadata(edit: &mut Edit, target: ExtendedPdfAProfile) {
+    let snap = edit.file().clone();
+    let catalog_meta_id = snap
+        .root()
+        .get("Metadata")
+        .and_then(Object::as_reference)
+        .map(|r| r.number);
+    let root_id = snap
+        .trailer()
+        .get("Root")
+        .and_then(Object::as_reference)
+        .map(|r| r.number);
+    let xmp_level = target.xmp_validation_level();
+
+    let is_bad_meta = |meta_obj: &Object| -> bool {
+        if let Some(r) = meta_obj.as_reference()
+            && Some(r.number) == catalog_meta_id
+        {
+            return false;
+        }
+        let Object::Stream(stream) = snap.resolve(meta_obj) else {
+            return true;
+        };
+        if !stream.dict.is_type("Metadata")
+            || snap
+                .get(&stream.dict, "Subtype")
+                .as_name()
+                .is_none_or(|n| *n != "XML")
+        {
+            return true;
+        }
+        if target.part() == 1 && !snap.stream_filters(&stream).is_empty() {
+            return true;
+        }
+        let raw_xmp = snap.stream_bytes(&stream).data;
+        !validate_xmp_for_pdfa(&raw_xmp, xmp_level).is_empty()
+    };
+
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        if Some(id.number) == root_id {
+            continue;
+        }
+        match snap.object(id) {
+            Object::Dict(dict) => {
+                if let Some(meta_obj) = dict.get("Metadata")
+                    && is_bad_meta(meta_obj)
+                {
+                    let mut updated = Dict::clone(&dict);
+                    updated.remove("Metadata");
+                    edit.set(id, updated);
+                }
+            }
+            Object::Stream(stream) => {
+                if let Some(meta_obj) = stream.dict.get("Metadata")
+                    && is_bad_meta(meta_obj)
+                {
+                    let mut updated = Stream::clone(&stream);
+                    updated.dict.remove("Metadata");
+                    edit.set(id, updated);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Removes forbidden `/AcroForm /NeedAppearances` and repairs `/OCProperties` entries for PDF/A-2+.
+fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile) {
+    let snap = edit.file().clone();
+    if let Some(af_obj) = snap.root().get("AcroForm").cloned() {
+        let af_ref = af_obj.as_reference();
+        if let Some(mut af_dict) = snap.resolve(&af_obj).as_dict().cloned()
+            && af_dict.remove("NeedAppearances").is_some()
+        {
+            match af_ref {
+                Some(id) => edit.set(id, af_dict),
+                None => edit.update_root(|r| r.set("AcroForm", af_dict)),
+            }
+        }
+    }
+
+    if target.part() < 2 {
+        return;
+    }
+    let snap = edit.file().clone();
+    let Some(oc_obj) = snap.root().get("OCProperties").cloned() else {
+        return;
+    };
+    let oc_ref = oc_obj.as_reference();
+    let Some(mut oc) = snap.resolve(&oc_obj).as_dict().cloned() else {
+        return;
+    };
+    let mut oc_changed = false;
+
+    // Ensure every OCG has a non-empty `/Name`.
+    let mut all_ocg_refs: Vec<ObjRef> = Vec::new();
+    if let Object::Array(ocgs) = snap.get(&oc, "OCGs") {
+        for (idx, item) in ocgs.iter().enumerate() {
+            if let Some(r) = item.as_reference() {
+                all_ocg_refs.push(r);
+                if let Some(ocg_dict) = snap.object(r).as_dict().cloned() {
+                    let has_name =
+                        read::text(&snap, &ocg_dict, "Name").is_some_and(|s| !s.trim().is_empty());
+                    if !has_name {
+                        let mut updated = ocg_dict;
+                        updated.set("Name", PdfString::from_text(&format!("Layer {}", idx + 1)));
+                        edit.set(r, updated);
+                    }
+                }
+            }
+        }
+    }
+
+    let has_configs = matches!(snap.get(&oc, "Configs"), Object::Array(arr) if !arr.is_empty());
+    let mut seen_names: HashSet<String> = HashSet::new();
+
+    if let Some(d_obj) = oc.get("D").cloned() {
+        let d_ref = d_obj.as_reference();
+        if let Some(mut d_dict) = snap.resolve(&d_obj).as_dict().cloned() {
+            let mut d_changed = false;
+            if d_dict.remove("AS").is_some() {
+                d_changed = true;
+            }
+            if snap
+                .get(&d_dict, "BaseState")
+                .as_name()
+                .is_some_and(|n| *n == "Unchanged")
+            {
+                d_dict.set("BaseState", Object::name("ON"));
+                d_changed = true;
+            }
+            let d_name = read::text(&snap, &d_dict, "Name").filter(|s| !s.trim().is_empty());
+            if let Some(name) = d_name {
+                seen_names.insert(name);
+            } else if has_configs {
+                d_dict.set("Name", PdfString::from_text("Default"));
+                seen_names.insert("Default".to_owned());
+                d_changed = true;
+            }
+            if let Object::Array(order) = snap.get(&d_dict, "Order") {
+                let mut ordered_nums: HashSet<u32> = HashSet::new();
+                collect_oc_order_nums(&snap, &order, &mut ordered_nums, 0);
+                let mut updated_order = Vec::clone(&order);
+                let mut order_changed = false;
+                for ocg_ref in &all_ocg_refs {
+                    if !ordered_nums.contains(&ocg_ref.number) {
+                        updated_order.push(Object::Reference(*ocg_ref));
+                        order_changed = true;
+                    }
+                }
+                if order_changed {
+                    d_dict.set("Order", updated_order);
+                    d_changed = true;
+                }
+            }
+            if d_changed {
+                match d_ref {
+                    Some(id) => edit.set(id, d_dict),
+                    None => {
+                        oc.set("D", d_dict);
+                        oc_changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(configs_obj) = oc.get("Configs").cloned()
+        && let Object::Array(configs) = snap.resolve(&configs_obj)
+    {
+        let mut updated_configs = Vec::clone(&configs);
+        let mut configs_changed = false;
+        for (idx, cfg_item) in updated_configs.iter_mut().enumerate() {
+            let cfg_ref = cfg_item.as_reference();
+            let Some(mut cfg_dict) = snap.resolve(cfg_item).as_dict().cloned() else {
+                continue;
+            };
+            let mut changed = cfg_dict.remove("AS").is_some();
+            let cur_name = read::text(&snap, &cfg_dict, "Name").filter(|s| !s.trim().is_empty());
+            match cur_name {
+                Some(n) if seen_names.insert(n) => {}
+                _ => {
+                    let mut n = format!("Configuration {}", idx + 1);
+                    let mut suffix = 2usize;
+                    while !seen_names.insert(n.clone()) {
+                        n = format!("Configuration {}-{suffix}", idx + 1);
+                        suffix += 1;
+                    }
+                    cfg_dict.set("Name", PdfString::from_text(&n));
+                    changed = true;
+                }
+            }
+            if changed {
+                match cfg_ref {
+                    Some(id) => edit.set(id, cfg_dict),
+                    None => {
+                        *cfg_item = Object::from(cfg_dict);
+                        configs_changed = true;
+                    }
+                }
+            }
+        }
+        if configs_changed {
+            oc.set("Configs", updated_configs);
+            oc_changed = true;
+        }
+    }
+
+    if oc_changed {
+        match oc_ref {
+            Some(id) => edit.set(id, oc),
+            None => edit.update_root(|r| r.set("OCProperties", oc)),
+        }
+    }
+}
+
+fn collect_oc_order_nums(file: &File, items: &[Object], out: &mut HashSet<u32>, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    for item in items {
+        if let Some(r) = item.as_reference() {
+            out.insert(r.number);
+        }
+        if let Object::Array(nested) = file.resolve(item) {
+            collect_oc_order_nums(file, &nested, out, depth + 1);
+        }
+    }
 }
 
 fn has_any_piece_info(file: &File) -> bool {
@@ -2764,9 +3078,13 @@ fn disable_image_interpolation(edit: &mut Edit, actions_taken: &mut Vec<Conversi
     }
 }
 
-/// Strips forbidden `/TR`, non-Default `/TR2`, and non-Default halftone `/TransferFunction`
-/// entries from indirect and inline graphics state dictionaries.
-fn strip_transfer_functions(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+/// Strips forbidden `/TR`, non-Default `/TR2`, non-Default halftone `/TransferFunction` entries,
+/// and repairs invalid `ExtGState` `/BM`, `/RI`, `/SMask /TR`, and halftone keys.
+fn strip_transfer_functions(
+    edit: &mut Edit,
+    target: ExtendedPdfAProfile,
+    actions_taken: &mut Vec<ConversionAction>,
+) {
     let snap = edit.file().clone();
     let mut count = 0usize;
 
@@ -2774,16 +3092,18 @@ fn strip_transfer_functions(edit: &mut Edit, actions_taken: &mut Vec<ConversionA
         match snap.object(id) {
             Object::Dict(dict) => {
                 let mut updated = Dict::clone(&dict);
-                let removed = scrub_transfer_in_container(&snap, &mut updated);
-                if removed > 0 {
+                let (removed, repaired_gs) =
+                    scrub_transfer_in_container(&snap, &mut updated, target);
+                if removed > 0 || repaired_gs {
                     edit.set(id, updated);
                     count += removed;
                 }
             }
             Object::Stream(stream) => {
                 let mut updated_dict = stream.dict.clone();
-                let removed = scrub_transfer_in_container(&snap, &mut updated_dict);
-                if removed > 0 {
+                let (removed, repaired_gs) =
+                    scrub_transfer_in_container(&snap, &mut updated_dict, target);
+                if removed > 0 || repaired_gs {
                     let mut updated = Stream::clone(&stream);
                     updated.dict = updated_dict;
                     edit.set(id, updated);
@@ -2799,17 +3119,53 @@ fn strip_transfer_functions(edit: &mut Edit, actions_taken: &mut Vec<ConversionA
     }
 }
 
-fn scrub_transfer_in_container(snap: &File, dict: &mut Dict) -> usize {
+fn scrub_transfer_in_container(
+    snap: &File,
+    dict: &mut Dict,
+    target: ExtendedPdfAProfile,
+) -> (usize, bool) {
     let mut removed = 0usize;
-    if dict.is_type("ExtGState") || dict.contains_key("TR") || dict.contains_key("TR2") {
-        removed += scrub_transfer_in_gs(snap, dict);
-    }
-    if dict.is_type("Halftone")
-        && let Some(tf) = dict.get("TransferFunction")
-        && snap.resolve(tf).as_name().is_none_or(|n| *n != "Default")
+    let mut repaired = false;
+    let is_soft_mask_dict = dict.is_type("Mask")
+        || (dict.contains_key("G")
+            && snap
+                .get(dict, "S")
+                .as_name()
+                .is_some_and(|n| matches!(n.as_bytes(), b"Alpha" | b"Luminosity")));
+    let is_image_dict = snap
+        .get(dict, "Subtype")
+        .as_name()
+        .is_some_and(|n| *n == "Image");
+    if is_soft_mask_dict {
+        if let Some(tr) = dict.get("TR") {
+            let resolved = snap.resolve(tr);
+            if !resolved.is_null() && resolved.as_name().is_none_or(|n| *n != "Identity") {
+                dict.set("TR", Object::name("Identity"));
+                repaired = true;
+            }
+        }
+    } else if !is_image_dict
+        && (dict.is_type("ExtGState")
+            || dict.contains_key("TR")
+            || dict.contains_key("TR2")
+            || dict.contains_key("BM")
+            || dict.contains_key("RI")
+            || dict.contains_key("SMask"))
     {
-        dict.remove("TransferFunction");
-        removed += 1;
+        let (r, g) = scrub_transfer_in_gs(snap, dict, target);
+        removed += r;
+        repaired |= g;
+    }
+    if dict.is_type("Halftone") {
+        if let Some(tf) = dict.get("TransferFunction")
+            && snap.resolve(tf).as_name().is_none_or(|n| *n != "Default")
+        {
+            dict.remove("TransferFunction");
+            removed += 1;
+        }
+        if dict.remove("HalftoneName").is_some() {
+            repaired = true;
+        }
     }
     // Inline `/ExtGState` subdictionary directly inside a `/Resources` dict.
     if let Some(Object::Dict(ext_gs)) = dict.get("ExtGState").cloned() {
@@ -2819,10 +3175,11 @@ fn scrub_transfer_in_container(snap: &File, dict: &mut Dict) -> usize {
         for key in keys {
             if let Some(Object::Dict(inline_gs)) = new_ext_gs.get_bytes(key.as_bytes()).cloned() {
                 let mut cleaned = Dict::clone(&inline_gs);
-                let r = scrub_transfer_in_gs(snap, &mut cleaned);
-                if r > 0 {
+                let (r, g) = scrub_transfer_in_gs(snap, &mut cleaned, target);
+                if r > 0 || g {
                     new_ext_gs.insert(key, Object::from(cleaned));
                     removed += r;
+                    repaired |= g;
                     changed = true;
                 }
             }
@@ -2834,17 +3191,39 @@ fn scrub_transfer_in_container(snap: &File, dict: &mut Dict) -> usize {
     // Inline `/Resources` inside a Page, Form XObject, Pattern, or Type 3 font.
     if let Some(Object::Dict(res)) = dict.get("Resources").cloned() {
         let mut new_res = Dict::clone(&res);
-        let r = scrub_transfer_in_container(snap, &mut new_res);
-        if r > 0 {
+        let (r, g) = scrub_transfer_in_container(snap, &mut new_res, target);
+        if r > 0 || g {
             dict.set("Resources", new_res);
             removed += r;
+            repaired |= g;
         }
     }
-    removed
+    (removed, repaired)
 }
 
-fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict) -> usize {
+const VALID_BLEND_MODES: [&[u8]; 17] = [
+    b"Normal",
+    b"Compatible",
+    b"Multiply",
+    b"Screen",
+    b"Overlay",
+    b"Darken",
+    b"Lighten",
+    b"ColorDodge",
+    b"ColorBurn",
+    b"HardLight",
+    b"SoftLight",
+    b"Difference",
+    b"Exclusion",
+    b"Hue",
+    b"Saturation",
+    b"Color",
+    b"Luminosity",
+];
+
+fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict, target: ExtendedPdfAProfile) -> (usize, bool) {
     let mut removed = 0usize;
+    let mut repaired = false;
     if gs.remove("TR").is_some() {
         removed += 1;
     }
@@ -2855,16 +3234,87 @@ fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict) -> usize {
             removed += 1;
         }
     }
-    if let Some(Object::Dict(ht)) = gs.get("HT").cloned()
-        && let Some(tf) = ht.get("TransferFunction")
-        && snap.resolve(tf).as_name().is_none_or(|n| *n != "Default")
-    {
-        let mut new_ht = Dict::clone(&ht);
-        new_ht.remove("TransferFunction");
-        gs.set("HT", new_ht);
-        removed += 1;
+    if let Some(bm_raw) = gs.get("BM") {
+        let resolved = snap.resolve(bm_raw);
+        let bm_ok = match &resolved {
+            Object::Null => true,
+            Object::Name(n) => VALID_BLEND_MODES.contains(&n.as_bytes()),
+            _ => false,
+        };
+        if !bm_ok && target.part() >= 2 {
+            // Normalize invalid or array `/BM` values to the first valid blend mode or `/Normal`.
+            let fallback = match &resolved {
+                Object::Array(items) => items
+                    .iter()
+                    .find_map(|it| {
+                        snap.resolve(it)
+                            .as_name()
+                            .filter(|n| VALID_BLEND_MODES.contains(&n.as_bytes()))
+                            .cloned()
+                    })
+                    .unwrap_or_else(|| Name::new("Normal")),
+                _ => Name::new("Normal"),
+            };
+            gs.set("BM", Object::Name(fallback));
+            repaired = true;
+        }
     }
-    removed
+    if let Some(ri) = gs.get("RI") {
+        let resolved = snap.resolve(ri);
+        let ri_ok = resolved.is_null()
+            || resolved.as_name().is_some_and(|n| {
+                matches!(
+                    n.as_bytes(),
+                    b"RelativeColorimetric"
+                        | b"AbsoluteColorimetric"
+                        | b"Perceptual"
+                        | b"Saturation"
+                )
+            });
+        if !ri_ok {
+            gs.set("RI", Object::name("RelativeColorimetric"));
+            repaired = true;
+        }
+    }
+    if let Some(Object::Dict(sm)) = gs.get("SMask").cloned()
+        && let Some(tr) = sm.get("TR")
+    {
+        let resolved = snap.resolve(tr);
+        if !resolved.is_null() && resolved.as_name().is_none_or(|n| *n != "Identity") {
+            let mut new_sm = Dict::clone(&sm);
+            new_sm.set("TR", Object::name("Identity"));
+            gs.set("SMask", new_sm);
+            repaired = true;
+        }
+    }
+    if let Some(Object::Dict(ht)) = gs.get("HT").cloned() {
+        let bad_type = snap
+            .get(&ht, "HalftoneType")
+            .as_int()
+            .is_some_and(|t| !matches!(t, 1 | 5));
+        if bad_type {
+            gs.remove("HT");
+            repaired = true;
+        } else {
+            let mut new_ht = Dict::clone(&ht);
+            let mut ht_changed = false;
+            if let Some(tf) = new_ht.get("TransferFunction")
+                && snap.resolve(tf).as_name().is_none_or(|n| *n != "Default")
+            {
+                new_ht.remove("TransferFunction");
+                removed += 1;
+                ht_changed = true;
+            }
+            if new_ht.remove("HalftoneName").is_some() {
+                repaired = true;
+                ht_changed = true;
+            }
+            if ht_changed {
+                gs.set("HT", new_ht);
+            }
+        }
+    }
+    (removed, repaired)
 }
 
 /// Repairs annotation `/F` flags and synthesizes missing `/AP` appearance streams for PDF/A.
@@ -3668,5 +4118,106 @@ mod tests {
             panic!("expected stream Contents");
         };
         assert_eq!(converted.stream_bytes(&content_stm).data, b"q Q");
+    }
+
+    #[test]
+    fn convert_to_pdfa_strips_custom_info_bad_subobject_xmp_need_appearances_and_self_checks() {
+        let base = page_file("", "", "");
+        let mut edit = Edit::new(&base);
+
+        // Custom /Info key (e.g. LaTeX /PTEX.Fullbanner) that breaks veraPDF Info/XMP sync.
+        let mut info = Dict::new();
+        info.set("Title", PdfString::from_text("Clean Title"));
+        info.set("PTEX.Fullbanner", PdfString::from_text("pdfTeX 3.14"));
+        let info_ref = edit.add(info);
+        edit.set_trailer_entry("Info", Some(info_ref.into()));
+
+        // Broken non-catalog XMP /Metadata stream attached to an Image XObject.
+        let mut bad_meta_dict = Dict::new();
+        bad_meta_dict.set("Type", Object::name("Metadata"));
+        bad_meta_dict.set("Subtype", Object::name("XML"));
+        let bad_meta_ref = edit.add(Stream::new(bad_meta_dict, b"<not-valid-xmp/>".to_vec()));
+
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 1);
+        img_dict.set("Height", 1);
+        img_dict.set("ColorSpace", Object::name("DeviceGray"));
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("Metadata", bad_meta_ref);
+        let img_ref = edit.add(Stream::new(img_dict, vec![128]));
+
+        // ExtGState with array /BM and non-standard /RI.
+        let mut gs = Dict::new();
+        gs.set("Type", Object::name("ExtGState"));
+        gs.set("BM", vec![Object::name("Multiply"), Object::name("Normal")]);
+        gs.set("RI", Object::name("BogusIntent"));
+        let gs_ref = edit.add(gs);
+
+        // Forbidden /Hide action on catalog OpenAction + /AcroForm /NeedAppearances true.
+        let mut hide_act = Dict::new();
+        hide_act.set("Type", Object::name("Action"));
+        hide_act.set("S", Object::name("Hide"));
+        let hide_ref = edit.add(hide_act);
+
+        let mut acro = Dict::new();
+        acro.set("NeedAppearances", true);
+        acro.set("Fields", Vec::<Object>::new());
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", img_ref);
+        let mut gstates = Dict::new();
+        gstates.set("GS1", gs_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        res.set("ExtGState", gstates);
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+        })
+        .expect("update page");
+        edit.update_root(|root| {
+            root.set("OpenAction", hide_ref);
+            root.set("AcroForm", acro);
+        });
+
+        let dirty = edit.commit();
+        let (converted, report) =
+            convert_to_pdfa(&dirty, &PdfAConvertOptions::new(ExtendedPdfAProfile::A2b))
+                .expect("convert succeeds");
+        assert!(
+            report.converted,
+            "expected clean PDF/A-2b conversion after all repairs: {:?}",
+            report.remaining_violations
+        );
+        // Verify custom /Info key was removed and rewritten bytes include binary header comment.
+        let out_info = converted
+            .get(converted.trailer(), "Info")
+            .as_dict()
+            .cloned()
+            .expect("info dict");
+        assert!(!out_info.contains_key("PTEX.Fullbanner"));
+        assert!(converted.source().starts_with(b"%PDF-1.7"));
+
+        // Verify honest self-check: an unrepairable undefined PDF operator must report converted=false.
+        let bad_op_file = page_file("", "BX 1 2 totally_undefined_op EX", "");
+        let (_, bad_report) = convert_to_pdfa(
+            &bad_op_file,
+            &PdfAConvertOptions::new(ExtendedPdfAProfile::A2b),
+        )
+        .expect("returns report");
+        assert!(
+            !bad_report.converted,
+            "converter must honestly report converted=false when an unrepairable 6.2.2 fault remains"
+        );
+        assert!(
+            bad_report
+                .remaining_violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-2, 6.2.2"),
+            "expected 6.2.2 violation in report: {:?}",
+            bad_report.remaining_violations
+        );
     }
 }

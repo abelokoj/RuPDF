@@ -830,8 +830,138 @@ mod tests {
             .interpret_into(0, &opts, &mut dev)
             .expect_err("form bomb must fail in interpret_into");
         assert!(
-            matches!(stream_err, PageError::LimitExceeded(msg) if msg.contains("form")),
-            "expected LimitExceeded for form expansions in interpret_into, got {stream_err:?}"
+            matches!(stream_err, PageError::LimitExceeded(msg) if msg.contains("nested form")),
+            "expected LimitExceeded for nested form expansions in interpret_into, got {stream_err:?}"
+        );
+    }
+
+    #[test]
+    fn flat_hundred_thousand_repeated_form_xobjects_succeed() {
+        let mut edit = Edit::new(&File::empty());
+        let mut marker_dict = Dict::new();
+        marker_dict.set("Type", Object::name("XObject"));
+        marker_dict.set("Subtype", Object::name("Form"));
+        marker_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(4),
+                Object::Int(4),
+            ],
+        );
+        let marker_ref = edit.add(Stream::new(marker_dict, b"0 0 2 2 re f".to_vec()));
+
+        let mut xobjs = Dict::new();
+        xobjs.set("M", marker_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+
+        // 100,000 flat top-level repeated symbol invocations (scatter-plot pattern).
+        let content_bytes = b"/M Do\n".repeat(100_000);
+        let content_ref = edit.add(Stream::new(Dict::new(), content_bytes));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("inserts page");
+        let doc = PdfDocument::from(edit.commit());
+
+        let opts = PageOptions::default();
+        let mut dev = CountingDevice(0);
+        doc.interpret_into(0, &opts, &mut dev)
+            .expect("100,000 flat repeated Form XObjects must succeed");
+        assert!(
+            dev.0 >= 100_000,
+            "expected at least 100,000 events, got {}",
+            dev.0
+        );
+    }
+
+    #[test]
+    fn stacked_full_page_transparency_bomb_aborts_while_small_groups_pass() {
+        let build_groups_doc = |count: usize, bbox_side: i64| -> PdfDocument {
+            let mut edit = Edit::new(&File::empty());
+            let mut group = Dict::new();
+            group.set("Type", Object::name("Group"));
+            group.set("S", Object::name("Transparency"));
+            group.set("I", true);
+
+            let mut form_dict = Dict::new();
+            form_dict.set("Type", Object::name("XObject"));
+            form_dict.set("Subtype", Object::name("Form"));
+            form_dict.set(
+                "BBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(bbox_side),
+                    Object::Int(bbox_side),
+                ],
+            );
+            form_dict.set("Group", group);
+            let form_ref = edit.add(Stream::new(
+                form_dict,
+                format!("0 0 {bbox_side} {bbox_side} re f").into_bytes(),
+            ));
+
+            let mut gs = Dict::new();
+            gs.set("Type", Object::name("ExtGState"));
+            gs.set("ca", 0.5_f64);
+            let gs_ref = edit.add(gs);
+
+            let mut xobjs = Dict::new();
+            xobjs.set("G", form_ref);
+            let mut gstates = Dict::new();
+            gstates.set("GS", gs_ref);
+            let mut res = Dict::new();
+            res.set("XObject", xobjs);
+            res.set("ExtGState", gstates);
+
+            let mut content = b"/GS gs\n".to_vec();
+            content.extend_from_slice(&b"/G Do\n".repeat(count));
+            let content_ref = edit.add(Stream::new(Dict::new(), content));
+
+            let mut page = Dict::new();
+            page.set(
+                "MediaBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(200),
+                    Object::Int(200),
+                ],
+            );
+            page.set("Resources", res);
+            page.set("Contents", content_ref);
+            edit.insert_page(0, page).expect("inserts page");
+            PdfDocument::from(edit.commit())
+        };
+
+        // 1,000 tiny 2x2 transparent groups total ~0.1 page-areas -> passes cleanly.
+        let small = build_groups_doc(1_000, 2);
+        let mut dev = CountingDevice(0);
+        small
+            .interpret_into(0, &PageOptions::default(), &mut dev)
+            .expect("small scattered transparency groups must pass");
+
+        // 1,000 full-page 200x200 stacked transparency groups exceed 512 page-areas -> aborts fast.
+        let bomb = build_groups_doc(1_000, 200);
+        let mut bomb_dev = CountingDevice(0);
+        let err = bomb
+            .interpret_into(0, &PageOptions::default(), &mut bomb_dev)
+            .expect_err("stacked full-page transparency bomb must abort");
+        assert!(
+            matches!(err, PageError::LimitExceeded(msg) if msg.contains("transparency")),
+            "expected transparency LimitExceeded, got {err:?}"
         );
     }
 

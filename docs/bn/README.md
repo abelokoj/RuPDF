@@ -10,247 +10,135 @@
 
 ### দ্রুত। নিরাপদ। সম্পূর্ণ Pure Rust।
 
-শূন্য C/C++ ইঞ্জিন ডিপেন্ডেন্সিসহ Pure Rust-এ একদম গোড়া থেকে নির্মিত একটি স্বতন্ত্র ও ১০০% মেমোরি-নিরাপদ (`#![forbid(unsafe_code)]`) ডকুমেন্ট ইঞ্জিন। এটি মডুলার `rupdf` ও `ruoffice` ক্রেটের মাধ্যমে PDF, Office, ই-বুক, EPS, SVG, OCR, বারকোড, স্থায়ী তথ্য-মোচন (redaction), ডিজিটাল স্বাক্ষর এবং RAG পরিচালনা করে। ওয়ার্কস্পেসটিতে রয়েছে ৪৩টি সাব-কমান্ডসহ CLI, একটি GPU ডেস্কটপ ভিউয়ার, একটি ব্রাউজার WebViewer, একটি স্যান্ডবক্সড MCP সার্ভার এবং ছয়টি নেটিভ ল্যাঙ্গুয়েজ বাইন্ডিং।
+**RuPDF পিডিএফ ফাইল পড়ে, রেন্ডার করে, সম্পাদনা করে, স্বাক্ষর করে এবং স্থায়ীভাবে রিড্যাক্ট করে।** এটি Office স্যুট, ই-বুক, ভেক্টর গ্রাফিক্স এবং ছবিকে ৩৫টির বেশি আউটপুট ফরম্যাটে রূপান্তরও করে। শূন্য C বা C++ ডিপেন্ডেন্সিসহ একটি একক Pure Rust ইঞ্জিনে সবকিছু অফলাইনে চলে CLI, ডেস্কটপ ভিউয়ার, ব্রাউজার WebViewer, MCP সার্ভার এবং ছয়টি ল্যাঙ্গুয়েজ বাইন্ডিং জুড়ে।
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.2-168349?style=flat-square&logo=github&logoColor=white" alt="রিলিজ v0.1.0-beta.2"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.3-168349?style=flat-square&logo=github&logoColor=white" alt="রিলিজ v0.1.0-beta.3"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android এবং WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI অবস্থা"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code নিষিদ্ধ"></a>
 <a href="../getting-started/supported-formats.md"><img src="https://img.shields.io/badge/Formats-29%2B_In_%2F_35%2B_Out-0F766E?style=flat-square" alt="২৯+ ইনপুট এবং ৩৫+ আউটপুট ফরম্যাট"></a>
 <a href="#build-it-yourself"><img src="https://img.shields.io/badge/Rust-1.93%2B_(2024)-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.93+ (Edition 2024)"></a>
-<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="GitHub Pages ডকুমেন্টেশন"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="ডকুমেন্টেশন"></a>
 <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="লাইসেন্স AGPL-3.0-or-later"></a>
 
-<a href="#why-it-exists">কেন তৈরি হলো</a> · <a href="#overview">সংক্ষিপ্ত বিবরণ</a> · <a href="#independent-benchmarks">বেঞ্চমার্ক</a> · <a href="#download">ডাউনলোড</a> · <a href="#the-tour">বিস্তারিত পরিচিতি</a> · <a href="#security-and-safety">নিরাপত্তা</a> · <a href="#cli-and-sdks">CLI ও SDKs</a> · <a href="#faq">প্রশ্নোত্তর</a> · <a href="#build-it-yourself">নিজে বিল্ড করুন</a>
+<a href="#download">ডাউনলোড</a> · <a href="#quickstart">কুইকস্টার্ট</a> · <a href="#features">বৈশিষ্ট্য</a> · <a href="#independent-benchmarks">বেঞ্চমার্ক</a> · <a href="#cli-and-sdks">SDKs</a> · <a href="#security-and-safety">নিরাপত্তা</a> · <a href="#build-it-yourself">বিল্ড</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.2-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.2 ডাউনলোড করুন"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.3-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.3 ডাউনলোড করুন"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="ডকুমেন্টেশন পড়ুন"></a>
 
 </div>
 
 ---
 
-<a id="why-it-exists"></a>
+> **বিটা অবস্থা (`v0.1.0-beta.3`):** মূল্যায়ন, রেন্ডারিং, রূপান্তর, টেক্সট নিষ্কাশন এবং যাচাইযোগ্য পাইপলাইনের জন্য প্রস্তুত। আইনগতভাবে বাধ্যতামূলক PDF/A আর্কাইভাল সার্টিফিকেশনের জন্য RuPDF-এর পাশাপাশি বাহ্যিক [`veraPDF`](https://verapdf.org/) চালান। [পরিচিত সীমাবদ্ধতা](../reference/known-limits.md), [সমস্যা সমাধান](../guides/troubleshooting.md) এবং [`CHANGELOG.md`](../../CHANGELOG.md) পড়ুন। ডকুমেন্টেশন পাবেন **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** ঠিকানায় (মিরর ঠিকানা [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/))।
 
-## 💡 কেন তৈরি হলো RuPDF
+<a id="download"></a><a id="install"></a>
 
-অবিশ্বস্ত PDF, Office ডকুমেন্ট, ফন্ট এবং এমবেডেড ছবি আধুনিক সফটওয়্যারে পার্সার-ভিত্তিক নিরাপত্তার সবচেয়ে ঝুঁকিপূর্ণ ক্ষেত্রগুলোর একটি। তবুও বেশিরভাগ ডকুমেন্ট পাইপলাইন এখনো রেন্ডারিংয়ের জন্য দশকের পর দশক পুরোনো C ও C++ লাইব্রেরির সাথে Office রূপান্তর ও OCR-এর আলাদা রানটাইম জোড়া দেয়। পাশাপাশি এগুলো গোপন তথ্য মোছার জন্য ভঙ্গুর ভিজ্যুয়াল ওভারলে এবং প্রতি-থ্রেড কনটেক্সট লকের ওপর নির্ভর করে যা মাল্টি-কোর সার্ভার ও WebAssembly-এর গতির অন্তরায় হয়ে দাঁড়ায়।
+## 📥 কোন ফাইলটি ডাউনলোড করবেন?
 
-**RuPDF** একদম নতুন পথ বেছে নিয়েছে। প্রতিটি পার্সার, ইমেজ কোডেক, ICC কালার পাইপলাইন, OpenType শেপার, সফটওয়্যার রাস্টারাইজার, Office/ই-বুক লেআউট ইঞ্জিন, বারকোড কোডেক, OCR রানটাইম এবং ক্রিপ্টোগ্রাফিক সাইনার একটি একক `#![forbid(unsafe_code)]` Pure Rust ওয়ার্কস্পেসের ভেতর অবস্থিত। এই ইঞ্জিনে কোনো C/C++ ডিপেন্ডেন্সি নেই এবং এটি `Send + Sync` অপরিবর্তনীয় ডকুমেন্ট স্ন্যাপশট প্রদান করে। একটি ইঞ্জিনই চালায় ৪৩-সাবকমান্ডের মাল্টিকল CLI, একটি নেটিভ GPU ডেস্কটপ ভিউয়ার, একটি ব্রাউজার WebViewer, একটি স্যান্ডবক্সড MCP সার্ভার, মডুলার Rust ক্রেট (`rupdf` এবং `ruoffice`) এবং ছয়টি নেটিভ ল্যাঙ্গুয়েজ বাইন্ডিং।
+**[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3)** থেকে যাচাইকৃত **`v0.1.0-beta.3`** বাইনারি এবং `SHA256SUMS.txt` সংগ্রহ করুন (বিটা চলাকালীন crates.io, PyPI, npm, NuGet ও Maven Central রেজিস্ট্রিগুলো এখনো চালু হয়নি):
 
-> **বিটা অবস্থা (`v0.1.0-beta.2`):** RuPDF-এর রেন্ডারার, ক্ষতিগ্রস্ত ফাইল পুনরুদ্ধার, রিড্যাকশন ইঞ্জিন এবং স্বাক্ষর যাচাইকারীকে ২৮–২৯ ডিসেম্বর ২০২৬ তারিখে MuPDF, PDFium, Poppler, Xpdf, hayro, Ghostscript, pdf.js, PDFBox, PyMuPDF, qpdf এবং pyHanko-এর বিপরীতে স্বাধীনভাবে নিরীক্ষা করা হয়েছে। পাবলিক API ও PDF/A কনফর্মেন্স পরীক্ষাগুলো এখনো পরিপক্ব হচ্ছে, এবং crates.io, PyPI (`pyrupdf`), npm ও NuGet প্যাকেজ এখনো প্রকাশিত হয়নি। আইনগতভাবে বাধ্যতামূলক PDF/A আর্কাইভাল সার্টিফিকেশনের জন্য RuPDF-এর পাশাপাশি বাহ্যিক [`veraPDF`](https://verapdf.org/) চালান।
+| আপনার লক্ষ্য | এই ফাইলটি নিন (`v0.1.0-beta.3`) | এরপর যা করবেন |
+|---|---|---|
+| **Windows ডেস্কটপ ভিউয়ার** | `RuPDF-Viewer-v0.1.0-beta.3-windows-x64.msi` | ইনস্টলার চালান (`x86` এবং `arm64` সংস্করণও আছে) |
+| **Windows কমান্ড লাইন** | `rupdf-v0.1.0-beta.3-windows-x64.msi` | ইনস্টলার চালান, তারপর টার্মিনাল খুলে `rupdf --version` চালান |
+| **macOS ডেস্কটপ ভিউয়ার** | `RuPDF-Viewer-v0.1.0-beta.3-macos-universal.dmg` | `.dmg` খুলে `RuPDF Viewer` টেনে Applications-এ রাখুন |
+| **macOS কমান্ড লাইন** | `rupdf-v0.1.0-beta.3-macos-universal.tar.gz` | আনপ্যাক করে `rupdf` আপনার `PATH`-এ রাখুন |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0~beta.3_amd64.deb` | `sudo apt install ./rupdf_0.1.0~beta.3_amd64.deb` চালান |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0~beta.3-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0~beta.3-1.x86_64.rpm` চালান |
+| **পুরোনো Linux / Alpine / কন্টেইনার** | `rupdf-v0.1.0-beta.3-linux-x86_64-musl.tar.gz` | আনপ্যাক করে সরাসরি চালান (কোনো ডায়নামিক লাইব্রেরি নির্ভরতা নেই) |
+| **Python 3.9+ (`pyrupdf`)** | আপনার OS-এর জন্য `pyrupdf-0.1.0b3-cp39-abi3-*.whl` | `pip install --find-links . pyrupdf --pre` চালান (`rupdf` ইনস্টল **করবেন না**) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.3.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` চালান |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.3.jar` | classpath-এ যোগ করুন (সংযুক্ত JNI লাইব্রেরি স্বয়ংক্রিয়ভাবে এক্সট্র্যাক্ট ও ক্যাশ করে) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.3-android.aar` | `app/libs/`-এ রাখুন (৪টি ABI-ই অন্তর্ভুক্ত) |
+| **Apple iOS ও macOS** | `rupdf-v0.1.0-beta.3-apple-xcframework.zip` | আনজিপ করে স্থানীয় Swift Package ডিপেন্ডেন্সি হিসেবে যোগ করুন |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.3.tar.gz` | আনপ্যাক করে ভেতরের টারবলের ওপর `npm install` চালান |
+
+C/C++ SDK, Cargo ফিচার এবং প্যাকেজ-ম্যানেজার টেমপ্লেটের জন্য সম্পূর্ণ [ইনস্টলেশন গাইড](../getting-started/installation.md) দেখুন।
+
+<a id="quickstart"></a>
+
+## ⚡ ৩-কমান্ড কুইকস্টার্ট
+
+```bash
+# Render pages to PNG at 150 DPI
+rupdf draw -r 150 -o page-%d.png report.pdf
+
+# Extract reading-order plain text or Markdown
+rupdf draw -F txt -o report.txt report.pdf
+
+# Permanently scrub PII and embedded attachments (verifies output before exiting 0)
+rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
+```
 
 ---
 
-<a id="overview"></a>
+<a id="features"></a>
 
-## 🚀 সংক্ষিপ্ত বিবরণ
+## ✨ RuPDF-এ যা যা রয়েছে
 
-RuPDF স্থির-লেআউট ডকুমেন্ট, রিফ্লোয়েবল ই-বুক, আধুনিক ও পুরোনো Office স্যুট, ভেক্টর গ্রাফিক্স এবং রাস্টার ছবিকে একটি একক থ্রেড-নিরাপদ Pure Rust পাইপলাইনের অধীনে একত্রিত করে। সবকিছু সম্পূর্ণ অফলাইনে চলে, কোনো C/C++ বিল্ড টুলচেইন বা নীরব নেটওয়ার্ক কল ছাড়াই।
-
-<table>
-<tr>
-<td width="33%" valign="top"><h3>⚡ C/C++-মানের নিরাপদ গতি</h3><p>৫৭২টি PDF-এ মাত্র <b>0.21%</b> স্বতন্ত্র ভিজ্যুয়াল আউটলায়ার হার, যা PDFium ও hayro-এর সমকক্ষ, সাথে ৫,০০০ ক্ষতিগ্রস্ত ফাইলে <b>0 ক্র্যাশ</b>। ১,২০০ বইয়ের পৃষ্ঠায় MuPDF ও PDFium-এর সমান (<code>27.7 s</code>, শুধু কাজ) এবং ৮ থ্রেডে MuPDF CLI-এর চেয়ে <b>~2.5&times; দ্রুততর</b>।</p></td>
-<td width="33%" valign="top"><h3>🔐 নিরাপত্তা ও প্রকৃত তথ্য-মোচন</h3><p>সম্পূর্ণ ওয়ার্কস্পেসে <code>#![forbid(unsafe_code)]</code> এবং শূন্য C/C++ ইঞ্জিন নীতি, ইন্টারপ্রিটেশন-টাইম <code>Limits</code>/<code>--timeout</code> সীমা, ডিফল্ট মোডে <b>36/39</b> লুকানো স্থান পরিষ্কার (সাথে <code>beta.2</code>-এ <code>/AF</code> স্ক্রাবিং ও সংরক্ষণ-পরবর্তী স্ক্যান) এবং <b>16/16</b> স্বাক্ষর জালিয়াতি আক্রমণ শনাক্ত।</p></td>
-<td width="33%" valign="top"><h3>🖥️ একটি ইঞ্জিন, সর্বত্র</h3><p><b>29+</b> ইনপুট থেকে <b>35+</b> আউটপুট (PDF, Office, EPS, ই-বুক, OCR, ২১টি বারকোড), মডুলার <code>rupdf</code> ও হালকা <code>ruoffice</code> ক্রেট, ৪৩-সাবকমান্ড CLI, GPU ডেস্কটপ ভিউয়ার, ব্রাউজার WebViewer, MCP সার্ভার এবং ৬টি নেটিভ SDK।</p></td>
-</tr>
-</table>
-
-### ✨ RuPDF-এ যা যা থাকছে
-
-| ক্ষেত্র | প্রধান বৈশিষ্ট্য |
-| :--- | :--- |
-| 🖼️ **রেন্ডারিং ও ভিউয়িং** | নির্ভুল-কভারেজ সফটওয়্যার রাস্টারাইজার, ICC v2/v4 কালার ম্যানেজমেন্ট, CMYK ও স্পট ওভারপ্রিন্ট, ৬০০+ DPI ব্যান্ডেড স্ট্রিমিং (`rupdf raster`), নেটিভ `wgpu` + `winit` + `AccessKit` GPU ডেস্কটপ ভিউয়ার (`rupdf-viewer`) এবং স্টার্টার ব্রাউজার WebViewer (`apps/webviewer/`)। |
-| 🔄 **সর্বজনীন রূপান্তর** | **২৯+ ইনপুট ফরম্যাট** (PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, পুরোনো DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML/XHTML, Markdown, XPS, SVG, DjVu, OFD, কমিকস, ১৫+ ইমেজ কোডেক) থেকে **৩৫+ আউটপুট** এক-ফ্ল্যাগ প্রিসেটসহ (`--preset archive\|print\|web\|rag\|editable`)। |
-| ✍️ **সম্পাদনা, স্বাক্ষর ও রিড্যাকশন** | অপরিবর্তনীয় স্ন্যাপশট `Edit`/`History`, AcroForms ও XFDF/FDF/`multifill`, অপসারণযোগ্য স্ট্যাম্প ও Bates নাম্বারিং, PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`) ও Ed25519 স্বাক্ষর, Factur-X/ZUGFeRD ই-ইনভয়েস এবং `--scrub-attachments` সহ প্রকৃত কনটেন্ট-স্ট্রিম রিড্যাকশন। |
-| 🔍 **টেক্সট, টেবিল ও RAG** | রিডিং-অর্ডার ও কনটেন্ট-স্ট্রিম (`--order stream`) নিষ্কাশন, ৫-কৌশলের স্কোরকৃত টেবিল শনাক্তকরণ, শিরোনাম-সম্বলিত RAG চাংকিং (`rupdf chunks` এবং `tsv`, `hocr`, `alto`, `exact-html`), ট্রাইগ্রাম ও OCR-ফাজি অনুসন্ধান এবং MathML/চার্ট/কী-ভ্যালু `rupdf intel`। |
-| 🏷️ **OCR ও ২১টি বারকোড** | Pure Rust-এ অফলাইন নিউরাল (`ocrs`/`rten` ও Safetensors) নির্বাচনী OCR যা অনুসন্ধানযোগ্য `ocr.pdf` স্তর তৈরি করে, সাথে ISO/IEC ও SMPTE-এর ২১টি 1D/2D বারকোড সিম্বোলজির সম্পূর্ণ Pure Rust এনকোড/ডিকোড এবং স্বয়ংক্রিয় টিল্ট ও নয়েজ ফলব্যাক। |
-| 🧩 **মডুলার ক্রেট ও SDK** | `rupdf`-এ ৭টি সংযোজনযোগ্য Cargo ফিচার + হালকা `ruoffice` Office ক্রেট, ৪৩-সাবকমান্ডের মাল্টিকল CLI, ১১-টুলের স্যান্ডবক্সড MCP সার্ভার (`rupdf-mcp`), সাথে C11, C++20, .NET 8, Python (`pyrupdf` `abi3-py39`), Java, ৪-ABI Android AAR, Apple iOS/macOS XCFramework এবং `@rupdf/wasm`। |
+| ক্ষেত্র | মূল বৈশিষ্ট্য |
+|---|---|
+| 🖼️ **রেন্ডারিং ও দর্শন** | Pure Rust সফটওয়্যার রাস্টারাইজার, ICC v2/v4 রঙ ব্যবস্থাপনা, CMYK ওভারপ্রিন্ট, ৬০০+ DPI ব্যান্ডেড স্ট্রিমিং (`rupdf raster`), নেটিভ GPU ডেস্কটপ ভিউয়ার (`rupdf-viewer`), এবং ফ্রেমওয়ার্ক-মুক্ত ব্রাউজার WebViewer (`apps/webviewer/`)। |
+| 🔄 **২৯+ ইনপুট থেকে ৩৫+ আউটপুট** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, পুরোনো DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu, OFD, কমিক এবং ১৫টির বেশি ইমেজ কোডেক খুলুন। `--preset <archive\|print\|web\|rag\|editable>` দিয়ে PDF, EPS, SVG, ছবি, প্রিন্ট স্ট্রিম, Markdown, Office বা EPUB-এ রপ্তানি করুন। |
+| ✍️ **সম্পাদনা, ফর্ম ও স্বাক্ষর** | অপরিবর্তনীয় স্ন্যাপশট সম্পাদনা, AcroForms, CSV/JSON `multifill`, XFDF/FDF, অপসারণযোগ্য স্ট্যাম্প ও Bates নম্বর, PDF/A (`1b`–`4f`), PDF/UA, PDF/X, Factur-X/ZUGFeRD ইনভয়েস, এবং SHA-256 PAdES / Ed25519 স্বাক্ষর। |
+| 🔍 **টেক্সট, টেবিল, OCR ও RAG** | পৃষ্ঠাভিত্তিক পঠন-ক্রম টেক্সট নিষ্কাশন (`--order <auto\|stream\|layout\|visual\|tags>`), ৫-কৌশলী টেবিল শনাক্তকরণ, শিরোনাম-সচেতন RAG চাঙ্ক (`rupdf chunks`), ট্রাইগ্রাম ও ফাজি অনুসন্ধান, অফলাইন Pure Rust OCR (`ocrs`/`rten`), এবং ২১টি বারকোড সিম্বোলজি। |
+| 🔐 **প্রকৃত রিড্যাকশন ও সুরক্ষা** | কন্টেন্ট-স্ট্রিম, পিক্সেল, লিংক-ডেস্টিনেশন, স্ট্রিম-ফর্ম, OCG, পৃষ্ঠা-লেবেল ও JPEG মেটাডেটা মুছে ফেলার পাশাপাশি সংরক্ষণের পর বাধ্যতামূলক পুনরায় খুলে যাচাইকরণ। ওয়ার্কস্পেস-জুড়ে `#![forbid(unsafe_code)]`, `--timeout` এবং `--strict-warnings`। |
+| 🧩 **মডুলার ক্রেট, MCP ও SDK** | একীভূত `rupdf` ক্রেট (৭টি ঐচ্ছিক Cargo ফিচার), হালকা `ruoffice` Office ক্রেট, ৪৩-সাবকমান্ড CLI, ১১-টুল স্যান্ডবক্সড MCP সার্ভার (`rupdf-mcp`), সাথে C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift এবং `@rupdf/wasm`। |
 
 ---
 
 <a id="independent-benchmarks"></a>
 
-## 📊 স্বাধীন বেঞ্চমার্ক
+## 📊 স্বাধীন বেঞ্চমার্ক (`v0.1.0-beta.2`, ৩০ ডিসেম্বর ২০২৬)
 
-একটি স্বাধীন নিরীক্ষায় ২৯ ডিসেম্বর ২০২৬ তারিখে `v0.1.0-beta.1` রিলিজ বাইনারি পরিমাপ করা হয় (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI আনকম্প্রেসড আউটপুট, ৩ বারের মধ্যমা, দীর্ঘ বইয়ের জন্য ২ বার)। নিচে **শুধু কাজ** (স্টার্টআপ বাদে) এবং **প্রতি-ফাইল এক-স্টার্ট** উভয় সময়ই দেখানো হয়েছে। ২৮ ডিসেম্বর এই ফাইলগুলো অদেখা ছিল এবং এরপরের নিরীক্ষার ফলাফল `v0.1.0-beta.2` সংশোধনে কাজে লাগানো হয়েছে, তাই ভবিষ্যতের রিলিজগুলো নতুন পৃথক কর্পাসে মূল্যায়ন করা হবে। আস্থা ব্যবধান, সীমাবদ্ধতা ও CI গেটের জন্য [বেঞ্চমার্ক ও যাচাইকরণ](../benchmarks/index.md) দেখুন।
+একটি স্বাধীন নিরীক্ষায় ৩০ ডিসেম্বর ২০২৬ তারিখে প্রকাশিত **`v0.1.0-beta.2`** বাইনারি পরিমাপ করা হয় (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI আনকম্প্রেসড, ভিন্নভাবে উল্লেখ না থাকলে একক থ্রেড)। আস্থা ব্যবধান, নির্ভুলতা সারণি ও CI গেটের জন্য [বেঞ্চমার্ক ও যাচাইকরণ](../benchmarks/index.md) এবং সম্পূর্ণ সীমাবদ্ধতার জন্য [পরিচিত সীমাবদ্ধতা](../reference/known-limits.md) পড়ুন।
 
-| বেঞ্চমার্ক | RuPDF `beta` | MuPDF `1.28.7` | PDFium `162.0` | অন্যান্য ইঞ্জিন |
+| বেঞ্চমার্ক | RuPDF `beta.2` | MuPDF `1.28.7` | PDFium `162.0` | মন্তব্য ও `v0.1.0-beta.3` হালনাগাদ |
 |---|---|---|---|---|
-| **ভিজ্যুয়াল নির্ভুলতা** (৫৭২টি GovDocs1 + SafeDocs PDF, ১,০৩১ পৃষ্ঠা, স্বতন্ত্র আউটলায়ার হার, কম হলে ভালো) | **`0.21%`** (2/952 পৃষ্ঠা, MuPDF-এর সাথে **98.9%** মিল) | `0.41%` (4/965 পৃষ্ঠা) | `0.21%` (2/967 পৃষ্ঠা) | Xpdf `0.00%`, hayro `0.21%`, Poppler `1.54%` (15/973 পৃষ্ঠা) |
-| **দীর্ঘ বই** (১২ &times; ১০০ পৃষ্ঠা = ১,২০০ পৃষ্ঠা, শুধু কাজ) | `27.7 s` (সমান) | `27.8 s` | `28.1 s` | hayro `39.8 s`, Poppler `50.3 s`, Xpdf `57.9 s` |
-| **মিশ্র ফাইল, শুধু কাজ** (৪০ ফাইল &le;৮ পৃ., স্টার্টআপ বাদে) | `11.7 s` (`1.13x` MuPDF, `1.04x` PDFium) | `11.0 s` | **`10.7 s`** | hayro `13.3 s`, Xpdf `17.7 s`, Poppler `19.8 s` |
-| **মিশ্র ফাইল, ১ স্টার্ট/ফাইল** (৪০ ফাইল &le;৮ পৃ., স্টার্টআপসহ) | `12.0 s` (`1.13x` MuPDF, `0.82x` PDFium) | **`11.2 s`** | `13.4 s` | hayro `13.4 s`, Xpdf `19.2 s`, Poppler `21.7 s` |
-| **স্টার্টআপ** (ফাঁকা পৃষ্ঠা / আন-এমবেডেড ফন্ট স্ক্যান) | `5 ms` / `9 ms` | `5 ms` / `13 ms` | **`3 ms`** / `94 ms` | hayro `4 ms` / **`4 ms`**, Poppler `21 ms` / `48 ms`, Xpdf `37 ms` / `38 ms` |
-| **মাল্টি-থ্রেডেড** (৮ থ্রেড, ৩০০ পৃষ্ঠা, ৩-রান মধ্যমা, শুধু CLI) | **`3.7 s`** (MuPDF CLI-এর চেয়ে **~2.5&times; দ্রুততর**) | `9.0 s` | সিঙ্গেল-থ্রেডেড | ১-থ্রেড `9.6 s` বনাম MuPDF CLI `13.0 s` (MuPDF লাইব্রেরি ব্যবহারকারীরা সরাসরি পৃষ্ঠা সমান্তরাল করতে পারেন) |
-| **ক্ষতিগ্রস্ত PDF** (৫,০০০ এলোমেলোভাবে নষ্ট ফাইল) | **`0` ক্র্যাশ / `0` হ্যাং** (`4,330` খোলা গেছে, `670` প্রত্যাখ্যাত) | `0` ক্র্যাশ (`2,919` খোলা গেছে) | `0` ক্র্যাশ (`2,892` খোলা গেছে, `1`টি &gt;15 s) | Poppler `1` ক্র্যাশ (`2`টি &gt;15 s), hayro `986` ক্র্যাশ। শুধু RuPDF-এ খোলা ২৬০টির ৩৭% সতর্কতাসহ ফাঁকা রেন্ডার হয়েছে |
-| **ক্ষতিকর DoS সর্বোচ্চ ড্র RAM** (১৬টি আক্রমণাত্মক ফাইল) | **`532 MB`** | — | `5.1 GB` | সাধারণ ৪০-ফাইল RAM-এ RuPDF `31 MB` বনাম MuPDF/PDFium `24 MB` এবং Xpdf `20 MB` |
-| **রিড্যাকশনের গভীরতা** (৩৯টি লুকানোর স্থান, ডিফল্ট মোড) | **`36 / 39`** পরিষ্কার *(`--scrub-attachments` ছাড়া)* | — | — | PyMuPDF ডিফল্ট `19 / 39`, অতিরিক্ত `25 / 39`। `beta.2` সংস্করণ `/AF` স্ক্রাবিং ঠিক করে ও সংরক্ষণ-পরবর্তী যাচাই যোগ করে |
-| **স্বাক্ষর জালিয়াতি** (১৬টি জাল/পরিবর্তিত আক্রমণ) | **`16 / 16`** শনাক্ত | — | — | `pyHanko 0.38.2`-এর সমান (`21/21` বৈধ + পরিবর্তিত) |
-
----
-
-<a id="download"></a><a id="install"></a>
-
-## 📥 ডাউনলোড ও ইনস্টলেশন
-
-স্বয়ংক্রিয় GitHub Actions বিল্ড ([`release.yml`](../../.github/workflows/release.yml)) **`v0.1.0-beta.2`**-এর জন্য যাচাইকৃত আর্টিফ্যাক্ট এবং `SHA256SUMS.txt` প্রকাশ করে **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2)**-এ, যা পরিচ্ছন্ন Debian 12, Node 22, JVM 17 ও Python কনজিউমার স্মোক টেস্ট দ্বারা সুরক্ষিত:
-
-| প্ল্যাটফর্ম / টার্গেট | প্যাকেজ ফরম্যাট (`v0.1.0-beta.2`) | নোট |
-|---|---|---|
-| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi` ও `.zip`, স্বতন্ত্র `RuPDF-Viewer-*.msi`/`.zip`, শেয়ার্ড `rupdf-c-sdk-*.zip` ও স্ট্যাটিক `rupdf-c-static-*.zip` | এমবেডেড `VERSIONINFO` ও রিলিজ তারিখসহ মাল্টিকল `rupdf.exe` + `rupdf-raster.cmd` শিম + `rupdf-mcp.exe`। Winget ও Scoop টেমপ্লেট অন্তর্ভুক্ত |
-| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI `.tar.gz`, `RuPDF-Viewer-*.dmg`, শেয়ার্ড ও স্ট্যাটিক C/C++ SDK `.tar.gz` | নেটিভ Apple Silicon, Intel ও Universal2 বিল্ড। `packaging/homebrew/`-এ Homebrew formula ও cask টেমপ্লেট রয়েছে |
-| **Linux** (`x86_64`, `aarch64`, স্ট্যাটিক `musl`, `i686`, `armv7`) | CLI ও স্বতন্ত্র `rupdf-viewer` `.tar.gz`, `.deb`, `.rpm`, শেয়ার্ড ও স্ট্যাটিক C/C++ SDK `.tar.gz` | ডেস্কটপ বিল্ড `glibc 2.35+` (Debian 12/13, Ubuntu 22.04+, RHEL 9/10) লক্ষ্য করে এবং পাশে শূন্য-ডিপেন্ডেন্সি স্ট্যাটিক `musl` বিল্ড রয়েছে। AppImage ও Flatpak টেমপ্লেট অন্তর্ভুক্ত |
-| **Apple iOS ও macOS SDK** | `rupdf-v0.1.0-beta.2-apple-xcframework.zip` | SwiftPM প্যাকেজ (`Package.swift`, iOS, Simulator ও macOS-এর জন্য `RuPDF.xcframework`, `opt-level = "s"`), Swift র‍্যাপার এবং SwiftUI স্যাম্পল |
-| **Android SDK** (API 24+) | `rupdf-v0.1.0-beta.2-android.aar` | ৪টি ABI একত্রে (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`, `opt-level = "s"`) + জিরো-কপি `AndroidDrawDevice` + Jetpack Compose স্যাম্পল |
-| **ল্যাঙ্গুয়েজ প্যাকেজ** | Python `pyrupdf` `cp39-abi3` wheels + পরিষ্কার sdist, `.NET 8` multi-RID `RuPDF.0.1.0.nupkg`, Java `rupdf-java-0.1.0.jar` (বান্ডেলকৃত নেটিভ স্বয়ংক্রিয়ভাবে এক্সট্র্যাক্ট করে) + `-sources.jar`, `rupdf-wasm-*.tar.gz` | Linux/macOS/Windows-এর জন্য প্রি-বিল্ট। প্রতিটি ডাউনলোড `SHA256SUMS.txt` দিয়ে যাচাই করুন |
-
-### Rust (Cargo, Edition 2024, MSRV 1.93)
-
-বিটা চলাকালীন ক্রেটগুলো এখনো crates.io-তে প্রকাশিত হয়নি, তাই আপাতত পিনকৃত Git রিলিজ ট্যাগের ওপর নির্ভর করুন:
-
-```toml
-[dependencies]
-# সম্পূর্ণ ইঞ্জিন (ডিফল্ট ফিচার: pdf, ebooks, office, ocr, barcode, js, sevenz)
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
-
-# ন্যূনতম শুধু-PDF বিল্ড (সংযোজনযোগ্য ফিচার, অপ্রয়োজনীয়গুলো বাদ দিন):
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
-
-# হালকা শুধু-Office সহযোগী ক্রেট (কোনো JS, OCR বা বারকোড ডিপেন্ডেন্সি নেই):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
-```
-
-ক্রস-কম্পাইলেশন ফ্ল্যাগ, Android `cargo-ndk` বিল্ড এবং `packaging/`-এর প্যাকেজ-ম্যানেজার টেমপ্লেটের জন্য সম্পূর্ণ [ইনস্টলেশন গাইড](../getting-started/installation.md) দেখুন।
-
----
-
-<a id="the-tour"></a>
-
-## 🧭 বিস্তারিত পরিচিতি
-
-### 📄 রেন্ডারিং, সম্পাদনা ও মানদণ্ড
-
-- **নিরাপদ Rust-এ C/C++-মানের রেন্ডারিং।** ফিক্সড-পয়েন্ট DDA স্ক্যানলাইন স্টেপিং, লক-মুক্ত `OnceLock` প্রতি-ফন্ট আউটলাইন ক্যাশিং, ২,০৪৮-স্লটের L1 গ্লিফ ক্যাশ এবং সরাসরি পূর্ণ-পৃষ্ঠা স্ট্রিমিং (`PdfDocument::interpret_into`) রেন্ডারিংকে দ্রুত রাখে। পাইপলাইনটি ৮-বিট/১৬-বিট RGB, Gray, CMYK, ICC সফট-প্রুফিং, ওভারপ্রিন্ট, সফট মাস্ক এবং OpenType SVG/COLR রঙিন গ্লিফ সমর্থন করে।
-- **স্ন্যাপশট ইতিহাসসহ অপরিবর্তনীয় PDF সম্পাদনা।** অপরিবর্তনীয় স্ন্যাপশটের মাধ্যমে তৈরি, মার্জ, ডুপ্লেক্স-কোলেট, স্প্লিট, ট্রিম, পোস্টারাইজ, লিনিয়ারাইজ (`clean -l`), ফন্ট সাবসেট এবং ফ্ল্যাটেন (`bake`) করুন। AcroForm উইজেট সম্পাদনা করুন, CSV/JSON থেকে ব্যাচ-ফিল (`multifill`) করুন, FDF/XFDF বিনিময় করুন এবং অপসারণযোগ্য ট্যাগকৃত স্ট্যাম্প, ওয়াটারমার্ক, হেডার/ফুটার ও Bates নাম্বার প্রয়োগ করুন।
-- **মানদণ্ড, ই-ইনভয়েস এবং ক্রিপ্টোগ্রাফিক স্বাক্ষর।** PDF/A (`1b`–`4f`), PDF/UA (`1`/`2`) এবং PDF/X (`1a`/`3`/`4`)-এর জন্য যাচাই ও রূপান্তর করুন এবং Factur-X, ZUGFeRD বা XRechnung XML ইনভয়েস ও `/Collection` পোর্টফোলিও এমবেড করুন। SHA-256 PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`), Ed25519, RFC 3161 TSA, OCSP/CRL LTV, DocMDP ও ISO/TS 32004 `/MAC` স্বাক্ষর প্রয়োগ বা যাচাই করুন।
-
-### 🔄 সর্বজনীন রূপান্তর, Office এবং EPS
-
-- **২৯+ ইনপুট ফরম্যাট থেকে ৩৫+ আউটপুট।** একক `Document` API-এর মাধ্যমে স্থির-লেআউট, রিফ্লোয়েবল, আর্কাইভ, ইমেজ ও Office ফরম্যাট খুলুন। PDF, EPS, SVG, PNG, JPEG, JP2, মাল্টি-পেজ TIFF, PSD, PWG/URF/PCL/PCLm/PostScript, Markdown, HTML/XHTML, CSV, DOCX/ODT, XLSX/ODS, PPTX বা EPUB-এ রপ্তানি করুন, অথবা `rupdf convert --preset <archive|print|web|rag|editable>` দিয়ে লক্ষ্যভিত্তিক ডিফল্ট বেছে নিন।
-- **সীমাবদ্ধ Pure Rust EPS পঠন ও লিখন।** `DocumentFormat::Eps` সীমাবদ্ধ PostScript গ্রাফিক্স সাবসেট (`copy` এবং ধাপ ও গভীরতা-সীমিত কন্ট্রোল ফ্লোসহ, অসমর্থিত অপারেটরের নাম উল্লেখ করে) ব্যবহার করে ASCII `%!PS-Adobe-` EPSF ও বাইনারি DOS EPS হেডার ডিকোড করে। `OutputFormat::Eps` নির্ভুল `%%BoundingBox` এবং `%%HiResBoundingBox` সহ পরিষ্কার `%!PS-Adobe-3.0 EPSF-3.0` তৈরি করে।
-- **হালকা `ruoffice` ক্রেট, HTML `Story` ও Mustache টেমপ্লেট।** JS, OCR বা বারকোড ডিপেন্ডেন্সি ছাড়াই কেবল DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX বা পুরোনো Office প্রয়োজন হলে `ruoffice` ব্যবহার করুন। `Story` দিয়ে HTML5/CSS/Taffy থেকে পেজিনেটেড PDF তৈরি করুন অথবা `rupdf template` দিয়ে Mustache HTML ও Word `.docx` টেমপ্লেট পূরণ করুন।
-
-### 🔍 টেক্সট নিষ্কাশন, OCR এবং বারকোড
-
-- **নির্বাচনযোগ্য ক্রমসহ কাঠামোবদ্ধ টেক্সট।** `ReadingOrder::Automatic`, `Layout`, `Tags` অথবা সরাসরি কনটেন্ট-স্ট্রিম ক্রমে (`--order <auto|stream|layout|visual|tags>`) সেমান্টিক টেক্সট, স্টাইল ও নির্ভুল অক্ষর-বক্স নিষ্কাশন করুন। `0.1.0-beta.2` সংস্করণে স্পেস-ও-ডট গ্লিফ সংরক্ষণ, লেটার-স্পেসিং ট্র্যাকিং, বেসলাইন লাইন সংযোগ এবং প্রতি-পৃষ্ঠা প্লেইন-টেক্সট ক্রম নির্ধারণ যুক্ত হয়েছে।
-- **টেবিল, RAG চাংক এবং ডকুমেন্ট ইন্টেলিজেন্স।** ৫-কৌশলের স্কোরকৃত টেবিল নিষ্কাশন (`Auto`, `Lattice`, `Stream`, `Grid`, `Hybrid`) এবং শিরোনাম-প্রসঙ্গসহ RAG চাংকিং (`rupdf chunks` এবং `tsv`, `hocr`, `alto`, `exact-html`) চালান। পাশাপাশি স্থায়ী ট্রাইগ্রাম বা OCR-সচেতন ফাজি অনুসন্ধান (`rupdf grep`) এবং লেআউট, চার্ট-টু-টেবিল, কী-ভ্যালু ও MathML নিষ্কাশন (`rupdf intel`) যোগ করুন।
-- **অফলাইন Pure Rust OCR ও ২১টি বারকোড সিম্বোলজি।** কোনো স্বয়ংক্রিয় ডাউনলোড ছাড়াই লোকাল `.rten` (`ocrs`/`rten`) বা Safetensors নিউরাল ওয়েট ব্যবহার করে স্ক্যান করা পৃষ্ঠা বা শুধু-ছবির অংশকে অনুসন্ধানযোগ্য `ocr.pdf` ফাইলে রূপান্তর করুন। বাঁকা বা নয়েজযুক্ত স্ক্যানের জন্য স্বয়ংক্রিয় ডেস্কিউ ও ডেস্পেকল ফলব্যাকসহ ISO/IEC ও SMPTE-এর ২১টি 1D/2D বারকোড এনকোড বা ডিকোড করুন।
-
-### 🖥️ ডেস্কটপ ভিউয়ার, WebViewer ও MCP
-
-- **নেটিভ GPU ডেস্কটপ ভিউয়ার (`rupdf-viewer`)।** এই ক্রস-প্ল্যাটফর্ম `wgpu`, `winit` ও `AccessKit` মাল্টি-ট্যাব ভিউয়ারে রয়েছে সীমাবদ্ধ LRU টাইল ক্যাশিং, ছবি-সংরক্ষণকারী ডার্ক মোড, ডুয়াল-টোন টিন্ট এবং নাইট লাইট। এটি SyncTeX ফরওয়ার্ড/ইনভার্স সার্চ, প্রগ্রেসিভ HTTPS রেঞ্জ লোডিং, ইন্টারঅ্যাক্টিভ প্রিন্ট অপশন (`PrintOptions`), অ্যানোটেশন, AcroForms এবং কাস্টমাইজযোগ্য JSON কীম্যাপ যোগ করে।
-- **ফ্রেমওয়ার্ক-মুক্ত ব্রাউজার WebViewer (`apps/webviewer/`)।** `@rupdf/wasm` ও Web Worker `RenderPool` দ্বারা চালিত ড্রপ-ইন ডার্ক/লাইট ব্রাউজার ভিউয়ারে রয়েছে ড্র্যাগ-অ্যান্ড-ড্রপ, থাম্বনেইল, জুম, সার্চ হাইলাইট, টেক্সট কপি, PNG এক্সপোর্ট এবং মেটাডেটা/আউটলাইন ড্রয়ার।
-- **স্যান্ডবক্সড MCP সার্ভার (`rupdf-mcp`) ও মাল্টিকল CLI (`rupdf`)।** কঠোরভাবে ক্যানোনিকালাইজড `AllowedRoot` স্যান্ডবক্সের ভেতর JSON-RPC 2.0 stdio-এর মাধ্যমে ১১টি ডকুমেন্ট টুল সরবরাহ করুন। ৪৩-সাবকমান্ডের মাল্টিকল `rupdf` বাইনারি দিয়ে পাইপলাইন স্বয়ংক্রিয় করুন, যার মধ্যে `rupdf raster` ও স্যান্ডবক্সড `rupdf run` JS স্ক্রিপ্টিং অন্তর্ভুক্ত।
-
-<a id="security-and-safety"></a>
-
-### 🔒 নিরাপত্তা ও সুরক্ষা
-
-ওয়ার্কস্পেসের প্রতিটি স্তরে অবিশ্বস্ত ডকুমেন্টকে আক্রমণাত্মক ইনপুট হিসেবে বিবেচনা করা হয়।
-
-- **কম্পাইল-টাইম নিরাপত্তা ও শূন্য C/C++ ইঞ্জিন নীতি।** ওয়ার্কস্পেসের ২০টি ক্রেটই `#![forbid(unsafe_code)]` ও `#![forbid(unsafe_op_in_unsafe_fn)]` বাধ্যতামূলক করে, আর `cargo deny` মূল ইঞ্জিন, CLI, MCP এবং WebAssembly টার্গেটজুড়ে `cc`, `cmake` ও `bindgen` নিষিদ্ধ করে।
-- **কঠোর রিসোর্স সীমা, টাইমআউট এবং কঠোর সতর্কতা।** `Limits` ও `CancelToken` ডিকোডকৃত স্ট্রিম, মেমোরি বরাদ্দের আগে ছবির মাত্রা ও ডিকম্প্রেশন অনুপাত, ইন্টারপ্রিটেশন-টাইম Form XObject সম্প্রসারণ, ডিসপ্লে ইভেন্ট, অক্ষরের সংখ্যা, রিকার্শন গভীরতা ও JS নির্বাহ সীমাবদ্ধ করে। CLI যোগ করে গ্লোবাল `--timeout <secs>` ওয়াচডগ বাতিলকরণ ও `--strict-warnings`, যাতে ফাঁকা বা ক্ষতিগ্রস্ত পৃষ্ঠা, ফাঁকা `.xlsx` আউটপুট, মেয়াদোত্তীর্ণ স্বাক্ষর সনদ এবং অসমর্থিত ডিকোডার (যেমন AVIF) নীরবে পার না হয়ে যায়।
-- **প্রকৃত রিড্যাকশন ও নিরাপদ এনক্রিপশন ডিফল্ট।** `rupdf redact` কনটেন্ট স্ট্রিম পুনর্লিখন করে, রাস্টার পিক্সেল মুছে ফেলে এবং সোজা বা বাঁকা উদ্ধৃতি ও ড্যাশ স্বাভাবিকীকরণ করে। এটি `uninspected_attachments` (ডকুমেন্ট ও পৃষ্ঠা `/AF` ফাইলসহ) নিয়ে সতর্ক করে এবং `--scrub-attachments` দিয়ে সংযুক্তি লিংক ও অন্তর্নিহিত `/EF` স্ট্রিম মুছে দেয়। বাধ্যতামূলক সংরক্ষণ-পরবর্তী পুনঃ-ওপেন স্ক্যান কোনো গোপন শব্দ টিকে থাকলে আউটপুট মুছে ফেলে এবং এক্সিট কোড `3` ফেরত দেয়। `-E` ছাড়া `rupdf clean`-এ `-U` বা `-O` দিলে তা নিরাপদভাবে ডিফল্ট `aes-256` ব্যবহার করে (`aes-256-gcm`-কে সীমিত থার্ড-পার্টি ভিউয়ার সমর্থনসহ পরীক্ষামূলক ISO/TS 32003 এক্সটেনশন হিসেবে নথিভুক্ত করা হয়েছে)।
-- **নিরবচ্ছিন্ন ফাজিং, সোক টেস্টিং এবং দুর্বলতা প্রতিবেদন।** `fuzz/fuzz_targets/`-এ ১৩টি libFuzzer টার্গেট, CI-তে ২,৫০০-পুনরাবৃত্তির fuzz-smoke গেট, ১,০০০-ডকুমেন্টের soak গেট এবং ৫,০০০ এলোমেলো ক্ষতিগ্রস্ত PDF-এ `0` ক্র্যাশ। সম্পূর্ণ [নিরাপত্তা ও সুরক্ষা মডেল](../reference/security-and-safety.md) পড়ুন বা [`SECURITY.md`](../../SECURITY.md)-এর মাধ্যমে গোপনে দুর্বলতা জানান।
-
-<details>
-<summary><b>ওয়ার্কস্পেসের ২০টি ক্রেট, সংখ্যায় বিস্তারিত চাইলে</b></summary>
-
-<br>
-
-বিশটি `#![forbid(unsafe_code)]` Pure Rust ক্রেট (Edition 2024, MSRV 1.93) একটি পরিষ্কার, নিরীক্ষাযোগ্য ওয়ার্কস্পেস গঠন করে:
-
-| ক্রেট | দায়িত্ব |
-|---|---|
-| `crates/rupdf` | সমন্বিত `Send + Sync` মাল্টি-ফরম্যাট ফ্যাসাড (`Document`, `Page`, `RenderConfig`, `ConversionPreset`, রাইটার, তুলনা, যাচাই, রিফ্লো) ৭টি সংযোজনযোগ্য Cargo ফিচারসহ |
-| `crates/ruoffice` | JS, OCR বা বারকোড ডিপেন্ডেন্সি ছাড়া হালকা Pure Rust Office ফ্যাসাড (`OfficeDocument`, `OfficePage`, টেমপ্লেট, ঐচ্ছিক `pdf-export`) |
-| `crates/core` | জ্যামিতি (`Point`, `Rect`, `IntRect`, `Quad`, `Matrix`), `Path`, `Limits`, `CancelToken`, `Diagnostics`, `DocumentFormat` (২৯+), আর্কাইভ (`ZIP`/`TAR`/`RAR`/`7z`/`CFB`) |
-| `crates/codec` | স্ট্রিম ফিল্টার (Flate/Zopfli, Brotli, LZW, ASCII85/Hex, RunLength, CCITT G3/G4, JBIG2, প্রেডিক্টর), ১৫+ ইমেজ ডিকোডার, Pure Rust AES/RC4/SHA/RSA/ECDSA/Ed25519/CMS |
-| `crates/color` | ICC v2/v4 প্রোফাইল ম্যানেজমেন্ট, Device/Calibrated/Lab/Indexed/Separation/DeviceN কালার স্পেস, সফট-প্রুফিং, ওভারপ্রিন্ট |
-| `crates/font` | OpenType/TrueType/CFF/Type 1 পার্সিং, HarfRust শেপিং, Adobe CJK CMaps, ফন্ট সাবসেটিং, রঙিন গ্লিফ (`COLR`/`SVG`/`CBDT`), `FontLibrary` |
-| `crates/js` | স্টেপ, মেমোরি ও রিকার্শন বাজেটসহ মিটারকৃত স্যান্ডবক্সড JavaScript রানটাইম (`boa_engine`) |
-| `crates/display` | ফরম্যাট-নিরপেক্ষ `Device` প্রোটোকল, `DisplayList` রেকর্ডিং/রিপ্লে, `PagedDocument`, `Layout`, `OutlineItem`, `Link`, `MetadataKey` |
-| `crates/pdf` | স্বতন্ত্র PDF 1.0–2.0 পার্সার, XRef মেরামত, অপরিবর্তনীয় `Edit`/`History`, ইন্টারপ্রেটার, AcroForms, রিড্যাকশন, PAdES স্বাক্ষর, PDF/A, PDF/UA, PDF/X, `PdfWriter` |
-| `crates/reflow` | HTML5/CSS/Taffy `Story` ও `Book` পেজিনেশন, ই-বুক (EPUB/MOBI/FB2/CHM/RTF/MD/TXT), Office স্যুট, স্থির ফরম্যাট (XPS/SVG/EPS/DjVu/OFD/CBZ/Image), টেমপ্লেট, XFA |
-| `crates/render` | নির্ভুল-এলাকা-কভারেজ সফটওয়্যার রাস্টারাইজার, `Pixmap`, ব্যান্ডেড স্ট্রিমিং, ঘন গ্লিফ/আউটলাইন ক্যাশিং, টাইল বিভাজন |
-| `crates/stext` | কাঠামোবদ্ধ টেক্সট নিষ্কাশন (`TextPage`), রিডিং-অর্ডার পুনর্গঠন, ৫-কৌশলের স্কোরকৃত টেবিল, নির্ভুল/রেজেক্স/ফাজি সার্চ, ট্রাইগ্রাম `SearchIndex`, MathML |
-| `crates/output` | ৩৪টি অ-PDF রাইটার (রাস্টার, মাল্টি-পেজ TIFF, PWG/URF/PCL/PCLm/PS/EPS, SVG, HTML/XHTML, Markdown, CSV, JSON/XML, DOCX/ODT/XLSX/ODS/PPTX/EPUB) + RAG/hOCR/ALTO/TSV |
-| `crates/barcode` | Radon ডেস্কিউ ও মিডিয়ান ডেস্পেকল ফলব্যাকসহ ২১টি 1D/2D সিম্বোলজির Pure Rust এনকোডার ও ডিকোডার |
-| `crates/ocr` | Pure Rust নির্বাচনী OCR (`ocrs`/`rten` + Safetensors), ডেস্কিউ/বাইনারাইজেশন, `ocr.*` আউটপুট এবং লেআউট/চার্ট/KV ডকুমেন্ট ইন্টেলিজেন্স |
-| `crates/cli` | ৪৩-সাবকমান্ডের মাল্টিকল `rupdf` CLI (`rupdf raster` ও `rupdf run` JS হোস্টসহ) এবং স্বতন্ত্র `rupdf-raster` বাইনারি |
-| `crates/viewer` | ট্যাব, ডার্ক মোড, SyncTeX, HTTPS স্ট্রিমিং ও প্রিন্ট ডায়ালগসহ ক্রস-প্ল্যাটফর্ম GPU ডেস্কটপ ভিউয়ার (`wgpu` + `winit` + `AccessKit`) |
-| `crates/mcp` | ১১টি `AllowedRoot`-স্যান্ডবক্সড টুল সরবরাহকারী Model Context Protocol (MCP) JSON-RPC 2.0 stdio সার্ভার |
-| `crates/parity` | ডিফারেনশিয়াল প্যারিটি হারনেস, ১,০১৭-PDF ওয়াইল্ড-কর্পাস রানার, `verapdf-accuracy`, `qpdf --check-linearization`, fuzz-smoke, soak ও CI বেঞ্চমার্ক |
-| `crates/xtask` | ওয়ার্কস্পেস যাচাইকরণ, বাহ্যিক কর্পাস সংগ্রহ এবং অটোমেশন কাজ |
-
-</details>
+| **১২টি দীর্ঘ বই** (১,২০০ পৃষ্ঠা, শুধু কাজ) | **`19.8 s`** | `23.4 s` | `23.2 s` | দ্রুততম মোট সময় (`beta.1` `22.4 s`, hayro `34.4 s`)। প্রতি বইয়ে MuPDF-এর প্রায় সমান (`0.98` অনুপাত) |
+| **৪০টি মিশ্র ফাইল, শুধু কাজ** (&le;৮ পৃষ্ঠা, চলমান) | `9.65 s` | `10.17 s` | **`9.08 s`** | `beta.1` (`10.94 s`) থেকে `12%` দ্রুত। শীর্ষ তিনটির মধ্যে পরিসংখ্যানগত সমতা |
+| **৪০টি মিশ্র ফাইল, ১ স্টার্ট/ফাইল** (CLI স্ক্রিপ্ট) | **`9.90 s`** | `10.36 s` | `11.49 s` | PDFium-এর বিপরীতে প্রতি-ফাইল অনুপাত `0.77`, MuPDF-এর বিপরীতে `1.05` |
+| **মাল্টি-থ্রেডেড** (৩০০ পৃষ্ঠা, ৮ থ্রেড, শুধু CLI) | **`2.69 s`** | `8.51 s` | একক-থ্রেড | ১-থ্রেড `7.29 s` বনাম MuPDF `10.2 s`। MuPDF C লাইব্রেরি ব্যবহারকারীরা সরাসরি পৃষ্ঠা সমান্তরাল করতে পারেন |
+| **স্টার্ট-আপ** (খালি পৃষ্ঠা / মানক PDF ফন্ট) | `6 ms` / `9.5 ms` | `5 ms` / `12.5 ms` | **`2.7 ms`** / `82 ms` | `beta.3` অন্য অনুপস্থিত হোস্ট ফন্টে কোল্ড ডিস্ক-স্ক্যান বিলম্ব দূর করে (`T-06`) |
+| **ওয়েব টেক্সট রিকল** (২৫৪ ফাইল, শব্দ / ক্রমসহ) | **`97.98%`** / `92.02%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | ১০টি টুলের মধ্যে সর্বোচ্চ শব্দ রিকল (এই কর্পাস `beta.2` সংশোধনে দিকনির্দেশনা দিয়েছে)। `beta.3` পঠন-ক্রম উন্নত করে (`T-11`) |
+| **ক্ষতিগ্রস্ত PDF** (৫,২০০ নতুন ক্ষতিগ্রস্ত ফাইল) | **`0` ক্র্যাশ / `0` হ্যাং** (`4,521` খোলা) | `0` ক্র্যাশ (`2` &gt;15 s) | `0` ক্র্যাশ (`4` &gt;15 s) | Poppler `3` ক্র্যাশ, hayro `1,001` ক্র্যাশ। শুধু RuPDF-এ খোলা ফাইলের `36%` সতর্কতাসহ খালি রেন্ডার হয় |
+| **দৃশ্যমান নির্ভুলতা** (৭১১ নতুন / ৫৭২ পরিচিত ফাইল) | `1.59%` / `0.42%` *(CMYK রিগ্রেশন)* | `1.64%` / `0.41%` | `0.00%` / `0.21%` | `beta.2`-এর নতুন ১৫টি বিচ্যুতির সবগুলোই হালকা CMYK টিন্ট থেকে এসেছে (`beta.1`-এ `0`)। `beta.3`-এ সংশোধিত (`T-02`) |
+| **PDF/A ও PDF/UA** (সম্পূর্ণ `veraPDF` কর্পাস) | `965/1,333` PDF/A (`72%`), `79/240` PDF/UA | — | — | `8%` PDF/A মিথ্যা সতর্কতা। `beta.3` কনভার্টার স্ব-যাচাই, `/AP` ফন্ট পরীক্ষা ও শীর্ষ নিয়ম যোগ করে (`T-04`, `T-05`) |
+| **স্বাক্ষর ও রিড্যাকশন** | **`21/21`** স্বাক্ষর, `34/39` পুরোনো গোপন তথ্য | — | — | `pyHanko 0.38.2`-এর সমতুল্য। `beta.3` নতুন পরীক্ষিত ৩টি নীরব রিড্যাকশন লিক বন্ধ করে (`T-03`) ও ফ্ল্যাট প্লট সীমা ১০ লাখে তোলে (`T-01`) |
 
 ---
 
 <a id="cli-and-sdks"></a>
 
-## 💻 CLI ও SDKs
+## 💻 দ্রুত কোড উদাহরণ
 
-### CLI (`rupdf` ও `rupdf raster`)
+### Rust (`rupdf` ও `ruoffice`, Edition 2024, MSRV 1.93)
 
-```bash
-# মেটাডেটা পরীক্ষা করুন এবং ১৫০ DPI-তে ১–৩ পৃষ্ঠা রেন্ডার করুন
-rupdf info report.pdf
-rupdf draw -r 150 -o page-%03d.png report.pdf 1-3
+বিটা চলাকালীন ক্রেটগুলো এখনো crates.io-তে প্রকাশিত হয়নি, তাই পিনকৃত Git রিলিজ ট্যাগের ওপর নির্ভর করুন:
 
-# এক-ফ্ল্যাগ প্রিসেট (archive | print | web | rag | editable) বা EPS-এ/থেকে রূপান্তর করুন
-rupdf convert --preset archive -o archive.pdf report.docx
-rupdf convert -F eps -o chart.eps report.pdf 1
-
-# সহযোগী টাইমআউট ও কঠোর সতর্কতাসহ স্ট্রিম ক্রমে সার্ভার-নিরাপদ টেক্সট নিষ্কাশন
-rupdf --timeout 15 --strict-warnings draw -F txt --order stream -o out.txt untrusted.pdf
-
-# স্থায়ী PII রিড্যাকশন + এমবেডেড সংযুক্তি পরিষ্কার (০টি মিল বা অপরীক্ষিত ফাইলে কোড 3 ফেরত দেয়)
-rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
-
-# মাল্টিকল `rupdf raster`-এর মাধ্যমে ৬০০-DPI ব্যান্ডেড প্রিন্টার রাস্টারাইজেশন
-rupdf raster -r 600 -M 16M -F pwg -o spool.pwg brochure.pdf 1-4
+```toml
+[dependencies]
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
+# Minimal PDF-only build:
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3", default-features = false, features = ["pdf"] }
+# Lean Office-only crate (no JS, OCR, or barcode deps):
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
 ```
-
-### Rust (`rupdf` ও `ruoffice`)
 
 ```rust
 use rupdf::{Document, RenderConfig, TextOptions};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let doc = Document::open("report.pdf")?;
-    let page = doc.page(0)?;
-    let pix = page.render(&RenderConfig::for_dpi(150.0))?;
-    let text = page.text(&TextOptions::semantic())?;
-    println!("{}x{} px, {} lines", pix.width(), pix.height(), text.lines().len());
-    Ok(())
-}
-```
-
-```rust
-use ruoffice::{OfficeDocument, OfficeOpenOptions, OfficeOptions, TrackedChanges};
-
-let mut office = OfficeOptions::default();
-office.tracked_changes = TrackedChanges::ShowMarkup;
-let open_opts = OfficeOpenOptions::new().with_office(office);
-let doc = OfficeDocument::open_with("proposal.docx", &open_opts)?;
-std::fs::write("proposal.pdf", doc.to_pdf()?)?;
+let doc = Document::open("report.pdf")?;
+let page = doc.page(0)?;
+let pix = page.render(&RenderConfig::for_dpi(150.0))?;
+let text = page.text(&TextOptions::semantic())?;
+println!("{}x{} px, {} lines", pix.width(), pix.height(), text.lines().len());
 ```
 
 ### Python (`pyrupdf`)
 
-RuPDF-এর আনুষ্ঠানিক Python প্যাকেজের নাম **`pyrupdf`** (`rupdf` নয়, কারণ PyPI-তে সেটি একটি ভিন্ন প্রকল্পের নামে নিবন্ধিত)। GitHub Releases থেকে একটি রিলিজ wheel ইনস্টল করুন (অথবা PyPI প্রকাশনা চালু হলে `pip install pyrupdf`):
+আনুষ্ঠানিক প্যাকেজের নাম **`pyrupdf`** (`rupdf` নয়, কারণ PyPI-তে সেটি একটি ভিন্ন প্রকল্পের নামে নিবন্ধিত)। ডাউনলোড করা wheel ফাইলটি `pip install --find-links . pyrupdf --pre` দিয়ে ইনস্টল করুন:
 
 ```python
 import pyrupdf
@@ -261,7 +149,7 @@ with pyrupdf.open("report.pdf") as doc:
     print(page.get_text("markdown"))
 ```
 
-### TypeScript / WebAssembly
+### TypeScript / WebAssembly (`@rupdf/wasm`)
 
 ```ts
 import { ColorSpace, Document, Matrix, initRuPdf } from "@rupdf/wasm";
@@ -273,167 +161,56 @@ using pix = page.toPixmap(Matrix.scale(150 / 72), ColorSpace.DeviceRGB, true);
 const pngBytes = pix.asPNG();
 ```
 
-<details>
-<summary><b>সব ৬টি ল্যাঙ্গুয়েজ বাইন্ডিং ও WebViewer-এর দ্রুত নির্দেশিকা</b></summary>
+### সকল ল্যাঙ্গুয়েজ বাইন্ডিং ও মাইগ্রেশন গাইড
 
-<br>
-
-| ইকোসিস্টেম | পাথ ও প্যাকেজ | দ্রুত বিল্ড / ইনস্টল | গাইড |
-|---|---|---|---|
-| **Python 3.9+** | `bindings/python` (`pyrupdf`, GIL-মুক্তকারী `abi3-py39`) | `pip install pyrupdf-*.whl` অথবা `cd bindings/python && maturin develop --release` | [Python রেফারেন্স](../reference/python.md) |
-| **WASM / TypeScript** | `bindings/wasm` (`@rupdf/wasm`, Web Worker `RenderPool`) | `cd bindings/wasm && npm install && npm run build:wasm && npm run build:ts` | [WASM ও TS রেফারেন্স](../reference/wasm-typescript.md) |
-| **Browser WebViewer** | `apps/webviewer/` (ফ্রেমওয়ার্ক-মুক্ত স্টার্টার ভিউয়ার) | `cd apps/webviewer && npm install && npm start` | [WASM ও TS রেফারেন্স](../reference/wasm-typescript.md) |
-| **Apple iOS ও macOS** | `bindings/ios` (`RuPDF.xcframework`, SwiftPM + SwiftUI স্যাম্পল) | আনপ্যাক করা `rupdf-*-apple-xcframework` Swift Package ডিপেন্ডেন্সি হিসেবে যোগ করুন | [Java, Android ও iOS](../reference/java-android.md) |
-| **Android ও JVM 17+** | `bindings/java` (`org.rupdf`, `org.rupdf.android` ৪-ABI AAR) | `app/libs/`-এ `rupdf-*-android.aar` রাখুন বা `cd bindings/java && ./gradlew test` চালান | [Java, Android ও iOS](../reference/java-android.md) |
-| **.NET 8 (C#)** | `bindings/csharp` (`RuPDF.csproj`, Native AOT) | `dotnet add package RuPDF --source ./local-nupkgs` | [C, C++ ও C# রেফারেন্স](../reference/c-cpp-csharp.md) |
-| **C11 / C++20** | `bindings/cpp` (`rupdf.h`, হেডার-অনলি `rupdf.hpp`) | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C, C++ ও C# রেফারেন্স](../reference/c-cpp-csharp.md) |
-
-</details>
+| ইকোসিস্টেম | দ্রুত শুরু | ডকুমেন্টেশন |
+|---|---|---|
+| **Python 3.9+** (`pyrupdf`) | `pip install --find-links . pyrupdf --pre` | [Python রেফারেন্স](../reference/python.md) · [PyMuPDF থেকে স্থানান্তর](../migration/from-pymupdf.md) |
+| **WASM / TS ও WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM ও TS রেফারেন্স](../reference/wasm-typescript.md) |
+| **C11 ও C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C, C++ ও C# রেফারেন্স](../reference/c-cpp-csharp.md) |
+| **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C, C++ ও C# রেফারেন্স](../reference/c-cpp-csharp.md) |
+| **Java, Android ও iOS** | `rupdf-java-0.1.0-beta.3.jar`, `rupdf-v0.1.0-beta.3-android.aar`, `RuPDF.xcframework` | [Java, Android ও iOS](../reference/java-android.md) |
+| **অন্যান্য টুল থেকে স্থানান্তর** | পাশাপাশি CLI এবং API তুলনা সারণি | [MuPDF থেকে](../migration/from-mupdf.md) · [PDFium, Poppler ও qpdf থেকে](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---
 
-<a id="faq"></a>
+<a id="security-and-safety"></a>
 
-## ❓ সাধারণ প্রশ্নোত্তর (FAQ)
+## 🔒 নিরাপত্তা ও সুরক্ষা
 
-<details>
-<summary><b>RuPDF কি কোনো C বা C++ লাইব্রেরি লিংক করে?</b></summary>
-<br>
-মূল ইঞ্জিন, CLI, MCP সার্ভার বা WebAssembly বিল্ডের কোথাও কোনো C বা C++ লাইব্রেরি কম্পাইল বা লিংক করা হয় না। প্রতিটি পুশে CI <code>cargo deny</code> চালায় যার <code>deny.toml</code> নীতি ডেস্কটপ ও <code>wasm32-unknown-unknown</code> টার্গেটজুড়ে <code>cmake</code>, <code>bindgen</code> এবং <code>cc</code> নিষিদ্ধ করে, এবং কেবল <code>rupdf-viewer</code>-এ Linux ডেস্কটপ Wayland উইন্ডোয়িংয়ের জন্য একটি নির্দিষ্ট ব্যতিক্রম অনুমোদন করে।
-</details>
-
-<details>
-<summary><b>Cargo ফিচার বা <code>ruoffice</code> দিয়ে কি ডিপেন্ডেন্সি কমানো যায়?</b></summary>
-<br>
-হ্যাঁ। শীর্ষ-স্তরের <code>rupdf</code> ক্রেট সাতটি সংযোজনযোগ্য ফিচার ফ্ল্যাগ (<code>pdf</code>, <code>ebooks</code>, <code>office</code>, <code>ocr</code>, <code>barcode</code>, <code>js</code>, <code>sevenz</code>) প্রদান করে, যেগুলো ডিফল্টভাবে সব চালু থাকে এবং CI-তে <code>--no-default-features</code> সহ যাচাইকৃত। আপনার যদি JS, OCR বা বারকোড ছাড়া শুধু Office ডকুমেন্ট ও টেমপ্লেট লাগে, তবে সরাসরি হালকা <code>ruoffice</code> ক্রেট ব্যবহার করুন (ঐচ্ছিক <code>pdf-export</code> সহ)। এটি DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX এবং পুরোনো DOC/XLS/PPT সমর্থন করে।
-</details>
-
-<details>
-<summary><b>MuPDF, PDFium এবং Poppler-এর তুলনায় RuPDF কেমন?</b></summary>
-<br>
-৫৭২টি GovDocs1 ও SafeDocs ওয়েব PDF-এ (১,০৩১ পৃষ্ঠা) RuPDF-এর স্বতন্ত্র ভিজ্যুয়াল আউটলায়ার হার ছিল <code>0.21%</code> এবং MuPDF-এর সাথে <code>98.9%</code> মিল ছিল। এটি PDFium ও hayro-এর সমকক্ষ এবং MuPDF 1.28.7 (<code>0.41%</code>) ও Poppler (<code>1.54%</code>)-এর চেয়ে ভালো। ১২ &times; ১০০-পৃষ্ঠার বইয়ে (শুধু কাজ) RuPDF, MuPDF ও PDFium সমান অবস্থানে রয়েছে (<code>27.7 s</code> বনাম <code>27.8 s</code> এবং <code>28.1 s</code>)। ৪০টি মিশ্র ফাইলে শুধু কাজের সময়ে MuPDF ও PDFium সামান্য এগিয়ে ছিল (<code>11.0 s</code> ও <code>10.7 s</code> বনাম RuPDF <code>11.7 s</code>), তবে প্রতি-ফাইল সময়ে RuPDF, PDFium-কে ছাড়িয়ে গেছে (<code>12.0 s</code> বনাম <code>13.4 s</code>)। ৮ থ্রেডে RuPDF, MuPDF CLI-এর চেয়ে ~2.5&times; দ্রুততর চলেছে (<code>3.7 s</code> বনাম <code>9.0 s</code>, শুধু CLI) এবং ৫,০০০ ক্ষতিগ্রস্ত PDF-এ <code>0</code> ক্র্যাশ করেছে। সম্পূর্ণ তথ্য ও শর্তাবলির জন্য <a href="../benchmarks/index.md">বেঞ্চমার্ক ও যাচাইকরণ</a> দেখুন।
-</details>
-
-<details>
-<summary><b>আইনগতভাবে বাধ্যতামূলক আর্কাইভাল সার্টিফিকেশনের জন্য RuPDF-এর PDF/A যাচাইকারী কি একাই যথেষ্ট?</b></summary>
-<br>
-বর্তমানে এককভাবে নয়। RuPDF কাঠামোগত সিনট্যাক্স এবং PDF/A (<code>1b</code>, <code>1a</code>, <code>2b</code>, <code>2u</code>, <code>2a</code>, <code>3b</code>, <code>4</code>, <code>4e</code>, <code>4f</code>) ও PDF/UA নিয়মাবলি যাচাই করে, যার মধ্যে XMP প্রপার্টির মানের ধরন ও RDF কনটেইনারের ধরন অন্তর্ভুক্ত। CI নিরবচ্ছিন্নভাবে সম্পূর্ণ পাবলিক <code>veraPDF</code> কর্পাসের বিপরীতে নির্ভুলতা পর্যবেক্ষণ করে। পরিষ্কার হলে এটি <i>"no issues detected by RuPDF's built-in checks"</i> জানায়। আইনগতভাবে বাধ্যতামূলক আর্কাইভাল কমপ্লায়েন্সের জন্য RuPDF-এর পাশাপাশি বাহ্যিক <a href="https://verapdf.org/"><code>veraPDF</code></a> চালান।
-</details>
-
-<details>
-<summary><b>ক্ষতিকর PDF এবং অসম্পূর্ণ রিড্যাকশন থেকে RuPDF কীভাবে সার্ভারকে রক্ষা করে?</b></summary>
-<br>
-ওয়ার্কস্পেসের ২০টি ক্রেটই <code>unsafe</code> কোড নিষিদ্ধ করে এবং <code>Limits</code> ও সহযোগী <code>CancelToken</code> বাজেট প্রয়োগ করে। এগুলো বরাদ্দের আগে ছবির পিক্সেল ও কম্প্রেশন অনুপাত এবং ইন্টারপ্রিটেশন-টাইম Form XObject, ডিসপ্লে ইভেন্ট ও প্রতি-পৃষ্ঠা অক্ষর সীমাবদ্ধ করে, পাশাপাশি থাকে CLI <code>--timeout &lt;secs&gt;</code> এবং <code>--strict-warnings</code>। ১৬টি ক্ষতিকর DoS ফাইলে RuPDF-এর ড্রয়িং মেমোরি সর্বোচ্চ <code>532 MB</code> ছিল, যেখানে PDFium নিয়েছে <code>5.1 GB</code>। গোপনীয়তার কাজে <code>rupdf redact</code> ডিফল্ট মোডে <code>36/39</code> লুকানোর স্থান পরিষ্কার করেছে, <code>--scrub-attachments</code> দিয়ে <code>/AF</code> ও <code>/EF</code> সংযুক্তি সরিয়ে দেয় এবং বাধ্যতামূলক সংরক্ষণ-পরবর্তী পুনঃ-ওপেন স্ক্যান চালায়। কোনো গোপন শব্দ টিকে থাকলে, ০টি মিল পাওয়া গেলে বা অপরীক্ষিত সংযুক্তি থাকলে এটি এক্সিট কোড <code>3</code> ফেরত দেয়।
-</details>
-
-<details>
-<summary><b>কোন কোন প্ল্যাটফর্ম ও ল্যাঙ্গুয়েজ বাইন্ডিংয়ের জন্য প্রি-বিল্ট বাইনারি আছে?</b></summary>
-<br>
-প্রতিটি GitHub Release-এ Windows (<code>x64</code>, <code>x86</code>, <code>arm64</code>), macOS (<code>arm64</code>, <code>x86_64</code>, <code>Universal2</code>) এবং Linux (<code>x86_64</code>/<code>aarch64</code>/<code>i686</code>/<code>armv7</code>-এর জন্য <code>glibc 2.35+</code> এবং স্ট্যাটিক <code>musl</code>)-এর জন্য প্রি-বিল্ট CLI, MCP এবং Viewer আর্কাইভ ও ইনস্টলার থাকে। রিলিজগুলোতে আরও থাকে শেয়ার্ড ও স্ট্যাটিক C/C++ SDK, Python <code>pyrupdf</code> <code>cp39-abi3</code> wheels, ৪-ABI Android AAR এবং Apple iOS/macOS <code>RuPDF.xcframework</code> Swift Package। এর সাথে যুক্ত থাকে multi-RID .NET 8 NuGet প্যাকেজ, বান্ডেলকৃত JNI নেটিভ স্বয়ংক্রিয়ভাবে এক্সট্র্যাক্টকারী Java JAR এবং ওয়েব/বান্ডলার/Node-এর জন্য <code>@rupdf/wasm</code> টারবল।
-</details>
-
-<details>
-<summary><b>RuPDF-এর লাইসেন্স কী?</b></summary>
-<br>
-RuPDF <b>GNU Affero General Public License v3.0 or later (<code>AGPL-3.0-or-later</code>)</b>-এর অধীনে লাইসেন্সকৃত, যা এর সাথে যুক্ত URW Base 35 ফন্টের (প্রচলিত PostScript/PDF এমবেডিং ব্যতিক্রমসহ) সাথে সামঞ্জস্যপূর্ণ। সমস্ত থার্ড-পার্টি Rust ডিপেন্ডেন্সি <code>deny.toml</code>-এর একটি সুস্পষ্ট SPDX অনুমোদিত তালিকার বিপরীতে যাচাই করা হয় এবং <a href="../../THIRD_PARTY_NOTICES.md"><code>THIRD_PARTY_NOTICES.md</code></a>-এ নথিভুক্ত আছে।
-</details>
+- **১০০% নিরাপদ Rust ইঞ্জিন।** ওয়ার্কস্পেসের ২০টি ক্রেটই `#![forbid(unsafe_code)]` প্রয়োগ করে, এবং `cargo deny` মূল ইঞ্জিন, CLI, MCP ও WebAssembly টার্গেট জুড়ে `cc`, `cmake` ও `bindgen` নিষিদ্ধ করে।
+- **সীমিত রিসোর্স ও কঠোর সতর্কতা।** দৃঢ় `Limits`, ফ্ল্যাট (`1,000,000`) ও নেস্টেড (`4,096`) Form XObject সীমা, `--timeout <secs>`, `--max-form-expansions` এবং `--strict-warnings` ক্ষতিকর ইনপুট থেকে সার্ভারকে রক্ষা করে।
+- **যাচাইকৃত রিড্যাকশন ও গোপনীয় রিপোর্টিং।** `rupdf redact` কন্টেন্ট স্ট্রিম, পিক্সেল, লিংক টার্গেট, স্ট্রিম ফর্ম মান, OCG নাম, পৃষ্ঠা লেবেল, JPEG মন্তব্য ও ঐচ্ছিক `--scrub-attachments` মুছে ফেলে। এরপর `0` এক্সিটের আগে এটি সংরক্ষিত ফাইল পুনরায় খুলে স্ক্যান করে। [`SECURITY.md`](../../SECURITY.md)-এর মাধ্যমে গোপনীয়ভাবে নিরাপত্তা ত্রুটি জানান এবং সম্পূর্ণ [নিরাপত্তা ও সুরক্ষা মডেল](../reference/security-and-safety.md) পড়ুন।
 
 ---
 
 <a id="build-it-yourself"></a>
 
-## ⚙️ নিজে বিল্ড করুন
+## ⚙️ সোর্স থেকে বিল্ড করুন
 
-প্রয়োজন Rust `1.93+` ([`rust-toolchain.toml`](../../rust-toolchain.toml)-এ `stable` চ্যানেল, Edition 2024)। Rust লাইব্রেরি, CLI, MCP সার্ভার বা WebAssembly বিল্ডের জন্য কোনো C বা C++ কম্পাইলারের প্রয়োজন নেই। Linux ডেস্কটপে `rupdf-viewer` কম্পাইল করার সময় সিস্টেমের উইন্ডোয়িং হেডার ইনস্টল করুন (`pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev`)।
+মূল লাইব্রেরি, CLI, MCP বা WebAssembly-র জন্য কোনো C বা C++ কম্পাইলার ছাড়াই Rust `1.93+` ([`rust-toolchain.toml`](../../rust-toolchain.toml)-এ `stable` চ্যানেল, Edition 2024) প্রয়োজন। Linux ডেস্কটপে `rupdf-viewer` কম্পাইল করার সময় সিস্টেম উইন্ডোয়িং হেডার ইনস্টল করুন (`pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev`)।
 
 ```bash
-# মাল্টিকল CLI, GPU ডেস্কটপ ভিউয়ার অথবা স্যান্ডবক্সড MCP সার্ভার ইনস্টল করুন
-cargo install --path crates/cli
-cargo install --path crates/viewer
-cargo install --path crates/mcp
+cargo install --path crates/cli     # multicall rupdf CLI + rupdf-raster
+cargo install --path crates/viewer  # GPU desktop viewer
+cargo install --path crates/mcp     # sandboxed MCP server
 ```
 
 ```bash
-# সম্পূর্ণ ওয়ার্কস্পেস যাচাইকরণ: ফরম্যাটিং, clippy (-D warnings), টেস্ট, লাইসেন্স/নীতি পরীক্ষা এবং ডকুমেন্টেশন
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
-cargo doc --workspace --no-deps
 ```
-
-<details>
-<summary><b>প্রজেক্টের কাঠামো</b></summary>
-
-<br>
-
-```text
-RuPDF/
-├── .cargo/                     # Cargo কনফিগারেশন ও অ্যালিয়াস
-├── .github/
-│   └── workflows/              # CI, GitHub Pages ডকুমেন্টেশন, wild-corpus (১,০১৭ PDF), fuzz এবং রিলিজ পাইপলাইন
-├── apps/
-│   └── webviewer/              # ফ্রেমওয়ার্ক-মুক্ত ইন্টারঅ্যাক্টিভ ব্রাউজার WebViewer (@rupdf/wasm + RenderPool)
-├── assets/                     # Folded-Forge R ব্র্যান্ড মার্ক SVG ও পরিচয়পত্র
-├── bindings/
-│   ├── cpp/                    # C11 ABI (`rupdf_c`) + হেডার-অনলি C++20 RAII র‍্যাপার (`rupdf.hpp`)
-│   ├── csharp/                 # NativeAOT-প্রস্তুত .NET 8 C# বাইন্ডিং (`RuPDF.csproj`)
-│   ├── ios/                    # SwiftPM প্যাকেজ (`Package.swift`), Swift র‍্যাপার এবং SwiftUI স্যাম্পল
-│   ├── java/                   # JVM 17+ JNI বাইন্ডিং, ৪-ABI Android AAR এবং Jetpack Compose স্যাম্পল
-│   ├── python/                 # Pure Rust `abi3-py39` PyO3 wheel (`pyrupdf`)
-│   └── wasm/                   # WebAssembly + TypeScript SDK (`@rupdf/wasm`) ও Web Worker `RenderPool`
-├── crates/                     # ২০টি `#![forbid(unsafe_code)]` Pure Rust ওয়ার্কস্পেস ক্রেট
-│   ├── barcode/                # ২১টি Pure Rust 1D/2D বারকোড কোডেক + ডেস্কিউ/ডেস্পেকল
-│   ├── cli/                    # ৪৩-সাবকমান্ডের মাল্টিকল `rupdf` CLI + `rupdf-raster`
-│   ├── codec/                  # স্ট্রিম ফিল্টার, ১৫+ ইমেজ কোডেক এবং Pure Rust ক্রিপ্টোগ্রাফি
-│   ├── color/                  # ICC v2/v4 কালার ম্যানেজমেন্ট, CMYK/স্পট সেপারেশন ও ওভারপ্রিন্ট
-│   ├── core/                   # জ্যামিতি, সীমা, বাতিলকরণ, আর্কাইভ এবং ২৯+ ফরম্যাট শনাক্তকরণ
-│   ├── display/                # ফরম্যাট-নিরপেক্ষ `Device`, `DisplayList`, `PagedDocument`
-│   ├── font/                   # OpenType/CFF/Type 1, HarfRust শেপিং, Adobe CMaps ও সাবসেটিং
-│   ├── js/                     # মিটারকৃত স্যান্ডবক্সড JavaScript ইঞ্জিন (`boa_engine`)
-│   ├── mcp/                    # স্যান্ডবক্সড Model Context Protocol JSON-RPC 2.0 সার্ভার (১১টি টুল)
-│   ├── ocr/                    # Pure Rust `ocrs`/`rten` ও Safetensors OCR + লেআউট/চার্ট/KV ইন্টেল
-│   ├── output/                 # ৩৪টি অ-PDF রাইটার (রাস্টার, TIFF, প্রিন্ট, EPS, SVG, Office, RAG)
-│   ├── parity/                 # ডিফারেনশিয়াল প্যারিটি, wild-corpus, veraPDF ও লিনিয়ারাইজেশন গেট
-│   ├── pdf/                    # স্বতন্ত্র PDF 1.0-2.0 ইঞ্জিন, এডিটর, রিড্যাকশন, স্বাক্ষর, PDF/A/UA/X
-│   ├── reflow/                 # HTML5/CSS/Taffy `Story`, ই-বুক, Office, XPS/SVG/EPS/DjVu/OFD, XFA
-│   ├── render/                 # নির্ভুল-কভারেজ সফটওয়্যার রাস্টারাইজার, `Pixmap`, ব্যান্ড ও টাইল
-│   ├── ruoffice/               # হালকা Pure Rust Office ফ্যাসাড (`OfficeDocument`, টেমপ্লেট, PDF এক্সপোর্ট)
-│   ├── rupdf/                  # ৭টি মডুলার Cargo ফিচারসহ সমন্বিত `Send + Sync` ছাতা ফ্যাসাড
-│   ├── stext/                  # কাঠামোবদ্ধ টেক্সট, রিডিং অর্ডার, ৫-কৌশল টেবিল, ট্রাইগ্রাম/ফাজি সার্চ
-│   ├── viewer/                 # ক্রস-প্ল্যাটফর্ম `wgpu` + `winit` + `AccessKit` ডেস্কটপ ভিউয়ার
-│   └── xtask/                  # ওয়ার্কস্পেস যাচাইকরণ এবং বাহ্যিক কর্পাস অটোমেশন
-├── docs/
-│   ├── images/                 # অভিযোজিত ডার্ক/লাইট Folded-Forge SVG হোমপেজ ব্যানার
-│   └── ...                     # ২৫-পৃষ্ঠার GitHub Pages / Material for MkDocs পোর্টাল ও অনূদিত README সমূহ
-├── fuzz/                       # ১৩টি বিচ্ছিন্ন libFuzzer হারনেস
-├── packaging/                  # Windows WiX MSI, macOS Info.plist, Linux RPM/AppImage/Flatpak, Homebrew, Winget, Scoop
-├── parity/                     # পিনকৃত SHA-256 বাহ্যিক প্যারিটি কর্পাস ম্যানিফেস্ট ও ফিক্সচার
-├── tools/                      # ডিফারেনশিয়াল ওরাকল সহায়ক টুল
-├── .readthedocs.yaml           # ঐচ্ছিক Read the Docs v2 মিরর কনফিগারেশন
-├── Cargo.toml                  # ২০-ক্রেট ওয়ার্কস্পেস ম্যানিফেস্ট ও forbid(unsafe_code) লিন্ট
-├── CONTRIBUTING.md             # স্বতন্ত্র-বাস্তবায়ন নিয়মাবলি ও PR চেকলিস্ট
-├── LICENSE                     # GNU Affero General Public License v3.0 or later
-├── SECURITY.md                 # দুর্বলতা প্রতিবেদন নীতি ও সমর্থিত সংস্করণ
-├── THIRD_PARTY_NOTICES.md      # ডিপেন্ডেন্সি, ফন্ট, CMap ও গ্লিফ তালিকার পূর্ণ স্বীকৃতি
-├── deny.toml                   # শূন্য-C/C++ বিল্ড নীতি ও SPDX লাইসেন্স অনুমোদিত তালিকা
-├── mkdocs.yml                  # Material for MkDocs কনফিগারেশন (https://abelokoj.github.io/RuPDF/)
-└── rust-toolchain.toml         # পিনকৃত স্থিতিশীল Rust টুলচেইন + rustfmt/clippy উপাদান
-```
-
-</details>
 
 ---
 
 <a id="credits"></a>
 
-## 📜 কৃতজ্ঞতা ও লাইসেন্স
+## 📜 ডকুমেন্টেশন, কৃতিত্ব ও লাইসেন্স
 
-RuPDF একটি স্বতন্ত্র বাস্তবায়ন। অবদানকারীরা কোনো কোড কপি না করে উন্মুক্ত স্পেসিফিকেশন ও প্রতিষ্ঠিত ইঞ্জিন অধ্যয়ন করেন। অবদানের সম্পূর্ণ নিয়মাবলি রয়েছে [`CONTRIBUTING.md`](../../CONTRIBUTING.md)-এ, নিরাপত্তা প্রতিবেদন রয়েছে [`SECURITY.md`](../../SECURITY.md)-এ, এবং থার্ড-পার্টি ক্রেট, ফন্ট, CMap ও গ্লিফ তালিকার স্বীকৃতি রয়েছে [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)-এ। পূর্ণাঙ্গ ব্যবহারকারী ও API ডকুমেন্টেশন পোর্টাল হোস্ট করা আছে **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)**-এ (উৎস [`docs/index.md`](../index.md))।
+- **ডকুমেন্টেশন:** **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)** (Read the Docs মিরর **[https://rupdf.readthedocs.io/en/latest/](https://rupdf.readthedocs.io/en/latest/)** ঠিকানায়, সোর্স [`docs/index.md`](../index.md)-এ)।
+- **প্রকল্প পরিচালনা:** [`CHANGELOG.md`](../../CHANGELOG.md), [`CONTRIBUTING.md`](../../CONTRIBUTING.md), [`SECURITY.md`](../../SECURITY.md) এবং [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)।
+- **প্রধান ওপেন-সোর্স ডিপেন্ডেন্সি:** [HarfRust](https://github.com/harfbuzz/harfrust), [read-fonts ও skrifa](https://github.com/googlefonts/fontations), [fontique](https://github.com/linebender/parley), [html5ever](https://github.com/servo/html5ever), [Taffy](https://github.com/DioxusLabs/taffy), [comrak](https://github.com/kivikakk/comrak), [ocrs ও rten](https://github.com/robertknight/ocrs), [wgpu](https://github.com/gfx-rs/wgpu), [winit](https://github.com/rust-windowing/winit), [AccessKit](https://github.com/AccessKit/accesskit), URW Base 35 Fonts (`AGPL-3.0-or-later` Font Exception-সহ), এবং Adobe CMap Resources & Glyph List (3-Clause BSD)।
 
-- **[HarfRust](https://github.com/harfbuzz/harfrust)**, **[read-fonts ও skrifa](https://github.com/googlefonts/fontations)** এবং **[fontique](https://github.com/linebender/parley)**, Pure Rust OpenType শেপিং, আউটলাইন ডিকোডিং ও হোস্ট ফন্ট অনুসন্ধানের জন্য।
-- **[html5ever](https://github.com/servo/html5ever)**, **[Taffy](https://github.com/DioxusLabs/taffy)** এবং **[comrak](https://github.com/kivikakk/comrak)**, HTML5, CSS Flexbox/Grid ও CommonMark লেআউটের জন্য।
-- **[ocrs ও rten](https://github.com/robertknight/ocrs)**, Pure Rust অফলাইন নিউরাল OCR-এর জন্য এবং **[wgpu](https://github.com/gfx-rs/wgpu)** / **[winit](https://github.com/rust-windowing/winit)** / **[AccessKit](https://github.com/AccessKit/accesskit)**, নেটিভ GPU ভিউয়িং ও OS স্ক্রিন-রিডার অভিগম্যতার জন্য।
-- **URW Base 35 ফন্ট** (ফন্ট ব্যতিক্রমসহ `AGPL-3.0-or-later`) এবং **Adobe CMap Resources &amp; Glyph List** (3-Clause BSD)।
-
-**GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)**-এর অধীনে লাইসেন্সকৃত। পূর্ণ পাঠ্যের জন্য [`LICENSE`](../../LICENSE) দেখুন।
+**GNU Affero General Public License v3.0 বা পরবর্তী সংস্করণ (`AGPL-3.0-or-later`)**-এর অধীনে লাইসেন্সকৃত। পূর্ণ পাঠ্যের জন্য [`LICENSE`](../../LICENSE) দেখুন।

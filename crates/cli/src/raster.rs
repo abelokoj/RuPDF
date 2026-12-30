@@ -22,7 +22,8 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_OK};
 use crate::output_fmt::{
-    RunIo, apply_parsed_resource_dirs, hex_lower, is_null_output, parse_byte_size, parse_colorspace,
+    RunIo, apply_parsed_resource_dirs, format_page_error_with_hint, hex_lower, is_null_output,
+    page_options_with_form_limit, parse_byte_size, parse_colorspace, resolve_max_form_expansions,
 };
 use crate::pages::parse_page_ranges;
 
@@ -35,6 +36,7 @@ const RASTER_LONG: &[LongFlag] = &[
     LongFlag::value("password"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
+    LongFlag::value("max-form-expansions"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -429,6 +431,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let ignore_errors = parsed.has('i');
     let fit_to_paper = parsed.has('f');
     let pipeline_pages = parsed.has('P');
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
 
     let format = if let Some(fmt_str) = parsed.value('F').or_else(|| parsed.long_value("format")) {
@@ -717,7 +720,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
                 Err(err) if ignore_errors => {
                     pages_failed += 1;
                     if !quiet {
-                        writeln!(io.stderr, "warning: page {}: {err}", page_idx + 1)?;
+                        writeln!(
+                            io.stderr,
+                            "warning: {}",
+                            format_page_error_with_hint(page_idx, &err)
+                        )?;
                     }
                     return Ok(());
                 }
@@ -782,6 +789,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             }
         };
 
+    let page_opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
+
     if effective_parallel && pages.len() > 1 {
         // Bounded 1-page lookahead channel: producer interprets page `i + 1` while the main
         // thread rasterizes and streams bands of page `i`, holding at most 2 DisplayLists.
@@ -789,11 +798,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             let (tx, rx) = sync_channel::<(usize, CliResult<Arc<DisplayList>>)>(1);
             let doc_ref = &doc;
             let pages_slice = pages.as_slice();
+            let page_opts_ref = &page_opts;
             scope.spawn(move || {
                 for &idx in pages_slice {
                     let res = doc_ref
                         .page(idx)
-                        .and_then(|p| p.display_list())
+                        .and_then(|p| p.display_list_with(page_opts_ref))
                         .map_err(CliError::from);
                     if tx.send((idx, res)).is_err() {
                         break;
@@ -809,7 +819,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         for &idx in &pages {
             let res = doc
                 .page(idx)
-                .and_then(|p| p.display_list())
+                .and_then(|p| p.display_list_with(&page_opts))
                 .map_err(CliError::from);
             process_page(idx, res)?;
         }
@@ -1488,6 +1498,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            -X                Disable document styles for reflowable documents\n\
            -O <options>      Comma-separated printer/raster options\n\
            --overprint <m>   Overprint mode: 0 (off), 1 (on), 2 (simulate)\n\
+           --max-form-expansions <N>  Override per-page Form XObject expansion limit (default: 1000000)\n\
            -s <t|m|5>        Statistics: t (timing), m (memory/band summary), 5 (SHA-256 digest)\n\
            -q                Quiet mode\n\
            --json            Emit JSON rasterization report",

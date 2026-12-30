@@ -1,0 +1,65 @@
+name: Bug Report
+description: Report a bug in RuPDF CLI, Viewer, MCP server, or language bindings
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in RuPDF. Please include your exact version, platform, command or snippet, and a minimal sample file when possible. For security vulnerabilities, please use [GitHub Security Advisories](https://github.com/abelokoj/RuPDF/security/advisories/new) instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: RuPDF Version
+      description: Output of `rupdf --version` or the exact binding package version.
+      placeholder: "rupdf 0.1.0-beta.3 (2026-12-30)"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component or Binding
+      options:
+        - CLI (rupdf / rupdf-raster)
+        - Desktop Viewer (rupdf-viewer)
+        - MCP Server (rupdf-mcp)
+        - Rust crate (rupdf)
+        - Python (pyrupdf)
+        - WebAssembly / TypeScript (@rupdf/wasm)
+        - Java / Android (org.rupdf)
+        - C / C++ / C# (rupdf_c / RuPDF)
+        - Apple Swift (RuPDF.xcframework)
+        - Packaging / Installer (.msi, .deb, .rpm, .dmg)
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating System and Architecture
+      description: Include OS version and CPU architecture.
+      placeholder: "Ubuntu 24.04 x86_64, Windows 11 x64, or macOS 15 arm64"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Exact Command or Minimal Code Snippet
+      description: Paste the exact CLI command or minimal program that triggers the issue.
+      placeholder: |
+        rupdf draw -r 150 -o page%d.png input.pdf
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected vs Actual Behavior
+      description: Describe what you expected, what happened instead, and include the full error text and exit code.
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Sample Document (Optional)
+      description: Drag and drop a minimal test file here if you can share it publicly, or note if the document is confidential.
+    validations:
+      required: false

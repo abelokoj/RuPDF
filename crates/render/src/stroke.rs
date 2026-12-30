@@ -89,12 +89,73 @@ pub(crate) fn stroke_path(
         outline: Vec::new(),
         ribbon_right: Vec::new(),
     };
-    let lines = subpaths(path, &pre, &stroker);
-    for mut line in lines {
-        if adjusted {
-            snap(&mut line, half);
+    out.reserve_segments(path.segments().len());
+    let mut line = Line::default();
+    let mut snap_scratch = Vec::new();
+    let mut drawn = false;
+    let negligible_sq = stroker.negligible_sq();
+    let mut flush = |line: &mut Line,
+                     drawn: &mut bool,
+                     closed: bool,
+                     out: &mut Rasterizer,
+                     stroker: &mut Stroker<'_>| {
+        line.closed = closed;
+        if closed && line.corners.len() > 1 {
+            let first = line.corners.first().map(|corner| corner.point);
+            if let (Some(first), Some(last)) = (first, line.corners.last())
+                && (last.point - first).length_sq() <= negligible_sq
+            {
+                line.corners.pop();
+            }
         }
-        stroker.subpath(out, line);
+        if mem::take(drawn) && !line.corners.is_empty() {
+            if adjusted {
+                snap(line, half, &mut snap_scratch);
+            }
+            stroker.subpath(out, line);
+        }
+        line.corners.clear();
+        line.closed = false;
+    };
+    for segment in path.segments() {
+        if out.is_overflowed() {
+            return;
+        }
+        match *segment {
+            PathSegment::MoveTo(point) => {
+                flush(&mut line, &mut drawn, false, out, &mut stroker);
+                line.push(pre.apply_point(point), false, 0.0);
+            }
+            PathSegment::LineTo(point) => {
+                line.push(pre.apply_point(point), false, negligible_sq);
+                drawn = true;
+            }
+            PathSegment::CurveTo(control1, control2, end) => {
+                let [control1, control2, end] =
+                    [control1, control2, end].map(|p| pre.apply_point(p));
+                let from = line.corners.last().map_or(control1, |corner| corner.point);
+                line.push(from, false, negligible_sq);
+                let points = [from, control1, control2, end];
+                let steps = stroker.curve_steps(&points);
+                let mut index = 0.0;
+                flatten_curve(&points, steps, |point| {
+                    index += 1.0;
+                    line.push(point, index < steps, negligible_sq);
+                });
+                drawn = true;
+            }
+            PathSegment::Close => {
+                let start = line.corners.first().copied();
+                drawn |= start.is_some();
+                flush(&mut line, &mut drawn, true, out, &mut stroker);
+                if let Some(start) = start {
+                    line.push(start.point, false, 0.0);
+                }
+            }
+        }
+    }
+    if !out.is_overflowed() {
+        flush(&mut line, &mut drawn, false, out, &mut stroker);
     }
 }
 
@@ -140,65 +201,6 @@ struct Line {
     closed: bool,
 }
 
-/// Flattens the subpaths that draw something.
-fn subpaths(path: &Path, matrix: &Affine, stroker: &Stroker<'_>) -> Vec<Line> {
-    let mut lines = Vec::new();
-    let mut line = Line::default();
-    let mut drawn = false;
-    let negligible_sq = stroker.negligible_sq();
-    let mut finish = |line: &mut Line, drawn: &mut bool, closed: bool| {
-        let mut done = mem::take(line);
-        done.closed = closed;
-        if closed && done.corners.len() > 1 {
-            let first = done.corners.first().map(|corner| corner.point);
-            if let (Some(first), Some(last)) = (first, done.corners.last())
-                && (last.point - first).length_sq() <= negligible_sq
-            {
-                done.corners.pop();
-            }
-        }
-        if mem::take(drawn) && !done.corners.is_empty() {
-            lines.push(done);
-        }
-    };
-    for segment in path.segments() {
-        match *segment {
-            PathSegment::MoveTo(point) => {
-                finish(&mut line, &mut drawn, false);
-                line.push(matrix.apply_point(point), false, 0.0);
-            }
-            PathSegment::LineTo(point) => {
-                line.push(matrix.apply_point(point), false, negligible_sq);
-                drawn = true;
-            }
-            PathSegment::CurveTo(control1, control2, end) => {
-                let [control1, control2, end] =
-                    [control1, control2, end].map(|p| matrix.apply_point(p));
-                let from = line.corners.last().map_or(control1, |corner| corner.point);
-                line.push(from, false, negligible_sq);
-                let points = [from, control1, control2, end];
-                let steps = stroker.curve_steps(&points);
-                let mut index = 0.0;
-                flatten_curve(&points, steps, |point| {
-                    index += 1.0;
-                    line.push(point, index < steps, negligible_sq);
-                });
-                drawn = true;
-            }
-            PathSegment::Close => {
-                let start = line.corners.first().copied();
-                drawn |= start.is_some();
-                finish(&mut line, &mut drawn, true);
-                if let Some(start) = start {
-                    line.push(start.point, false, 0.0);
-                }
-            }
-        }
-    }
-    finish(&mut line, &mut drawn, false);
-    lines
-}
-
 impl Line {
     fn push(&mut self, point: Vec2, smooth: bool, negligible_sq: f64) {
         if !(point.x.is_finite() && point.y.is_finite()) {
@@ -216,13 +218,14 @@ impl Line {
 }
 
 /// Moves lines along the axes so that both of their borders lie between pixels.
-fn snap(line: &mut Line, half: f64) {
+fn snap(line: &mut Line, half: f64, points: &mut Vec<Corner>) {
     let is_odd = (half * 2.0).round() % 2.0 == 1.0;
     let move_to_grid = |v: f64| {
         if is_odd { v.floor() + 0.5 } else { v.round() }
     };
     let count = line.corners.len();
-    let points: Vec<Corner> = line.corners.clone();
+    points.clear();
+    points.extend_from_slice(&line.corners);
     for index in 0..count {
         let is_last = index + 1 == count;
         if is_last && !line.closed {
@@ -347,7 +350,7 @@ impl Stroker<'_> {
             .max((turns / self.arc_step.clamp(0.01, MAX_TURN)).ceil())
     }
 
-    fn subpath(&mut self, out: &mut Rasterizer, line: Line) {
+    fn subpath(&mut self, out: &mut Rasterizer, line: &Line) {
         let start = line.corners.first().map_or(Vec2::default(), |c| c.point);
         if line.corners.len() < 2 {
             self.dot(
@@ -360,7 +363,7 @@ impl Stroker<'_> {
             return;
         }
         let Some(dashes) = self.dashes.clone() else {
-            self.line(out, &line, self.style.start_cap, self.style.end_cap);
+            self.line(out, line, self.style.start_cap, self.style.end_cap);
             return;
         };
         let mut length = 0.0;
@@ -368,9 +371,9 @@ impl Stroker<'_> {
             length += (pair[1].point - pair[0].point).length();
         }
         if length / dashes.total * dashes.lengths.len() as f64 > MAX_DASHES {
-            self.line(out, &line, self.style.start_cap, self.style.end_cap);
+            self.line(out, line, self.style.start_cap, self.style.end_cap);
         } else {
-            self.dashed(out, &line, dashes);
+            self.dashed(out, line, dashes);
         }
     }
 
@@ -489,6 +492,24 @@ impl Stroker<'_> {
     fn line(&mut self, out: &mut Rasterizer, line: &Line, start_cap: LineCap, end_cap: LineCap) {
         let corners = &line.corners;
         let count = corners.len();
+        if !line.closed && count == 2 {
+            let piece = Piece::new(corners[0].point, corners[1].point, self.half);
+            self.cap(out, piece.start, -piece.direction, start_cap);
+            self.cap(out, piece.end, piece.direction, end_cap);
+            emit_polygon(
+                &self.to_pixels,
+                out,
+                &[
+                    piece.start,
+                    piece.start_left,
+                    piece.end_left,
+                    piece.end,
+                    piece.end_right,
+                    piece.start_right,
+                ],
+            );
+            return;
+        }
         let sides = if line.closed && count > 2 {
             count
         } else {

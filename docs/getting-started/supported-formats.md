@@ -13,7 +13,7 @@ All 29 variants defined in `rupdf_core::DocumentFormat` (non-exhaustive):
 | `Pdf` | `.pdf` | `application/pdf`, `application/x-pdf` | `%PDF-` header (scanned within first 1,024 bytes). PDF 1.0–2.0, XRef repair, encryption, forms, annotations, layers (OCG), signatures, XFA, PDF/A/UA/X |
 | `Xps` | `.xps`, `.oxps` | `application/oxps`, `application/vnd.ms-xpsdocument` | ZIP containing `.fdseq` or `.fpage` parts. Fixed-page vector & text rendering |
 | `Svg` | `.svg` (`.svgz` via `Gzip`) | `image/svg+xml`, `image/svg` | Root `<svg>` element. Vector paths, gradients, text, masks, and rasterized SVG pixel filters |
-| `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`). Pure-Rust bounded PostScript graphics subset reader covering paths, fills/strokes, RGB/CMYK/Gray colors, transforms, clipping, fonts/text, `image`/`colorimage`, `copy`, common prolog stack/dict/array ops, and step/depth/memory-bounded `if`/`ifelse`/`for`/`repeat`/`loop`/`exit` control flow honoring `Limits` &amp; `CancelToken`. Unsupported operators fail cleanly while naming the offending operator |
+| `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`). Pure-Rust bounded PostScript graphics subset reader covering paths, fills/strokes, RGB/CMYK/Gray/`Separation` colors, transforms, clipping, fonts/text, single- and multi-source `image`/`colorimage`, `copy`, common prolog stack/dict/array ops, and step/depth/memory-bounded `if`/`ifelse`/`for`/`repeat`/`loop`/`exit` control flow honoring `Limits` &amp; `CancelToken`. Unsupported operators fail cleanly while naming the offending operator |
 | `DjVu` | `.djvu`, `.djv` | `image/vnd.djvu`, `image/x-djvu` | `AT&TFORM` container signature. Multi-page scanned document decoding (`INFO`, `BZZ`, `IW44` `BG44`/masked `FG44`, `BGjp`, `TXTa`/`TXTz`). Bitonal `Sjbz` JB2 returns `Unsupported` |
 | `Ofd` | `.ofd` | `application/ofd`, `application/vnd.ofd` | ZIP containing `ofd.xml`. GB/T 33190 Open Fixed-layout Document |
 | `Cbz` | `.cbz`, `.cbt`, `.cbr`, `.cb7`, `.zip`, `.tar`, `.rar`, `.7z`, `.cab` | `application/vnd.comicbook+zip`, `application/x-cbz`, `application/x-cbt`, `application/x-cbr`, `application/x-cb7`, etc. | Archive signatures (`PK`, `ustar`, `Rar!`, `7z`, `MSCF`) containing naturally sorted page images (`7z` gated by `sevenz` feature) |
@@ -85,7 +85,7 @@ All 35 variants defined in `rupdf_output::OutputFormat` (written via `rupdf::cre
 
 | Variant | CLI Names / Extensions | Media Type | Notes |
 |---|---|---|---|
-| `Pdf` | `pdf` | `application/pdf` | Native `PdfWriter` (`PDF 1.4`–`2.0`, `PDF/A-1b/2b/2u/3b/4/4f`, `PDF/UA-1/2`, outlines, links, page labels, font subsetting) |
+| `Pdf` | `pdf` | `application/pdf` | Native `PdfWriter` covering `PDF 1.4`–`2.0`, outlines, links, page labels, font subsetting, and all PDF/A (`1b`–`4f`) and PDF/UA (`1`/`2`) levels listed in [Supported Profiles](../guides/pdf-standards.md#supported-profiles) |
 | `Svg` | `svg` | `image/svg+xml` | Scalable vector output with text, paths, clips, and embedded images |
 | `Eps` | `eps`, `epsi`, `epsf` | `image/x-eps` | Valid single-page `%!PS-Adobe-3.0 EPSF-3.0` with exact `%%BoundingBox` / `%%HiResBoundingBox`, vector paths, fills/strokes, and images |
 | `Pwg` | `pwg` | `image/pwg-raster` | PWG Raster for IPP Everywhere printers (banded streaming via `rupdf-raster`) |
@@ -121,5 +121,5 @@ All 35 variants defined in `rupdf_output::OutputFormat` (written via `rupdf::cre
 
 ### Additional Specialized Outputs
 
-- **7 OCR Output Formats** (`rupdf ocr -F` / `rupdf draw -F`): `ocr.pdf` (searchable PDF with invisible `3 Tr` text layer), `ocr.txt`, `ocr.html`, `ocr.xhtml`, `ocr.stext`, `ocr.stext.json`, and `ocr.trace`.
-- **6 RAG & Coordinate Text Formats** (`rupdf chunks -F` / `rupdf-mcp` `rupdf_extract_text`): `json` (heading-contextualized RAG chunks), `tsv` (word-level TSV with bboxes), and `bbox-layout` (word-bbox XHTML). Coordinate markup writers add `hocr` (standard hOCR XML), `alto` (ALTO v4 XML), and `exact-html` (absolute-positioned character/line HTML).
+- **7 OCR Output Formats.** Selected via `rupdf ocr -F` or `rupdf draw -F`, covering `ocr.pdf` (searchable PDF with invisible `3 Tr` text layer), `ocr.txt`, `ocr.html`, `ocr.xhtml`, `ocr.stext`, `ocr.stext.json`, and `ocr.trace`.
+- **6 RAG & Coordinate Text Formats.** Selected via `rupdf chunks -F` or MCP `rupdf_extract_text`, covering `json` (heading-contextualized RAG chunks), `tsv` (word-level TSV with bboxes), and `bbox-layout` (word-bbox XHTML). Coordinate markup writers add `hocr` (standard hOCR XML), `alto` (ALTO v4 XML), and `exact-html` (absolute-positioned character/line HTML).

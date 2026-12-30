@@ -11,7 +11,7 @@ hide:
 # RuPDF
 
 <p class="rupdf-tagline">
-  A <strong>100% pure-Rust</strong>, memory-safe multi-format document engine built from the ground up with <code>#![forbid(unsafe_code)]</code> and zero C/C++ engine dependencies. Open, render, edit, sign, redact, validate, search, OCR, and convert 29+ document formats across Rust (<code>rupdf</code> &amp; <code>ruoffice</code>), CLI, C, C++, C#, Python, Java, Android, iOS, WebAssembly, and MCP.
+  <strong>RuPDF reads, draws, edits, signs, and redacts PDF files.</strong> It also converts Office suites, e-books, vector graphics, and images in one offline pure-Rust engine with zero C or C++ dependencies. Use it through the CLI, desktop viewer, browser WebViewer, MCP server, Rust crates (<code>rupdf</code> &amp; <code>ruoffice</code>), or six native language bindings.
 </p>
 
 <div class="rupdf-badges">
@@ -98,9 +98,9 @@ hide:
 
     ---
 
-    `0.21%` standalone visual outlier rate on 572 real-world PDFs (tying PDFium &amp; hayro) and `0` crashes on 5,000 damaged PDFs. RuPDF ties MuPDF &amp; PDFium on 1,200 book pages (`27.7 s`, work only). It runs ~2.5&times; faster than MuPDF CLI on 8 threads (`3.7 s` vs `9.0 s`) and catches `16/16` signature tampering attacks.
+    In the 30 December 2026 audit (`v0.1.0-beta.2`), RuPDF ran `9.90 s` per-file on 40 mixed PDFs and `19.8 s` on 1,200 book pages. It also reached `2.69 s` on 8 threads, `97.98%` web text recall, and `0` crashes across 5,200 damaged PDFs. Version `v0.1.0-beta.3` fixes the `beta.2` CMYK tint, plot limit, and redaction findings.
 
-    [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md)
+    [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md) · [:octicons-arrow-right-24: Known Limits](reference/known-limits.md)
 
 </div>
 
@@ -156,18 +156,18 @@ hide:
 
 -   **Getting Started**
 
-    [Architecture & Philosophy](getting-started/index.md) · [Installation](getting-started/installation.md) · [Quickstart](getting-started/quickstart.md) · [Supported Formats](getting-started/supported-formats.md)
+    [Architecture & Philosophy](getting-started/index.md) · [Installation](getting-started/installation.md) · [Quickstart](getting-started/quickstart.md) · [Supported Formats](getting-started/supported-formats.md) · [Troubleshooting](guides/troubleshooting.md)
 
 -   **User Guides**
 
     [CLI & Rasterizer](guides/cli.md) · [Desktop Viewer](guides/viewer.md) · [MCP Server](guides/mcp-server.md) · [PDF Standards](guides/pdf-standards.md) · [Text & RAG](guides/text-and-rag.md) · [Reflow & Stories](guides/reflow-and-stories.md)
 
--   **Cookbook**
+-   **Cookbook & Migration**
 
-    [Recipe Index](cookbook/index.md) · [Rendering & Color](cookbook/rendering.md) · [Editing, Forms & Signing](cookbook/editing-and-forms.md) · [Automation & JS](cookbook/automation-and-js.md)
+    [Recipe Index](cookbook/index.md) · [Rendering & Color](cookbook/rendering.md) · [Editing, Forms & Signing](cookbook/editing-and-forms.md) · [Automation & JS](cookbook/automation-and-js.md) · [From PyMuPDF](migration/from-pymupdf.md) · [From MuPDF](migration/from-mupdf.md) · [From PDFium, Poppler & qpdf](migration/from-pdfium-poppler-qpdf.md)
 
--   **API & Deployment**
+-   **API & Trust**
 
-    [Rust API](reference/rust-api.md) · [C / C++ / C#](reference/c-cpp-csharp.md) · [Python (`pyrupdf`)](reference/python.md) · [Java, Android & iOS](reference/java-android.md) · [WASM & TS](reference/wasm-typescript.md) · [Options & Coords](reference/options-and-coords.md) · [Migration Guide](migration/from-mupdf.md) · [Docs Hosting](publishing/readthedocs.md)
+    [Rust API](reference/rust-api.md) · [C / C++ / C#](reference/c-cpp-csharp.md) · [Python (`pyrupdf`)](reference/python.md) · [Java, Android & iOS](reference/java-android.md) · [WASM & TS](reference/wasm-typescript.md) · [Options & Coords](reference/options-and-coords.md) · [Known Limits](reference/known-limits.md) · [Security](reference/security-and-safety.md) · [Benchmarks](benchmarks/index.md)
 
 </div>

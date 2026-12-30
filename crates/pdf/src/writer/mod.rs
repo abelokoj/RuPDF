@@ -56,6 +56,7 @@ pub use options::{
 pub use pdfx::{ExtendedProfile, PdfXLevel, PdfXOptions, check_extended_conformance, prepare_pdfx};
 pub use structure::{StructureAttributes, StructureBuilder, StructureNodeId, TableScope};
 pub use xmp::XmpPacket;
+pub(crate) use xmp::validate_xmp_for_pdfa;
 
 const _: () = {
     const fn assert_shared<T: Send + Sync + 'static>() {}

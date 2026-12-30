@@ -82,7 +82,7 @@ rupdf edit insert-html \
 
 ## E-Book, Markup & Office Reflow
 
-All reflowable formats (`EPUB`, `MOBI`/`KF8`, `FB2`, `CHM`, `RTF`, `EML`, `HTML`/`XHTML`, `Markdown`, `Text`, `DOCX`/`XLSX`/`PPTX`, `ODT`/`ODS`/`ODP`, `HWPX`, `DOC`/`XLS`/`PPT`) honor `Layout` (`width`, `height`, `font_size`, `user_css`, `document_css`) and can be re-paginated at any time with `Document::with_layout(&new_layout)`.
+All reflowable e-book, markup, and Office formats honor `Layout` (`width`, `height`, `font_size`, `user_css`, `document_css`) and can be re-paginated at any time with `Document::with_layout(&new_layout)`. This covers `EPUB`, `MOBI`/`KF8`, `FB2`, `CHM`, `RTF`, `EML`, `HTML`/`XHTML`, `Markdown`, `Text`, `DOCX`/`XLSX`/`PPTX`, `ODT`/`ODS`/`ODP`, `HWPX`, and `DOC`/`XLS`/`PPT`.
 
 ### Controlling Office Rendering (`OfficeOptions`)
 
@@ -103,7 +103,7 @@ rupdf convert --tracked-changes markup --include-comments \
 
 ## Fixed-to-Reflow Conversion (`reflow_document`)
 
-Turn any fixed-layout PDF, XPS, or image document into a flowing HTML `Book` that adapts cleanly to e-reader or mobile screen widths (`ReflowMode::PerPage` for lazy `O(1)` opening or `ReflowMode::Continuous` for one seamless flow):
+Turn any fixed-layout PDF, XPS, or image document into a flowing HTML `Book` that adapts cleanly to e-reader or mobile screen widths. Choose `ReflowMode::PerPage` for lazy `O(1)` opening or `ReflowMode::Continuous` for one seamless flow:
 
 ```rust
 use rupdf::{

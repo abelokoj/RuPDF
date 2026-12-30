@@ -1,23 +1,30 @@
 package org.rupdf;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 
 /**
  * Native library initialization and global RuPDF runtime configuration.
  *
  * <p>RuPDF's Rust core is completely thread-safe and requires no thread-local context pinning.
- * {@code Context} handles native library loading (including automatic extraction of the
- * platform-matching native binary bundled under {@code META-INF/native/} inside the JAR),
- * version inspection, anti-aliasing defaults, ICC color-management configuration, and
- * handle-leak diagnostics.
+ * {@code Context} handles native library loading (including deterministic version- and
+ * SHA-256-cached extraction of the platform-matching native binary bundled under
+ * {@code META-INF/native/} inside the JAR), version inspection, anti-aliasing defaults, ICC
+ * color-management configuration, and handle-leak diagnostics.
  */
 public final class Context {
     private static final Object INIT_LOCK = new Object();
+    private static final int STREAM_BUFFER_SIZE = 8192;
     private static volatile boolean initialized = false;
     private static boolean nativeLoaded = false;
     private static volatile int aaLevel = 8;
@@ -31,8 +38,10 @@ public final class Context {
      * <p>Lookup order:
      * <ol>
      *   <li>Explicit path set via system property {@code rupdf.library.path}.</li>
-     *   <li>Bundled platform library under {@code /META-INF/native/<os>-<arch>/} extracted to a
-     *       temporary file (skipped on Android, which loads JNI libraries from the APK).</li>
+     *   <li>Bundled platform library under {@code /META-INF/native/<os>-<arch>/} extracted once
+     *       into a deterministic cache directory under {@code java.io.tmpdir/rupdf-native/}
+     *       keyed by version and SHA-256 digest (skipped on Android, which loads JNI libraries
+     *       from the APK).</li>
      *   <li>Standard JVM lookup via {@link System#loadLibrary(String)} ({@code rupdf_java}).</li>
      * </ol>
      */
@@ -81,23 +90,187 @@ public final class Context {
         return vm.contains("dalvik") || vendor.contains("android");
     }
 
+    @FunctionalInterface
+    interface StreamOpener {
+        InputStream open() throws IOException;
+    }
+
     private static boolean tryLoadBundledNative() throws IOException {
         String resourcePath = bundledNativeResourcePath();
         if (resourcePath == null) {
             return false;
         }
-        try (InputStream in = Context.class.getResourceAsStream(resourcePath)) {
+        if (Context.class.getResource(resourcePath) == null) {
+            return false;
+        }
+        int slash = resourcePath.lastIndexOf('/');
+        String libName = slash >= 0 ? resourcePath.substring(slash + 1) : resourcePath;
+        Path cacheRoot = Path.of(System.getProperty("java.io.tmpdir"), "rupdf-native");
+        Path extracted = extractToDeterministicCache(
+                cacheRoot,
+                bundledVersionTag(),
+                libName,
+                () -> Context.class.getResourceAsStream(resourcePath));
+        if (extracted == null) {
+            return false;
+        }
+        System.load(extracted.toAbsolutePath().toString());
+        return true;
+    }
+
+    static String bundledVersionTag() {
+        Package pkg = Context.class.getPackage();
+        if (pkg != null) {
+            String impl = pkg.getImplementationVersion();
+            if (impl != null && !impl.isBlank()) {
+                return impl;
+            }
+        }
+        return "dev";
+    }
+
+    static Path extractToDeterministicCache(
+            Path cacheRoot, String versionTag, String libName, byte[] nativeBytes)
+            throws IOException {
+        return extractToDeterministicCache(
+                cacheRoot, versionTag, libName, () -> new ByteArrayInputStream(nativeBytes));
+    }
+
+    static Path extractToDeterministicCache(
+            Path cacheRoot, String versionTag, String libName, StreamOpener opener)
+            throws IOException {
+        if (libName == null
+                || libName.isBlank()
+                || libName.contains("/")
+                || libName.contains("\\")
+                || libName.contains("..")) {
+            throw new IllegalArgumentException("Invalid native library file name: " + libName);
+        }
+
+        MessageDigest digest = newSha256();
+        long expectedLength = 0L;
+        try (InputStream in = opener.open()) {
             if (in == null) {
+                return null;
+            }
+            byte[] buf = new byte[STREAM_BUFFER_SIZE];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                if (n > 0) {
+                    digest.update(buf, 0, n);
+                    expectedLength += n;
+                }
+            }
+        }
+        byte[] expectedDigest = digest.digest();
+        String sha16 = toHexPrefix(expectedDigest, 8);
+        String safeVersion = sanitizeVersionTag(versionTag);
+
+        Path cacheDir = cacheRoot.resolve(safeVersion + "-" + sha16);
+        Path target = cacheDir.resolve(libName);
+        if (hasMatchingContent(target, expectedLength, expectedDigest)) {
+            return target;
+        }
+
+        Files.createDirectories(cacheDir);
+        Path tmp = Files.createTempFile(cacheDir, "." + libName + ".", ".tmp");
+        try {
+            try (InputStream in = opener.open()) {
+                if (in == null) {
+                    return null;
+                }
+                Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            }
+            try {
+                Files.move(
+                        tmp,
+                        target,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException
+                    | AccessDeniedException
+                    | FileAlreadyExistsException moveErr) {
+                if (hasMatchingContent(target, expectedLength, expectedDigest)) {
+                    return target;
+                }
+                try {
+                    Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException fallbackErr) {
+                    if (hasMatchingContent(target, expectedLength, expectedDigest)) {
+                        return target;
+                    }
+                    fallbackErr.addSuppressed(moveErr);
+                    throw fallbackErr;
+                }
+            }
+            return target;
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static boolean hasMatchingContent(
+            Path path, long expectedLength, byte[] expectedDigest) {
+        try {
+            if (!Files.isRegularFile(path) || Files.size(path) != expectedLength) {
                 return false;
             }
-            int dot = resourcePath.lastIndexOf('.');
-            String suffix = dot >= 0 ? resourcePath.substring(dot) : ".lib";
-            Path extracted = Files.createTempFile("rupdf_java-", suffix);
-            extracted.toFile().deleteOnExit();
-            Files.copy(in, extracted, StandardCopyOption.REPLACE_EXISTING);
-            System.load(extracted.toAbsolutePath().toString());
-            return true;
+            MessageDigest digest = newSha256();
+            try (InputStream in = Files.newInputStream(path)) {
+                byte[] buf = new byte[STREAM_BUFFER_SIZE];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    if (n > 0) {
+                        digest.update(buf, 0, n);
+                    }
+                }
+            }
+            return MessageDigest.isEqual(digest.digest(), expectedDigest);
+        } catch (IOException ignored) {
+            return false;
         }
+    }
+
+    private static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException err) {
+            throw new AssertionError("SHA-256 MessageDigest must be available", err);
+        }
+    }
+
+    private static String toHexPrefix(byte[] bytes, int byteCount) {
+        int len = Math.min(bytes.length, byteCount);
+        char[] hex = new char[len * 2];
+        final char[] digits = "0123456789abcdef".toCharArray();
+        for (int i = 0; i < len; i++) {
+            int v = bytes[i] & 0xFF;
+            hex[i * 2] = digits[v >>> 4];
+            hex[i * 2 + 1] = digits[v & 0x0F];
+        }
+        return new String(hex);
+    }
+
+    private static String sanitizeVersionTag(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "dev";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if ((c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.'
+                    || c == '_'
+                    || c == '-') {
+                sb.append(c);
+            } else {
+                sb.append('_');
+            }
+        }
+        String out = sb.toString();
+        return out.equals(".") || out.equals("..") ? "dev" : out;
     }
 
     static String bundledNativeResourcePath() {

@@ -133,8 +133,8 @@ rupdf stamp --bates "PROD-" --bates-digits 6 --bates-start 1001 \
   --anchor bottom-right --font-size 9 \
   -o bates.pdf watermarked.pdf
 
-# Add three-zone header & footer (left|center|right)
-rupdf stamp --header "Acme Corp||Confidential" --footer "|Page {page} of {pages}|2026" \
+# Add three-zone header & footer (left|center|right), keeping bottom-right clear for Bates numbers
+rupdf stamp --header "Acme Corp||Confidential" --footer "2026|Page {page} of {pages}|" \
   -o paginated.pdf bates.pdf
 
 # List and later remove just the watermark while keeping Bates numbers
@@ -160,19 +160,20 @@ rupdf redact --pii email,ssn,card --regex "ACCT-[0-9]{8}" --scrub-attachments \
 
 ## Signing & Archival PDF/A Conversion Pipeline
 
-When producing long-term archival signed records, **convert to PDF/A first**, validate conformance, and **sign last** (signing modifies the file via incremental update so byte-range digests cover the final archival bytes):
+When producing long-term archival signed records, **convert to PDF/A first**, validate conformance, and **sign last**. Signing appends an incremental update so byte-range digests cover the final archival bytes. Starting in `v0.1.0-beta.3`, visible signature appearances (`--visible`) embed a subsetted font automatically so the signed file stays PDF/A-2b conformant and passes `veraPDF 2b`:
 
 ```bash
 # 1. Convert to PDF/A-2b and verify zero violations
 rupdf pdfa --level 2b --title "Executed MSA" --lang en-US -o msa-pdfa.pdf msa.pdf
 rupdf validate --pdfa 2b msa-pdfa.pdf
 
-# 2. Apply a PAdES B-T SHA-256 digital signature with timestamp
+# 2. Apply a PAdES B-T SHA-256 digital signature with timestamp and visible widget
 rupdf sign -s corp-signer.pfx -P "$CERT_PASS" \
   --level b-t --tsa https://tsa.example.org \
   --reason "Contract Execution" --visible "1:36,36,240,90" \
   -o msa-signed.pdf msa-pdfa.pdf
 
-# 3. Verify cryptographic validity and PDF/A conformance
+# 3. Verify cryptographic validity and preserved PDF/A-2b conformance
 rupdf sign -v --ca corp-ca.pem msa-signed.pdf
+rupdf validate --pdfa 2b msa-signed.pdf
 ```

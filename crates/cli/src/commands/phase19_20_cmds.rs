@@ -162,7 +162,8 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
                --pii <list>               Comma-separated PII rules: email,card,ssn,phone,iban,ipv4,all\n\
                --rect <page:x0,y0,x1,y1>  Explicit 1-based page rectangle in points (repeatable)\n\
                --overlay <label>          Text drawn on top of black redaction boxes\n\
-               --scrub-attachments        Remove text attachments containing redacted terms\n\
+               --scrub-attachments        Remove text attachments (UTF-8/UTF-16/Latin-1) and /AF\n\
+                                          files containing redacted terms\n\
                --allow-empty              Allow exit code 0 when 0 matches are found\n\
                --preview                  Report matched regions without modifying the PDF\n\
                -o, --output <out.pdf>     Output PDF path (default: redacted.pdf)\n\
@@ -282,27 +283,30 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             redact_opts.extra_terms.push(hit.matched_text.clone());
         }
     }
-    if scrub_attachments {
-        for literal in parsed.long_values("text") {
-            let trimmed = literal.trim();
-            if !trimmed.is_empty() && !redact_opts.extra_terms.iter().any(|t| t == trimmed) {
-                redact_opts.extra_terms.push(trimmed.to_owned());
-            }
-        }
-    }
-
-    let mut verify_terms: Vec<String> = redact_opts.extra_terms.clone();
+    // Always forward explicit `--text` terms into `extra_terms` so metadata, link targets
+    // (`/Dest`/`/Dests`), stream-valued form `/V`, OCG layer names, page labels, and (when
+    // enabled) attachments are scrubbed even if a page match used a typographic variant or had
+    // zero visible page glyphs.
     for literal in parsed.long_values("text") {
         let trimmed = literal.trim();
-        if !trimmed.is_empty() && !verify_terms.iter().any(|t| t == trimmed) {
-            verify_terms.push(trimmed.to_owned());
+        if !trimmed.is_empty() && !redact_opts.extra_terms.iter().any(|t| t == trimmed) {
+            redact_opts.extra_terms.push(trimmed.to_owned());
         }
     }
 
+    let verify_terms: Vec<String> = redact_opts.extra_terms.clone();
+
     let initial_attachments = collect_file_attachment_names(&file);
-    let can_scrub_attachments_only =
-        scrub_attachments && !redact_opts.extra_terms.is_empty() && !initial_attachments.is_empty();
-    if all_areas.is_empty() && !allow_empty && !can_scrub_attachments_only {
+    let term_present_in_input = !verify_terms.is_empty()
+        && verify_redacted_bytes_with_options(
+            &raw,
+            &verify_terms,
+            AttachmentCheck::Include,
+            password,
+            &cancel,
+        )
+        .is_err();
+    if all_areas.is_empty() && !allow_empty && !term_present_in_input {
         return emit_redact_no_matches(
             io,
             input_path,
@@ -314,7 +318,10 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     }
 
     let (redacted_file, report) = redact(&file, &loader, &all_areas, &redact_opts, &cancel)?;
-    if all_areas.is_empty() && report.removed_attachments == 0 && !allow_empty {
+    let any_non_page_scrub = report.removed_attachments > 0
+        || report.scrubbed_metadata_entries > 0
+        || report.scrubbed_structure_entries > 0;
+    if all_areas.is_empty() && !any_non_page_scrub && !term_present_in_input && !allow_empty {
         return emit_redact_no_matches(
             io,
             input_path,
@@ -376,6 +383,8 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
                 "removed_images": report.removed_images,
                 "removed_paths": report.removed_paths,
                 "removed_annotations": report.removed_annotations,
+                "scrubbed_structure_entries": report.scrubbed_structure_entries,
+                "scrubbed_metadata_entries": report.scrubbed_metadata_entries,
                 "removed_attachments": report.removed_attachments,
                 "uninspected_attachments": report.uninspected_attachments,
                 "warnings": warnings,
@@ -410,6 +419,8 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             "removed_images": report.removed_images,
             "removed_paths": report.removed_paths,
             "removed_annotations": report.removed_annotations,
+            "scrubbed_structure_entries": report.scrubbed_structure_entries,
+            "scrubbed_metadata_entries": report.scrubbed_metadata_entries,
             "removed_attachments": report.removed_attachments,
             "uninspected_attachments": report.uninspected_attachments,
             "warnings": warnings,

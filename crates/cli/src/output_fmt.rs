@@ -11,7 +11,7 @@ use rupdf::{NotesPlacement, OfficeOptions, TrackedChanges};
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::{CancelToken, ColorRgba8, Limits};
-use rupdf_display::Layout;
+use rupdf_display::{Layout, PageOptions, PageParts, Usage};
 use rupdf_font::cmap::{BundledCMaps, CMapSource};
 use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::OcrOutputFormat;
@@ -44,6 +44,8 @@ pub struct RunIo<'a> {
     pub font_dirs: Vec<PathBuf>,
     /// Global `--cmap-dir` directories specified before the subcommand.
     pub cmap_dirs: Vec<PathBuf>,
+    /// Optional per-page Form `XObject` expansion limit override (`--max-form-expansions`).
+    pub max_form_expansions: Option<usize>,
 }
 
 impl<'a> RunIo<'a> {
@@ -64,6 +66,7 @@ impl<'a> RunIo<'a> {
             cancel: CancelToken::new(),
             font_dirs: Vec::new(),
             cmap_dirs: Vec::new(),
+            max_form_expansions: None,
         }
     }
 
@@ -230,6 +233,94 @@ pub(crate) fn parse_byte_size(text: &str) -> CliResult<usize> {
         .map_err(|_| CliError::usage(format!("invalid byte limit {text:?}")))?;
     base.checked_mul(mult)
         .ok_or_else(|| CliError::usage(format!("byte limit {text:?} overflows usize")))
+}
+
+/// Parses a positive `--max-form-expansions <N>` integer override (`>= 1`).
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if `raw` is not a positive `usize`.
+pub(crate) fn parse_max_form_expansions(raw: &str) -> CliResult<usize> {
+    let trimmed = raw.trim();
+    let value: usize = trimmed.parse().map_err(|_| {
+        CliError::usage(format!(
+            "invalid '--max-form-expansions' value {raw:?}; expected a positive integer >= 1"
+        ))
+    })?;
+    if value == 0 {
+        return Err(CliError::usage(
+            "invalid '--max-form-expansions' value \"0\"; expected a positive integer >= 1",
+        ));
+    }
+    Ok(value)
+}
+
+/// Resolves the effective per-page Form `XObject` expansion override from command-local flags
+/// (highest precedence) or global [`RunIo::max_form_expansions`].
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] if the local `--max-form-expansions` value is invalid.
+pub(crate) fn resolve_max_form_expansions(
+    io: &RunIo<'_>,
+    parsed: &ParsedArgs,
+) -> CliResult<Option<usize>> {
+    match parsed.long_value("max-form-expansions") {
+        Some(raw) => Ok(Some(parse_max_form_expansions(raw)?)),
+        None => Ok(io.max_form_expansions),
+    }
+}
+
+/// Builds [`PageOptions`] configured with `cancel` and an optional `--max-form-expansions` cap.
+#[must_use]
+pub(crate) fn page_options_with_form_limit(
+    cancel: CancelToken,
+    max_form_expansions: Option<usize>,
+) -> PageOptions {
+    let mut page_opts = PageOptions::default();
+    page_opts.usage = Usage::View;
+    page_opts.parts = PageParts::All;
+    page_opts.cancel = cancel;
+    if let Some(limit) = max_form_expansions {
+        page_opts.max_form_expansions = Some(limit);
+    }
+    page_opts
+}
+
+/// Returns an actionable user hint when `error_text` indicates a resource or Form `XObject` cap.
+#[must_use]
+pub(crate) fn limit_exceeded_hint(error_text: &str) -> Option<&'static str> {
+    if error_text.contains("nested form XObject expansions") {
+        Some(
+            "this page exceeded the nested Form XObject expansion limit (deeply nested or recursive Form XObjects). Verify the file is safe; flat repeated symbols allow 1,000,000 expansions by default and can be raised with --max-form-expansions <N>.",
+        )
+    } else if error_text.contains("form XObject expansions") {
+        Some(
+            "pass --max-form-expansions <N> (for example --max-form-expansions 2000000) to raise the per-page Form XObject expansion limit for dense plots, maps, or CAD drawings.",
+        )
+    } else if error_text.contains("limit exceeded")
+        && (error_text.contains("bitmap")
+            || error_text.contains("decoded stream")
+            || error_text.contains("memory"))
+    {
+        Some(
+            "pass -m <bytes> (for example -m 1G) or -L (low-memory banded mode) to adjust memory limits.",
+        )
+    } else {
+        None
+    }
+}
+
+/// Formats a per-page error message for `-i` (`ignore_errors`) warnings, appending any actionable
+/// limit hint.
+#[must_use]
+pub(crate) fn format_page_error_with_hint(page_idx: usize, err: &CliError) -> String {
+    let msg = err.to_string();
+    if let Some(hint) = limit_exceeded_hint(&msg) {
+        format!("page {}: {msg} (hint: {hint})", page_idx + 1)
+    } else {
+        format!("page {}: {msg}", page_idx + 1)
+    }
 }
 
 /// Parses an RGB hex color like `#112233` or `112233`.

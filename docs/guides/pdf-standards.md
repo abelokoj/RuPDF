@@ -9,7 +9,7 @@ RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32
 RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and accessible **PDF/UA** (ISO 14289) profiles, plus **WTPDF** and custom declarative JSON compliance policies.
 
 !!! note "Built-In Validator Scope"
-    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Built-in checks cover XMP property value types, RDF container kinds, `pdfaid`, `Interpolate` flags, annotation `/F` print flags and `/AP` appearance streams, `/CIDSet`, transfer functions, transparency, and narrowed PDF/UA-1 structure, alt-text, and role rules. CI tracks accuracy continuously against the full public `veraPDF` corpus. When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
+    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Built-in checks cover XMP value types, RDF containers, `pdfaid`, `Interpolate`, annotation `/F` flags and `/AP` fonts, `/CIDSet`, transfer functions, transparency, and PDF/UA text and `/Lang` rules. Converted files from `rupdf pdfa` are also checked by the built-in validator so any remaining violations are reported honestly. CI tracks accuracy continuously against the full public `veraPDF` corpus. When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
 
 ### Supported Profiles
 
@@ -79,7 +79,7 @@ rupdf validate --level pdfx-4 press.pdf
 
 RuPDF implements pure-Rust cryptographic signing and verification (ISO 32000-2 §12.8 and ETSI EN 319 142-1):
 
-- **Secure defaults:** New signatures default to **SHA-256** (`PAdES B-B`). Legacy SHA-1 signatures are verified with a warning and **refused** for creating new signatures. Signing with an expired or not-yet-valid certificate emits a structured warning (and exits `3` when `--strict-warnings` is active).
+- **Secure defaults:** New signatures default to **SHA-256** (`PAdES B-B`). Legacy SHA-1 signatures are verified with a warning and **refused** for creating new signatures. Visible signature widgets (`--visible`) embed a subsetted font into `/AP /N` so signing a PDF/A-2b file preserves PDF/A-2b conformance. Signing with an expired or not-yet-valid certificate emits a structured warning (and exits `3` when `--strict-warnings` is active).
 - **Profiles (`--level`):** `cms`, `b-b` (default), `b-t` (RFC 3161 timestamp), `b-lt` (`/DSS` validation data), and `b-lta` (long-term archival document timestamp).
 - **Algorithms & Signers:** PKCS#12 (`.pfx`/`.p12`) RSA/ECDSA, PureEdDSA **Ed25519** (`--ed25519`), or pluggable external HSM/KMS signing helpers (`--external-signer`).
 - **Verification & Trust Anchors:** Verify byte-range coverage, certificate chains against PEM roots (`--ca`) or EU Trusted Lists / LOTL XML (`--lotl`), offline CRL/OCSP files (`--crl`, `--ocsp-response`), or opt-in live AIA/OCSP/CRL fetches (`--aia`, `--revocation`).

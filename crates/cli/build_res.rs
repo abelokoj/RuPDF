@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default pre-release version when `RUPDF_BUILD_VERSION` is unset and `Cargo.toml` is `0.1.0`.
-const DEFAULT_PRERELEASE_VERSION: &str = "0.1.0-beta.2";
+const DEFAULT_PRERELEASE_VERSION: &str = "0.1.0-beta.3";
 
 /// Per-binary metadata embedded into a `Win32` `VS_VERSION_INFO` resource.
 #[derive(Debug, Clone, Copy)]
@@ -34,7 +34,7 @@ pub(crate) struct ParsedVersionQuad {
 }
 
 impl ParsedVersionQuad {
-    /// Formats the dotted 4-part `Win32` `FileVersion` string (e.g. `"0.1.0.2"`).
+    /// Formats the dotted 4-part `Win32` `FileVersion` string (e.g. `"0.1.0.3"`).
     #[must_use]
     pub(crate) fn dotted(self) -> String {
         format!(
@@ -44,7 +44,7 @@ impl ParsedVersionQuad {
     }
 }
 
-/// Parses a semver or tag string (such as `"0.1.0-beta.2"`, `"v0.1.0"`, or `"1.2.3.4"`) into a
+/// Parses a semver or tag string (such as `"0.1.0-beta.3"`, `"v0.1.0"`, or `"1.2.3.4"`) into a
 /// 4-part `Win32` version quad.
 #[must_use]
 pub(crate) fn parse_version_quad(raw: &str) -> ParsedVersionQuad {
@@ -110,7 +110,7 @@ pub(crate) fn resolve_release_date(env_date: Option<&str>) -> String {
 }
 
 /// Resolves the display build version from `RUPDF_BUILD_VERSION` or falls back to `pkg_version`
-/// (mapping `"0.1.0"` to `"0.1.0-beta.2"` to match `rupdf_core::BUILD_VERSION`).
+/// (mapping `"0.1.0"` to `"0.1.0-beta.3"` to match `rupdf_core::BUILD_VERSION`).
 #[must_use]
 pub(crate) fn resolve_build_version(env_version: Option<&str>, pkg_version: &str) -> String {
     if let Some(v) = env_version
@@ -343,8 +343,8 @@ mod tests {
 
     #[test]
     fn version_quad_and_utc_date_parsing_cover_releases_and_leap_years() {
-        let beta = parse_version_quad("0.1.0-beta.2");
-        assert_eq!(beta.dotted(), "0.1.0.2");
+        let beta = parse_version_quad("0.1.0-beta.3");
+        assert_eq!(beta.dotted(), "0.1.0.3");
         assert!(beta.prerelease);
 
         let tagged = parse_version_quad("v1.4.2-rc.7");
@@ -360,13 +360,13 @@ mod tests {
         assert_eq!(utc_date_from_unix_secs(1_709_164_800), "2024-02-29");
         assert_eq!(utc_date_from_unix_secs(1_798_502_400), "2026-12-29");
 
-        assert_eq!(resolve_release_date(Some(" 2026-12-29 ")), "2026-12-29");
+        assert_eq!(resolve_release_date(Some(" 2026-12-30 ")), "2026-12-30");
         assert_eq!(resolve_release_date(None).len(), 10);
         assert_eq!(
-            resolve_build_version(Some("v0.1.0-beta.2"), "0.1.0"),
-            "0.1.0-beta.2"
+            resolve_build_version(Some("v0.1.0-beta.3"), "0.1.0"),
+            "0.1.0-beta.3"
         );
-        assert_eq!(resolve_build_version(None, "0.1.0"), "0.1.0-beta.2");
+        assert_eq!(resolve_build_version(None, "0.1.0"), "0.1.0-beta.3");
         assert_eq!(resolve_build_version(None, "1.2.3"), "1.2.3");
     }
 
@@ -377,7 +377,7 @@ mod tests {
             description: "RuPDF Multi-Format Document Engine CLI",
             original_filename: "rupdf.exe",
         };
-        let res = build_version_res(spec, "0.1.0-beta.2", "2026-12-29");
+        let res = build_version_res(spec, "0.1.0-beta.3", "2026-12-30");
 
         // Whole file is DWORD-aligned and starts with 32-byte empty header + 32-byte RT_VERSION header.
         assert!(res.len().is_multiple_of(4));
@@ -408,7 +408,7 @@ mod tests {
         let ffi_off = align4(after_key);
         assert_eq!(read_u32_le(payload, ffi_off), 0xFEEF_04BD); // signature
         assert_eq!(read_u32_le(payload, ffi_off + 8), 0x0000_0001); // 0.1
-        assert_eq!(read_u32_le(payload, ffi_off + 12), 0x0000_0002); // 0.2
+        assert_eq!(read_u32_le(payload, ffi_off + 12), 0x0000_0003); // 0.3
         assert_eq!(read_u32_le(payload, ffi_off + 28), 0x0000_0002); // VS_FF_PRERELEASE
 
         // Parse StringFileInfo -> StringTable (040904B0) -> String entries.
@@ -453,14 +453,14 @@ mod tests {
             find("FileDescription"),
             Some("RuPDF Multi-Format Document Engine CLI")
         );
-        assert_eq!(find("FileVersion"), Some("0.1.0.2"));
+        assert_eq!(find("FileVersion"), Some("0.1.0.3"));
         assert_eq!(find("ProductName"), Some("RuPDF"));
-        assert_eq!(find("ProductVersion"), Some("0.1.0-beta.2 (2026-12-29)"));
+        assert_eq!(find("ProductVersion"), Some("0.1.0-beta.3 (2026-12-30)"));
         assert_eq!(find("OriginalFilename"), Some("rupdf.exe"));
         assert_eq!(find("InternalName"), Some("rupdf"));
         assert_eq!(
             find("Comments"),
-            Some("Built 2026-12-29 \u{2014} AGPL-3.0-or-later")
+            Some("Built 2026-12-30 \u{2014} AGPL-3.0-or-later")
         );
         assert_eq!(
             find("LegalCopyright"),
@@ -485,7 +485,7 @@ mod tests {
             std::env::temp_dir().join(format!("rupdf-build-res-test-{}", std::process::id()));
         fs::create_dir_all(&tmp_dir).expect("create temp dir");
         let written =
-            write_version_res(&tmp_dir, spec, "0.1.0-beta.2", "2026-12-29").expect("write .res");
+            write_version_res(&tmp_dir, spec, "0.1.0-beta.3", "2026-12-30").expect("write .res");
         assert_eq!(fs::read(&written).expect("read .res"), res);
         let _ = fs::remove_file(&written);
         let _ = fs::remove_dir(&tmp_dir);

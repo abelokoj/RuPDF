@@ -201,6 +201,31 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
                 }
             }
             slice = rest;
+        } else if first == "--max-form-expansions" {
+            let Some((val, after)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: option '--max-form-expansions' requires a positive integer"
+                );
+                return EXIT_USAGE;
+            };
+            match output_fmt::parse_max_form_expansions(val) {
+                Ok(limit) => io.max_form_expansions = Some(limit),
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: {err}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = after;
+        } else if let Some(val) = first.strip_prefix("--max-form-expansions=") {
+            match output_fmt::parse_max_form_expansions(val) {
+                Ok(limit) => io.max_form_expansions = Some(limit),
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: {err}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = rest;
         } else if first == "--font-dir" {
             let Some((val, after)) = rest.split_first() else {
                 let _ = writeln!(io.stderr, "error: option '--font-dir' requires an argument");
@@ -272,7 +297,11 @@ pub fn run_cli_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
             {
                 let _ = writeln!(io.stderr, "error: command timed out after {secs}s");
             } else {
-                let _ = writeln!(io.stderr, "error: {err}");
+                let rendered = err.to_string();
+                let _ = writeln!(io.stderr, "error: {rendered}");
+                if let Some(hint) = output_fmt::limit_exceeded_hint(&rendered) {
+                    let _ = writeln!(io.stderr, "hint: {hint}");
+                }
             }
             err.exit_code()
         }
@@ -321,6 +350,31 @@ pub fn run_raster_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
                 }
             }
             slice = rest;
+        } else if first == "--max-form-expansions" {
+            let Some((val, after)) = rest.split_first() else {
+                let _ = writeln!(
+                    io.stderr,
+                    "error: option '--max-form-expansions' requires a positive integer"
+                );
+                return EXIT_USAGE;
+            };
+            match output_fmt::parse_max_form_expansions(val) {
+                Ok(limit) => io.max_form_expansions = Some(limit),
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: {err}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = after;
+        } else if let Some(val) = first.strip_prefix("--max-form-expansions=") {
+            match output_fmt::parse_max_form_expansions(val) {
+                Ok(limit) => io.max_form_expansions = Some(limit),
+                Err(err) => {
+                    let _ = writeln!(io.stderr, "error: {err}");
+                    return EXIT_USAGE;
+                }
+            }
+            slice = rest;
         } else {
             break;
         }
@@ -352,7 +406,11 @@ pub fn run_raster_with_io(args: &[String], io: &mut RunIo<'_>) -> u8 {
             {
                 let _ = writeln!(io.stderr, "error: command timed out after {secs}s");
             } else {
-                let _ = writeln!(io.stderr, "error: {err}");
+                let rendered = err.to_string();
+                let _ = writeln!(io.stderr, "error: {rendered}");
+                if let Some(hint) = output_fmt::limit_exceeded_hint(&rendered) {
+                    let _ = writeln!(io.stderr, "hint: {hint}");
+                }
             }
             err.exit_code()
         }
@@ -4246,5 +4304,316 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             ppm_t4, ppm_t1,
             "multi-threaded ordered stdout PPM must match single-threaded render byte-for-byte"
         );
+    }
+
+    #[test]
+    fn beta3_d16_t01_and_t03_cli_flags_and_metadata_redaction_work() {
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, Object as PdfObj, PdfString, Stream};
+
+        let tmp = TempDir::new("beta3_cli_d16_t01_t03");
+
+        // 1. D-16: `edit replace-text --help` documents `--pages`, and `--pages 2` edits only
+        //    page 2.
+        let (hcode, hout, herr) = exec(&["edit", "replace-text", "--help"]);
+        assert_eq!(hcode, EXIT_OK, "edit replace-text --help stderr: {herr}");
+        for flag in [
+            "--pages",
+            "--find",
+            "--replace",
+            "--ignore-case",
+            "--single-line",
+        ] {
+            assert!(
+                hout.contains(flag),
+                "edit replace-text --help missing {flag}: {hout}"
+            );
+        }
+
+        let p1 = tmp.file("p1.txt");
+        let p2 = tmp.file("p2.txt");
+        let two_page_pdf = tmp.file("two_page.pdf");
+        let replaced_pdf = tmp.file("replaced.pdf");
+        fs::write(
+            &p1,
+            "%%MediaBox 0 0 240 120\n%%Font F1 Helvetica\nBT /F1 12 Tf 20 80 Td (Alpha one) Tj ET\n",
+        )
+        .expect("write p1");
+        fs::write(
+            &p2,
+            "%%MediaBox 0 0 240 120\n%%Font F1 Helvetica\nBT /F1 12 Tf 20 80 Td (Alpha two) Tj ET\n",
+        )
+        .expect("write p2");
+        assert_eq!(exec(&["create", "-o", &two_page_pdf, &p1, &p2]).0, EXIT_OK);
+
+        let (rcode, _, rerr) = exec(&[
+            "edit",
+            "replace-text",
+            "--find",
+            "Alpha",
+            "--replace",
+            "Beta",
+            "--pages",
+            "2",
+            "-o",
+            &replaced_pdf,
+            &two_page_pdf,
+        ]);
+        assert_eq!(rcode, EXIT_OK, "edit replace-text stderr: {rerr}");
+        let (t1c, t1out, _) = exec(&["draw", "-F", "txt", &replaced_pdf, "1"]);
+        assert_eq!(t1c, EXIT_OK);
+        assert!(t1out.contains("Alpha"), "page 1 should stay Alpha: {t1out}");
+        assert!(
+            !t1out.contains("Beta"),
+            "page 1 must not be edited: {t1out}"
+        );
+        let (t2c, t2out, _) = exec(&["draw", "-F", "txt", &replaced_pdf, "2"]);
+        assert_eq!(t2c, EXIT_OK);
+        assert!(t2out.contains("Beta"), "page 2 should become Beta: {t2out}");
+
+        // 2. T-01: `--max-form-expansions` validation, enforcement + actionable hint, and override
+        //    across global, draw, convert, trace, grep, and raster.
+        assert_eq!(
+            exec(&["--max-form-expansions", "0", "version"]).0,
+            EXIT_USAGE
+        );
+        assert_eq!(
+            exec(&["--max-form-expansions=abc", "version"]).0,
+            EXIT_USAGE
+        );
+        assert_eq!(
+            exec(&["draw", "--max-form-expansions", "0", &two_page_pdf]).0,
+            EXIT_USAGE
+        );
+
+        let form_pdf = tmp.file("repeated_forms.pdf");
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut font = Dict::new();
+        font.set("Type", PdfObj::name("Font"));
+        font.set("Subtype", PdfObj::name("Type1"));
+        font.set("BaseFont", PdfObj::name("Helvetica"));
+        let font_ref = edit.add(font);
+
+        let mut form_dict = Dict::new();
+        form_dict.set("Type", PdfObj::name("XObject"));
+        form_dict.set("Subtype", PdfObj::name("Form"));
+        form_dict.set(
+            "BBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(10),
+                PdfObj::Int(10),
+            ],
+        );
+        let form_ref = edit.add(Stream::new(form_dict, b"0 0 5 5 re f".to_vec()));
+
+        let mut xobjects = Dict::new();
+        xobjects.set("Fm0", PdfObj::Reference(form_ref));
+        let mut fonts = Dict::new();
+        fonts.set("F1", PdfObj::Reference(font_ref));
+        let mut resources = Dict::new();
+        resources.set("Font", fonts);
+        resources.set("XObject", xobjects);
+
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"/Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do BT /F1 12 Tf 20 80 Td (FormMarker) Tj ET"
+                .to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(200),
+                PdfObj::Int(120),
+            ],
+        );
+        page.set("Resources", resources);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("insert form page");
+        save(&edit.commit(), &form_pdf, &WriteOptions::default()).expect("save form pdf");
+
+        let form_png = tmp.file("form.png");
+        let (lcode, _, lerr) = exec(&[
+            "draw",
+            "--max-form-expansions",
+            "3",
+            "-F",
+            "png",
+            "-o",
+            &form_png,
+            &form_pdf,
+        ]);
+        assert_eq!(lcode, EXIT_RUNTIME, "expected form limit error: {lerr}");
+        assert!(
+            lerr.contains("limit exceeded") && lerr.contains("form XObject expansions"),
+            "unexpected limit error: {lerr}"
+        );
+        assert!(
+            lerr.contains("hint:") && lerr.contains("--max-form-expansions"),
+            "missing actionable hint on stderr: {lerr}"
+        );
+
+        // `-i` (`ignore_errors`) surfaces the actionable hint inside the per-page warning.
+        let (icode, _, ierr) = exec(&[
+            "draw",
+            "-i",
+            "--max-form-expansions",
+            "3",
+            "-F",
+            "png",
+            "-o",
+            &form_png,
+            &form_pdf,
+        ]);
+        assert_eq!(icode, EXIT_OK, "draw -i stderr: {ierr}");
+        assert!(
+            ierr.contains("warning:") && ierr.contains("--max-form-expansions"),
+            "draw -i warning should include hint: {ierr}"
+        );
+
+        // Raising `--max-form-expansions` succeeds globally and across draw/convert/trace/grep/raster.
+        assert_eq!(
+            exec(&[
+                "--max-form-expansions",
+                "10",
+                "draw",
+                "-F",
+                "png",
+                "-o",
+                &form_png,
+                &form_pdf,
+            ])
+            .0,
+            EXIT_OK
+        );
+        let (dt_code, dt_out, dt_err) =
+            exec(&["draw", "--max-form-expansions=10", "-F", "txt", &form_pdf]);
+        assert_eq!(dt_code, EXIT_OK, "draw txt stderr: {dt_err}");
+        assert!(dt_out.contains("FormMarker"));
+
+        let form_txt = tmp.file("form.txt");
+        let (cv_code, _, cv_err) = exec(&[
+            "convert",
+            "--max-form-expansions",
+            "10",
+            "-F",
+            "txt",
+            "-o",
+            &form_txt,
+            &form_pdf,
+        ]);
+        assert_eq!(cv_code, EXIT_OK, "convert stderr: {cv_err}");
+        assert!(
+            fs::read_to_string(&form_txt)
+                .expect("read form txt")
+                .contains("FormMarker")
+        );
+
+        assert_eq!(
+            exec(&["trace", "--max-form-expansions", "10", &form_pdf]).0,
+            EXIT_OK
+        );
+        let (gp_code, gp_out, gp_err) = exec(&[
+            "grep",
+            "--max-form-expansions",
+            "10",
+            "FormMarker",
+            &form_pdf,
+        ]);
+        assert_eq!(gp_code, EXIT_OK, "grep stderr: {gp_err}");
+        assert!(gp_out.contains("FormMarker"));
+
+        let form_pwg = tmp.file("form.pwg");
+        let (rs_code, _, rs_err) = exec(&[
+            "raster",
+            "--max-form-expansions",
+            "10",
+            "-r",
+            "72",
+            "-F",
+            "pwg",
+            "-o",
+            &form_pwg,
+            &form_pdf,
+        ]);
+        assert_eq!(rs_code, EXIT_OK, "raster stderr: {rs_err}");
+
+        // 3. T-03: CLI `redact --text` scrubs non-page metadata even with 0 visible page matches,
+        //    while genuinely absent terms still exit 3 without writing output.
+        let meta_pdf = tmp.file("meta_secret.pdf");
+        let mut medit = Edit::new(&PdfFile::empty());
+        let mut mfont = Dict::new();
+        mfont.set("Type", PdfObj::name("Font"));
+        mfont.set("Subtype", PdfObj::name("Type1"));
+        mfont.set("BaseFont", PdfObj::name("Helvetica"));
+        let mfont_ref = medit.add(mfont);
+        let mut mfonts = Dict::new();
+        mfonts.set("F1", PdfObj::Reference(mfont_ref));
+        let mut mres = Dict::new();
+        mres.set("Font", mfonts);
+        let mcontent = medit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 20 80 Td (Public summary only) Tj ET".to_vec(),
+        ));
+        let mut mpage = Dict::new();
+        mpage.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(240),
+                PdfObj::Int(120),
+            ],
+        );
+        mpage.set("Resources", mres);
+        mpage.set("Contents", mcontent);
+        medit.insert_page(0, mpage).expect("insert meta page");
+        let mut info = Dict::new();
+        info.set("Title", PdfString::from_text("Project HIDDENKEY Report"));
+        let info_ref = medit.add(info);
+        medit.set_trailer_entry("Info", Some(PdfObj::Reference(info_ref)));
+        save(&medit.commit(), &meta_pdf, &WriteOptions::default()).expect("save meta pdf");
+
+        let meta_out = tmp.file("meta_redacted.pdf");
+        let (mcode, mout, merr) = exec(&[
+            "redact",
+            "--text",
+            "HIDDENKEY",
+            "--json",
+            "-o",
+            &meta_out,
+            &meta_pdf,
+        ]);
+        assert_eq!(mcode, EXIT_OK, "metadata-only redact stderr: {merr}");
+        let mj: Value = serde_json::from_str(&mout).expect("meta redact json");
+        assert_eq!(mj["written"], true);
+        assert_eq!(mj["verification_failed"], false);
+        assert!(
+            mj["scrubbed_metadata_entries"].as_u64().unwrap_or(0) >= 1,
+            "expected scrubbed_metadata_entries >= 1: {mout}"
+        );
+        let redacted_bytes = fs::read(&meta_out).expect("read redacted meta pdf");
+        assert!(
+            !redacted_bytes
+                .windows(b"HIDDENKEY".len())
+                .any(|w| w == b"HIDDENKEY"),
+            "HIDDENKEY must not survive in redacted PDF"
+        );
+
+        let absent_out = tmp.file("absent.pdf");
+        let (acode, _, _) = exec(&[
+            "redact",
+            "--text",
+            "NEVER_PRESENT_TOKEN",
+            "-o",
+            &absent_out,
+            &meta_pdf,
+        ]);
+        assert_eq!(acode, EXIT_CHECK_FAILED);
+        assert!(!fs::exists(&absent_out).unwrap_or(false));
     }
 }

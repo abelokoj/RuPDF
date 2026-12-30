@@ -24,6 +24,15 @@ const FOOTNOTE_RULE_TOP: f32 = 0.4;
 const FOOTNOTE_RULE_WIDTH: f32 = 0.6;
 /// Lowest heading level.
 const MAX_LEVEL: u8 = 6;
+/// Share of page height at the top and bottom excluded as running header/footer bands when
+/// deciding whether content-stream painting order is suitable.
+const STREAM_MARGIN_BAND: f32 = 0.08;
+/// Maximum width (as a share of page width) for a marginal side-note excluded from jump counting.
+const STREAM_SIDENOTE_MAX_WIDTH: f32 = 0.18;
+/// Outer left/right margin zone (as a share of page width) for marginal side-notes.
+const STREAM_SIDENOTE_MARGIN: f32 = 0.22;
+/// Minimum line width (as a share of page width) used to anchor the main body columns.
+const STREAM_BODY_ANCHOR_WIDTH: f32 = 0.25;
 
 /// A part of the page whose blocks belong together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,20 +66,60 @@ pub(crate) struct Page<'page> {
 /// Decides per page whether untagged plain-text extraction should follow content-stream painting
 /// order instead of geometric layout order.
 ///
-/// Returns `true` when painting order progresses smoothly downward (allowing rare forward column
-/// breaks), and `false` when it jumps upward repeatedly or into an earlier column.
+/// Running headers (top ~8% of the page), running footers / page numbers (bottom ~8%), and narrow
+/// marginal side-notes outside the main body columns are excluded from jump counting. Returns
+/// `true` when body lines progress smoothly in painting order (tolerating forward column breaks
+/// and isolated jumps), and `false` when backward or wrong-column upward jumps occur repeatedly
+/// across a meaningful share of body transitions.
 pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
     if lines.len() < 3 {
         return true;
     }
-    let mut ordered: Vec<&RawLine> = lines.iter().collect();
+    let mut ordered: Vec<&RawLine> = lines.iter().filter(|line| line.is_level()).collect();
+    if ordered.len() < 3 {
+        return true;
+    }
     ordered.sort_by(|a, b| {
         a.seq
             .cmp(&b.seq)
             .then_with(|| a.v.total_cmp(&b.v))
             .then_with(|| a.u0.total_cmp(&b.u0))
     });
-    let (rtl_chars, ltr_chars) = ordered.iter().fold((0_usize, 0_usize), |(r, l), line| {
+    let page_height = bounds.height().max(1.0);
+    let page_width = bounds.width().max(1.0);
+    let top_band = bounds.y0 + STREAM_MARGIN_BAND * page_height;
+    let bottom_band = bounds.y1 - STREAM_MARGIN_BAND * page_height;
+    let is_header_or_footer = |line: &RawLine| {
+        line.v <= top_band
+            || line.bbox.y1 <= top_band
+            || line.v >= bottom_band
+            || line.bbox.y0 >= bottom_band
+    };
+    let mut body_cover = Cover::default();
+    let min_anchor_width = STREAM_BODY_ANCHOR_WIDTH * page_width;
+    for &line in &ordered {
+        if !is_header_or_footer(line) && line.u1 - line.u0 >= min_anchor_width {
+            body_cover.add(Span::new(line.u0, line.u1), 0.0);
+        }
+    }
+    let max_sidenote_width = STREAM_SIDENOTE_MAX_WIDTH * page_width;
+    let left_margin = bounds.x0 + STREAM_SIDENOTE_MARGIN * page_width;
+    let right_margin = bounds.x1 - STREAM_SIDENOTE_MARGIN * page_width;
+    let has_body_anchor = !body_cover.spans().is_empty();
+    let is_sidenote = |line: &RawLine| {
+        has_body_anchor
+            && (line.u1 - line.u0).max(0.0) <= max_sidenote_width
+            && (line.u1 <= left_margin || line.u0 >= right_margin)
+            && !cover_overlaps(&body_cover, line.u0, line.u1)
+    };
+    let body_lines: Vec<&RawLine> = ordered
+        .into_iter()
+        .filter(|&line| !is_header_or_footer(line) && !is_sidenote(line))
+        .collect();
+    if body_lines.len() < 3 {
+        return true;
+    }
+    let (rtl_chars, ltr_chars) = body_lines.iter().fold((0_usize, 0_usize), |(r, l), line| {
         if line.is_rtl || line.is_vertical {
             (r + line.chars.len(), l)
         } else {
@@ -78,24 +127,17 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
         }
     });
     let is_rtl = rtl_chars > ltr_chars;
-    let page_height = bounds.height().max(1.0);
     let mut transitions = 0_usize;
-    let mut upward_jumps = 0_usize;
     let mut backward_upward_jumps = 0_usize;
-    let mut major_same_col_upward = 0_usize;
-    let mut major_wrong_column_jumps = 0_usize;
-    for pair in ordered.windows(2) {
+    let mut major_backward_jumps = 0_usize;
+    for pair in body_lines.windows(2) {
         let [prev, curr] = pair else {
             continue;
         };
-        if !prev.is_level() || !curr.is_level() {
-            continue;
-        }
         transitions += 1;
         let max_size = prev.size.max(curr.size).max(1.0);
         let dy = prev.v - curr.v;
         if dy > 1.5 * max_size {
-            upward_jumps += 1;
             let forward_column = if is_rtl {
                 curr.u1 <= prev.u0 + 0.5 * max_size
             } else {
@@ -103,22 +145,18 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
             };
             if !forward_column {
                 backward_upward_jumps += 1;
-                let overlaps_x = shared((prev.u0, prev.u1), (curr.u0, curr.u1)) > 0.0;
                 if dy > 0.25 * page_height {
-                    if overlaps_x {
-                        major_same_col_upward += 1;
-                    } else {
-                        major_wrong_column_jumps += 1;
-                    }
+                    major_backward_jumps += 1;
                 }
             }
         }
     }
-    !(major_wrong_column_jumps >= 1
-        || major_same_col_upward >= 2
-        || backward_upward_jumps >= 3
-        || (upward_jumps >= 2 && transitions > 0 && upward_jumps * 4 >= transitions)
-        || (upward_jumps >= 6 && upward_jumps * 8 >= transitions))
+    if transitions == 0 {
+        return true;
+    }
+    let too_many_major = major_backward_jumps >= 2 && major_backward_jumps * 8 >= transitions;
+    let too_many_backward = backward_upward_jumps >= 2 && backward_upward_jumps * 7 >= transitions;
+    !(too_many_major || too_many_backward)
 }
 
 /// A block during ordering.
@@ -1190,5 +1228,100 @@ mod tests {
             text_slot(1, 50.0, 100.5, 200.0, 112.5),
         ];
         assert_eq!(order(&slots, false), [(Part::Body, vec![1, 0])]);
+    }
+
+    fn raw_line(seq: u32, x0: f32, x1: f32, y: f32, size: f32) -> RawLine {
+        RawLine {
+            chars: Vec::new(),
+            frame: crate::frame::Frame::HORIZONTAL,
+            is_vertical: false,
+            u0: x0,
+            u1: x1,
+            v: y,
+            size,
+            bbox: Rect::new(x0, y - size, x1, y + 0.2 * size),
+            is_rtl: false,
+            node: 0,
+            seq,
+        }
+    }
+
+    #[test]
+    fn prefer_stream_order_ignores_running_header_and_footer_jumps() {
+        // Main body flows downward; running footer and running header are painted last,
+        // creating large upward jumps into the top/bottom 8% margin bands.
+        let mut lines = Vec::new();
+        for i in 0..8_u32 {
+            lines.push(raw_line(i, 72.0, 520.0, 120.0 + i as f32 * 40.0, 10.0));
+        }
+        // Bottom page number in bottom 8% (>= 736), then top running header in top 8% (<= 64).
+        lines.push(raw_line(8, 290.0, 310.0, 770.0, 9.0));
+        lines.push(raw_line(9, 72.0, 260.0, 36.0, 9.0));
+        assert!(
+            prefer_stream_order(&lines, PAGE),
+            "header/footer margin jumps should not reject painting order"
+        );
+    }
+
+    #[test]
+    fn prefer_stream_order_ignores_narrow_sidenote_and_single_body_jump() {
+        // Body column at x = 140..540 flows downward; narrow marginal side-notes in the outer
+        // left margin (x = 20..100) are painted out of vertical order, plus one isolated body jump.
+        let mut lines = Vec::new();
+        for i in 0..10_u32 {
+            lines.push(raw_line(i, 140.0, 540.0, 110.0 + i as f32 * 45.0, 10.0));
+        }
+        // Narrow marginal side-notes jumping backward in the outer left margin.
+        lines.push(raw_line(10, 20.0, 96.0, 180.0, 9.0));
+        lines.push(raw_line(11, 20.0, 92.0, 120.0, 9.0));
+        assert!(
+            prefer_stream_order(&lines, PAGE),
+            "narrow outer-margin side-note jumps should keep painting order"
+        );
+
+        // One isolated backward jump inside the body on a 12-line page also stays in stream order.
+        lines.push(raw_line(12, 140.0, 320.0, 160.0, 10.0));
+        lines.push(raw_line(13, 140.0, 540.0, 620.0, 10.0));
+        assert!(
+            prefer_stream_order(&lines, PAGE),
+            "a single isolated body jump should not reject painting order"
+        );
+    }
+
+    #[test]
+    fn prefer_stream_order_rejects_chaotic_multicolumn_backward_jumps() {
+        // Two wide body columns jumping repeatedly backward from right column to left column.
+        let lines = vec![
+            raw_line(0, 320.0, 550.0, 120.0, 10.0),
+            raw_line(1, 320.0, 550.0, 360.0, 10.0),
+            raw_line(2, 50.0, 280.0, 120.0, 10.0), // major backward wrong-column jump #1
+            raw_line(3, 50.0, 280.0, 360.0, 10.0),
+            raw_line(4, 320.0, 550.0, 420.0, 10.0),
+            raw_line(5, 320.0, 550.0, 680.0, 10.0),
+            raw_line(6, 50.0, 280.0, 420.0, 10.0), // major backward wrong-column jump #2
+            raw_line(7, 50.0, 280.0, 680.0, 10.0),
+            raw_line(8, 50.0, 280.0, 200.0, 10.0), // major backward same-column jump #3
+        ];
+        assert!(
+            !prefer_stream_order(&lines, PAGE),
+            "repeated multi-column backward jumps must switch to layout order"
+        );
+    }
+
+    #[test]
+    fn prefer_stream_order_keeps_clean_forward_multicolumn_stream() {
+        // Three columns painted cleanly left-to-right, top-to-bottom.
+        let lines = vec![
+            raw_line(0, 40.0, 190.0, 120.0, 10.0),
+            raw_line(1, 40.0, 190.0, 300.0, 10.0),
+            raw_line(2, 220.0, 370.0, 120.0, 10.0),
+            raw_line(3, 220.0, 370.0, 300.0, 10.0),
+            raw_line(4, 400.0, 550.0, 120.0, 10.0),
+            raw_line(5, 400.0, 550.0, 300.0, 10.0),
+        ];
+        assert!(
+            prefer_stream_order(&lines, PAGE),
+            "clean forward column-by-column streams should keep painting order"
+        );
     }
 }

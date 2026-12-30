@@ -4,6 +4,8 @@
    ========================================================================== */
 
 :root {
+  --md-text-font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, "Noto Sans", sans-serif;
+  --md-code-font: ui-monospace, "Cascadia Mono", "Segoe UI Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
   --rupdf-red: #D92B2B;
   --rupdf-red-dark: #B51F1F;
   --rupdf-red-soft: rgba(217, 43, 43, 0.10);

@@ -10,247 +10,135 @@
 
 ### سريع. آمن. بلغة Rust الخالصة.
 
-محرّك مستندات مستقلّ وآمن للذاكرة بنسبة 100% (`#![forbid(unsafe_code)]`) مبنيّ من الصفر بلغة Pure Rust دون أيّ تبعيات محرّك C/C++. يغطّي ملفات PDF وOffice والكتب الإلكترونية وEPS وSVG والتعرّف الضوئي على الحروف (OCR) والرموز الشريطية والتنقيح الحقيقي والتوقيع الرقمي وتجهيز بيانات RAG عبر حزمتَي `rupdf` و`ruoffice` المعياريّتين. وتوفّر مساحة العمل أداة سطر أوامر بـ 43 أمراً فرعياً، وعارض سطح مكتب ببطاقة الرسوميات (GPU)، وعارض ويب للمتصفّح (WebViewer)، وخادم MCP معزولاً، وستّ روابط أصلية للغات البرمجة.
+**يقرأ RuPDF ملفات PDF ويصيّرها ويحرّرها ويوقّعها وينقّحها.** كما يحوّل مستندات Office والكتب الإلكترونية والرسوم المتّجهة والصور إلى أكثر من 35 صيغة إخراج. يعمل كلّ شيء دون اتصال بالإنترنت داخل محرّك Pure Rust واحد دون أيّ تبعيات C أو C++، عبر أداة سطر أوامر وعارض سطح مكتب وعارض ويب للمتصفّح وخادم MCP وستّ روابط للغات البرمجة.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.2-168349?style=flat-square&logo=github&logoColor=white" alt="الإصدار v0.1.0-beta.2"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.3-168349?style=flat-square&logo=github&logoColor=white" alt="الإصدار v0.1.0-beta.3"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows وmacOS وLinux وiOS وAndroid وWASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="حالة التكامل المستمر CI"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="منع الشيفرة غير الآمنة unsafe_code forbid"></a>
 <a href="../getting-started/supported-formats.md"><img src="https://img.shields.io/badge/Formats-29%2B_In_%2F_35%2B_Out-0F766E?style=flat-square" alt="أكثر من 29 صيغة إدخال وأكثر من 35 صيغة إخراج"></a>
 <a href="#build-it-yourself"><img src="https://img.shields.io/badge/Rust-1.93%2B_(2024)-DEA584?style=flat-square&logo=rust&logoColor=black" alt="Rust 1.93+ (إصدار 2024)"></a>
-<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="التوثيق على GitHub Pages"></a>
+<a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Docs-GitHub_Pages-DC2626?style=flat-square&logo=materialformkdocs&logoColor=white" alt="التوثيق"></a>
 <a href="../../LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-1F6FEB?style=flat-square&logo=spdx&logoColor=white" alt="ترخيص AGPL-3.0-or-later"></a>
 
-<a href="#why-it-exists">لماذا أُنشئ</a> · <a href="#overview">نظرة عامة</a> · <a href="#independent-benchmarks">الاختبارات المرجعية</a> · <a href="#download">التنزيل</a> · <a href="#the-tour">الجولة</a> · <a href="#security-and-safety">الأمان</a> · <a href="#cli-and-sdks">سطر الأوامر وSDKs</a> · <a href="#faq">الأسئلة الشائعة</a> · <a href="#build-it-yourself">البناء من المصدر</a>
+<a href="#download">التنزيل</a> · <a href="#quickstart">البدء السريع</a> · <a href="#features">الميزات</a> · <a href="#independent-benchmarks">الاختبارات المرجعية</a> · <a href="#cli-and-sdks">حزم SDK</a> · <a href="#security-and-safety">الأمان</a> · <a href="#build-it-yourself">البناء</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.2-168349?style=for-the-badge&logo=github&logoColor=white" alt="تنزيل v0.1.0-beta.2"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.3-168349?style=for-the-badge&logo=github&logoColor=white" alt="تنزيل v0.1.0-beta.3"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="قراءة التوثيق"></a>
 
 </div>
 
 ---
 
-<a id="why-it-exists"></a>
+> **الحالة التجريبية (`v0.1.0-beta.3`):** جاهز للتقييم والتصيير والتحويل واستخراج النصوص وخطوط المعالجة القابلة للتحقّق. للاعتماد الأرشيفي المُلزِم قانوناً لمعيار PDF/A، شغّل أداة [`veraPDF`](https://verapdf.org/) الخارجية إلى جانب RuPDF. راجع [القيود المعروفة](../reference/known-limits.md)، و[استكشاف الأخطاء وحلّها](../guides/troubleshooting.md)، و[`CHANGELOG.md`](../../CHANGELOG.md). يتوفّر التوثيق على **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (مع نسخة مطابقة على [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
 
-## 💡 لماذا أُنشئ RuPDF
+<a id="download"></a><a id="install"></a>
 
-تُعدّ ملفات PDF غير الموثوقة ومستندات Office والخطوط والصور المضمّنة من أخطر أسطح الهجوم في البرمجيات الحديثة. ومع ذلك لا تزال معظم خطوط معالجة المستندات تجمع مكتبات C وC++ قديمة للتصيير مع بيئات تشغيل منفصلة لتحويل ملفات Office وOCR. كما تعتمد على طبقات بصرية هشّة للتنقيح وأقفال سياق لكل خيط تعرقل الخوادم متعدّدة الأنوية وWebAssembly.
+## 📥 أيّ ملف يجب أن أنزّل؟
 
-يتّبع **RuPDF** مساراً جديداً من الصفر. فكل محلّل نحوي، ومرمّز صور، ومسار ألوان ICC، ومشكّل خطوط OpenType، ومصيّر برمجي، ومحرّك تخطيط لملفات Office والكتب الإلكترونية، ومرمّز باركود، وبيئة OCR، وموقّع رقمي، تعيش جميعها داخل مساحة عمل واحدة بلغة Pure Rust خاضعة لتوجيه `#![forbid(unsafe_code)]`. لا يحتوي المحرّك على أيّ تبعيات C/C++ ويوفّر لقطات مستندات ثابتة تدعم `Send + Sync`. محرّك واحد يشغّل أداة سطر أوامر متعدّدة الاستدعاء بـ 43 أمراً فرعياً، وعارض سطح مكتب أصلي ببطاقة الرسوميات، وعارض ويب في المتصفّح، وخادم MCP معزولاً، وحزم Rust معيارية (`rupdf` و`ruoffice`)، وستّ روابط أصلية للغات البرمجة.
+احصل على ثنائيات **`v0.1.0-beta.3`** المُحقَّقة وملف `SHA256SUMS.txt` من **[إصدارات GitHub](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3)** (مستودعات الحزم مثل crates.io وPyPI وnpm وNuGet وMaven Central غير مفعّلة بعد خلال المرحلة التجريبية):
 
-> **الحالة التجريبية (`v0.1.0-beta.2`):** خضع مصيّر RuPDF، وآلية استعادة الملفات التالفة، ومحرّك التنقيح، ومدقّق التوقيعات الرقمية لتدقيق مستقلّ في 28–29 ديسمبر 2026 أمام MuPDF وPDFium وPoppler وXpdf وhayro وGhostscript وpdf.js وPDFBox وPyMuPDF وqpdf وpyHanko. ولا تزال واجهات البرمجة العامة وفحوصات مطابقة PDF/A قيد النضج، ولم تُنشر حزم crates.io وPyPI (`pyrupdf`) وnpm وNuGet بعد. للاعتماد الأرشيفي المُلزِم قانوناً لمعيار PDF/A، شغّل أداة [`veraPDF`](https://verapdf.org/) الخارجية جنباً إلى جنب مع RuPDF.
+| هدفك | نزّل هذا الملف (`v0.1.0-beta.3`) | ثم نفّذ هذه الخطوة |
+|---|---|---|
+| **عارض سطح مكتب Windows** | `RuPDF-Viewer-v0.1.0-beta.3-windows-x64.msi` | شغّل المثبّت (متوفّر أيضاً لمعماريتَي `x86` و`arm64`) |
+| **سطر أوامر Windows** | `rupdf-v0.1.0-beta.3-windows-x64.msi` | شغّل المثبّت ثم افتح الطرفية ونفّذ `rupdf --version` |
+| **عارض سطح مكتب macOS** | `RuPDF-Viewer-v0.1.0-beta.3-macos-universal.dmg` | افتح ملف `.dmg` واسحب `RuPDF Viewer` إلى مجلّد Applications |
+| **سطر أوامر macOS** | `rupdf-v0.1.0-beta.3-macos-universal.tar.gz` | فكّ الضغط وضع `rupdf` في متغيّر `PATH` |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0~beta.3_amd64.deb` | نفّذ `sudo apt install ./rupdf_0.1.0~beta.3_amd64.deb` |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0~beta.3-1.x86_64.rpm` | نفّذ `sudo dnf install ./rupdf-0.1.0~beta.3-1.x86_64.rpm` |
+| **Linux الأقدم / Alpine / الحاويات** | `rupdf-v0.1.0-beta.3-linux-x86_64-musl.tar.gz` | فكّ الضغط وشغّل مباشرةً (دون أيّ مكتبات ديناميكية) |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b3-cp39-abi3-*.whl` لنظامك | نفّذ `pip install --find-links . pyrupdf --pre` (**لا** تثبّت `rupdf`) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.3.nupkg` | نفّذ `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.3.jar` | أضفه إلى classpath (يستخرج مكتبات JNI المضمّنة ويخزّنها مؤقّتاً تلقائياً) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.3-android.aar` | ضعه في `app/libs/` (يضمّ المعماريات الأربع كلها) |
+| **Apple iOS وmacOS** | `rupdf-v0.1.0-beta.3-apple-xcframework.zip` | فكّ الضغط وأضفه كتبعية Swift Package محلية |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.3.tar.gz` | فكّ الأرشيف وشغّل `npm install` على الحزمة المرفقة |
+
+راجع [دليل التثبيت](../getting-started/installation.md) الكامل للاطلاع على حزم C/C++ وميزات Cargo وقوالب مديري الحزم.
+
+<a id="quickstart"></a>
+
+## ⚡ البدء السريع في 3 أوامر
+
+```bash
+# Render pages to PNG at 150 DPI
+rupdf draw -r 150 -o page-%d.png report.pdf
+
+# Extract reading-order plain text or Markdown
+rupdf draw -F txt -o report.txt report.pdf
+
+# Permanently scrub PII and embedded attachments (verifies output before exiting 0)
+rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
+```
 
 ---
 
-<a id="overview"></a>
+<a id="features"></a>
 
-## 🚀 نظرة عامة
+## ✨ ما يتضمّنه RuPDF
 
-يوحّد RuPDF المستندات ذات التخطيط الثابت، والكتب الإلكترونية قابلة إعادة التدفّق، وحزم Office الحديثة والقديمة، والرسوم المتّجهة، والصور النقطية خلف مسار واحد آمن للخيوط بلغة Pure Rust. يعمل كل شيء دون اتصال بالشبكة، دون أيّ أدوات بناء C/C++ ودون أيّ اتصالات شبكية صامتة.
-
-<table>
-<tr>
-<td width="33%" valign="top"><h3>⚡ سرعة بمستوى C/C++ مع أمان الذاكرة</h3><p>معدّل شذوذ بصري مستقلّ <b>0.21%</b> عبر 572 ملف PDF، متعادلاً مع PDFium وhayro، مع <b>0 أعطال</b> على 5,000 ملف تالف. يتعادل مع MuPDF وPDFium على 1,200 صفحة كتاب (<code>27.7 s</code>، وقت العمل فقط) ويعمل أسرع بـ <b>~2.5&times;</b> من سطر أوامر MuPDF على 8 خيوط.</p></td>
-<td width="33%" valign="top"><h3>🔐 الأمان والتنقيح الحقيقي</h3><p>تطبيق <code>#![forbid(unsafe_code)]</code> على كامل مساحة العمل وسياسة صفر محرّكات C/C++، وحدود <code>Limits</code>/<code>--timeout</code> أثناء التفسير، وتنظيف <b>36/39</b> موضعاً في الوضع الافتراضي (مع تنظيف <code>/AF</code> وفحص ما بعد الحفظ في <code>beta.2</code>)، ورصد <b>16/16</b> هجمة تزوير توقيع رقمي.</p></td>
-<td width="33%" valign="top"><h3>🖥️ محرّك واحد في كل مكان</h3><p>من <b>+29</b> صيغة إدخال إلى <b>+35</b> صيغة إخراج (PDF وOffice وEPS والكتب الإلكترونية وOCR و21 نوع باركود)، وحزمة <code>rupdf</code> المعيارية وحزمة <code>ruoffice</code> الخفيفة، وأداة CLI بـ 43 أمراً فرعياً، وعارض سطح مكتب GPU، وعارض ويب، وخادم MCP، و6 حزم SDK أصلية.</p></td>
-</tr>
-</table>
-
-### ✨ ما يقدّمه RuPDF
-
-| المجال | أبرز المزايا |
-| :--- | :--- |
-| 🖼️ **التصيير والعرض** | مصيّر برمجي بتغطية مساحة دقيقة، وإدارة ألوان ICC v2/v4، والطباعة الفوقية لألوان CMYK والألوان الخاصة، وتدفّق شريطي بدقة +600 DPI (`rupdf raster`)، وعارض سطح مكتب GPU أصلي مبني بـ `wgpu` + `winit` + `AccessKit` (`rupdf-viewer`)، وعارض متصفّح جاهز (`apps/webviewer/`). |
-| 🔄 **التحويل الشامل** | **+29 صيغة إدخال** (PDF 1.0–2.0 وEPS وDOCX/XLSX/PPTX وODT/ODS/ODP وDOC/XLS/PPT القديمة وHWPX وEPUB وMOBI/AZW3 وFB2 وCHM وRTF وEML وHTML/XHTML وMarkdown وXPS وSVG وDjVu وOFD والقصص المصوّرة وأكثر من 15 مرمّز صور) إلى **+35 صيغة إخراج** مع إعدادات جاهزة براية واحدة (`--preset archive\|print\|web\|rag\|editable`). |
-| ✍️ **التحرير والتوقيع والتنقيح** | تعديل بلقطات ثابتة `Edit`/`History`، ونماذج AcroForms وXFDF/FDF/`multifill`، وأختام قابلة للإزالة وترقيم Bates، وتوقيع PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`) وEd25519، وفواتير إلكترونية Factur-X/ZUGFeRD، وتنقيح حقيقي لتدفّقات المحتوى مع `--scrub-attachments`. |
-| 🔍 **النصوص والجداول وRAG** | استخراج النص بترتيب القراءة أو ترتيب تدفّق المحتوى (`--order stream`)، وكشف الجداول بـ 5 استراتيجيات مقيّمة، وتقطيع RAG مرتبط بالعناوين (`rupdf chunks` بالإضافة إلى `tsv` و`hocr` و`alto` و`exact-html`)، وبحث ثلاثي الأحرف وضبابي متوافق مع OCR، واستخراج ذكي عبر `rupdf intel` (MathML والرسوم البيانية وأزواج المفتاح والقيمة). |
-| 🏷️ **OCR و21 رمزاً شريطياً** | OCR عصبي محلي بلغة Pure Rust (`ocrs`/`rten` وSafetensors) انتقائي لإنتاج طبقات `ocr.pdf` قابلة للبحث، إضافةً إلى ترميز وفكّ ترميز خالص بلغة Rust لجميع رموز الباركود أحادية وثنائية الأبعاد البالغ عددها 21 معياراً من ISO/IEC وSMPTE مع مسارات احتياطية تلقائية لمعالجة الميل والضوضاء. |
-| 🧩 **الحزم المعيارية وحزم SDK** | 7 ميزات Cargo إضافية في `rupdf` + حزمة `ruoffice` الخفيفة لملفات Office، وأداة CLI متعدّدة الاستدعاء بـ 43 أمراً فرعياً، وخادم MCP معزول بـ 11 أداة (`rupdf-mcp`)، إضافةً إلى روابط C11 وC++20 و.NET 8 وPython (`pyrupdf` `abi3-py39`) وJava وحزمة Android AAR بـ 4 معماريات وحزمة Apple iOS/macOS XCFramework و`@rupdf/wasm`. |
+| المجال | أبرز القدرات |
+|---|---|
+| 🖼️ **التصيير والعرض** | مصيّر برمجي بلغة Pure Rust، وإدارة ألوان ICC v2/v4، والطباعة المتراكبة CMYK، وبثّ شرائط 600+ DPI (`rupdf raster`)، وعارض سطح مكتب أصلي بالرسوميات (`rupdf-viewer`)، وعارض متصفّح دون أطر عمل (`apps/webviewer/`). |
+| 🔄 **أكثر من 29 صيغة إدخال إلى 35+ إخراج** | فتح PDF 1.0–2.0 وEPS وDOCX/XLSX/PPTX وODT/ODS/ODP وDOC/XLS/PPT القديمة وHWPX وEPUB وMOBI/AZW3 وFB2 وCHM وRTF وEML وHTML وMarkdown وXPS وSVG وDjVu وOFD والقصص المصوّرة و15+ ترميز صور. التصدير إلى PDF أو EPS أو SVG أو صور أو تدفّقات طباعة أو Markdown أو Office أو EPUB عبر `--preset <archive\|print\|web\|rag\|editable>`. |
+| ✍️ **التحرير والنماذج والتوقيع** | تحرير اللقطات غير القابلة للتغيير، ونماذج AcroForms، وملء الدفعات CSV/JSON عبر `multifill`، وXFDF/FDF، والأختام القابلة للإزالة وترقيم Bates، ومعايير PDF/A (`1b`–`4f`) وPDF/UA وPDF/X، وفواتير Factur-X/ZUGFeRD، وتوقيعات SHA-256 PAdES / Ed25519. |
+| 🔍 **النصوص والجداول وOCR وRAG** | استخراج النص بترتيب القراءة لكلّ صفحة (`--order <auto\|stream\|layout\|visual\|tags>`)، وكشف الجداول بـ 5 استراتيجيات، وتقسيم RAG الوعي بالعناوين (`rupdf chunks`)، والبحث الثلاثي والضبابي، وOCR دون إنترنت بـ Pure Rust (`ocrs`/`rten`)، و21 رمزاً شريطياً. |
+| 🔐 **التنقيح الحقيقي والتصليب** | مسح تدفّقات المحتوى والبكسلات ووجهات الروابط وحقول النماذج المتدفّقة وأسماء طبقات OCG وتسميات الصفحات وبيانات JPEG الوصفية مع إعادة فتح وفحص إلزامي بعد الحفظ. وتوجيه `#![forbid(unsafe_code)]` و`--timeout` و`--strict-warnings`. |
+| 🧩 **الحزم المعيارية وMCP وSDKs** | حزمة `rupdf` الموحّدة (7 ميزات Cargo إضافية)، وحزمة `ruoffice` الخفيفة لملفات Office، وأداة CLI بـ 43 أمراً فرعياً، وخادم MCP معزول بـ 11 أداة (`rupdf-mcp`)، مع روابط C11 وC++20 و.NET 8 وPython (`pyrupdf`) وJava/Android وiOS/Swift و`@rupdf/wasm`. |
 
 ---
 
 <a id="independent-benchmarks"></a>
 
-## 📊 الاختبارات المرجعية المستقلة
+## 📊 الاختبارات المرجعية المستقلّة (`v0.1.0-beta.2`، 30 ديسمبر 2026)
 
-قاس تدقيق مستقلّ ثنائيات إصدار `v0.1.0-beta.1` في 29 ديسمبر 2026 (معالج AMD Ryzen 7 6800H، نظام Ubuntu 26.04/WSL، مخرجات غير مضغوطة بدقة 150 DPI، وسيط 3 تشغيلات، وتشغيلان للكتب الطويلة). وتُعرض أدناه قياسات **العمل فقط** (بعد إزالة زمن الإقلاع) وقياسات **إقلاع واحد لكل ملف**. كانت تلك الملفات غير مرئية في 28 ديسمبر، ووجّهت نتائج التدقيق إصلاحات `v0.1.0-beta.2`، لذا ستُقيَّم الإصدارات القادمة على مجموعة ملفات جديدة مستقلة. راجع [الاختبارات المرجعية والتحقّق](../benchmarks/index.md) للاطلاع على فترات الثقة والتحفّظات وبوابات CI.
+قاس تدقيق مستقلّ ثنائيات **`v0.1.0-beta.2`** المنشورة في 30 ديسمبر 2026 (معالج AMD Ryzen 7 6800H، نظام Ubuntu 26.04/WSL، دقة 150 DPI غير مضغوطة، خيط واحد ما لم يُذكر غير ذلك). راجع [الاختبارات المرجعية والتحقّق](../benchmarks/index.md) لفترات الثقة وجداول الدقّة وبوابات CI، و[القيود المعروفة](../reference/known-limits.md) لكامل التحفّظات.
 
-| الاختبار المرجعي | RuPDF `beta` | MuPDF `1.28.7` | PDFium `162.0` | محرّكات أخرى |
+| الاختبار المرجعي | RuPDF `beta.2` | MuPDF `1.28.7` | PDFium `162.0` | الملاحظات وتحديثات `v0.1.0-beta.3` |
 |---|---|---|---|---|
-| **الدقّة البصرية** (572 ملف PDF من GovDocs1 + SafeDocs، 1,031 صفحة، معدّل الشذوذ المستقل، الأقل أفضل) | **`0.21%`** (2/952 صفحة، توافق **98.9%** مع MuPDF) | `0.41%` (4/965 صفحة) | `0.21%` (2/967 صفحة) | Xpdf `0.00%`، hayro `0.21%`، Poppler `1.54%` (15/973 صفحة) |
-| **الكتب الطويلة** (12 &times; 100 صفحة = 1,200 صفحة، وقت العمل فقط) | `27.7 s` (تعادل) | `27.8 s` | `28.1 s` | hayro `39.8 s`، Poppler `50.3 s`، Xpdf `57.9 s` |
-| **ملفات متنوّعة، وقت العمل فقط** (40 ملفاً &le;8 صفحات، دون زمن الإقلاع) | `11.7 s` (`1.13x` MuPDF، `1.04x` PDFium) | `11.0 s` | **`10.7 s`** | hayro `13.3 s`، Xpdf `17.7 s`، Poppler `19.8 s` |
-| **ملفات متنوّعة، إقلاع لكل ملف** (40 ملفاً &le;8 صفحات، مع زمن الإقلاع) | `12.0 s` (`1.13x` MuPDF، `0.82x` PDFium) | **`11.2 s`** | `13.4 s` | hayro `13.4 s`، Xpdf `19.2 s`، Poppler `21.7 s` |
-| **زمن الإقلاع** (صفحة فارغة / فحص خط غير مضمّن) | `5 ms` / `9 ms` | `5 ms` / `13 ms` | **`3 ms`** / `94 ms` | hayro `4 ms` / **`4 ms`**، Poppler `21 ms` / `48 ms`، Xpdf `37 ms` / `38 ms` |
-| **تعدّد الخيوط** (8 خيوط، 300 صفحة، وسيط 3 تشغيلات، CLI فقط) | **`3.7 s`** (**أسرع بـ ~2.5&times;** من MuPDF CLI) | `9.0 s` | أحادي الخيط | خيط واحد `9.6 s` مقابل MuPDF CLI `13.0 s` (يمكن لمستدعي مكتبة MuPDF التوازي مباشرة) |
-| **ملفات PDF تالفة** (5,000 ملف معطوب عشوائياً) | **`0` أعطال / `0` تعليق** (فُتح `4,330`، رُفض `670`) | `0` أعطال (فُتح `2,919`) | `0` أعطال (فُتح `2,892`، ملف `1` &gt;15 s) | Poppler عطل `1` (`2` &gt;15 s)، hayro `986` عطلاً. 37% من 260 ملفاً فتحها RuPDF وحده ظهرت فارغة مع تحذيرات |
-| **ذروة ذاكرة التصيير ضد هجمات DoS** (16 ملفاً عدائياً) | **`532 MB`** | — | `5.1 GB` | الذاكرة المعتادة لـ 40 ملفاً هي `31 MB` في RuPDF مقابل `24 MB` في MuPDF/PDFium و`20 MB` في Xpdf |
-| **شمولية التنقيح** (39 موضع إخفاء، الوضع الافتراضي) | نُظّف **`36 / 39`** *(دون `--scrub-attachments`)* | — | — | PyMuPDF `19 / 39` افتراضياً و`25 / 39` إضافياً. ويصلح `beta.2` تنظيف `/AF` ويضيف فحص ما بعد الحفظ |
-| **تزوير التوقيعات الرقمية** (16 هجمة تزوير وتعديل) | رُصدت **`16 / 16`** | — | — | يطابق `pyHanko 0.38.2` (`21/21` بين سليم ومُعدَّل) |
-
----
-
-<a id="download"></a><a id="install"></a>
-
-## 📥 التنزيل والتثبيت
-
-تنشر عمليات البناء الآلية عبر GitHub Actions ([`release.yml`](../../.github/workflows/release.yml)) حزماً مُحقَّقة وملف `SHA256SUMS.txt` للإصدار **`v0.1.0-beta.2`** على **[إصدارات GitHub](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.2)**، محميّة باختبارات دخان نظيفة للمستهلكين على Debian 12 وNode 22 وJVM 17 وPython:
-
-| المنصّة / الهدف | صيغ الحزم (`v0.1.0-beta.2`) | ملاحظات |
-|---|---|---|
-| **Windows** (`x64`، `x86`، `arm64`) | حزم CLI بصيغ `.msi` و`.zip`، وحزم مخصّصة `RuPDF-Viewer-*.msi`/`.zip`، وSDK مشترك `rupdf-c-sdk-*.zip` وثابت `rupdf-c-static-*.zip` | ملف تنفيذي متعدّد الاستدعاء `rupdf.exe` + مبدّل `rupdf-raster.cmd` + `rupdf-mcp.exe` مع تضمين `VERSIONINFO` وتواريخ الإصدار. يشمل قوالب Winget وScoop |
-| **macOS** (`arm64`، `x86_64`، `Universal2`) | حزمة CLI `.tar.gz`، و`RuPDF-Viewer-*.dmg`، وSDK C/C++ مشترك وثابت `.tar.gz` | بناء أصلي لمعالجات Apple Silicon وIntel وUniversal2. تتوفّر قوالب Homebrew formula وcask ضمن `packaging/homebrew/` |
-| **Linux** (`x86_64`، `aarch64`، `musl` ثابت، `i686`، `armv7`) | حزم CLI وعارض `rupdf-viewer` مخصّص بصيغ `.tar.gz` و`.deb` و`.rpm`، وSDK C/C++ مشترك وثابت `.tar.gz` | تستهدف بناءات سطح المكتب `glibc 2.35+` (Debian 12/13 وUbuntu 22.04+ وRHEL 9/10) إلى جانب بناءات `musl` الثابتة دون تبعيات. تشمل قوالب AppImage وFlatpak |
-| **حزمة Apple iOS وmacOS SDK** | `rupdf-v0.1.0-beta.2-apple-xcframework.zip` | حزمة SwiftPM (`Package.swift` و`RuPDF.xcframework` لأنظمة iOS والمحاكي وmacOS مع `opt-level = "s"`)، وغلاف Swift، ومثال SwiftUI |
-| **حزمة Android SDK** (API 24+) | `rupdf-v0.1.0-beta.2-android.aar` | تضمّ المعماريات الأربع (`arm64-v8a`، `armeabi-v7a`، `x86_64`، `x86` مع `opt-level = "s"`) + `AndroidDrawDevice` دون نسخ + مثال Jetpack Compose |
-| **حزم لغات البرمجة** | حزم Python `pyrupdf` `cp39-abi3` wheels + sdist نظيف، وحزمة `.NET 8` متعدّدة المعرّفات `RuPDF.0.1.0.nupkg`، وJava `rupdf-java-0.1.0.jar` (يستخرج المكتبات المضمّنة تلقائياً) + `-sources.jar`، و`rupdf-wasm-*.tar.gz` | مبنية مسبقاً لـ Linux/macOS/Windows. تحقّق من كل تنزيل مقابل `SHA256SUMS.txt` |
-
-### Rust (Cargo، إصدار 2024، أدنى إصدار MSRV 1.93)
-
-لم تُنشر الحزم على crates.io بعد خلال المرحلة التجريبية، لذا اعتمد حالياً على وسم إصدار Git المثبّت:
-
-```toml
-[dependencies]
-# المحرّك الكامل (الميزات الافتراضية: pdf, ebooks, office, ocr, barcode, js, sevenz)
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
-
-# بناء PDF خفيف فقط (ميزات إضافية، استبعد ما لا تحتاجه):
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
-
-# حزمة Office الخفيفة الشقيقة (دون تبعيات JS أو OCR أو barcode):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
-```
-
-راجع [دليل التثبيت](../getting-started/installation.md) الكامل لرايات البناء العابر للمنصّات، وبناء Android عبر `cargo-ndk`، وقوالب مديري الحزم في `packaging/`.
-
----
-
-<a id="the-tour"></a>
-
-## 🧭 الجولة التعريفية
-
-### 📄 التصيير والتحرير والمعايير
-
-- **تصيير بمستوى C/C++ بلغة Rust الآمنة.** تحافظ خوارزمية DDA بنقطة ثابتة، والتخزين المؤقّت الخالي من الأقفال عبر `OnceLock` لمخططات كل خط، وذاكرة L1 بسعة 2,048 موضعاً للمحارف، والتدفّق المباشر لكامل الصفحة (`PdfDocument::interpret_into`) على سرعة عالية. يدعم المسار RGB وGray وCMYK بعمق 8/16 بت، والمعاينة اللونية ICC، والطباعة الفوقية، والأقنعة الناعمة، ومحارف OpenType الملوّنة SVG/COLR.
-- **تحرير PDF ثابت مع سجلّ لقطات.** أنشئ المستندات وادمجها ورتّبها مزدوجاً وقسّمها وقصّها وكبّرها كملصقات وخطّطها خطّياً (`clean -l`) واجتزئ الخطوط وسطّح الصفحات (`bake`) عبر لقطات ثابتة. حرّر حقول AcroForm واملأها دفعياً من CSV/JSON (`multifill`) وتبادل FDF/XFDF وطبّق الأختام الموسومة القابلة للإزالة والعلامات المائية والترويسات/التذييلات وترقيم Bates.
-- **المعايير والفواتير الإلكترونية والتوقيع الرقمي.** تحقّق من المستندات وحوّلها نحو PDF/A (`1b`–`4f`) وPDF/UA (`1`/`2`) وPDF/X (`1a`/`3`/`4`)، وضمّن فواتير XML من نوع Factur-X أو ZUGFeRD أو XRechnung وحافظات `/Collection`. طبّق أو افحص توقيعات SHA-256 PAdES (`B-B`/`B-T`/`B-LT`/`B-LTA`) وEd25519 وRFC 3161 TSA وOCSP/CRL LTV وDocMDP وتوقيعات `/MAC` وفق ISO/TS 32004.
-
-### 🔄 التحويل الشامل وOffice وEPS
-
-- **من +29 صيغة إدخال إلى +35 صيغة إخراج.** افتح المستندات ذات التخطيط الثابت أو القابلة لإعادة التدفّق أو الأرشيفات أو الصور أو مستندات Office خلف واجهة `Document` موحّدة. صدّر إلى PDF أو EPS أو SVG أو PNG أو JPEG أو JP2 أو TIFF متعدّد الصفحات أو PSD أو PWG/URF/PCL/PCLm/PostScript أو Markdown أو HTML/XHTML أو CSV أو DOCX/ODT أو XLSX/ODS أو PPTX أو EPUB، أو اختر إعدادات موجّهة للهدف عبر `rupdf convert --preset <archive|print|web|rag|editable>`.
-- **قراءة وكتابة EPS محدودة بلغة Pure Rust.** يفكّ `DocumentFormat::Eps` ترميز ملفات EPSF النصية `%!PS-Adobe-` وترويسات DOS EPS الثنائية باستخدام مجموعة فرعية محدودة من رسوم PostScript (`copy` مع تحكّم بالتدفّق مقيّد بالخطوات والعمق، وتسمية أي معامل غير مدعوم). ويصدر `OutputFormat::Eps` ملفات `%!PS-Adobe-3.0 EPSF-3.0` نظيفة مع قيم دقيقة لـ `%%BoundingBox` و`%%HiResBoundingBox`.
-- **حزمة `ruoffice` الخفيفة وHTML `Story` وقوالب Mustache.** اعتمد على `ruoffice` عندما تحتاج فقط إلى DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX أو ملفات Office القديمة دون تبعيات JS أو OCR أو الباركود. أنشئ ملفات PDF مقسّمة إلى صفحات من HTML5/CSS/Taffy عبر `Story`، أو املأ قوالب Mustache لـ HTML وWord `.docx` عبر `rupdf template`.
-
-### 🔍 استخراج النصوص وOCR والباركود
-
-- **نصوص مهيكلة بترتيب قابل للاختيار.** استخرج النص الدلالي والأنماط ومربّعات الإحاطة الدقيقة للمحارف باستخدام `ReadingOrder::Automatic` أو `Layout` أو `Tags` أو ترتيب تدفّق المحتوى الخام (`--order <auto|stream|layout|visual|tags>`). ويضيف الإصدار `0.1.0-beta.2` الحفاظ على محارف المسافة والنقطة، وتتبع تباعد الحروف، وربط السطور على خط الأساس، وترتيب النص العادي لكل صفحة.
-- **الجداول وتقطيع RAG وذكاء المستندات.** شغّل استخراج الجداول بـ 5 استراتيجيات مقيّمة (`Auto`، `Lattice`، `Stream`، `Grid`، `Hybrid`) وتقطيع RAG مرتبطاً بسياق العناوين (`rupdf chunks` بالإضافة إلى `tsv` و`hocr` و`alto` و`exact-html`). وأضف البحث الثلاثي الأحرف الدائم أو الضبابي المراعي لـ OCR (`rupdf grep`) وتحليل التخطيط والرسوم البيانية وأزواج المفتاح والقيمة وMathML عبر `rupdf intel`.
-- **OCR محلي بلغة Pure Rust و21 نوعاً من الرموز الشريطية.** حوّل الصفحات الممسوحة ضوئياً أو مناطق الصور فقط إلى ملفات `ocr.pdf` قابلة للبحث باستخدام نماذج عصبية محلية `.rten` (`ocrs`/`rten`) أو Safetensors دون أيّ تنزيلات تلقائية. ورمّز أو فكّ ترميز جميع الرموز الشريطية الـ 21 أحادية وثنائية الأبعاد وفق ISO/IEC وSMPTE مع تصحيح تلقائي للميل وإزالة للضوضاء للمسوح المائلة أو المشوّشة.
-
-### 🖥️ عارض سطح المكتب وعارض الويب وMCP
-
-- **عارض سطح مكتب أصلي ببطاقة الرسوميات (`rupdf-viewer`).** يوفّر هذا العارض متعدّد الألسنة عبر المنصّات المبني بـ `wgpu` و`winit` و`AccessKit` ذاكرة تجانب LRU محدودة ووضعاً داكناً يحافظ على الصور وتلويناً ثنائي النغمة وإضاءة ليلية. كما يضيف البحث الأمامي والعكسي عبر SyncTeX، والتحميل التدريجي عبر نطاقات HTTPS، وخيارات الطباعة التفاعلية (`PrintOptions`)، والتعليقات التوضيحية، ونماذج AcroForms، واختصارات لوحة مفاتيح JSON قابلة للتخصيص.
-- **عارض ويب خالٍ من أطر العمل (`apps/webviewer/`).** عارض متصفّح جاهز بسمتين داكنة وفاتحة يعتمد على `@rupdf/wasm` وتجمّع Web Worker `RenderPool` مع السحب والإفلات، والمصغّرات، والتكبير، وتمييز نتائج البحث، ونسخ النصوص، وتصدير PNG، وأدراج البيانات الوصفية والفهرس.
-- **خادم MCP معزول (`rupdf-mcp`) وأداة CLI متعدّدة الاستدعاء (`rupdf`).** يوفّر 11 أداة مستندات عبر JSON-RPC 2.0 على الإدخال/الإخراج القياسي داخل نطاقات `AllowedRoot` معيارية صارمة. كما يتيح أتمتة المسارات عبر الثنائي متعدّد الاستدعاء `rupdf` ذي الـ 43 أمراً فرعياً، بما في ذلك `rupdf raster` واستضافة سكربتات JS المعزولة عبر `rupdf run`.
-
-<a id="security-and-safety"></a>
-
-### 🔒 الأمان والسلامة
-
-تُعامل المستندات غير الموثوقة بوصفها مدخلات عدائية في كل طبقة من طبقات مساحة العمل.
-
-- **أمان وقت الترجمة وسياسة صفر محرّكات C/C++.** تفرض جميع الحزم الـ 20 توجيهي `#![forbid(unsafe_code)]` و`#![forbid(unsafe_op_in_unsafe_fn)]`، فيما تحظر أداة `cargo deny` كلاً من `cc` و`cmake` و`bindgen` في المحرّك الأساسي وأداة CLI وخادم MCP وأهداف WebAssembly.
-- **حدود موارد صارمة ومهل زمنية وتحذيرات مشدّدة.** تضبط `Limits` و`CancelToken` التدفّقات المفكوكة، وأبعاد الصور ونِسَب فكّ الضغط قبل تخصيص الذاكرة، وتوسّع كائنات Form XObject وأحداث العرض وعدد المحارف أثناء التفسير، وعمق التداخل، وتنفيذ JS. وتضيف أداة CLI راية عالمية `--timeout <secs>` للإلغاء التعاوني و`--strict-warnings` لضمان عدم مرور الصفحات الفارغة أو التالفة ومخرجات `.xlsx` الفارغة وشهادات التوقيع المنتهية ومفكّكات الترميز غير المدعومة (مثل AVIF) بصمت.
-- **تنقيح حقيقي وإعدادات تشفير افتراضية آمنة.** تعيد أداة `rupdf redact` كتابة تدفّقات المحتوى، وتمسح وحدات البكسل النقطية، وتوحّد علامات الاقتباس والشرطات المستقيمة أو المعقوفة. كما تحذّر بشأن `uninspected_attachments` (بما في ذلك ملفات `/AF` للمستند والصفحات) وتنظّف روابط المرفقات وتدفّقات `/EF` الكامنة عبر `--scrub-attachments`. ويحذف فحص إعادة الفتح الإلزامي بعد الحفظ ملف الإخراج ويعيد رمز الخروج `3` إذا بقي أي مصطلح منقّح. وتمرير `-U` أو `-O` إلى `rupdf clean` دون `-E` يختار تلقائياً `aes-256` الآمن (مع توثيق `aes-256-gcm` كامتداد تجريبي لـ ISO/TS 32003 ذي دعم محدود في العارضات الخارجية).
-- **اختبار التعتيم (Fuzzing) المستمر واختبارات التحمّل والإبلاغ الأمني.** يتضمّن 13 هدف libFuzzer ضمن `fuzz/fuzz_targets/`، وبوابة دخان fuzz بـ 2,500 تكرار في CI، وبوابة تحمّل لـ 1,000 مستند، و`0` أعطال عبر 5,000 ملف PDF تالف عشوائياً. اقرأ [نموذج الأمان والسلامة](../reference/security-and-safety.md) بالكامل أو أبلغ عن الثغرات بسرّية عبر [`SECURITY.md`](../../SECURITY.md).
-
-<details>
-<summary><b>الحزم الـ 20 في مساحة العمل، إن أردت التفاصيل الرقمية</b></summary>
-
-<br>
-
-تشكّل عشرون حزمة Pure Rust تخضع لتوجيه `#![forbid(unsafe_code)]` (إصدار 2024، MSRV 1.93) مساحة عمل واحدة نظيفة وقابلة للتدقيق:
-
-| الحزمة | المسؤولية |
-|---|---|
-| `crates/rupdf` | واجهة موحّدة متعدّدة الصيغ تدعم `Send + Sync` (`Document`، `Page`، `RenderConfig`، `ConversionPreset`، الكتابة، المقارنة، التحقّق، إعادة التدفّق) مع 7 ميزات Cargo إضافية |
-| `crates/ruoffice` | واجهة Office خفيفة بلغة Pure Rust (`OfficeDocument`، `OfficePage`، القوالب، ميزة `pdf-export` الاختيارية) دون تبعيات JS أو OCR أو باركود |
-| `crates/core` | الهندسة (`Point`، `Rect`، `IntRect`، `Quad`، `Matrix`)، و`Path`، و`Limits`، و`CancelToken`، و`Diagnostics`، وكشف الصيغ `DocumentFormat` (+29)، والأرشيفات (`ZIP`/`TAR`/`RAR`/`7z`/`CFB`) |
-| `crates/codec` | مرشّحات التدفّق (Flate/Zopfli، Brotli، LZW، ASCII85/Hex، RunLength، CCITT G3/G4، JBIG2، التنبّؤات)، وأكثر من 15 مفكّك صور، وتشفير Pure Rust لـ AES/RC4/SHA/RSA/ECDSA/Ed25519/CMS |
-| `crates/color` | إدارة ملفات ICC v2/v4، وفضاءات الألوان Device/Calibrated/Lab/Indexed/Separation/DeviceN، والمعاينة اللونية، والطباعة الفوقية |
-| `crates/font` | تحليل OpenType/TrueType/CFF/Type 1، وتشكيل HarfRust، وخرائط Adobe CJK CMap، وتجزئة الخطوط، والمحارف الملوّنة (`COLR`/`SVG`/`CBDT`)، و`FontLibrary` |
-| `crates/js` | بيئة تشغيل JavaScript معزولة ومقنّنة (`boa_engine`) بميزانيات للخطوات والذاكرة والتداخل |
-| `crates/display` | بروتوكول `Device` مستقلّ عن الصيغة، وتسجيل وإعادة تشغيل `DisplayList`، و`PagedDocument`، و`Layout`، و`OutlineItem`، و`Link`، و`MetadataKey` |
-| `crates/pdf` | محلّل PDF 1.0–2.0 مستقلّ، وإصلاح XRef، و`Edit`/`History` ثابت، ومفسّر، وAcroForms، وتنقيح، وتوقيع PAdES، ومعايير PDF/A وPDF/UA وPDF/X، و`PdfWriter` |
-| `crates/reflow` | تقسيم صفحات HTML5/CSS/Taffy عبر `Story` و`Book`، والكتب الإلكترونية (EPUB/MOBI/FB2/CHM/RTF/MD/TXT)، وحزم Office، والصيغ الثابتة (XPS/SVG/EPS/DjVu/OFD/CBZ/Image)، والقوالب، وXFA |
-| `crates/render` | مصيّر برمجي بتغطية مساحة دقيقة، و`Pixmap`، وتدفّق شريطي، وتخزين مؤقت كثيف للمحارف والمخططات، وتقسيم التجانب |
-| `crates/stext` | استخراج النص المهيكل (`TextPage`)، وإعادة بناء ترتيب القراءة، وجداول بـ 5 استراتيجيات، وبحث دقيق/منتظم/ضبابي، وفهرس ثلاثي الأحرف `SearchIndex`، وMathML |
-| `crates/output` | 34 كاتب صيغ غير PDF (صور نقطية، TIFF متعدّد الصفحات، PWG/URF/PCL/PCLm/PS/EPS، SVG، HTML/XHTML، Markdown، CSV، JSON/XML، DOCX/ODT/XLSX/ODS/PPTX/EPUB) + RAG/hOCR/ALTO/TSV |
-| `crates/barcode` | مرمّز ومفكّك Pure Rust لجميع رموز الباركود الـ 21 أحادية وثنائية الأبعاد مع تصحيح ميل Radon وإزالة ضوضاء وسطية |
-| `crates/ocr` | OCR انتقائي بلغة Pure Rust (`ocrs`/`rten` + Safetensors)، وتصحيح الميل والتحويل الثنائي، ومخرجات `ocr.*`، وذكاء المستندات للتخطيط والرسوم البيانية وKV |
-| `crates/cli` | أداة سطر الأوامر متعدّدة الاستدعاء `rupdf` بـ 43 أمراً فرعياً (تشمل `rupdf raster` ومضيف JS `rupdf run`) بالإضافة إلى الثنائي المستقلّ `rupdf-raster` |
-| `crates/viewer` | عارض سطح مكتب GPU عبر المنصّات (`wgpu` + `winit` + `AccessKit`) بألسنة، ووضع داكن، وSyncTeX، وتدفّق HTTPS، وحوار طباعة |
-| `crates/mcp` | خادم Model Context Protocol (MCP) عبر JSON-RPC 2.0 stdio يقدّم 11 أداة محصورة داخل `AllowedRoot` |
-| `crates/parity` | منصة تكافؤ تفاضلي، ومشغّل مجموعة 1,017 ملف PDF واقعي، و`verapdf-accuracy`، و`qpdf --check-linearization`، وfuzz-smoke، وsoak، واختبارات أداء CI |
-| `crates/xtask` | التحقّق من مساحة العمل، وجلب مجموعات الاختبار الخارجية، ومهام الأتمتة |
-
-</details>
+| **12 كتاباً طويلاً** (1,200 صفحة، العمل فقط) | **`19.8 s`** | `23.4 s` | `23.2 s` | أسرع إجمالي (`beta.1` كانت `22.4 s`، وhayro `34.4 s`). شبه تعادل لكل كتاب مع MuPDF (نسبة `0.98`) |
+| **40 ملفّاً متنوّعاً، العمل فقط** (&le;8 صفحات، قيد التشغيل) | `9.65 s` | `10.17 s` | **`9.08 s`** | أسرع بنسبة `12%` من `beta.1` (`10.94 s`). تعادل إحصائي بين المراكز الثلاثة الأولى |
+| **40 ملفّاً متنوّعاً، إقلاع واحد/ملف** (نصوص CLI) | **`9.90 s`** | `10.36 s` | `11.49 s` | نسبة `0.77` لكل ملف مقابل PDFium، و`1.05` مقابل MuPDF |
+| **متعدّد الخيوط** (300 صفحة، 8 خيوط، CLI فقط) | **`2.69 s`** | `8.51 s` | أحادي الخيط | خيط واحد `7.29 s` مقابل MuPDF `10.2 s`. يمكن لمستدعي مكتبة C في MuPDF توزيع الصفحات بالتوازي مباشرةً |
+| **زمن الإقلاع** (صفحة فارغة / خط PDF قياسي) | `6 ms` / `9.5 ms` | `5 ms` / `12.5 ms` | **`2.7 ms`** / `82 ms` | يزيل `beta.3` توقّف فحص القرص البارد عند فقدان خطوط النظام الأخرى (`T-06`) |
+| **استدعاء نص الويب** (254 ملفّاً، الكلمات / مع الترتيب) | **`97.98%`** / `92.02%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | أعلى استدعاء كلمات بين 10 أدوات (المجموعة وجّهت إصلاحات `beta.2`). يحسّن `beta.3` ترتيب القراءة (`T-11`) |
+| **ملفات PDF التالفة** (5,200 ملف تالف جديد) | **`0` أعطال / `0` تعليق** (فُتح `4,521`) | `0` أعطال (`2` &gt;15 s) | `0` أعطال (`4` &gt;15 s) | Poppler سجّل `3` أعطال وhayro سجّل `1,001`. نسبة `36%` ممّا فتحه RuPDF وحده صُيّرت فارغة مع تحذيرات |
+| **الدقّة البصرية** (711 ملفّاً جديداً / 572 معروفاً) | `1.59%` / `0.42%` *(تراجع CMYK)* | `1.64%` / `0.41%` | `0.00%` / `0.21%` | جميع الـ 15 شذوذاً الجديدة في `beta.2` جاءت من درجات CMYK الفاتحة (`beta.1` كانت `0`). أُصلح في `beta.3` (`T-02`) |
+| **PDF/A وPDF/UA** (مجموعة `veraPDF` الكاملة) | `965/1,333` PDF/A (`72%`)، `79/240` PDF/UA | — | — | `8%` إنذارات كاذبة في PDF/A. يضيف `beta.3` فحصاً ذاتياً للمحوّل وفحص خطوط `/AP` وأهمّ القواعد (`T-04` و`T-05`) |
+| **التوقيعات والتنقيح** | **`21/21`** توقيعاً، `34/39` سرّاً قديماً | — | — | يطابق `pyHanko 0.38.2`. يغلق `beta.3` 3 تسرّبات صامتة جديدة في التنقيح (`T-03`) ويرفع حدّ المخطّطات المسطّحة إلى مليون (`T-01`) |
 
 ---
 
 <a id="cli-and-sdks"></a>
 
-## 💻 سطر الأوامر وحزم التطوير (CLI وSDKs)
+## 💻 أمثلة برمجية سريعة
 
-### سطر الأوامر (`rupdf` و`rupdf raster`)
+### Rust (`rupdf` و`ruoffice`، إصدار 2024، MSRV 1.93)
 
-```bash
-# فحص البيانات الوصفية وتصيير الصفحات 1-3 بدقة 150 DPI
-rupdf info report.pdf
-rupdf draw -r 150 -o page-%03d.png report.pdf 1-3
+لم تُنشر الحزم على crates.io بعد خلال المرحلة التجريبية، لذا اعتمد على وسم إصدار Git المثبّت:
 
-# التحويل باستخدام إعدادات جاهزة براية واحدة (archive | print | web | rag | editable) أو من/إلى EPS
-rupdf convert --preset archive -o archive.pdf report.docx
-rupdf convert -F eps -o chart.eps report.pdf 1
-
-# استخراج نصوص آمن للخوادم بترتيب التدفّق مع مهلة تعاونية وتحذيرات مشدّدة
-rupdf --timeout 15 --strict-warnings draw -F txt --order stream -o out.txt untrusted.pdf
-
-# تنقيح دائم لبيانات PII + تنظيف المرفقات المضمّنة (يعيد رمز الخروج 3 عند 0 مطابقات أو مرفقات غير مفحوصة)
-rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
-
-# تصيير طابعة شريطي بدقة 600 DPI عبر الاستدعاء المتعدّد `rupdf raster`
-rupdf raster -r 600 -M 16M -F pwg -o spool.pwg brochure.pdf 1-4
+```toml
+[dependencies]
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
+# Minimal PDF-only build:
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3", default-features = false, features = ["pdf"] }
+# Lean Office-only crate (no JS, OCR, or barcode deps):
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
 ```
-
-### لغة Rust (`rupdf` و`ruoffice`)
 
 ```rust
 use rupdf::{Document, RenderConfig, TextOptions};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let doc = Document::open("report.pdf")?;
-    let page = doc.page(0)?;
-    let pix = page.render(&RenderConfig::for_dpi(150.0))?;
-    let text = page.text(&TextOptions::semantic())?;
-    println!("{}x{} px, {} lines", pix.width(), pix.height(), text.lines().len());
-    Ok(())
-}
+let doc = Document::open("report.pdf")?;
+let page = doc.page(0)?;
+let pix = page.render(&RenderConfig::for_dpi(150.0))?;
+let text = page.text(&TextOptions::semantic())?;
+println!("{}x{} px, {} lines", pix.width(), pix.height(), text.lines().len());
 ```
 
-```rust
-use ruoffice::{OfficeDocument, OfficeOpenOptions, OfficeOptions, TrackedChanges};
+### Python (`pyrupdf`)
 
-let mut office = OfficeOptions::default();
-office.tracked_changes = TrackedChanges::ShowMarkup;
-let open_opts = OfficeOpenOptions::new().with_office(office);
-let doc = OfficeDocument::open_with("proposal.docx", &open_opts)?;
-std::fs::write("proposal.pdf", doc.to_pdf()?)?;
-```
-
-### لغة Python (`pyrupdf`)
-
-حزمة Python الرسمية لـ RuPDF هي **`pyrupdf`** (وليست `rupdf` التي تعود لمشروع آخر على PyPI). ثبّت حزمة wheel من إصدارات GitHub (أو `pip install pyrupdf` فور تفعيل النشر على PyPI):
+الاسم الرسمي للحزمة هو **`pyrupdf`** (وليس `rupdf` الذي يعود لمشروع آخر على PyPI). ثبّت ملف wheel الذي نزّلته عبر `pip install --find-links . pyrupdf --pre`:
 
 ```python
 import pyrupdf
@@ -261,7 +149,7 @@ with pyrupdf.open("report.pdf") as doc:
     print(page.get_text("markdown"))
 ```
 
-### TypeScript / WebAssembly
+### TypeScript / WebAssembly (`@rupdf/wasm`)
 
 ```ts
 import { ColorSpace, Document, Matrix, initRuPdf } from "@rupdf/wasm";
@@ -273,70 +161,26 @@ using pix = page.toPixmap(Matrix.scale(150 / 72), ColorSpace.DeviceRGB, true);
 const pngBytes = pix.asPNG();
 ```
 
-<details>
-<summary><b>مرجع سريع لجميع الروابط الـ 6 للغات البرمجة وعارض WebViewer</b></summary>
+### جميع روابط اللغات وأدلة الترحيل
 
-<br>
-
-| البيئة | المسار والحزمة | البناء / التثبيت السريع | الدليل |
-|---|---|---|---|
-| **Python 3.9+** | `bindings/python` (`pyrupdf`، `abi3-py39` محرِّر للـ GIL) | `pip install pyrupdf-*.whl` أو `cd bindings/python && maturin develop --release` | [مرجع Python](../reference/python.md) |
-| **WASM / TypeScript** | `bindings/wasm` (`@rupdf/wasm`، تجمّع Web Worker `RenderPool`) | `cd bindings/wasm && npm install && npm run build:wasm && npm run build:ts` | [مرجع WASM وTS](../reference/wasm-typescript.md) |
-| **عارض المتصفّح WebViewer** | `apps/webviewer/` (عارض ابتدائي دون أطر عمل) | `cd apps/webviewer && npm install && npm start` | [مرجع WASM وTS](../reference/wasm-typescript.md) |
-| **Apple iOS وmacOS** | `bindings/ios` (`RuPDF.xcframework`، SwiftPM + مثال SwiftUI) | أضف `rupdf-*-apple-xcframework` المفكوك كتبعية Swift Package | [مرجع Java وAndroid وiOS](../reference/java-android.md) |
-| **Android وJVM 17+** | `bindings/java` (`org.rupdf`، `org.rupdf.android` AAR بـ 4 معماريات) | ضع `rupdf-*-android.aar` في `app/libs/` أو شغّل `cd bindings/java && ./gradlew test` | [مرجع Java وAndroid وiOS](../reference/java-android.md) |
-| **.NET 8 (C#)** | `bindings/csharp` (`RuPDF.csproj`، جاهز لـ Native AOT) | `dotnet add package RuPDF --source ./local-nupkgs` | [مرجع C وC++ وC#](../reference/c-cpp-csharp.md) |
-| **C11 / C++20** | `bindings/cpp` (`rupdf.h`، غلاف ترويسة فقط `rupdf.hpp`) | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [مرجع C وC++ وC#](../reference/c-cpp-csharp.md) |
-
-</details>
+| البيئة البرمجية | البدء السريع | التوثيق |
+|---|---|---|
+| **Python 3.9+** (`pyrupdf`) | `pip install --find-links . pyrupdf --pre` | [مرجع Python](../reference/python.md) · [الانتقال من PyMuPDF](../migration/from-pymupdf.md) |
+| **WASM / TS وWebViewer** | `cd apps/webviewer && npm install && npm start` | [مرجع WASM وTS](../reference/wasm-typescript.md) |
+| **C11 وC++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [مرجع C وC++ وC#](../reference/c-cpp-csharp.md) |
+| **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [مرجع C وC++ وC#](../reference/c-cpp-csharp.md) |
+| **Java وAndroid وiOS** | `rupdf-java-0.1.0-beta.3.jar`, `rupdf-v0.1.0-beta.3-android.aar`, `RuPDF.xcframework` | [Java وAndroid وiOS](../reference/java-android.md) |
+| **الترحيل من أدوات أخرى** | جداول مقارنة جانبية لسطر الأوامر وواجهات API | [من MuPDF](../migration/from-mupdf.md) · [من PDFium وPoppler وqpdf](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---
 
-<a id="faq"></a>
+<a id="security-and-safety"></a>
 
-## ❓ الأسئلة الشائعة
+## 🔒 الأمان والسلامة
 
-<details>
-<summary><b>هل يرتبط RuPDF بأي مكتبات C أو C++؟</b></summary>
-<br>
-لا تُترجم ولا تُربط أي مكتبات C أو C++ في أي مكان ضمن المحرّك الأساسي أو أداة CLI أو خادم MCP أو بناء WebAssembly. عند كل دفع تشغّل منظومة CI أداة <code>cargo deny</code> بسياسة <code>deny.toml</code> التي تحظر <code>cmake</code> و<code>bindgen</code> و<code>cc</code> عبر أهداف سطح المكتب و<code>wasm32-unknown-unknown</code>، مع استثناء محصور وحيد لنظام نوافذ Wayland على سطح مكتب Linux في <code>rupdf-viewer</code>.
-</details>
-
-<details>
-<summary><b>هل يمكنني تقليص التبعيات باستخدام ميزات Cargo أو <code>ruoffice</code>؟</b></summary>
-<br>
-نعم. توفّر الحزمة العليا <code>rupdf</code> سبع رايات ميزات إضافية (<code>pdf</code> و<code>ebooks</code> و<code>office</code> و<code>ocr</code> و<code>barcode</code> و<code>js</code> و<code>sevenz</code>)، جميعها مفعّلة افتراضياً ومُحقّقة مع <code>--no-default-features</code> في CI. اعتمد مباشرة على الحزمة الخفيفة <code>ruoffice</code> (مع ميزة <code>pdf-export</code> الاختيارية) إذا كنت تحتاج فقط إلى مستندات Office والقوالب دون JS أو OCR أو باركود. وهي تغطّي DOCX وXLSX وPPTX وODT وODS وODP وHWPX وملفات DOC/XLS/PPT القديمة.
-</details>
-
-<details>
-<summary><b>كيف يُقارن RuPDF مع MuPDF وPDFium وPoppler؟</b></summary>
-<br>
-على 572 ملف PDF ويب من GovDocs1 وSafeDocs (1,031 صفحة)، حقّق RuPDF معدّل شذوذ بصري مستقل قدره <code>0.21%</code> وتوافقاً بنسبة <code>98.9%</code> مع MuPDF. ويعادل ذلك PDFium وhayro، متفوّقاً على MuPDF 1.28.7 (<code>0.41%</code>) وPoppler (<code>1.54%</code>). وعلى 12 &times; 100 صفحة كتاب (وقت العمل فقط)، تعادل RuPDF مع MuPDF وPDFium (<code>27.7 s</code> مقابل <code>27.8 s</code> و<code>28.1 s</code>). وعلى 40 ملفاً متنوّعاً، تقدّم MuPDF وPDFium بفارق طفيف في وقت العمل فقط (<code>11.0 s</code> و<code>10.7 s</code> مقابل <code>11.7 s</code> لـ RuPDF)، بينما تقدّم RuPDF على PDFium في قياس كل ملف (<code>12.0 s</code> مقابل <code>13.4 s</code>). وعلى 8 خيوط عمل RuPDF أسرع بنحو ~2.5&times; من MuPDF CLI (<code>3.7 s</code> مقابل <code>9.0 s</code>، CLI فقط) وسجّل <code>0</code> أعطال عبر 5,000 ملف PDF تالف. راجع <a href="../benchmarks/index.md">الاختبارات المرجعية والتحقّق</a> للبيانات الكاملة والتحفّظات.
-</details>
-
-<details>
-<summary><b>هل يكفي مدقّق PDF/A في RuPDF وحده للاعتماد الأرشيفي المُلزِم قانوناً؟</b></summary>
-<br>
-ليس وحده حالياً. يتحقّق RuPDF من البنية النحوية وقواعد PDF/A (<code>1b</code> و<code>1a</code> و<code>2b</code> و<code>2u</code> و<code>2a</code> و<code>3b</code> و<code>4</code> و<code>4e</code> و<code>4f</code>) وPDF/UA، بما في ذلك أنواع قيم خصائص XMP وأنواع حاويات RDF. وتتابع منظومة CI الدقة باستمرار أمام مجموعة <code>veraPDF</code> العامة الكاملة. وعند خلوّ الملف من الملاحظات يُبلغ بـ <i>"no issues detected by RuPDF's built-in checks"</i>. أما للامتثال الأرشيفي المُلزِم قانوناً، فشغّل أداة <a href="https://verapdf.org/"><code>veraPDF</code></a> الخارجية إلى جانب RuPDF.
-</details>
-
-<details>
-<summary><b>كيف يحمي RuPDF الخوادم من ملفات PDF العدائية والتنقيح غير المكتمل؟</b></summary>
-<br>
-تمنع جميع الحزم الـ 20 في مساحة العمل استخدام الشيفرة غير الآمنة (<code>unsafe</code>) وتفرض قيود <code>Limits</code> وميزانيات الإلغاء التعاوني <code>CancelToken</code>. وتحدّ هذه القيود أبعاد الصور ونِسَب فكّ الضغط قبل تخصيص الذاكرة، وكائنات Form XObject وأحداث العرض والمحارف لكل صفحة أثناء التفسير، إلى جانب رايات CLI <code>--timeout &lt;secs&gt;</code> و<code>--strict-warnings</code>. على 16 ملف DoS عدائياً، بلغت ذروة ذاكرة التصيير في RuPDF <code>532 MB</code> مقابل <code>5.1 GB</code> في PDFium. وفي مسارات الخصوصية، نظّف <code>rupdf redact</code> عدد <code>36/39</code> موضع إخفاء في الوضع الافتراضي، ويزيل مرفقات <code>/AF</code> و<code>/EF</code> مع <code>--scrub-attachments</code>، ويجري فحص إعادة فتح إلزامياً بعد الحفظ. وإذا بقي أي مصطلح منقّح أو لم توجد مطابقات أو بقيت مرفقات غير مفحوصة، يعيد رمز الخروج <code>3</code>.
-</details>
-
-<details>
-<summary><b>ما المنصّات وروابط اللغات التي تتوفّر لها ثنائيات مبنية مسبقاً؟</b></summary>
-<br>
-ينشر كل إصدار على GitHub أرشيفات ومثبّتات جاهزة لأداة CLI وخادم MCP والعارض لأنظمة Windows (<code>x64</code>، <code>x86</code>، <code>arm64</code>) وmacOS (<code>arm64</code>، <code>x86_64</code>، <code>Universal2</code>) وLinux (<code>glibc 2.35+</code> لـ <code>x86_64</code>/<code>aarch64</code>/<code>i686</code>/<code>armv7</code> إضافةً إلى <code>musl</code> ثابت). وتضمّ الإصدارات أيضاً حزم SDK مشتركة وثابتة لـ C/C++، وحزم Python <code>pyrupdf</code> <code>cp39-abi3</code> wheels، وحزمة Android AAR بـ 4 معماريات، وحزمة Swift <code>RuPDF.xcframework</code> لأنظمة Apple iOS وmacOS. وتكتمل المنظومة بحزمة .NET 8 NuGet متعدّدة المعرّفات، وJava JAR يستخرج ثنائيات JNI المضمّنة تلقائياً، وحزمة <code>@rupdf/wasm</code> للويب وأدوات التجميع وNode.
-</details>
-
-<details>
-<summary><b>ما هي رخصة RuPDF؟</b></summary>
-<br>
-يُرخَّص RuPDF بموجب <b>رخصة GNU Affero العمومية الإصدار 3.0 أو ما يليها (<code>AGPL-3.0-or-later</code>)</b>، بما يتوافق مع خطوط URW Base 35 المضمّنة (التي تحمل استثناء التضمين القياسي لملفات PostScript/PDF). تخضع جميع تبعيات Rust الخارجية للتحقّق مقابل قائمة سماح SPDX صريحة في <code>deny.toml</code> وهي موثّقة في <a href="../../THIRD_PARTY_NOTICES.md"><code>THIRD_PARTY_NOTICES.md</code></a>.
-</details>
+- **محرّك Rust آمن بنسبة 100%.** تفرض جميع حزم مساحة العمل العشرون توجيه `#![forbid(unsafe_code)]`، ويمنع `cargo deny` استخدام `cc` و`cmake` و`bindgen` في المحرّك الأساسي وCLI وMCP وأهداف WebAssembly.
+- **موارد محدودة وتحذيرات صارمة.** تحمي حدود `Limits`، وحدود Form XObject المسطّحة (`1,000,000`) والمتداخلة (`4,096`)، وخيارات `--timeout <secs>` و`--max-form-expansions` و`--strict-warnings` الخوادم من المدخلات العدائية.
+- **تنقيح مُحقَّق وإبلاغ خاص.** يزيل `rupdf redact` تدفّقات المحتوى والبكسلات ووجهات الروابط وقيم النماذج المتدفّقة وأسماء OCG وتسميات الصفحات وتعليقات JPEG مع خيار `--scrub-attachments`، ثم يعيد فتح الملف المحفوظ وفحصه قبل الخروج بالرمز `0`. أبلغ عن الثغرات بشكل خاص عبر [`SECURITY.md`](../../SECURITY.md) واطّلع على [نموذج الأمان والسلامة](../reference/security-and-safety.md).
 
 ---
 
@@ -344,96 +188,29 @@ const pngBytes = pix.asPNG();
 
 ## ⚙️ البناء من المصدر
 
-يتطلّب Rust `1.93+` (القناة المستقرّة `stable` في [`rust-toolchain.toml`](../../rust-toolchain.toml)، إصدار 2024). لا يلزم أي مترجم C أو C++ لمكتبات Rust أو CLI أو خادم MCP أو بناء WebAssembly. على سطح مكتب Linux عند ترجمة `rupdf-viewer`، ثبّت ترويسات نوافذ النظام (`pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev`).
+يتطلّب Rust `1.93+` (قناة `stable` في [`rust-toolchain.toml`](../../rust-toolchain.toml)، إصدار 2024) دون أيّ مترجمات C أو C++ للمكتبات الأساسية أو CLI أو MCP أو WebAssembly. وعند بناء `rupdf-viewer` على سطح مكتب Linux، ثبّت ترويسات نوافذ النظام (`pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev`).
 
 ```bash
-# تثبيت أداة CLI متعدّدة الاستدعاء، أو عارض سطح المكتب GPU، أو خادم MCP المعزول
-cargo install --path crates/cli
-cargo install --path crates/viewer
-cargo install --path crates/mcp
+cargo install --path crates/cli     # multicall rupdf CLI + rupdf-raster
+cargo install --path crates/viewer  # GPU desktop viewer
+cargo install --path crates/mcp     # sandboxed MCP server
 ```
 
 ```bash
-# التحقّق الكامل من مساحة العمل: التنسيق، clippy (-D warnings)، الاختبارات، فحوصات التراخيص والسياسات، والتوثيق
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check
-cargo doc --workspace --no-deps
 ```
-
-<details>
-<summary><b>هيكل المشروع</b></summary>
-
-<br>
-
-```text
-RuPDF/
-├── .cargo/                     # إعدادات واختصارات Cargo
-├── .github/
-│   └── workflows/              # مسارات CI وتوثيق GitHub Pages ومجموعة 1,017 ملف PDF وfuzz وخطّ الإصدار
-├── apps/
-│   └── webviewer/              # عارض متصفّح تفاعلي دون أطر عمل (@rupdf/wasm + RenderPool)
-├── assets/                     # شعار Folded-Forge R المتّجهي وبطاقة الهوية البصرية
-├── bindings/
-│   ├── cpp/                    # واجهة C11 الثنائية (`rupdf_c`) + غلاف C++20 RAII بترويسة فقط (`rupdf.hpp`)
-│   ├── csharp/                 # ربط .NET 8 C# جاهز لـ NativeAOT (`RuPDF.csproj`)
-│   ├── ios/                    # حزمة SwiftPM (`Package.swift`) وغلاف Swift ومثال SwiftUI
-│   ├── java/                   # ربط JNI لـ JVM 17+ وحزمة Android AAR بـ 4 معماريات ومثال Jetpack Compose
-│   ├── python/                 # حزمة PyO3 wheel بلغة Pure Rust متوافقة مع `abi3-py39` (`pyrupdf`)
-│   └── wasm/                   # حزمة WebAssembly + TypeScript SDK (`@rupdf/wasm`) و`RenderPool` لـ Web Worker
-├── crates/                     # 20 حزمة Pure Rust في مساحة العمل خاضعة لـ `#![forbid(unsafe_code)]`
-│   ├── barcode/                # 21 مرمّز باركود أحادي وثنائي الأبعاد بلغة Pure Rust + تصحيح الميل والضوضاء
-│   ├── cli/                    # أداة CLI متعدّدة الاستدعاء `rupdf` بـ 43 أمراً فرعياً + `rupdf-raster`
-│   ├── codec/                  # مرشّحات التدفّق، +15 مرمّز صور، وتشفير Pure Rust
-│   ├── color/                  # إدارة ألوان ICC v2/v4، وفصل ألوان CMYK والألوان الخاصة، والطباعة الفوقية
-│   ├── core/                   # الهندسة، والحدود، والإلغاء، والأرشيفات، وكشف +29 صيغة
-│   ├── display/                # `Device` و`DisplayList` و`PagedDocument` المستقلة عن الصيغة
-│   ├── font/                   # OpenType/CFF/Type 1، وتشكيل HarfRust، وخرائط Adobe CMaps، وتجزئة الخطوط
-│   ├── js/                     # محرّك JavaScript معزول ومقنّن (`boa_engine`)
-│   ├── mcp/                    # خادم Model Context Protocol عبر JSON-RPC 2.0 معزول (11 أداة)
-│   ├── ocr/                    # OCR بلغة Pure Rust عبر `ocrs`/`rten` وSafetensors + ذكاء التخطيط/الرسوم/KV
-│   ├── output/                 # 34 كاتب صيغ غير PDF (صور نقطية، TIFF، طباعة، EPS، SVG، Office، RAG)
-│   ├── parity/                 # التكافؤ التفاضلي، ومجموعة PDF الواقعية، وبوابات veraPDF والتخطيط الخطّي
-│   ├── pdf/                    # محرّك PDF 1.0-2.0 مستقلّ، وتحرير، وتنقيح، وتوقيع، ومعايير PDF/A/UA/X
-│   ├── reflow/                 # `Story` لـ HTML5/CSS/Taffy، والكتب الإلكترونية، وOffice، وXPS/SVG/EPS/DjVu/OFD، وXFA
-│   ├── render/                 # مصيّر برمجي بتغطية مساحة دقيقة، و`Pixmap`، وشرائط وتجانب
-│   ├── ruoffice/               # واجهة Office خفيفة بلغة Pure Rust (`OfficeDocument`، القوالب، تصدير PDF)
-│   ├── rupdf/                  # واجهة مظلّة موحّدة `Send + Sync` مع 7 ميزات Cargo معيارية
-│   ├── stext/                  # النص المهيكل، وترتيب القراءة، وجداول بـ 5 استراتيجيات، وبحث ثلاثي/ضبابي
-│   ├── viewer/                 # عارض سطح مكتب عبر المنصّات (`wgpu` + `winit` + `AccessKit`)
-│   └── xtask/                  # التحقّق من مساحة العمل وأتمتة مجموعات الاختبار الخارجية
-├── docs/
-│   ├── images/                 # لافتات SVG متكيّفة للوضع الداكن والفاتح بشعار Folded-Forge
-│   └── ...                     # بوابة توثيق بـ 25 صفحة على GitHub Pages / Material for MkDocs وملفات README المترجمة
-├── fuzz/                       # 13 هدف اختبار تعتيم libFuzzer معزولاً
-├── packaging/                  # مثبّتات WiX MSI لـ Windows، وInfo.plist لـ macOS، وRPM/AppImage/Flatpak لـ Linux، وHomebrew وWinget وScoop
-├── parity/                     # بيان ومرفقات مجموعة التكافؤ الخارجية المثبّتة ببصمة SHA-256
-├── tools/                      # أدوات مساعدة للمقارنة التفاضلية
-├── .readthedocs.yaml           # إعدادات مرآة اختيارية لـ Read the Docs v2
-├── Cargo.toml                  # بيان مساحة العمل ذات الـ 20 حزمة وقواعد forbid(unsafe_code)
-├── CONTRIBUTING.md             # قواعد التنفيذ المستقلّ وقائمة التحقّق لطلبات الدمج
-├── LICENSE                     # رخصة GNU Affero العمومية الإصدار 3.0 أو ما يليها
-├── SECURITY.md                 # سياسة الإبلاغ عن الثغرات الأمنية والإصدارات المدعومة
-├── THIRD_PARTY_NOTICES.md      # نسب كامل للتبعيات والخطوط وخرائط CMap وقوائم المحارف
-├── deny.toml                   # سياسة صفر بناء C/C++ وقائمة سماح تراخيص SPDX
-├── mkdocs.yml                  # إعدادات Material for MkDocs (https://abelokoj.github.io/RuPDF/)
-└── rust-toolchain.toml         # سلسلة أدوات Rust المستقرّة المثبّتة مع مكوّنات rustfmt وclippy
-```
-
-</details>
 
 ---
 
 <a id="credits"></a>
 
-## 📜 الشكر والترخيص
+## 📜 التوثيق والشكر والترخيص
 
-RuPDF تنفيذ مستقلّ. يدرس المساهمون المواصفات المفتوحة والمحرّكات الراسخة دون نسخ أي شيفرة. تتوفّر قواعد المساهمة الكاملة في [`CONTRIBUTING.md`](../../CONTRIBUTING.md)، والإبلاغ الأمني في [`SECURITY.md`](../../SECURITY.md)، ونسب حزم الأطراف الثالثة والخطوط وخرائط CMap وقوائم المحارف في [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md). كما تُستضاف بوابة التوثيق الكاملة للمستخدمين وواجهات API على **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)** (المصدر في [`docs/index.md`](../index.md)).
+- **التوثيق:** **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)** (ونسخة Read the Docs المطابقة على **[https://rupdf.readthedocs.io/en/latest/](https://rupdf.readthedocs.io/en/latest/)**، المصدر في [`docs/index.md`](../index.md)).
+- **حوكمة المشروع:** [`CHANGELOG.md`](../../CHANGELOG.md)، و[`CONTRIBUTING.md`](../../CONTRIBUTING.md)، و[`SECURITY.md`](../../SECURITY.md)، و[`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md).
+- **أهمّ الاعتماديات مفتوحة المصدر:** [HarfRust](https://github.com/harfbuzz/harfrust)، و[read-fonts وskrifa](https://github.com/googlefonts/fontations)، و[fontique](https://github.com/linebender/parley)، و[html5ever](https://github.com/servo/html5ever)، و[Taffy](https://github.com/DioxusLabs/taffy)، و[comrak](https://github.com/kivikakk/comrak)، و[ocrs وrten](https://github.com/robertknight/ocrs)، و[wgpu](https://github.com/gfx-rs/wgpu)، و[winit](https://github.com/rust-windowing/winit)، و[AccessKit](https://github.com/AccessKit/accesskit)، وخطوط URW Base 35 (`AGPL-3.0-or-later` مع استثناء الخطوط)، وموارد Adobe CMap وقائمة المحارف (3-Clause BSD).
 
-- **[HarfRust](https://github.com/harfbuzz/harfrust)** و**[read-fonts وskrifa](https://github.com/googlefonts/fontations)** و**[fontique](https://github.com/linebender/parley)** لتشكيل خطوط OpenType وفكّ ترميز المخططات واكتشاف خطوط النظام بلغة Pure Rust.
-- **[html5ever](https://github.com/servo/html5ever)** و**[Taffy](https://github.com/DioxusLabs/taffy)** و**[comrak](https://github.com/kivikakk/comrak)** لتخطيط HTML5 وCSS Flexbox/Grid وCommonMark.
-- **[ocrs وrten](https://github.com/robertknight/ocrs)** للتعرّف الضوئي العصبي المحلي بلغة Pure Rust، و**[wgpu](https://github.com/gfx-rs/wgpu)** / **[winit](https://github.com/rust-windowing/winit)** / **[AccessKit](https://github.com/AccessKit/accesskit)** للعرض الأصلي ببطاقة الرسوميات وإتاحة الوصول لقارئات الشاشة.
-- **خطوط URW Base 35** (برخصة `AGPL-3.0-or-later` مع استثناء الخطوط) و**موارد Adobe CMap وقائمة المحارف** (برخصة 3-Clause BSD).
-
-مرخّص بموجب **رخصة GNU Affero العمومية الإصدار 3.0 أو ما يليها (`AGPL-3.0-or-later`)**. راجع [`LICENSE`](../../LICENSE) للاطلاع على النص الكامل.
+مرخّص بموجب **رخصة جنو العمومية الأفّيرية الإصدار 3.0 أو أحدث (`AGPL-3.0-or-later`)**. راجع [`LICENSE`](../../LICENSE) للاطلاع على النصّ الكامل.

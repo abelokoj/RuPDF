@@ -1,6 +1,6 @@
 # Rust API & Workspace Architecture
 
-The top-level **`rupdf`** umbrella crate unifies RuPDF's **20 workspace crates** behind one ergonomic, `Send + Sync` facade with **modular Cargo feature flags** (`pdf`, `ebooks`, `office`, `ocr`, `barcode`, `js`, `sevenz`). It automatically pre-wires cross-crate hooks and re-exports every enabled subsystem (`rupdf::core`, `rupdf::codec`, `rupdf::color`, `rupdf::font`, `rupdf::display`, `rupdf::render`, `rupdf::stext`, `rupdf::output`, `rupdf::barcode`, `rupdf::ocr`, `rupdf::pdf`, `rupdf::reflow`, `rupdf::js`).
+The top-level **`rupdf`** umbrella crate unifies RuPDF's **20 workspace crates** behind one ergonomic, `Send + Sync` facade with **modular Cargo feature flags** (`pdf`, `ebooks`, `office`, `ocr`, `barcode`, `js`, `sevenz`). It pre-wires cross-crate hooks and re-exports core modules (`core`, `codec`, `color`, `font`, `display`, `render`, `stext`, `output`, `barcode`, `ocr`, `pdf`, `reflow`, and `js`).
 
 For applications that only need Office document reading, rendering, extraction, and templating without PDF JavaScript, OCR, or barcode crates, the sibling **`ruoffice`** crate (`crates/ruoffice`) provides a dedicated lean facade.
 
@@ -81,7 +81,7 @@ All seven additive feature flags are enabled in `rupdf`'s `default` feature set 
 
 ## Lean Office Facade (`ruoffice`)
 
-`crates/ruoffice` is a `#![forbid(unsafe_code)]`, `Send + Sync` sibling crate tailored for pure-Rust Office document workloads (DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX, and legacy `.doc`, `.xls`, `.ppt`) without pulling in `rupdf-js`, `rupdf-ocr`, or `rupdf-barcode`.
+`crates/ruoffice` is a `#![forbid(unsafe_code)]`, `Send + Sync` sibling crate tailored for pure-Rust Office workloads without `rupdf-js`, `rupdf-ocr`, or `rupdf-barcode`. It covers DOCX, XLSX, PPTX, ODT, ODS, ODP, HWPX, and legacy `.doc`, `.xls`, and `.ppt` files.
 
 Key exports in `ruoffice`:
 
@@ -184,7 +184,7 @@ Configures opening documents from disk (`Document::open_with`) or memory (`Docum
 | `page.search(needles, &SearchOptions)` | Search single page for text/exact/regex needles. |
 | `page.links()`, `page.annotations()`, `page.presentation()`, `page.transition()` | Extract links, PDF annotations, and slide transitions. |
 
-`RenderConfig` provides fluent builders (`for_dpi(dpi)`, `for_scale(scale)`, `with_dpi`, `with_rotation`, `with_transform`, `with_area`, `with_color_space`, `with_alpha`, `with_background`, `with_depth`, `with_anti_aliasing`, `with_parts`, `with_usage`, `with_cancel`). Direct fields cover `proof_space`, `separations`, `overprint`, `min_line_width`, `flatness`, `image_filter`, `dithering`, `splitting`, `limits`, `progress`, and `svg_glyphs`.
+`RenderConfig` provides fluent builders for scale and geometry (`for_dpi`, `for_scale`, `with_dpi`, `with_rotation`, `with_transform`, `with_area`). Color and rendering builders cover `with_color_space`, `with_alpha`, `with_background`, `with_depth`, `with_anti_aliasing`, `with_parts`, `with_usage`, and `with_cancel`. Direct fields cover `proof_space`, `separations`, `overprint`, `min_line_width`, `flatness`, `image_filter`, `dithering`, `splitting`, `limits`, `progress`, and `svg_glyphs`.
 
 ### Unified Writers & Converters
 
@@ -195,7 +195,7 @@ Configures opening documents from disk (`Document::open_with`) or memory (`Docum
 
 ### Comparison, Validation, Reflow & One-Call Editing
 
-- **`BUILD_VERSION`, `RELEASE_DATE`, &amp; `version_banner(bin_name)`.** Shared build version (`0.1.0-beta.2`) and UTC release date (`YYYY-MM-DD`) re-exported from `rupdf-core` across `rupdf`, `ruoffice`, binaries, and language bindings.
+- **`BUILD_VERSION`, `RELEASE_DATE`, &amp; `version_banner(bin_name)`.** Shared build version (`0.1.0-beta.3`) and UTC release date (`YYYY-MM-DD`) re-exported from `rupdf-core` across `rupdf`, `ruoffice`, binaries, and language bindings.
 - **`compare_documents(&left, &right, &CompareOptions) -> Result<ComparisonReport, Error>`.** Parallel per-page text LCS diff and shift-tolerant connected-component visual diff (`CompareMode::TextOnly`, `VisualOnly`, `TextAndVisual`), with optional highlighted `diff_pixmap`.
 - **`validate_pdf(&doc, Conformance)` &amp; `validate_pdf_detailed(&doc, Conformance) -> Result<ValidationReport, Error>`.** Combines structural `syntax::check` with `PDF/A` (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and `PDF/UA` (`1`, `2`) conformance checks.
 - **`reflow_document(&doc, &Layout, &OpenOptions)` &amp; `reflow_document_with(..., &ReflowOptions)`.** Converts fixed-layout documents into reflowable HTML `Book`s (`ReflowMode::PerPage` or `Continuous`).

@@ -158,6 +158,34 @@ jobs:
           ./target/release/example_c target/release/sample.pdf target/release/sample.png RuPDF
           test -s target/release/sample.png
           ./target/release/example_cpp target/release/sample.pdf
+      - name: Verify C++20 doc.page(0) documentation example (T-10, D-01)
+        working-directory: bindings/cpp
+        run: |
+          set -euo pipefail
+          cat << 'EOF' > target/release/docs_quickstart.cpp
+          #include "rupdf.hpp"
+          #include <cassert>
+          #include <iostream>
+
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              rupdf::Context ctx;
+              auto doc = rupdf::Document::open(argv[1], &ctx);
+              assert(doc.page_count() == 1);
+              auto page = doc.page(0);
+              auto pix = page.render(150.0f);
+              assert(pix.width() > 0 && pix.height() > 0);
+              auto txt = page.text().to_string("text");
+              assert(txt.find("Hello RuPDF C ABI") != std::string::npos);
+              std::cout << "C++20 docs quickstart OK: " << pix.width() << "x" << pix.height() << "\n";
+              return 0;
+          }
+          EOF
+          c++ -std=c++20 -Wall -Wextra -Werror -Iinclude target/release/docs_quickstart.cpp \
+            -Ltarget/release -lrupdf_c -Wl,-rpath,'$ORIGIN' -lm -lpthread -ldl \
+            -o target/release/docs_quickstart
+          ./target/release/docs_quickstart target/release/sample.pdf
+          rm -f target/release/docs_quickstart.cpp target/release/docs_quickstart
       - name: Test C# bindings
         env:
           LD_LIBRARY_PATH: ${{ github.workspace }}/bindings/cpp/target/release
@@ -187,6 +215,54 @@ jobs:
           maturin develop
           pytest -v
           python -c "import pyrupdf; print('pyrupdf', pyrupdf.__version__, pyrupdf.__release_date__); assert len(pyrupdf.__version__) > 0"
+      - name: Verify Python documentation examples (T-10, D-12)
+        working-directory: bindings/python
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          python - << 'PYEOF'
+          from concurrent.futures import ThreadPoolExecutor
+          import os, tempfile, pyrupdf
+
+          with tempfile.TemporaryDirectory() as tmp:
+              src_pdf = os.path.join(tmp, "statement.pdf")
+              out_pdf = os.path.join(tmp, "statement-redacted.pdf")
+              story = pyrupdf.Story("<h1>Statement</h1><p>Account SECRET-998877 balance 420.00</p>")
+              with open(src_pdf, "wb") as f:
+                  f.write(story.write_pdf_bytes())
+
+              with pyrupdf.open(src_pdf) as doc:
+                  assert len(doc) >= 1
+                  def render_one(idx: int) -> tuple[int, bytes]:
+                      return idx, doc[idx].render(dpi=150.0).to_png()
+                  with ThreadPoolExecutor(max_workers=2) as pool:
+                      rendered = list(pool.map(render_one, range(len(doc))))
+                  assert len(rendered) == len(doc) and len(rendered[0][1]) > 8
+
+                  for page in doc:
+                      _ = page.get_textpage().tables()
+
+                  hits = doc[0].search_for("SECRET-998877")
+                  assert len(hits) >= 1
+                  pdf = doc.as_pdf()
+                  pdf.redact(0, hits[0].rect, overlay_text="[REDACTED]")
+                  pdf.save(
+                      out_pdf,
+                      garbage=4,
+                      compress=True,
+                      encrypt="aes-256",
+                      user_password="view",
+                      owner_password="admin",
+                  )
+                  report = pyrupdf.validate_pdf(doc, pdf_a="2b")
+                  assert isinstance(report.is_valid, bool)
+
+              with pyrupdf.open(out_pdf, password="view") as redacted:
+                  txt = redacted[0].get_text("text")
+                  assert "SECRET-998877" not in txt, f"Secret survived redaction: {txt!r}"
+                  assert "[REDACTED]" in txt, f"Overlay missing: {txt!r}"
+          print("Python documentation examples OK")
+          PYEOF
 
   binding-java:
     name: Bindings (Java)
@@ -225,21 +301,25 @@ jobs:
             --class-path target/java-classes \
             --select-class org.rupdf.RuPdfTest \
             --fail-if-no-tests
-      - name: Verify standalone Java JAR auto-extracts bundled native library (S-07)
+      - name: Verify standalone Java JAR auto-extracts, caches deterministically, and runs docs example (S-07, T-09, T-10)
         working-directory: bindings/java
         run: |
           set -euo pipefail
           rm -rf target/jar-stage /tmp/java-smoke
-          mkdir -p target/jar-stage/META-INF/native/linux-x86_64 /tmp/java-smoke
+          mkdir -p target/jar-stage/META-INF/native/linux-x86_64 /tmp/java-smoke/tmpdir
           cp -R target/java-classes/org target/jar-stage/
           cp target/debug/librupdf_java.so target/jar-stage/META-INF/native/linux-x86_64/librupdf_java.so
-          jar cf /tmp/java-smoke/rupdf-java.jar -C target/jar-stage .
+          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.3\n' > /tmp/java-smoke/MANIFEST.MF
+          jar cfm /tmp/java-smoke/rupdf-java.jar /tmp/java-smoke/MANIFEST.MF -C target/jar-stage .
           cat << 'EOF' > /tmp/java-smoke/SmokeExample.java
           import java.nio.charset.StandardCharsets;
           import java.util.List;
           import org.rupdf.BarcodeInfo;
+          import org.rupdf.ColorSpace;
           import org.rupdf.Context;
           import org.rupdf.Document;
+          import org.rupdf.Matrix;
+          import org.rupdf.PDFDocument;
           import org.rupdf.Page;
           import org.rupdf.Pixmap;
           import org.rupdf.StructuredText;
@@ -263,13 +343,25 @@ jobs:
                   ).getBytes(StandardCharsets.US_ASCII);
                   try (Document doc = Document.openDocument(pdf, "smoke.pdf");
                        Page page = doc.loadPage(0);
+                       Pixmap pix = page.toPixmap(Matrix.Scale(150f / 72f), ColorSpace.DeviceRGB, false);
                        StructuredText st = page.toStructuredText()) {
                       if (doc.countPages() != 1) {
                           throw new AssertionError("Expected 1 page");
                       }
+                      if (pix.asPNG().length < 8) {
+                          throw new AssertionError("Expected valid PNG bytes");
+                      }
                       String text = st.asText();
                       if (!text.contains("Hello Java JAR")) {
                           throw new AssertionError("Unexpected text: " + text);
+                      }
+                      List<Document.SearchHit> hits = doc.searchAll("Java", true, false, null);
+                      if (hits.isEmpty()) {
+                          throw new AssertionError("Expected search hit");
+                      }
+                      PDFDocument pdfDoc = doc.asPDF();
+                      if (pdfDoc == null || pdfDoc.validate("2b", null) == null) {
+                          throw new AssertionError("Expected PDF validation report");
                       }
                   }
                   BarcodeInfo encoded = BarcodeInfo.encode(BarcodeInfo.FORMAT_QR, "https://github.com/abelokoj/RuPDF");
@@ -284,7 +376,11 @@ jobs:
           }
           EOF
           javac -cp /tmp/java-smoke/rupdf-java.jar /tmp/java-smoke/SmokeExample.java
-          java -ea -cp /tmp/java-smoke/rupdf-java.jar:/tmp/java-smoke SmokeExample
+          java -ea -Djava.io.tmpdir=/tmp/java-smoke/tmpdir -cp /tmp/java-smoke/rupdf-java.jar:/tmp/java-smoke SmokeExample
+          java -ea -Djava.io.tmpdir=/tmp/java-smoke/tmpdir -cp /tmp/java-smoke/rupdf-java.jar:/tmp/java-smoke SmokeExample
+          CACHED_COUNT=$(find /tmp/java-smoke/tmpdir/rupdf-native -type f -name "librupdf_java.so" | wc -l)
+          echo "Cached native library files after 2 JVM runs: ${CACHED_COUNT}"
+          test "${CACHED_COUNT}" -eq 1
           rm -rf /tmp/java-smoke target/jar-stage
 
   binding-wasm:
@@ -389,6 +485,7 @@ jobs:
                   try {
                     assert.equal(pix.getWidth(), 200);
                     assert.equal(pix.getHeight(), 100);
+                    assert.ok(pix.asPNG().length > 8);
                   } finally {
                     pix.destroy();
                     cs.destroy();
@@ -719,16 +816,18 @@ jobs:
           target/release/rupdf-parity verapdf-accuracy \
             --dir /tmp/verapdf-full-corpus/staged \
             --out-dir target/parity/verapdf-full \
-            --min-recall 0.45 \
-            --max-fp-rate 0.10 | tee target/parity/verapdf-full/summary.txt
+            --min-tp 1000 \
+            --max-fp 58 \
+            --min-recall 0.66 \
+            --max-fp-rate 0.061 | tee target/parity/verapdf-full/summary.txt
           {
-            echo "### Full veraPDF Corpus Validator Score (S-04)"
+            echo "### Full veraPDF Corpus Validator Score (S-04, T-10)"
             echo '```text'
             grep -E '^(profile|PDF/|TOTAL)' target/parity/verapdf-full/summary.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Run CI performance benchmarks (C-30)
-        run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 1.15
+      - name: Run CI performance benchmarks (C-30, T-10)
+        run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 1.15 --max-single-ratio 2.5
       - name: Validate PDF/A-2b output with veraPDF (WRT-05)
         run: |
           set -euo pipefail
@@ -795,7 +894,7 @@ jobs:
           target/release/rupdf pdfa --level pdfa-2b --title "RuPDF CI PDF/A-2b Sample" --lang en-US \
             -o target/parity/sample_pdfa2b.pdf target/parity/sample_src.pdf
           /tmp/verapdf/verapdf --flavour 2b --format text target/parity/sample_pdfa2b.pdf
-      - name: Verify digital signature interoperability with pdfsig (C-17)
+      - name: Verify digital signature interoperability with pdfsig and PDF/A-2b visible signing with veraPDF (C-17, T-04)
         run: |
           set -euo pipefail
           openssl req -x509 -newkey rsa:2048 -nodes \
@@ -809,6 +908,17 @@ jobs:
           SIG_OUT=$(pdfsig -nocert target/parity/sample_signed.pdf)
           echo "$SIG_OUT"
           echo "$SIG_OUT" | grep -Fq "Signature Validation: Signature is Valid."
+
+          # T-04: Signing a PDF/A-2b file with --visible must preserve PDF/A-2b conformance.
+          target/release/rupdf sign -s /tmp/ci-sign.p12 -P ci-test-pass \
+            --reason "CI PDF/A-2b Visible Signature" \
+            --visible "1:36,36,240,90" \
+            -o target/parity/sample_pdfa2b_signed.pdf target/parity/sample_pdfa2b.pdf
+          SIG_PDFA_OUT=$(pdfsig -nocert target/parity/sample_pdfa2b_signed.pdf)
+          echo "$SIG_PDFA_OUT"
+          echo "$SIG_PDFA_OUT" | grep -Fq "Signature Validation: Signature is Valid."
+          target/release/rupdf validate --pdfa 2b target/parity/sample_pdfa2b_signed.pdf
+          /tmp/verapdf/verapdf --flavour 2b --format text target/parity/sample_pdfa2b_signed.pdf
           rm -f /tmp/ci-sign.key /tmp/ci-sign.crt /tmp/ci-sign.p12
       - name: Publish differential parity summary
         if: always()

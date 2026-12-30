@@ -79,11 +79,20 @@ pub trait PagedDocument: Send + Sync {
     }
 }
 
-/// Default upper bound on Form `XObject` expansions while interpreting a single page.
+/// Default upper bound on total (including flat top-level) Form `XObject` invocations while
+/// interpreting a single page.
 ///
-/// Prevents exponential nested-Form bombs from exhausting CPU or memory before downstream devices
-/// run, while remaining generous for complex legitimate CAD and report pages.
-pub const DEFAULT_MAX_FORM_EXPANSIONS: usize = 4_096;
+/// Generous enough for scatter plots, maps, and CAD drawings with hundreds of thousands of
+/// repeated symbols, while still bounding pathological content streams alongside
+/// [`DEFAULT_MAX_NESTED_FORM_EXPANSIONS`], [`DEFAULT_MAX_EVENTS`], and [`DEFAULT_MAX_CHARS`].
+pub const DEFAULT_MAX_FORM_EXPANSIONS: usize = 1_000_000;
+
+/// Default upper bound on nested Form `XObject` expansions (a Form `XObject` invoked inside
+/// another active Form `XObject`) while interpreting a single page.
+///
+/// Stops exponential nested-Form bombs cleanly in milliseconds without blocking flat top-level
+/// repeated symbols.
+pub const DEFAULT_MAX_NESTED_FORM_EXPANSIONS: usize = 4_096;
 
 /// Default upper bound on display events produced while interpreting a single page.
 ///
@@ -105,10 +114,16 @@ pub struct PageOptions {
     pub parts: PageParts,
     /// Stops the work early.
     pub cancel: CancelToken,
-    /// Maximum number of Form `XObject` expansions allowed while interpreting one page.
+    /// Maximum total number of Form `XObject` invocations allowed while interpreting one page
+    /// (including flat top-level repeated symbols).
     ///
     /// `None` disables the cap. Defaults to `Some(`[`DEFAULT_MAX_FORM_EXPANSIONS`]`)`.
     pub max_form_expansions: Option<usize>,
+    /// Maximum number of nested Form `XObject` expansions (invoked inside another Form `XObject`)
+    /// allowed while interpreting one page.
+    ///
+    /// `None` disables the cap. Defaults to `Some(`[`DEFAULT_MAX_NESTED_FORM_EXPANSIONS`]`)`.
+    pub max_nested_form_expansions: Option<usize>,
     /// Maximum number of drawing events allowed while interpreting one page.
     ///
     /// `None` disables the cap. Defaults to `Some(`[`DEFAULT_MAX_EVENTS`]`)`.
@@ -130,6 +145,7 @@ impl Default for PageOptions {
             parts: PageParts::default(),
             cancel: CancelToken::new(),
             max_form_expansions: Some(DEFAULT_MAX_FORM_EXPANSIONS),
+            max_nested_form_expansions: Some(DEFAULT_MAX_NESTED_FORM_EXPANSIONS),
             max_events: Some(DEFAULT_MAX_EVENTS),
             max_chars: Some(DEFAULT_MAX_CHARS),
             skip_system_fonts: false,
@@ -391,6 +407,12 @@ mod tests {
         assert_eq!(opts.usage, Usage::View);
         assert_eq!(opts.parts, PageParts::All);
         assert_eq!(opts.max_form_expansions, Some(DEFAULT_MAX_FORM_EXPANSIONS));
+        assert_eq!(
+            opts.max_nested_form_expansions,
+            Some(DEFAULT_MAX_NESTED_FORM_EXPANSIONS)
+        );
+        assert_eq!(DEFAULT_MAX_FORM_EXPANSIONS, 1_000_000);
+        assert_eq!(DEFAULT_MAX_NESTED_FORM_EXPANSIONS, 4_096);
         assert_eq!(opts.max_events, Some(DEFAULT_MAX_EVENTS));
         assert_eq!(opts.max_chars, Some(DEFAULT_MAX_CHARS));
         assert!(!opts.skip_system_fonts);

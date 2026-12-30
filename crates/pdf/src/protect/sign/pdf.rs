@@ -493,6 +493,10 @@ pub fn sign_document_with_report(
             ap.set("N", form_ref);
             field_dict.set("AP", ap);
             field_dict.set("Rect", read::rect_object(pdf_rect));
+            // Ensure PDF/A-compliant annotation flags: Print (4) set; Invisible (1), Hidden (2),
+            // NoView (32), and ToggleNoView (256) cleared.
+            let cur_flags = base.get(&field_dict, "F").as_int().unwrap_or(0);
+            field_dict.set("F", (cur_flags | 4) & !(1 | 2 | 32 | 256));
         }
         edit.set(field_id, field_dict);
     } else {

@@ -1,6 +1,6 @@
 //! Reading, modifying, and writing XMP metadata packets (ISO 16684-1, ISO 19005, ISO 14289).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use rupdf_core::xml::{Document as XmlDocument, Node, escape_attribute, escape_text};
 
@@ -30,6 +30,14 @@ const NS_EXIF: &str = "http://ns.adobe.com/exif/1.0/";
 const NS_EXIF_AUX: &str = "http://ns.adobe.com/exif/1.0/aux/";
 const NS_CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
 const NS_XMP_IDQ: &str = "http://ns.adobe.com/xmp/Identifier/qual/1.0/";
+const NS_ST_EVT: &str = "http://ns.adobe.com/xap/1.0/sType/ResourceEvent#";
+const NS_ST_REF: &str = "http://ns.adobe.com/xap/1.0/sType/ResourceRef#";
+const NS_ST_DIM: &str = "http://ns.adobe.com/xap/1.0/sType/Dimensions#";
+const NS_ST_FNT: &str = "http://ns.adobe.com/xap/1.0/sType/Font#";
+const NS_XMP_G: &str = "http://ns.adobe.com/xap/1.0/g/";
+const NS_XMP_GIMG: &str = "http://ns.adobe.com/xap/1.0/g/img/";
+const NS_ST_JOB: &str = "http://ns.adobe.com/xap/1.0/sType/Job#";
+const NS_ST_VER: &str = "http://ns.adobe.com/xap/1.0/sType/Version#";
 const NS_XML: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// A parsed or constructed XMP metadata packet.
@@ -95,7 +103,9 @@ impl XmpPacket {
     ///
     /// Returns [`WritePdfError::InvalidInput`] if no valid RDF/XMP XML root can be read.
     pub fn parse(bytes: &[u8]) -> Result<Self, WritePdfError> {
-        let stripped = strip_xpacket_wrapper(bytes);
+        let (decoded, _) = decode_xmp_bytes(bytes)
+            .map_err(|_| WritePdfError::InvalidInput("invalid XMP encoding"))?;
+        let stripped = strip_xpacket_wrapper(decoded.as_bytes());
         let xml = XmlDocument::parse(stripped)
             .map_err(|_| WritePdfError::InvalidInput("malformed XMP XML"))?;
         let root = xml
@@ -547,15 +557,122 @@ fn is_valid_iso8601_xmp_date(text: &str) -> bool {
 
 /// One XMP metadata conformance finding produced by [`validate_xmp_for_pdfa`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct XmpValidationIssue {
-    pub(super) clause: &'static str,
-    pub(super) message: String,
+pub(crate) struct XmpValidationIssue {
+    pub(crate) clause: &'static str,
+    pub(crate) message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmpEncoding {
+    Utf8,
+    Utf16,
+    Utf32,
+}
+
+/// Decodes raw XMP stream bytes encoded as UTF-8, UTF-16BE/LE (with or without BOM), or
+/// UTF-32BE/LE (with or without BOM) into UTF-8 text plus its detected Unicode encoding family.
+fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<(String, XmpEncoding), &'static str> {
+    if let Some(rest) = raw_bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return decode_utf32(rest, true).map(|s| (s, XmpEncoding::Utf32));
+    }
+    if let Some(rest) = raw_bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return decode_utf32(rest, false).map(|s| (s, XmpEncoding::Utf32));
+    }
+    if raw_bytes.len() >= 4
+        && raw_bytes[0] == 0x00
+        && raw_bytes[1] == 0x00
+        && raw_bytes[2] == 0x00
+        && matches!(raw_bytes[3], b'<' | b' ' | b'\t' | b'\n' | b'\r')
+    {
+        return decode_utf32(raw_bytes, true).map(|s| (s, XmpEncoding::Utf32));
+    }
+    if raw_bytes.len() >= 4
+        && matches!(raw_bytes[0], b'<' | b' ' | b'\t' | b'\n' | b'\r')
+        && raw_bytes[1] == 0x00
+        && raw_bytes[2] == 0x00
+        && raw_bytes[3] == 0x00
+    {
+        return decode_utf32(raw_bytes, false).map(|s| (s, XmpEncoding::Utf32));
+    }
+    if let Some(rest) = raw_bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, true).map(|s| (s, XmpEncoding::Utf16));
+    }
+    if let Some(rest) = raw_bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, false).map(|s| (s, XmpEncoding::Utf16));
+    }
+    if raw_bytes.len() >= 4
+        && raw_bytes[0] == 0x00
+        && matches!(raw_bytes[1], b'<' | b' ' | b'\t' | b'\n' | b'\r')
+        && raw_bytes[2] == 0x00
+        && raw_bytes[3].is_ascii()
+    {
+        return decode_utf16(raw_bytes, true).map(|s| (s, XmpEncoding::Utf16));
+    }
+    if raw_bytes.len() >= 4
+        && matches!(raw_bytes[0], b'<' | b' ' | b'\t' | b'\n' | b'\r')
+        && raw_bytes[1] == 0x00
+        && raw_bytes[2].is_ascii()
+        && raw_bytes[3] == 0x00
+    {
+        return decode_utf16(raw_bytes, false).map(|s| (s, XmpEncoding::Utf16));
+    }
+    let slice = raw_bytes
+        .strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(raw_bytes);
+    std::str::from_utf8(slice)
+        .map(|s| (s.to_owned(), XmpEncoding::Utf8))
+        .map_err(|_| "XMP packet is not valid UTF-8 or UTF-16")
+}
+
+fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String, &'static str> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(if big_endian {
+            "XMP packet has truncated UTF-16BE encoding"
+        } else {
+            "XMP packet has truncated UTF-16LE encoding"
+        });
+    }
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(if big_endian {
+            u16::from_be_bytes
+        } else {
+            u16::from_le_bytes
+        })
+        .collect();
+    String::from_utf16(&units).map_err(|_| {
+        if big_endian {
+            "XMP packet contains invalid UTF-16BE code units"
+        } else {
+            "XMP packet contains invalid UTF-16LE code units"
+        }
+    })
+}
+
+fn decode_utf32(bytes: &[u8], big_endian: bool) -> Result<String, &'static str> {
+    if !bytes.len().is_multiple_of(4) {
+        return Err("XMP packet has truncated UTF-32 encoding");
+    }
+    let mut out = String::with_capacity(bytes.len() / 4);
+    for &chunk in bytes.as_chunks::<4>().0 {
+        let code = if big_endian {
+            u32::from_be_bytes(chunk)
+        } else {
+            u32::from_le_bytes(chunk)
+        };
+        let ch = char::from_u32(code).ok_or("XMP packet contains invalid UTF-32 scalar value")?;
+        out.push(ch);
+    }
+    Ok(out)
 }
 
 /// Validates a raw XMP packet stream against PDF/A schema, extension-declaration, packet-wrapper,
 /// and RDF value-type rules (ISO 19005-1 6.7, ISO 19005-2 6.6, ISO 19005-4 6.7).
 #[must_use]
-pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<XmpValidationIssue> {
+pub(crate) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<XmpValidationIssue> {
     let mut issues = Vec::new();
     let part = pdf_a.part();
     let clause_packet = match part {
@@ -569,75 +686,31 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
         _ => "ISO 19005-2, 6.6.2.3",
     };
 
-    // Decode UTF-8 or UTF-16 (with BOM) into UTF-8 text.
-    let decoded_utf8: String = if let Some(rest) = raw_bytes.strip_prefix(&[0xFE, 0xFF]) {
-        if !rest.len().is_multiple_of(2) {
+    // Decode UTF-8, UTF-16BE/LE (with or without BOM), or UTF-32BE/LE into UTF-8 text.
+    let (decoded_utf8, encoding) = match decode_xmp_bytes(raw_bytes) {
+        Ok(pair) => pair,
+        Err(msg) => {
             issues.push(XmpValidationIssue {
-                clause: clause_packet,
-                message: "XMP packet has truncated UTF-16BE encoding".to_owned(),
+                clause: if part == 1 {
+                    "ISO 19005-1, 6.7.9"
+                } else {
+                    clause_packet
+                },
+                message: msg.to_owned(),
             });
             return issues;
-        }
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_be_bytes)
-            .collect();
-        match String::from_utf16(&units) {
-            Ok(s) => s,
-            Err(_) => {
-                issues.push(XmpValidationIssue {
-                    clause: clause_packet,
-                    message: "XMP packet contains invalid UTF-16BE code units".to_owned(),
-                });
-                return issues;
-            }
-        }
-    } else if let Some(rest) = raw_bytes.strip_prefix(&[0xFF, 0xFE]) {
-        if !rest.len().is_multiple_of(2) {
-            issues.push(XmpValidationIssue {
-                clause: clause_packet,
-                message: "XMP packet has truncated UTF-16LE encoding".to_owned(),
-            });
-            return issues;
-        }
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        match String::from_utf16(&units) {
-            Ok(s) => s,
-            Err(_) => {
-                issues.push(XmpValidationIssue {
-                    clause: clause_packet,
-                    message: "XMP packet contains invalid UTF-16LE code units".to_owned(),
-                });
-                return issues;
-            }
-        }
-    } else {
-        let slice = raw_bytes
-            .strip_prefix(&[0xEF, 0xBB, 0xBF])
-            .unwrap_or(raw_bytes);
-        match std::str::from_utf8(slice) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
-                issues.push(XmpValidationIssue {
-                    clause: clause_packet,
-                    message: "XMP packet is not valid UTF-8 or UTF-16".to_owned(),
-                });
-                return issues;
-            }
         }
     };
+    if part == 1 && encoding == XmpEncoding::Utf32 {
+        issues.push(XmpValidationIssue {
+            clause: "ISO 19005-1, 6.7.9",
+            message: "PDF/A-1 XMP metadata must be encoded in UTF-8 or UTF-16, not UTF-32"
+                .to_owned(),
+        });
+    }
 
-    // Inspect <?xpacket ...?> header and trailer processing instructions.
-    validate_xpacket_instructions(&decoded_utf8, clause_packet, &mut issues);
+    // Inspect <?xpacket ...?> and optional <?xml ...?> processing instructions.
+    validate_xpacket_instructions(&decoded_utf8, part, clause_packet, &mut issues);
 
     let stripped = strip_xpacket_wrapper(decoded_utf8.as_bytes());
     let Ok(xml) = XmlDocument::parse(stripped) else {
@@ -691,7 +764,7 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
     // Pass 1: parse and validate pdfaExtension:schemas declarations across all descriptions,
     // and check top-level rdf:Description `rdf:about` / forbidden RDF attributes.
     let mut declared_extensions: HashMap<String, DeclaredExtensionSchema> = HashMap::new();
-    let mut all_custom_types: HashSet<String> = HashSet::new();
+    let mut all_custom_types: HashMap<String, DeclaredCustomType> = HashMap::new();
     let mut schema_nodes: Vec<Node<'_>> = Vec::new();
     let mut first_about: Option<String> = None;
     for &desc in &descriptions {
@@ -820,6 +893,7 @@ pub(super) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
 
 fn validate_xpacket_instructions(
     text: &str,
+    part: u8,
     clause: &'static str,
     issues: &mut Vec<XmpValidationIssue>,
 ) {
@@ -869,6 +943,29 @@ fn validate_xpacket_instructions(
         }
         search = &rest[end + 2..];
     }
+
+    // If an XML declaration `<?xml ... encoding="..."?>` is present, verify it names a permitted
+    // Unicode encoding (UTF-8/UTF-16 in PDF/A-1; UTF-8/UTF-16/UTF-32 in PDF/A-2/3/4).
+    if let Some(pos) = text.find("<?xml")
+        && let Some(end) = text[pos + 5..].find("?>")
+    {
+        let xml_decl = &text[pos + 5..pos + 5 + end];
+        if let Some(enc) = extract_pi_attr(xml_decl, "encoding") {
+            let upper = enc.trim().to_ascii_uppercase();
+            let allowed = matches!(upper.as_str(), "UTF-8" | "UTF-16" | "UTF-16BE" | "UTF-16LE")
+                || (part >= 2 && matches!(upper.as_str(), "UTF-32" | "UTF-32BE" | "UTF-32LE"));
+            if !allowed {
+                issues.push(XmpValidationIssue {
+                    clause: if part == 1 {
+                        "ISO 19005-1, 6.7.9"
+                    } else {
+                        clause
+                    },
+                    message: format!("XMP XML declaration uses forbidden encoding '{enc}'"),
+                });
+            }
+        }
+    }
 }
 
 fn has_pi_attr(body: &str, attr_name: &str) -> bool {
@@ -910,17 +1007,24 @@ struct DeclaredExtensionSchema {
     properties: HashMap<String, String>,
 }
 
+#[derive(Debug, Default)]
+struct DeclaredCustomType {
+    namespace_uri: String,
+    fields: HashMap<String, String>,
+}
+
 fn collect_pdfa_extension_schemas(
     schemas_nodes: &[Node<'_>],
     clause: &'static str,
     declared: &mut HashMap<String, DeclaredExtensionSchema>,
-    all_custom_types: &mut HashSet<String>,
+    all_custom_types: &mut HashMap<String, DeclaredCustomType>,
     issues: &mut Vec<XmpValidationIssue>,
 ) {
     // Collect `(ns_uri, container)` pairs and all custom `pdfaSchema:valueType` declarations
-    // across every schema first so properties in one schema may reference value types declared
-    // in another schema within the same packet.
+    // across every schema first so properties and fields in one schema may reference value types
+    // declared in another schema within the same packet.
     let mut containers: Vec<(String, Node<'_>)> = Vec::new();
+    let mut pending_field_types: Vec<(String, String)> = Vec::new();
     for &schemas_node in schemas_nodes {
         let Some(bag) = schemas_node
             .elements()
@@ -983,24 +1087,10 @@ fn collect_pdfa_extension_schemas(
                         .find(|n| n.namespace() == Some(NS_RDF) && n.local_name() == "Description")
                         .unwrap_or(vt_li);
                     let vt_name = xmp_field_text(vnode, NS_PDFA_TYPE, "type");
-                    if vt_name.as_deref().is_none_or(str::is_empty)
-                        || xmp_field_text(vnode, NS_PDFA_TYPE, "namespaceURI")
-                            .as_deref()
-                            .is_none_or(str::is_empty)
-                        || xmp_field_text(vnode, NS_PDFA_TYPE, "prefix")
-                            .as_deref()
-                            .is_none_or(str::is_empty)
-                        || xmp_field_text(vnode, NS_PDFA_TYPE, "description")
-                            .as_deref()
-                            .is_none_or(str::is_empty)
-                    {
-                        issues.push(XmpValidationIssue {
-                            clause,
-                            message: "pdfaType valueType declaration is missing required type, namespaceURI, prefix, or description".to_owned(),
-                        });
-                    } else if let Some(name) = vt_name {
-                        all_custom_types.insert(name);
-                    }
+                    let vt_ns = xmp_field_text(vnode, NS_PDFA_TYPE, "namespaceURI");
+                    let vt_prefix = xmp_field_text(vnode, NS_PDFA_TYPE, "prefix");
+                    let vt_desc = xmp_field_text(vnode, NS_PDFA_TYPE, "description");
+                    let mut custom_fields: HashMap<String, String> = HashMap::new();
                     if let Some(field_node) = vnode
                         .elements()
                         .find(|n| n.namespace() == Some(NS_PDFA_TYPE) && n.local_name() == "field")
@@ -1025,22 +1115,40 @@ fn collect_pdfa_extension_schemas(
                                     n.namespace() == Some(NS_RDF) && n.local_name() == "Description"
                                 })
                                 .unwrap_or(fli);
-                            if xmp_field_text(fnode, NS_PDFA_FIELD, "name")
-                                .as_deref()
-                                .is_none_or(str::is_empty)
-                                || xmp_field_text(fnode, NS_PDFA_FIELD, "valueType")
-                                    .as_deref()
-                                    .is_none_or(str::is_empty)
-                                || xmp_field_text(fnode, NS_PDFA_FIELD, "description")
-                                    .as_deref()
-                                    .is_none_or(str::is_empty)
+                            let fname = xmp_field_text(fnode, NS_PDFA_FIELD, "name");
+                            let fvt = xmp_field_text(fnode, NS_PDFA_FIELD, "valueType");
+                            let fdesc = xmp_field_text(fnode, NS_PDFA_FIELD, "description");
+                            if fname.as_deref().is_none_or(str::is_empty)
+                                || fvt.as_deref().is_none_or(str::is_empty)
+                                || fdesc.as_deref().is_none_or(str::is_empty)
                             {
                                 issues.push(XmpValidationIssue {
                                     clause,
                                     message: "pdfaField declaration is missing required name, valueType, or description".to_owned(),
                                 });
+                            } else if let (Some(fn_name), Some(fn_vt)) = (fname, fvt) {
+                                pending_field_types.push((fn_name.clone(), fn_vt.clone()));
+                                custom_fields.insert(fn_name, fn_vt);
                             }
                         }
+                    }
+                    if vt_name.as_deref().is_none_or(str::is_empty)
+                        || vt_ns.as_deref().is_none_or(str::is_empty)
+                        || vt_prefix.as_deref().is_none_or(str::is_empty)
+                        || vt_desc.as_deref().is_none_or(str::is_empty)
+                    {
+                        issues.push(XmpValidationIssue {
+                            clause,
+                            message: "pdfaType valueType declaration is missing required type, namespaceURI, prefix, or description".to_owned(),
+                        });
+                    } else if let (Some(name), Some(type_ns)) = (vt_name, vt_ns) {
+                        all_custom_types.insert(
+                            name,
+                            DeclaredCustomType {
+                                namespace_uri: type_ns,
+                                fields: custom_fields,
+                            },
+                        );
                     }
                 }
             }
@@ -1049,7 +1157,17 @@ fn collect_pdfa_extension_schemas(
         }
     }
 
-    // Pass 1B: parse and validate pdfaSchema:property sequences using the full set of custom types.
+    // Pass 1B: validate `pdfaField:valueType` and `pdfaSchema:property` declarations using the
+    // complete set of custom types.
+    for (fname, fvt) in pending_field_types {
+        if parse_declared_value_type(&fvt, all_custom_types).is_none() {
+            issues.push(XmpValidationIssue {
+                clause,
+                message: format!("pdfaField '{fname}' references unknown valueType '{fvt}'"),
+            });
+        }
+    }
+
     for (ns_uri, container) in containers {
         let entry = declared.entry(ns_uri).or_default();
         if let Some(prop_node) = container
@@ -1199,13 +1317,16 @@ impl XmpPropSpec {
     }
 }
 
-fn parse_declared_value_type(raw: &str, custom_types: &HashSet<String>) -> Option<XmpPropSpec> {
+fn parse_declared_value_type(
+    raw: &str,
+    custom_types: &HashMap<String, DeclaredCustomType>,
+) -> Option<(XmpPropSpec, Option<String>)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     if trimmed.eq_ignore_ascii_case("Lang Alt") {
-        return Some(XmpPropSpec::lang_alt());
+        return Some((XmpPropSpec::lang_alt(), None));
     }
     for (prefix, container) in [
         ("Bag ", XmpContainer::Bag),
@@ -1216,18 +1337,24 @@ fn parse_declared_value_type(raw: &str, custom_types: &HashSet<String>) -> Optio
         ("alt ", XmpContainer::Alt),
     ] {
         if let Some(inner) = trimmed.strip_prefix(prefix) {
-            let inner_type = parse_declared_scalar_type(inner.trim(), custom_types)?;
-            return Some(XmpPropSpec {
-                container,
-                item_type: inner_type,
-            });
+            let (inner_type, custom_name) = parse_declared_scalar_type(inner.trim(), custom_types)?;
+            return Some((
+                XmpPropSpec {
+                    container,
+                    item_type: inner_type,
+                },
+                custom_name,
+            ));
         }
     }
-    let scalar = parse_declared_scalar_type(trimmed, custom_types)?;
-    Some(XmpPropSpec::simple(scalar))
+    let (scalar, custom_name) = parse_declared_scalar_type(trimmed, custom_types)?;
+    Some((XmpPropSpec::simple(scalar), custom_name))
 }
 
-fn parse_declared_scalar_type(raw: &str, custom_types: &HashSet<String>) -> Option<XmpType> {
+fn parse_declared_scalar_type(
+    raw: &str,
+    custom_types: &HashMap<String, DeclaredCustomType>,
+) -> Option<(XmpType, Option<String>)> {
     let lower = raw.to_ascii_lowercase();
     let raw = if lower.starts_with("closed choice of ") {
         &raw["closed choice of ".len()..]
@@ -1237,10 +1364,10 @@ fn parse_declared_scalar_type(raw: &str, custom_types: &HashSet<String>) -> Opti
         raw
     }
     .trim();
-    if custom_types.contains(raw) {
-        return Some(XmpType::Struct);
+    if custom_types.contains_key(raw) {
+        return Some((XmpType::Struct, Some(raw.to_owned())));
     }
-    match raw {
+    let ty = match raw {
         "Text" | "ProperName" | "AgentName" | "RenditionClass" | "XPath" | "GUID" | "Part"
         | "Choice" | "Open Choice" | "Closed Choice" | "Real/Integer" => Some(XmpType::Text),
         "Boolean" => Some(XmpType::Boolean),
@@ -1259,7 +1386,8 @@ fn parse_declared_scalar_type(raw: &str, custom_types: &HashSet<String>) -> Opti
         | "Struct" | "Field" | "Property" | "Schema" | "ValueType" | "Location"
         | "ArtworkOrObject" | "RegistryEntry" => Some(XmpType::Struct),
         _ => None,
-    }
+    }?;
+    Some((ty, None))
 }
 
 #[expect(
@@ -1275,7 +1403,7 @@ fn validate_xmp_property(
     part: u8,
     clause_schema: &'static str,
     declared: &HashMap<String, DeclaredExtensionSchema>,
-    all_custom_types: &HashSet<String>,
+    all_custom_types: &HashMap<String, DeclaredCustomType>,
     issues: &mut Vec<XmpValidationIssue>,
 ) {
     let display = if prefix.is_empty() {
@@ -1293,34 +1421,64 @@ fn validate_xmp_property(
         });
     }
 
-    let spec = if let Some(predefined) = lookup_predefined_xmp_spec(ns, local, part) {
-        predefined
+    let (spec, custom_type_name) = if let Some(predefined) =
+        lookup_predefined_xmp_spec(ns, local, part)
+    {
+        (predefined, None)
     } else if let Some(schema) = declared.get(ns)
         && let Some(vt) = schema.properties.get(local)
     {
         parse_declared_value_type(vt, all_custom_types)
-            .unwrap_or(XmpPropSpec::simple(XmpType::Text))
+            .unwrap_or((XmpPropSpec::simple(XmpType::Text), None))
+    } else if part == 4 {
+        // ISO 19005-4 (PDF/A-4) no longer requires `pdfaExtension:schemas` declarations for
+        // custom XMP namespaces (only predefined properties and declared schemas are checked).
+        return;
     } else {
         issues.push(XmpValidationIssue {
-            clause: clause_schema,
-            message: format!(
-                "XMP property '{display}' (namespace '{ns}') is neither predefined for PDF/A-{part} nor declared in pdfaExtension:schemas"
-            ),
-        });
+                clause: clause_schema,
+                message: format!(
+                    "XMP property '{display}' (namespace '{ns}') is neither predefined for PDF/A-{part} nor declared in pdfaExtension:schemas"
+                ),
+            });
         return;
     };
 
-    validate_xmp_spec_value(&display, spec, attr_value, element, clause_schema, issues);
+    validate_xmp_spec_value(
+        &display,
+        spec,
+        custom_type_name.as_deref(),
+        attr_value,
+        element,
+        part,
+        clause_schema,
+        declared,
+        all_custom_types,
+        issues,
+        0,
+    );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive XMP value and struct-field validator threads spec, custom type name, XML node, PDF/A part, schemas, and issues"
+)]
 fn validate_xmp_spec_value(
     display: &str,
     spec: XmpPropSpec,
+    custom_type_name: Option<&str>,
     attr_value: Option<&str>,
     element: Option<Node<'_>>,
+    part: u8,
     clause: &'static str,
+    declared: &HashMap<String, DeclaredExtensionSchema>,
+    all_custom_types: &HashMap<String, DeclaredCustomType>,
     issues: &mut Vec<XmpValidationIssue>,
+    depth: usize,
 ) {
+    if depth > 16 {
+        return;
+    }
     match spec.container {
         XmpContainer::Any => {}
         XmpContainer::Simple => {
@@ -1348,6 +1506,17 @@ fn validate_xmp_spec_value(
                             "XMP property '{display}' must be a structured resource, not a plain scalar or RDF array"
                         ),
                     });
+                } else {
+                    validate_xmp_struct_fields(
+                        el,
+                        custom_type_name,
+                        part,
+                        clause,
+                        declared,
+                        all_custom_types,
+                        issues,
+                        depth + 1,
+                    );
                 }
                 return;
             }
@@ -1415,6 +1584,17 @@ fn validate_xmp_spec_value(
                                 "XMP property '{display}' rdf:li item must be a structured resource"
                             ),
                         });
+                    } else {
+                        validate_xmp_struct_fields(
+                            child,
+                            custom_type_name,
+                            part,
+                            clause,
+                            declared,
+                            all_custom_types,
+                            issues,
+                            depth + 1,
+                        );
                     }
                 } else if has_rdf_container_child(child) {
                     issues.push(XmpValidationIssue {
@@ -1486,6 +1666,198 @@ fn validate_xmp_spec_value(
                 }
             }
         }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validates fields of predefined and custom XMP structs against schema definitions"
+)]
+fn validate_xmp_struct_fields(
+    el: Node<'_>,
+    custom_type_name: Option<&str>,
+    part: u8,
+    clause: &'static str,
+    declared: &HashMap<String, DeclaredExtensionSchema>,
+    all_custom_types: &HashMap<String, DeclaredCustomType>,
+    issues: &mut Vec<XmpValidationIssue>,
+    depth: usize,
+) {
+    let container = el
+        .elements()
+        .find(|c| c.namespace() == Some(NS_RDF) && c.local_name() == "Description")
+        .unwrap_or(el);
+    let custom_def = custom_type_name.and_then(|name| all_custom_types.get(name));
+
+    let mut check_field = |ns: &str,
+                           prefix: &str,
+                           local: &str,
+                           attr_val: Option<&str>,
+                           child_el: Option<Node<'_>>| {
+        let field_display = if prefix.is_empty() {
+            local.to_owned()
+        } else {
+            format!("{prefix}:{local}")
+        };
+        if let Some(def) = custom_def
+            && ns == def.namespace_uri
+        {
+            if let Some(vt) = def.fields.get(local) {
+                if let Some((fspec, nested_custom)) =
+                    parse_declared_value_type(vt, all_custom_types)
+                {
+                    validate_xmp_spec_value(
+                        &field_display,
+                        fspec,
+                        nested_custom.as_deref(),
+                        attr_val,
+                        child_el,
+                        part,
+                        clause,
+                        declared,
+                        all_custom_types,
+                        issues,
+                        depth,
+                    );
+                }
+            } else if part <= 3 && !def.fields.is_empty() {
+                issues.push(XmpValidationIssue {
+                    clause,
+                    message: format!(
+                        "XMP custom struct field '{field_display}' is not declared in pdfaType:field"
+                    ),
+                });
+            }
+            return;
+        }
+        if let Some(fspec) = lookup_predefined_struct_field_spec(ns, local) {
+            validate_xmp_spec_value(
+                &field_display,
+                fspec,
+                None,
+                attr_val,
+                child_el,
+                part,
+                clause,
+                declared,
+                all_custom_types,
+                issues,
+                depth,
+            );
+        } else if part <= 3
+            && is_predefined_struct_namespace(ns)
+            && !declared
+                .get(ns)
+                .is_some_and(|s| s.properties.contains_key(local))
+        {
+            issues.push(XmpValidationIssue {
+                clause,
+                message: format!(
+                    "unknown field '{field_display}' in predefined XMP struct namespace '{ns}'"
+                ),
+            });
+        }
+    };
+
+    for attr in container.attributes() {
+        let name = attr.name();
+        if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml:") {
+            continue;
+        }
+        let ns = attr.namespace().unwrap_or("");
+        if ns == NS_RDF || ns == NS_XML || ns.is_empty() {
+            continue;
+        }
+        let prefix = name.split_once(':').map_or("", |(p, _)| p);
+        check_field(ns, prefix, attr.local_name(), Some(attr.value()), None);
+    }
+    for child in container.elements() {
+        let ns = child.namespace().unwrap_or("");
+        if ns == NS_RDF || ns == NS_XML || ns.is_empty() {
+            continue;
+        }
+        check_field(
+            ns,
+            child.prefix().unwrap_or(""),
+            child.local_name(),
+            None,
+            Some(child),
+        );
+    }
+}
+
+fn is_predefined_struct_namespace(ns: &str) -> bool {
+    matches!(
+        ns,
+        NS_ST_EVT
+            | NS_ST_REF
+            | NS_ST_DIM
+            | NS_ST_FNT
+            | NS_XMP_G
+            | NS_XMP_GIMG
+            | NS_ST_JOB
+            | NS_ST_VER
+    )
+}
+
+fn lookup_predefined_struct_field_spec(ns: &str, local: &str) -> Option<XmpPropSpec> {
+    match ns {
+        NS_ST_EVT => match local {
+            "action" | "changed" | "parameters" | "softwareAgent" => {
+                Some(XmpPropSpec::simple(XmpType::Text))
+            }
+            "instanceID" => Some(XmpPropSpec::simple(XmpType::Uri)),
+            "when" => Some(XmpPropSpec::simple(XmpType::Date)),
+            _ => None,
+        },
+        NS_ST_REF => match local {
+            "documentID" | "instanceID" | "originalDocumentID" | "filePath" | "manageTo"
+            | "manageUI" => Some(XmpPropSpec::simple(XmpType::Uri)),
+            "fromPart" | "toPart" | "manager" | "managerVariant" | "renditionClass"
+            | "renditionParams" | "versionID" | "maskMarkers" | "partMapping" => {
+                Some(XmpPropSpec::simple(XmpType::Text))
+            }
+            "lastModifyDate" => Some(XmpPropSpec::simple(XmpType::Date)),
+            "alternatePaths" => Some(XmpPropSpec::seq(XmpType::Uri)),
+            _ => None,
+        },
+        NS_ST_DIM => match local {
+            "w" | "h" => Some(XmpPropSpec::simple(XmpType::Real)),
+            "unit" => Some(XmpPropSpec::simple(XmpType::Text)),
+            _ => None,
+        },
+        NS_ST_FNT => match local {
+            "fontName" | "fontFamily" | "fontFace" | "fontType" | "versionString"
+            | "fontFileName" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "composite" => Some(XmpPropSpec::simple(XmpType::Boolean)),
+            "childFontFiles" => Some(XmpPropSpec::seq(XmpType::Text)),
+            _ => None,
+        },
+        NS_XMP_G => match local {
+            "swatchName" | "mode" | "type" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "cyan" | "magenta" | "yellow" | "black" | "L" | "tint" => {
+                Some(XmpPropSpec::simple(XmpType::Real))
+            }
+            "red" | "green" | "blue" | "A" | "B" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            _ => None,
+        },
+        NS_XMP_GIMG => match local {
+            "width" | "height" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "format" | "image" => Some(XmpPropSpec::simple(XmpType::Text)),
+            _ => None,
+        },
+        NS_ST_JOB => match local {
+            "name" | "id" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "url" => Some(XmpPropSpec::simple(XmpType::Uri)),
+            _ => None,
+        },
+        NS_ST_VER => match local {
+            "comments" | "modifier" | "version" => Some(XmpPropSpec::simple(XmpType::Text)),
+            "event" => Some(XmpPropSpec::simple(XmpType::Struct)),
+            "modifyDate" => Some(XmpPropSpec::simple(XmpType::Date)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -2243,6 +2615,17 @@ fn strip_xpacket_wrapper(bytes: &[u8]) -> &[u8] {
     {
         slice = &slice[start + end + 2..];
     }
+    // Advance past any optional `<?xml ...?>` declaration (already converted to UTF-8 above).
+    while let Some(&b) = slice.first()
+        && b.is_ascii_whitespace()
+    {
+        slice = &slice[1..];
+    }
+    if slice.starts_with(b"<?xml")
+        && let Some(end) = find_subsequence(slice, b"?>")
+    {
+        slice = &slice[end + 2..];
+    }
     slice
 }
 
@@ -2699,6 +3082,116 @@ mod tests {
         assert!(
             a4_issues.is_empty(),
             "veraPDF PDF/A-4 xpacket begin='ï»¿' and xml:lang must pass: {a4_issues:?}"
+        );
+    }
+
+    #[test]
+    fn xmp_parses_and_validates_utf16_without_bom_and_pdfa4_custom_namespaces() {
+        let xml = "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+ <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
+  <rdf:Description rdf:about=\"\"\n\
+    xmlns:pdfaid=\"http://www.aiim.org/pdfa/ns/id/\"\n\
+    pdfaid:part=\"1\" pdfaid:conformance=\"B\"/>\n\
+ </rdf:RDF>\n\
+</x:xmpmeta>\n\
+<?xpacket end=\"w\"?>";
+
+        // UTF-16BE without leading BOM (ISO 19005-1, 6.7.9).
+        let utf16be_no_bom: Vec<u8> = xml.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        let parsed_be = XmpPacket::parse(&utf16be_no_bom).expect("parses UTF-16BE without BOM");
+        assert_eq!(parsed_be.pdfa_part, Some(1));
+        assert_eq!(parsed_be.pdfa_conformance.as_deref(), Some("B"));
+        let issues_be = validate_xmp_for_pdfa(&utf16be_no_bom, PdfALevel::A1b);
+        assert!(
+            issues_be.is_empty(),
+            "valid UTF-16BE XMP without BOM must pass PDF/A-1b: {issues_be:?}"
+        );
+
+        // UTF-16LE without leading BOM.
+        let utf16le_no_bom: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let parsed_le = XmpPacket::parse(&utf16le_no_bom).expect("parses UTF-16LE without BOM");
+        assert_eq!(parsed_le.pdfa_part, Some(1));
+        assert!(
+            validate_xmp_for_pdfa(&utf16le_no_bom, PdfALevel::A1b).is_empty(),
+            "valid UTF-16LE XMP without BOM must pass PDF/A-1b"
+        );
+
+        // UTF-32BE is rejected in PDF/A-1 (ISO 19005-1, 6.7.9) but allowed in PDF/A-2.
+        let xml_a2 = xml
+            .replace("pdfaid:part=\"1\"", "pdfaid:part=\"2\"")
+            .replace("UTF-16", "UTF-32");
+        let utf32be: Vec<u8> = xml_a2
+            .chars()
+            .flat_map(|c| (c as u32).to_be_bytes())
+            .collect();
+        assert!(
+            validate_xmp_for_pdfa(&utf32be, PdfALevel::A1b)
+                .iter()
+                .any(|i| i.clause == "ISO 19005-1, 6.7.9"),
+            "UTF-32 XMP must fail PDF/A-1b"
+        );
+        assert!(
+            validate_xmp_for_pdfa(&utf32be, PdfALevel::A2b).is_empty(),
+            "UTF-32 XMP must pass PDF/A-2b"
+        );
+
+        // PDF/A-4 allows custom XMP namespaces without pdfaExtension:schemas (ISO 19005-4, 6.7.2).
+        let a4_custom = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
+    xmlns:custom="http://example.org/ns/custom/"
+    pdfaid:part="4" pdfaid:rev="2020"
+    custom:workflowTag="archive-2026"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        assert!(
+            validate_xmp_for_pdfa(a4_custom, PdfALevel::A4).is_empty(),
+            "PDF/A-4 must allow custom namespaces without pdfaExtension:schemas"
+        );
+    }
+
+    #[test]
+    fn validate_xmp_for_pdfa_checks_struct_fields_and_pdfafield_types() {
+        let bad_struct = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmpTPg="http://ns.adobe.com/xap/1.0/t/pg/"
+    xmlns:stDim="http://ns.adobe.com/xap/1.0/sType/Dimensions#"
+    xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/"
+    xmlns:stEvt="http://ns.adobe.com/xap/1.0/sType/ResourceEvent#"
+    xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"
+    pdfaid:part="2" pdfaid:conformance="B">
+   <xmpTPg:MaxPageSize rdf:parseType="Resource">
+    <stDim:w>not-a-real</stDim:w>
+    <stDim:h>297.0</stDim:h>
+    <stDim:unit>Millimeters</stDim:unit>
+   </xmpTPg:MaxPageSize>
+   <xmpMM:History>
+    <rdf:Seq>
+     <rdf:li rdf:parseType="Resource">
+      <stEvt:action>saved</stEvt:action>
+      <stEvt:when>yesterday</stEvt:when>
+     </rdf:li>
+    </rdf:Seq>
+   </xmpMM:History>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let issues = validate_xmp_for_pdfa(bad_struct, PdfALevel::A2b);
+        assert!(
+            issues.iter().any(|i| i.message.contains("stDim:w")),
+            "expected invalid stDim:w Real violation: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|i| i.message.contains("stEvt:when")),
+            "expected invalid stEvt:when Date violation: {issues:?}"
         );
     }
 }

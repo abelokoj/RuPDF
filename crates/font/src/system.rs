@@ -1,10 +1,15 @@
-//! Fonts installed on the computer, discovered lazily and cached on disk.
+//! Fonts installed on the computer, discovered lazily via the OS font registry.
+//!
+//! Host font lookups use `fontique` (fontconfig, DirectWrite, or CoreText) lazily on first
+//! missing-font demand and share an in-memory per-process cache so repeated documents avoid
+//! re-querying the OS. No full-directory disk scan runs and no cache files are written to the
+//! user's home directory unless explicitly opted in via `RUPDF_FONT_CACHE_PATH`.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use fontique::{
@@ -21,6 +26,9 @@ use crate::sfnt::{self, SharedSlice};
 
 /// Cache file magic header; bump when the on-disk record format changes.
 const CACHE_HEADER: &str = "RUPDF-FONT-INDEX-V1";
+/// Environment variable enabling an explicit opt-in on-disk host font index cache.
+#[cfg(not(target_arch = "wasm32"))]
+const OPT_IN_CACHE_ENV: &str = "RUPDF_FONT_CACHE_PATH";
 /// Maximum recursion depth when walking host font directories.
 const MAX_SCAN_DEPTH: usize = 6;
 /// Maximum number of font files indexed during a cold scan.
@@ -50,12 +58,18 @@ struct DiskFontIndex {
 }
 
 impl DiskFontIndex {
-    fn shared() -> &'static Arc<Self> {
-        static INDEX: OnceLock<Arc<DiskFontIndex>> = OnceLock::new();
-        INDEX.get_or_init(|| Arc::new(Self::load_or_build()))
+    /// Returns the opt-in disk font index when `RUPDF_FONT_CACHE_PATH` is explicitly configured.
+    fn shared_opt_in() -> Option<&'static Arc<Self>> {
+        static INDEX: OnceLock<Option<Arc<DiskFontIndex>>> = OnceLock::new();
+        INDEX
+            .get_or_init(|| {
+                let cache_path = cache_file_path()?;
+                Some(Arc::new(Self::load_or_build(&cache_path)))
+            })
+            .as_ref()
     }
 
-    fn load_or_build() -> Self {
+    fn load_or_build(cache_path: &Path) -> Self {
         let roots = system_font_dirs();
         if roots.is_empty() {
             return Self::default();
@@ -64,16 +78,11 @@ impl DiskFontIndex {
         if dirs.is_empty() {
             return Self::default();
         }
-        let cache_path = cache_file_path();
-        if let Some(path) = cache_path.as_deref()
-            && let Some(cached) = read_cache_file(path, stamp)
-        {
+        if let Some(cached) = read_cache_file(cache_path, stamp) {
             return cached;
         }
         let built = scan_font_dirs(&dirs);
-        if let Some(path) = cache_path.as_deref() {
-            let _ = write_cache_file(path, stamp, &built);
-        }
+        let _ = write_cache_file(cache_path, stamp, &built);
         built
     }
 
@@ -106,8 +115,7 @@ impl DiskFontIndex {
     }
 }
 
-/// Lazily initialized `fontique` state, only constructed when script/character fallback or a
-/// non-standard fontconfig setup genuinely requires it.
+/// Lazily initialized process-wide `fontique` state backed by the native OS font registry.
 struct FontiqueState {
     collection: Collection,
     sources: SourceCache,
@@ -118,6 +126,11 @@ struct FontiqueState {
 }
 
 impl FontiqueState {
+    fn shared() -> &'static Mutex<Self> {
+        static STATE: OnceLock<Mutex<FontiqueState>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(Self::new()))
+    }
+
     fn new() -> Self {
         let mut collection = Collection::new(CollectionOptions {
             shared: false,
@@ -134,102 +147,6 @@ impl FontiqueState {
             loaded: HashMap::new(),
         }
     }
-}
-
-pub(crate) struct SystemFonts {
-    /// Lazily initialized `fontique` collection (never built until needed).
-    fontique: Option<FontiqueState>,
-    /// Fonts loaded directly from disk paths via [`DiskFontIndex`].
-    loaded_files: HashMap<(PathBuf, u32), Option<Font>>,
-}
-
-impl SystemFonts {
-    /// Creates a lazy handle without touching the host filesystem or `fontique`.
-    pub(crate) fn new() -> Self {
-        Self {
-            fontique: None,
-            loaded_files: HashMap::new(),
-        }
-    }
-
-    fn fontique_mut(&mut self) -> &mut FontiqueState {
-        self.fontique.get_or_insert_with(FontiqueState::new)
-    }
-
-    /// Returns a font of the first of these families that is installed.
-    pub(crate) fn by_family(&mut self, names: &[&str], query: &FallbackQuery) -> Option<Font> {
-        let index = DiskFontIndex::shared();
-        if index.scanned {
-            if let Some(face) = index.pick(names, query) {
-                let key = (face.path.clone(), face.index);
-                let font = self.loaded_files.entry(key).or_insert_with(|| {
-                    let bytes = fs::read(&face.path).ok()?;
-                    Font::from_bytes(Arc::from(bytes), face.index).ok()
-                });
-                if let Some(font) = font {
-                    return Some(font.clone());
-                }
-            }
-            if !index.families.is_empty() {
-                // Validated host index already covers the standard font directories; avoid a full
-                // `fontique` rescan on missing families.
-                return None;
-            }
-        }
-        let state = self.fontique_mut();
-        let name = names.iter().find_map(|name| {
-            let key = normalized(name);
-            let plain = ["psmt", "mt", "ps"]
-                .iter()
-                .find_map(|suffix| key.strip_suffix(suffix));
-            state
-                .families
-                .get(&key)
-                .or_else(|| state.families.get(plain?))
-        })?;
-        let name = name.clone();
-        self.search(&[QueryFamily::Named(&name)], None, query, None)
-    }
-
-    /// Returns a font that has a glyph for `character`.
-    pub(crate) fn for_char(
-        &mut self,
-        character: char,
-        script: Option<[u8; 4]>,
-        query: &FallbackQuery,
-    ) -> Option<Font> {
-        let language = query.language.as_deref();
-        let key = if is_cjk(character) {
-            let form = HanForm::new(query.script.or(script), language);
-            let script = script.unwrap_or(*b"Hani");
-            FallbackKey::from((script, form.language()))
-        } else {
-            let primary = language.and_then(|language| language.split(['-', '_']).next());
-            FallbackKey::from((script.unwrap_or(*b"Zyyy"), primary.unwrap_or("und")))
-        };
-        // The fallback of the script comes first, then families that cover signs and pictures.
-        self.search(&[], Some(key), query, Some(character))
-            .or_else(|| {
-                let text = if query.monospace {
-                    GenericFamily::Monospace
-                } else if query.serif {
-                    GenericFamily::Serif
-                } else {
-                    GenericFamily::SansSerif
-                };
-                let families = [
-                    QueryFamily::Generic(text),
-                    QueryFamily::Generic(GenericFamily::SystemUi),
-                    QueryFamily::Named("Segoe UI Symbol"),
-                    QueryFamily::Named("Apple Symbols"),
-                    QueryFamily::Named("Noto Sans Symbols"),
-                    QueryFamily::Named("Noto Sans Symbols 2"),
-                    QueryFamily::Generic(GenericFamily::Math),
-                    QueryFamily::Generic(GenericFamily::Emoji),
-                ];
-                self.search(&families, None, query, Some(character))
-            })
-    }
 
     fn search(
         &mut self,
@@ -243,9 +160,8 @@ impl SystemFonts {
         } else {
             FontStyle::Normal
         };
-        let state = self.fontique_mut();
-        let loaded = &mut state.loaded;
-        let mut search = state.collection.query(&mut state.sources);
+        let loaded = &mut self.loaded;
+        let mut search = self.collection.query(&mut self.sources);
         search.set_attributes(Attributes::new(
             FontWidth::NORMAL,
             style,
@@ -293,6 +209,102 @@ impl SystemFonts {
             }
         });
         found
+    }
+}
+
+pub(crate) struct SystemFonts {
+    /// Fonts loaded directly from disk paths when the opt-in [`DiskFontIndex`] is configured.
+    loaded_files: HashMap<(PathBuf, u32), Option<Font>>,
+}
+
+impl SystemFonts {
+    /// Creates a lazy handle without touching the host filesystem or `fontique`.
+    pub(crate) fn new() -> Self {
+        Self {
+            loaded_files: HashMap::new(),
+        }
+    }
+
+    /// Returns a font of the first of these families that is installed.
+    pub(crate) fn by_family(&mut self, names: &[&str], query: &FallbackQuery) -> Option<Font> {
+        if let Some(index) = DiskFontIndex::shared_opt_in()
+            && index.scanned
+        {
+            if let Some(face) = index.pick(names, query) {
+                let key = (face.path.clone(), face.index);
+                let font = self.loaded_files.entry(key).or_insert_with(|| {
+                    let bytes = fs::read(&face.path).ok()?;
+                    Font::from_bytes(Arc::from(bytes), face.index).ok()
+                });
+                if let Some(font) = font {
+                    return Some(font.clone());
+                }
+            }
+            if !index.families.is_empty() {
+                // Opt-in disk index already covers the standard font directories; avoid a full
+                // `fontique` rescan on missing families.
+                return None;
+            }
+        }
+        let Ok(mut state) = FontiqueState::shared().lock() else {
+            return None;
+        };
+        let name = names.iter().find_map(|name| {
+            let key = normalized(name);
+            let plain = ["psmt", "mt", "ps"]
+                .iter()
+                .find_map(|suffix| key.strip_suffix(suffix));
+            state
+                .families
+                .get(&key)
+                .or_else(|| state.families.get(plain?))
+        })?;
+        let name = name.clone();
+        state.search(&[QueryFamily::Named(&name)], None, query, None)
+    }
+
+    /// Returns a font that has a glyph for `character`.
+    pub(crate) fn for_char(
+        &mut self,
+        character: char,
+        script: Option<[u8; 4]>,
+        query: &FallbackQuery,
+    ) -> Option<Font> {
+        let language = query.language.as_deref();
+        let key = if is_cjk(character) {
+            let form = HanForm::new(query.script.or(script), language);
+            let script = script.unwrap_or(*b"Hani");
+            FallbackKey::from((script, form.language()))
+        } else {
+            let primary = language.and_then(|language| language.split(['-', '_']).next());
+            FallbackKey::from((script.unwrap_or(*b"Zyyy"), primary.unwrap_or("und")))
+        };
+        let Ok(mut state) = FontiqueState::shared().lock() else {
+            return None;
+        };
+        // The fallback of the script comes first, then families that cover signs and pictures.
+        state
+            .search(&[], Some(key), query, Some(character))
+            .or_else(|| {
+                let text = if query.monospace {
+                    GenericFamily::Monospace
+                } else if query.serif {
+                    GenericFamily::Serif
+                } else {
+                    GenericFamily::SansSerif
+                };
+                let families = [
+                    QueryFamily::Generic(text),
+                    QueryFamily::Generic(GenericFamily::SystemUi),
+                    QueryFamily::Named("Segoe UI Symbol"),
+                    QueryFamily::Named("Apple Symbols"),
+                    QueryFamily::Named("Noto Sans Symbols"),
+                    QueryFamily::Named("Noto Sans Symbols 2"),
+                    QueryFamily::Generic(GenericFamily::Math),
+                    QueryFamily::Generic(GenericFamily::Emoji),
+                ];
+                state.search(&families, None, query, Some(character))
+            })
     }
 }
 
@@ -352,37 +364,23 @@ fn system_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Returns the user cache path for the discovered host font index.
+/// Returns the opt-in disk cache path when configured, or `None` by default.
 #[cfg(target_arch = "wasm32")]
 fn cache_file_path() -> Option<PathBuf> {
     None
 }
 
-/// Returns the user cache path for the discovered host font index.
+/// Parses an explicit [`OPT_IN_CACHE_ENV`] value into a cache file path.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_opt_in_cache_path(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    value.filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+/// Returns the opt-in disk cache path from [`OPT_IN_CACHE_ENV`], or `None` by default so RuPDF
+/// never writes files to `$HOME` or system cache directories without explicit opt-in.
 #[cfg(not(target_arch = "wasm32"))]
 fn cache_file_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("rupdf").join("font-index-v1.tsv"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Caches")
-                .join("rupdf")
-                .join("font-index-v1.tsv")
-        })
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-            .map(|base| base.join("rupdf").join("font-index-v1.tsv"))
-    }
+    parse_opt_in_cache_path(std::env::var_os(OPT_IN_CACHE_ENV))
 }
 
 /// Walks subdirectories of `roots` (without following symlinks) and hashes all directory paths
@@ -643,7 +641,27 @@ mod tests {
     #[test]
     fn system_fonts_construction_is_strictly_lazy() {
         let system = SystemFonts::new();
-        assert!(system.fontique.is_none());
         assert!(system.loaded_files.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn disk_cache_is_disabled_by_default_and_parses_explicit_opt_in() {
+        assert_eq!(parse_opt_in_cache_path(None), None);
+        assert_eq!(
+            parse_opt_in_cache_path(Some(std::ffi::OsString::new())),
+            None
+        );
+        assert_eq!(
+            parse_opt_in_cache_path(Some(std::ffi::OsString::from("/tmp/rupdf-fonts.tsv"))),
+            Some(PathBuf::from("/tmp/rupdf-fonts.tsv"))
+        );
+        if std::env::var_os(OPT_IN_CACHE_ENV).is_none() {
+            assert_eq!(
+                cache_file_path(),
+                None,
+                "disk font cache must stay disabled without explicit {OPT_IN_CACHE_ENV}"
+            );
+        }
     }
 }

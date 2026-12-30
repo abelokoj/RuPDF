@@ -367,7 +367,19 @@ fn run_edit_replace_text(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if parsed.help || parsed.positionals().is_empty() {
         writeln!(
             io.stdout,
-            "Usage: {} edit replace-text --find <old> --replace <new> [-o <out.pdf>] <input.pdf>",
+            "Usage: {} edit replace-text --find <old> --replace <new> [--pages <range>] [-o <out.pdf>] <input.pdf>\n\
+             \n\
+             Find and replace text across PDF pages with optional line reflow.\n\
+             \n\
+             Options:\n\
+               --find <text>          Text to search for (required)\n\
+               --replace <text>       Replacement text (required)\n\
+               --pages <range>        1-based page range to edit (e.g. 1, 2-5,10; default: all pages)\n\
+               --ignore-case          Match --find text case-insensitively\n\
+               --single-line          Replace on a single line without multi-line paragraph reflow\n\
+               -o, --output <out.pdf> Output PDF path (default: edited.pdf)\n\
+               -p, --password <pw>    Password for encrypted PDFs\n\
+               --json                 Emit machine-readable JSON summary",
             io.program
         )?;
         return Ok(());
@@ -1251,8 +1263,10 @@ fn write_edit_help(io: &mut RunIo<'_>) -> CliResult<()> {
            layers        List, create, rename, toggle, assign, or delete OCG layers\n\
            embed-fonts   Embed missing fonts or replace an existing font face\n\
            page-labels   List, clear, or set /PageLabels number tree ranges\n\
-           named-dest    List, set, or remove /Names /Dests named destinations",
-        io.program
+           named-dest    List, set, or remove /Names /Dests named destinations\n\
+         \n\
+         Run `{} edit <subcommand> --help` for subcommand options.",
+        io.program, io.program
     )?;
     Ok(())
 }

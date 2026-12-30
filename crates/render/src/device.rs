@@ -82,6 +82,26 @@ impl Shared {
     }
 }
 
+/// A transparency group whose backing pixel buffers are deferred until the first non-empty draw.
+#[derive(Debug)]
+struct PendingGroup {
+    group: Arc<Group>,
+    area: IntRect,
+    inks: Arc<Inks>,
+    kind: GroupKind,
+}
+
+/// Backing state of an open transparency group scope.
+#[derive(Debug)]
+enum GroupScope {
+    /// Content draws directly onto the layer below (empty area, plain passthrough, or over depth).
+    Passthrough,
+    /// Backing [`Layer`] has not been allocated yet; allocates lazily on first non-empty draw.
+    Pending(PendingGroup),
+    /// Backing [`Layer`] is allocated and pushed onto `self.below`/`self.layer`.
+    Materialized(Arc<Group>),
+}
+
 /// What ends when a scope ends.
 #[derive(Debug)]
 enum Scope {
@@ -89,8 +109,8 @@ enum Scope {
     Clip(Clip),
     /// The mask is `None` when it lies outside the drawing.
     Mask(Clip, Option<Arc<Mask>>),
-    /// The group is `None` when its content goes straight to the layer below.
-    Group(Clip, Option<Arc<Group>>),
+    /// A transparency group scope, lazily materialized only if painted into.
+    Group(Clip, GroupScope),
 }
 
 /// One-slot device-local cache of the most recently used color conversion link.
@@ -182,6 +202,8 @@ pub struct RasterDevice {
     pub(crate) nesting: usize,
     /// Pre-zeroed isolated transparency-group pixmaps recycled across sequential groups.
     recycled_pixmaps: Vec<Pixmap>,
+    /// Number of [`GroupScope::Pending`] entries currently on [`Self::scopes`].
+    pending_groups: usize,
 }
 
 impl RasterDevice {
@@ -224,6 +246,7 @@ impl RasterDevice {
             is_cut: Arc::default(),
             nesting: 0,
             recycled_pixmaps: Vec::new(),
+            pending_groups: 0,
         }
     }
 
@@ -326,8 +349,85 @@ impl RasterDevice {
         self.shared.options.limits.max_bitmap.saturating_sub(used)
     }
 
+    /// Colorants of the active logical layer (including unmaterialized pending groups).
+    fn active_inks(&self) -> &Arc<Inks> {
+        if self.pending_groups > 0
+            && let Some(inks) = self.scopes.iter().rev().find_map(|scope| match scope {
+                Scope::Group(_, GroupScope::Pending(pending)) => Some(&pending.inks),
+                _ => None,
+            })
+        {
+            return inks;
+        }
+        &self.layer.inks
+    }
+
+    /// Whether the active logical layer is a knockout group.
+    fn active_is_knockout(&self) -> bool {
+        if self.pending_groups > 0
+            && let Some(knockout) = self.scopes.iter().rev().find_map(|scope| match scope {
+                Scope::Group(_, GroupScope::Pending(pending)) => Some(pending.kind.knockout),
+                _ => None,
+            })
+        {
+            return knockout;
+        }
+        self.layer.is_knockout()
+    }
+
+    /// Allocates backing pixel buffers for any deferred transparency groups on the scope stack.
+    ///
+    /// Called immediately before the first non-empty draw into a group (or before pushing a
+    /// non-empty mask layer) so completely empty stacked layers allocate zero bytes and finish in
+    /// `O(1)`.
+    fn materialize_pending_groups(&mut self) -> Result<(), DeviceError> {
+        if self.pending_groups == 0 {
+            return Ok(());
+        }
+        for idx in 0..self.scopes.len() {
+            let Some((area, inks, kind)) = (match &self.scopes[idx] {
+                Scope::Group(_, GroupScope::Pending(pending)) => {
+                    Some((pending.area, Arc::clone(&pending.inks), pending.kind))
+                }
+                _ => None,
+            }) else {
+                continue;
+            };
+            let recycled = if kind.isolated && !kind.knockout && !self.layer.tracks_shape() {
+                let format = inks.format(AlphaChannel::Premultiplied, self.layer.depth());
+                self.recycled_pixmaps
+                    .iter()
+                    .position(|pixmap| pixmap.area() == area && *pixmap.format() == format)
+                    .map(|pos| self.recycled_pixmaps.swap_remove(pos))
+            } else {
+                None
+            };
+            let layer = match recycled {
+                Some(pixmap) => Layer::from_recycled_isolated(pixmap, inks),
+                None => {
+                    // A group can need up to three bitmaps of the same size.
+                    self.layer
+                        .group(area, inks, kind, self.layer_limit() / 3)
+                        .map_err(device_error)?
+                }
+            };
+            self.push_layer(layer);
+            if let Scope::Group(_, scope) = &mut self.scopes[idx] {
+                let prev = mem::replace(scope, GroupScope::Passthrough);
+                if let GroupScope::Pending(pending) = prev {
+                    *scope = GroupScope::Materialized(pending.group);
+                }
+            }
+            self.pending_groups -= 1;
+            if self.pending_groups == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn all_colorants(&self) -> ComponentMask {
-        ComponentMask::first(self.layer.inks.colorants())
+        ComponentMask::first(self.active_inks().colorants())
     }
 
     /// Replaces device color spaces by the defaults of the page, then applies opt-in pure-black
@@ -364,18 +464,19 @@ impl RasterDevice {
         source: &ColorSpace,
         params: ColorParams,
     ) -> Result<Link, ColorError> {
+        let inks = Arc::clone(self.active_inks());
         if let Some(slot) = &self.link_cache
             && slot.source == *source
-            && Arc::ptr_eq(&slot.inks, &self.layer.inks)
+            && Arc::ptr_eq(&slot.inks, &inks)
             && slot.params.intent == params.intent
             && slot.params.black_point == params.black_point
         {
             return Ok(slot.link.clone());
         }
-        let link = self.layer.inks.link(source, params)?;
+        let link = inks.link(source, params)?;
         self.link_cache = Some(LinkSlot {
             source: source.clone(),
-            inks: Arc::clone(&self.layer.inks),
+            inks,
             params,
             link: link.clone(),
         });
@@ -411,8 +512,7 @@ impl RasterDevice {
         };
         let depth = self.layer.depth();
         if let Some(solid) =
-            self.layer
-                .inks
+            self.active_inks()
                 .solid_fast(space, components, paint.alpha, params.overprint, depth)
         {
             return (!solid.is_invisible()).then_some(solid);
@@ -424,7 +524,7 @@ impl RasterDevice {
                 return None;
             }
         };
-        let solid = self.layer.inks.solid_with_link(
+        let solid = self.active_inks().solid_with_link(
             &link,
             space,
             components,
@@ -624,18 +724,18 @@ impl RasterDevice {
         rule: FillRule,
         transform: Matrix,
         solid: &Solid,
-    ) -> bool {
+    ) -> Result<bool, DeviceError> {
         let mode = self.shared.options.anti_aliasing;
         if mode == AntiAliasing::AnyPartOfPixel || !transform.is_finite() {
-            return false;
+            return Ok(false);
         }
         let is_axis_aligned = (transform.b == 0.0 && transform.c == 0.0)
             || (transform.a == 0.0 && transform.d == 0.0);
         if !is_axis_aligned {
-            return false;
+            return Ok(false);
         }
         let Some(local) = path_rect(path) else {
-            return false;
+            return Ok(false);
         };
         let affine = Affine::from(transform);
         let p0 = affine.apply_point(Point::new(local.x0, local.y0));
@@ -646,10 +746,10 @@ impl RasterDevice {
             .iter()
             .all(|v| v.is_finite() && v.abs() < 1e8)
         {
-            return false;
+            return Ok(false);
         }
         if x0 >= x1 || y0 >= y1 {
-            return true;
+            return Ok(true);
         }
         let clip = self.clip.area;
         if x1 <= f64::from(clip.x0)
@@ -657,7 +757,7 @@ impl RasterDevice {
             || y1 <= f64::from(clip.y0)
             || y0 >= f64::from(clip.y1)
         {
-            return true;
+            return Ok(true);
         }
         if mode == AntiAliasing::CenterOfPixel {
             let area = IntRect {
@@ -666,11 +766,13 @@ impl RasterDevice {
                 x1: (x1 - 0.5).ceil() as i32,
                 y1: (y1 - 0.5).ceil() as i32,
             };
-            if !area.is_empty() {
+            if !area.intersect(clip).is_empty() {
+                self.materialize_pending_groups()?;
                 self.paint_solid(solid, None, area);
             }
-            return true;
+            return Ok(true);
         }
+        self.materialize_pending_groups()?;
         let ix0 = x0.floor() as i32;
         let ix1 = x1.ceil() as i32;
         let iy0 = y0.floor() as i32;
@@ -715,7 +817,7 @@ impl RasterDevice {
             }
             paint_band(iy1 - 1, iy1, steps(y1 - f64::from(iy1 - 1)));
         }
-        true
+        Ok(true)
     }
 
     fn path_shape(
@@ -781,10 +883,13 @@ impl RasterDevice {
             return Ok(());
         };
         if let Some(area) = self.whole_pixels(path, transform) {
-            self.paint_solid(&solid, None, area);
+            if !area.intersect(self.clip.area).is_empty() {
+                self.materialize_pending_groups()?;
+                self.paint_solid(&solid, None, area);
+            }
             return Ok(());
         }
-        if self.fill_rect_fast(path, rule, transform, &solid) {
+        if self.fill_rect_fast(path, rule, transform, &solid)? {
             return Ok(());
         }
         let mode = self.shared.options.anti_aliasing;
@@ -812,6 +917,7 @@ impl RasterDevice {
                         rasterizer.path(path, &Affine::from(transform));
                         let area = self.finish_dense_into(rasterizer, rule);
                         if !area.is_empty() {
+                            self.materialize_pending_groups()?;
                             let alpha = mem::take(&mut self.dense_alpha);
                             self.paint_dense_solid(&solid, area, &alpha);
                             if alpha.capacity() <= 8_192 {
@@ -824,7 +930,10 @@ impl RasterDevice {
             }
         }
         let shape = self.path_shape(path, rule, transform)?;
-        self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+        if !shape.area().is_empty() {
+            self.materialize_pending_groups()?;
+            self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+        }
         Ok(())
     }
 
@@ -908,7 +1017,7 @@ impl RasterDevice {
         }
         let source = self.resolve(space);
         let params = self.params(params);
-        let inks = Arc::clone(&self.layer.inks);
+        let inks = Arc::clone(self.active_inks());
         let link = match self.cached_link(&source, params) {
             Ok(link) => link,
             Err(error) => {
@@ -937,6 +1046,7 @@ impl RasterDevice {
             Ok(None) => return Ok(()),
             Err(error) => return self.skip_image(error),
         };
+        self.materialize_pending_groups()?;
         let all_rgb = ComponentMask::first(3);
         if let Some(rect) = placement.rect
             && self.clip.is_unmasked()
@@ -1019,7 +1129,7 @@ impl RasterDevice {
         }
         let source = self.resolve(&shading.space);
         let params = self.params(params);
-        let inks = Arc::clone(&self.layer.inks);
+        let inks = Arc::clone(self.active_inks());
         let link = match self.cached_link(&source, params) {
             Ok(link) => link,
             Err(error) => {
@@ -1068,6 +1178,7 @@ impl RasterDevice {
         let alpha = alpha.min(1.0);
         let rows = ShadingRows::new(shading, &matrix, pipe, alpha, area, &shared.options)?;
         if let Some(mut rows) = rows {
+            self.materialize_pending_groups()?;
             let mixing = Mixing {
                 mode: BlendMode::Normal,
                 written,
@@ -1096,6 +1207,7 @@ impl RasterDevice {
             self.scopes.push(Scope::Mask(saved, None));
             return Ok(());
         }
+        self.materialize_pending_groups()?;
         let gray = ColorSpace::device_gray();
         let backdrop = match &mask.kind {
             MaskKind::Luminosity(backdrop) => backdrop.as_ref(),
@@ -1162,18 +1274,20 @@ impl RasterDevice {
             && !group.knockout
             && group.blend_mode == BlendMode::Normal
             && group.alpha >= 1.0
-            && !self.layer.is_knockout();
-        let is_deep = self.below.len() >= self.shared.options.limits.max_depth;
+            && !self.active_is_knockout();
+        let is_deep =
+            self.below.len() + self.pending_groups >= self.shared.options.limits.max_depth;
         if is_deep && !is_plain {
             self.shared
                 .warn("transparency group ignored: groups are nested too deeply");
         }
         if area.is_empty() || is_plain || is_deep {
             self.clip.intersect_area(area);
-            self.scopes.push(Scope::Group(saved, None));
+            self.scopes
+                .push(Scope::Group(saved, GroupScope::Passthrough));
             return Ok(());
         }
-        let own = &self.layer.inks;
+        let own = self.active_inks();
         let inks = match &group.space {
             // Only isolated groups can have a space of their own.
             Some(space) if group.isolated && *space != own.space && can_draw_in(space) => {
@@ -1192,44 +1306,38 @@ impl RasterDevice {
             isolated: group.isolated,
             knockout: group.knockout,
         };
-        let recycled = if kind.isolated && !kind.knockout && !self.layer.tracks_shape() {
-            let format = inks.format(AlphaChannel::Premultiplied, self.layer.depth());
-            self.recycled_pixmaps
-                .iter()
-                .position(|pixmap| pixmap.area() == area && *pixmap.format() == format)
-                .map(|index| self.recycled_pixmaps.swap_remove(index))
-        } else {
-            None
-        };
-        let layer = match recycled {
-            Some(pixmap) => Layer::from_recycled_isolated(pixmap, inks),
-            None => {
-                // A group can need up to three bitmaps of the same size.
-                self.layer
-                    .group(area, inks, kind, self.layer_limit() / 3)
-                    .map_err(device_error)?
-            }
-        };
-        self.push_layer(layer);
         self.clip = Clip::new(area);
-        self.scopes
-            .push(Scope::Group(saved, Some(Arc::clone(group))));
+        self.scopes.push(Scope::Group(
+            saved,
+            GroupScope::Pending(PendingGroup {
+                group: Arc::clone(group),
+                area,
+                inks,
+                kind,
+            }),
+        ));
+        self.pending_groups += 1;
         Ok(())
     }
 
-    fn end_group(&mut self, saved: Clip, group: Option<&Group>) {
+    fn end_group(&mut self, saved: Clip, scope: GroupScope) {
         self.clip = saved;
-        let Some(group) = group else {
-            return;
-        };
-        if let Some(layer) = self.pop_layer() {
-            if layer.dirty().is_some() {
-                self.composite(&layer, group.alpha, group.blend_mode);
+        match scope {
+            GroupScope::Passthrough => {}
+            GroupScope::Pending(_) => {
+                self.pending_groups = self.pending_groups.saturating_sub(1);
             }
-            if self.recycled_pixmaps.len() < MAX_RECYCLED_PIXMAPS
-                && let Some(pixmap) = layer.into_recycled_pixmap()
-            {
-                self.recycled_pixmaps.push(pixmap);
+            GroupScope::Materialized(group) => {
+                if let Some(layer) = self.pop_layer() {
+                    if layer.dirty().is_some() {
+                        self.composite(&layer, group.alpha, group.blend_mode);
+                    }
+                    if self.recycled_pixmaps.len() < MAX_RECYCLED_PIXMAPS
+                        && let Some(pixmap) = layer.into_recycled_pixmap()
+                    {
+                        self.recycled_pixmaps.push(pixmap);
+                    }
+                }
             }
         }
     }
@@ -1288,7 +1396,7 @@ impl RasterDevice {
         match self.scopes.pop() {
             Some(Scope::Clip(saved)) => self.clip = saved,
             Some(Scope::Mask(saved, mask)) => self.end_mask(saved, mask.as_deref()),
-            Some(Scope::Group(saved, group)) => self.end_group(saved, group.as_deref()),
+            Some(Scope::Group(saved, group)) => self.end_group(saved, group),
             None => {}
         }
     }
@@ -1309,7 +1417,11 @@ impl RasterDevice {
                 Some(matrix) => recording.push(&event.transformed(matrix)),
                 None => recording.push(event),
             };
-            if finished && let Some(recording) = self.recording.take() {
+            if finished
+                && let Some(recording) = self.recording.take()
+                && !self.clip.area.is_empty()
+            {
+                self.materialize_pending_groups()?;
                 self.paint_pattern(&recording)?;
             }
             return Ok(());
@@ -1333,7 +1445,10 @@ impl RasterDevice {
             } => {
                 if let Some(solid) = self.solid(paint) {
                     let shape = self.stroke_shape(path, style, map(*transform))?;
-                    self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+                    if !shape.area().is_empty() {
+                        self.materialize_pending_groups()?;
+                        self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+                    }
                 }
             }
             Event::ClipPath {
@@ -1367,13 +1482,23 @@ impl RasterDevice {
                 text,
                 transform,
                 paint,
-            } => self.fill_text(text, map(*transform), paint)?,
+            } => {
+                if !text.spans.is_empty() && !self.clip.area.is_empty() {
+                    self.materialize_pending_groups()?;
+                    self.fill_text(text, map(*transform), paint)?;
+                }
+            }
             Event::StrokeText {
                 text,
                 style,
                 transform,
                 paint,
-            } => self.stroke_text(text, style, map(*transform), paint)?,
+            } => {
+                if !text.spans.is_empty() && !self.clip.area.is_empty() {
+                    self.materialize_pending_groups()?;
+                    self.stroke_text(text, style, map(*transform), paint)?;
+                }
+            }
             Event::ClipText { text, transform } => {
                 let transform = map(*transform);
                 self.clip_to(|device| device.text_shape(text, transform, None, Glyphs::All))?;
@@ -1410,7 +1535,10 @@ impl RasterDevice {
             } => {
                 if let Some(solid) = self.solid(paint) {
                     let shape = self.stencil_shape(image, map(*transform))?;
-                    self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+                    if !shape.area().is_empty() {
+                        self.materialize_pending_groups()?;
+                        self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+                    }
                 }
             }
             Event::ClipStencil { image, transform } => {
@@ -2044,5 +2172,129 @@ mod tests {
             icc_with_toggle[0] >= 25 && icc_with_toggle[0] <= 40,
             "embedded ICC must take precedence over pure_black_cmyk: {icc_with_toggle:?}"
         );
+    }
+
+    #[test]
+    fn empty_stacked_transparency_groups_allocate_zero_bytes() {
+        // Set `max_bitmap = 0` so ANY eager group pixmap allocation would immediately fail with
+        // `LimitExceeded`. Completely empty sequential and nested transparency groups (isolated,
+        // non-isolated, and knockout) must allocate zero bytes and finish in O(1).
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 512, 512),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            16 << 20,
+        )
+        .expect("512x512 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut limits = rupdf_core::Limits::default();
+        limits.max_bitmap = 0;
+        let opts = RenderOptions {
+            limits,
+            ..RenderOptions::default()
+        };
+        let mut device = RasterDevice::new(pixmap, opts).expect("same format");
+        let groups = [
+            Arc::new(Group {
+                area: Rect::new(0.0, 0.0, 512.0, 512.0),
+                transform: Matrix::IDENTITY,
+                space: None,
+                isolated: false,
+                knockout: false,
+                blend_mode: BlendMode::Normal,
+                alpha: 0.5,
+            }),
+            Arc::new(Group {
+                area: Rect::new(0.0, 0.0, 512.0, 512.0),
+                transform: Matrix::IDENTITY,
+                space: None,
+                isolated: true,
+                knockout: false,
+                blend_mode: BlendMode::Multiply,
+                alpha: 0.75,
+            }),
+            Arc::new(Group {
+                area: Rect::new(0.0, 0.0, 512.0, 512.0),
+                transform: Matrix::IDENTITY,
+                space: None,
+                isolated: true,
+                knockout: true,
+                blend_mode: BlendMode::Normal,
+                alpha: 0.5,
+            }),
+        ];
+        // 3,000 sequential empty transparency groups across all 3 group kinds.
+        for i in 0..3_000 {
+            device
+                .event(&Event::BeginGroup(Arc::clone(&groups[i % groups.len()])))
+                .expect("lazy empty group must not allocate");
+            device.event(&Event::EndGroup).expect("end empty group");
+        }
+        // 32 deeply nested empty transparency groups.
+        for i in 0..32 {
+            device
+                .event(&Event::BeginGroup(Arc::clone(&groups[i % groups.len()])))
+                .expect("lazy nested empty group must not allocate");
+        }
+        for _ in 0..32 {
+            device
+                .event(&Event::EndGroup)
+                .expect("end nested empty group");
+        }
+        device.finish().expect("finish");
+        let out = device.into_pixmap();
+        assert_eq!(&out.row_8(0).expect("row 0")[0..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn nested_pending_groups_materialize_in_order_on_first_draw() {
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 8, 8),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            1 << 20,
+        )
+        .expect("8x8 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        let outer = Arc::new(Group {
+            area: Rect::new(0.0, 0.0, 8.0, 8.0),
+            transform: Matrix::IDENTITY,
+            space: None,
+            isolated: false,
+            knockout: false,
+            blend_mode: BlendMode::Normal,
+            alpha: 0.5,
+        });
+        let inner = Arc::new(Group {
+            area: Rect::new(0.0, 0.0, 8.0, 8.0),
+            transform: Matrix::IDENTITY,
+            space: Some(ColorSpace::device_gray()),
+            isolated: true,
+            knockout: false,
+            blend_mode: BlendMode::Normal,
+            alpha: 0.5,
+        });
+        let mut rect = Path::new();
+        rect.rect(Rect::new(0.0, 0.0, 4.0, 4.0));
+        device.event(&Event::BeginGroup(outer)).expect("outer");
+        device.event(&Event::BeginGroup(inner)).expect("inner");
+        device
+            .event(&Event::FillPath {
+                path: Arc::new(rect),
+                rule: FillRule::NonZero,
+                transform: Matrix::IDENTITY,
+                paint: Paint::gray(0.0),
+            })
+            .expect("fill inside nested pending groups");
+        device.event(&Event::EndGroup).expect("end inner");
+        device.event(&Event::EndGroup).expect("end outer");
+        device.finish().expect("finish");
+        let out = device.into_pixmap();
+        // Black painted with alpha 0.5 into inner, then 0.5 into outer over white -> ~255 * 0.75 = 191.
+        let px = &out.row_8(1).expect("row 1")[3..6];
+        assert!(
+            px[0].abs_diff(191) <= 2 && px[0] == px[1] && px[1] == px[2],
+            "expected ~191 gray from 0.5 * 0.5 black over white, got {px:?}"
+        );
+        assert_eq!(&out.row_8(6).expect("row 6")[18..21], &[255, 255, 255]);
     }
 }

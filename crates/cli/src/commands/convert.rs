@@ -8,16 +8,16 @@ use std::sync::Arc;
 use rupdf::{ConversionPreset, Document, Sink, convert_document};
 use rupdf_core::options::Options;
 use rupdf_ocr::{
-    LanguageSpec, OcrEngineKind, OcrOptions, OcrScope, OcrWriteOptions, ocr_document,
-    write_ocr_output,
+    LanguageSpec, OcrDocumentResult, OcrEngineKind, OcrOptions, OcrScope, OcrWriteOptions,
+    ocr_display_list, ocr_document, write_ocr_output,
 };
 use rupdf_output::{
-    ChunkOptions, OutputFormat, WriterOptions, extract_rag_chunks, write_chunks_json,
+    ChunkOptions, OutputFormat, PageExtras, WriterOptions, extract_rag_chunks, write_chunks_json,
 };
 use rupdf_pdf::protect::{ExtendedPdfAProfile, PdfAConvertOptions, convert_to_pdfa};
 use rupdf_pdf::syntax::write::{WriteOptions as PdfSyntaxWriteOptions, write as write_pdf_bytes};
 use rupdf_pdf::syntax::{File as PdfFile, OpenOptions as PdfOpenOptions};
-use rupdf_stext::StextOptions;
+use rupdf_stext::{StextOptions, TextPage};
 use serde_json::json;
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
@@ -27,7 +27,8 @@ use crate::commands::draw::{
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_avif_file, is_null_output,
-    is_stext_backed_format, merged_resource_dirs, parse_reading_order_arg, write_output_bytes,
+    is_stext_backed_format, merged_resource_dirs, page_options_with_form_limit,
+    parse_reading_order_arg, resolve_max_form_expansions, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -43,6 +44,7 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("pdfua"),
     LongFlag::value("preset"),
     LongFlag::value("order"),
+    LongFlag::value("max-form-expansions"),
     LongFlag::switch("strict-warnings"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
@@ -145,6 +147,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .long_value("order")
         .map(parse_reading_order_arg)
         .transpose()?;
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
 
     let rag_chunk_fmt = detect_rag_chunk_format(preset, parsed.value('F'), output_path);
     let default_fmt = preset.map_or(OutputFormat::Pdf, ConversionPreset::default_format);
@@ -220,9 +223,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             stext_opts.reading_order = order;
         }
         let cancel = doc.cancel_token().clone();
+        let page_opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
         let mut text_pages = Vec::with_capacity(selected.len());
         for &page_idx in &selected {
-            text_pages.push(doc.page(page_idx)?.text_with(&stext_opts, &cancel)?);
+            let tp = if max_form_expansions.is_some() {
+                let list = doc.page(page_idx)?.display_list_with(&page_opts)?;
+                TextPage::from_display_list(&list, &stext_opts, &cancel)?
+            } else {
+                doc.page(page_idx)?.text_with(&stext_opts, &cancel)?
+            };
+            text_pages.push(tp);
         }
         let chunks = extract_rag_chunks(&text_pages, &ChunkOptions::default());
         let mut out_bytes = Vec::new();
@@ -303,13 +313,41 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     custom_font: custom_font.as_ref(),
                     limits: &ocr_opts.limits,
                 })?;
-                let result = ocr_document(
-                    &doc,
-                    Some(&selected),
-                    engine.as_ref(),
-                    &ocr_opts,
-                    custom_font.as_ref(),
-                )?;
+                let result = if max_form_expansions.is_some() {
+                    let page_opts = page_options_with_form_limit(
+                        doc.cancel_token().clone(),
+                        max_form_expansions,
+                    );
+                    let mut pages = Vec::with_capacity(selected.len());
+                    for &page_idx in &selected {
+                        let list = doc.page(page_idx)?.display_list_with(&page_opts)?;
+                        pages.push(ocr_display_list(
+                            page_idx,
+                            list,
+                            engine.as_ref(),
+                            &ocr_opts,
+                            custom_font.as_ref(),
+                        )?);
+                    }
+                    let mut ocr_warnings = ocr_opts.diagnostics.take();
+                    for page in &pages {
+                        if let Some(ref res) = page.result {
+                            ocr_warnings.extend(res.warnings.iter().cloned());
+                        }
+                    }
+                    OcrDocumentResult {
+                        pages,
+                        warnings: ocr_warnings,
+                    }
+                } else {
+                    ocr_document(
+                        &doc,
+                        Some(&selected),
+                        engine.as_ref(),
+                        &ocr_opts,
+                        custom_font.as_ref(),
+                    )?
+                };
                 for w in &result.warnings {
                     record_convert_warning(io, &mut warnings, w.clone())?;
                 }
@@ -370,7 +408,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     fmt == OutputFormat::Pdf && (linearize_web_pdf || extended_pdfa.is_some());
                 if postprocess_pdf {
                     let (sink, mem_buf) = Sink::memory();
-                    convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
+                    convert_document_with_form_limit(
+                        &doc,
+                        fmt,
+                        writer_opts,
+                        sink,
+                        &selected,
+                        max_form_expansions,
+                    )?;
                     let raw_pdf: Arc<[u8]> = mem_buf.take().into();
                     let mut pdf_file = PdfFile::open(
                         raw_pdf,
@@ -420,7 +465,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         }
                         Some(path) => (Sink::path(PathBuf::from(path)), None),
                     };
-                    convert_document(&doc, fmt, writer_opts, sink, Some(&selected))?;
+                    convert_document_with_form_limit(
+                        &doc,
+                        fmt,
+                        writer_opts,
+                        sink,
+                        &selected,
+                        max_form_expansions,
+                    )?;
                     if let Some(buf) = mem_buf
                         && !json_mode
                     {
@@ -441,9 +493,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         record_convert_warning(io, &mut warnings, w)?;
     }
     if doc_repaired {
+        let page_opts =
+            page_options_with_form_limit(doc.cancel_token().clone(), max_form_expansions);
         for &page_idx in &selected {
             if let Ok(page) = doc.page(page_idx)
-                && let Ok(list) = page.display_list()
+                && let Ok(list) = page.display_list_with(&page_opts)
                 && list.is_empty()
             {
                 record_convert_warning(
@@ -472,6 +526,31 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         }))?;
     }
 
+    Ok(())
+}
+
+fn convert_document_with_form_limit(
+    doc: &Document,
+    fmt: OutputFormat,
+    writer_opts: WriterOptions,
+    sink: Sink,
+    selected: &[usize],
+    max_form_expansions: Option<usize>,
+) -> CliResult<()> {
+    if max_form_expansions.is_none() {
+        convert_document(doc, fmt, writer_opts, sink, Some(selected))?;
+        return Ok(());
+    }
+    let page_opts = page_options_with_form_limit(doc.cancel_token().clone(), max_form_expansions);
+    let mut writer = rupdf::create_writer(fmt, writer_opts, sink)?;
+    for &page_idx in selected {
+        let page = doc.page(page_idx)?;
+        let list = page.display_list_with(&page_opts)?;
+        let mut extras = PageExtras::default();
+        extras.links = page.links().unwrap_or_default();
+        writer.add_page_with(&list, &extras)?;
+    }
+    writer.finish()?;
     Ok(())
 }
 
@@ -507,6 +586,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --tracked-changes <m>  Office tracked changes: accept, reject, or markup\n\
            --include-comments     Include Office document comments\n\
            --include-hidden       Include hidden Office slides/sheets/text\n\
+           --max-form-expansions <N>  Override per-page Form XObject expansion limit (default: 1000000)\n\
            --strict-warnings      Exit non-zero (3) when any warning is emitted\n\
            --json         Emit JSON summary",
         io.program

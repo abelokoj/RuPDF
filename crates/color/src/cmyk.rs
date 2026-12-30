@@ -1,33 +1,56 @@
 //! Built-in device CMYK, used when no CMYK profile is supplied.
 //!
-//! Overlapping halftone dots are modeled with the Neugebauer equations: each of the
-//! eight overprints of cyan, magenta and yellow covers the share of paper that random
-//! dots would give it. Averaging square roots (Yule-Nielsen with n = 2) stands in for
-//! dot gain. By default, the solid inks and black curve follow coated-paper offset
-//! printing (matching standard SWOP/ISO Coated behavior where 100% K is dark charcoal).
-//! Callers that prefer pure `(0, 0, 0)` black ink can opt into the pure-black toggle.
+//! Overlapping halftone dots are modeled with the Neugebauer equations in a three-band
+//! spectral reflectance basis rather than raw CIE XYZ: separating the red reflectance band
+//! from CIE `X`'s secondary blue lobe keeps light cyan tints and cyan-yellow greens saturated
+//! while matching coated-paper offset solids. Raising band reflectances by the coated-paper
+//! Yule-Nielsen factor (`n = 1.24`) and applying an asymmetric ISO 12647-2 tone value
+//! increase (dot gain) curve per ink reproduces coated offset printing across highlights,
+//! midtones, and solids. By default, 100% K is dark charcoal matching SWOP/ISO Coated ink
+//! density; callers that prefer pure `(0, 0, 0)` black ink can opt into the pure-black toggle.
 
 use std::sync::LazyLock;
 
 use crate::curve::SRGB;
-use crate::math::{Xyz, lab_to_xyz, mul_vec};
+use crate::math::{Xyz, clean, mul_vec};
 use crate::model::MatrixModel;
 use crate::solve::{nearest_inputs, refine_inputs};
 
-/// L*a*b* of the solid overprints relative to paper; bit 0 is cyan, 1 magenta, 2 yellow.
+/// Target sRGB colors of the eight solid CMY overprints relative to paper white; bit 0 is cyan,
+/// bit 1 is magenta, bit 2 is yellow.
 ///
-/// Standard coated-paper offset inks matching SWOP / ISO Coated rendering
-/// (`100% C ≈ (0, 174, 239)`, `100% M ≈ (236, 0, 140)`, `100% Y ≈ (255, 242, 0)`).
-const OVERPRINTS: [[f32; 3]; 8] = [
-    [100.0, 0.0, 0.0],
-    [66.19, -20.64, -43.73],
-    [52.12, 80.30, -7.05],
-    [25.42, 24.83, -55.07],
-    [94.27, -9.82, 91.09],
-    [59.74, -52.50, 33.01],
-    [51.59, 74.05, 53.75],
-    [22.70, 0.53, -1.90],
+/// Matches coated-paper offset solids (`100% C = (0, 174, 239)`, `100% M = (236, 0, 140)`,
+/// `100% Y = (255, 242, 0)`). Solid cyan and cyan+yellow overprints have zero physical red
+/// band reflectance (extending slightly outside sRGB gamut in CIE `a*`, then clamping cleanly
+/// to `R = 0` in sRGB).
+const OVERPRINTS_SRGB: [[u8; 3]; 8] = [
+    [255, 255, 255], // paper white
+    [0, 174, 239],   // C
+    [236, 0, 140],   // M
+    [46, 49, 146],   // C + M
+    [255, 242, 0],   // Y
+    [0, 166, 81],    // C + Y
+    [237, 28, 36],   // M + Y
+    [54, 54, 57],    // C + M + Y
 ];
+
+/// Spectral cross-coupling from green and blue reflectance into linear sRGB red.
+///
+/// Models the negative cyan lobe of the sRGB red color-matching function so solid cyan and
+/// cyan-yellow inks stay strictly non-negative in spectral reflectance while producing the
+/// wide-gamut CIE `a*` needed for accurate cyan and green tints.
+const SPECTRAL_G_COUPLING: f32 = 0.14;
+const SPECTRAL_B_COUPLING: f32 = 0.14;
+
+/// Coated-paper Yule-Nielsen exponent applied to the three spectral reflectance bands.
+const YULE_NIELSEN_N: f32 = 1.24;
+
+/// Asymmetry factor for the ISO 12647-2 coated-paper cubic TVI curve (`x + g * x * (1 - x) * (a - x)`),
+/// peaking in the 40–45% midtone range with gentler compression toward solid ink.
+const TVI_ASYMMETRY: f32 = 1.45;
+
+/// Per-ink coated-paper dot-gain weights for `[C, M, Y]` in the asymmetric TVI curve.
+const TVI_GAIN: [f32; 3] = [0.58, 0.40, 0.40];
 
 /// Square root of relative luminance for coated-paper black ink at `k = 0.00, 0.25, 0.50, 0.75, 1.00`.
 ///
@@ -36,17 +59,42 @@ const OVERPRINTS: [[f32; 3]; 8] = [
 /// decreasing and invertible for neutral grays.
 const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.7596, 0.5469, 0.3531, 0.1202];
 
-/// Square roots of the XYZ values of [`OVERPRINTS`].
-static ROOTS: LazyLock<[[f32; 3]; 8]> =
-    LazyLock::new(|| OVERPRINTS.map(|lab| lab_to_xyz(lab).map(f32::sqrt)));
-
 static SRGB_MODEL: LazyLock<MatrixModel> = LazyLock::new(MatrixModel::srgb);
 
+/// Yule-Nielsen roots (`S^(1/n)`) of the eight solid overprints in the three-band spectral basis.
+static SPECTRAL_ROOTS: LazyLock<[[f32; 3]; 8]> = LazyLock::new(|| {
+    let inv_n = 1.0 / YULE_NIELSEN_N;
+    let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
+    std::array::from_fn(|index| {
+        let lin = OVERPRINTS_SRGB[index].map(|v| SRGB.eval(f32::from(v) / 255.0));
+        let s_g = lin[1];
+        let s_b = lin[2];
+        // Solid cyan (index 1) and solid green (index 5) absorb the red band completely.
+        let s_r = if index == 1 || index == 5 {
+            0.0
+        } else {
+            (lin[0] + SPECTRAL_G_COUPLING * s_g + SPECTRAL_B_COUPLING * s_b) / red_scale
+        };
+        [s_r, s_g, s_b].map(|v| v.max(0.0).powf(inv_n))
+    })
+});
+
+/// Applies the coated-paper tone value increase (dot gain) curve to a digital ink tint in `0..=1`.
+fn apply_tvi(ink: f32, gain: f32) -> f32 {
+    let x = clean(ink, 0.0, 1.0);
+    (x + gain * x * (1.0 - x) * (TVI_ASYMMETRY - x)).clamp(0.0, 1.0)
+}
+
 fn mix_inks(cmy: [f32; 3]) -> Xyz {
+    let eff = [
+        apply_tvi(cmy[0], TVI_GAIN[0]),
+        apply_tvi(cmy[1], TVI_GAIN[1]),
+        apply_tvi(cmy[2], TVI_GAIN[2]),
+    ];
     let mut sum = [0.0_f32; 3];
-    for (index, root) in ROOTS.iter().enumerate() {
+    for (index, root) in SPECTRAL_ROOTS.iter().enumerate() {
         let mut weight = 1.0;
-        for (bit, ink) in cmy.iter().enumerate() {
+        for (bit, ink) in eff.iter().enumerate() {
             weight *= if (index >> bit) & 1 == 1 {
                 *ink
             } else {
@@ -57,7 +105,16 @@ fn mix_inks(cmy: [f32; 3]) -> Xyz {
             *s += weight * r;
         }
     }
-    sum.map(|s| s * s)
+    let spectral = sum.map(|s| s.max(0.0).powf(YULE_NIELSEN_N));
+    let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
+    let linear_rgb = [
+        red_scale * spectral[0]
+            - SPECTRAL_G_COUPLING * spectral[1]
+            - SPECTRAL_B_COUPLING * spectral[2],
+        spectral[1],
+        spectral[2],
+    ];
+    mul_vec(&SRGB_MODEL.matrix, linear_rgb)
 }
 
 /// Evaluates the coated-paper black reflectance curve for `k` in `0..=1`.
@@ -196,10 +253,78 @@ mod tests {
 
     #[test]
     fn solid_inks_have_their_listed_colors() {
+        let default_cmyk = ColorSpace::device_cmyk();
+        for (index, want) in OVERPRINTS_SRGB.iter().enumerate() {
+            let cmyk = [
+                if index & 1 != 0 { 1.0 } else { 0.0 },
+                if index & 2 != 0 { 1.0 } else { 0.0 },
+                if index & 4 != 0 { 1.0 } else { 0.0 },
+                0.0,
+            ];
+            let got = cmyk_to_srgb8(&default_cmyk, cmyk);
+            assert_eq!(got, *want, "solid overprint {index}: {cmyk:?}");
+        }
         let lab = xyz_to_lab(to_xyz([0.0, 1.0, 1.0, 0.0]));
-        for (a, b) in lab.iter().zip(OVERPRINTS[6]) {
+        for (a, b) in lab.iter().zip([51.59, 74.05, 53.75]) {
             assert!((a - b).abs() < 0.05, "{lab:?}");
         }
+    }
+
+    #[test]
+    fn light_tints_and_mixtures_match_coated_offset_printing() {
+        let default_cmyk = ColorSpace::device_cmyk();
+        let patches: [([f32; 4], [u8; 3]); 19] = [
+            ([0.75, 0.0, 0.0, 0.0], [0, 189, 242]),
+            ([0.50, 0.0, 0.0, 0.0], [109, 207, 246]),
+            ([0.25, 0.0, 0.0, 0.0], [185, 229, 251]),
+            ([0.0, 0.75, 0.0, 0.0], [240, 103, 166]),
+            ([0.0, 0.50, 0.0, 0.0], [244, 154, 193]),
+            ([0.0, 0.25, 0.0, 0.0], [249, 204, 223]),
+            ([0.0, 0.0, 0.75, 0.0], [255, 244, 104]),
+            ([0.0, 0.0, 0.50, 0.0], [255, 247, 153]),
+            ([0.0, 0.0, 0.25, 0.0], [255, 251, 204]),
+            ([0.50, 0.0, 0.50, 0.0], [130, 202, 156]),
+            ([0.50, 0.50, 0.0, 0.0], [135, 129, 189]),
+            ([0.0, 0.50, 0.50, 0.0], [246, 150, 121]),
+            ([0.50, 0.50, 0.50, 0.0], [140, 127, 121]),
+            ([1.0, 0.0, 0.0, 0.0], [0, 174, 239]),
+            ([0.0, 1.0, 0.0, 0.0], [236, 0, 140]),
+            ([0.0, 0.0, 1.0, 0.0], [255, 242, 0]),
+            ([0.0, 0.0, 0.0, 0.25], [200, 200, 200]),
+            ([0.0, 0.0, 0.0, 0.50], [149, 149, 149]),
+            ([0.0, 0.0, 0.0, 0.75], [99, 99, 99]),
+        ];
+        let mut total_error = 0.0_f32;
+        for (cmyk, want) in patches {
+            let got = cmyk_to_srgb8(&default_cmyk, cmyk);
+            let patch_error: f32 = got
+                .iter()
+                .zip(want)
+                .map(|(a, b)| f32::from(a.abs_diff(b)))
+                .sum::<f32>()
+                / 3.0;
+            assert!(
+                patch_error <= 4.0,
+                "cmyk={cmyk:?} got={got:?} want={want:?} err={patch_error:.2}"
+            );
+            total_error += patch_error;
+        }
+        let mean_error = total_error / patches.len() as f32;
+        assert!(
+            mean_error < 2.0,
+            "mean coated tint RGB error {mean_error:.2} exceeds 2.0"
+        );
+
+        // Specifically pin 50% cyan and 50% cyan+yellow green against the beta.2 regression.
+        let cyan_50 = cmyk_to_srgb8(&default_cmyk, [0.5, 0.0, 0.0, 0.0]);
+        for (a, b) in cyan_50.iter().zip([109_u8, 207, 246]) {
+            assert!(a.abs_diff(b) <= 3, "50% C got {cyan_50:?}");
+        }
+        let green_50 = cmyk_to_srgb8(&default_cmyk, [0.5, 0.0, 0.5, 0.0]);
+        assert!(
+            green_50[1].saturating_sub(green_50[0]) >= 60,
+            "50% C+Y should stay saturated green, got {green_50:?}"
+        );
     }
 
     #[test]

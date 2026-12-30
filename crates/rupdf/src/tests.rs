@@ -159,8 +159,8 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
     });
 
     let mut limits = Limits::default();
-    limits.max_depth = 8; // -> 8 * 16 = 128 form expansions
-    limits.max_decoded_stream = 512 * 1024; // -> 2048 events/chars
+    limits.max_depth = 8; // -> 8 * 16 = 128 nested form expansions
+    limits.max_decoded_stream = 512 * 1024; // -> 1024 flat form expansions, 2048 events/chars
     let open_opts = OpenOptions {
         limits,
         ..OpenOptions::default()
@@ -185,21 +185,65 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
     accurate.tuning.max_characters = 900;
     let _ = page.text(&accurate).expect("accurate text");
 
+    // 4. Caller-raised `max_form_expansions` / `max_nested_form_expansions` must NOT be clamped down.
+    let mut raised = PageOptions::default();
+    raised.max_form_expansions = Some(2_500_000);
+    raised.max_nested_form_expansions = Some(8_192);
+    let _ = page.display_list_with(&raised).expect("raised limits");
+
+    // 5. Explicitly disabling the cap via `None` is preserved verbatim.
+    let mut unlimited = PageOptions::default();
+    unlimited.max_form_expansions = None;
+    let _ = page.display_list_with(&unlimited).expect("unlimited forms");
+
     let recorded = rec.seen.lock().expect("recording lock");
-    assert_eq!(recorded.len(), 3, "expected 3 interpretation calls");
+    assert_eq!(recorded.len(), 5, "expected 5 interpretation calls");
 
     assert!(recorded[0].skip_system_fonts);
-    assert_eq!(recorded[0].max_form_expansions, Some(128));
+    assert_eq!(recorded[0].max_form_expansions, Some(1_024));
+    assert_eq!(recorded[0].max_nested_form_expansions, Some(128));
     assert_eq!(recorded[0].max_events, Some(2_048));
     assert_eq!(recorded[0].max_chars, Some(1_500));
 
     assert!(!recorded[1].skip_system_fonts);
-    assert_eq!(recorded[1].max_form_expansions, Some(128));
+    assert_eq!(recorded[1].max_form_expansions, Some(1_024));
+    assert_eq!(recorded[1].max_nested_form_expansions, Some(128));
     assert_eq!(recorded[1].max_events, Some(2_048));
     assert_eq!(recorded[1].max_chars, Some(2_048));
 
     assert!(!recorded[2].skip_system_fonts);
     assert_eq!(recorded[2].max_chars, Some(900));
+
+    assert_eq!(recorded[3].max_form_expansions, Some(2_500_000));
+    assert_eq!(recorded[3].max_nested_form_expansions, Some(8_192));
+
+    assert_eq!(recorded[4].max_form_expansions, None);
+    drop(recorded);
+
+    // 6. Default `Limits` allows 1,000,000 flat symbols while capping nested forms at 4,096.
+    let default_rec = Arc::new(RecordingDoc {
+        list: Arc::new(DisplayList::builder(Rect::new(0.0, 0.0, 100.0, 100.0)).finish()),
+        seen: Mutex::new(Vec::new()),
+    });
+    let default_doc = Document::from_paged_document(
+        Arc::clone(&default_rec) as Arc<dyn PagedDocument>,
+        &OpenOptions::default(),
+    );
+    let _ = default_doc
+        .page(0)
+        .expect("default page 0")
+        .display_list()
+        .expect("default display_list");
+    let default_seen = default_rec.seen.lock().expect("default recording lock");
+    assert_eq!(default_seen.len(), 1);
+    assert_eq!(
+        default_seen[0].max_form_expansions,
+        Some(rupdf_display::DEFAULT_MAX_FORM_EXPANSIONS)
+    );
+    assert_eq!(
+        default_seen[0].max_nested_form_expansions,
+        Some(rupdf_display::DEFAULT_MAX_NESTED_FORM_EXPANSIONS)
+    );
 }
 
 #[test]
@@ -1070,6 +1114,82 @@ mod pdf_tests {
             page.text(&StextOptions::default()),
             Err(Error::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn flat_100k_form_xobject_symbols_succeed_under_default_limits() {
+        let symbol_count = 100_000_usize;
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets: Vec<usize> = Vec::new();
+        let push_obj = |out: &mut Vec<u8>, offs: &mut Vec<usize>, num: usize, body: &str| {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            1,
+            "<< /Type /Catalog /Pages 2 0 R >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            2,
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            3,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /F0 5 0 R >> >> /Contents 4 0 R >>",
+        );
+        let page_stream = "/F0 Do\n".repeat(symbol_count);
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            4,
+            &format!(
+                "<< /Length {} >>\nstream\n{page_stream}endstream",
+                page_stream.len()
+            ),
+        );
+        let form_stream = "0 0 1 1 re f\n";
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            5,
+            &format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 2 2] /Length {} >>\nstream\n{form_stream}endstream",
+                form_stream.len()
+            ),
+        );
+
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let doc = Document::from_bytes(Arc::from(pdf), None, &test_open_options())
+            .expect("100k flat-symbol PDF opens");
+        let page = doc.page(0).expect("page 0");
+        let list = page
+            .display_list()
+            .expect("100k flat repeated symbols succeed under default limits");
+        assert!(
+            list.len() >= symbol_count,
+            "expected at least {symbol_count} display events, got {}",
+            list.len()
+        );
     }
 }
 

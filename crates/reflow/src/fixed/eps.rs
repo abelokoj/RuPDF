@@ -682,6 +682,23 @@ impl<'a> Lexer<'a> {
         Ok(out)
     }
 
+    /// Consumes the single whitespace delimiter that terminated the preceding token
+    /// (`\r\n`, `\n`, `\r`, ` `, or `\t`), matching PostScript `currentfile` stream positioning.
+    fn consume_single_token_delimiter(&mut self) {
+        match self.data.get(self.pos) {
+            Some(b'\r') => {
+                self.pos += 1;
+                if self.data.get(self.pos) == Some(&b'\n') {
+                    self.pos += 1;
+                }
+            }
+            Some(b'\n' | b' ' | b'\t') => {
+                self.pos += 1;
+            }
+            _ => {}
+        }
+    }
+
     fn read_line_into(&mut self, max_len: usize) -> (Vec<u8>, bool) {
         let mut out = Vec::new();
         while let Some(&b) = self.data.get(self.pos) {
@@ -747,10 +764,60 @@ enum ImageFilterKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceColorMode {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+impl DeviceColorMode {
+    const fn components(self) -> usize {
+        match self {
+            Self::Gray => 1,
+            Self::Rgb => 3,
+            Self::Cmyk => 4,
+        }
+    }
+
+    fn to_color_space(self) -> ColorSpace {
+        match self {
+            Self::Gray => ColorSpace::device_gray(),
+            Self::Rgb => ColorSpace::device_rgb(),
+            Self::Cmyk => ColorSpace::device_cmyk(),
+        }
+    }
+
+    fn paint_from(self, values: [f32; 4]) -> Paint {
+        match self {
+            Self::Gray => Paint::gray(values[0]),
+            Self::Rgb => Paint::rgb(values[0], values[1], values[2]),
+            Self::Cmyk => Paint::cmyk(values[0], values[1], values[2], values[3]),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SeparationSpec {
+    name: String,
+    alternate: DeviceColorMode,
+    tint_transform: PsValue,
+    raw_space: PsValue,
+}
+
+#[derive(Debug, Clone)]
 enum ColorMode {
     Gray,
     Rgb,
     Cmyk,
+    Separation(SeparationSpec),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PsImageGeometry {
+    width: u32,
+    height: u32,
+    bpc: u32,
+    matrix: Matrix,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -872,11 +939,13 @@ struct GState {
     paint: Paint,
     color_mode: ColorMode,
     color_values: [f32; 4],
+    resolved_alt: (DeviceColorMode, [f32; 4]),
     stroke: StrokeStyle,
     font: Option<FontSpec>,
     clip_depth: usize,
     flatness: f32,
     overprint: bool,
+    overprint_mode: i32,
     stroke_adjust: bool,
 }
 
@@ -887,13 +956,19 @@ impl GState {
             paint: Paint::gray(0.0),
             color_mode: ColorMode::Gray,
             color_values: [0.0, 0.0, 0.0, 0.0],
+            resolved_alt: (DeviceColorMode::Gray, [0.0, 0.0, 0.0, 0.0]),
             stroke: StrokeStyle::default(),
             font: None,
             clip_depth: 0,
             flatness: 1.0,
             overprint: false,
+            overprint_mode: 0,
             stroke_adjust: false,
         }
+    }
+
+    fn is_none_colorant(&self) -> bool {
+        matches!(&self.color_mode, ColorMode::Separation(spec) if spec.name == "None")
     }
 }
 
@@ -1073,17 +1148,24 @@ fn is_builtin_operator(op: &str) -> bool {
             | "currentflat"
             | "setoverprint"
             | "currentoverprint"
+            | "setoverprintmode"
+            | "currentoverprintmode"
             | "setstrokeadjust"
             | "currentstrokeadjust"
             | "setpagedevice"
             | "setblackgeneration"
+            | "currentblackgeneration"
             | "setundercolorremoval"
+            | "currentundercolorremoval"
             | "settransfer"
+            | "currenttransfer"
             | "setcolortransfer"
+            | "currentcolortransfer"
             | "setscreen"
             | "sethalftone"
             | "setcolorscreen"
             | "setsmoothness"
+            | "currentsmoothness"
             | "setcachedevice"
             | "setcharwidth"
             // Transforms & matrices
@@ -1693,25 +1775,29 @@ impl Interpreter<'_> {
             "arcto" => self.op_arct(true)?,
             "rectfill" => {
                 let rect = self.pop_rect()?;
-                let mut p = Path::new();
-                p.rect(rect);
-                self.emit_event(Event::FillPath {
-                    path: Arc::new(p),
-                    rule: FillRule::NonZero,
-                    transform: self.state.ctm,
-                    paint: self.state.paint.clone(),
-                })?;
+                if !self.state.is_none_colorant() {
+                    let mut p = Path::new();
+                    p.rect(rect);
+                    self.emit_event(Event::FillPath {
+                        path: Arc::new(p),
+                        rule: FillRule::NonZero,
+                        transform: self.state.ctm,
+                        paint: self.state.paint.clone(),
+                    })?;
+                }
             }
             "rectstroke" => {
                 let rect = self.pop_rect()?;
-                let mut p = Path::new();
-                p.rect(rect);
-                self.emit_event(Event::StrokePath {
-                    path: Arc::new(p),
-                    style: Arc::new(self.state.stroke.clone()),
-                    transform: self.state.ctm,
-                    paint: self.state.paint.clone(),
-                })?;
+                if !self.state.is_none_colorant() {
+                    let mut p = Path::new();
+                    p.rect(rect);
+                    self.emit_event(Event::StrokePath {
+                        path: Arc::new(p),
+                        style: Arc::new(self.state.stroke.clone()),
+                        transform: self.state.ctm,
+                        paint: self.state.paint.clone(),
+                    })?;
+                }
             }
             "rectclip" => {
                 let rect = self.pop_rect()?;
@@ -1761,36 +1847,42 @@ impl Interpreter<'_> {
             "fill" => {
                 if !self.path.is_empty() {
                     let path = std::mem::take(&mut self.path);
-                    self.emit_event(Event::FillPath {
-                        path: Arc::new(path),
-                        rule: FillRule::NonZero,
-                        transform: self.state.ctm,
-                        paint: self.state.paint.clone(),
-                    })?;
+                    if !self.state.is_none_colorant() {
+                        self.emit_event(Event::FillPath {
+                            path: Arc::new(path),
+                            rule: FillRule::NonZero,
+                            transform: self.state.ctm,
+                            paint: self.state.paint.clone(),
+                        })?;
+                    }
                 }
                 self.current_point = None;
             }
             "eofill" => {
                 if !self.path.is_empty() {
                     let path = std::mem::take(&mut self.path);
-                    self.emit_event(Event::FillPath {
-                        path: Arc::new(path),
-                        rule: FillRule::EvenOdd,
-                        transform: self.state.ctm,
-                        paint: self.state.paint.clone(),
-                    })?;
+                    if !self.state.is_none_colorant() {
+                        self.emit_event(Event::FillPath {
+                            path: Arc::new(path),
+                            rule: FillRule::EvenOdd,
+                            transform: self.state.ctm,
+                            paint: self.state.paint.clone(),
+                        })?;
+                    }
                 }
                 self.current_point = None;
             }
             "stroke" => {
                 if !self.path.is_empty() {
                     let path = std::mem::take(&mut self.path);
-                    self.emit_event(Event::StrokePath {
-                        path: Arc::new(path),
-                        style: Arc::new(self.state.stroke.clone()),
-                        transform: self.state.ctm,
-                        paint: self.state.paint.clone(),
-                    })?;
+                    if !self.state.is_none_colorant() {
+                        self.emit_event(Event::StrokePath {
+                            path: Arc::new(path),
+                            style: Arc::new(self.state.stroke.clone()),
+                            transform: self.state.ctm,
+                            paint: self.state.paint.clone(),
+                        })?;
+                    }
                 }
                 self.current_point = None;
             }
@@ -1825,17 +1917,15 @@ impl Interpreter<'_> {
                 self.state.paint = Paint::gray(g);
                 self.state.color_mode = ColorMode::Gray;
                 self.state.color_values = [g, 0.0, 0.0, 0.0];
+                self.state.resolved_alt = (DeviceColorMode::Gray, [g, 0.0, 0.0, 0.0]);
             }
             "currentgray" => {
-                let g = match self.state.color_mode {
-                    ColorMode::Gray => self.state.color_values[0],
-                    ColorMode::Rgb => {
-                        0.3 * self.state.color_values[0]
-                            + 0.59 * self.state.color_values[1]
-                            + 0.11 * self.state.color_values[2]
-                    }
-                    ColorMode::Cmyk => {
-                        let [c, m, y, k] = self.state.color_values;
+                let (mode, vals) = self.state.resolved_alt;
+                let g = match mode {
+                    DeviceColorMode::Gray => vals[0],
+                    DeviceColorMode::Rgb => 0.3 * vals[0] + 0.59 * vals[1] + 0.11 * vals[2],
+                    DeviceColorMode::Cmyk => {
+                        let [c, m, y, k] = vals;
                         (1.0 - (0.3 * c + 0.59 * m + 0.11 * y + k)).clamp(0.0, 1.0)
                     }
                 };
@@ -1848,17 +1938,15 @@ impl Interpreter<'_> {
                 self.state.paint = Paint::rgb(r, g, b);
                 self.state.color_mode = ColorMode::Rgb;
                 self.state.color_values = [r, g, b, 0.0];
+                self.state.resolved_alt = (DeviceColorMode::Rgb, [r, g, b, 0.0]);
             }
             "currentrgbcolor" => {
-                let [r, g, b] = match self.state.color_mode {
-                    ColorMode::Gray => [self.state.color_values[0]; 3],
-                    ColorMode::Rgb => [
-                        self.state.color_values[0],
-                        self.state.color_values[1],
-                        self.state.color_values[2],
-                    ],
-                    ColorMode::Cmyk => {
-                        let [c, m, y, k] = self.state.color_values;
+                let (mode, vals) = self.state.resolved_alt;
+                let [r, g, b] = match mode {
+                    DeviceColorMode::Gray => [vals[0]; 3],
+                    DeviceColorMode::Rgb => [vals[0], vals[1], vals[2]],
+                    DeviceColorMode::Cmyk => {
+                        let [c, m, y, k] = vals;
                         [
                             (1.0 - (c + k).min(1.0)).clamp(0.0, 1.0),
                             (1.0 - (m + k).min(1.0)).clamp(0.0, 1.0),
@@ -1878,13 +1966,15 @@ impl Interpreter<'_> {
                 self.state.paint = Paint::cmyk(c, m, y, k);
                 self.state.color_mode = ColorMode::Cmyk;
                 self.state.color_values = [c, m, y, k];
+                self.state.resolved_alt = (DeviceColorMode::Cmyk, [c, m, y, k]);
             }
             "currentcmykcolor" => {
-                let [c, m, y, k] = match self.state.color_mode {
-                    ColorMode::Cmyk => self.state.color_values,
-                    ColorMode::Gray => [0.0, 0.0, 0.0, 1.0 - self.state.color_values[0]],
-                    ColorMode::Rgb => {
-                        let [r, g, b, _] = self.state.color_values;
+                let (mode, vals) = self.state.resolved_alt;
+                let [c, m, y, k] = match mode {
+                    DeviceColorMode::Cmyk => vals,
+                    DeviceColorMode::Gray => [0.0, 0.0, 0.0, 1.0 - vals[0]],
+                    DeviceColorMode::Rgb => {
+                        let [r, g, b, _] = vals;
                         let k = 1.0 - r.max(g).max(b);
                         [1.0 - r - k, 1.0 - g - k, 1.0 - b - k, k]
                     }
@@ -1902,65 +1992,28 @@ impl Interpreter<'_> {
                 self.state.paint = Paint::rgb(r, g, b);
                 self.state.color_mode = ColorMode::Rgb;
                 self.state.color_values = [r, g, b, 0.0];
+                self.state.resolved_alt = (DeviceColorMode::Rgb, [r, g, b, 0.0]);
             }
-            "setcolorspace" => {
-                let val = self.pop()?;
-                let name = match &val {
-                    PsValue::Name(n) => n.clone(),
-                    PsValue::Array(slice) => {
-                        let items = self.array_slice(*slice)?;
-                        match items.first() {
-                            Some(PsValue::Name(n)) => n.clone(),
-                            _ => String::new(),
-                        }
-                    }
-                    _ => String::new(),
-                };
-                self.state.color_mode = match name.as_str() {
-                    "DeviceGray" | "CalGray" => ColorMode::Gray,
-                    "DeviceRGB" | "CalRGB" => ColorMode::Rgb,
-                    "DeviceCMYK" => ColorMode::Cmyk,
-                    _ => {
-                        return Err(ReflowError::unsupported(format!(
-                            "EPS color space '{name}'"
-                        )));
-                    }
-                };
-            }
+            "setcolorspace" => self.op_setcolorspace(proc_depth)?,
             "currentcolorspace" => {
-                let name = match self.state.color_mode {
-                    ColorMode::Gray => "DeviceGray",
-                    ColorMode::Rgb => "DeviceRGB",
-                    ColorMode::Cmyk => "DeviceCMYK",
+                let val = match &self.state.color_mode {
+                    ColorMode::Gray => PsValue::Array(
+                        self.alloc_array(vec![PsValue::Name("DeviceGray".to_owned())])?,
+                    ),
+                    ColorMode::Rgb => PsValue::Array(
+                        self.alloc_array(vec![PsValue::Name("DeviceRGB".to_owned())])?,
+                    ),
+                    ColorMode::Cmyk => PsValue::Array(
+                        self.alloc_array(vec![PsValue::Name("DeviceCMYK".to_owned())])?,
+                    ),
+                    ColorMode::Separation(spec) => spec.raw_space.clone(),
                 };
-                let arr = self.alloc_array(vec![PsValue::Name(name.to_owned())])?;
-                self.push(PsValue::Array(arr))?;
+                self.push(val)?;
             }
-            "setcolor" => match self.state.color_mode {
-                ColorMode::Gray => {
-                    let g = self.pop_f32()?.clamp(0.0, 1.0);
-                    self.state.paint = Paint::gray(g);
-                    self.state.color_values = [g, 0.0, 0.0, 0.0];
-                }
-                ColorMode::Rgb => {
-                    let b = self.pop_f32()?.clamp(0.0, 1.0);
-                    let g = self.pop_f32()?.clamp(0.0, 1.0);
-                    let r = self.pop_f32()?.clamp(0.0, 1.0);
-                    self.state.paint = Paint::rgb(r, g, b);
-                    self.state.color_values = [r, g, b, 0.0];
-                }
-                ColorMode::Cmyk => {
-                    let k = self.pop_f32()?.clamp(0.0, 1.0);
-                    let y = self.pop_f32()?.clamp(0.0, 1.0);
-                    let m = self.pop_f32()?.clamp(0.0, 1.0);
-                    let c = self.pop_f32()?.clamp(0.0, 1.0);
-                    self.state.paint = Paint::cmyk(c, m, y, k);
-                    self.state.color_values = [c, m, y, k];
-                }
-            },
+            "setcolor" => self.op_setcolor(proc_depth)?,
             "currentcolor" => {
                 let count = match self.state.color_mode {
-                    ColorMode::Gray => 1,
+                    ColorMode::Gray | ColorMode::Separation(_) => 1,
                     ColorMode::Rgb => 3,
                     ColorMode::Cmyk => 4,
                 };
@@ -2341,9 +2394,9 @@ impl Interpreter<'_> {
             }
 
             // --- Images ---
-            "image" => self.op_image(lexer)?,
-            "colorimage" => self.op_colorimage(lexer)?,
-            "imagemask" => self.op_imagemask(lexer)?,
+            "image" => self.op_image(lexer, proc_depth)?,
+            "colorimage" => self.op_colorimage(lexer, proc_depth)?,
+            "imagemask" => self.op_imagemask(lexer, proc_depth)?,
 
             // --- Page end ---
             "showpage" => {
@@ -2982,6 +3035,12 @@ impl Interpreter<'_> {
                 self.state.overprint = self.pop_bool()?;
             }
             "currentoverprint" => self.push(PsValue::Bool(self.state.overprint))?,
+            "setoverprintmode" => {
+                self.state.overprint_mode = self.pop_f32()?.round() as i32;
+            }
+            "currentoverprintmode" => {
+                self.push(PsValue::Number(f64::from(self.state.overprint_mode)))?;
+            }
             "setstrokeadjust" => {
                 self.state.stroke_adjust = self.pop_bool()?;
             }
@@ -2993,6 +3052,17 @@ impl Interpreter<'_> {
             | "sethalftone"
             | "setsmoothness" => {
                 let _ = self.pop()?;
+            }
+            "currentblackgeneration" | "currentundercolorremoval" | "currenttransfer" => {
+                self.push(PsValue::Proc(Vec::new()))?;
+            }
+            "currentcolortransfer" => {
+                for _ in 0..4 {
+                    self.push(PsValue::Proc(Vec::new()))?;
+                }
+            }
+            "currentsmoothness" => {
+                self.push(PsValue::Number(0.0))?;
             }
             "setscreen" => {
                 let _ = self.pop()?;
@@ -4034,7 +4104,7 @@ impl Interpreter<'_> {
             }
             cursor = Point::new(cursor.x + dx, cursor.y + dy);
         }
-        if !span.glyphs.is_empty() {
+        if !span.glyphs.is_empty() && !self.state.is_none_colorant() {
             self.emit_event(Event::FillText {
                 text: Arc::new(Text { spans: vec![span] }),
                 transform: self.state.ctm,
@@ -4090,7 +4160,7 @@ impl Interpreter<'_> {
             };
             cursor = Point::new(cursor.x + dx, cursor.y + dy);
         }
-        if !span.glyphs.is_empty() {
+        if !span.glyphs.is_empty() && !self.state.is_none_colorant() {
             self.emit_event(Event::FillText {
                 text: Arc::new(Text { spans: vec![span] }),
                 transform: self.state.ctm,
@@ -4121,10 +4191,208 @@ impl Interpreter<'_> {
         (total.x, total.y)
     }
 
-    fn op_image(&mut self, lexer: Option<&mut Lexer<'_>>) -> Result<(), ReflowError> {
+    fn parse_device_color_space(&self, val: &PsValue) -> Option<DeviceColorMode> {
+        let name = match val {
+            PsValue::Name(n) => n.as_str(),
+            PsValue::Array(slice) => match self.array_slice(*slice).ok()?.first()? {
+                PsValue::Name(n) => n.as_str(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        match name {
+            "DeviceGray" | "CalGray" | "CIEBasedA" => Some(DeviceColorMode::Gray),
+            "DeviceRGB" | "CalRGB" | "CIEBasedABC" | "CIEBasedDEF" => Some(DeviceColorMode::Rgb),
+            "DeviceCMYK" | "CIEBasedDEFG" => Some(DeviceColorMode::Cmyk),
+            _ => None,
+        }
+    }
+
+    fn op_setcolorspace(&mut self, proc_depth: usize) -> Result<(), ReflowError> {
+        let val = self.pop()?;
+        if let Some(dev) = self.parse_device_color_space(&val) {
+            match dev {
+                DeviceColorMode::Gray => {
+                    self.state.color_mode = ColorMode::Gray;
+                    self.state.paint = Paint::gray(0.0);
+                    self.state.color_values = [0.0, 0.0, 0.0, 0.0];
+                    self.state.resolved_alt = (DeviceColorMode::Gray, [0.0, 0.0, 0.0, 0.0]);
+                }
+                DeviceColorMode::Rgb => {
+                    self.state.color_mode = ColorMode::Rgb;
+                    self.state.paint = Paint::rgb(0.0, 0.0, 0.0);
+                    self.state.color_values = [0.0, 0.0, 0.0, 0.0];
+                    self.state.resolved_alt = (DeviceColorMode::Rgb, [0.0, 0.0, 0.0, 0.0]);
+                }
+                DeviceColorMode::Cmyk => {
+                    self.state.color_mode = ColorMode::Cmyk;
+                    self.state.paint = Paint::cmyk(0.0, 0.0, 0.0, 1.0);
+                    self.state.color_values = [0.0, 0.0, 0.0, 1.0];
+                    self.state.resolved_alt = (DeviceColorMode::Cmyk, [0.0, 0.0, 0.0, 1.0]);
+                }
+            }
+            return Ok(());
+        }
+
+        if let PsValue::Array(slice) = &val {
+            let slice = *slice;
+            let items = self.array_slice(slice)?.to_vec();
+            if let Some(PsValue::Name(space)) = items.first() {
+                if space == "Separation" {
+                    if items.len() < 4 {
+                        return Err(ReflowError::Corrupt(
+                            "EPS Separation color space requires 4 elements",
+                        ));
+                    }
+                    let colorant = match &items[1] {
+                        PsValue::Name(n) => n.clone(),
+                        PsValue::String(s) => {
+                            String::from_utf8_lossy(self.string_bytes(*s)?).into_owned()
+                        }
+                        _ => {
+                            return Err(ReflowError::Corrupt(
+                                "expected name or string for Separation colorant",
+                            ));
+                        }
+                    };
+                    let alternate = self.parse_device_color_space(&items[2]).ok_or_else(|| {
+                        ReflowError::unsupported("EPS Separation alternate color space")
+                    })?;
+                    let tint_transform = items[3].clone();
+                    if colorant != "None" && colorant != "All" && !tint_transform.is_executable() {
+                        return Err(ReflowError::Corrupt(
+                            "expected procedure for EPS Separation tint transform",
+                        ));
+                    }
+                    let spec = SeparationSpec {
+                        name: colorant,
+                        alternate,
+                        tint_transform,
+                        raw_space: PsValue::Array(slice),
+                    };
+                    self.state.color_mode = ColorMode::Separation(spec);
+                    // PostScript PLRM §4.8.4: initial Separation tint is 1.0.
+                    return self.apply_separation_tint(1.0, proc_depth);
+                }
+                return Err(ReflowError::unsupported(format!(
+                    "EPS color space '{space}'"
+                )));
+            }
+        }
+
+        let name = match &val {
+            PsValue::Name(n) => n.as_str(),
+            _ => "",
+        };
+        Err(ReflowError::unsupported(format!(
+            "EPS color space '{name}'"
+        )))
+    }
+
+    fn op_setcolor(&mut self, proc_depth: usize) -> Result<(), ReflowError> {
+        match &self.state.color_mode {
+            ColorMode::Gray => {
+                let g = self.pop_f32()?.clamp(0.0, 1.0);
+                self.state.paint = Paint::gray(g);
+                self.state.color_values = [g, 0.0, 0.0, 0.0];
+                self.state.resolved_alt = (DeviceColorMode::Gray, [g, 0.0, 0.0, 0.0]);
+            }
+            ColorMode::Rgb => {
+                let b = self.pop_f32()?.clamp(0.0, 1.0);
+                let g = self.pop_f32()?.clamp(0.0, 1.0);
+                let r = self.pop_f32()?.clamp(0.0, 1.0);
+                self.state.paint = Paint::rgb(r, g, b);
+                self.state.color_values = [r, g, b, 0.0];
+                self.state.resolved_alt = (DeviceColorMode::Rgb, [r, g, b, 0.0]);
+            }
+            ColorMode::Cmyk => {
+                let k = self.pop_f32()?.clamp(0.0, 1.0);
+                let y = self.pop_f32()?.clamp(0.0, 1.0);
+                let m = self.pop_f32()?.clamp(0.0, 1.0);
+                let c = self.pop_f32()?.clamp(0.0, 1.0);
+                self.state.paint = Paint::cmyk(c, m, y, k);
+                self.state.color_values = [c, m, y, k];
+                self.state.resolved_alt = (DeviceColorMode::Cmyk, [c, m, y, k]);
+            }
+            ColorMode::Separation(_) => {
+                let tint = self.pop_f32()?.clamp(0.0, 1.0);
+                self.apply_separation_tint(tint, proc_depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_separation_tint(&mut self, tint: f32, proc_depth: usize) -> Result<(), ReflowError> {
+        let ColorMode::Separation(spec) = self.state.color_mode.clone() else {
+            return Ok(());
+        };
+        let tint = tint.clamp(0.0, 1.0);
+        self.state.color_values = [tint, 0.0, 0.0, 0.0];
+        match spec.name.as_str() {
+            "None" => {
+                self.state.paint = Paint::gray(1.0);
+                self.state.resolved_alt = (DeviceColorMode::Gray, [1.0, 0.0, 0.0, 0.0]);
+            }
+            "All" => {
+                // PostScript PLRM §4.8.4: /All applies tint directly to all colorants.
+                let gray = (1.0 - tint).clamp(0.0, 1.0);
+                self.state.paint = Paint::gray(gray);
+                self.state.resolved_alt = (DeviceColorMode::Gray, [gray, 0.0, 0.0, 0.0]);
+            }
+            _ => {
+                let (alt, comps) = self.eval_separation_tint(&spec, tint, proc_depth)?;
+                self.state.paint = alt.paint_from(comps);
+                self.state.resolved_alt = (alt, comps);
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_separation_tint(
+        &mut self,
+        spec: &SeparationSpec,
+        tint: f32,
+        proc_depth: usize,
+    ) -> Result<(DeviceColorMode, [f32; 4]), ReflowError> {
+        let base_len = self.ostack.len();
+        self.push(PsValue::Number(f64::from(tint)))?;
+        let _flow = self.exec_value(spec.tint_transform.clone(), None, proc_depth + 1)?;
+        let ncomp = spec.alternate.components();
+        if self.ostack.len() < base_len + ncomp {
+            self.ostack.truncate(base_len);
+            return Err(ReflowError::Corrupt(
+                "EPS Separation tint transform stack underflow",
+            ));
+        }
+        let mut comps = [0.0_f32; 4];
+        match spec.alternate {
+            DeviceColorMode::Gray => {
+                comps[0] = self.pop_f32()?.clamp(0.0, 1.0);
+            }
+            DeviceColorMode::Rgb => {
+                comps[2] = self.pop_f32()?.clamp(0.0, 1.0);
+                comps[1] = self.pop_f32()?.clamp(0.0, 1.0);
+                comps[0] = self.pop_f32()?.clamp(0.0, 1.0);
+            }
+            DeviceColorMode::Cmyk => {
+                comps[3] = self.pop_f32()?.clamp(0.0, 1.0);
+                comps[2] = self.pop_f32()?.clamp(0.0, 1.0);
+                comps[1] = self.pop_f32()?.clamp(0.0, 1.0);
+                comps[0] = self.pop_f32()?.clamp(0.0, 1.0);
+            }
+        }
+        self.ostack.truncate(base_len);
+        Ok((spec.alternate, comps))
+    }
+
+    fn op_image(
+        &mut self,
+        lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<(), ReflowError> {
         let top = self.pop()?;
         if let PsValue::Dict(id) = top {
-            return self.op_image_dict(id, false, lexer);
+            return self.op_image_dict(id, false, lexer, proc_depth);
         }
         // Level 1 5-operand grayscale image: `width height bits matrix proc image`.
         let proc_val = top;
@@ -4133,21 +4401,29 @@ impl Interpreter<'_> {
         let height = self.pop_f32()?.round() as u32;
         let width = self.pop_f32()?.round() as u32;
         self.emit_ps_image(
-            width,
-            height,
-            bpc,
-            matrix,
+            PsImageGeometry {
+                width,
+                height,
+                bpc,
+                matrix,
+            },
             ColorMode::Gray,
+            None,
             None,
             &proc_val,
             lexer,
+            proc_depth,
         )
     }
 
-    fn op_imagemask(&mut self, lexer: Option<&mut Lexer<'_>>) -> Result<(), ReflowError> {
+    fn op_imagemask(
+        &mut self,
+        lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<(), ReflowError> {
         let top = self.pop()?;
         if let PsValue::Dict(id) = top {
-            return self.op_image_dict(id, true, lexer);
+            return self.op_image_dict(id, true, lexer, proc_depth);
         }
         // Level 1 5-operand stencil mask: `width height polarity matrix proc imagemask`.
         let proc_val = top;
@@ -4156,35 +4432,67 @@ impl Interpreter<'_> {
         let height = self.pop_f32()?.round() as u32;
         let width = self.pop_f32()?.round() as u32;
         self.emit_ps_image(
-            width,
-            height,
-            1,
-            matrix,
+            PsImageGeometry {
+                width,
+                height,
+                bpc: 1,
+                matrix,
+            },
             ColorMode::Gray,
             Some(polarity),
+            None,
             &proc_val,
             lexer,
+            proc_depth,
         )
     }
 
-    fn op_colorimage(&mut self, lexer: Option<&mut Lexer<'_>>) -> Result<(), ReflowError> {
-        // Level 1 `width height bits matrix proc multi ncomp colorimage`.
+    fn op_colorimage(
+        &mut self,
+        lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<(), ReflowError> {
+        // Level 1 `width height bits matrix proc0 [..procN-1] multi ncomp colorimage`.
         let ncomp = self.pop_f32()?.round() as u32;
         let multi = self.pop_bool()?;
-        if multi {
-            return Err(ReflowError::unsupported(
-                "multi-source planar colorimage in EPS",
-            ));
-        }
-        let color_mode = match ncomp {
-            1 => ColorMode::Gray,
-            3 => ColorMode::Rgb,
-            4 => ColorMode::Cmyk,
+        let dev_mode = match ncomp {
+            1 => DeviceColorMode::Gray,
+            3 => DeviceColorMode::Rgb,
+            4 => DeviceColorMode::Cmyk,
             _ => {
                 return Err(ReflowError::Corrupt(
                     "invalid component count in colorimage",
                 ));
             }
+        };
+        if multi {
+            let count = ncomp as usize;
+            let mut sources = Vec::with_capacity(count);
+            for _ in 0..count {
+                sources.push(self.pop()?);
+            }
+            sources.reverse();
+            let matrix = self.pop_matrix()?;
+            let bpc = self.pop_f32()?.round() as u32;
+            let height = self.pop_f32()?.round() as u32;
+            let width = self.pop_f32()?.round() as u32;
+            return self.emit_ps_multi_image(
+                PsImageGeometry {
+                    width,
+                    height,
+                    bpc,
+                    matrix,
+                },
+                dev_mode,
+                &sources,
+                lexer,
+                proc_depth,
+            );
+        }
+        let color_mode = match dev_mode {
+            DeviceColorMode::Gray => ColorMode::Gray,
+            DeviceColorMode::Rgb => ColorMode::Rgb,
+            DeviceColorMode::Cmyk => ColorMode::Cmyk,
         };
         let proc_val = self.pop()?;
         let matrix = self.pop_matrix()?;
@@ -4192,7 +4500,18 @@ impl Interpreter<'_> {
         let height = self.pop_f32()?.round() as u32;
         let width = self.pop_f32()?.round() as u32;
         self.emit_ps_image(
-            width, height, bpc, matrix, color_mode, None, &proc_val, lexer,
+            PsImageGeometry {
+                width,
+                height,
+                bpc,
+                matrix,
+            },
+            color_mode,
+            None,
+            None,
+            &proc_val,
+            lexer,
+            proc_depth,
         )
     }
 
@@ -4201,6 +4520,7 @@ impl Interpreter<'_> {
         id: DictId,
         is_mask: bool,
         lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
     ) -> Result<(), ReflowError> {
         let width = self
             .dict_get(id, "Width")
@@ -4231,48 +4551,113 @@ impl Interpreter<'_> {
         let source = self.dict_get(id, "DataSource").ok_or(ReflowError::Corrupt(
             "missing /DataSource in EPS image dict",
         ))?;
+        let decode_pair = self.dict_get(id, "Decode").and_then(|v| match v {
+            PsValue::Array(slice) => {
+                let items = self.array_slice(slice).ok()?;
+                Some((items.first()?.as_f32()?, items.get(1)?.as_f32()?))
+            }
+            _ => None,
+        });
         let mask_polarity = if is_mask {
-            let invert = self
-                .dict_get(id, "Decode")
-                .and_then(|v| match v {
-                    PsValue::Array(slice) => self
-                        .array_slice(slice)
-                        .ok()
-                        .and_then(|items| items.first()?.as_f32()),
-                    _ => None,
-                })
-                .is_some_and(|d0| d0 == 1.0);
+            let invert = decode_pair.is_some_and(|(d0, _)| d0 == 1.0);
             Some(!invert)
         } else {
             None
         };
-        self.emit_ps_image(
+        let multi = self
+            .dict_get(id, "MultipleDataSources")
+            .and_then(|v| match v {
+                PsValue::Bool(flag) => Some(flag),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let color_mode = self.state.color_mode.clone();
+        let geom = PsImageGeometry {
             width,
             height,
             bpc,
             matrix,
-            self.state.color_mode,
+        };
+        if !is_mask && multi {
+            let PsValue::Array(slice) = source else {
+                return Err(ReflowError::Corrupt(
+                    "expected DataSource array for MultipleDataSources image dict",
+                ));
+            };
+            let sources = self.array_slice(slice)?.to_vec();
+            match &color_mode {
+                ColorMode::Gray if sources.len() == 1 => {
+                    return self.emit_ps_multi_image(
+                        geom,
+                        DeviceColorMode::Gray,
+                        &sources,
+                        lexer,
+                        proc_depth,
+                    );
+                }
+                ColorMode::Rgb if sources.len() == 3 => {
+                    return self.emit_ps_multi_image(
+                        geom,
+                        DeviceColorMode::Rgb,
+                        &sources,
+                        lexer,
+                        proc_depth,
+                    );
+                }
+                ColorMode::Cmyk if sources.len() == 4 => {
+                    return self.emit_ps_multi_image(
+                        geom,
+                        DeviceColorMode::Cmyk,
+                        &sources,
+                        lexer,
+                        proc_depth,
+                    );
+                }
+                ColorMode::Separation(_) if sources.len() == 1 => {
+                    return self.emit_ps_image(
+                        geom,
+                        color_mode,
+                        None,
+                        decode_pair,
+                        &sources[0],
+                        lexer,
+                        proc_depth,
+                    );
+                }
+                _ => {
+                    return Err(ReflowError::Corrupt(
+                        "mismatched DataSource count for MultipleDataSources image dict",
+                    ));
+                }
+            }
+        }
+        self.emit_ps_image(
+            geom,
+            color_mode,
             mask_polarity,
+            decode_pair,
             &source,
             lexer,
+            proc_depth,
         )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "PostScript image/imagemask operator parameters"
-    )]
     fn emit_ps_image(
         &mut self,
-        width: u32,
-        height: u32,
-        bpc: u32,
-        image_matrix: Matrix,
+        geom: PsImageGeometry,
         color_mode: ColorMode,
         mask_polarity: Option<bool>,
+        decode_pair: Option<(f32, f32)>,
         source: &PsValue,
         lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
     ) -> Result<(), ReflowError> {
+        let PsImageGeometry {
+            width,
+            height,
+            bpc,
+            matrix: image_matrix,
+        } = geom;
         if width == 0 || height == 0 || !matches!(bpc, 1 | 2 | 4 | 8) {
             return Err(ReflowError::Corrupt(
                 "invalid EPS image geometry or bit depth",
@@ -4281,8 +4666,8 @@ impl Interpreter<'_> {
         let comps: usize = if mask_polarity.is_some() {
             1
         } else {
-            match color_mode {
-                ColorMode::Gray => 1,
+            match &color_mode {
+                ColorMode::Gray | ColorMode::Separation(_) => 1,
                 ColorMode::Rgb => 3,
                 ColorMode::Cmyk => 4,
             }
@@ -4304,52 +4689,7 @@ impl Interpreter<'_> {
             .filter(|&n| n <= self.limits.max_decoded_stream)
             .ok_or(ReflowError::LimitExceeded("EPS image stream"))?;
 
-        let raw = match source {
-            PsValue::String(slice) => {
-                let mut out = self.string_bytes(*slice)?.to_vec();
-                out.resize(raw_needed, 0);
-                out
-            }
-            PsValue::CurrentFile(filters) => {
-                let lex = lexer.ok_or_else(|| {
-                    ReflowError::unsupported("inline image data inside nested procedure")
-                })?;
-                let mut out =
-                    lex.read_filtered_stream(filters, raw_needed, self.limits.max_decoded_stream)?;
-                out.resize(raw_needed, 0);
-                out
-            }
-            PsValue::Proc(tokens) => {
-                if let Some(Token::String(bytes)) = tokens.first()
-                    && tokens.len() == 1
-                {
-                    let mut out = bytes.clone();
-                    out.resize(raw_needed, 0);
-                    out
-                } else {
-                    let lex = lexer.ok_or_else(|| {
-                        ReflowError::unsupported("inline image data inside nested procedure")
-                    })?;
-                    let is_hex = tokens
-                        .iter()
-                        .any(|t| matches!(t, Token::Operator(op) if op == "readhexstring"));
-                    let is_raw = tokens
-                        .iter()
-                        .any(|t| matches!(t, Token::Operator(op) if op == "readstring"));
-                    if is_hex {
-                        lex.read_inline_hex(raw_needed, self.limits.max_decoded_stream)?
-                    } else if is_raw {
-                        lex.read_raw_bytes(raw_needed, self.limits.max_decoded_stream)?
-                    } else {
-                        return Err(ReflowError::unsupported("EPS image data procedure"));
-                    }
-                }
-            }
-            _ => {
-                return Err(ReflowError::unsupported("EPS image DataSource"));
-            }
-        };
-
+        let raw = self.read_single_image_source(source, raw_needed, lexer, proc_depth)?;
         let mut samples = unpack_image_samples(&raw, width, height, comps, bpc, decoded_bytes);
         let Some(inv) = image_matrix.invert() else {
             return Ok(());
@@ -4359,6 +4699,9 @@ impl Interpreter<'_> {
         let transform = unit_to_img.concat(inv).concat(self.state.ctm);
 
         if let Some(polarity) = mask_polarity {
+            if self.state.is_none_colorant() {
+                return Ok(());
+            }
             if !polarity {
                 for s in &mut samples {
                     *s = 255 - *s;
@@ -4382,11 +4725,88 @@ impl Interpreter<'_> {
                 transform,
                 paint: self.state.paint.clone(),
             })?;
+        } else if let ColorMode::Separation(spec) = color_mode {
+            let (d0, d1) = decode_pair.unwrap_or((0.0, 1.0));
+            match spec.name.as_str() {
+                "None" => return Ok(()),
+                "All" => {
+                    for s in &mut samples {
+                        let t = (d0 + (f32::from(*s) / 255.0) * (d1 - d0)).clamp(0.0, 1.0);
+                        *s = ((1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8;
+                    }
+                    let raster = Arc::new(Raster {
+                        width,
+                        height,
+                        components: 1,
+                        has_alpha: false,
+                        samples: RasterSamples::Eight(samples),
+                    });
+                    let image = Image::new(
+                        (width, height),
+                        8,
+                        ImageKind::Color(ColorSpace::device_gray()),
+                        Arc::new(EpsImageSource { raster }),
+                    );
+                    self.emit_event(Event::FillImage {
+                        image,
+                        transform,
+                        alpha: 1.0,
+                        params: ColorParams::default(),
+                    })?;
+                }
+                _ => {
+                    let alt_comps = spec.alternate.components();
+                    let expanded_len = pixels
+                        .checked_mul(alt_comps)
+                        .filter(|&n| n <= self.limits.max_bitmap)
+                        .ok_or(ReflowError::LimitExceeded("EPS image bitmap"))?;
+                    let mut lut: [Option<[u8; 4]>; 256] = [None; 256];
+                    let mut expanded = Vec::with_capacity(expanded_len);
+                    for &s in &samples {
+                        let idx = usize::from(s);
+                        let mapped = if let Some(entry) = lut[idx] {
+                            entry
+                        } else {
+                            let t = (d0 + (f32::from(s) / 255.0) * (d1 - d0)).clamp(0.0, 1.0);
+                            let (_, vals) = self.eval_separation_tint(&spec, t, proc_depth)?;
+                            let entry = [
+                                (vals[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (vals[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (vals[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                                (vals[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+                            ];
+                            lut[idx] = Some(entry);
+                            entry
+                        };
+                        expanded.extend_from_slice(&mapped[..alt_comps]);
+                    }
+                    let raster = Arc::new(Raster {
+                        width,
+                        height,
+                        components: alt_comps as u8,
+                        has_alpha: false,
+                        samples: RasterSamples::Eight(expanded),
+                    });
+                    let image = Image::new(
+                        (width, height),
+                        8,
+                        ImageKind::Color(spec.alternate.to_color_space()),
+                        Arc::new(EpsImageSource { raster }),
+                    );
+                    self.emit_event(Event::FillImage {
+                        image,
+                        transform,
+                        alpha: 1.0,
+                        params: ColorParams::default(),
+                    })?;
+                }
+            }
         } else {
             let space = match color_mode {
                 ColorMode::Gray => ColorSpace::device_gray(),
                 ColorMode::Rgb => ColorSpace::device_rgb(),
                 ColorMode::Cmyk => ColorSpace::device_cmyk(),
+                ColorMode::Separation(_) => unreachable!(),
             };
             let raster = Arc::new(Raster {
                 width,
@@ -4409,6 +4829,277 @@ impl Interpreter<'_> {
             })?;
         }
         Ok(())
+    }
+
+    fn emit_ps_multi_image(
+        &mut self,
+        geom: PsImageGeometry,
+        dev_mode: DeviceColorMode,
+        sources: &[PsValue],
+        lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<(), ReflowError> {
+        let PsImageGeometry {
+            width,
+            height,
+            bpc,
+            matrix: image_matrix,
+        } = geom;
+        if width == 0 || height == 0 || !matches!(bpc, 1 | 2 | 4 | 8) {
+            return Err(ReflowError::Corrupt(
+                "invalid EPS colorimage geometry or bit depth",
+            ));
+        }
+        let comps = dev_mode.components();
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(ReflowError::LimitExceeded("EPS image dimensions"))?;
+        let decoded_bytes = pixels
+            .checked_mul(comps)
+            .filter(|&n| n <= self.limits.max_bitmap)
+            .ok_or(ReflowError::LimitExceeded("EPS image bitmap"))?;
+        let plane_bits_per_row = (width as usize)
+            .checked_mul(bpc as usize)
+            .ok_or(ReflowError::LimitExceeded("EPS image row width"))?;
+        let plane_row_bytes = plane_bits_per_row.div_ceil(8);
+        let plane_bytes_needed = plane_row_bytes
+            .checked_mul(height as usize)
+            .ok_or(ReflowError::LimitExceeded("EPS image stream"))?;
+        let _total_raw_needed = plane_bytes_needed
+            .checked_mul(comps)
+            .filter(|&n| n <= self.limits.max_decoded_stream)
+            .ok_or(ReflowError::LimitExceeded("EPS image stream"))?;
+
+        let planes =
+            self.read_multi_channel_planes(sources, plane_bytes_needed, lexer, proc_depth)?;
+        let Some(inv) = image_matrix.invert() else {
+            return Ok(());
+        };
+        let mut samples = vec![0_u8; decoded_bytes];
+        for (channel, plane) in planes.iter().enumerate() {
+            unpack_plane_into_interleaved(plane, width, height, bpc, comps, channel, &mut samples);
+        }
+
+        let unit_to_img = Matrix::new(width as f32, 0.0, 0.0, -(height as f32), 0.0, height as f32);
+        let transform = unit_to_img.concat(inv).concat(self.state.ctm);
+        let raster = Arc::new(Raster {
+            width,
+            height,
+            components: comps as u8,
+            has_alpha: false,
+            samples: RasterSamples::Eight(samples),
+        });
+        let image = Image::new(
+            (width, height),
+            8,
+            ImageKind::Color(dev_mode.to_color_space()),
+            Arc::new(EpsImageSource { raster }),
+        );
+        self.emit_event(Event::FillImage {
+            image,
+            transform,
+            alpha: 1.0,
+            params: ColorParams::default(),
+        })
+    }
+
+    fn read_single_image_source(
+        &mut self,
+        source: &PsValue,
+        raw_needed: usize,
+        lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<Vec<u8>, ReflowError> {
+        match source {
+            PsValue::String(slice) => {
+                let mut out = self.string_bytes(*slice)?.to_vec();
+                out.resize(raw_needed, 0);
+                Ok(out)
+            }
+            PsValue::CurrentFile(filters) => {
+                let lex = lexer.ok_or_else(|| {
+                    ReflowError::unsupported("inline image data inside nested procedure")
+                })?;
+                let mut out =
+                    lex.read_filtered_stream(filters, raw_needed, self.limits.max_decoded_stream)?;
+                out.resize(raw_needed, 0);
+                Ok(out)
+            }
+            PsValue::Proc(tokens) => {
+                if let [Token::String(bytes)] = tokens.as_slice() {
+                    let mut out = bytes.clone();
+                    out.resize(raw_needed, 0);
+                    return Ok(out);
+                }
+                let is_hex = tokens
+                    .iter()
+                    .any(|t| matches!(t, Token::Operator(op) if op == "readhexstring"));
+                let is_raw = tokens
+                    .iter()
+                    .any(|t| matches!(t, Token::Operator(op) if op == "readstring"));
+                if is_hex {
+                    let lex = lexer.ok_or_else(|| {
+                        ReflowError::unsupported("inline image data inside nested procedure")
+                    })?;
+                    lex.read_inline_hex(raw_needed, self.limits.max_decoded_stream)
+                } else if is_raw {
+                    let lex = lexer.ok_or_else(|| {
+                        ReflowError::unsupported("inline image data inside nested procedure")
+                    })?;
+                    lex.consume_single_token_delimiter();
+                    lex.read_raw_bytes(raw_needed, self.limits.max_decoded_stream)
+                } else {
+                    let mut planes = self.read_multi_channel_planes(
+                        std::slice::from_ref(source),
+                        raw_needed,
+                        lexer,
+                        proc_depth,
+                    )?;
+                    Ok(planes.pop().unwrap_or_else(|| vec![0_u8; raw_needed]))
+                }
+            }
+            PsValue::ExecName(_) | PsValue::Operator(_) => {
+                let mut planes = self.read_multi_channel_planes(
+                    std::slice::from_ref(source),
+                    raw_needed,
+                    lexer,
+                    proc_depth,
+                )?;
+                Ok(planes.pop().unwrap_or_else(|| vec![0_u8; raw_needed]))
+            }
+            _ => Err(ReflowError::unsupported("EPS image DataSource")),
+        }
+    }
+
+    fn read_multi_channel_planes(
+        &mut self,
+        sources: &[PsValue],
+        plane_bytes_needed: usize,
+        mut lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<Vec<Vec<u8>>, ReflowError> {
+        let mut planes: Vec<Vec<u8>> = (0..sources.len())
+            .map(|_| Vec::with_capacity(plane_bytes_needed))
+            .collect();
+        let mut done = vec![false; sources.len()];
+
+        let uses_stream_proc = sources.iter().any(|src| {
+            matches!(
+                src,
+                PsValue::Proc(tokens) if !matches!(tokens.as_slice(), [Token::String(_)])
+            ) || matches!(src, PsValue::ExecName(_) | PsValue::Operator(_))
+        });
+        if uses_stream_proc && let Some(lex) = lexer.as_deref_mut() {
+            lex.consume_single_token_delimiter();
+        }
+
+        while planes
+            .iter()
+            .zip(done.iter())
+            .any(|(plane, &is_done)| !is_done && plane.len() < plane_bytes_needed)
+        {
+            self.tick()?;
+            let mut made_progress = false;
+            for (c, src) in sources.iter().enumerate() {
+                if done[c] || planes[c].len() >= plane_bytes_needed {
+                    done[c] = true;
+                    continue;
+                }
+                match src {
+                    PsValue::String(slice) => {
+                        let bytes = self.string_bytes(*slice)?;
+                        let take = bytes.len().min(plane_bytes_needed - planes[c].len());
+                        planes[c].extend_from_slice(&bytes[..take]);
+                        planes[c].resize(plane_bytes_needed, 0);
+                        done[c] = true;
+                        made_progress = true;
+                    }
+                    PsValue::CurrentFile(filters) => {
+                        let lex = lexer.as_deref_mut().ok_or_else(|| {
+                            ReflowError::unsupported("inline image data inside nested procedure")
+                        })?;
+                        let remaining = plane_bytes_needed - planes[c].len();
+                        let decoded = lex.read_filtered_stream(
+                            filters,
+                            remaining,
+                            self.limits.max_decoded_stream,
+                        )?;
+                        let take = decoded.len().min(remaining);
+                        planes[c].extend_from_slice(&decoded[..take]);
+                        planes[c].resize(plane_bytes_needed, 0);
+                        done[c] = true;
+                        made_progress = true;
+                    }
+                    PsValue::Proc(tokens) => {
+                        if let [Token::String(bytes)] = tokens.as_slice() {
+                            let take = bytes.len().min(plane_bytes_needed - planes[c].len());
+                            planes[c].extend_from_slice(&bytes[..take]);
+                            planes[c].resize(plane_bytes_needed, 0);
+                            done[c] = true;
+                            made_progress = true;
+                        } else {
+                            let bytes =
+                                self.exec_image_source_proc(src, lexer.as_deref_mut(), proc_depth)?;
+                            if bytes.is_empty() {
+                                done[c] = true;
+                            } else {
+                                let take = bytes.len().min(plane_bytes_needed - planes[c].len());
+                                planes[c].extend_from_slice(&bytes[..take]);
+                                if planes[c].len() >= plane_bytes_needed {
+                                    done[c] = true;
+                                }
+                                made_progress = true;
+                            }
+                        }
+                    }
+                    PsValue::ExecName(_) | PsValue::Operator(_) => {
+                        let bytes =
+                            self.exec_image_source_proc(src, lexer.as_deref_mut(), proc_depth)?;
+                        if bytes.is_empty() {
+                            done[c] = true;
+                        } else {
+                            let take = bytes.len().min(plane_bytes_needed - planes[c].len());
+                            planes[c].extend_from_slice(&bytes[..take]);
+                            if planes[c].len() >= plane_bytes_needed {
+                                done[c] = true;
+                            }
+                            made_progress = true;
+                        }
+                    }
+                    _ => return Err(ReflowError::unsupported("EPS image DataSource")),
+                }
+            }
+            if !made_progress {
+                break;
+            }
+        }
+        for plane in &mut planes {
+            plane.resize(plane_bytes_needed, 0);
+        }
+        Ok(planes)
+    }
+
+    fn exec_image_source_proc(
+        &mut self,
+        src: &PsValue,
+        lexer: Option<&mut Lexer<'_>>,
+        proc_depth: usize,
+    ) -> Result<Vec<u8>, ReflowError> {
+        let base_len = self.ostack.len();
+        let _flow = self.exec_value(src.clone(), lexer, proc_depth + 1)?;
+        if self.ostack.len() <= base_len {
+            return Err(ReflowError::Corrupt(
+                "EPS colorimage data procedure did not return a string",
+            ));
+        }
+        let returned = self.pop()?;
+        self.ostack.truncate(base_len);
+        let PsValue::String(slice) = returned else {
+            return Err(ReflowError::Corrupt(
+                "EPS colorimage data procedure did not return a string",
+            ));
+        };
+        Ok(self.string_bytes(slice)?.to_vec())
     }
 }
 
@@ -4508,6 +5199,46 @@ fn unpack_image_samples(
         }
     }
     out
+}
+
+fn unpack_plane_into_interleaved(
+    plane: &[u8],
+    width: u32,
+    height: u32,
+    bpc: u32,
+    comps: usize,
+    channel: usize,
+    out: &mut [u8],
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if bpc == 8 {
+        let count = (w * h).min(plane.len());
+        for (px, &val) in plane[..count].iter().enumerate() {
+            if let Some(slot) = out.get_mut(px * comps + channel) {
+                *slot = val;
+            }
+        }
+        return;
+    }
+    let row_bytes = w.saturating_mul(bpc as usize).div_ceil(8);
+    let max_val = (1_u32 << bpc) - 1;
+    for y in 0..h {
+        let row_start = y * row_bytes;
+        let row = plane
+            .get(row_start..row_start + row_bytes)
+            .unwrap_or_default();
+        for x in 0..w {
+            let bit_pos = x * (bpc as usize);
+            let byte = row.get(bit_pos / 8).copied().unwrap_or(0);
+            let shift = 8 - (bpc as usize) - (bit_pos % 8);
+            let val = u32::from((byte >> shift) & (max_val as u8));
+            let expanded = ((val * 255 + max_val / 2) / max_val) as u8;
+            if let Some(slot) = out.get_mut((y * w + x) * comps + channel) {
+                *slot = expanded;
+            }
+        }
+    }
 }
 
 struct EpsImageSource {
@@ -4865,5 +5596,265 @@ showpage\n\
             .display_list(0, &PageOptions::default())
             .expect("display list");
         assert!(list.events().any(|e| matches!(e, Event::StrokePath { .. })));
+    }
+
+    #[test]
+    fn supports_separation_colorspace_spot_all_none_and_images() {
+        // 1. Named spot color with RGB tint transform + currentcolorspace / currentcolor +
+        //    string colorant with [/DeviceCMYK] alternate + /All + /None + overprint queries.
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 100 100\n\
+true setoverprint currentoverprint pop\n\
+1 setoverprintmode currentoverprintmode pop\n\
+currentblackgeneration setblackgeneration\n\
+currentundercolorremoval setundercolorremoval\n\
+[ /Separation /SpotRed /DeviceRGB { dup 0.2 mul 1 exch sub exch dup 0.8 mul 1 exch sub exch 0.9 mul 1 exch sub } ] setcolorspace\n\
+0.5 setcolor\n\
+currentcolorspace pop\n\
+currentcolor pop\n\
+0 0 20 20 rectfill\n\
+[ /Separation (PANTONE 286 C) [/DeviceCMYK] { dup 1.0 mul exch dup 0.6 mul exch dup 0.0 mul exch 0.0 mul } ] setcolorspace\n\
+0.5 setcolor\n\
+20 0 20 20 rectfill\n\
+[ /Separation /All /DeviceGray { 1 exch sub } ] setcolorspace\n\
+0.75 setcolor\n\
+40 0 20 20 rectfill\n\
+[ /Separation /None /DeviceCMYK { pop 0 0 0 0 } ] setcolorspace\n\
+1.0 setcolor\n\
+60 0 20 20 rectfill\n\
+newpath 60 20 moveto 80 40 lineto stroke\n\
+[ /Separation /SpotBlue /DeviceRGB { dup 0.0 mul exch dup 0.5 mul exch 1.0 mul } ] setcolorspace\n\
+<< /ImageType 1 /Width 2 /Height 1 /BitsPerComponent 8 /Decode [0 1] /ImageMatrix [2 0 0 -1 0 1] /DataSource <00ff> >> image\n\
+showpage\n";
+        let doc = open_eps(eps);
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("display list");
+
+        let fills: Vec<&Paint> = list
+            .events()
+            .filter_map(|e| match e {
+                Event::FillPath { paint, .. } => Some(paint),
+                _ => None,
+            })
+            .collect();
+        // /None rectfill and /None stroke must emit ZERO drawing events.
+        assert_eq!(fills.len(), 3, "expected 3 visible fills (excluding /None)");
+        assert!(
+            !list.events().any(|e| matches!(e, Event::StrokePath { .. })),
+            "/None stroke must emit no stroke event"
+        );
+
+        // SpotRed at tint 0.5 -> RGB(1 - 0.1, 1 - 0.4, 1 - 0.45) = (0.9, 0.6, 0.55)
+        assert_eq!(fills[0].components.len(), 3);
+        assert!((fills[0].components[0] - 0.9).abs() < 1e-4);
+        assert!((fills[0].components[1] - 0.6).abs() < 1e-4);
+        assert!((fills[0].components[2] - 0.55).abs() < 1e-4);
+
+        // PANTONE 286 C at tint 0.5 -> CMYK(0.5, 0.3, 0.0, 0.0)
+        assert_eq!(fills[1].components.len(), 4);
+        assert!((fills[1].components[0] - 0.5).abs() < 1e-4);
+        assert!((fills[1].components[1] - 0.3).abs() < 1e-4);
+        assert!((fills[1].components[2] - 0.0).abs() < 1e-4);
+        assert!((fills[1].components[3] - 0.0).abs() < 1e-4);
+
+        // /All at tint 0.75 -> Gray(0.25)
+        assert_eq!(fills[2].components.len(), 1);
+        assert!((fills[2].components[0] - 0.25).abs() < 1e-4);
+
+        // Separation image expanded to RGB: pixel 0 tint=0 -> (0,0,0), pixel 1 tint=1 -> (0,128,255)
+        let img = list
+            .events()
+            .find_map(|e| match e {
+                Event::FillImage { image, .. } => Some(image),
+                _ => None,
+            })
+            .expect("expected Separation FillImage");
+        let raster = img
+            .decode(
+                ImageRequest {
+                    reduce: 0,
+                    limit: usize::MAX,
+                },
+                &CancelToken::new(),
+            )
+            .expect("decode separation image");
+        assert_eq!(raster.components, 3);
+        let RasterSamples::Eight(px) = &raster.samples else {
+            panic!("expected 8-bit samples");
+        };
+        assert_eq!(px.as_slice(), &[0, 0, 0, 0, 128, 255]);
+    }
+
+    #[test]
+    fn supports_multi_source_planar_rgb_and_cmyk_colorimage() {
+        // 1. 3-channel RGB planar row-interleaved hex `colorimage` (2x2, 8-bit).
+        let rgb_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 20 20\n\
+/rbuf 2 string def\n\
+/gbuf 2 string def\n\
+/bbuf 2 string def\n\
+2 2 8 [2 0 0 -2 0 2]\n\
+{ currentfile rbuf readhexstring pop }\n\
+{ currentfile gbuf readhexstring pop }\n\
+{ currentfile bbuf readhexstring pop }\n\
+true 3 colorimage\n\
+ff00\n\
+00ff\n\
+1020\n\
+8040\n\
+3060\n\
+90c0\n\
+showpage\n";
+        let rgb_doc = open_eps(rgb_eps);
+        let rgb_list = rgb_doc
+            .display_list(0, &PageOptions::default())
+            .expect("rgb planar display list");
+        let rgb_img = rgb_list
+            .events()
+            .find_map(|e| match e {
+                Event::FillImage { image, .. } => Some(image),
+                _ => None,
+            })
+            .expect("expected RGB FillImage");
+        let rgb_raster = rgb_img
+            .decode(
+                ImageRequest {
+                    reduce: 0,
+                    limit: usize::MAX,
+                },
+                &CancelToken::new(),
+            )
+            .expect("decode rgb planar");
+        assert_eq!(
+            (rgb_raster.width, rgb_raster.height, rgb_raster.components),
+            (2, 2, 3)
+        );
+        let RasterSamples::Eight(rgb_px) = &rgb_raster.samples else {
+            panic!("expected 8-bit samples");
+        };
+        assert_eq!(
+            rgb_px.as_slice(),
+            &[
+                0xff, 0x00, 0x10, // (0,0)
+                0x00, 0xff, 0x20, // (1,0)
+                0x80, 0x30, 0x90, // (0,1)
+                0x40, 0x60, 0xc0, // (1,1)
+            ]
+        );
+
+        // 2. 4-channel CMYK planar 4-bit static-string `colorimage` (2x1).
+        let cmyk_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 20 10\n\
+2 1 4 [2 0 0 -1 0 1]\n\
+<f0> <0f> <88> <00>\n\
+true 4 colorimage\n\
+showpage\n";
+        let cmyk_doc = open_eps(cmyk_eps);
+        let cmyk_list = cmyk_doc
+            .display_list(0, &PageOptions::default())
+            .expect("cmyk planar display list");
+        let cmyk_img = cmyk_list
+            .events()
+            .find_map(|e| match e {
+                Event::FillImage { image, .. } => Some(image),
+                _ => None,
+            })
+            .expect("expected CMYK FillImage");
+        let cmyk_raster = cmyk_img
+            .decode(
+                ImageRequest {
+                    reduce: 0,
+                    limit: usize::MAX,
+                },
+                &CancelToken::new(),
+            )
+            .expect("decode cmyk planar");
+        assert_eq!(
+            (
+                cmyk_raster.width,
+                cmyk_raster.height,
+                cmyk_raster.components
+            ),
+            (2, 1, 4)
+        );
+        let RasterSamples::Eight(cmyk_px) = &cmyk_raster.samples else {
+            panic!("expected 8-bit samples");
+        };
+        // 4-bit 0x8 -> (8 * 255 + 7) / 15 = 136.
+        assert_eq!(
+            cmyk_px.as_slice(),
+            &[
+                255, 0, 136, 0, // pixel 0
+                0, 255, 136, 0, // pixel 1
+            ]
+        );
+
+        // 3. Binary `readstring` multi-source RGB `colorimage` aligns after newline delimiter.
+        let mut bin_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 10 10\n\
+/r 2 string def /g 2 string def /b 2 string def\n\
+2 1 8 [2 0 0 -1 0 1]\n\
+{ currentfile r readstring pop }\n\
+{ currentfile g readstring pop }\n\
+{ currentfile b readstring pop }\n\
+true 3 colorimage\n"
+            .to_vec();
+        bin_eps.extend_from_slice(&[10, 20, 30, 40, 50, 60]);
+        bin_eps.extend_from_slice(b"\nshowpage\n");
+        let bin_doc = open(Arc::from(bin_eps), &OpenOptions::default()).expect("binary multi");
+        let bin_list = bin_doc
+            .display_list(0, &PageOptions::default())
+            .expect("binary display list");
+        let bin_img = bin_list
+            .events()
+            .find_map(|e| match e {
+                Event::FillImage { image, .. } => Some(image),
+                _ => None,
+            })
+            .expect("expected binary FillImage");
+        let bin_raster = bin_img
+            .decode(
+                ImageRequest {
+                    reduce: 0,
+                    limit: usize::MAX,
+                },
+                &CancelToken::new(),
+            )
+            .expect("decode binary");
+        let RasterSamples::Eight(bin_px) = &bin_raster.samples else {
+            panic!("expected 8-bit samples");
+        };
+        assert_eq!(bin_px.as_slice(), &[10, 30, 50, 20, 40, 60]);
+    }
+
+    #[test]
+    fn separation_tint_transform_and_colorimage_proc_honor_step_limits() {
+        let mut limits = Limits::default();
+        limits.max_script_steps = 5_000;
+        limits.max_depth = 8;
+        let opts = OpenOptions {
+            limits,
+            ..OpenOptions::default()
+        };
+
+        // Infinite loop inside a Separation tint-transform procedure aborts with LimitExceeded.
+        let evil_sep = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 10 10\n\
+[ /Separation /EvilSpot /DeviceRGB { { } loop } ] setcolorspace\n\
+0.5 setcolor\n";
+        assert!(matches!(
+            open(Arc::from(&evil_sep[..]), &opts),
+            Err(ReflowError::LimitExceeded(_))
+        ));
+
+        // Infinite loop inside a multi-source colorimage procedure aborts with LimitExceeded.
+        let evil_img = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 10 10\n\
+2 1 8 [2 0 0 -1 0 1] { { } loop } { <0000> } { <0000> } true 3 colorimage\n";
+        assert!(matches!(
+            open(Arc::from(&evil_img[..]), &opts),
+            Err(ReflowError::LimitExceeded(_))
+        ));
     }
 }

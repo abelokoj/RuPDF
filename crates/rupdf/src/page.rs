@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 use rupdf_color::{ColorSpace, Separations};
 use rupdf_core::{CancelToken, Diagnostics, IntRect, Limits, Matrix, Rect};
 use rupdf_display::{
-    DEFAULT_MAX_CHARS, DEFAULT_MAX_EVENTS, DEFAULT_MAX_FORM_EXPANSIONS, DisplayList, Link,
-    PageOptions, PageParts, Usage,
+    DEFAULT_MAX_CHARS, DEFAULT_MAX_EVENTS, DEFAULT_MAX_FORM_EXPANSIONS,
+    DEFAULT_MAX_NESTED_FORM_EXPANSIONS, DisplayList, Link, PageOptions, PageParts, Usage,
 };
 #[cfg(feature = "pdf")]
 use rupdf_pdf::content::{PageChange, Presentation, Transition as PdfTransition};
@@ -361,9 +361,10 @@ impl Page {
 
     /// Returns the recorded [`DisplayList`] for this page with custom [`DisplayOptions`].
     ///
-    /// Interpretation budgets (`max_form_expansions`, `max_events`, `max_chars`) are capped by the
-    /// parent document's [`Limits`] so hostile nested Form `XObject` streams abort before
-    /// allocating a full [`DisplayList`].
+    /// Untouched default interpretation budgets (`max_form_expansions`,
+    /// `max_nested_form_expansions`, `max_events`, `max_chars`) are bounded by the parent
+    /// document's [`Limits`], while explicit caller overrides (including raised limits or `None`)
+    /// are preserved verbatim.
     ///
     /// # Errors
     ///
@@ -375,6 +376,7 @@ impl Page {
         let matches_default_budgets = effective.usage == Usage::View
             && effective.parts == PageParts::All
             && effective.max_form_expansions == default_opts.max_form_expansions
+            && effective.max_nested_form_expansions == default_opts.max_nested_form_expansions
             && effective.max_events == default_opts.max_events
             && effective.max_chars == default_opts.max_chars;
         if matches_default_budgets && let Some(cached) = self.cached_default_list.get() {
@@ -622,24 +624,54 @@ impl Page {
     }
 }
 
-/// Applies document-level [`Limits`] caps onto `options`'s interpretation budgets.
+/// Applies document-level [`Limits`] caps onto untouched default interpretation budgets while
+/// preserving explicit caller overrides (including raised limits or `None`).
 fn apply_document_budgets(options: &DisplayOptions, limits: Limits) -> DisplayOptions {
-    let (doc_forms, doc_events, doc_chars) = budgets_from_limits(limits);
+    let (doc_flat_forms, doc_nested_forms, doc_events, doc_chars) = budgets_from_limits(limits);
     let mut effective = options.clone();
-    effective.max_form_expansions = effective.max_form_expansions.map(|v| v.min(doc_forms));
-    effective.max_events = effective.max_events.map(|v| v.min(doc_events));
-    effective.max_chars = effective.max_chars.map(|v| v.min(doc_chars));
+    effective.max_form_expansions = resolve_budget(
+        effective.max_form_expansions,
+        DEFAULT_MAX_FORM_EXPANSIONS,
+        doc_flat_forms,
+    );
+    effective.max_nested_form_expansions = resolve_budget(
+        effective.max_nested_form_expansions,
+        DEFAULT_MAX_NESTED_FORM_EXPANSIONS,
+        doc_nested_forms,
+    );
+    effective.max_events = resolve_budget(effective.max_events, DEFAULT_MAX_EVENTS, doc_events);
+    effective.max_chars = resolve_budget(effective.max_chars, DEFAULT_MAX_CHARS, doc_chars);
     effective
 }
 
-/// Derives per-page interpretation budgets `(max_form_expansions, max_events, max_chars)` from
-/// document [`Limits`].
-fn budgets_from_limits(limits: Limits) -> (usize, usize, usize) {
-    let form_expansions = limits
+/// Caps an untouched default budget by `doc_cap`, while honoring any explicit caller override.
+const fn resolve_budget(
+    requested: Option<usize>,
+    default_val: usize,
+    doc_cap: usize,
+) -> Option<usize> {
+    match requested {
+        Some(v) if v == default_val => Some(v.min(doc_cap)),
+        other => other,
+    }
+}
+
+/// Derives per-page interpretation budgets
+/// `(max_form_expansions, max_nested_form_expansions, max_events, max_chars)` from document
+/// [`Limits`].
+fn budgets_from_limits(limits: Limits) -> (usize, usize, usize, usize) {
+    let flat_form_expansions =
+        (limits.max_decoded_stream / 512).clamp(1_024, DEFAULT_MAX_FORM_EXPANSIONS);
+    let nested_form_expansions = limits
         .max_depth
         .saturating_mul(16)
-        .clamp(16, DEFAULT_MAX_FORM_EXPANSIONS);
+        .clamp(16, DEFAULT_MAX_NESTED_FORM_EXPANSIONS);
     let event_budget = (limits.max_decoded_stream / 256).clamp(1_024, DEFAULT_MAX_EVENTS);
     let char_budget = (limits.max_decoded_stream / 256).clamp(1_024, DEFAULT_MAX_CHARS);
-    (form_expansions, event_budget, char_budget)
+    (
+        flat_form_expansions,
+        nested_form_expansions,
+        event_budget,
+        char_budget,
+    )
 }

@@ -20,8 +20,8 @@ use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile, SeparationBehavior, Se
 use rupdf_core::options::Options;
 use rupdf_core::{CancelToken, ColorRgba8, IntRect, Limits, Matrix, Point, Quad, Rect};
 use rupdf_display::{
-    Device, DeviceError, DisplayList, Event, Group, Link, PageError, PageOptions, PageParts,
-    PagedDocument, Paint, ReplayOptions, Tile, Usage,
+    Device, DeviceError, DisplayList, Event, Group, Link, PageError, PagedDocument, Paint,
+    ReplayOptions, Tile,
 };
 use rupdf_font::Font;
 use rupdf_ocr::{
@@ -43,10 +43,11 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options, hex_lower,
-    is_avif_file, is_null_output, is_pixmap_blank, is_stext_backed_format, merged_resource_dirs,
-    parse_byte_size, parse_colorspace, parse_hex_rgb, parse_reading_order_arg, pixmap_image_header,
-    pixmap_into_image_data,
+    OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options,
+    format_page_error_with_hint, hex_lower, is_avif_file, is_null_output, is_pixmap_blank,
+    is_stext_backed_format, merged_resource_dirs, page_options_with_form_limit, parse_byte_size,
+    parse_colorspace, parse_hex_rgb, parse_reading_order_arg, pixmap_image_header,
+    pixmap_into_image_data, resolve_max_form_expansions,
 };
 use crate::pages::parse_page_ranges;
 
@@ -76,6 +77,7 @@ const DRAW_LONG: &[LongFlag] = &[
     LongFlag::value("separations"),
     LongFlag::value("clip"),
     LongFlag::value("order"),
+    LongFlag::value("max-form-expansions"),
     LongFlag::switch("strict-warnings"),
 ];
 
@@ -161,6 +163,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .transpose()?;
 
     let memory_limit = parsed.value('m').map(parse_byte_size).transpose()?;
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
     let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
     let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
     let open_opts = build_open_options(&OpenOptionFlags {
@@ -323,6 +326,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     };
 
     let page_box_name = parsed.value('b');
+    let load_cfg = PageLoadConfig {
+        page_box_name,
+        clip_rect,
+        clip_filter,
+        disable_icc,
+        max_form_expansions,
+    };
 
     if let Some(sep_dir) = parsed.long_value("separations") {
         let Some(pdf) = custom_pdf.as_ref().or_else(|| doc.as_pdf()) else {
@@ -335,15 +345,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             Path::new(sep_dir),
             doc.cancel_token(),
             |page_idx| {
-                let list = load_page_list(
-                    &doc,
-                    custom_pdf.as_ref(),
-                    page_idx,
-                    page_box_name,
-                    clip_rect,
-                    clip_filter,
-                    disable_icc,
-                )?;
+                let list = load_page_list(&doc, custom_pdf.as_ref(), page_idx, load_cfg)?;
                 let transform = compute_transform(
                     list.bounds(),
                     dpi_x,
@@ -516,15 +518,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 selected_pages
                     .par_iter()
                     .map(|&page_idx| {
-                        let list = load_page_list(
-                            &doc,
-                            custom_pdf.as_ref(),
-                            page_idx,
-                            page_box_name,
-                            clip_rect,
-                            clip_filter,
-                            disable_icc,
-                        )?;
+                        let list = load_page_list(&doc, custom_pdf.as_ref(), page_idx, load_cfg)?;
                         ocr_display_list(
                             page_idx,
                             list,
@@ -964,10 +958,10 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     });
                     let renderer = get_renderer(transform, None, Vec::new());
                     if no_display_list || renderer.is_single_tile(bounds) {
-                        let mut page_opts = PageOptions::default();
-                        page_opts.usage = Usage::View;
-                        page_opts.parts = PageParts::All;
-                        page_opts.cancel = doc.cancel_token().clone();
+                        let page_opts = page_options_with_form_limit(
+                            doc.cancel_token().clone(),
+                            max_form_expansions,
+                        );
 
                         let pixmap = renderer.render_into_reusing(
                             bounds,
@@ -993,15 +987,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         );
                     }
                 }
-                let list = load_page_list(
-                    &doc,
-                    custom_pdf.as_ref(),
-                    page_idx,
-                    page_box_name,
-                    clip_rect,
-                    clip_filter,
-                    disable_icc,
-                )?;
+                let list = load_page_list(&doc, custom_pdf.as_ref(), page_idx, load_cfg)?;
                 render_with_list((seq, page_idx), list, t0, bufs)
             };
 
@@ -1018,7 +1004,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                 io,
                                 &mut warnings,
                                 quiet,
-                                format!("page {}: {err}", page_idx + 1),
+                                format_page_error_with_hint(page_idx, &err),
                             )?;
                             return Ok(());
                         }
@@ -1244,10 +1230,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                             doc_ref,
                                             custom_pdf_ref,
                                             page_idx,
-                                            page_box_name,
-                                            clip_rect,
-                                            clip_filter,
-                                            disable_icc,
+                                            load_cfg,
                                         ) {
                                             Ok(l) => l,
                                             Err(err) => {
@@ -1366,15 +1349,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     let idx_slice = indexed_pages.as_slice();
                     scope.spawn(move || {
                         for &(seq, idx) in idx_slice {
-                            let res = load_page_list(
-                                doc_ref,
-                                custom_pdf_ref,
-                                idx,
-                                page_box_name,
-                                clip_rect,
-                                clip_filter,
-                                disable_icc,
-                            );
+                            let res = load_page_list(doc_ref, custom_pdf_ref, idx, load_cfg);
                             if tx.send(((seq, idx), res)).is_err() {
                                 break;
                             }
@@ -1550,7 +1525,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             io,
                             &mut warnings,
                             quiet,
-                            format!("page {}: {err}", page_idx + 1),
+                            format_page_error_with_hint(page_idx, &err),
                         )?;
                         return Ok(());
                     }
@@ -1680,15 +1655,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     let pages_slice = selected_pages.as_slice();
                     scope.spawn(move || {
                         for &page_idx in pages_slice {
-                            let res = load_page_list(
-                                doc_ref,
-                                custom_pdf_ref,
-                                page_idx,
-                                page_box_name,
-                                clip_rect,
-                                clip_filter,
-                                disable_icc,
-                            );
+                            let res = load_page_list(doc_ref, custom_pdf_ref, page_idx, load_cfg);
                             if tx.send((page_idx, res)).is_err() {
                                 break;
                             }
@@ -1702,15 +1669,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             } else {
                 for &page_idx in &selected_pages {
                     let t0 = Instant::now();
-                    let res = load_page_list(
-                        &doc,
-                        custom_pdf.as_ref(),
-                        page_idx,
-                        page_box_name,
-                        clip_rect,
-                        clip_filter,
-                        disable_icc,
-                    );
+                    let res = load_page_list(&doc, custom_pdf.as_ref(), page_idx, load_cfg);
                     consume_stream_page(page_idx, res, t0)?;
                 }
             }
@@ -2113,19 +2072,23 @@ fn apply_layer_toggle(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PageLoadConfig<'a> {
+    page_box_name: Option<&'a str>,
+    clip_rect: Option<Rect>,
+    clip_filter: ClipFilter,
+    disable_icc: bool,
+    max_form_expansions: Option<usize>,
+}
+
 fn load_page_list(
     doc: &Document,
     custom_pdf: Option<&PdfDocument>,
     page_idx: usize,
-    page_box_name: Option<&str>,
-    clip_rect: Option<Rect>,
-    clip_filter: ClipFilter,
-    disable_icc: bool,
+    cfg: PageLoadConfig<'_>,
 ) -> CliResult<Arc<DisplayList>> {
-    let mut page_opts = PageOptions::default();
-    page_opts.usage = Usage::View;
-    page_opts.parts = PageParts::All;
-    page_opts.cancel = doc.cancel_token().clone();
+    let page_opts =
+        page_options_with_form_limit(doc.cancel_token().clone(), cfg.max_form_expansions);
 
     let raw = match custom_pdf {
         Some(pdf) => pdf
@@ -2134,7 +2097,7 @@ fn load_page_list(
         None => doc.page(page_idx)?.display_list_with(&page_opts)?,
     };
 
-    let boxed = if let Some(box_name) = page_box_name
+    let boxed = if let Some(box_name) = cfg.page_box_name
         && let Some(pdf) = doc.as_pdf()
     {
         apply_pdf_box_crop(pdf, page_idx, raw, box_name)?
@@ -2142,22 +2105,22 @@ fn load_page_list(
         raw
     };
 
-    let cropped = if let Some(rect) = clip_rect {
+    let cropped = if let Some(rect) = cfg.clip_rect {
         apply_rect_crop(boxed, rect)?
     } else {
         boxed
     };
 
-    let icc_stripped = if disable_icc {
+    let icc_stripped = if cfg.disable_icc {
         strip_display_list_icc(&cropped)
     } else {
         cropped
     };
 
-    if clip_filter == ClipFilter::None {
+    if cfg.clip_filter == ClipFilter::None {
         return Ok(icc_stripped);
     }
-    Ok(filter_display_list_clips(&icc_stripped, clip_filter))
+    Ok(filter_display_list_clips(&icc_stripped, cfg.clip_filter))
 }
 
 fn device_fallback_space(space: &ColorSpace) -> ColorSpace {
@@ -3903,6 +3866,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            -k <mode>      OCR deskew mode (auto, 0=off)\n\
            --order <mode> Text reading order for text/office outputs: auto, stream, layout, visual, tags\n\
+           --max-form-expansions <N> Override per-page Form XObject expansion limit (default: 1000000)\n\
            --strict-warnings Exit non-zero (3) when any warning is emitted\n\
            -i             Ignore per-page errors and continue\n\
            -q / -v        Quiet / verbose output\n\

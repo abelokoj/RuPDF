@@ -23,7 +23,8 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     DirCMapSource, OpenOptionFlags, RunIo, apply_parsed_resource_dirs, build_open_options,
-    hex_lower, merged_resource_dirs, parse_reading_order_arg, write_output_bytes,
+    hex_lower, merged_resource_dirs, page_options_with_form_limit, parse_reading_order_arg,
+    resolve_max_form_expansions, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -37,6 +38,7 @@ const TRACE_LONG: &[LongFlag] = &[
     LongFlag::switch("bbox"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
+    LongFlag::value("max-form-expansions"),
 ];
 
 const GREP_SHORT: &str = "p:iIrEFavbSwclnoHm:qO:P:T:";
@@ -71,6 +73,7 @@ const GREP_LONG: &[LongFlag] = &[
     LongFlag::value("password"),
     LongFlag::value("font-dir"),
     LongFlag::value("cmap-dir"),
+    LongFlag::value("max-form-expansions"),
 ];
 
 const CMAPDUMP_SHORT: &str = "o:F:I:";
@@ -198,6 +201,7 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                -X             Disable document CSS styles\n\
                -b / --bbox    Include explicit page bounding box attributes\n\
                -d             Print event count summary to stderr\n\
+               --max-form-expansions <N>  Override per-page Form XObject expansion limit (default: 1000000)\n\
                --json         Emit JSON trace metadata and event summary",
             io.program
         )?;
@@ -210,6 +214,7 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let include_bbox = parsed.has('b') || parsed.has_long("bbox");
     let password = parsed.value('p').or_else(|| parsed.long_value("password"));
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
 
     let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
     let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
@@ -243,9 +248,10 @@ pub(crate) fn run_trace(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let mut total_stats = EventStats::default();
     let mut page_json = Vec::with_capacity(pages.len());
 
+    let page_opts = page_options_with_form_limit(doc.cancel_token().clone(), max_form_expansions);
     for &page_index in &pages {
         let page = doc.page(page_index)?;
-        let list = page.display_list()?;
+        let list = page.display_list_with(&page_opts)?;
         let bounds = list.bounds();
         let mut stats = EventStats::default();
         stats.record(&list);
@@ -559,6 +565,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     base_open_opts = apply_parsed_resource_dirs(base_open_opts, io, &parsed)?;
 
     let shared_cancel = io.cancel_token();
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
     let search_one = |file_path: &String| -> CliResult<FileGrepResult> {
         let doc = Document::open_with(file_path, &base_open_opts)?;
         if doc.needs_password() {
@@ -572,6 +579,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             None => (0..page_count).collect(),
         };
         let cancel = shared_cancel.clone();
+        let page_opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
 
         let (candidate_pages, cached_pages): (Vec<usize>, BTreeMap<usize, TextPage>) =
             if let Some(ref idx_target) = index_arg
@@ -608,7 +616,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         .par_iter()
                         .map(|&p_idx| -> CliResult<(usize, TextPage)> {
                             let page = doc.page(p_idx)?;
-                            let list = page.display_list()?;
+                            let list = page.display_list_with(&page_opts)?;
                             let tp = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
                             Ok((p_idx, tp))
                         })
@@ -741,7 +749,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     return Ok(collect_page_hits(page_index, cached));
                 }
                 let page = doc.page(page_index)?;
-                let list = page.display_list()?;
+                let list = page.display_list_with(&page_opts)?;
                 let text_page = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
                 Ok(collect_page_hits(page_index, &text_page))
             })
@@ -918,6 +926,7 @@ fn write_grep_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --order <mode>             Text reading order: auto, stream, layout, visual, tags\n\
            -P / --pages <pages>       Restrict search to page range\n\
            -T / --threads <threads>   Worker threads for parallel search\n\
+           --max-form-expansions <N>  Override per-page Form XObject expansion limit (default: 1000000)\n\
            --json                     Emit JSON match report",
         io.program
     )?;
@@ -990,6 +999,7 @@ pub(crate) fn run_cmapdump(args: &[String], io: &mut RunIo<'_>) -> CliResult<()>
     }
 
     let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
     let format_arg = parsed
         .value('F')
         .or_else(|| parsed.long_value("format"))

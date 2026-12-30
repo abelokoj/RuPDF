@@ -164,7 +164,7 @@ This walkthrough performs five everyday document operations in your choice of **
                   << ", Title: " << doc.metadata("title").value_or("(untitled)") << "\n";
 
         // 3. Render page 0 at 150 DPI to PNG
-        auto page = doc.load_page(0);
+        auto page = doc.page(0);
         auto pix = page.render(150.0f);
         pix.save_png("page-1.png");
 

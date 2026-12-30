@@ -13,7 +13,7 @@ The official Python distribution for RuPDF is **`pyrupdf`** (`bindings/python`, 
 
 | Function | Signature | Description |
 |---|---|---|
-| `pyrupdf.version()` | `() -> str` | Build version string (also `pyrupdf.__version__`, e.g. `0.1.0-beta.2`). |
+| `pyrupdf.version()` | `() -> str` | Build version string (also `pyrupdf.__version__`, e.g. `0.1.0-beta.3`). |
 | `pyrupdf.release_date()` | `() -> str` | UTC build/release date string (`YYYY-MM-DD`, also `pyrupdf.__release_date__`). |
 | `pyrupdf.open(...)` | `(path=None, *, stream=None, filetype=None, password=None, width=None, height=None, font_size=None, user_css=None, max_memory=None, cancel=None) -> Document` | Open a document from disk (`PathLike`), bytes (`stream`), or create an empty PDF if both are omitted. |
 | `pyrupdf.open_bytes(...)` | `(data, hint=None, *, password=None, cancel=None) -> Document` | Open a document directly from `bytes` with optional filename/extension/MIME hint. |
@@ -41,9 +41,9 @@ Passing an invalid `dpi` value (`<= 0`, `NaN`, or `inf`) to `render`, `get_pixma
 
 ### Document, Page & Pixmap
 
-- **`Document`.** Context manager (`with pyrupdf.open(...) as doc:`) supporting `len(doc)`, indexing `doc[0]` and `doc[-1]`, slicing `doc[0:3]`, and iteration `for page in doc:`. Key members include `format`, `page_count`, `needs_password`, `is_encrypted`, `is_reflowable`, `is_pdf`, `permissions`, `metadata`, `authenticate(pw)`, `layout(...)`, `reflow(...)`, `outline()`, `get_toc()`, `page_label(i)`, `load_page(i)`, `search_all(needle, options=None, cancel=None)`, `convert_to_file(...)`, `convert_to_bytes(...)`, `save(...)`, `tobytes(...)`, `as_pdf()`, `validate_pdf(...)`, `compare(...)`, and `take_warnings()`.
-- **`Page`.** Geometry and rendering members include `number`/`index`, `rect`/`bounds`, `width`, `height`, `display_list()`, `render(dpi=72.0, rotation=0.0, matrix=None, colorspace=None, alpha=False, transparent=False, clip=None, anti_aliasing=8, bits_per_sample=8, cancel=None)`, and `get_pixmap(...)`. Text and link helpers include `get_textpage(preserve_whitespace=False, tables=True, cancel=None)`, `get_text(format="text", ...)`, `search_for(needle, options=None)`, and `get_links()`.
-- **`Pixmap`.** Properties include `width`, `height`, `n`, `stride`, `samples` (`bytes`), `samples_mv` (zero-copy `memoryview`), `colorspace`, `resolution`, and `pixel(x, y)`. Image transforms and encoders include `clear()`, `invert()`, `invert_luminance()`, `gamma(g)`, `tint(black, white)`, `convert(cs)`, `to_opaque()`, `crop(irect)`, `subsample(shift)`, `deskew()`, `autowarp()`, `to_png()`, `to_jpeg(quality=85)`, `tobytes(output="png", quality=85)`, and `save(path, quality=85)`.
+- **`Document`.** Context manager (`with pyrupdf.open(...) as doc:`) supporting `len(doc)`, indexing `doc[0]` and `doc[-1]`, slicing `doc[0:3]`, and iteration `for page in doc:`. Inspection members cover `format`, `page_count`, `needs_password`, `is_encrypted`, `is_reflowable`, `is_pdf`, `permissions`, `metadata`, `authenticate(pw)`, `layout(...)`, `reflow(...)`, `outline()`, `get_toc()`, `page_label(i)`, and `load_page(i)`. Workflow methods include `search_all(...)`, `convert_to_file(...)`, `convert_to_bytes(...)`, `save(...)`, `tobytes(...)`, `as_pdf()`, `validate_pdf(...)`, `compare(...)`, and `take_warnings()`.
+- **`Page`.** Geometry members include `number`/`index`, `rect`/`bounds`, `width`, `height`, and `display_list()`. Rendering uses `render(dpi=72.0, rotation=0.0, matrix=None, colorspace=None, alpha=False, transparent=False, clip=None, anti_aliasing=8, bits_per_sample=8, cancel=None)` or `get_pixmap(...)`. Text and link helpers include `get_textpage(preserve_whitespace=False, tables=True, cancel=None)`, `get_text(format="text", ...)`, `search_for(needle, options=None)`, and `get_links()`.
+- **`Pixmap`.** Properties include `width`, `height`, `n`, `stride`, `samples` (`bytes`), `samples_mv` (zero-copy `memoryview`), `colorspace`, `resolution`, and `pixel(x, y)`. Image transforms include `clear()`, `invert()`, `invert_luminance()`, `gamma(g)`, `tint(black, white)`, `convert(cs)`, `to_opaque()`, `crop(irect)`, `subsample(shift)`, `deskew()`, and `autowarp()`. Encoders include `to_png()`, `to_jpeg(quality=85)`, `tobytes(output="png", quality=85)`, and `save(path, quality=85)`.
 
 ### Text, Tables & Search
 
@@ -53,7 +53,7 @@ Passing an invalid `dpi` value (`<= 0`, `NaN`, or `inf`) to `render`, `get_pixma
 
 ### PDF Editing, Forms, Redaction & Signing (`PdfDocument`)
 
-- **`PdfDocument`.** Mutable PDF editor supporting snapshot undo/redo (`undo()`, `redo()`, `can_undo`, `can_redo`), page operations (`insert_blank_page`, `delete_page`, `move_page`, `rearrange_pages`, `merge_pdf`, `graft_pages`), and low-level `PdfObject` and `PdfGraftMap` access. Interactive APIs cover `Annotation` (`annotations`, `create_annotation`, `delete_annotation`), `Widget` (`widgets`, `find_widget`, `create_widget`, `set_widget_value`), and `export_xfdf`/`import_xfdf`/`export_fdf`/`import_fdf`. Security and optimization methods include `sign_pkcs12`, `verify_signatures`, `clear_signatures`, `bake`, `redact`, `rewrite_images`, `subset_fonts`, `deduplicate`, `recolor`, `trim`, `poster`, `audit`, `layers`/`set_layer_visible`, `embedded_files`/`add_embedded_file`/`extract_embedded_file`/`delete_embedded_file`, `set_collection`, `embed_invoice`/`extract_invoice`, `set_outline`, `add_ocr_layer`, `save`, and `tobytes`.
+- **`PdfDocument`.** Mutable PDF editor supporting snapshot undo/redo (`undo()`, `redo()`, `can_undo`, `can_redo`), page operations (`insert_blank_page`, `delete_page`, `move_page`, `rearrange_pages`, `merge_pdf`, `graft_pages`), and low-level `PdfObject` and `PdfGraftMap` access. Interactive APIs cover `Annotation` (`annotations`, `create_annotation`, `delete_annotation`), `Widget` (`widgets`, `find_widget`, `create_widget`, `set_widget_value`), and `export_xfdf`/`import_xfdf`/`export_fdf`/`import_fdf`. Security and optimization methods include `sign_pkcs12`, `verify_signatures`, `clear_signatures`, `bake`, `redact`, `rewrite_images`, `subset_fonts`, `deduplicate`, `recolor`, `trim`, `poster`, and `audit`. Layer, attachment, and output helpers cover `layers`/`set_layer_visible`, `embedded_files` (`add`/`extract`/`delete`), `set_collection`, `embed_invoice`/`extract_invoice`, `set_outline`, `add_ocr_layer`, `save`, and `tobytes`.
 
 ### Layout, Writers, Barcodes, OCR & Geometry
 
@@ -110,6 +110,8 @@ with pyrupdf.open("statement.pdf") as doc:
         owner_password="admin",
     )
 
-    report = pyrupdf.validate_pdf(doc, pdf_a="2b")
+# Re-open the redacted output file to verify content and PDF/A conformance
+with pyrupdf.open("statement-redacted.pdf", password="view") as redacted:
+    report = pyrupdf.validate_pdf(redacted, pdf_a="2b")
     print("Valid PDF/A-2b:", report.is_valid, report.violations)
 ```

@@ -2,24 +2,42 @@
 
 RuPDF ships prebuilt beta binaries and installers on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), modular Rust crates (`rupdf` and `ruoffice`), package-manager manifests, and a browser starter WebViewer (`apps/webviewer/`). Native bindings cover Python, C/C++, C# (.NET 8), Java, Android, Apple iOS/macOS, and WebAssembly/TypeScript.
 
-## Prebuilt Beta Releases (`v0.1.0-beta.2`)
+## Which File Should I Download? (`v0.1.0-beta.3`)
 
-Download verified release artifacts directly from **[github.com/abelokoj/RuPDF/releases](https://github.com/abelokoj/RuPDF/releases)** and check every download against `SHA256SUMS.txt`:
+Download verified release artifacts directly from **[github.com/abelokoj/RuPDF/releases](https://github.com/abelokoj/RuPDF/releases)** and check every download against `SHA256SUMS.txt`. Pick the row matching your goal:
+
+| Your System / Goal | Take This File | Then Do This |
+|---|---|---|
+| **Windows desktop viewer** | `RuPDF-Viewer-v0.1.0-beta.3-windows-x64.msi` | Run the installer (supports clean upgrades over older betas) |
+| **Windows command line** | `rupdf-v0.1.0-beta.3-windows-x64.msi` | Run the installer, then open a terminal and run `rupdf --version` |
+| **macOS desktop viewer** | `RuPDF-Viewer-v0.1.0-beta.3-macos-universal.dmg` | Open the `.dmg` and drag `RuPDF Viewer` to Applications |
+| **macOS command line** | `rupdf-v0.1.0-beta.3-macos-universal.tar.gz` | Extract and place `rupdf` on your `PATH` |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0~beta.3_amd64.deb` | Run `sudo apt install ./rupdf_0.1.0~beta.3_amd64.deb` |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0~beta.3-1.x86_64.rpm` | Run `sudo dnf install ./rupdf-0.1.0~beta.3-1.x86_64.rpm` |
+| **Older Linux / Alpine / containers** | `rupdf-v0.1.0-beta.3-linux-x86_64-musl.tar.gz` | Extract and run directly (zero dynamic library dependencies) |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b3-cp39-abi3-*.whl` matching your OS | Run `pip install --find-links . pyrupdf --pre` in that folder |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.3.nupkg` | Run `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.3.jar` | Add to your classpath (auto-extracts and caches bundled JNI libs) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.3-android.aar` | Place in `app/libs/` and depend via `files("libs/rupdf-v0.1.0-beta.3-android.aar")` |
+| **Apple iOS & macOS (SwiftPM)** | `rupdf-v0.1.0-beta.3-apple-xcframework.zip` | Unzip and add as a local Swift Package dependency |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.3.tar.gz` | Unpack and install with `npm install ./rupdf-wasm-*.tgz` |
+
+### Complete Release Matrix (`v0.1.0-beta.3`)
 
 | Platform | Artifacts Included |
 |---|---|
-| **Windows** (`x64`, `x86`, `arm64`) | CLI archive (`rupdf` + `rupdf-raster` shim + `rupdf-mcp`), dedicated desktop GUI installer (`RuPDF-Viewer-*.msi` / `.zip`), shared C/C++ SDK (`rupdf-c-sdk-*.zip`), static C/C++ archive (`rupdf-c-static-*.zip`), plus Winget (`packaging/winget/RuPDF.RuPDF.yaml`) &amp; Scoop (`packaging/scoop/rupdf.json`) templates. All binaries embed Win32 `VERSIONINFO` metadata and report version + release date via `--version` (not Authenticode-signed yet during beta). |
-| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI tarballs (`rupdf` + `rupdf-raster` symlink + `rupdf-mcp`), `RuPDF-Viewer-*.dmg`, shared &amp; static C/C++ SDKs, plus Homebrew formula (`packaging/homebrew/rupdf.rb`) &amp; cask (`packaging/homebrew/rupdf-viewer.rb`) templates |
-| **Linux** (`x86_64`, `aarch64`, static `musl`, `i686`, `armv7`) | Built against **`glibc 2.35+`** (runs on Debian 12/13, Ubuntu 22.04/24.04/26.04, RHEL 9/10) plus zero-dependency static `musl` binaries. Includes CLI tarballs, dedicated `rupdf-viewer` tarballs, `.deb` (`amd64`/`arm64`/`i386`/`armhf`, with `libc6 (>= 2.35)` metadata and desktop icon), `.rpm` (`x86_64`/`aarch64`), shared &amp; static C/C++ SDKs, plus AppImage &amp; Flatpak templates |
-| **Apple iOS / macOS** | `rupdf-<tag>-apple-xcframework.zip` (`RuPDF.xcframework` + `Package.swift` + Swift wrapper + SwiftUI sample) |
-| **Android (API 24+)** | `rupdf-<tag>-android.aar` bundling all **4 ABIs** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) |
-| **Python 3.9+ (`pyrupdf`)** | `pyrupdf` `cp39-abi3` wheels for Linux (`manylinux` + `musllinux`), Windows (`x64`/`x86`/`arm64`), macOS (`arm64`/`x86_64`), plus clean `sdist` |
-| **WebAssembly / TS** | `rupdf-wasm-<tag>.tar.gz` (`web`, `bundler`, and `nodejs` targets + TypeScript declarations) |
-| **.NET 8 (C#)** | Multi-RID `RuPDF.<version>.nupkg` (`win-x64/x86/arm64`, `linux-x64/arm64/arm`, `osx-x64/arm64`) |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0.jar` (bundles native JNI libs with automatic extraction on `Context.init()`), clean `-sources.jar`, `-javadoc.jar`, and `rupdf-java-natives-<tag>.tar.gz` |
+| **Windows** (`x64`, `x86`, `arm64`) | CLI `.msi`/`.zip` (`rupdf` + `rupdf-raster` shim + `rupdf-mcp`), dedicated desktop GUI installer (`RuPDF-Viewer-*.msi`/`.zip`), shared C/C++ SDK (`rupdf-c-sdk-*.zip`), static C/C++ archive (`rupdf-c-static-*.zip`), plus Winget &amp; Scoop templates. All binaries embed Win32 `VERSIONINFO` metadata and release dates (not Authenticode-signed yet during beta). |
+| **macOS** (`arm64`, `x86_64`, `Universal2`) | CLI tarballs (`rupdf` + `rupdf-raster` symlink + `rupdf-mcp`), `RuPDF-Viewer-*.dmg`, shared &amp; static C/C++ SDKs, plus Homebrew formula &amp; cask templates under `packaging/homebrew/`. |
+| **Linux** (`x86_64`, `aarch64`, static `musl`, `i686`, `armv7`) | Desktop packages target **`glibc 2.35+`** (Debian 12/13, Ubuntu 22.04+, RHEL 9/10) using tilde prerelease versions (`0.1.0~beta.3`) so final `0.1.0` upgrades cleanly. Includes `.deb`, `.rpm`, `.tar.gz`, static `musl` archives, shared &amp; static C/C++ SDKs, plus AppImage &amp; Flatpak templates. |
+| **Apple iOS / macOS** | `rupdf-v0.1.0-beta.3-apple-xcframework.zip` (`RuPDF.xcframework` + `Package.swift` + Swift wrapper + SwiftUI sample). |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.3-android.aar` bundling all **4 ABIs** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`). |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf` `0.1.0b3` `cp39-abi3` wheels for Linux (`manylinux` + `musllinux`), Windows (`x64`/`x86`/`arm64`), macOS (`arm64`/`x86_64`), plus clean `pyrupdf-0.1.0b3.tar.gz` sdist. |
+| **WebAssembly / TS** | `rupdf-wasm-v0.1.0-beta.3.tar.gz` (`web`, `bundler`, and `nodejs` targets + TypeScript declarations). |
+| **.NET 8 (C#)** | Multi-RID `RuPDF.0.1.0-beta.3.nupkg` (`win-x64/x86/arm64`, `linux-x64/arm64/arm`, `osx-x64/arm64`). |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.3.jar` (auto-extracts and caches bundled JNI libs in `<java.io.tmpdir>/rupdf-native/`), clean `-sources.jar`, `-javadoc.jar`, and `rupdf-java-natives-v0.1.0-beta.3.tar.gz`. |
 
 !!! note "Package Registry Pre-Publication Status"
-    During the `v0.1.0-beta.2` pre-release cycle, packages are distributed via **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases)** and Git dependencies until crates.io, PyPI (`pyrupdf`), npm (`@rupdf/wasm`), and NuGet (`RuPDF`) publication is enabled. Avoid running `pip install rupdf`, because the `rupdf` name on PyPI belongs to an unrelated third-party project.
+    During the `v0.1.0-beta.3` pre-release cycle, packages are distributed via **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases)** and Git dependencies until crates.io, PyPI (`pyrupdf`), npm (`@rupdf/wasm`), NuGet (`RuPDF`), and Maven Central publication is enabled. Avoid running `pip install rupdf`, because the `rupdf` name on PyPI belongs to an unrelated third-party project.
 
 ---
 
@@ -38,7 +56,7 @@ Add `rupdf` from Git in your `Cargo.toml` until crates.io publication is enabled
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
 ```
 
 Or pick only the subsystems your application needs with `default-features = false`:
@@ -46,7 +64,7 @@ Or pick only the subsystems your application needs with `default-features = fals
 ```toml
 [dependencies]
 # Minimal PDF-only engine (no e-books, Office, OCR, barcodes, JS, or 7z)
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false, features = ["pdf"] }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3", default-features = false, features = ["pdf"] }
 ```
 
 | Feature | Default | Enables |
@@ -65,10 +83,10 @@ If you only need to read, render, template, extract tables or text from, or conv
 
 ```toml
 [dependencies]
-ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2" }
+ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
 
 # Or disable PDF export to omit `rupdf-pdf` as well:
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", default-features = false }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3", default-features = false }
 ```
 
 | Feature (`ruoffice`) | Default | Enables |
@@ -130,11 +148,13 @@ Requires **Python 3.9+** (`abi3-py39` wheel, releases the GIL for multi-threaded
 
 === "Prebuilt Beta Wheel"
 
-    Download the wheel matching your OS/architecture from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) and install with `pip` (once published on PyPI, `pip install pyrupdf` will install directly):
+    Download the wheel matching your OS and architecture from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) into a folder and install with `--find-links` (works reliably across PowerShell, `cmd.exe`, and Unix shells without shell wildcard issues):
 
     ```bash
-    pip install pyrupdf-0.1.0b2-cp39-abi3-*.whl
+    pip install --find-links . pyrupdf --pre
     ```
+
+    You can also pass the exact downloaded wheel filename directly to `pip install`. Once PyPI publication is enabled, `pip install pyrupdf` will install directly.
 
 === "From Source (Maturin)"
 
@@ -149,7 +169,7 @@ Requires **Python 3.9+** (`abi3-py39` wheel, releases the GIL for multi-threaded
     ```bash
     cd bindings/python
     maturin build --release
-    pip install target/wheels/pyrupdf-*.whl
+    pip install --find-links target/wheels pyrupdf --pre
     ```
 
 === "Verify Installation"
@@ -193,10 +213,10 @@ The C# binding (`bindings/csharp/RuPDF.csproj`) targets **`net8.0`** with full N
 
 === "Prebuilt NuGet Package"
 
-    Download `RuPDF.<version>.nupkg` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), which bundles native libraries for all 8 desktop RIDs (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-arm`, `osx-x64`, `osx-arm64`). Reference the package from a local NuGet feed:
+    Download `RuPDF.0.1.0-beta.3.nupkg` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), which bundles native libraries for all 8 desktop RIDs (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-arm`, `osx-x64`, `osx-arm64`). Reference the prerelease package from a local NuGet feed with `--prerelease`:
 
     ```bash
-    dotnet add package RuPDF --source ./local-nupkgs
+    dotnet add package RuPDF --prerelease --source ./local-nupkgs
     ```
 
 === "From Source"
@@ -259,7 +279,7 @@ The C# binding (`bindings/csharp/RuPDF.csproj`) targets **`net8.0`** with full N
 
 ## WebAssembly, TypeScript (`@rupdf/wasm`) & Starter WebViewer (`apps/webviewer/`)
 
-Requires Node.js **20+**, `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`), and `wasm-bindgen-cli` / [wasm-pack](https://rustwasm.github.io/wasm-pack/) when building from source, or download `rupdf-wasm-<tag>.tar.gz` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases).
+Requires Node.js **20+**, `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`), and `wasm-bindgen-cli` or [wasm-pack](https://drager.github.io/wasm-pack/) when building from source. You can also download `rupdf-wasm-v0.1.0-beta.3.tar.gz` directly from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases).
 
 ```bash
 cd bindings/wasm

@@ -33,6 +33,12 @@ const MAX_EVENTS: usize = 8_000_000;
 /// (such as `perf_transparency_alpha.pdf`) render cleanly via dirty-rect layers.
 const MAX_TRANSPARENCY_GROUPS: usize = 250_000;
 
+/// Cumulative full-page-equivalent transparency group area allowed on one page before aborting.
+/// Small scattered transparent shapes accumulate tiny fractions (`< 5` page-areas for thousands
+/// of shapes), whereas pathological 10,000-layer full-page transparency bombs trip this cap after
+/// 512 full-page passes instead of burning tens of seconds compositing full-page layers.
+const MAX_TRANSPARENCY_PAGE_AREAS: f64 = 512.0;
+
 /// Operations of forms kept for the next time the form is drawn.
 const MAX_KEPT_OPERATIONS: usize = 500_000;
 
@@ -52,6 +58,7 @@ pub(super) enum Stop {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct InterpretBudgets {
     pub(super) max_form_expansions: Option<usize>,
+    pub(super) max_nested_form_expansions: Option<usize>,
     pub(super) max_events: Option<usize>,
     pub(super) max_chars: Option<usize>,
 }
@@ -60,6 +67,7 @@ impl InterpretBudgets {
     pub(super) const fn from_options(options: &PageOptions) -> Self {
         Self {
             max_form_expansions: options.max_form_expansions,
+            max_nested_form_expansions: options.max_nested_form_expansions,
             max_events: options.max_events,
             max_chars: options.max_chars,
         }
@@ -217,7 +225,10 @@ pub(super) struct Interpreter<'a, 'd> {
     recorded: usize,
     pub(super) budgets: InterpretBudgets,
     form_expansions: usize,
+    nested_form_expansions: usize,
+    form_depth: usize,
     transparency_groups: usize,
+    transparency_group_page_areas: f64,
     pub(super) chars: usize,
     path_ops: usize,
 }
@@ -303,7 +314,10 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             recorded: 0,
             budgets,
             form_expansions: 0,
+            nested_form_expansions: 0,
+            form_depth: 0,
             transparency_groups: 0,
+            transparency_group_page_areas: 0.0,
             chars: 0,
             path_ops: 0,
         }
@@ -750,6 +764,17 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             self.stop(Stop::BudgetExceeded("form XObject expansions"));
             return;
         }
+        if self.form_depth > 0 {
+            self.nested_form_expansions += 1;
+            if self
+                .budgets
+                .max_nested_form_expansions
+                .is_some_and(|max| self.nested_form_expansions > max)
+            {
+                self.stop(Stop::BudgetExceeded("nested form XObject expansions"));
+                return;
+            }
+        }
         let file = self.file();
         let mut frame = self.form_frame(stream, self.state().clone());
         let bbox = read::rect(file, &stream.dict, "BBox");
@@ -764,6 +789,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             value.and_then(|value| value.as_bool()) == Some(true)
         };
         let (isolated, knockout) = (flag("I"), flag("K"));
+        self.form_depth += 1;
         if let Some(group) = &group
             && !(is_plain && !isolated && !knockout)
         {
@@ -785,13 +811,16 @@ impl<'a, 'd> Interpreter<'a, 'd> {
                 blend_mode,
                 alpha,
             });
-            self.draw_stream(stream, frame, bbox);
-            self.emit(Event::EndGroup);
+            if self.stopped.is_none() {
+                self.draw_stream(stream, frame, bbox);
+                self.emit(Event::EndGroup);
+            }
         } else {
             // Each object of the form gets the mask by itself.
             self.close_mask();
             self.draw_stream(stream, frame, bbox);
         }
+        self.form_depth = self.form_depth.saturating_sub(1);
         if let Some(defaults) = defaults {
             self.set_defaults(defaults);
         }
@@ -810,6 +839,24 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         if self.transparency_groups > MAX_TRANSPARENCY_GROUPS {
             self.stop(Stop::BudgetExceeded("page transparency groups"));
             return;
+        }
+        let page_bounds = self.visible;
+        let page_area =
+            f64::from(page_bounds.width()).max(1.0) * f64::from(page_bounds.height()).max(1.0);
+        let group_rect = if group.area.is_infinite() {
+            page_bounds
+        } else {
+            group.transform.transform_rect(group.area)
+        };
+        let clipped = group_rect.intersect(page_bounds);
+        if !clipped.is_empty() {
+            let frac = ((f64::from(clipped.width()) * f64::from(clipped.height())) / page_area)
+                .clamp(0.0, 1.0);
+            self.transparency_group_page_areas += frac;
+            if self.transparency_group_page_areas > MAX_TRANSPARENCY_PAGE_AREAS {
+                self.stop(Stop::BudgetExceeded("page transparency groups"));
+                return;
+            }
         }
         self.uses_transparency = true;
         self.emit(Event::BeginGroup(Arc::new(group)));

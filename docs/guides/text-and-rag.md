@@ -14,7 +14,7 @@ Pass `--order <auto|stream|layout|visual|tags>` directly on `rupdf draw`, `rupdf
 
 | Mode | Option / CLI Value | Behavior |
 |---|---|---|
-| `ReadingOrder::Automatic` | `reading-order=auto` / `--order auto` *(default)* | Uses PDF logical structure tags (`/StructTreeRoot`) when most of the page is tagged. Otherwise falls back to geometric layout analysis. |
+| `ReadingOrder::Automatic` | `reading-order=auto` / `--order auto` *(default)* | Uses PDF logical structure tags (`/StructTreeRoot`) when most of the page is tagged. Otherwise picks **per page** between content-stream paint order and geometric layout order, ignoring running headers, footers, and narrow marginal notes when measuring column jumps. |
 | `ReadingOrder::Layout` | `reading-order=layout` / `--order layout` / `--order visual` | Reconstructs multi-column flow, sidebars, footnotes, headers, and footers purely from page geometry. |
 | `ReadingOrder::Tags` | `reading-order=tags` / `--order tags` | Strictly follows PDF structure tree order regardless of coverage. |
 | `ReadingOrder::Stream` | `reading-order=stream` / `--order stream` | Preserves plain content-stream paint order directly without geometric re-sorting (dot leaders and top/bottom page numbers are preserved by default unless `--strip-headers` is explicitly enabled). |
