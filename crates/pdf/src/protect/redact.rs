@@ -3981,7 +3981,7 @@ fn decode_utf16_bytes(bytes: &[u8], big_endian: bool) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-/// Extracts text from an AcroForm field value (`/V`, `/DV`, `/RV`, `/TU`), supporting PDF
+/// Extracts text from an `AcroForm` field value (`/V`, `/DV`, `/RV`, `/TU`), supporting PDF
 /// strings, stream-valued text fields (UTF-8, UTF-16BE/LE, or Windows-1252), names, and arrays.
 fn field_value_text(file: &File, obj: &Object) -> Option<String> {
     match file.resolve(obj) {

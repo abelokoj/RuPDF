@@ -728,13 +728,9 @@ mod tests {
         };
         let (_, stream) = find_font_stream(&out, &out_desc).expect("font stream");
         let program_bytes = out.stream_bytes(&stream).data;
-        let parsed = rupdf_font::Font::from_bytes(Arc::from(program_bytes), 0).expect("parses ttf");
-        let g1 = parsed
-            .outline(rupdf_font::GlyphId(1))
-            .expect("glyph 1 outline");
-        let g2 = parsed
-            .outline(rupdf_font::GlyphId(2))
-            .expect("glyph 2 outline");
+        let parsed = Font::from_bytes(Arc::from(program_bytes), 0).expect("parses ttf");
+        let g1 = parsed.outline(GlyphId(1)).expect("glyph 1 outline");
+        let g2 = parsed.outline(GlyphId(2)).expect("glyph 2 outline");
         assert!(!g1.is_empty(), "glyph 1 (<0001>) must be retained");
         assert!(!g2.is_empty(), "glyph 2 (<0002>) must be retained");
     }

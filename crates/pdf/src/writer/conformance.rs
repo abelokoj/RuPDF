@@ -4694,7 +4694,8 @@ fn format_function_dict(file: &File, dict: &Dict, stream_data: Option<&[u8]>) ->
     )
 }
 
-/// Validates ICCBased profiles (`6.2.4.2`) and Separation/DeviceN colorant consistency (`6.2.4.4`).
+/// Validates `ICCBased` profiles (`6.2.4.2`) and Separation/`DeviceN` colorant consistency
+/// (`6.2.4.4`).
 #[expect(
     clippy::too_many_arguments,
     reason = "recursive color-space validator threads file, object, PDF/A profile, dedup sets, tracker, report, and depth"

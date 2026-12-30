@@ -2895,7 +2895,9 @@ fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile
             let mut changed = cfg_dict.remove("AS").is_some();
             let cur_name = read::text(&snap, &cfg_dict, "Name").filter(|s| !s.trim().is_empty());
             match cur_name {
-                Some(n) if seen_names.insert(n) => {}
+                Some(n) if !seen_names.contains(&n) => {
+                    seen_names.insert(n);
+                }
                 _ => {
                     let mut n = format!("Configuration {}", idx + 1);
                     let mut suffix = 2usize;

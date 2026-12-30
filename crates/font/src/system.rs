@@ -376,7 +376,7 @@ fn parse_opt_in_cache_path(value: Option<std::ffi::OsString>) -> Option<PathBuf>
     value.filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
-/// Returns the opt-in disk cache path from [`OPT_IN_CACHE_ENV`], or `None` by default so RuPDF
+/// Returns the opt-in disk cache path from [`OPT_IN_CACHE_ENV`], or `None` by default so `RuPDF`
 /// never writes files to `$HOME` or system cache directories without explicit opt-in.
 #[cfg(not(target_arch = "wasm32"))]
 fn cache_file_path() -> Option<PathBuf> {
