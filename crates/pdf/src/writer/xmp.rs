@@ -1835,10 +1835,10 @@ fn lookup_predefined_struct_field_spec(ns: &str, local: &str) -> Option<XmpPropS
         },
         NS_XMP_G => match local {
             "swatchName" | "mode" | "type" => Some(XmpPropSpec::simple(XmpType::Text)),
-            "cyan" | "magenta" | "yellow" | "black" | "L" | "tint" => {
+            "cyan" | "magenta" | "yellow" | "black" | "L" | "A" | "B" | "tint" => {
                 Some(XmpPropSpec::simple(XmpType::Real))
             }
-            "red" | "green" | "blue" | "A" | "B" => Some(XmpPropSpec::simple(XmpType::Integer)),
+            "red" | "green" | "blue" => Some(XmpPropSpec::simple(XmpType::Integer)),
             _ => None,
         },
         NS_XMP_GIMG => match local {

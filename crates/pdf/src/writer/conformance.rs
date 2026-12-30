@@ -846,6 +846,7 @@ fn check_pdf_a_file(
                 catalog_oi_space
             };
             let mut page_transparency = false;
+            let mut page_has_group_cs = false;
             let mut page_effective_space = page_oi_space;
             if let Some(group) = file.get(page.dict(), "Group").as_dict()
                 && file
@@ -856,6 +857,7 @@ fn check_pdf_a_file(
                 page_transparency = true;
                 found_transparency = true;
                 if let Some(cs) = group.get("CS") {
+                    page_has_group_cs = true;
                     inspect_color_space_rules(
                         file,
                         cs,
@@ -922,7 +924,7 @@ fn check_pdf_a_file(
                 page_cmyk,
                 page_effective_space,
             );
-            if part >= 2 && page_transparency && page_effective_space.is_none() {
+            if part >= 2 && page_transparency && !page_has_group_cs && page_oi_space.is_none() {
                 report.push(
                     std_name,
                     if part == 4 {
@@ -1257,7 +1259,17 @@ fn check_pdf_a_file(
         }
 
         // Check ExtGState transparency & forbidden keys (/TR, /TR2, /HT, /BM, /RI, /SMask).
-        if !dict.is_type("Page")
+        // Never treat stream dictionaries (such as Image XObjects with `/SMask <image stream>`)
+        // or standalone SoftMask dicts (`/Type /Mask`) as `ExtGState` dictionaries.
+        let is_soft_mask_dict = dict.is_type("Mask")
+            || (dict.contains_key("G")
+                && file
+                    .get(dict, "S")
+                    .as_name()
+                    .is_some_and(|n| matches!(n.as_bytes(), b"Alpha" | b"Luminosity")));
+        if !matches!(obj, Object::Stream(_))
+            && !is_soft_mask_dict
+            && !dict.is_type("Page")
             && !dict.is_type("Annot")
             && !dict.is_type("StructElem")
             && (dict.is_type("ExtGState")
@@ -2368,7 +2380,7 @@ fn check_extgstate_dict(
         if !resolved.is_null() && resolved.as_name().is_none_or(|n| *n != "None") {
             *found_transparency = true;
             if part >= 2
-                && let Some(sm_dict) = resolved.as_dict()
+                && let Object::Dict(sm_dict) = &resolved
             {
                 let sm_s = file.get(sm_dict, "S").as_name().cloned();
                 let valid_sm_s = sm_s
@@ -4608,15 +4620,16 @@ fn color_space_signature(file: &File, obj: &Object, depth: usize) -> String {
             let tag = first.to_text();
             match first.as_bytes() {
                 b"ICCBased" => {
-                    if let Some(arg) = arr.get(1) {
-                        if let Some(r) = arg.as_reference() {
-                            return format!("ICCBased:ref:{}", r.number);
-                        }
-                        if let Object::Stream(s) = file.resolve(arg) {
-                            let n = file.get(&s.dict, "N").as_int().unwrap_or(0);
-                            let data = file.stream_bytes(&s).data;
-                            return format!("ICCBased:{n}:len={}", data.len());
-                        }
+                    if let Some(arg) = arr.get(1)
+                        && let Object::Stream(s) = file.resolve(arg)
+                    {
+                        let n = file.get(&s.dict, "N").as_int().unwrap_or(0);
+                        let data = file.stream_bytes(&s).data;
+                        let h = rupdf_codec::crypto::sha256(&data);
+                        return format!(
+                            "ICCBased:{n}:{:02x}{:02x}{:02x}{:02x}",
+                            h[0], h[1], h[2], h[3]
+                        );
                     }
                     "ICCBased".to_owned()
                 }
@@ -4878,7 +4891,16 @@ fn inspect_color_space_rules(
                             let cname_str = cname.to_text();
                             let is_standard_or_process = matches!(
                                 cname_str.as_ref(),
-                                "Cyan" | "Magenta" | "Yellow" | "Black" | "None" | "All"
+                                "Cyan"
+                                    | "Magenta"
+                                    | "Yellow"
+                                    | "Black"
+                                    | "Red"
+                                    | "Green"
+                                    | "Blue"
+                                    | "Gray"
+                                    | "None"
+                                    | "All"
                             ) || process_components
                                 .contains(cname_str.as_ref());
                             if !is_standard_or_process
@@ -6680,6 +6702,50 @@ mod tests {
                 .iter()
                 .any(|v| v.message.contains("<TD>") && v.message.contains("invalid parent")),
             "expected <TD> containment violation: {rep}"
+        );
+    }
+
+    #[test]
+    fn image_xobject_with_smask_stream_passes_pdfa4_without_extgstate_fp() {
+        let base = make_pdfa4_file(true, false, &[]);
+        let mut edit = Edit::new(&base);
+
+        let mut smask_dict = Dict::new();
+        smask_dict.set("Type", Object::name("XObject"));
+        smask_dict.set("Subtype", Object::name("Image"));
+        smask_dict.set("Width", 1);
+        smask_dict.set("Height", 1);
+        smask_dict.set("BitsPerComponent", 8);
+        smask_dict.set("ColorSpace", Object::name("DeviceGray"));
+        let smask_ref = edit.add(Stream::new(smask_dict, vec![128]));
+
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 1);
+        img_dict.set("Height", 1);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("ColorSpace", Object::name("DeviceRGB"));
+        img_dict.set("SMask", smask_ref);
+        let img_ref = edit.add(Stream::new(img_dict, vec![255, 0, 0]));
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Im0", img_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let content = edit.add(Stream::new(Dict::new(), b"/Im0 Do".to_vec()));
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content);
+        })
+        .expect("update page");
+        let doc = edit.commit();
+
+        let rep = check_conformance(&doc, Conformance::pdf_a(PdfALevel::A4));
+        assert!(
+            rep.is_conformant(),
+            "Image XObject with DeviceGray /SMask stream must pass PDF/A-4 cleanly: {rep}"
         );
     }
 }
