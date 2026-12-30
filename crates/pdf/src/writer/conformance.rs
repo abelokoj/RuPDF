@@ -604,12 +604,12 @@ fn check_pdf_a_file(
 
     // Catalog-level forbidden entries: /AA (Additional Actions), /NeedsRendering (PDF/A-2+),
     // /Names /JavaScript, /AcroForm /NeedAppearances or /XFA, and /OCProperties rules.
-    if !file.get(root, "AA").is_null() {
+    if has_forbidden_aa_for_pdfa(file, root, false, part) {
         report.push(
             std_name,
             match part {
                 1 => "ISO 19005-1, 6.6.2",
-                4 => "ISO 19005-4, 6.4.2",
+                4 => "ISO 19005-4, 6.6.3",
                 _ => "ISO 19005-2, 6.4.2",
             },
             "catalog additional actions (/AA) are forbidden in PDF/A",
@@ -819,12 +819,12 @@ fn check_pdf_a_file(
             if !file.get(page.dict(), "PieceInfo").is_null() {
                 has_any_piece_info = true;
             }
-            if !file.get(page.dict(), "AA").is_null() {
+            if has_forbidden_aa_for_pdfa(file, page.dict(), false, part) {
                 report.push(
                     std_name,
                     match part {
                         1 => "ISO 19005-1, 6.6.2",
-                        4 => "ISO 19005-4, 6.4.2",
+                        4 => "ISO 19005-4, 6.6.3",
                         _ => "ISO 19005-2, 6.4.2",
                     },
                     "page additional actions (/AA) are forbidden in PDF/A",
@@ -1244,13 +1244,22 @@ fn check_pdf_a_file(
             }
         }
 
-        // Additional actions (`/AA`) forbidden on annotations and form fields in all PDF/A parts.
-        if (dict.is_type("Annot") || dict.contains_key("FT")) && !file.get(dict, "AA").is_null() {
+        // Additional actions (`/AA`): forbidden in PDF/A-1/2/3; in PDF/A-4 (ISO 19005-4 §6.4.1 &
+        // §6.6.3), Widget/Form non-empty `/AA` is forbidden while non-Widget annotations may carry
+        // only permitted trigger keys (`E`, `X`, `D`, `U`, `Fo`, `Bl`).
+        let is_widget_or_field = dict.contains_key("FT")
+            || file
+                .get(dict, "Subtype")
+                .as_name()
+                .is_some_and(|n| *n == "Widget");
+        if (dict.is_type("Annot") || dict.contains_key("FT"))
+            && has_forbidden_aa_for_pdfa(file, dict, is_widget_or_field, part)
+        {
             report.push(
                 std_name,
                 match part {
                     1 => "ISO 19005-1, 6.6.2",
-                    4 => "ISO 19005-4, 6.4.2",
+                    4 => "ISO 19005-4, 6.6.3",
                     _ => "ISO 19005-2, 6.4.2",
                 },
                 "annotation or form-field additional actions (/AA) are forbidden in PDF/A",
@@ -1736,18 +1745,6 @@ fn inspect_output_intents(
                 continue;
             }
             pdfa_oi_count += 1;
-            let has_oci = file
-                .get(dict, "OutputConditionIdentifier")
-                .as_string()
-                .is_some_and(|s| !s.to_text().trim().is_empty());
-            if !has_oci {
-                report.push(
-                    std_name,
-                    clause,
-                    "GTS_PDFA1 OutputIntent must specify a non-empty /OutputConditionIdentifier",
-                    item.as_reference(),
-                );
-            }
             let dest_obj_ref = dict.get("DestOutputProfile").and_then(Object::as_reference);
             if let Object::Stream(profile_stream) = file.get(dict, "DestOutputProfile") {
                 let bytes = file.stream_bytes(&profile_stream).data;
@@ -3957,7 +3954,35 @@ fn inspect_structure_tree(
     findings
 }
 
-/// Validates a BCP 47 / RFC 5646 language tag string (ISO 14289-1 7.2, ISO 14289-2 8.4.4).
+/// Checks whether `owner`'s `/AA` (Additional Actions) entry violates PDF/A trigger-event rules.
+fn has_forbidden_aa_for_pdfa(
+    file: &File,
+    owner: &Dict,
+    is_widget_or_field: bool,
+    part: u8,
+) -> bool {
+    let aa = file.get(owner, "AA");
+    if aa.is_null() {
+        return false;
+    }
+    if part <= 3 {
+        return true;
+    }
+    let Object::Dict(aa_dict) = aa else {
+        return true;
+    };
+    if aa_dict.is_empty() {
+        return false;
+    }
+    if is_widget_or_field {
+        return true;
+    }
+    aa_dict
+        .iter()
+        .any(|(k, _)| !matches!(k.as_bytes(), b"E" | b"X" | b"D" | b"U" | b"Fo" | b"Bl"))
+}
+
+/// Validates a language tag string per ISO 32000 / RFC 3066 / BCP 47 (`1*8ALPHA *("-" 1*8ALNUM)`).
 fn is_valid_bcp47_lang(tag: &str) -> bool {
     let tag = tag.trim();
     if tag.is_empty() || tag.len() > 64 {
@@ -3967,20 +3992,17 @@ fn is_valid_bcp47_lang(tag: &str) -> bool {
     let Some(primary) = parts.next() else {
         return false;
     };
-    let primary_ok = matches!(primary.len(), 2 | 3 | 5..=8)
-        && primary.bytes().all(|b| b.is_ascii_alphabetic())
-        || matches!(primary, "i" | "x" | "I" | "X");
+    let primary_ok =
+        (1..=8).contains(&primary.len()) && primary.bytes().all(|b| b.is_ascii_alphabetic());
     if !primary_ok {
         return false;
     }
-    let mut saw_subtag = false;
     for sub in parts {
-        saw_subtag = true;
         if !(1..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return false;
         }
     }
-    !(matches!(primary, "i" | "x" | "I" | "X") && !saw_subtag)
+    true
 }
 
 /// Scans a page's content stream `BDC` property dictionaries for malformed `/Lang` BCP 47 tags.
@@ -6653,6 +6675,8 @@ mod tests {
     fn pdfua_validates_bcp47_lang_and_table_containment() {
         assert!(is_valid_bcp47_lang("en-US"));
         assert!(is_valid_bcp47_lang("zh-Hans-CN"));
+        assert!(is_valid_bcp47_lang("p"));
+        assert!(is_valid_bcp47_lang("p-pt"));
         assert!(!is_valid_bcp47_lang("en_US"));
         assert!(!is_valid_bcp47_lang("123"));
 
@@ -6746,6 +6770,106 @@ mod tests {
         assert!(
             rep.is_conformant(),
             "Image XObject with DeviceGray /SMask stream must pass PDF/A-4 cleanly: {rep}"
+        );
+    }
+
+    #[test]
+    fn pdfa4_allows_empty_or_permitted_aa_and_omitted_output_condition_id() {
+        // 1. Omitted /OutputConditionIdentifier with /DestOutputProfile passes PDF/A-4, and
+        //    empty /AA << >> on Catalog + permitted /AA keys (E/X/D/U/Fo/Bl) on a non-Widget
+        //    annotation pass ISO 19005-4 §6.6.3.
+        let base = make_pdfa4_file(true, false, &[]);
+        let oi_ref = base
+            .get(&base.root(), "OutputIntents")
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Object::as_reference)
+            .expect("OutputIntent ref");
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+
+        let mut edit = Edit::new(&base);
+        edit.update_dict(oi_ref, |d| {
+            d.remove("OutputConditionIdentifier");
+        })
+        .expect("update OutputIntent");
+
+        let mut link_aa = Dict::new();
+        let mut go_to = Dict::new();
+        go_to.set("S", Object::name("GoTo"));
+        link_aa.set("E", go_to);
+        let mut link = Dict::new();
+        link.set("Type", Object::name("Annot"));
+        link.set("Subtype", Object::name("Link"));
+        link.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(20),
+                Object::Int(20),
+            ],
+        );
+        link.set("F", 4);
+        link.set("AA", link_aa);
+        let link_ref = edit.add(link);
+
+        edit.update_dict(page_id, |d| {
+            d.set("Annots", vec![Object::Reference(link_ref)]);
+        })
+        .expect("update page");
+        edit.update_root(|root| {
+            root.set("AA", Dict::new());
+        });
+        let pass_doc = edit.commit();
+
+        let pass_rep = check_conformance(&pass_doc, Conformance::pdf_a(PdfALevel::A4));
+        assert!(
+            pass_rep.is_conformant(),
+            "PDF/A-4 must allow omitted OutputConditionIdentifier, empty Catalog /AA, and Link /AA /E: {pass_rep}"
+        );
+        // Earlier PDF/A parts (1-3) still reject any non-null /AA (including empty dict).
+        let pass_root = pass_doc.root();
+        assert!(has_forbidden_aa_for_pdfa(&pass_doc, &pass_root, false, 1));
+        assert!(has_forbidden_aa_for_pdfa(&pass_doc, &pass_root, false, 2));
+
+        // 2. Disallowed Catalog /AA key (/WC) and non-empty Widget /AA must fail ISO 19005-4 §6.6.3.
+        let mut edit_bad_cat = Edit::new(&base);
+        let mut bad_cat_aa = Dict::new();
+        bad_cat_aa.set("WC", Dict::new());
+        edit_bad_cat.update_root(|root| {
+            root.set("AA", bad_cat_aa);
+        });
+        let bad_cat_doc = edit_bad_cat.commit();
+        let bad_cat_rep = check_conformance(&bad_cat_doc, Conformance::pdf_a(PdfALevel::A4));
+        assert!(
+            bad_cat_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.6.3"),
+            "Catalog /AA with /WC must fail ISO 19005-4, 6.6.3: {bad_cat_rep}"
+        );
+
+        let mut edit_bad_widget = Edit::new(&base);
+        let mut widget_aa = Dict::new();
+        widget_aa.set("E", Dict::new());
+        let mut widget = Dict::new();
+        widget.set("Type", Object::name("Annot"));
+        widget.set("Subtype", Object::name("Widget"));
+        widget.set("AA", widget_aa);
+        let widget_ref = edit_bad_widget.add(widget);
+        edit_bad_widget
+            .update_dict(page_id, |d| {
+                d.set("Annots", vec![Object::Reference(widget_ref)]);
+            })
+            .expect("update page");
+        let bad_widget_doc = edit_bad_widget.commit();
+        let bad_widget_rep = check_conformance(&bad_widget_doc, Conformance::pdf_a(PdfALevel::A4));
+        assert!(
+            bad_widget_rep
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-4, 6.6.3"),
+            "Widget non-empty /AA must fail ISO 19005-4, 6.6.3: {bad_widget_rep}"
         );
     }
 }

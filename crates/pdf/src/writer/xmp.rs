@@ -103,7 +103,7 @@ impl XmpPacket {
     ///
     /// Returns [`WritePdfError::InvalidInput`] if no valid RDF/XMP XML root can be read.
     pub fn parse(bytes: &[u8]) -> Result<Self, WritePdfError> {
-        let (decoded, _) = decode_xmp_bytes(bytes)
+        let decoded = decode_xmp_bytes(bytes)
             .map_err(|_| WritePdfError::InvalidInput("invalid XMP encoding"))?;
         let stripped = strip_xpacket_wrapper(decoded.as_bytes());
         let xml = XmlDocument::parse(stripped)
@@ -562,21 +562,14 @@ pub(crate) struct XmpValidationIssue {
     pub(crate) message: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum XmpEncoding {
-    Utf8,
-    Utf16,
-    Utf32,
-}
-
 /// Decodes raw XMP stream bytes encoded as UTF-8, UTF-16BE/LE (with or without BOM), or
-/// UTF-32BE/LE (with or without BOM) into UTF-8 text plus its detected Unicode encoding family.
-fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<(String, XmpEncoding), &'static str> {
+/// UTF-32BE/LE (with or without BOM) into UTF-8 text.
+fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<String, &'static str> {
     if let Some(rest) = raw_bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
-        return decode_utf32(rest, true).map(|s| (s, XmpEncoding::Utf32));
+        return decode_utf32(rest, true);
     }
     if let Some(rest) = raw_bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
-        return decode_utf32(rest, false).map(|s| (s, XmpEncoding::Utf32));
+        return decode_utf32(rest, false);
     }
     if raw_bytes.len() >= 4
         && raw_bytes[0] == 0x00
@@ -584,7 +577,7 @@ fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<(String, XmpEncoding), &'static 
         && raw_bytes[2] == 0x00
         && matches!(raw_bytes[3], b'<' | b' ' | b'\t' | b'\n' | b'\r')
     {
-        return decode_utf32(raw_bytes, true).map(|s| (s, XmpEncoding::Utf32));
+        return decode_utf32(raw_bytes, true);
     }
     if raw_bytes.len() >= 4
         && matches!(raw_bytes[0], b'<' | b' ' | b'\t' | b'\n' | b'\r')
@@ -592,13 +585,13 @@ fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<(String, XmpEncoding), &'static 
         && raw_bytes[2] == 0x00
         && raw_bytes[3] == 0x00
     {
-        return decode_utf32(raw_bytes, false).map(|s| (s, XmpEncoding::Utf32));
+        return decode_utf32(raw_bytes, false);
     }
     if let Some(rest) = raw_bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16(rest, true).map(|s| (s, XmpEncoding::Utf16));
+        return decode_utf16(rest, true);
     }
     if let Some(rest) = raw_bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16(rest, false).map(|s| (s, XmpEncoding::Utf16));
+        return decode_utf16(rest, false);
     }
     if raw_bytes.len() >= 4
         && raw_bytes[0] == 0x00
@@ -606,7 +599,7 @@ fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<(String, XmpEncoding), &'static 
         && raw_bytes[2] == 0x00
         && raw_bytes[3].is_ascii()
     {
-        return decode_utf16(raw_bytes, true).map(|s| (s, XmpEncoding::Utf16));
+        return decode_utf16(raw_bytes, true);
     }
     if raw_bytes.len() >= 4
         && matches!(raw_bytes[0], b'<' | b' ' | b'\t' | b'\n' | b'\r')
@@ -614,14 +607,14 @@ fn decode_xmp_bytes(raw_bytes: &[u8]) -> Result<(String, XmpEncoding), &'static 
         && raw_bytes[2].is_ascii()
         && raw_bytes[3] == 0x00
     {
-        return decode_utf16(raw_bytes, false).map(|s| (s, XmpEncoding::Utf16));
+        return decode_utf16(raw_bytes, false);
     }
     let slice = raw_bytes
         .strip_prefix(&[0xEF, 0xBB, 0xBF])
         .unwrap_or(raw_bytes);
     std::str::from_utf8(slice)
-        .map(|s| (s.to_owned(), XmpEncoding::Utf8))
-        .map_err(|_| "XMP packet is not valid UTF-8 or UTF-16")
+        .map(str::to_owned)
+        .map_err(|_| "XMP packet is not valid UTF-8, UTF-16, or UTF-32")
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String, &'static str> {
@@ -687,8 +680,8 @@ pub(crate) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
     };
 
     // Decode UTF-8, UTF-16BE/LE (with or without BOM), or UTF-32BE/LE into UTF-8 text.
-    let (decoded_utf8, encoding) = match decode_xmp_bytes(raw_bytes) {
-        Ok(pair) => pair,
+    let decoded_utf8 = match decode_xmp_bytes(raw_bytes) {
+        Ok(text) => text,
         Err(msg) => {
             issues.push(XmpValidationIssue {
                 clause: if part == 1 {
@@ -701,13 +694,6 @@ pub(crate) fn validate_xmp_for_pdfa(raw_bytes: &[u8], pdf_a: PdfALevel) -> Vec<X
             return issues;
         }
     };
-    if part == 1 && encoding == XmpEncoding::Utf32 {
-        issues.push(XmpValidationIssue {
-            clause: "ISO 19005-1, 6.7.9",
-            message: "PDF/A-1 XMP metadata must be encoded in UTF-8 or UTF-16, not UTF-32"
-                .to_owned(),
-        });
-    }
 
     // Inspect <?xpacket ...?> and optional <?xml ...?> processing instructions.
     validate_xpacket_instructions(&decoded_utf8, part, clause_packet, &mut issues);
@@ -945,15 +931,17 @@ fn validate_xpacket_instructions(
     }
 
     // If an XML declaration `<?xml ... encoding="..."?>` is present, verify it names a permitted
-    // Unicode encoding (UTF-8/UTF-16 in PDF/A-1; UTF-8/UTF-16/UTF-32 in PDF/A-2/3/4).
+    // Unicode encoding (UTF-8, UTF-16, or UTF-32 per XMP 2004 / ISO 19005-1 §6.7.9).
     if let Some(pos) = text.find("<?xml")
         && let Some(end) = text[pos + 5..].find("?>")
     {
         let xml_decl = &text[pos + 5..pos + 5 + end];
         if let Some(enc) = extract_pi_attr(xml_decl, "encoding") {
             let upper = enc.trim().to_ascii_uppercase();
-            let allowed = matches!(upper.as_str(), "UTF-8" | "UTF-16" | "UTF-16BE" | "UTF-16LE")
-                || (part >= 2 && matches!(upper.as_str(), "UTF-32" | "UTF-32BE" | "UTF-32LE"));
+            let allowed = matches!(
+                upper.as_str(),
+                "UTF-8" | "UTF-16" | "UTF-16BE" | "UTF-16LE" | "UTF-32" | "UTF-32BE" | "UTF-32LE"
+            );
             if !allowed {
                 issues.push(XmpValidationIssue {
                     clause: if part == 1 {
@@ -3118,23 +3106,32 @@ mod tests {
             "valid UTF-16LE XMP without BOM must pass PDF/A-1b"
         );
 
-        // UTF-32BE is rejected in PDF/A-1 (ISO 19005-1, 6.7.9) but allowed in PDF/A-2.
-        let xml_a2 = xml
-            .replace("pdfaid:part=\"1\"", "pdfaid:part=\"2\"")
-            .replace("UTF-16", "UTF-32");
-        let utf32be: Vec<u8> = xml_a2
+        // UTF-32BE is permitted in all PDF/A parts (ISO 19005-1 §6.7.9 / XMP 2004), while
+        // non-Unicode encodings like ISO-8859-1 are rejected.
+        let xml_utf32 = xml.replace("UTF-16", "UTF-32");
+        let utf32be: Vec<u8> = xml_utf32
             .chars()
             .flat_map(|c| (c as u32).to_be_bytes())
             .collect();
         assert!(
-            validate_xmp_for_pdfa(&utf32be, PdfALevel::A1b)
+            validate_xmp_for_pdfa(&utf32be, PdfALevel::A1b).is_empty(),
+            "UTF-32 XMP must pass PDF/A-1b"
+        );
+        let utf32be_a2: Vec<u8> = xml_utf32
+            .replace("pdfaid:part=\"1\"", "pdfaid:part=\"2\"")
+            .chars()
+            .flat_map(|c| (c as u32).to_be_bytes())
+            .collect();
+        assert!(
+            validate_xmp_for_pdfa(&utf32be_a2, PdfALevel::A2b).is_empty(),
+            "UTF-32 XMP must pass PDF/A-2b"
+        );
+        let latin1_xml = xml.replace("UTF-16", "ISO-8859-1");
+        assert!(
+            validate_xmp_for_pdfa(latin1_xml.as_bytes(), PdfALevel::A1b)
                 .iter()
                 .any(|i| i.clause == "ISO 19005-1, 6.7.9"),
-            "UTF-32 XMP must fail PDF/A-1b"
-        );
-        assert!(
-            validate_xmp_for_pdfa(&utf32be, PdfALevel::A2b).is_empty(),
-            "UTF-32 XMP must pass PDF/A-2b"
+            "ISO-8859-1 XMP declaration must fail PDF/A-1b"
         );
 
         // PDF/A-4 allows custom XMP namespaces without pdfaExtension:schemas (ISO 19005-4, 6.7.2).

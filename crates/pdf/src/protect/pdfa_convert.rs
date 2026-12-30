@@ -1697,11 +1697,6 @@ fn has_compatible_pdfa_output_intent(
             continue;
         }
         pdfa_count += 1;
-        let has_oci = read::text(file, dict, "OutputConditionIdentifier")
-            .is_some_and(|s| !s.trim().is_empty());
-        if !has_oci {
-            return false;
-        }
         if let Object::Stream(stream) = file.get(dict, "DestOutputProfile") {
             let bytes = file.stream_bytes(&stream).data;
             if is_icc_version_allowed_for_pdfa(&bytes, part)
