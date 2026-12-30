@@ -1659,7 +1659,7 @@ jobs:
               test -s /tmp/work/page.png
 
               dpkg -i "/assets/rupdf_${DEB_VERSION}_amd64.deb"
-              INSTALLED_VER=$(dpkg-query -W -f="${Version}" rupdf)
+              INSTALLED_VER=$(dpkg-query -W -f="\${Version}" rupdf)
               test "${INSTALLED_VER}" = "${DEB_VERSION}"
               if [[ "${BUILD_VERSION}" == *-* ]]; then
                 dpkg --compare-versions "${INSTALLED_VER}" lt "${SEMVER}"
@@ -1773,7 +1773,7 @@ jobs:
               mkdir -p /tmp/java-smoke/tmpdir
               java -ea -Djava.io.tmpdir=/tmp/java-smoke/tmpdir -cp "${JAR}:/tmp/java-smoke" Smoke
               java -ea -Djava.io.tmpdir=/tmp/java-smoke/tmpdir -cp "${JAR}:/tmp/java-smoke" Smoke
-              CACHED_COUNT=$(find /tmp/java-smoke/tmpdir/rupdf-native -type f -name "librupdf_java.so" | wc -l)
+              CACHED_COUNT=$(find /tmp/java-smoke/tmpdir/rupdf-native -type f | wc -l | tr -d "[:space:]")
               echo "Cached native library files after 2 JVM runs: ${CACHED_COUNT}"
               test "${CACHED_COUNT}" -eq 1
             '
