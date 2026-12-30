@@ -820,6 +820,14 @@ struct PsImageGeometry {
     matrix: Matrix,
 }
 
+#[derive(Debug, Clone)]
+struct PsImageSpec {
+    geom: PsImageGeometry,
+    color_mode: ColorMode,
+    mask_polarity: Option<bool>,
+    decode_pair: Option<(f32, f32)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct DictId(usize);
 
@@ -4401,15 +4409,17 @@ impl Interpreter<'_> {
         let height = self.pop_f32()?.round() as u32;
         let width = self.pop_f32()?.round() as u32;
         self.emit_ps_image(
-            PsImageGeometry {
-                width,
-                height,
-                bpc,
-                matrix,
+            PsImageSpec {
+                geom: PsImageGeometry {
+                    width,
+                    height,
+                    bpc,
+                    matrix,
+                },
+                color_mode: ColorMode::Gray,
+                mask_polarity: None,
+                decode_pair: None,
             },
-            ColorMode::Gray,
-            None,
-            None,
             &proc_val,
             lexer,
             proc_depth,
@@ -4432,15 +4442,17 @@ impl Interpreter<'_> {
         let height = self.pop_f32()?.round() as u32;
         let width = self.pop_f32()?.round() as u32;
         self.emit_ps_image(
-            PsImageGeometry {
-                width,
-                height,
-                bpc: 1,
-                matrix,
+            PsImageSpec {
+                geom: PsImageGeometry {
+                    width,
+                    height,
+                    bpc: 1,
+                    matrix,
+                },
+                color_mode: ColorMode::Gray,
+                mask_polarity: Some(polarity),
+                decode_pair: None,
             },
-            ColorMode::Gray,
-            Some(polarity),
-            None,
             &proc_val,
             lexer,
             proc_depth,
@@ -4500,15 +4512,17 @@ impl Interpreter<'_> {
         let height = self.pop_f32()?.round() as u32;
         let width = self.pop_f32()?.round() as u32;
         self.emit_ps_image(
-            PsImageGeometry {
-                width,
-                height,
-                bpc,
-                matrix,
+            PsImageSpec {
+                geom: PsImageGeometry {
+                    width,
+                    height,
+                    bpc,
+                    matrix,
+                },
+                color_mode,
+                mask_polarity: None,
+                decode_pair: None,
             },
-            color_mode,
-            None,
-            None,
             &proc_val,
             lexer,
             proc_depth,
@@ -4615,10 +4629,12 @@ impl Interpreter<'_> {
                 }
                 ColorMode::Separation(_) if sources.len() == 1 => {
                     return self.emit_ps_image(
-                        geom,
-                        color_mode,
-                        None,
-                        decode_pair,
+                        PsImageSpec {
+                            geom,
+                            color_mode,
+                            mask_polarity: None,
+                            decode_pair,
+                        },
                         &sources[0],
                         lexer,
                         proc_depth,
@@ -4632,10 +4648,12 @@ impl Interpreter<'_> {
             }
         }
         self.emit_ps_image(
-            geom,
-            color_mode,
-            mask_polarity,
-            decode_pair,
+            PsImageSpec {
+                geom,
+                color_mode,
+                mask_polarity,
+                decode_pair,
+            },
             &source,
             lexer,
             proc_depth,
@@ -4644,20 +4662,23 @@ impl Interpreter<'_> {
 
     fn emit_ps_image(
         &mut self,
-        geom: PsImageGeometry,
-        color_mode: ColorMode,
-        mask_polarity: Option<bool>,
-        decode_pair: Option<(f32, f32)>,
+        spec: PsImageSpec,
         source: &PsValue,
         lexer: Option<&mut Lexer<'_>>,
         proc_depth: usize,
     ) -> Result<(), ReflowError> {
-        let PsImageGeometry {
-            width,
-            height,
-            bpc,
-            matrix: image_matrix,
-        } = geom;
+        let PsImageSpec {
+            geom:
+                PsImageGeometry {
+                    width,
+                    height,
+                    bpc,
+                    matrix: image_matrix,
+                },
+            color_mode,
+            mask_polarity,
+            decode_pair,
+        } = spec;
         if width == 0 || height == 0 || !matches!(bpc, 1 | 2 | 4 | 8) {
             return Err(ReflowError::Corrupt(
                 "invalid EPS image geometry or bit depth",

@@ -645,11 +645,7 @@ fn apply_document_budgets(options: &DisplayOptions, limits: Limits) -> DisplayOp
 }
 
 /// Caps an untouched default budget by `doc_cap`, while honoring any explicit caller override.
-const fn resolve_budget(
-    requested: Option<usize>,
-    default_val: usize,
-    doc_cap: usize,
-) -> Option<usize> {
+fn resolve_budget(requested: Option<usize>, default_val: usize, doc_cap: usize) -> Option<usize> {
     match requested {
         Some(v) if v == default_val => Some(v.min(doc_cap)),
         other => other,

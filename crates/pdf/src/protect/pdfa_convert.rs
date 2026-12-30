@@ -1719,10 +1719,6 @@ fn forbidden_action_type_name(
     is_forbidden_pdfa_action(s, target).then(|| s.to_text().into_owned())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive /Next action-chain scrubber threads snapshot, target profile, forbidden set, actions log, and depth"
-)]
 fn clean_next_field(
     snap: &File,
     next_obj: &Object,
@@ -1831,10 +1827,6 @@ fn clean_next_field(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive action scrubber threads snapshot, dict, target profile, forbidden set, actions log, context, and depth"
-)]
 fn strip_forbidden_in_dict(
     snap: &File,
     dict: &Dict,
@@ -1927,10 +1919,6 @@ fn strip_forbidden_in_dict(
     (updated, modified)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "recursive action scrubber threads snapshot, object, target profile, forbidden set, actions log, context, and depth"
-)]
 fn strip_forbidden_in_object(
     snap: &File,
     obj: &Object,

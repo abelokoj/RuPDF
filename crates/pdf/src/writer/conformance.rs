@@ -3968,10 +3968,7 @@ fn is_valid_bcp47_lang(tag: &str) -> bool {
             return false;
         }
     }
-    if matches!(primary, "i" | "x" | "I" | "X") && !saw_subtag {
-        return false;
-    }
-    true
+    !(matches!(primary, "i" | "x" | "I" | "X") && !saw_subtag)
 }
 
 /// Scans a page's content stream `BDC` property dictionaries for malformed `/Lang` BCP 47 tags.
@@ -5738,12 +5735,11 @@ fn scan_content_bytes(
                     inline_flags.invalid_ri = true;
                 }
             }
-            Operation::Other { operator, .. } => {
+            Operation::Other { operator, .. }
                 if inline_flags.undefined_operator.is_none()
-                    && !is_standard_pdf_operator(operator.as_bytes())
-                {
-                    inline_flags.undefined_operator = Some(operator.to_text().into_owned());
-                }
+                    && !is_standard_pdf_operator(operator.as_bytes()) =>
+            {
+                inline_flags.undefined_operator = Some(operator.to_text().into_owned());
             }
             _ => {}
         }

@@ -820,7 +820,6 @@ mod tests {
         let decoded: String = usage.fonts[0]
             .font
             .decode(&[0x00, 0x01, 0x00, 0x02])
-            .into_iter()
             .map(|ch| ch.text.as_str().to_owned())
             .collect();
         assert_eq!(
