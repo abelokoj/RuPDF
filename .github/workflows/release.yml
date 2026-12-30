@@ -679,7 +679,7 @@ jobs:
             with_c_java: false
             rid: ''
             java_dir: ''
-            linker: musl-gcc
+            linker: ''
             musl: true
             can_run: true
           - target: aarch64-unknown-linux-musl
@@ -733,7 +733,7 @@ jobs:
               libwayland-client0 libx11-dev libxcursor-dev libxi-dev libxrandr-dev rpm
             )
           fi
-          if [ "${{ matrix.musl }}" = "true" ]; then
+          if [ "${{ matrix.linker }}" = "musl-gcc" ]; then
             PKGS+=(musl-tools)
           fi
           if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
@@ -751,7 +751,11 @@ jobs:
             echo "CARGO_TARGET_${TRIPLE_UPPER}_LINKER=${{ matrix.linker }}" >> "${GITHUB_ENV}"
           fi
           if [ "${{ matrix.musl }}" = "true" ]; then
-            echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
+            if [ -z "${{ matrix.linker }}" ]; then
+              echo "RUSTFLAGS=-C target-feature=+crt-static -C link-self-contained=yes" >> "${GITHUB_ENV}"
+            else
+              echo "RUSTFLAGS=-C target-feature=+crt-static" >> "${GITHUB_ENV}"
+            fi
           fi
           if [ "${{ matrix.target }}" = "i686-unknown-linux-gnu" ]; then
             echo "CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER=gcc" >> "${GITHUB_ENV}"
@@ -820,6 +824,21 @@ jobs:
             check_glibc "bindings/cpp/target/${{ matrix.target }}/release/librupdf_c.so"
             check_glibc "bindings/java/target/${{ matrix.target }}/release/librupdf_java.so"
           fi
+
+      - name: Verify static linkage (musl)
+        if: matrix.musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in rupdf rupdf-mcp; do
+            file="target/${{ matrix.target }}/release/${bin}"
+            phdrs=$(readelf -l "${file}")
+            if grep -q 'INTERP' <<< "${phdrs}"; then
+              echo "ERROR: ${file} has PT_INTERP (not statically linked)" >&2
+              exit 1
+            fi
+            echo "${file}: statically linked (no PT_INTERP)"
+          done
 
       - name: Smoke-test CLI binaries
         if: matrix.can_run
