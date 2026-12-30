@@ -1,6 +1,6 @@
 # Java (JVM 17+), Android (API 24+) & Apple iOS/macOS Bindings
 
-RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **Android** (`org.rupdf.android`, 4-ABI Android Library AAR, `minSdk = 24`, `compileSdk = 35`) in `bindings/java/`, plus a ready-to-use **Swift Package &amp; Apple XCFramework** (`RuPDF`, iOS 14+ &amp; macOS 12+) in `bindings/ios/`. Every native-backed Java handle extends `NativeHandle` (`AutoCloseable`) for deterministic cleanup inside `try`-with-resources blocks, and Swift classes manage native lifetime automatically via `deinit`.
+RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **Android** (`org.rupdf.android`, 4-ABI Android Library AAR, `minSdk = 24`, `compileSdk = 35`) in `bindings/java/`. It also ships a ready-to-use **Swift Package &amp; Apple XCFramework** (`RuPDF`, iOS 14+ &amp; macOS 12+) in `bindings/ios/`. Every native-backed Java handle extends `NativeHandle` (`AutoCloseable`) for deterministic cleanup inside `try`-with-resources blocks, and Swift classes manage native lifetime automatically via `deinit`.
 
 ---
 
@@ -8,7 +8,7 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
 === "Desktop JVM (`org.rupdf`)"
 
-    The release JAR bundles prebuilt native JNI libraries under `META-INF/native/<os>-<arch>/`. When you call `Context.init()` (or open any document), RuPDF automatically detects the host OS and CPU architecture, extracts the matching native library to a temporary file (`deleteOnExit`), and loads it via `System.load(...)` before falling back to `System.loadLibrary("rupdf_java")`. No `-Djava.library.path` flag is required when using the release JAR.
+    The release JAR bundles prebuilt native JNI libraries under `META-INF/native/<os>-<arch>/`. When you call `Context.init()` (or open any document), RuPDF automatically detects the host OS and CPU architecture and extracts the matching native library to a temporary file (`deleteOnExit`). It then loads that library via `System.load(...)` before falling back to `System.loadLibrary("rupdf_java")`. No `-Djava.library.path` flag is required when using the release JAR.
 
     To build the JNI library locally from source instead:
 
@@ -30,7 +30,7 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
 === "Android 4-ABI AAR (`org.rupdf.android`)"
 
-    The Android library module (`bindings/java/android/build.gradle.kts`) bundles size-optimized (`opt-level = "s"`) native JNI libraries (`librupdf_java.so`) under `src/main/jniLibs/<abi>/` for all **4 ABIs** — **`arm64-v8a`**, **`armeabi-v7a`**, **`x86_64`**, and **`x86`** — includes ProGuard/R8 keep rules (`consumer-rules.pro`), and targets Java 17 bytecode with `minSdk = 24`:
+    The Android library module (`bindings/java/android/build.gradle.kts`) bundles size-optimized (`opt-level = "s"`) native JNI libraries (`librupdf_java.so`) under `src/main/jniLibs/<abi>/` for all **4 ABIs** (**`arm64-v8a`**, **`armeabi-v7a`**, **`x86_64`**, and **`x86`**). It also includes ProGuard/R8 keep rules (`consumer-rules.pro`) and targets Java 17 bytecode with `minSdk = 24`:
 
     ```kotlin
     dependencies {
@@ -110,8 +110,8 @@ Open partially downloaded linearized PDFs with `Document.openProgressive(bytes, 
 
 The Android module adds two zero-copy bridge classes in `org.rupdf.android`:
 
-- **`AndroidDrawDevice`** — Extends `DrawDevice` to render pages or `DisplayList` tiles directly into an `android.graphics.Bitmap` (`Bitmap.Config.ARGB_8888`) via a direct `ByteBuffer` (`copyRgbaToDirectBuffer` &rarr; `Bitmap.copyPixelsFromBuffer`), eliminating intermediate JVM byte-array copies. Includes convenience helpers `AndroidDrawDevice.drawPage(page, dpi)`, `drawPage(page, ctm, cookie)`, `drawDisplayList(list, ctm, tileBounds, cookie)`, and `fitPage(page, fitWidth, fitHeight)`.
-- **`AndroidImage`** — Extends `org.rupdf.Image` to construct a native RuPDF image directly from an `android.graphics.Bitmap`.
+- **`AndroidDrawDevice`.** Extends `DrawDevice` to render pages or `DisplayList` tiles directly into an `android.graphics.Bitmap` (`Bitmap.Config.ARGB_8888`) via a direct `ByteBuffer` (`copyRgbaToDirectBuffer` &rarr; `Bitmap.copyPixelsFromBuffer`), eliminating intermediate JVM byte-array copies. Convenience helpers include `AndroidDrawDevice.drawPage(page, dpi)`, `drawPage(page, ctm, cookie)`, `drawDisplayList(list, ctm, tileBounds, cookie)`, and `fitPage(page, fitWidth, fitHeight)`.
+- **`AndroidImage`.** Extends `org.rupdf.Image` to construct a native RuPDF image directly from an `android.graphics.Bitmap`.
 
 ### Android Kotlin Example
 

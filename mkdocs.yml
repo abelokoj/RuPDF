@@ -26,7 +26,7 @@ exclude_docs: |
   vi-VN/README.md
   zh-TW/README.md
 
-copyright: Copyright &copy; RuPDF Contributors &mdash; Licensed under AGPL-3.0-or-later
+copyright: Copyright &copy; RuPDF Contributors. Licensed under AGPL-3.0-or-later.
 
 theme:
   name: material

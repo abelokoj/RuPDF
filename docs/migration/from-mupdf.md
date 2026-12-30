@@ -1,8 +1,8 @@
 # Migrating from MuPDF to RuPDF
 
-This guide maps MuPDF CLI tools (`mutool`, `muraster`, `mupdf-gl`), C/C++ APIs (`fz_context`, `fz_document`, `fz_page`), PyMuPDF (`fitz`), `mupdf.js`, and `mutool run` JavaScript scripts to their native **RuPDF** equivalents — highlighting every ergonomic upgrade and safety difference.
+This guide maps MuPDF CLI tools (`mutool`, `muraster`, `mupdf-gl`), C/C++ APIs (`fz_context`, `fz_document`, `fz_page`), PyMuPDF (`fitz`), `mupdf.js`, and `mutool run` JavaScript scripts to their native **RuPDF** equivalents. It also highlights every ergonomic upgrade and safety difference.
 
-*(Upstream reference: [MuPDF 1.28.7](https://github.com/ArtifexSoftware/mupdf-downloads/releases/tag/1.28.7).)*
+*(Compared against upstream [MuPDF 1.28.7](https://github.com/ArtifexSoftware/mupdf-downloads/releases/tag/1.28.7).)*
 
 ---
 
@@ -41,7 +41,7 @@ In MuPDF's C API, callers manage per-thread `fz_context*` handles, manual `fz_tr
 
 | MuPDF C (`fitz.h`) | RuPDF C11 (`rupdf.h`) | RuPDF C++20 (`rupdf.hpp`) | RuPDF Rust (`rupdf`) |
 |---|---|---|---|
-| `fz_context *ctx` (1 per thread) | `rupdf_context *ctx` *(thread-safe)* | `rupdf::Context` | *(not needed — `OpenOptions` + `Limits`)* |
+| `fz_context *ctx` (1 per thread) | `rupdf_context *ctx` *(thread-safe)* | `rupdf::Context` | *(not needed, use `OpenOptions` + `Limits`)* |
 | `fz_try` / `fz_catch` | `rupdf_error **out_err` + `rupdf_error_code` | `try { ... } catch (const rupdf::Error &)` | `Result<T, rupdf::Error>` |
 | `fz_open_document(ctx, path)` | `rupdf_document_open(ctx, path, opts, &err)` | `rupdf::Document::open(path, &ctx)` | `Document::open(path)?` |
 | `fz_count_pages(ctx, doc)` | `rupdf_document_page_count(doc, &err)` | `doc.page_count()` | `doc.page_count()` / `try_page_count(&cancel)` |
@@ -117,9 +117,9 @@ Key improvements in `@rupdf/wasm`:
 | Custom CSS line leading property | `-mupdf-leading` | **`-rupdf-leading`** |
 | Barcode CLI name helper (Rust) | `mutool_name()` | **`BarcodeFormat::cli_name()`** |
 | Viewer default keymap (Rust) | `mupdf_defaults()` | **`Keymap::standard_defaults()`** |
-| Default digital signature digest | Legacy SHA-1 in older tools | **SHA-256 (`PAdES B-B`)** by default; SHA-1 refused for new signatures |
+| Default digital signature digest | Legacy SHA-1 in older tools | **SHA-256 (`PAdES B-B`)** by default. SHA-1 is refused for new signatures |
 | `clean -U` / `-O` without `-E` | Silently writes unencrypted file | Automatically defaults to **`aes-256`** encryption |
-| `draw` `%d` numbering &amp; upper page range | Actual 1-based page number; clamps `1-9999` | Matches `mutool`: `%d` uses actual 1-based page number and upper bounds clamp to page count |
+| `draw` `%d` numbering &amp; upper page range | Actual 1-based page number, clamping `1-9999` | Matches `mutool`. `%d` uses actual 1-based page numbers, and upper bounds clamp to page count |
 | Memory safety & concurrency | C library, per-thread `fz_context` | `#![forbid(unsafe_code)]`, `Send + Sync` immutable snapshots, Rayon parallelism |
 | Office, EPS &amp; extended formats | `.ods`/`.eps` limited | Native `.eps` read/write (`DocumentFormat::Eps`/`OutputFormat::Eps`), lean `ruoffice` crate, plus `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.hwpx`, `.doc`, `.xls`, `.ppt`, `.djvu`, `.ofd`, `.chm`, `.rtf`, `.eml` |
 | Built-in RAG, MCP & Validation | Requires external tools | Native `rupdf chunks`, `rupdf validate`, `rupdf pdfa`, `rupdf pdfx`, `rupdf intel`, and `rupdf-mcp` |

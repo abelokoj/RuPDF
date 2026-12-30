@@ -1,6 +1,6 @@
 # Rust API & Workspace Architecture
 
-The top-level **`rupdf`** umbrella crate unifies RuPDF's **20 workspace crates** behind one ergonomic, `Send + Sync` facade with **modular Cargo feature flags** (`pdf`, `ebooks`, `office`, `ocr`, `barcode`, `js`, `sevenz`) and re-exports every enabled subsystem (`rupdf::core`, `rupdf::codec`, `rupdf::color`, `rupdf::font`, `rupdf::display`, `rupdf::render`, `rupdf::stext`, `rupdf::output`, `rupdf::barcode`, `rupdf::ocr`, `rupdf::pdf`, `rupdf::reflow`, `rupdf::js`) with cross-crate hooks pre-wired automatically.
+The top-level **`rupdf`** umbrella crate unifies RuPDF's **20 workspace crates** behind one ergonomic, `Send + Sync` facade with **modular Cargo feature flags** (`pdf`, `ebooks`, `office`, `ocr`, `barcode`, `js`, `sevenz`). It automatically pre-wires cross-crate hooks and re-exports every enabled subsystem (`rupdf::core`, `rupdf::codec`, `rupdf::color`, `rupdf::font`, `rupdf::display`, `rupdf::render`, `rupdf::stext`, `rupdf::output`, `rupdf::barcode`, `rupdf::ocr`, `rupdf::pdf`, `rupdf::reflow`, `rupdf::js`).
 
 For applications that only need Office document reading, rendering, extraction, and templating without PDF JavaScript, OCR, or barcode crates, the sibling **`ruoffice`** crate (`crates/ruoffice`) provides a dedicated lean facade.
 
@@ -65,7 +65,7 @@ flowchart TD
 
 ## Modular Cargo Feature Flags (`rupdf`)
 
-All seven additive feature flags are enabled in `rupdf`'s `default` feature set so existing callers get the full engine out of the box, while size-sensitive services can opt into only the components they need (`--no-default-features` compiles cleanly):
+All seven additive feature flags are enabled in `rupdf`'s `default` feature set so existing callers get the full engine out of the box. Size-sensitive services can opt into only the components they need, and `--no-default-features` compiles cleanly:
 
 | Feature | Underlying Dependency | Included Capabilities |
 |---|---|---|
@@ -85,9 +85,9 @@ All seven additive feature flags are enabled in `rupdf`'s `default` feature set 
 
 Key exports in `ruoffice`:
 
-- **`OfficeDocument`** &amp; **`OfficePage`** — Open Office documents from disk or bytes (`OfficeDocument::open`, `open_with(&OfficeOpenOptions)`), inspect `OfficeFormat`, render pages (`render(&OfficeRenderConfig)`), extract structured `TextPage` (`text`) and tables (`tables`), search (`search`), export to any `OutputFormat` (`convert_to`), or export native PDF (`to_pdf()`, enabled via the default `pdf-export` feature).
-- **`OfficeOpenOptions`**, **`OfficeRenderConfig`**, **`OfficeOptions`**, **`TrackedChanges`**, **`NotesPlacement`** — Control resource limits, layout, slide speaker notes, tracked revision handling (`Accept`/`Reject`/`ShowMarkup`), comments, and hidden sheets/slides.
-- **`render_docx_template`** &amp; **`render_html_template`** — Mustache-style data-driven template rendering.
+- **`OfficeDocument` &amp; `OfficePage`.** Open Office documents from disk or bytes (`OfficeDocument::open`, `open_with(&OfficeOpenOptions)`), inspect `OfficeFormat`, and render pages (`render(&OfficeRenderConfig)`). You can also extract structured `TextPage` (`text`) and tables (`tables`), search (`search`), export to any `OutputFormat` (`convert_to`), or write native PDF (`to_pdf()`, enabled via the default `pdf-export` feature).
+- **`OfficeOpenOptions`, `OfficeRenderConfig`, `OfficeOptions`, `TrackedChanges`, `NotesPlacement`.** Control resource limits, layout, slide speaker notes, tracked revision handling (`Accept`/`Reject`/`ShowMarkup`), comments, and hidden sheets/slides.
+- **`render_docx_template` &amp; `render_html_template`.** Mustache-style data-driven template rendering.
 
 ```rust
 use ruoffice::{OfficeDocument, OfficeOpenOptions, OfficeOptions, TrackedChanges};
@@ -127,7 +127,7 @@ Compile-time assertions in `crates/rupdf/src/lib.rs` guarantee that every primar
 - `ComparisonReport`, `PageComparison`, `TextDiff`, `VisualDiff`, `DiffRegion`
 - `ValidationReport`, `ReflowOptions`, `ReflowMode`
 - `SvgGlyphRenderer`, `Error`, `InsertTextOptions`
-- Lower-level handles: `CancelToken`, `Limits`, `Diagnostics`, `DisplayList`, `Pixmap`, `TextPage`, `Font`, `FontLibrary`, `PdfFile`
+- **Lower-level handles:** `CancelToken`, `Limits`, `Diagnostics`, `DisplayList`, `Pixmap`, `TextPage`, `Font`, `FontLibrary`, `PdfFile`
 
 Cloning a `Document` or `Page` is an `Arc` clone. Mutations on a PDF (`Edit`, `insert_text`, `redact`, `sign_document`, `Document::with_pdf_file`) produce a new immutable snapshot while existing clones remain untouched.
 
@@ -156,7 +156,7 @@ Configures opening documents from disk (`Document::open_with`) or memory (`Docum
 
 | Method | Signature / Behavior |
 |---|---|
-| `Document::open(path)` / `open_with(path, &opts)` | Opens a document from disk (magic bytes first, then extension; auto-attaches sibling `FolderArchive`). |
+| `Document::open(path)` / `open_with(path, &opts)` | Opens a document from disk (magic bytes first, then extension, auto-attaching any sibling `FolderArchive`). |
 | `Document::from_bytes(Arc<[u8]>, hint, &opts)` | Detects format from bytes + optional filename/extension/MIME hint (auto-unwraps up to 4 gzip layers). |
 | `Document::from_bytes_as(Arc<[u8]>, DocumentFormat, &opts)` | Opens bytes using an explicit `DocumentFormat`. |
 | `Document::from_pdf_file(PdfFile, &opts)` | Wraps an existing or edited `PdfFile` as a `Document`. |
@@ -184,27 +184,27 @@ Configures opening documents from disk (`Document::open_with`) or memory (`Docum
 | `page.search(needles, &SearchOptions)` | Search single page for text/exact/regex needles. |
 | `page.links()`, `page.annotations()`, `page.presentation()`, `page.transition()` | Extract links, PDF annotations, and slide transitions. |
 
-`RenderConfig` provides fluent builders: `for_dpi(dpi)`, `for_scale(scale)`, `with_dpi`, `with_rotation`, `with_transform`, `with_area`, `with_color_space`, `with_alpha`, `with_background`, `with_depth`, `with_anti_aliasing`, `with_parts`, `with_usage`, `with_cancel`, plus direct fields `proof_space`, `separations`, `overprint`, `min_line_width`, `flatness`, `image_filter`, `dithering`, `splitting`, `limits`, `progress`, and `svg_glyphs`.
+`RenderConfig` provides fluent builders (`for_dpi(dpi)`, `for_scale(scale)`, `with_dpi`, `with_rotation`, `with_transform`, `with_area`, `with_color_space`, `with_alpha`, `with_background`, `with_depth`, `with_anti_aliasing`, `with_parts`, `with_usage`, `with_cancel`). Direct fields cover `proof_space`, `separations`, `overprint`, `min_line_width`, `flatness`, `image_filter`, `dithering`, `splitting`, `limits`, `progress`, and `svg_glyphs`.
 
 ### Unified Writers & Converters
 
-- **`Sink`** — `Sink::path(path)`, `Sink::stream(writer)`, or `Sink::memory() -> (Sink, SharedBuffer)`.
-- **`create_writer(OutputFormat, WriterOptions, Sink) -> Result<Box<dyn DocumentWriter>, Error>`** — Streams `DisplayList` pages into any of all **35 `OutputFormat`s** including `OutputFormat::Pdf` and `OutputFormat::Eps`.
-- **`create_pdf_writer(PdfWriteOptions, Sink)`** — Typed `PdfWriter` with `PdfALevel`, `PdfUaLevel`, `ConformanceMode`, font subsetting, and deterministic output.
-- **`convert_document(&doc, OutputFormat, WriterOptions, Sink, Option<&[usize]>)`**, **`convert_document_to_pdf(...)`**, &amp; **`ConversionPreset`** (`Archive`, `Print`, `Web`, `Rag`, `Editable`) — One-call document conversion preserving outlines, page labels, named destinations, and remapped internal links for PDF output.
+- **`Sink`.** `Sink::path(path)`, `Sink::stream(writer)`, or `Sink::memory() -> (Sink, SharedBuffer)`.
+- **`create_writer(OutputFormat, WriterOptions, Sink) -> Result<Box<dyn DocumentWriter>, Error>`.** Streams `DisplayList` pages into any of all **35 `OutputFormat`s** including `OutputFormat::Pdf` and `OutputFormat::Eps`.
+- **`create_pdf_writer(PdfWriteOptions, Sink)`.** Typed `PdfWriter` with `PdfALevel`, `PdfUaLevel`, `ConformanceMode`, font subsetting, and deterministic output.
+- **`convert_document(&doc, OutputFormat, WriterOptions, Sink, Option<&[usize]>)`, `convert_document_to_pdf(...)`, &amp; `ConversionPreset`** (`Archive`, `Print`, `Web`, `Rag`, `Editable`). One-call document conversion preserving outlines, page labels, named destinations, and remapped internal links for PDF output.
 
 ### Comparison, Validation, Reflow & One-Call Editing
 
-- **`BUILD_VERSION`**, **`RELEASE_DATE`**, &amp; **`version_banner(bin_name)`** — Shared build version (`0.1.0-beta.2`) and UTC release date (`YYYY-MM-DD`) re-exported from `rupdf-core` across `rupdf`, `ruoffice`, binaries, and language bindings.
-- **`compare_documents(&left, &right, &CompareOptions) -> Result<ComparisonReport, Error>`** — Parallel per-page text LCS diff and shift-tolerant connected-component visual diff (`CompareMode::TextOnly`, `VisualOnly`, `TextAndVisual`), with optional highlighted `diff_pixmap`.
-- **`validate_pdf(&doc, Conformance)`** & **`validate_pdf_detailed(&doc, Conformance) -> Result<ValidationReport, Error>`** — Combines structural `syntax::check` with `PDF/A` (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and `PDF/UA` (`1`, `2`) conformance checks.
-- **`reflow_document(&doc, &Layout, &OpenOptions)`** & **`reflow_document_with(..., &ReflowOptions)`** — Converts fixed-layout documents into reflowable HTML `Book`s (`ReflowMode::PerPage` or `Continuous`).
-- **`insert_text`**, **`insert_htmlbox`**, **`insert_image`**, **`add_detected_web_links`** — High-level immutable PDF editing helpers in `rupdf`.
+- **`BUILD_VERSION`, `RELEASE_DATE`, &amp; `version_banner(bin_name)`.** Shared build version (`0.1.0-beta.2`) and UTC release date (`YYYY-MM-DD`) re-exported from `rupdf-core` across `rupdf`, `ruoffice`, binaries, and language bindings.
+- **`compare_documents(&left, &right, &CompareOptions) -> Result<ComparisonReport, Error>`.** Parallel per-page text LCS diff and shift-tolerant connected-component visual diff (`CompareMode::TextOnly`, `VisualOnly`, `TextAndVisual`), with optional highlighted `diff_pixmap`.
+- **`validate_pdf(&doc, Conformance)` &amp; `validate_pdf_detailed(&doc, Conformance) -> Result<ValidationReport, Error>`.** Combines structural `syntax::check` with `PDF/A` (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and `PDF/UA` (`1`, `2`) conformance checks.
+- **`reflow_document(&doc, &Layout, &OpenOptions)` &amp; `reflow_document_with(..., &ReflowOptions)`.** Converts fixed-layout documents into reflowable HTML `Book`s (`ReflowMode::PerPage` or `Continuous`).
+- **`insert_text`, `insert_htmlbox`, `insert_image`, `add_detected_web_links`.** High-level immutable PDF editing helpers in `rupdf`.
 
 ### Barcode Format Helper (`rupdf::barcode`)
 
 Every one of the 21 symbologies in `BarcodeFormat::ALL` exposes:
 
-- `BarcodeFormat::from_name(&str) -> Option<BarcodeFormat>` — Case-insensitive parser accepting standard aliases (`"GS1-128"`, `"ITF-14"`, `"rMQR"`, `"qrcode"`, etc.).
-- **`BarcodeFormat::cli_name(self) -> &'static str`** — Canonical lowercase CLI format identifier (`"qrcode"`, `"code128"`, `"ean13"`, `"pdf417"`, `"datamatrix"`, `"aztec"`, `"maxicode"`, etc.).
-- `BarcodeFormat::canonical_name(self)` — Human-readable standard name (`"QR Code"`, `"Code 128"`, etc.).
+- `BarcodeFormat::from_name(&str) -> Option<BarcodeFormat>`. Case-insensitive parser accepting standard aliases (`"GS1-128"`, `"ITF-14"`, `"rMQR"`, `"qrcode"`, etc.).
+- **`BarcodeFormat::cli_name(self) -> &'static str`.** Canonical lowercase CLI format identifier (`"qrcode"`, `"code128"`, `"ean13"`, `"pdf417"`, `"datamatrix"`, `"aztec"`, `"maxicode"`, etc.).
+- `BarcodeFormat::canonical_name(self)`. Human-readable standard name (`"QR Code"`, `"Code 128"`, etc.).

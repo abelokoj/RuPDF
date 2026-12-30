@@ -1,23 +1,23 @@
 # Documentation Hosting (GitHub Pages & Read the Docs)
 
-RuPDF's live documentation portal is hosted ad-free on **GitHub Pages** at **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)**, built automatically from `mkdocs.yml` using **MkDocs** ([mkdocs.org](https://www.mkdocs.org/)) and **Material for MkDocs** ([squidfunk.github.io/mkdocs-material](https://squidfunk.github.io/mkdocs-material/)).
+RuPDF's live documentation portal is hosted ad-free on **GitHub Pages** at **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)**. It is built automatically from `mkdocs.yml` using **MkDocs** ([mkdocs.org](https://www.mkdocs.org/)) and **Material for MkDocs** ([squidfunk.github.io/mkdocs-material](https://squidfunk.github.io/mkdocs-material/)).
 
 The repository also retains a v2 `.readthedocs.yaml` configuration so forks or downstream maintainers can mirror the portal on **Read the Docs Community** ([about.readthedocs.com/pricing](https://about.readthedocs.com/pricing/)) if desired.
 
 ---
 
-## Step 1 — Repository Layout
+## Step 1: Repository Layout
 
 The documentation site lives at the root of **[github.com/abelokoj/RuPDF](https://github.com/abelokoj/RuPDF)**:
 
-- `.github/workflows/docs.yml` — Automated GitHub Pages build and deployment workflow (deploys on push to `main` and `workflow_dispatch`)
-- `mkdocs.yml` — Material for MkDocs configuration (`site_url: https://abelokoj.github.io/RuPDF/`, `repo_url: https://github.com/abelokoj/RuPDF`)
-- `.readthedocs.yaml` — Optional Read the Docs v2 mirror configuration (`ubuntu-24.04`, Python `3.12`)
-- `docs/` — All 25 Markdown documentation pages, `docs/requirements.txt`, `docs/assets/`, and `docs/stylesheets/extra.css`
+- **`.github/workflows/docs.yml`.** Automated GitHub Pages build and deployment workflow (deploys on push to `main` and `workflow_dispatch`).
+- **`mkdocs.yml`.** Material for MkDocs configuration (`site_url: https://abelokoj.github.io/RuPDF/`, `repo_url: https://github.com/abelokoj/RuPDF`).
+- **`.readthedocs.yaml`.** Optional Read the Docs v2 mirror configuration (`ubuntu-24.04`, Python `3.12`).
+- **`docs/`.** All 25 Markdown documentation pages, `docs/requirements.txt`, `docs/assets/`, and `docs/stylesheets/extra.css`.
 
 ---
 
-## Step 2 — Preview Locally with `mkdocs serve`
+## Step 2: Preview Locally with `mkdocs serve`
 
 Install the pinned documentation dependencies (`docs/requirements.txt`) in a Python 3.12 virtual environment and verify the site locally before pushing:
 
@@ -35,7 +35,7 @@ mkdocs serve
 
 ---
 
-## Step 3 — Primary Deployment: GitHub Pages (`.github/workflows/docs.yml`)
+## Step 3: Primary Deployment on GitHub Pages (`.github/workflows/docs.yml`)
 
 RuPDF publishes directly to **[https://abelokoj.github.io/RuPDF/](https://abelokoj.github.io/RuPDF/)** via GitHub Actions with least-privilege permissions (`contents: read`, `pages: write`, `id-token: write`) and commit-pinned actions:
 
@@ -45,7 +45,7 @@ RuPDF publishes directly to **[https://abelokoj.github.io/RuPDF/](https://abelok
 
 ---
 
-## Optional Mirror — Read the Docs Community (`.readthedocs.yaml`)
+## Optional Mirror: Read the Docs Community (`.readthedocs.yaml`)
 
 RuPDF's `.readthedocs.yaml` conforms to the [Read the Docs Configuration File v2 specification](https://docs.readthedocs.com/platform/stable/config-file/v2.html) (`ubuntu-24.04`, Python `3.12`, `mkdocs.yml`, `docs/requirements.txt`):
 

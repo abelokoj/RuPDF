@@ -1,6 +1,6 @@
 # Installation
 
-RuPDF ships prebuilt beta binaries and installers on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), modular Rust crates (`rupdf` and `ruoffice`), package-manager manifests, a browser starter WebViewer (`apps/webviewer/`), and native bindings for Python, C/C++, C# (.NET 8), Java, Android, Apple iOS/macOS, and WebAssembly/TypeScript.
+RuPDF ships prebuilt beta binaries and installers on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), modular Rust crates (`rupdf` and `ruoffice`), package-manager manifests, and a browser starter WebViewer (`apps/webviewer/`). Native bindings cover Python, C/C++, C# (.NET 8), Java, Android, Apple iOS/macOS, and WebAssembly/TypeScript.
 
 ## Prebuilt Beta Releases (`v0.1.0-beta.2`)
 
@@ -19,7 +19,7 @@ Download verified release artifacts directly from **[github.com/abelokoj/RuPDF/r
 | **Java (JVM 17+)** | `rupdf-java-0.1.0.jar` (bundles native JNI libs with automatic extraction on `Context.init()`), clean `-sources.jar`, `-javadoc.jar`, and `rupdf-java-natives-<tag>.tar.gz` |
 
 !!! note "Package Registry Pre-Publication Status"
-    During the `v0.1.0-beta.2` pre-release cycle, packages are distributed via **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases)** and Git dependencies until crates.io, PyPI (`pyrupdf`), npm (`@rupdf/wasm`), and NuGet (`RuPDF`) publication is enabled. Avoid running `pip install rupdf`: the `rupdf` name on PyPI belongs to an unrelated third-party project.
+    During the `v0.1.0-beta.2` pre-release cycle, packages are distributed via **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases)** and Git dependencies until crates.io, PyPI (`pyrupdf`), npm (`@rupdf/wasm`), and NuGet (`RuPDF`) publication is enabled. Avoid running `pip install rupdf`, because the `rupdf` name on PyPI belongs to an unrelated third-party project.
 
 ---
 
@@ -61,7 +61,7 @@ rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.2", defa
 
 ### Lean Office-Only Sibling Crate (`ruoffice`)
 
-If you only need to read, render, extract tables/text from, template, or convert Office documents (`DOCX`, `XLSX`, `PPTX`, `ODT`, `ODS`, `ODP`, `HWPX`, legacy `.doc`/`.xls`/`.ppt`) without pulling in `rupdf-js`, `rupdf-ocr`, or `rupdf-barcode`, depend directly on **`ruoffice`** (`crates/ruoffice`):
+If you only need to read, render, template, extract tables or text from, or convert Office documents (`DOCX`, `XLSX`, `PPTX`, `ODT`, `ODS`, `ODP`, `HWPX`, legacy `.doc`/`.xls`/`.ppt`), depend directly on **`ruoffice`** (`crates/ruoffice`). It omits `rupdf-js`, `rupdf-ocr`, and `rupdf-barcode`:
 
 ```toml
 [dependencies]
@@ -89,8 +89,8 @@ Build and install workspace binaries directly with Cargo:
 
     This installs:
 
-    - **`rupdf`** — 43-subcommand Swiss Army knife for rendering, conversion, editing, signing, redaction, validation, OCR, barcodes, RAG chunking, and JS automation. Also supports **multicall dispatch**: invoke banded printer rasterization via `rupdf raster <args...>` or via a `rupdf-raster` symlink/shim to `rupdf` (eliminating duplicate binary size in release packages).
-    - **`rupdf-raster`** — Standalone streaming/banded printer rasterizer (`PWG`, `URF`, `PCL`, `PCLm`, `PS`, `TIFF`, `PNG`, `PSD`, `PNM`).
+    - **`rupdf`.** 43-subcommand Swiss Army knife for rendering, conversion, editing, signing, redaction, validation, OCR, barcodes, RAG chunking, and JS automation. It also supports **multicall dispatch**, invoking banded printer rasterization via `rupdf raster <args...>` or a `rupdf-raster` symlink/shim to eliminate duplicate binary size in release packages.
+    - **`rupdf-raster`.** Standalone streaming/banded printer rasterizer (`PWG`, `URF`, `PCL`, `PCLm`, `PS`, `TIFF`, `PNG`, `PSD`, `PNM`).
 
 === "Desktop Viewer (`rupdf-viewer`)"
 
@@ -120,8 +120,7 @@ Build and install workspace binaries directly with Cargo:
     cargo build --release -p rupdf-cli -p rupdf-viewer -p rupdf-mcp
     ```
 
-    Binaries are written to `target/release/`:
-    `rupdf`, `rupdf-raster`, `rupdf-viewer`, and `rupdf-mcp` (`.exe` on Windows).
+    Binaries are written to `target/release/` as `rupdf`, `rupdf-raster`, `rupdf-viewer`, and `rupdf-mcp` (`.exe` on Windows).
 
 ---
 
@@ -194,7 +193,7 @@ The C# binding (`bindings/csharp/RuPDF.csproj`) targets **`net8.0`** with full N
 
 === "Prebuilt NuGet Package"
 
-    Download `RuPDF.<version>.nupkg` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) (bundles native libraries for all 8 desktop RIDs: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-arm`, `osx-x64`, `osx-arm64`) and reference it from a local NuGet feed:
+    Download `RuPDF.<version>.nupkg` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), which bundles native libraries for all 8 desktop RIDs (`win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `linux-arm`, `osx-x64`, `osx-arm64`). Reference the package from a local NuGet feed:
 
     ```bash
     dotnet add package RuPDF --source ./local-nupkgs
@@ -228,7 +227,7 @@ The C# binding (`bindings/csharp/RuPDF.csproj`) targets **`net8.0`** with full N
 
 === "Android 4-ABI AAR (API 24+)"
 
-    Download `rupdf-<tag>-android.aar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) (pre-built with `opt-level = "s"` across all **4 ABIs**: `arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86`), or cross-compile from source with `cargo-ndk`:
+    Download `rupdf-<tag>-android.aar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), pre-built with `opt-level = "s"` across all **4 ABIs** (`arm64-v8a`, `armeabi-v7a`, `x86_64`, and `x86`). Alternatively, cross-compile from source with `cargo-ndk`:
 
     ```bash
     cargo ndk \
@@ -244,7 +243,7 @@ The C# binding (`bindings/csharp/RuPDF.csproj`) targets **`net8.0`** with full N
 
 === "Apple iOS & macOS XCFramework (SwiftPM)"
 
-    Download `rupdf-<tag>-apple-xcframework.zip` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) — a ready-to-use Swift Package (`bindings/ios/Package.swift`, iOS 14+ &amp; macOS 12+) bundling `RuPDF.xcframework` (iOS device `arm64`, iOS Simulator `arm64`+`x86_64`, macOS `arm64`+`x86_64`, compiled with `opt-level = "s"`) and the `RuPDF` Swift wrapper (`bindings/ios/Sources/RuPDF/RuPDF.swift`).
+    Download `rupdf-<tag>-apple-xcframework.zip` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases). This ready-to-use Swift Package (`bindings/ios/Package.swift`, iOS 14+ &amp; macOS 12+) includes the `RuPDF` Swift wrapper (`bindings/ios/Sources/RuPDF/RuPDF.swift`). Its `RuPDF.xcframework` is compiled with `opt-level = "s"` for iOS device `arm64`, iOS Simulator `arm64`+`x86_64`, and macOS `arm64`+`x86_64`.
 
     Add the unpacked package directory as a local Swift Package dependency in Xcode or `Package.swift`:
 
@@ -276,13 +275,13 @@ npm test
 
 Package exports exposed by `@rupdf/wasm`:
 
-- `@rupdf/wasm` — Core classes (`Document`, `Page`, `Pixmap`, `PDFDocument`, `Story`, `Barcode`, `OcrEngine`, `ProgressiveDocument`, `initRuPdf`).
-- `@rupdf/wasm/pool` — `RenderPool` multi-worker parallel rendering/search manager.
-- `@rupdf/wasm/worker` — Dedicated Web Worker entry point.
+- `@rupdf/wasm`. Core classes (`Document`, `Page`, `Pixmap`, `PDFDocument`, `Story`, `Barcode`, `OcrEngine`, `ProgressiveDocument`, `initRuPdf`).
+- `@rupdf/wasm/pool`. `RenderPool` multi-worker parallel rendering/search manager.
+- `@rupdf/wasm/worker`. Dedicated Web Worker entry point.
 
 ### Running the Starter Browser WebViewer (`apps/webviewer/`)
 
-RuPDF includes a zero-framework, dark/light-mode browser document viewer in `apps/webviewer/` built directly on `@rupdf/wasm` + `RenderPool` (drag-and-drop / file picker, page navigation, zoom, text search &amp; copy, PNG download, and metadata drawer):
+RuPDF includes a zero-framework, dark/light-mode browser document viewer in `apps/webviewer/` built directly on `@rupdf/wasm` and `RenderPool`. It provides drag-and-drop or file-picker loading, page navigation, zoom, text search &amp; copy, PNG download, and a metadata drawer:
 
 ```bash
 cd apps/webviewer

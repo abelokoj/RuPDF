@@ -24,7 +24,7 @@ rupdf-mcp [--root <dir>]... [--max-dpi <dpi>] [--max-pages <N>]
 Every file path passed to any tool call is validated by `McpServer::resolve_path` (inputs) or `McpServer::resolve_output_path` (outputs):
 
 - **Canonicalization & containment:** Every input path is canonicalized via `fs::canonicalize` and verified with `starts_with` against at least one configured `AllowedRoot`. Directory traversal (`..`) and symlink escapes outside the root are immediately rejected with `McpError::AccessDenied`.
-- **Safe write validation:** Output paths (used by `rupdf_edit` and `rupdf_template`) reject any `..` component, walk upward to the deepest existing canonical ancestor, verify root containment, and refuse to write through any live or dangling symbolic link — re-checking again immediately before writing (`prepare_output_parent`).
+- **Safe write validation:** Output paths (used by `rupdf_edit` and `rupdf_template`) reject any `..` component, walk upward to the deepest existing canonical ancestor, and verify root containment. They refuse to write through any live or dangling symbolic link, re-checking immediately before writing (`prepare_output_parent`).
 - **Empty roots fail closed:** Constructing `McpConfig::default()` programmatically with `allowed_roots: vec![]` denies **all** file access.
 - **Resource bounds:** `McpConfig` caps render DPI (`max_render_dpi = 300.0`) and multi-page batches (`max_pages_per_call = 200`), on top of RuPDF's internal `Limits`.
 

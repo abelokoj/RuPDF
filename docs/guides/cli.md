@@ -2,8 +2,8 @@
 
 RuPDF ships a unified multicall CLI (`rupdf`) plus a standalone `rupdf-raster` executable from `rupdf-cli`:
 
-- **`rupdf`** — A **43-subcommand** multi-format document toolkit with deterministic output, parallel processing, cooperative timeouts, strict warning checks, and machine-readable `--json` reporting across every command. Also supports **multicall dispatch**: invoke banded printer rasterization via `rupdf raster <args...>` or via a `rupdf-raster` symlink/shim pointing to `rupdf` (eliminating duplicated engine binaries in release packages).
-- **`rupdf-raster`** — Dedicated streaming, banded printer rasterizer tailored for high-DPI raster and printer pipelines (`PWG`, `URF`, `PCL`, `PCLm`, `PostScript`, `TIFF`, `PNG`, `PSD`, `PNM`/`PAM`).
+- **`rupdf`.** A **43-subcommand** multi-format document toolkit with deterministic output, parallel processing, cooperative timeouts, strict warning checks, and machine-readable `--json` reporting across every command. It also supports **multicall dispatch**. Invoke banded printer rasterization via `rupdf raster <args...>` or via a `rupdf-raster` symlink/shim pointing to `rupdf` (eliminating duplicated engine binaries in release packages).
+- **`rupdf-raster`.** Dedicated streaming, banded printer rasterizer tailored for high-DPI raster and printer pipelines (`PWG`, `URF`, `PCL`, `PCLm`, `PostScript`, `TIFF`, `PNG`, `PSD`, `PNM`/`PAM`).
 
 ---
 
@@ -14,10 +14,10 @@ RuPDF ships a unified multicall CLI (`rupdf`) plus a standalone `rupdf-raster` e
 | Flag | Description |
 |---|---|
 | `--json` | Emit machine-readable JSON output for the subcommand (can also be passed after the subcommand name). |
-| `--timeout <secs>` | Cooperative wall-clock deadline in seconds (`--timeout=<secs>` also accepted); triggers a watchdog `CancelToken` to abort runaway jobs cleanly. |
+| `--timeout <secs>` | Cooperative wall-clock deadline in seconds (`--timeout=<secs>` also accepted). Triggers a watchdog `CancelToken` to abort runaway jobs cleanly. |
 | `--strict-warnings` | Return a non-zero exit code whenever any non-fatal warning is emitted (for example, blank/damaged pages or unsupported image decoders such as AVIF). |
-| `--font-dir <dir>` | Register an additional font search directory (repeatable; `--font-dir=<dir>` also accepted). |
-| `--cmap-dir <dir>` | Register an additional Adobe CMap search directory (repeatable; `--cmap-dir=<dir>` also accepted). |
+| `--font-dir <dir>` | Register an additional font search directory (repeatable, `--font-dir=<dir>` also accepted). |
+| `--cmap-dir <dir>` | Register an additional Adobe CMap search directory (repeatable, `--cmap-dir=<dir>` also accepted). |
 | `--job <job.json>` | Execute a multi-step JSON batch pipeline file directly (equivalent to `rupdf job <job.json>`). |
 | `-v`, `--version`, `version` | Print build version and UTC release date (`rupdf 0.1.0-beta.2 (2026-12-29)`). |
 | `-h`, `--help`, `help [cmd]` | Print top-level usage or detailed help for a specific subcommand. |
@@ -29,13 +29,13 @@ RuPDF ships a unified multicall CLI (`rupdf`) plus a standalone `rupdf-raster` e
 | `0` | `EXIT_OK` | Command succeeded (`compare` matched, `validate` passed built-in checks, `sign -v` verified, `redact` matched with zero uninspected attachments). |
 | `1` | `EXIT_RUNTIME` | Runtime, I/O, password, decryption, timeout cancellation, or document processing failure. |
 | `2` | `EXIT_USAGE` | Invalid flag, missing required argument, or malformed page range. |
-| `3` | `EXIT_CHECK_FAILED` | Check failed cleanly: `compare` found differences, `validate` found conformance violations, `sign -v` / `--mac-verify` failed verification, `json --check-linearization` reported non-linearized input, `redact` found `0` matches (without `--allow-empty`) or left uninspected attachments, or `--strict-warnings` detected warnings. |
+| `3` | `EXIT_CHECK_FAILED` | Check failed cleanly. Returned when `compare` finds differences, `validate` finds conformance violations, `sign -v` or `--mac-verify` fails, `json --check-linearization` reports non-linearized input, `redact` finds `0` matches (without `--allow-empty`) or leaves uninspected attachments, or `--strict-warnings` detects warnings. |
 
 ---
 
 ## Page-Range Syntax
 
-Commands that accept `[pages...]` (or `--pages <range>`) parse comma-separated, 1-based specifications. Upper bounds past the last page (such as `1-9999` on an 8-page document) are **clamped cleanly** to the available pages (matching `mutool`), returning an error only if the specification is syntactically invalid or resolves to zero valid pages:
+Commands that accept `[pages...]` (or `--pages <range>`) parse comma-separated, 1-based specifications. Upper bounds past the last page (such as `1-9999` on an 8-page document) are **clamped cleanly** to the available pages, matching `mutool`. An error is returned only when the specification is syntactically invalid or resolves to zero valid pages:
 
 | Syntax | Meaning | Example (`10`-page doc) |
 |---|---|---|
@@ -58,7 +58,7 @@ Commands that accept `[pages...]` (or `--pages <range>`) parse comma-separated, 
 |---|---|
 | `draw` | Render pages to raster, print, vector (including `eps`), text, Office, PDF, or `ocr.*` formats. `%d` output templates use the **actual 1-based document page number** (pages `38-39` write `38` and `39`, matching `mutool`), and blank/unsupported pages emit explicit warnings. Key flags: `-o <path\|->`, `-F <fmt>`, `-r <dpi>`, `-R <deg>`, `-w`/`-h <px>`, `-f`, `-B <band_h>`, `-c <space>`, `-e <proof.icc>`, `-G <gamma>`, `-I` (invert), `-A <0..8\|g/t>`, `-M <0\|1\|2>` (overprint), `-N` (disable ICC), `-O <opts>`, `--order <auto\|stream\|layout\|visual\|tags>` (text extraction order), `--strict-warnings`, `-s <mft5>`, `-T <threads>`, `-L` (low-memory), `-m <bytes>`, `-a` (alpha), `-D` (direct), `-P` (overlap), `-K`/`-KK`, `-b <box>`, `-y`/`-Y`/`-z`/`-Z` (OCG layers), `-W`/`-H`/`-S`/`-U`/`-X` (reflow), `--notes`/`--tracked-changes`/`--include-comments`/`--include-hidden` (Office), `-t`/`-l`/`-d`/`--template-ocr`/`-k` (OCR), `-p <pw>`, `-i`, `-q`/`-v`. |
 | `convert` | Convert between any supported input (including `.eps`) and output format (including `-F eps`), with one-flag workflow presets via **`--preset <archive\|print\|web\|rag\|editable>`**. Emits a structured warning (failing with exit code `3` under `--strict-warnings`) if `.xlsx` export detects zero tables. Key flags: `-o <path\|->`, `-F <fmt>`, `--preset <name>`, `-O <opts>`, `--order <auto\|stream\|layout\|visual\|tags>`, `--strict-warnings`, `-p <pw>`, `-W`/`-H`/`-S`/`-U`/`-X`, `-L`, `-l <lang>`, `-d <model-dir>`, `--template-ocr`, `--pdfa <1b\|1a\|2b\|2u\|2a\|3b\|4\|4e\|4f>`, `--pdfua <1\|2>`, `--notes`, `--tracked-changes`, `--include-comments`, `--include-hidden`. |
-| `clean` | Repair, rewrite, garbage-collect, compress, linearize, sanitize, subset fonts, rewrite images, or encrypt/decrypt PDFs. Supplying `-U` or `-O` without `-E` automatically defaults to **`aes-256`** (never silently writing an unencrypted file). Key flags: `-p <pw>`, `-g`..`-gggg` (GC/dedup), `-z` (Flate; `--brotli`), `-f`/`-i`, `-e <0..100>`, `-Z`/`--zopfli`, `-d` (decompress), `-a` (ASCII-hex), `-c` (clean streams), `-s` (sanitize; `-m` keep metadata, `--structure` keep tags), `-S`/`--subset-fonts`, `-A`/`-AA` (appearances), `-l`/`-L` (linearize), `-I`/`--incremental`, `-D`/`--decrypt`, `-E <rc4-40\|rc4-128\|aes-128\|aes-256\|aes-256-gcm>`, `-U`/`-O`/`-P`, `--pubsec-cert`/`--pubsec-key`, `--copy-encryption`, `--remove-restrictions`, `--object-streams`, `--deduplicate`, `--downsample-dpi`, `--jpeg-quality`, `--recompress-images-when`, `--color-lossy-image-*` / `--gray-*` / `--bitonal-*`, `--pretty`, `--deterministic`. *(Note: `aes-256-gcm` is an experimental ISO/TS 32003 PDF 2.0 extension with limited third-party viewer interoperability; use `aes-256` for maximum compatibility.)* |
+| `clean` | Repair, rewrite, garbage-collect, compress, linearize, sanitize, subset fonts, rewrite images, or encrypt/decrypt PDFs. Supplying `-U` or `-O` without `-E` automatically defaults to **`aes-256`** (never silently writing an unencrypted file). Key flags: `-p <pw>`, `-g`..`-gggg` (GC/dedup), `-z` (Flate, `--brotli`), `-f`/`-i`, `-e <0..100>`, `-Z`/`--zopfli`, `-d` (decompress), `-a` (ASCII-hex), `-c` (clean streams), `-s` (sanitize, `-m` keeps metadata, `--structure` keeps tags), `-S`/`--subset-fonts`, `-A`/`-AA` (appearances), `-l`/`-L` (linearize), `-I`/`--incremental`, `-D`/`--decrypt`, `-E <rc4-40\|rc4-128\|aes-128\|aes-256\|aes-256-gcm>`, `-U`/`-O`/`-P`, `--pubsec-cert`/`--pubsec-key`, `--copy-encryption`, `--remove-restrictions`, `--object-streams`, `--deduplicate`, `--downsample-dpi`, `--jpeg-quality`, `--recompress-images-when`, `--color-lossy-image-*` / `--gray-*` / `--bitonal-*`, `--pretty`, `--deterministic`. *(Note: `aes-256-gcm` is an experimental ISO/TS 32003 PDF 2.0 extension with limited third-party viewer interoperability. Use `aes-256` for maximum compatibility.)* |
 | `extract` | Extract embedded indirect image XObjects, inline `BI..ID..EI` images (preserving 16-bit depth & ICC profiles), and embedded fonts. Flags: `-p <pw>`, `-a` (composite `/SMask` alpha), `-r` (convert to RGB), `-N` (disable ICC), `--out-dir <dir>`. |
 | `info` | Inspect metadata, page boxes, fonts (`-F`), images (`-I`), media boxes (`-M`), patterns (`-P`), shadings (`-S`), XObjects (`-X`), ZUGFeRD/Factur-X invoices (`-Z`), and CMYK ink coverage (`--ink`, `--ink-dpi <N>`). Also supports `--embed-invoice <xml>` and `--portfolio <layout>` with `-o <out.pdf>`. |
 | `pages` | Display per-page `MediaBox`, `CropBox`, `ArtBox`, `BleedBox`, `TrimBox`, `Rotate`, and `UserUnit`. Flags: `-p <pw>`, `--json`. |

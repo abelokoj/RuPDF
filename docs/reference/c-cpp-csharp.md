@@ -9,7 +9,7 @@ RuPDF provides a stable **C11 ABI** (`rupdf.h`, `RUPDF_ABI_VERSION = 1`), a head
 ### Ownership & Memory Rules
 
 1. **Opaque handles:** Every pointer returned by a constructor or loader (`rupdf_context*`, `rupdf_document*`, `rupdf_page*`, `rupdf_pixmap*`, `rupdf_text_page*`, `rupdf_pdf*`, `rupdf_story*`, `rupdf_writer*`, etc.) must be released with its matching `rupdf_*_free()`. Passing `NULL` to any `*_free()` function is a safe no-op.
-2. **Owned strings & byte buffers:** `char*` return values must be freed via `rupdf_string_free(ptr)`; buffers returned via `(uint8_t **out_data, size_t *out_len)` must be freed via `rupdf_bytes_free(data, len)`.
+2. **Owned strings & byte buffers:** `char*` return values must be freed via `rupdf_string_free(ptr)`. Buffers returned via `(uint8_t **out_data, size_t *out_len)` must be freed via `rupdf_bytes_free(data, len)`.
 3. **Borrowed pointers:** `const char*` from `rupdf_version()`, `rupdf_error_message()`, `rupdf_last_error_message()`, and `const uint8_t*` from `rupdf_pixmap_samples()` are borrowed and must **not** be freed.
 4. **Thread safety:** Snapshot-backed handles (`rupdf_context`, `rupdf_document`, `rupdf_page`, `rupdf_display_list`, `rupdf_text_page`, `rupdf_pixmap`, `rupdf_cancel_token`, `rupdf_color_space`, `rupdf_archive`, `rupdf_ocr_engine`) are safe to share across threads without external locking. Mutable handles (`rupdf_pdf`, `rupdf_story`, `rupdf_writer`) require exclusive access during mutation.
 
@@ -121,7 +121,7 @@ int main() {
 
 ## C# / .NET 8 Bindings (`bindings/csharp/`)
 
-The `RuPDF` .NET 8 assembly (`TargetFramework = net8.0`, `IsAotCompatible = true`, `EnableTrimAnalyzer = true`) wraps every native handle in a dedicated `SafeHandleZeroOrMinusOneIsInvalid` subclass (`SafeDocumentHandle`, `SafePageHandle`, `SafePixmapHandle`, `SafePdfHandle`, etc.) and uses a stack-only `SafeHandleLease` (`DangerousAddRef` / `DangerousRelease`) during P/Invoke calls to prevent GC finalizer races.
+The `RuPDF` .NET 8 assembly (`TargetFramework = net8.0`, `IsAotCompatible = true`, `EnableTrimAnalyzer = true`) wraps every native handle in a dedicated `SafeHandleZeroOrMinusOneIsInvalid` subclass (`SafeDocumentHandle`, `SafePageHandle`, `SafePixmapHandle`, `SafePdfHandle`, etc.). During P/Invoke calls, a stack-only `SafeHandleLease` (`DangerousAddRef` / `DangerousRelease`) prevents GC finalizer races.
 
 ### Key Classes in `namespace RuPDF`
 

@@ -1,6 +1,6 @@
 # Automation, Batch Jobs & JavaScript Scripting
 
-RuPDF offers four automation layers depending on your workflow: sandboxed JavaScript (`rupdf run`), declarative JSON batch pipelines (`--job`), shell scripting with `--json`, and AI agent integration via `rupdf-mcp`.
+RuPDF offers four automation layers depending on your workflow. Choose sandboxed JavaScript (`rupdf run`), declarative JSON batch pipelines (`--job`), shell scripting with `--json`, or AI agent integration via `rupdf-mcp`.
 
 ---
 
@@ -87,9 +87,9 @@ println!("{}", outcome.stdout);
 
 `FileAccess` supports three policies:
 
-- `FileAccess::Denied` — Refuses all host filesystem reads/writes (`--sandbox`).
-- `FileAccess::AllowedDirs(Vec<PathBuf>)` — Restricts reads/writes strictly within the listed canonicalized directories (`--allow-dir`).
-- `FileAccess::Unrestricted` — Default when neither `--sandbox` nor `--allow-dir` is passed on the CLI.
+- `FileAccess::Denied`. Refuses all host filesystem reads/writes (`--sandbox`).
+- `FileAccess::AllowedDirs(Vec<PathBuf>)`. Restricts reads/writes strictly within the listed canonicalized directories (`--allow-dir`).
+- `FileAccess::Unrestricted`. Default when neither `--sandbox` nor `--allow-dir` is passed on the CLI.
 
 ---
 
@@ -182,4 +182,4 @@ Generate native tab completions for `bash`, `zsh`, `fish`, or `powershell`:
 
 ## AI Agent Automation via MCP
 
-For LLM and IDE agent pipelines (Claude Desktop, Cursor, or any custom stdio JSON-RPC MCP orchestrator), run `rupdf-mcp --root <dir>` to expose document inspection, table extraction, RAG chunking, rendering, editing, templating, and document intelligence over stdio without shell-escaping pitfalls. See the [MCP Server Guide](../guides/mcp-server.md).
+For LLM and IDE agent pipelines (Claude Desktop, Cursor, or any custom stdio JSON-RPC MCP orchestrator), run `rupdf-mcp --root <dir>`. The server exposes document inspection, table extraction, RAG chunking, rendering, editing, templating, and document intelligence over stdio without shell-escaping pitfalls. See the [MCP Server Guide](../guides/mcp-server.md).

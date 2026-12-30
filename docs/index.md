@@ -1,5 +1,5 @@
 ---
-title: RuPDF — Pure-Rust Document Engine
+title: "RuPDF: Pure-Rust Document Engine"
 description: 100% memory-safe pure-Rust document engine for PDF, Office, e-books, vector, raster, OCR, barcodes, MCP, and native viewing.
 hide:
   - navigation
@@ -66,7 +66,7 @@ hide:
 
     ---
 
-    One thread-safe (`Send + Sync`) `Document` API — plus the lean standalone `ruoffice` crate — opens PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, legacy DOC/XLS/PPT, HWPX, EPUB, MOBI/KF8, FB2, CHM, RTF, EML, HTML/XHTML, Markdown, XPS, SVG, DjVu, OFD, comic archives, and 15+ image codecs.
+    One thread-safe (`Send + Sync`) `Document` API and the lean standalone `ruoffice` crate open 29+ formats behind one interface. Supported inputs include PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, legacy DOC/XLS/PPT, and HWPX. They also cover EPUB, MOBI/KF8, FB2, CHM, RTF, EML, HTML/XHTML, Markdown, XPS, SVG, DjVu, OFD, comic archives, and 15+ image codecs.
 
     [:octicons-arrow-right-24: Supported Formats](getting-started/supported-formats.md)
 
@@ -82,7 +82,7 @@ hide:
 
     ---
 
-    Validate and convert PDF/A (1b–4f), PDF/UA (1/2), and PDF/X (1a/3/4); sign and verify PAdES/PKCS#7 SHA-256 & Ed25519 with LTV; encrypt with AES-256 / AES-256-GCM / X.509 `/PubSec`; and permanently scrub content streams with true redaction.
+    Validate and convert PDF/A (1b–4f), PDF/UA (1/2), and PDF/X (1a/3/4). Sign and verify PAdES/PKCS#7 SHA-256 and Ed25519 with LTV, and encrypt with AES-256, AES-256-GCM, or X.509 `/PubSec`. Permanently scrub content streams with true redaction.
 
     [:octicons-arrow-right-24: PDF Standards & Security](guides/pdf-standards.md)
 
@@ -98,7 +98,7 @@ hide:
 
     ---
 
-    `0.21%` standalone visual outlier rate on 572 real-world PDFs (tying PDFium &amp; hayro), ties MuPDF &amp; PDFium on 1,200 book pages (`27.7 s`, work only), ~2.5&times; faster than MuPDF CLI on 8 threads (`3.7 s` vs `9.0 s`), `0` crashes on 5,000 damaged PDFs, and `16/16` signature tamper detection.
+    `0.21%` standalone visual outlier rate on 572 real-world PDFs (tying PDFium &amp; hayro) and `0` crashes on 5,000 damaged PDFs. RuPDF ties MuPDF &amp; PDFium on 1,200 book pages (`27.7 s`, work only). It runs ~2.5&times; faster than MuPDF CLI on 8 threads (`3.7 s` vs `9.0 s`) and catches `16/16` signature tampering attacks.
 
     [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md)
 

@@ -1,6 +1,6 @@
 # PDF Standards, Signing, Encryption & Redaction
 
-RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32000-1 (PDF 1.7)** and **ISO 32000-2 (PDF 2.0)** covering versions **PDF 1.0 through 2.0**, archival and accessibility standards, prepress output, cryptographic signing, encryption, electronic invoicing, and permanent content-stream redaction.
+RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32000-1 (PDF 1.7)** and **ISO 32000-2 (PDF 2.0)** covering **PDF 1.0 through 2.0**. It includes archival and accessibility standards, prepress output, cryptographic signing, encryption, electronic invoicing, and permanent content-stream redaction.
 
 ---
 
@@ -9,7 +9,7 @@ RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32
 RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and accessible **PDF/UA** (ISO 14289) profiles, plus **WTPDF** and custom declarative JSON compliance policies.
 
 !!! note "Built-In Validator Scope"
-    RuPDF's built-in validator checks structural syntax plus PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules — including XMP specification property value-type and RDF container-kind validation, `pdfaid`, `Interpolate` flags, annotation `/F` print flags and `/AP` appearance streams, `/CIDSet`, transfer functions, transparency, and narrowed PDF/UA-1 structure/alt-text/role checks — tracked continuously in CI against the full public `veraPDF` corpus. When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
+    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Built-in checks cover XMP property value types, RDF container kinds, `pdfaid`, `Interpolate` flags, annotation `/F` print flags and `/AP` appearance streams, `/CIDSet`, transfer functions, transparency, and narrowed PDF/UA-1 structure, alt-text, and role rules. CI tracks accuracy continuously against the full public `veraPDF` corpus. When no issues are detected, RuPDF reports *"no issues detected by RuPDF's built-in checks"*. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
 
 ### Supported Profiles
 
@@ -108,8 +108,8 @@ RuPDF reads and writes all standard PDF encryption revisions plus modern PDF 2.0
 | `rc4-40` | PDF 1.1 (R2) | Legacy compatibility only |
 | `rc4-128` | PDF 1.4 (R3) | Legacy 128-bit RC4 |
 | `aes-128` | PDF 1.6 (R4) | 128-bit AES-CBC |
-| `aes-256` | PDF 2.0 (R6) | **Recommended** password encryption (ISO 32000-2 §7.6.4); automatic default when `-U` or `-O` is supplied without `-E` |
-| `aes-256-gcm` | ISO/TS 32003 | Authenticated AES-256-GCM encryption *(experimental PDF 2.0 extension — see interoperability note below)* |
+| `aes-256` | PDF 2.0 (R6) | **Recommended** password encryption (ISO 32000-2 §7.6.4). Automatic default when `-U` or `-O` is supplied without `-E` |
+| `aes-256-gcm` | ISO/TS 32003 | Authenticated AES-256-GCM encryption *(experimental PDF 2.0 extension, see interoperability note below)* |
 | `--pubsec-cert` / `--pubsec-key` | ISO 32000-2 `/PubSec` | X.509 public-key certificate encryption & RSA recipient decryption |
 | `--protect-password` (`attach`) | `/EFF` (`/AuthEvent /EFOpen`) | Encrypt individual embedded attachments with AES-256-CBC |
 
@@ -132,12 +132,12 @@ rupdf clean -D -p "owner456" protected.pdf decrypted.pdf
 
 ## True Content-Stream Redaction
 
-Drawing a black rectangle over sensitive text in a PDF does **not** remove the underlying characters — anyone can still copy or extract them. RuPDF's **`redact`** engine performs **true redaction** (`rupdf_pdf::protect::redact`):
+Drawing a black rectangle over sensitive text in a PDF does **not** remove the underlying characters. Anyone can still copy or extract them. RuPDF's **`redact`** engine performs **true redaction** (`rupdf_pdf::protect::redact`):
 
 - Parses and rewrites page content streams, splitting text runs (`Tj`/`TJ`) and removing glyph operators that intersect redaction areas.
-- Scrubs intersecting pixels inside raster images (blackening redacted regions in the decoded image data rather than merely overlaying vector shapes, and emitting a warning if a redacted image XObject is shared across pages) and removes intersecting vector paths and annotations.
+- Scrubs intersecting pixels inside raster images, blackening redacted regions in the decoded image data rather than merely overlaying vector shapes. It also removes intersecting vector paths and annotations, and warns when a redacted image XObject is shared across pages.
 - Normalizes straight/curly apostrophes &amp; quotes (`'`/`’`/`‘`, `"`/`“`/`”`) and dash variants (`-`/`–`/`—`/`‐`) so searching `O'Neil` matches `O’Neil`.
-- Inspects and warns loudly about embedded attachments across `/Names/EmbeddedFiles`, `/FileAttachment` annotations, and document/page `/AF` associated files (`uninspected_attachments` in stderr and JSON), provides **`--scrub-attachments`** to strip every attachment link and nullify underlying `/EF` stream objects, and returns exit code **`3`** if `0` matches are found (unless `--allow-empty` is passed) or if uninspected attachments remain.
+- Inspects and warns loudly about embedded attachments across `/Names/EmbeddedFiles`, `/FileAttachment` annotations, and document or page `/AF` associated files (`uninspected_attachments` in stderr and JSON). Pass **`--scrub-attachments`** to strip every attachment link and nullify underlying `/EF` streams. The CLI returns exit code **`3`** if `0` matches occur (without `--allow-empty`) or if uninspected attachments remain.
 - Runs a **mandatory post-save re-open verification scan** (`verify_redacted_bytes`) across all streams, XObjects, metadata, annotations, bookmarks, and attachments (decoded as UTF-8, UTF-16BE/LE, and plain text). If any redacted term survives, the CLI deletes the output file and fails with exit code `3`.
 - Supports dry-run previews (`--preview`), literal text (`--text`), regular expressions (`--regex`), built-in **PII detectors** (`--pii email,card,ssn,phone,iban,ipv4,all`), explicit page coordinates (`--rect`), optional overlay text (`--overlay`), and metadata stripping (`strip_metadata`).
 

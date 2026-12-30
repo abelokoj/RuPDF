@@ -4,8 +4,8 @@ RuPDF is an independent, pure-Rust (`#![forbid(unsafe_code)]`) document engine h
 
 ## Studying Other Libraries Without Copying Them
 
-1. **Study.** Read the relevant standard first (ISO 32000, ISO 19005, ISO 14289, OpenType, ICC, OOXML, ODF, etc.), then study how established engines such as MuPDF, PDFium, pdf.js, Poppler, and hayro solve the problem.
-2. **Write a design note** in your own words: the problem, the known approaches, where each one is slow or wrong, and what RuPDF will do instead. Link the specifications and sources consulted.
+1. **Study.** Read the relevant standard first (ISO 32000, ISO 19005, ISO 14289, OpenType, ICC, OOXML, ODF, etc.). Then study how established engines such as MuPDF, PDFium, pdf.js, Poppler, and hayro solve the problem.
+2. **Write a design note** in your own words covering the problem, the known approaches, where each one is slow or wrong, and what RuPDF will do instead. Link the specifications and sources consulted.
 3. **Close the source.** Write the Rust code and unit tests cleanly from the specification and design note.
 4. **Never copy or translate** code, comments, error text, default stylesheets, scripts, or hand-made tables, and do not mirror file or function structure line by line.
 5. **Obtain data from its original publisher:** Unicode, the Adobe Glyph List, Adobe's CMap resources, ICC, Noto, URW, and SIL fonts, and TeX hyphenation patterns. Keep each original license notice in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

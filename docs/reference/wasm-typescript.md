@@ -1,6 +1,6 @@
 # WebAssembly & TypeScript (`@rupdf/wasm`)
 
-`@rupdf/wasm` compiles RuPDF directly to `wasm32-unknown-unknown` with **zero C/C++ Emscripten toolchains**, exposing ergonomic TypeScript wrappers (`bindings/wasm/ts/index.ts`), progressive HTTP `Range` streaming (`ProgressiveDocument`), zero-copy WASM linear memory views (`Pixmap.asRgbaView()`), TypeScript 5.2+ `using` / `[Symbol.dispose]()` cleanup, and a multi-threaded Web Worker `RenderPool` (`@rupdf/wasm/pool`).
+`@rupdf/wasm` compiles RuPDF directly to `wasm32-unknown-unknown` with **zero C/C++ Emscripten toolchains**, exposing ergonomic TypeScript wrappers (`bindings/wasm/ts/index.ts`) and progressive HTTP `Range` streaming (`ProgressiveDocument`). It also provides zero-copy WASM linear memory views (`Pixmap.asRgbaView()`), TypeScript 5.2+ `using` / `[Symbol.dispose]()` cleanup, and a multi-threaded Web Worker `RenderPool` (`@rupdf/wasm/pool`).
 
 ---
 
@@ -58,19 +58,19 @@ function renderFirstPagePng(pdfBytes: Uint8Array): Uint8Array {
 
 ### Documents, Pages & Progressive HTTP Streaming
 
-- **`Document`** — `openDocument(bytes, magic?)`, `openProgressive(bytes, totalLen, availableRanges, magic?)`, `countPages()`, `loadPage(index)`, `needsPassword()`, `authenticatePassword(pw)`, `isEncrypted()`, `isPDF()`, `asPDF()`, `isReflowable()`, `layout(w, h, em)`, `getMetaData(key)`, `setMetaData(key, value)`, `hasPermission(perm)`, `loadOutline()`, `outlineIterator()`, `getPageLabel(i)`, `resolveLink(uri)`, `search(page, needle)`, `searchAll(needle, ignoreCase, wholeWords)`, `compare(other, dpi)`, `convertToBuffer(format, options?)`, `bake()`, `takeWarnings()`.
-- **`ProgressiveDocument`** — Streams remote PDFs over HTTP `Range` requests via `ProgressiveDocument.openUrl(url, chunkSize = 65536)` or manual `appendRange(offset, chunk)` + `tryOpen()`, catching `TryLaterError` to fetch missing byte ranges on demand.
-- **`Page`** — `getBounds()`, `getIndex()`, `getTransform()`, `toPixmap(matrix, colorSpace?, alpha?, showExtras?)`, `toDisplayList(showExtras?)`, `toStructuredText(options?)`, `run(device, matrix, showExtras)`, `runPageContents`, `runPageAnnots`, `runPageWidgets`, `getLinks()`, `createLink(bounds, uri)`, `deleteLink(link)`, `search(needle)`, `snapSelection(a, b, mode)`, `asPDF()`.
+- **`Document`.** Document lifecycle and metadata methods include `openDocument(bytes, magic?)`, `openProgressive(bytes, totalLen, availableRanges, magic?)`, `countPages()`, `loadPage(index)`, `needsPassword()`, `authenticatePassword(pw)`, `isEncrypted()`, `isPDF()`, `asPDF()`, `isReflowable()`, `layout(w, h, em)`, `getMetaData(key)`, `setMetaData(key, value)`, and `hasPermission(perm)`. Navigation, search, and conversion methods include `loadOutline()`, `outlineIterator()`, `getPageLabel(i)`, `resolveLink(uri)`, `search(page, needle)`, `searchAll(needle, ignoreCase, wholeWords)`, `compare(other, dpi)`, `convertToBuffer(format, options?)`, `bake()`, and `takeWarnings()`.
+- **`ProgressiveDocument`.** Streams remote PDFs over HTTP `Range` requests via `ProgressiveDocument.openUrl(url, chunkSize = 65536)` or manual `appendRange(offset, chunk)` + `tryOpen()`, catching `TryLaterError` to fetch missing byte ranges on demand.
+- **`Page`.** Rendering and geometry methods include `getBounds()`, `getIndex()`, `getTransform()`, `toPixmap(matrix, colorSpace?, alpha?, showExtras?)`, `toDisplayList(showExtras?)`, `toStructuredText(options?)`, `run(device, matrix, showExtras)`, `runPageContents`, `runPageAnnots`, and `runPageWidgets`. Link and search helpers include `getLinks()`, `createLink(bounds, uri)`, `deleteLink(link)`, `search(needle)`, `snapSelection(a, b, mode)`, and `asPDF()`.
 
 ### Pixmap & Canvas Interop
 
-- **`Pixmap`** — `getWidth()`, `getHeight()`, `getBounds()`, `getPixels()`, `asRgbaBytes()`, `asRgbaView()` (zero-copy `Uint8Array` view over WASM linear memory), `toImageData()` (ready for `CanvasRenderingContext2D.putImageData`), `asPNG()`, `asJPEG(quality)`, `asPAM()`, `asPNM()`, `invert()`, `invertLuminance()`, `gamma(g)`, `tint(blackRgb, whiteRgb)`, `deskew()`, `autowarp()`, `scale(w, h)`, `subsample(shift)`, `crop(rect)`, `convertToColorSpace(cs, alpha)`.
+- **`Pixmap`.** Inspection and canvas interop methods include `getWidth()`, `getHeight()`, `getBounds()`, `getPixels()`, `asRgbaBytes()`, `asRgbaView()` (zero-copy `Uint8Array` view over WASM linear memory), and `toImageData()` (ready for `CanvasRenderingContext2D.putImageData`). Encoders and image filters include `asPNG()`, `asJPEG(quality)`, `asPAM()`, `asPNM()`, `invert()`, `invertLuminance()`, `gamma(g)`, `tint(blackRgb, whiteRgb)`, `deskew()`, `autowarp()`, `scale(w, h)`, `subsample(shift)`, `crop(rect)`, and `convertToColorSpace(cs, alpha)`.
 
 ### PDF Editing, Layout, Barcodes & OCR
 
-- **`PDFDocument`**, **`PDFPage`**, **`PDFObject`**, **`PDFAnnotation`**, **`PDFWidget`**, **`PDFGraftMap`** — Full PDF inspection, creation, font embedding (`addFont`, `addSimpleFont`, `addCJKFont`), form editing, redaction, baking, signing/verification, and saving to `Uint8Array`.
-- **`Story`** & **`DocumentWriter`** — Client-side HTML/CSS pagination to PDF, SVG, or raster buffers.
-- **`Barcode`** & **`OcrEngine`** — Encode/decode 21 barcode symbologies and run pure-Rust WASM OCR directly in the browser.
+- **`PDFDocument`, `PDFPage`, `PDFObject`, `PDFAnnotation`, `PDFWidget`, `PDFGraftMap`.** Full PDF inspection, creation, font embedding (`addFont`, `addSimpleFont`, `addCJKFont`), form editing, redaction, baking, signing/verification, and saving to `Uint8Array`.
+- **`Story` &amp; `DocumentWriter`.** Client-side HTML/CSS pagination to PDF, SVG, or raster buffers.
+- **`Barcode` &amp; `OcrEngine`.** Encode/decode 21 barcode symbologies and run pure-Rust WASM OCR directly in the browser.
 - **Geometry & Devices:** `Point`, `Rect`, `Quad`, `Matrix`, `ColorSpace`, `ColorParams`, `Path`, `StrokeState`, `Font`, `Image`, `Shade`, `Text`, `DisplayList`, `Device`, `DrawDevice`, `DisplayListDevice`, `BBoxDevice`, `StructuredText`, `Archive`, `Buffer`, `Cookie`.
 
 ---
@@ -120,8 +120,8 @@ try {
 
 The repository includes a ready-to-run, zero-framework browser document viewer under **`apps/webviewer/`** (`index.html`, `app.js`, `styles.css`, `package.json`) powered by `@rupdf/wasm` and `RenderPool`:
 
-- **Zero bundler or framework lock-in** — Clean HTML/CSS/ES modules with automatic light and dark themes.
-- **Full viewer workflow** — Drag-and-drop or file picker for PDF, Office, EPUB, SVG, EPS, comic archives, and images; page navigation; zoom controls; full-document search; text extraction &amp; copy; PNG page download; and document metadata drawer.
+- **Zero bundler or framework lock-in.** Clean HTML/CSS/ES modules with automatic light and dark themes.
+- **Full viewer workflow.** Supports drag-and-drop or a file picker for PDF, Office, EPUB, SVG, EPS, comic archives, and images. Built-in controls cover page navigation, zoom, full-document search, text extraction and copy, PNG page download, and a document metadata drawer.
 
 ```bash
 cd apps/webviewer
@@ -134,6 +134,6 @@ npm start
 ## Bundle Optimization Tips
 
 1. **Serve `.wasm` with Brotli / Gzip compression** (`Content-Type: application/wasm`) and use streaming instantiation via `initRuPdf(moduleUrl, wasmUrl)` so browsers compile WASM while downloading.
-2. **Reuse `DisplayList` across zoom levels** — Record `const dl = page.toDisplayList()` once per page and re-rasterize tiles at different scales without re-parsing page content streams.
+2. **Reuse `DisplayList` across zoom levels.** Record `const dl = page.toDisplayList()` once per page and re-rasterize tiles at different scales without re-parsing page content streams.
 3. **Prefer `RenderPool` over main-thread rendering** for multi-page viewers so scrolling and animations stay locked at 60/120 fps.
 4. **Release handles promptly** via `using` or `try { ... } finally { handle.destroy(); }` to keep WASM linear memory compact.

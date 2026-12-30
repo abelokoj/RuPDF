@@ -22,14 +22,14 @@ When bridging raw PDF dictionaries and RuPDF page space in Rust, use `page.geome
 
 ### `Point`, `Rect`, `IntRect`, `Quad`
 
-- **`Point { x: f32, y: f32 }`** — 2D point in points or device pixels.
-- **`Rect { x0, y0, x1, y1: f32 }`** — Half-open axis-aligned rectangle `[x0, x1) × [y0, y1)`. Constants `Rect::INFINITE` and `Rect::INVALID`. Key methods: `new` (normalizes min/max), `width`, `height`, `is_empty`, `is_valid`, `contains`, `contains_rect`, `union`, `enclose`, `enclose_point`, `intersect`, `inset`, `translate`, `round_out() -> IntRect`, `round_out_within(tol)`.
-- **`IntRect { x0, y0, x1, y1: i32 }`** — Half-open integer pixel rectangle (`IntRect::INFINITE`). Methods: `new`, `width() -> u32`, `height() -> u32`, `is_empty`, `contains`, `contains_rect`, `union`, `intersect`, `translate`.
-- **`Quad { ul, ur, ll, lr: Point }`** — Oriented four-corner quadrilateral used for rotated text selections, search highlights, and barcode outlines. Methods: `from_rect`, `bounds() -> Rect`, `contains`, `contains_quad`, `translate`.
+- **`Point { x: f32, y: f32 }`.** 2D point in points or device pixels.
+- **`Rect { x0, y0, x1, y1: f32 }`.** Half-open axis-aligned rectangle `[x0, x1) × [y0, y1)`, with constants `Rect::INFINITE` and `Rect::INVALID`. Key methods include `new` (normalizes min/max), `width`, `height`, `is_empty`, `is_valid`, `contains`, `contains_rect`, `union`, `enclose`, `enclose_point`, `intersect`, `inset`, `translate`, `round_out() -> IntRect`, and `round_out_within(tol)`.
+- **`IntRect { x0, y0, x1, y1: i32 }`.** Half-open integer pixel rectangle (`IntRect::INFINITE`). Methods include `new`, `width() -> u32`, `height() -> u32`, `is_empty`, `contains`, `contains_rect`, `union`, `intersect`, and `translate`.
+- **`Quad { ul, ur, ll, lr: Point }`.** Oriented four-corner quadrilateral used for rotated text selections, search highlights, and barcode outlines. Methods include `from_rect`, `bounds() -> Rect`, `contains`, `contains_quad`, and `translate`.
 
 ### `Matrix`
 
-Row-vector 2D affine matrix `[a b 0; c d 0; e f 1]` (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`), computed in `f64` internally and rounded once to `f32`:
+Row-vector 2D affine matrix `[a b 0; c d 0; e f 1]` (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`). Values are computed in `f64` internally and rounded once to `f32`:
 
 | Constructor / Method | Behavior |
 |---|---|
@@ -56,8 +56,8 @@ Hard resource caps enforced across all decoders, layout passes, rasterizers, and
 | `max_cache` | `256 MiB` | Unbounded font/image/tile resource cache growth |
 | `max_depth` | `256` | Deeply nested PDF objects, Form XObjects, or DOM/XML trees |
 | `max_function_samples` | `100 MiB` | Pathological sampled PDF shading/transfer functions |
-| `max_script_steps` | `10,000,000` *(CLI `rupdf run`: `50,000,000`)* | Infinite loops in PDF or CLI JavaScript |
-| `max_script_memory` | `100 MiB` *(CLI `rupdf run`: `256 MiB`)* | Heap exhaustion in JavaScript runtimes |
+| `max_script_steps` | `10,000,000` *(CLI `rupdf run` defaults to `50,000,000`)* | Infinite loops in PDF or CLI JavaScript |
+| `max_script_memory` | `100 MiB` *(CLI `rupdf run` defaults to `256 MiB`)* | Heap exhaustion in JavaScript runtimes |
 
 ---
 
@@ -111,9 +111,9 @@ Controls serializing edited PDFs via `Document::save_pdf` / `rupdf_pdf::syntax::
 
 ### `StextOptions` (and `-O` String Keys)
 
-Boolean flags: `preserve-images`, `preserve-ligatures`, `preserve-spans`, `preserve-whitespace`, `inhibit-spaces`, `paragraph-break`, `dehyphenate`, `ignore-actualtext`, `use-cid-for-unknown-unicode`, `use-gid-for-unknown-unicode`, `recover-text`, `accurate-bboxes`, `accurate-ascenders`, `accurate-side-bearings`, `collect-styles`, `clip`, `structured`, `vectors`, `fuzzy-vectors`, `segment`, `table-hunt`, `vertically-collapse-bordered-cells`.
+Supported boolean flags are `preserve-images`, `preserve-ligatures`, `preserve-spans`, `preserve-whitespace`, `inhibit-spaces`, `paragraph-break`, `dehyphenate`, `ignore-actualtext`, `use-cid-for-unknown-unicode`, `use-gid-for-unknown-unicode`, `recover-text`, `accurate-bboxes`, `accurate-ascenders`, `accurate-side-bearings`, `collect-styles`, `clip`, `structured`, `vectors`, `fuzzy-vectors`, `segment`, `table-hunt`, and `vertically-collapse-bordered-cells`.
 
-Key-value options: `clip-rect=x0:y0:x1:y1`, `reading-order=auto|stream|layout|tags`.
+Supported key-value options are `clip-rect=x0:y0:x1:y1` and `reading-order=auto|stream|layout|tags`.
 
 ### `SearchOptions` String Keys
 

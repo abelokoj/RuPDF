@@ -1,6 +1,6 @@
 # Supported Formats
 
-RuPDF detects input documents automatically by **magic bytes first**, then **ZIP container structure / MIME entries**, then **XML/HTML prologs**, and finally by **filename extension or MIME hint** (`DocumentFormat::detect`). Every opened document presents the same unified `Document` / `Page` / `DisplayList` pipeline and can be rendered, searched, or converted to any of the **35 `OutputFormat` writers** (plus 7 OCR output formats and 6 RAG/layout text formats).
+RuPDF detects input documents automatically by **magic bytes first**, then **ZIP container structure or MIME entries**, then **XML/HTML prologs**, and finally by **filename extension or MIME hint** (`DocumentFormat::detect`). Every opened document shares the unified `Document`, `Page`, and `DisplayList` pipeline. From there, any page can be rendered, searched, or converted to all **35 `OutputFormat` writers**, plus 7 OCR outputs and 6 RAG/layout text formats.
 
 ## Input Formats (29 `DocumentFormat` Variants)
 
@@ -10,41 +10,41 @@ All 29 variants defined in `rupdf_core::DocumentFormat` (non-exhaustive):
 
 | Variant | Extensions | MIME Types | Detection & Capabilities |
 |---|---|---|---|
-| `Pdf` | `.pdf` | `application/pdf`, `application/x-pdf` | `%PDF-` header (scanned within first 1,024 bytes); PDF 1.0–2.0, XRef repair, encryption, forms, annotations, layers (OCG), signatures, XFA, PDF/A/UA/X |
-| `Xps` | `.xps`, `.oxps` | `application/oxps`, `application/vnd.ms-xpsdocument` | ZIP containing `.fdseq` or `.fpage` parts; fixed-page vector & text rendering |
-| `Svg` | `.svg` (`.svgz` via `Gzip`) | `image/svg+xml`, `image/svg` | Root `<svg>` element; vector paths, gradients, text, masks, and rasterized SVG pixel filters |
-| `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`); pure-Rust bounded PostScript graphics subset reader (paths, fills/strokes, RGB/CMYK/Gray colors, transforms, clipping, fonts/text, `image`/`colorimage`, `copy`, common prolog stack/dict/array ops, and step/depth/memory-bounded `if`/`ifelse`/`for`/`repeat`/`loop`/`exit` control flow honoring `Limits` &amp; `CancelToken`; unsupported operators fail cleanly naming the offending operator) |
-| `DjVu` | `.djvu`, `.djv` | `image/vnd.djvu`, `image/x-djvu` | `AT&TFORM` container signature; multi-page scanned document decoding (`INFO`, `BZZ`, `IW44` `BG44`/masked `FG44`, `BGjp`, `TXTa`/`TXTz`; bitonal `Sjbz` JB2 returns `Unsupported`) |
-| `Ofd` | `.ofd` | `application/ofd`, `application/vnd.ofd` | ZIP containing `ofd.xml`; GB/T 33190 Open Fixed-layout Document |
+| `Pdf` | `.pdf` | `application/pdf`, `application/x-pdf` | `%PDF-` header (scanned within first 1,024 bytes). PDF 1.0–2.0, XRef repair, encryption, forms, annotations, layers (OCG), signatures, XFA, PDF/A/UA/X |
+| `Xps` | `.xps`, `.oxps` | `application/oxps`, `application/vnd.ms-xpsdocument` | ZIP containing `.fdseq` or `.fpage` parts. Fixed-page vector & text rendering |
+| `Svg` | `.svg` (`.svgz` via `Gzip`) | `image/svg+xml`, `image/svg` | Root `<svg>` element. Vector paths, gradients, text, masks, and rasterized SVG pixel filters |
+| `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`). Pure-Rust bounded PostScript graphics subset reader covering paths, fills/strokes, RGB/CMYK/Gray colors, transforms, clipping, fonts/text, `image`/`colorimage`, `copy`, common prolog stack/dict/array ops, and step/depth/memory-bounded `if`/`ifelse`/`for`/`repeat`/`loop`/`exit` control flow honoring `Limits` &amp; `CancelToken`. Unsupported operators fail cleanly while naming the offending operator |
+| `DjVu` | `.djvu`, `.djv` | `image/vnd.djvu`, `image/x-djvu` | `AT&TFORM` container signature. Multi-page scanned document decoding (`INFO`, `BZZ`, `IW44` `BG44`/masked `FG44`, `BGjp`, `TXTa`/`TXTz`). Bitonal `Sjbz` JB2 returns `Unsupported` |
+| `Ofd` | `.ofd` | `application/ofd`, `application/vnd.ofd` | ZIP containing `ofd.xml`. GB/T 33190 Open Fixed-layout Document |
 | `Cbz` | `.cbz`, `.cbt`, `.cbr`, `.cb7`, `.zip`, `.tar`, `.rar`, `.7z`, `.cab` | `application/vnd.comicbook+zip`, `application/x-cbz`, `application/x-cbt`, `application/x-cbr`, `application/x-cb7`, etc. | Archive signatures (`PK`, `ustar`, `Rar!`, `7z`, `MSCF`) containing naturally sorted page images (`7z` gated by `sevenz` feature) |
-| `Image` | `.png`, `.jpg`/`.jpeg`/`.jpe`/`.jfif`, `.gif`, `.tif`/`.tiff`, `.webp`, `.bmp`/`.dib`, `.jp2`/`.j2k`/`.j2c`/`.jpc`/`.jpf`/`.jpx`, `.jxl`, `.jxr`/`.hdp`/`.wdp`, `.jb2`/`.jbig2`, `.avif`, `.psd`/`.psb`, `.pnm`/`.pbm`/`.pgm`/`.ppm`/`.pam`/`.pfm`, `.pkm` | `image/*` | 17 fixed binary signatures + WebP RIFF, BMP/OS2, AVIF `ftyp`, Netpbm `P1`–`P7`/`PF`/`Pf`; multi-page TIFF &amp; BigTIFF supported *(AVIF probes ISOBMFF/`av1C` metadata; compressed AV1 pixel decode returns `Unsupported` and emits a CLI warning)* |
+| `Image` | `.png`, `.jpg`/`.jpeg`/`.jpe`/`.jfif`, `.gif`, `.tif`/`.tiff`, `.webp`, `.bmp`/`.dib`, `.jp2`/`.j2k`/`.j2c`/`.jpc`/`.jpf`/`.jpx`, `.jxl`, `.jxr`/`.hdp`/`.wdp`, `.jb2`/`.jbig2`, `.avif`, `.psd`/`.psb`, `.pnm`/`.pbm`/`.pgm`/`.ppm`/`.pam`/`.pfm`, `.pkm` | `image/*` | 17 fixed binary signatures plus WebP RIFF, BMP/OS2, AVIF `ftyp`, and Netpbm `P1`–`P7`/`PF`/`Pf`. Multi-page TIFF &amp; BigTIFF supported *(AVIF probes ISOBMFF/`av1C` metadata, while compressed AV1 pixel decode returns `Unsupported` and emits a CLI warning)* |
 
 ### Reflowable E-Book, Markup & Document Formats
 
 | Variant | Extensions | MIME Types | Detection & Capabilities |
 |---|---|---|---|
-| `Epub` | `.epub` | `application/epub+zip` | Uncompressed ZIP `mimetype` or `META-INF/container.xml`; EPUB 2 & EPUB 3 chapters, CSS, TOC, embedded fonts |
-| `Mobi` | `.mobi`, `.azw`, `.azw3`, `.prc`, `.pdb` | `application/x-mobipocket-ebook`, `application/vnd.amazon.ebook`, `application/vnd.amazon.mobi8-ebook` | PalmDB `BOOKMOBI` / `TEXtREAd` type/creator at bytes `60..68`; MOBI6 & KF8/AZW3 |
-| `Fb2` | `.fb2` | `application/x-fictionbook+xml`, `text/fb2+xml` | Root `<FictionBook>` XML element; chapters, notes, cover images |
-| `Html` | `.html`, `.htm` | `text/html` | `<!DOCTYPE html>`, `<html>`, or browser-style HTML fragments; HTML5 + CSS + Taffy layout |
+| `Epub` | `.epub` | `application/epub+zip` | Uncompressed ZIP `mimetype` or `META-INF/container.xml`. EPUB 2 & EPUB 3 chapters, CSS, TOC, embedded fonts |
+| `Mobi` | `.mobi`, `.azw`, `.azw3`, `.prc`, `.pdb` | `application/x-mobipocket-ebook`, `application/vnd.amazon.ebook`, `application/vnd.amazon.mobi8-ebook` | PalmDB `BOOKMOBI` / `TEXtREAd` type/creator at bytes `60..68`. MOBI6 & KF8/AZW3 |
+| `Fb2` | `.fb2` | `application/x-fictionbook+xml`, `text/fb2+xml` | Root `<FictionBook>` XML element. Chapters, notes, cover images |
+| `Html` | `.html`, `.htm` | `text/html` | `<!DOCTYPE html>`, `<html>`, or browser-style HTML fragments. HTML5 + CSS + Taffy layout |
 | `Xhtml` | `.xhtml`, `.xht` | `application/xhtml+xml` | XML declaration or `http://www.w3.org/1999/xhtml` namespace |
-| `Markdown` | `.md`, `.markdown`, `.mkd`, `.mdown` | `text/markdown`, `text/x-markdown` | Extension/MIME hint; headings, lists, tables, code blocks, images |
-| `Text` | `.txt`, `.text`, `.log` | `text/plain` | UTF-8/UTF-16 text fallback; configurable line wrapping via `LineMode` |
-| `Chm` | `.chm` | `application/vnd.ms-htmlhelp`, `application/x-chm` | `ITSF` header signature; Microsoft Compiled HTML Help topics & TOC |
-| `Rtf` | `.rtf` | `application/rtf`, `text/rtf` | Leading `{\rtf` signature; formatted text, tables, styles |
+| `Markdown` | `.md`, `.markdown`, `.mkd`, `.mdown` | `text/markdown`, `text/x-markdown` | Extension/MIME hint. Headings, lists, tables, code blocks, images |
+| `Text` | `.txt`, `.text`, `.log` | `text/plain` | UTF-8/UTF-16 text fallback. Configurable line wrapping via `LineMode` |
+| `Chm` | `.chm` | `application/vnd.ms-htmlhelp`, `application/x-chm` | `ITSF` header signature. Microsoft Compiled HTML Help topics & TOC |
+| `Rtf` | `.rtf` | `application/rtf`, `text/rtf` | Leading `{\rtf` signature. Formatted text, tables, styles |
 | `Eml` | `.eml` | `message/rfc822` | RFC 5322 email headers, MIME multipart HTML/plain body, attachments |
 
 ### Office Formats (Modern & Legacy)
 
 | Variant | Extensions | MIME Types | Detection & Capabilities |
 |---|---|---|---|
-| `Docx` | `.docx`, `.docm`, `.dotx`, `.dotm` | `application/vnd.openxmlformats-officedocument.wordprocessingml.*` | ZIP with `word/` entries; styles, tables, headers/footers, tracked changes (`Accept`/`Reject`/`ShowMarkup`), comments |
-| `Xlsx` | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` | `application/vnd.openxmlformats-officedocument.spreadsheetml.*` | ZIP with `xl/` entries; multi-sheet tables, formulas, optional hidden sheets |
-| `Pptx` | `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm` | `application/vnd.openxmlformats-officedocument.presentationml.*` | ZIP with `ppt/` entries; slides, speaker notes (`after`/`slide`/`omit`), optional hidden slides |
-| `Odt` | `.odt`, `.ott` | `application/vnd.oasis.opendocument.text*` | ZIP `mimetype`; OpenDocument Text with tracked changes and comments |
-| `Ods` | `.ods`, `.ots` | `application/vnd.oasis.opendocument.spreadsheet*` | ZIP `mimetype`; OpenDocument Spreadsheet |
-| `Odp` | `.odp`, `.otp` | `application/vnd.oasis.opendocument.presentation*` | ZIP `mimetype`; OpenDocument Presentation with speaker notes |
-| `Hwpx` | `.hwpx` | `application/hwp+zip`, `application/vnd.hancom.hwpx` | ZIP `mimetype` or `contents/content.hpf`; Hancom Office HWPX |
+| `Docx` | `.docx`, `.docm`, `.dotx`, `.dotm` | `application/vnd.openxmlformats-officedocument.wordprocessingml.*` | ZIP with `word/` entries. Styles, tables, headers/footers, tracked changes (`Accept`/`Reject`/`ShowMarkup`), comments |
+| `Xlsx` | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` | `application/vnd.openxmlformats-officedocument.spreadsheetml.*` | ZIP with `xl/` entries. Multi-sheet tables, formulas, optional hidden sheets |
+| `Pptx` | `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm` | `application/vnd.openxmlformats-officedocument.presentationml.*` | ZIP with `ppt/` entries. Slides, speaker notes (`after`/`slide`/`omit`), optional hidden slides |
+| `Odt` | `.odt`, `.ott` | `application/vnd.oasis.opendocument.text*` | ZIP `mimetype`. OpenDocument Text with tracked changes and comments |
+| `Ods` | `.ods`, `.ots` | `application/vnd.oasis.opendocument.spreadsheet*` | ZIP `mimetype`. OpenDocument Spreadsheet |
+| `Odp` | `.odp`, `.otp` | `application/vnd.oasis.opendocument.presentation*` | ZIP `mimetype`. OpenDocument Presentation with speaker notes |
+| `Hwpx` | `.hwpx` | `application/hwp+zip`, `application/vnd.hancom.hwpx` | ZIP `mimetype` or `contents/content.hpf`. Hancom Office HWPX |
 | `Doc` | `.doc` | `application/msword` | Compound File Binary (CFB) legacy Microsoft Word |
 | `Xls` | `.xls` | `application/vnd.ms-excel` | CFB / BIFF8 legacy Microsoft Excel |
 | `Ppt` | `.ppt` | `application/vnd.ms-powerpoint` | CFB legacy Microsoft PowerPoint |
@@ -53,7 +53,7 @@ All 29 variants defined in `rupdf_core::DocumentFormat` (non-exhaustive):
 
 | Variant | Extensions | MIME Types | Behavior |
 |---|---|---|---|
-| `Gzip` | `.gz`, `.gzip`, `.svgz`, `.tgz` | `application/gzip`, `application/x-gzip` | `\x1F\x8B` magic bytes; transparently unwraps up to 4 nested gzip layers (respecting `Limits::max_decoded_stream`), inspects RFC 1952 `FNAME`, and re-detects the inner format |
+| `Gzip` | `.gz`, `.gzip`, `.svgz`, `.tgz` | `application/gzip`, `application/x-gzip` | `\x1F\x8B` magic bytes. Transparently unwraps up to 4 nested gzip layers (respecting `Limits::max_decoded_stream`), inspects RFC 1952 `FNAME`, and re-detects the inner format |
 
 !!! info "Standalone HTML/SVG Sibling Resources"
     When opening a standalone `.html` or `.svg` file from disk via `Document::open`, RuPDF automatically attaches the file's parent directory as a read-only `FolderArchive` so relative `<img>` and `<link rel="stylesheet">` assets resolve locally. Nothing is ever fetched from the network.
@@ -68,9 +68,9 @@ All 35 variants defined in `rupdf_output::OutputFormat` (written via `rupdf::cre
 
 | Variant | CLI Names / Extensions | Media Type | Notes |
 |---|---|---|---|
-| `Png` | `png` | `image/png` | Lossless 8/16-bit RGB, Gray, or RGBA; one page per file (`%d` pattern) |
-| `Jpeg` | `jpeg`, `jpg`, `jpe` | `image/jpeg` | Configurable `quality` (`1..=100`); one page per file |
-| `Jpeg2000` | `jp2`, `jpeg2000`, `jpx` | `image/jp2` | Pure-Rust JPEG 2000 output; one page per file |
+| `Png` | `png` | `image/png` | Lossless 8/16-bit RGB, Gray, or RGBA, one page per file (`%d` pattern) |
+| `Jpeg` | `jpeg`, `jpg`, `jpe` | `image/jpeg` | Configurable `quality` (`1..=100`), one page per file |
+| `Jpeg2000` | `jp2`, `jpeg2000`, `jpx` | `image/jp2` | Pure-Rust JPEG 2000 output, one page per file |
 | `Tiff` | `tiff`, `tif` | `image/tiff` | Supports multi-page or per-page output |
 | `Psd` | `psd` | `image/vnd.adobe.photoshop` | Adobe Photoshop raster with spot/CMYK channels |
 | `Pnm` | `pnm` | `image/x-portable-anymap` | Auto-selects PGM (gray) or PPM (RGB) |
@@ -121,5 +121,5 @@ All 35 variants defined in `rupdf_output::OutputFormat` (written via `rupdf::cre
 
 ### Additional Specialized Outputs
 
-- **7 OCR Output Formats** (`rupdf ocr -F` / `rupdf draw -F`): `ocr.pdf` (searchable PDF with invisible `3 Tr` text layer), `ocr.txt`, `ocr.html`, `ocr.xhtml`, `ocr.stext`, `ocr.stext.json`, `ocr.trace`.
-- **6 RAG & Coordinate Text Formats** (`rupdf chunks -F` / `rupdf-mcp` `rupdf_extract_text`): `json` (heading-contextualized RAG chunks), `tsv` (word-level TSV with bboxes), `bbox-layout` (word-bbox XHTML), `hocr` (standard hOCR XML), `alto` (ALTO v4 XML), `exact-html` (absolute-positioned character/line HTML).
+- **7 OCR Output Formats** (`rupdf ocr -F` / `rupdf draw -F`): `ocr.pdf` (searchable PDF with invisible `3 Tr` text layer), `ocr.txt`, `ocr.html`, `ocr.xhtml`, `ocr.stext`, `ocr.stext.json`, and `ocr.trace`.
+- **6 RAG & Coordinate Text Formats** (`rupdf chunks -F` / `rupdf-mcp` `rupdf_extract_text`): `json` (heading-contextualized RAG chunks), `tsv` (word-level TSV with bboxes), and `bbox-layout` (word-bbox XHTML). Coordinate markup writers add `hocr` (standard hOCR XML), `alto` (ALTO v4 XML), and `exact-html` (absolute-positioned character/line HTML).

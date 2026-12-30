@@ -62,7 +62,7 @@ By default, `RenderConfig` paints opaque white paper (`Background::Paper`, `Alph
 
 ## CMYK Soft-Proofing & Spot Separations
 
-Use `RenderConfig::proof_space` to render first into a press CMYK color space (honoring PDF overprint via `OverprintMode::Follow`) and convert accurately back into your display RGB space, or inspect/disable individual spot inks with `Separations`:
+Use `RenderConfig::proof_space` to render first into a press CMYK color space (honoring PDF overprint via `OverprintMode::Follow`) and convert accurately back into display RGB. You can also inspect or disable individual spot inks with `Separations`:
 
 === "Rust"
 

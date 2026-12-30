@@ -2,7 +2,7 @@
 
 **`rupdf-viewer`** is RuPDF's cross-platform, 100% pure-Rust desktop document viewer built on **`wgpu`** (GPU presentation), **`winit`** (native windowing & HiDPI), and **`accesskit`** (native screen-reader accessibility trees on Windows UIA, macOS NSAccessibility, and Linux AT-SPI).
 
-It opens every format RuPDF supports — PDF, EPUB, MOBI, Office documents, SVG, comic archives, images, and remote HTTP/HTTPS URLs — inside a multi-tab interface with bounded LRU tile caching, smooth zoom/pan, photo-preserving dark mode, interactive annotation/form/redaction panels, SyncTeX support, and fully customizable JSON keymaps.
+It opens every format RuPDF supports, including PDF, EPUB, MOBI, Office documents, SVG, comic archives, images, and remote HTTP/HTTPS URLs. A multi-tab interface provides bounded LRU tile caching, smooth zoom and pan, photo-preserving dark mode, interactive annotation, form, and redaction panels, SyncTeX support, and customizable JSON keymaps.
 
 ---
 
@@ -32,8 +32,8 @@ rupdf-viewer [OPTIONS] --tabs <doc1> <doc2> ...
 | `-C <RRGGBB>` | White-end tint color (default `#FFFFF0`) and start in tint mode. |
 | `-G <gamma>` | Display gamma correction exponent (default `1.0`). |
 | `-T` | Start directly in fullscreen presentation mode (honors PDF `/Trans` page transitions). |
-| `-Y [factor]` | Explicit UI scaling factor (`0.5..4.0`); bare `-Y` enables photo-preserving dark mode. |
-| `--ui-scale <factor>` | Explicit UI scaling factor (`0.5..4.0`; defaults to native display DPI scale). |
+| `-Y [factor]` | Explicit UI scaling factor (`0.5..4.0`). Bare `-Y` enables photo-preserving dark mode. |
+| `--ui-scale <factor>` | Explicit UI scaling factor (`0.5..4.0`, defaults to native display DPI scale). |
 | `--dark-mode`, `--invert-luminance` | Start in photo-preserving dark mode (dark paper, crisp light text/vectors, natural photographs). |
 | `--keymap <file.json>` | Load a custom JSON keybinding file. |
 | `--tabs <files...>` | Open multiple local paths or HTTP(S) URLs as tabs in one window. |
@@ -49,35 +49,35 @@ rupdf-viewer [OPTIONS] --tabs <doc1> <doc2> ...
 - View modes (`v`) cycle single-page, continuous scroll, and two-up spread layouts, with automatic margin cropping (`Ctrl+Shift+M`).
 
 ### Color Modes, Dark Mode & Night Light
-- **Normal** — Color-managed sRGB or custom display ICC profile (`E` toggles ICC, `e` toggles overprint simulation).
-- **Photo-Preserving Dark Mode (`Y` / `--dark-mode`)** — Inverts paper and vector/text luminance for low-glare reading while detecting raster photograph regions (`detect_photo_regions`) and keeping photos in natural color.
-- **Invert (`I` / `-I`)** — Full RGB channel inversion.
-- **Dual-Tone Tint (`C` / `-B` / `-C`)** — Remaps black to `black_tint` and white to `white_tint` (warm ivory `#FFFFF0` on charcoal `#303030` by default).
-- **Night Light (`Ctrl+Shift+N`)** — Applies Kelvin color-temperature warmth filtering (`NightLight`).
+- **Normal.** Color-managed sRGB or custom display ICC profile (`E` toggles ICC, `e` toggles overprint simulation).
+- **Photo-Preserving Dark Mode (`Y` / `--dark-mode`).** Inverts paper and vector/text luminance for low-glare reading while detecting raster photograph regions (`detect_photo_regions`) and keeping photos in natural color.
+- **Invert (`I` / `-I`).** Full RGB channel inversion.
+- **Dual-Tone Tint (`C` / `-B` / `-C`).** Remaps black to `black_tint` and white to `white_tint` (warm ivory `#FFFFF0` on charcoal `#303030` by default).
+- **Night Light (`Ctrl+Shift+N`).** Applies Kelvin color-temperature warmth filtering (`NightLight`).
 
 ### Interactive Panels, Forms, Annotations & Redaction
 - **Outline (`o`)**, **Thumbnails (`Ctrl+Shift+T`)**, **Layers/OCG (`y`)**, **Search (`/` / `?` / `Ctrl+F`)**, **History (`Ctrl+Shift+H`)**, and **Color Panel (`Ctrl+Shift+C`)**.
-- **Annotations (`a`)** & **Canvas Tools (`Ctrl+Shift+K`)** — Inspect, create, edit, and draw ink/measurement overlays with full snapshot `Undo` (`u` / `Ctrl+Z`) and `Redo` (`U` / `Ctrl+Y`).
-- **AcroForm Editing (`F` / `Ctrl+Shift+F`)** — Tab through widgets (`Tab` / `Shift+Tab`), fill values, and save (`S` / `Ctrl+S` / `Ctrl+Shift+S`).
-- **Redaction (`R`)** — Mark redaction regions and permanently apply content-stream scrubbing.
-- **Digital Signatures (`Ctrl+Shift+G`)** — Inspect signature fields and verification status.
-- **Sandboxed JS Console (`` ` `` / `F12`)** — Opt-in developer console with explicit user consent (`JsConsentState`).
+- **Annotations (`a`) & Canvas Tools (`Ctrl+Shift+K`).** Inspect, create, edit, and draw ink/measurement overlays with full snapshot `Undo` (`u` / `Ctrl+Z`) and `Redo` (`U` / `Ctrl+Y`).
+- **AcroForm Editing (`F` / `Ctrl+Shift+F`).** Tab through widgets (`Tab` / `Shift+Tab`), fill values, and save (`S` / `Ctrl+S` / `Ctrl+Shift+S`).
+- **Redaction (`R`).** Mark redaction regions and permanently apply content-stream scrubbing.
+- **Digital Signatures (`Ctrl+Shift+G`).** Inspect signature fields and verification status.
+- **Sandboxed JS Console (`` ` `` / `F12`).** Opt-in developer console with explicit user consent (`JsConsentState`).
 
 ### SyncTeX & Progressive HTTP(S) Loading
-- **SyncTeX (`SyncTeXIndex`)** — Supports forward search (TeX source file + line &rarr; PDF page coordinates) and inverse search (PDF click &rarr; source file + line) for live LaTeX/Typst editing workflows.
-- **Progressive HTTP/HTTPS Streaming (`HttpRangeSource`)** — Opens linearized remote PDFs directly from `http://` or `https://` URLs via pure-Rust `ureq` + `rustls` + `rustls-pure` HTTP `Range` requests, rendering page 1 before the full file finishes downloading.
+- **SyncTeX (`SyncTeXIndex`).** Supports forward search (TeX source file + line &rarr; PDF page coordinates) and inverse search (PDF click &rarr; source file + line) for live LaTeX/Typst editing workflows.
+- **Progressive HTTP/HTTPS Streaming (`HttpRangeSource`).** Opens linearized remote PDFs directly from `http://` or `https://` URLs via pure-Rust `ureq` + `rustls` + `rustls-pure` HTTP `Range` requests, rendering page 1 before the full file finishes downloading.
 
 ### Accessibility, Printing & Media
-- **Configurable OS Printing (`Ctrl+P` / `PrintOptions`)** — Supports selecting printer name, page range, copy count, duplex mode, orientation, and fit-to-page, passing structured print options through to platform print spoolers (`lp`/`lpr` on Unix/macOS and Windows print APIs).
-- **AccessKit Screen-Reader Tree (`AccessibilityTreeBuilder`)** — Exposes document pages, semantic text blocks, links, and interactive controls to OS screen readers.
+- **Configurable OS Printing (`Ctrl+P` / `PrintOptions`).** Supports selecting printer name, page range, copy count, duplex mode, orientation, and fit-to-page, passing structured print options through to platform print spoolers (`lp`/`lpr` on Unix/macOS and Windows print APIs).
+- **AccessKit Screen-Reader Tree (`AccessibilityTreeBuilder`).** Exposes document pages, semantic text blocks, links, and interactive controls to OS screen readers.
 - **Alt-Text Inspector (`Ctrl+Shift+A`)**, **Read Aloud (`Ctrl+Shift+R`)**, **On-Demand Viewer OCR**, and **Embedded Media Panel (`Ctrl+Shift+E`)**.
-- **Standalone Desktop Installers** — Shipped separately from the CLI in [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) (`RuPDF-Viewer-*.msi`/`.zip` on Windows, `RuPDF-Viewer-*.dmg` on macOS, `rupdf-viewer-*.tar.gz` on Linux).
+- **Standalone Desktop Installers.** Shipped separately from the CLI in [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) (`RuPDF-Viewer-*.msi`/`.zip` on Windows, `RuPDF-Viewer-*.dmg` on macOS, `rupdf-viewer-*.tar.gz` on Linux).
 
 ---
 
 ## Default Keyboard Shortcuts (`Keymap::standard_defaults()`)
 
-The default keymap is built by `Keymap::standard_defaults()` and powers the dynamic `F1` help overlay. Numeric prefixes work vim-style: type `12g` to jump to page 12, `150z` to zoom to 150 DPI, `3m` to save bookmark slot 3, and `'3` or `3t` to jump back to slot 3.
+The default keymap is built by `Keymap::standard_defaults()` and powers the dynamic `F1` help overlay. Numeric prefixes work vim-style. Type `12g` to jump to page 12, `150z` to zoom to 150 DPI, `3m` to save bookmark slot 3, and `'3` or `3t` to jump back to slot 3.
 
 | Category | Key(s) | Action |
 |---|---|---|

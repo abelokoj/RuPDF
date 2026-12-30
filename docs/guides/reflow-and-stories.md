@@ -6,7 +6,7 @@ RuPDF's `rupdf-reflow` crate powers both **reading reflowable formats** (EPUB, M
 
 ## The HTML5 / CSS / Taffy `Story` Pagination Engine
 
-`Story` (`rupdf::Story`) lays out HTML5 and CSS into caller-supplied rectangles one box at a time — enabling multi-column magazine layouts, running headers/footers, callout boxes, dynamically sized cards, and automated report generation.
+`Story` (`rupdf::Story`) lays out HTML5 and CSS into caller-supplied rectangles one box at a time. This supports multi-column magazine layouts, running headers and footers, callout boxes, dynamically sized cards, and automated report generation.
 
 ### CSS Layout Capabilities & `-rupdf-leading`
 - Block, inline, table, flexbox, and grid box layout backed by Taffy + HarfRust text shaping (including BiDi, vertical CJK writing modes, hyphenation, CSS counters, and `@page` rules).
