@@ -10530,8 +10530,8 @@ mod tests {
         let st_root = clean.get(&clean.root(), "StructTreeRoot");
         let st_k = clean.get(st_root.as_dict().expect("st dict"), "K");
         assert!(
-            st_k.as_dict().expect("k dict").get("Alt").is_none(),
-            "MCID-linked inline /Alt must be scrubbed even for 3-char text"
+            st_k.is_null() || st_k.as_dict().is_some_and(|d| d.get("Alt").is_none()),
+            "MCID-linked inline /Alt must be scrubbed (or its emptied element pruned) even for 3-char text: {st_k:?}"
         );
         let outlines = clean.get(&clean.root(), "Outlines");
         let first = clean.get(outlines.as_dict().expect("outlines"), "First");

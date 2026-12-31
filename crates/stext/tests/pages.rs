@@ -1435,11 +1435,24 @@ fn real_in_page_hyphenated_compounds_stay_hyphenated_at_line_end() {
     let list = canvas.list.finish();
     let page = TextPage::from_display_list(&list, &StextOptions::default(), &CancelToken::new())
         .expect("default page");
+    let plain = output(&page, OutputFormat::Text);
+    assert!(
+        plain.contains("nordrhein-\nwestfälische"),
+        "plain text must keep real hyphen for in-page compound: {plain:?}"
+    );
+    assert!(
+        plain.contains("interventions"),
+        "plain text must join ordinary broken word: {plain:?}"
+    );
+    assert!(
+        plain.contains("state-of-the-\nart"),
+        "plain text must keep hyphen for multi-hyphen compound: {plain:?}"
+    );
     let flat = page.flatten(&FlattenOptions::default());
     let flat_str = flat.as_str();
     assert!(
-        flat_str.contains("nordrhein- westfälische") || flat_str.contains("nordrhein-westfälische"),
-        "real compound seen mid-line must not lose its hyphen: {flat_str:?}"
+        flat_str.contains("nordrhein-westfälische"),
+        "flattened text must preserve real compound seen mid-line: {flat_str:?}"
     );
     assert!(
         !flat_str.contains("nordrheinwestfälische"),
@@ -1450,7 +1463,7 @@ fn real_in_page_hyphenated_compounds_stay_hyphenated_at_line_end() {
         "ordinary broken word must still join: {flat_str:?}"
     );
     assert!(
-        !flat_str.contains("state-of-theart"),
+        flat_str.contains("state-of-the-art") && !flat_str.contains("state-of-theart"),
         "multi-hyphen compound must keep its hyphen: {flat_str:?}"
     );
 

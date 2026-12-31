@@ -1452,6 +1452,7 @@ impl Graft {
         }
 
         // Disambiguate colliding /ID strings deterministically (e.g. `id` -> `doc2_id`).
+        let mut seen_in_source: HashSet<Vec<u8>> = HashSet::new();
         let mut id_rename_map: HashMap<Vec<u8>, PdfString> = HashMap::new();
         for root_elem in &pruned_roots {
             plan_struct_id_renames(
@@ -1459,6 +1460,7 @@ impl Graft {
                 root_elem,
                 &src_id_tree,
                 &mut used_ids,
+                &mut seen_in_source,
                 &mut id_rename_map,
             );
         }
@@ -2368,11 +2370,12 @@ fn plan_struct_id_renames(
     elem: &PrunedStructElem,
     src_id_tree: &HashMap<u32, Vec<PdfString>>,
     used_ids: &mut HashSet<Vec<u8>>,
+    seen_in_source: &mut HashSet<Vec<u8>>,
     rename_map: &mut HashMap<Vec<u8>, PdfString>,
 ) {
     let mut register = |orig_id: &PdfString| {
         let orig_bytes = orig_id.as_bytes().to_vec();
-        if rename_map.contains_key(&orig_bytes) {
+        if !seen_in_source.insert(orig_bytes.clone()) || rename_map.contains_key(&orig_bytes) {
             return;
         }
         if used_ids.contains(&orig_bytes) {
@@ -2405,7 +2408,14 @@ fn plan_struct_id_renames(
     }
     for kid in &elem.kids {
         if let PrunedStructKid::Elem(child) = kid {
-            plan_struct_id_renames(source, child, src_id_tree, used_ids, rename_map);
+            plan_struct_id_renames(
+                source,
+                child,
+                src_id_tree,
+                used_ids,
+                seen_in_source,
+                rename_map,
+            );
         }
     }
 }

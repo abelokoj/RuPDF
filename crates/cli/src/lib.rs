@@ -5203,10 +5203,15 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         .expect("open hyphen pdf");
         let mut teditor = TagEditor::load(&base_file);
         let root_id = teditor.root();
-        let fig_id = teditor.add_child(root_id, "Figure").expect("add Figure");
+        let _ = teditor.add_child(root_id, "Figure").expect("add Figure");
         let fig_file = teditor.commit(&base_file).expect("commit tag tree");
         let fig_pdf = tmp.file("missing_alt_figure.pdf");
         save(&fig_file, &fig_pdf, &WriteOptions::default()).expect("save fig pdf");
+        let reloaded_fig_id = TagEditor::load(&fig_file)
+            .preorder()
+            .into_iter()
+            .find_map(|(_, node)| (node.role == "Figure").then_some(node.id))
+            .expect("reloaded Figure node");
 
         let todo_json_path = tmp.file("pdfua_todo.json");
         let partial_ua_pdf = tmp.file("partial_ua.pdf");
@@ -5246,7 +5251,8 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
             serde_json::from_str(&fs::read_to_string(&todo_json_path).expect("read todo json"))
                 .expect("parse todo json");
         assert_eq!(todo_doc["schema"], "rupdf-pdfua-todo-v1");
-        assert_eq!(todo_doc["figures_missing_alt"][0]["id"], fig_id.0);
+        assert_eq!(todo_doc["figures_missing_alt"][0]["id"], reloaded_fig_id.0);
+        assert_eq!(todo_doc["figures_missing_alt"][0]["role"], "Figure");
         todo_doc["document"]["title"] = Value::String("Policy Review 2026".to_owned());
         todo_doc["document"]["language"] = Value::String("en-US".to_owned());
         todo_doc["figures_missing_alt"][0]["alt"] =
@@ -5272,6 +5278,20 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert_eq!(ans_json["figures_missing_alt_count"], 0);
         assert_eq!(ans_json["title"], "Policy Review 2026");
         assert_eq!(ans_json["language"], "en-US");
+        let answered_file = PdfFile::open(
+            Arc::from(fs::read(&answered_pdf).expect("read answered pdf")),
+            &PdfOpenOptions::default(),
+        )
+        .expect("open answered pdf");
+        let answered_alt = TagEditor::load(&answered_file)
+            .preorder()
+            .into_iter()
+            .find(|(_, node)| node.role == "Figure")
+            .and_then(|(_, node)| node.alt.clone());
+        assert_eq!(
+            answered_alt.as_deref(),
+            Some("Diagram showing policy workflow stages")
+        );
 
         // 4. V-11: CLI `clean -E aes-256 -U secret -P print` keeps screen-reader `ACCESSIBILITY`
         //    permission enabled (ISO 14289-1 §7.16), and `merge` + `split` succeed cleanly on

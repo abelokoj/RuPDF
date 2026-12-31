@@ -1,8 +1,9 @@
 //! The text of a page as one string.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
-use crate::letters::{is_broken_word, is_ideographic};
+use crate::letters::{collect_inline_compounds, is_ideographic, should_join_hyphenated_line};
 use crate::{FlattenOptions, Line, Style, TextChar, TextPage};
 
 /// The text of a page as one string, with a map back to its characters.
@@ -74,9 +75,24 @@ impl TextPage {
             sources: Vec::with_capacity(self.chars.len()),
             joins: Vec::new(),
         };
+        let mut compounds = HashSet::new();
+        if !options.keep_hyphens
+            && self.lines.iter().any(|line| {
+                self.line_chars(line)
+                    .last()
+                    .is_some_and(|ch| matches!(ch.c, '-' | '\u{2010}'))
+            })
+        {
+            for line in &self.lines {
+                collect_inline_compounds(
+                    self.line_chars(line).iter().map(|ch| ch.c),
+                    &mut compounds,
+                );
+            }
+        }
         for (index, line) in self.lines.iter().enumerate() {
             let next = self.lines.get(index + 1);
-            let joint = next.map(|next| self.searchable_joint(line, next));
+            let joint = next.map(|next| self.searchable_joint(line, next, &compounds));
             let drops_hyphen = joint == Some(Joint::Hyphen) && !options.keep_hyphens;
             let chars = self.line_chars(line);
             let kept = chars.len() - usize::from(drops_hyphen);
@@ -133,7 +149,8 @@ impl TextPage {
 
     /// Decides how two lines that follow each other are joined.
     pub(crate) fn joint(&self, line: &Line, next: &Line) -> Joint {
-        let last = self.line_chars(line).last();
+        let line_chars = self.line_chars(line);
+        let last = line_chars.last();
         let first = self.line_chars(next).first();
         let (Some(last), Some(first)) = (last, first) else {
             return Joint::Nothing;
@@ -141,8 +158,20 @@ impl TextPage {
         if last.style.contains(Style::LINE_HYPHEN) {
             return Joint::Hyphen;
         }
+        let is_kept_compound = matches!(last.c, '-' | '\u{2010}')
+            && first.c.is_lowercase()
+            && line_chars
+                .len()
+                .checked_sub(2)
+                .and_then(|idx| line_chars.get(idx))
+                .is_some_and(|prev| prev.c.is_alphabetic());
         let is_one_word = is_ideographic(last.c) && is_ideographic(first.c);
-        if next.is_joined || is_one_word || last.c.is_whitespace() || first.c.is_whitespace() {
+        if next.is_joined
+            || is_kept_compound
+            || is_one_word
+            || last.c.is_whitespace()
+            || first.c.is_whitespace()
+        {
             Joint::Nothing
         } else {
             Joint::Space
@@ -150,10 +179,14 @@ impl TextPage {
     }
 
     /// Like [`Self::joint`], but recognizes broken words even if extraction did not look for them.
-    fn searchable_joint(&self, line: &Line, next: &Line) -> Joint {
-        let letters = self.line_chars(line).iter().map(|ch| ch.c);
-        let first = self.line_chars(next).first();
-        if !next.is_joined && first.is_some_and(|first| is_broken_word(letters, first.c)) {
+    fn searchable_joint(&self, line: &Line, next: &Line, compounds: &HashSet<String>) -> Joint {
+        if !next.is_joined
+            && should_join_hyphenated_line(
+                self.line_chars(line).iter().map(|ch| ch.c),
+                self.line_chars(next).iter().map(|ch| ch.c),
+                compounds,
+            )
+        {
             Joint::Hyphen
         } else {
             self.joint(line, next)

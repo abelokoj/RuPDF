@@ -2065,4 +2065,80 @@ mod tests {
             } if attrs.is_artifact
         )));
     }
+
+    #[test]
+    fn pdfua_synthetic_wrappers_preserve_document_order_indices() {
+        let html = "<html><body>\
+            <h1>Heading</h1>\
+            <p>Middle</p>\
+            Trailing bare <a href=\"https://example.com\">link</a> text.\
+            <dl><dt>TermA</dt><dd>DefA</dd><dt>TermB</dt><dd>DefB</dd></dl>\
+            <ul><li>Bullet</li></ul>\
+            </body></html>";
+        let rendered = book(html, 360.0, 480.0);
+        let list = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("page 0 renders");
+
+        let mut depth = 0usize;
+        let mut top_level: Vec<(Option<StructureRole>, u32)> = Vec::new();
+        let mut dl_li_indices: Vec<u32> = Vec::new();
+        let mut ul_lbl_lbody: Vec<(StructureRole, u32)> = Vec::new();
+        let mut stack: Vec<Option<StructureRole>> = Vec::new();
+        for event in list.events() {
+            match event {
+                Event::BeginStructure { role, index, .. } => {
+                    if depth == 0 && *role != Some(StructureRole::Artifact) {
+                        top_level.push((*role, *index));
+                    }
+                    if *role == Some(StructureRole::ListItem)
+                        && stack.last().copied().flatten() == Some(StructureRole::List)
+                    {
+                        dl_li_indices.push(*index);
+                    }
+                    if let Some(r @ (StructureRole::Label | StructureRole::ListBody)) = *role
+                        && stack.last().copied().flatten() == Some(StructureRole::ListItem)
+                    {
+                        ul_lbl_lbody.push((r, *index));
+                    }
+                    stack.push(*role);
+                    depth += 1;
+                }
+                Event::EndStructure => {
+                    stack.pop();
+                    depth = depth.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+
+        // Top-level roles must appear in exact document order with strictly increasing indices:
+        // H1 < P("Middle") < synthetic P("Trailing bare link text.") < L(<dl>) < L(<ul>).
+        assert_eq!(
+            top_level.iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            vec![
+                Some(StructureRole::H1),
+                Some(StructureRole::Paragraph),
+                Some(StructureRole::Paragraph),
+                Some(StructureRole::List),
+                Some(StructureRole::List),
+            ],
+            "unexpected top-level structure sequence: {top_level:?}"
+        );
+        for pair in top_level.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].1,
+                "top-level indices must strictly increase in document order: {top_level:?}"
+            );
+        }
+        // `<dl>` synthetic `LI` items (first two `LI`s) must have distinct non-zero increasing indices.
+        assert!(dl_li_indices.len() >= 3, "{dl_li_indices:?}");
+        assert!(dl_li_indices[0] > 0 && dl_li_indices[0] < dl_li_indices[1]);
+        // `<ul>` `<li>` label has index 0 and body has index 1.
+        assert!(
+            ul_lbl_lbody.contains(&(StructureRole::Label, 0))
+                && ul_lbl_lbody.contains(&(StructureRole::ListBody, 1)),
+            "expected Lbl(0) and LBody(1): {ul_lbl_lbody:?}"
+        );
+    }
 }

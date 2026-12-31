@@ -88,7 +88,12 @@ pub(crate) fn build(
     for direction in split_directions(chars, rules) {
         cancel.check()?;
         let gutters = if rules.tags.is_none() {
-            find_column_gutters(&direction.runs, direction.is_vertical)
+            find_column_gutters(
+                chars,
+                direction.frame,
+                &direction.runs,
+                direction.is_vertical,
+            )
         } else {
             Vec::new()
         };
@@ -113,12 +118,17 @@ pub(crate) fn build(
 /// Detects persistent vertical column gutters between wide multi-row prose columns before lines
 /// are formed so narrow inter-column gutters (e.g. `1.2–1.9 em` with trailing spaces) never glue
 /// adjacent columns into a single line.
-fn find_column_gutters(runs: &[Run], is_vertical: bool) -> Vec<ColumnGutter> {
+fn find_column_gutters(
+    chars: &[RawChar],
+    frame: Frame,
+    runs: &[Run],
+    is_vertical: bool,
+) -> Vec<ColumnGutter> {
     const MIN_GUTTER_ROWS: usize = 6;
     const MIN_GUTTER_EM: f32 = 0.9;
     const MIN_SIDE_EM: f32 = 12.0;
 
-    if is_vertical || runs.len() < 2 * MIN_GUTTER_ROWS {
+    if is_vertical || runs.len() < MIN_GUTTER_ROWS {
         return Vec::new();
     }
     let mut sizes: Vec<f32> = runs
@@ -126,7 +136,7 @@ fn find_column_gutters(runs: &[Run], is_vertical: bool) -> Vec<ColumnGutter> {
         .filter(|r| !r.is_blank && r.size > 0.0)
         .map(|r| r.size)
         .collect();
-    if sizes.len() < 2 * MIN_GUTTER_ROWS {
+    if sizes.len() < MIN_GUTTER_ROWS {
         return Vec::new();
     }
     let mid = sizes.len() / 2;
@@ -142,18 +152,45 @@ fn find_column_gutters(runs: &[Run], is_vertical: bool) -> Vec<ColumnGutter> {
         return Vec::new();
     }
 
-    // Keep body-sized non-spanning runs (ignoring full-width titles/abstracts and tiny scripts).
-    let max_run_w = 0.60 * total_u;
-    let mut body_runs: Vec<(f32, f32, f32)> = runs
-        .iter()
-        .filter(|r| {
-            !r.is_blank
-                && r.size >= 0.7 * body_size
-                && r.size <= 1.6 * body_size
-                && (r.u1 - r.u0) <= max_run_w
-        })
-        .map(|r| (r.v, r.u0, r.u1))
-        .collect();
+    let min_gap = MIN_GUTTER_EM * body_size;
+    // Split each body-sized run into visual non-whitespace sub-spans whenever consecutive
+    // non-space clusters are separated by at least `min_gap`. Tight inter-column gutters
+    // (<= `run_gap`, or narrowed by a trailing space glyph) can merge two columns into one `Run`
+    // during `split_directions`, so scanning inside runs exposes the true visual gutter.
+    let mut body_runs: Vec<(f32, f32, f32)> = Vec::new();
+    for run in runs {
+        if run.is_blank || run.size < 0.7 * body_size || run.size > 1.6 * body_size {
+            continue;
+        }
+        let mut cur_u0 = f32::INFINITY;
+        let mut cur_u1 = f32::NEG_INFINITY;
+        let mut idx = run.chars.start;
+        while idx < run.chars.end {
+            let cluster = cluster_at(chars, idx);
+            idx = cluster.end;
+            let is_space = chars
+                .get(cluster.clone())
+                .is_none_or(|slice| slice.iter().all(|raw| raw.ch.c.is_whitespace()));
+            if is_space {
+                continue;
+            }
+            let (u0, u1) = advance_of(chars, &cluster, frame);
+            if !u0.is_finite() || !u1.is_finite() {
+                continue;
+            }
+            if cur_u1.is_finite() && (u0 - cur_u1 >= min_gap || cur_u0 - u1 >= min_gap) {
+                body_runs.push((run.v, cur_u0, cur_u1));
+                cur_u0 = u0;
+                cur_u1 = u1;
+            } else {
+                cur_u0 = cur_u0.min(u0);
+                cur_u1 = cur_u1.max(u1);
+            }
+        }
+        if cur_u0.is_finite() && cur_u1.is_finite() {
+            body_runs.push((run.v, cur_u0, cur_u1));
+        }
+    }
     if body_runs.len() < 2 * MIN_GUTTER_ROWS {
         return Vec::new();
     }
@@ -170,7 +207,6 @@ fn find_column_gutters(runs: &[Run], is_vertical: bool) -> Vec<ColumnGutter> {
             rows.push((v, vec![(u0, u1)]));
         }
     }
-    let min_gap = MIN_GUTTER_EM * body_size;
     let bucket_step = (0.5 * body_size).max(1.0);
     let mut buckets: Vec<(i32, usize, f32)> = Vec::new();
     for (_, spans) in &mut rows {

@@ -923,17 +923,13 @@ fn resolve_verapdf_bin(explicit: Option<&Path>) -> Option<PathBuf> {
         candidates.push(PathBuf::from(v.trim()));
     }
     candidates.push(PathBuf::from("verapdf"));
-    for cand in candidates {
-        if let Ok(out) = Command::new(&cand)
+    candidates.into_iter().find(|cand| {
+        Command::new(cand)
             .arg("--version")
             .stdin(Stdio::null())
             .output()
-            && out.status.success()
-        {
-            return Some(cand);
-        }
-    }
-    None
+            .is_ok_and(|out| out.status.success())
+    })
 }
 
 fn resolve_mutool_bin(explicit: Option<&Path>) -> Result<PathBuf, String> {
@@ -982,19 +978,15 @@ fn resolve_optional_bin(
         candidates.push(PathBuf::from(v.trim()));
     }
     candidates.push(PathBuf::from(default_name));
-    for cand in candidates {
-        if Command::new(&cand)
+    candidates.into_iter().find(|cand| {
+        Command::new(cand)
             .arg("-v")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok()
-        {
-            return Some(cand);
-        }
-    }
-    None
+    })
 }
 
 fn run_checked(bin: &Path, args: &[&str], label: &str) -> Result<(), String> {
@@ -1446,9 +1438,9 @@ fn encode_cff_index(entries: &[&[u8]]) -> Vec<u8> {
         return out;
     }
     let total_data: usize = entries.iter().map(|e| e.len()).sum();
-    let off_size: u8 = if total_data + 1 <= 0xFF {
+    let off_size: u8 = if total_data < 0xFF {
         1
-    } else if total_data + 1 <= 0xFFFF {
+    } else if total_data < 0xFFFF {
         2
     } else {
         4

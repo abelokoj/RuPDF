@@ -146,6 +146,9 @@ impl Layer<'_> {
     }
 }
 
+/// Cache key for [`Painter::known`]: `(element_node, body_text_source_node, is_marker)`.
+type MeaningKey = (Option<NodeId>, Option<NodeId>, bool);
+
 /// Draws fragments onto one page.
 pub(super) struct Painter<'p> {
     out: DisplayListBuilder,
@@ -160,7 +163,7 @@ pub(super) struct Painter<'p> {
     links: Vec<(NodeId, Vec<Quad>)>,
     /// Structure elements that are open.
     open: Vec<StructKey>,
-    known: (Option<(NodeId, bool)>, Arc<Meaning>),
+    known: (Option<MeaningKey>, Arc<Meaning>),
     /// Element `/ID` values already emitted on this page so `/IDTree` stays unique.
     used_ids: HashSet<String>,
     /// Whether what is drawn has no meaning, such as a header that was shown before.
@@ -778,7 +781,17 @@ impl<'p> Painter<'p> {
             });
             return;
         }
-        self.enter_with(run.node, run.is_marker, Some(style));
+        let source_node = run.source.map(|(n, _)| n).or_else(|| {
+            run.is_hyphen
+                .then(|| {
+                    self.open
+                        .first()
+                        .filter(|k| k.kind == StructKind::SyntheticParagraph)
+                        .map(|k| k.node)
+                })
+                .flatten()
+        });
+        self.enter_with(run.node, source_node, run.is_marker, Some(style));
         self.paint_run_body(run, line, x, y, turn, view);
     }
 
@@ -1133,13 +1146,25 @@ impl<'p> Painter<'p> {
 
     /// Opens the structure elements around a node, and closes others.
     fn enter(&mut self, node: Option<NodeId>, leaf_style: Option<&Style>) {
-        self.enter_with(node, false, leaf_style);
+        self.enter_with(node, None, false, leaf_style);
     }
 
-    fn enter_with(&mut self, node: Option<NodeId>, is_marker: bool, leaf_style: Option<&Style>) {
-        let cache_key = node.map(|n| (n, is_marker));
+    fn enter_with(
+        &mut self,
+        node: Option<NodeId>,
+        source_node: Option<NodeId>,
+        is_marker: bool,
+        leaf_style: Option<&Style>,
+    ) {
+        let body_source = source_node.filter(|_| {
+            node.is_some_and(|n| self.dom.is_html(n, "body") || self.dom.is_html(n, "html"))
+        });
+        let cache_key = Some((node, body_source, is_marker));
         if self.known.0 != cache_key {
-            self.known = (cache_key, Arc::new(self.meaning(node, is_marker)));
+            self.known = (
+                cache_key,
+                Arc::new(self.meaning(node, body_source, is_marker)),
+            );
         }
         if self.is_artifact || self.is_mask {
             return;
@@ -1172,10 +1197,12 @@ impl<'p> Painter<'p> {
                 None
             };
             let attrs = self.build_structure_attrs(key, role, list_style);
-            let index = if key.kind == StructKind::Element {
-                key.node.0
-            } else {
-                0
+            let index = match key.kind {
+                StructKind::Element | StructKind::DefItem | StructKind::SyntheticParagraph => {
+                    key.node.0
+                }
+                StructKind::ListLabel => 0,
+                StructKind::ListBody => 1,
             };
             self.out.push(Event::BeginStructure {
                 role: Some(role),
@@ -1196,7 +1223,12 @@ impl<'p> Painter<'p> {
         }
     }
 
-    fn meaning(&self, node: Option<NodeId>, is_marker: bool) -> Meaning {
+    fn meaning(
+        &self,
+        node: Option<NodeId>,
+        source_node: Option<NodeId>,
+        is_marker: bool,
+    ) -> Meaning {
         let mut meaning = Meaning::default();
         let Some(start) = node else {
             return meaning;
@@ -1279,10 +1311,7 @@ impl<'p> Painter<'p> {
                 .first()
                 .is_some_and(|(_, r)| is_inline_only_role(*r));
         if needs_block_wrapper {
-            let anchor = self
-                .dom
-                .find(self.dom.root(), "body", None)
-                .unwrap_or(start);
+            let anchor = synthetic_paragraph_anchor(self.dom, start, source_node);
             meaning.path.insert(
                 0,
                 (
@@ -1604,6 +1633,74 @@ const fn is_inline_only_role(role: StructureRole) -> bool {
             | StructureRole::Label
             | StructureRole::Reference
     )
+}
+
+/// Anchors a synthetic `P` wrapper (for bare text or inline elements directly inside `<body>`)
+/// to the first DOM node of its contiguous inline run in document order so `TagTree` keeps exact
+/// reading order relative to sibling headings, paragraphs, and lists.
+fn synthetic_paragraph_anchor(dom: &Dom, start: NodeId, source_node: Option<NodeId>) -> NodeId {
+    let body = dom.find(dom.root(), "body", None);
+    let mut cur = if Some(start) == body || dom.is_html(start, "html") {
+        source_node.unwrap_or(start)
+    } else {
+        start
+    };
+    if let Some(body_id) = body {
+        while let Some(parent) = dom.parent(cur) {
+            if parent == body_id || parent == dom.root() {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    while let Some(prev) = dom.previous_sibling(cur) {
+        if is_block_barrier(dom, prev) {
+            break;
+        }
+        cur = prev;
+    }
+    cur
+}
+
+fn is_block_barrier(dom: &Dom, node: NodeId) -> bool {
+    let Some(el) = dom.element(node) else {
+        return false;
+    };
+    if role(dom, node).is_some_and(|r| !is_inline_only_role(r)) {
+        return true;
+    }
+    el.namespace == Namespace::Html
+        && matches!(
+            &*el.name,
+            "hr" | "div"
+                | "p"
+                | "pre"
+                | "table"
+                | "ul"
+                | "ol"
+                | "dl"
+                | "menu"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "section"
+                | "article"
+                | "aside"
+                | "nav"
+                | "header"
+                | "footer"
+                | "main"
+                | "blockquote"
+                | "figure"
+                | "form"
+                | "fieldset"
+                | "address"
+                | "details"
+                | "summary"
+        )
 }
 
 fn non_empty_attr(dom: &Dom, node: NodeId, name: &str) -> Option<String> {
