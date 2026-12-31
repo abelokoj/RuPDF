@@ -2914,4 +2914,102 @@ mod tests {
             "V-15: embedded Type 1 font must carry /ToUnicode"
         );
     }
+
+    #[test]
+    fn pdfua2_promotes_top_level_captioned_div_to_sect_while_pdfua1_keeps_div() {
+        let font = make_test_font("CapFace", "FigureCaption1 ");
+        let build_captioned_figure_page = || {
+            let mut b = DisplayList::builder(Rect::new(0.0, 0.0, 400.0, 200.0));
+            b.push(Event::BeginStructure {
+                role: Some(StructureRole::Div),
+                name: Arc::from("Div"),
+                index: 1,
+                attrs: None,
+            });
+            let mut fig_attrs = StructureAttributes::default();
+            fig_attrs.alt = Some("Sample figure".to_owned());
+            b.push(Event::BeginStructure {
+                role: Some(StructureRole::Figure),
+                name: Arc::from("Figure"),
+                index: 2,
+                attrs: Some(Box::new(fig_attrs)),
+            });
+            let mut rect = Path::new();
+            rect.rect(Rect::new(20.0, 20.0, 60.0, 60.0));
+            b.push(Event::FillPath {
+                path: Arc::new(rect),
+                rule: FillRule::NonZero,
+                transform: Matrix::IDENTITY,
+                paint: Paint::rgb(0.1, 0.3, 0.7),
+            });
+            b.push(Event::EndStructure);
+            b.push(Event::BeginStructure {
+                role: Some(StructureRole::Caption),
+                name: Arc::from("Caption"),
+                index: 3,
+                attrs: None,
+            });
+            b.push(make_text_event(
+                &font,
+                "Figure 1",
+                12.0,
+                Point::new(20.0, 90.0),
+                Paint::gray(0.0),
+            ));
+            b.push(Event::EndStructure);
+            b.push(Event::EndStructure);
+            b.finish()
+        };
+
+        let caption_parent_role = |file: &File| -> Option<String> {
+            for id in file.object_ids() {
+                if let Some(d) = file.object(id).as_dict()
+                    && file.get(d, "S").as_name().is_some_and(|n| *n == "Caption")
+                    && let Some(parent) = file.get(d, "P").as_dict()
+                    && let Some(ps) = file.get(parent, "S").as_name()
+                {
+                    return Some(ps.to_text().into_owned());
+                }
+            }
+            None
+        };
+
+        let opts_ua2 = PdfWriteOptions {
+            conformance: Some(Conformance::pdf_ua(PdfUaLevel::Ua2)),
+            metadata: DocumentMetadata {
+                title: Some("Captioned Figure UA-2".to_owned()),
+                language: Some("en-US".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            ..PdfWriteOptions::default()
+        };
+        let mut w2 = PdfWriter::to_vec(opts_ua2).expect("ua2 writer");
+        w2.add_page(&build_captioned_figure_page())
+            .expect("adds ua2 page");
+        let f2 = open_file(w2.finish().expect("strict PDF/UA-2 succeeds"));
+        assert_eq!(
+            caption_parent_role(&f2).as_deref(),
+            Some("Sect"),
+            "PDF/UA-2 must promote top-level captioned Div to Sect per ISO/TS 32005 Table 5"
+        );
+
+        let opts_ua1 = PdfWriteOptions {
+            conformance: Some(Conformance::pdf_ua(PdfUaLevel::Ua1)),
+            metadata: DocumentMetadata {
+                title: Some("Captioned Figure UA-1".to_owned()),
+                language: Some("en-US".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            ..PdfWriteOptions::default()
+        };
+        let mut w1 = PdfWriter::to_vec(opts_ua1).expect("ua1 writer");
+        w1.add_page(&build_captioned_figure_page())
+            .expect("adds ua1 page");
+        let f1 = open_file(w1.finish().expect("strict PDF/UA-1 succeeds"));
+        assert_eq!(
+            caption_parent_role(&f1).as_deref(),
+            Some("Div"),
+            "PDF/UA-1 must keep top-level captioned Div unchanged"
+        );
+    }
 }

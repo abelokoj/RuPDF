@@ -363,7 +363,6 @@ pub(crate) fn run_cff_subset_check(root: &Path, args: &[&str]) -> Result<(), Str
                 "1",
                 "-l",
                 "1",
-                "-ppm",
                 &input_pdf.to_string_lossy(),
                 &pop_orig_prefix.to_string_lossy(),
             ],
@@ -378,7 +377,6 @@ pub(crate) fn run_cff_subset_check(root: &Path, args: &[&str]) -> Result<(), Str
                 "1",
                 "-l",
                 "1",
-                "-ppm",
                 &subset_pdf.to_string_lossy(),
                 &pop_sub_prefix.to_string_lossy(),
             ],
@@ -1340,10 +1338,8 @@ fn parse_verapdf_text_verdict(line: &str, flavour: &str) -> Option<(String, &'st
     let trimmed = line.trim();
     let (verdict, rest) = if let Some(rest) = trimmed.strip_prefix("PASS ") {
         ("PASS", rest.trim())
-    } else if let Some(rest) = trimmed.strip_prefix("FAIL ") {
-        ("FAIL", rest.trim())
     } else {
-        return None;
+        ("FAIL", trimmed.strip_prefix("FAIL ")?.trim())
     };
     let path_str = if let Some((head, tail)) = rest.rsplit_once(char::is_whitespace) {
         let head = head.trim_end();

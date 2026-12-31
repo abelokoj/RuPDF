@@ -568,11 +568,16 @@ impl StructureBuilder {
 
         // Emit every structure element dictionary.
         for (idx, node) in self.nodes.iter().enumerate() {
+            let emitted_name = if self.should_promote_div_to_sect(node) {
+                "Sect"
+            } else {
+                node.name.as_str()
+            };
             let mut dict = Dict::new();
             dict.set("Type", Object::name("StructElem"));
-            dict.set("S", Object::name(&node.name));
+            dict.set("S", Object::name(emitted_name));
             if let Some(ns_ref) = pdf2_ns_ref
-                && is_pdf2_standard_role(&node.name)
+                && is_pdf2_standard_role(emitted_name)
             {
                 dict.set("NS", ns_ref);
             }
@@ -914,6 +919,52 @@ impl StructureBuilder {
         edit.set(struct_root_ref, updated_sr);
         Ok(Some(struct_root_ref))
     }
+    /// In PDF 2.0 / PDF/UA-2 (`ISO/TS 32005` Table 5), `Div` is transparent for parent-child
+    /// containment, so a `Caption` inside a top-level `Div` (such as HTML `<figure>` wrapping
+    /// `<Figure>` + `<figcaption>`) inherits `Document` as its effective parent and violates
+    /// `Table 5. Document-Caption-1`. Promoting that `Div` to `Sect` when all children are valid
+    /// `Sect` children satisfies ISO/TS 32005 and PDF/UA-2 without changing PDF 1.7 / PDF/UA-1.
+    fn should_promote_div_to_sect(&self, node: &ElementNode) -> bool {
+        if !self.use_pdf2_ns || node.name != "Div" {
+            return false;
+        }
+        let mut cursor = node.parent;
+        let under_document = loop {
+            let Some(p_idx) = cursor else {
+                break false;
+            };
+            let Some(parent) = self.nodes.get(p_idx) else {
+                break false;
+            };
+            match parent.name.as_str() {
+                "Div" | "NonStruct" => cursor = parent.parent,
+                "Document" | "DocumentFragment" => break true,
+                _ => break false,
+            }
+        };
+        if !under_document {
+            return false;
+        }
+        let mut has_caption = false;
+        for kid in &node.kids {
+            match *kid {
+                Kid::Element(c_idx) => {
+                    let Some(child) = self.nodes.get(c_idx) else {
+                        return false;
+                    };
+                    if child.name == "Caption" {
+                        has_caption = true;
+                    }
+                    if !is_valid_sect_child(&child.name) {
+                        return false;
+                    }
+                }
+                Kid::Mcid { .. } | Kid::ObjectRef { .. } => return false,
+            }
+        }
+        has_caption
+    }
+
     fn list_has_labels(&self, node: &ElementNode) -> bool {
         if node.role != Some(StructureRole::List) && node.name != "L" {
             return false;
@@ -1118,6 +1169,46 @@ fn is_pdf2_standard_role(name: &str) -> bool {
             | "Figure"
             | "Formula"
             | "Artifact"
+    )
+}
+
+/// Returns `true` if `name` is permitted as a direct structure child of `Sect` under
+/// `ISO/TS 32005` Table 5 (excluding direct content / inline-only / sub-table / sub-list items).
+fn is_valid_sect_child(name: &str) -> bool {
+    matches!(
+        name,
+        "DocumentFragment"
+            | "Part"
+            | "Sect"
+            | "Div"
+            | "Aside"
+            | "NonStruct"
+            | "P"
+            | "H1"
+            | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "Title"
+            | "FENote"
+            | "Lbl"
+            | "Link"
+            | "Annot"
+            | "Form"
+            | "L"
+            | "Table"
+            | "Caption"
+            | "Figure"
+            | "Formula"
+            | "Artifact"
+            | "Art"
+            | "BlockQuote"
+            | "Code"
+            | "Note"
+            | "Reference"
+            | "TOC"
+            | "Index"
     )
 }
 
