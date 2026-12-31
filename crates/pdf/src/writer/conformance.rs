@@ -4399,21 +4399,28 @@ fn check_type0_cmap_rules(
     }
 }
 
-fn check_charset_completeness(
-    file: &File,
+struct CharSetCheck<'a> {
     font_id: Option<ObjRef>,
-    fd: &Dict,
+    font_dict: &'a Dict,
+    fd: &'a Dict,
+    used_texts: Option<&'a [Vec<u8>]>,
+    require_exact: bool,
     clause: &'static str,
     std_name: &'static str,
+}
+
+fn check_charset_completeness(
+    file: &File,
+    check: &CharSetCheck<'_>,
     report: &mut ConformanceReport,
 ) {
-    let cs_obj = file.get(fd, "CharSet");
+    let cs_obj = file.get(check.fd, "CharSet");
     let Some(cs_str) = cs_obj.as_string() else {
         report.push(
-            std_name,
-            clause,
+            check.std_name,
+            check.clause,
             "/CharSet in FontDescriptor must be a string",
-            font_id,
+            check.font_id,
         );
         return;
     };
@@ -4424,9 +4431,66 @@ fn check_charset_completeness(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect();
-    let Some(prog) = load_embedded_program(file, fd) else {
+    let Some(prog) = load_embedded_program(file, check.fd) else {
         return;
     };
+
+    // ISO 19005-1:2005/Cor.2 §6.3.5 (PDF/A-1): `/CharSet` must list every glyph used for
+    // rendering in the font subset, and may include extra names not present in the subset.
+    if !check.require_exact
+        && let Some(texts) = check.used_texts
+        && !texts.is_empty()
+    {
+        let (encoding, has_encoding) = parse_pdf_simple_encoding(file, check.font_dict);
+        let flags = file.get(check.fd, "Flags").as_int().unwrap_or(0);
+        let is_symbolic = (flags & 4 != 0) && (flags & 32 == 0);
+        let built_in = built_in_named_glyphs(&prog);
+        let mut seen_codes = [false; 256];
+        for s in texts {
+            for &code in s {
+                if seen_codes[usize::from(code)] {
+                    continue;
+                }
+                seen_codes[usize::from(code)] = true;
+                let Some(gid) = resolve_simple_font_glyph(
+                    &prog,
+                    code,
+                    &encoding,
+                    has_encoding,
+                    is_symbolic,
+                    &built_in,
+                ) else {
+                    continue;
+                };
+                if gid == GlyphId::NOTDEF {
+                    continue;
+                }
+                let glyph_name: Option<String> = match prog.font.format() {
+                    FontFormat::Type1 => prog
+                        .type1
+                        .as_ref()
+                        .and_then(|t1| t1.glyph_name(gid.0).map(str::to_owned)),
+                    FontFormat::Cff | FontFormat::OpenTypeCff => prog.font.glyph_name(gid),
+                    _ => None,
+                }
+                .or_else(|| encoding.name(code).map(str::to_owned));
+                if let Some(name) = glyph_name
+                    && name != ".notdef"
+                    && !listed.contains(&name)
+                {
+                    report.push(
+                        check.std_name,
+                        check.clause,
+                        format!("font /CharSet is incomplete (missing glyph '/{name}')"),
+                        check.font_id,
+                    );
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
     let mut font_names: HashSet<String> = HashSet::new();
     match prog.font.format() {
         FontFormat::Type1 => {
@@ -4439,10 +4503,10 @@ fn check_charset_completeness(
                 {
                     if !listed.contains(name) {
                         report.push(
-                            std_name,
-                            clause,
+                            check.std_name,
+                            check.clause,
                             format!("font /CharSet is incomplete (missing glyph '/{name}')"),
-                            font_id,
+                            check.font_id,
                         );
                         return;
                     }
@@ -4457,10 +4521,10 @@ fn check_charset_completeness(
                 {
                     if !listed.contains(&name) {
                         report.push(
-                            std_name,
-                            clause,
+                            check.std_name,
+                            check.clause,
                             format!("font /CharSet is incomplete (missing glyph '/{name}')"),
-                            font_id,
+                            check.font_id,
                         );
                         return;
                     }
@@ -4470,14 +4534,14 @@ fn check_charset_completeness(
         }
         _ => return,
     }
-    if !font_names.is_empty() {
+    if check.require_exact && !font_names.is_empty() {
         for name in &listed {
             if name != ".notdef" && !name.contains('#') && !font_names.contains(name) {
                 report.push(
-                    std_name,
-                    clause,
+                    check.std_name,
+                    check.clause,
                     format!("font /CharSet lists glyph '/{name}' not present in embedded font"),
-                    font_id,
+                    check.font_id,
                 );
                 return;
             }
@@ -5135,7 +5199,19 @@ fn check_font_dict(
                 } else {
                     "ISO 19005-2, 6.2.11.4.2"
                 };
-                check_charset_completeness(file, id, fd, cs_clause, std_name, report);
+                check_charset_completeness(
+                    file,
+                    &CharSetCheck {
+                        font_id: id,
+                        font_dict: dict,
+                        fd,
+                        used_texts: used_texts.map(Vec::as_slice),
+                        require_exact: part >= 2,
+                        clause: cs_clause,
+                        std_name,
+                    },
+                    report,
+                );
             } else if part == 1 && embedded {
                 report.push(
                     std_name,
@@ -7107,6 +7183,8 @@ fn validate_table_element(
     let mut expected_cols: Option<usize> = None;
     let mut irregular = false;
     let mut th_cells: Vec<ThCellInfo> = Vec::new();
+    let mut td_count = 0usize;
+    let mut td_with_headers_count = 0usize;
     let mut referenced_header_ids: HashSet<Vec<u8>> = HashSet::new();
     let mut global_row_offset = 0usize;
 
@@ -7175,12 +7253,16 @@ fn validate_table_element(
                     find_struct_attribute(ctx.file, ctx.struct_root, &cell_dict, "Table", "Headers")
                 {
                     for h in headers.iter() {
-                        if let Some(s) = ctx.file.resolve(h).as_string()
-                            && !s.as_bytes().is_empty()
-                        {
+                        if let Some(s) = ctx.file.resolve(h).as_string() {
                             referenced_header_ids.insert(s.as_bytes().to_vec());
                             cell_has_headers = true;
                         }
+                    }
+                }
+                if cell_role == "TD" {
+                    td_count += 1;
+                    if cell_has_headers {
+                        td_with_headers_count += 1;
                     }
                 }
                 if cell_role == "TH" {
@@ -7217,7 +7299,8 @@ fn validate_table_element(
     }
 
     // In a regular table where every TH lies unambiguously in the first row alone or in the first
-    // column alone, explicit /Scope is unnecessary (ISO 14289-1 7.5 / ISO 14289-2 8.2.5.26).
+    // column alone, or where every TD cell explicitly uses /Headers ID association, explicit
+    // /Scope on TH cells is unnecessary (ISO 14289-1 7.5 / ISO 14289-2 8.2.5.26).
     let single_first_row_headers = !irregular
         && !th_cells.is_empty()
         && th_cells
@@ -7226,7 +7309,9 @@ fn validate_table_element(
     let single_first_col_headers = !irregular
         && !th_cells.is_empty()
         && th_cells.iter().all(|th| th.col == 0 && th.col_span == 1);
-    let unambiguous_single_axis = single_first_row_headers || single_first_col_headers;
+    let all_tds_use_headers = !irregular && td_count > 0 && td_with_headers_count == td_count;
+    let exempt_missing_scope =
+        single_first_row_headers || single_first_col_headers || all_tds_use_headers;
     let table_uses_headers = !referenced_header_ids.is_empty();
 
     // Every TH cell must have a valid /Scope (/Row, /Column, /Both) when specified, and ambiguous
@@ -7250,21 +7335,15 @@ fn validate_table_element(
             );
             break;
         }
-        if unambiguous_single_axis || th.has_headers_attr {
+        if exempt_missing_scope || th.has_headers_attr {
             continue;
         }
-        let has_id = ctx
-            .file
-            .get(&th.cell_dict, "ID")
-            .as_string()
-            .is_some_and(|s| !s.as_bytes().is_empty());
+        let has_id = ctx.file.get(&th.cell_dict, "ID").as_string().is_some();
         let linked_by_headers = ctx
             .file
             .get(&th.cell_dict, "ID")
             .as_string()
-            .is_some_and(|s| {
-                !s.as_bytes().is_empty() && referenced_header_ids.contains(s.as_bytes())
-            })
+            .is_some_and(|s| referenced_header_ids.contains(s.as_bytes()))
             || (table_uses_headers && has_id);
         if !linked_by_headers {
             report.push(
@@ -7426,14 +7505,24 @@ struct SubtreeAltInfo {
 
 fn collect_subtree_alt_and_mcids(
     file: &File,
+    role_map: Option<&Dict>,
     elem_dict: &Dict,
     inherited_pg: Option<u32>,
 ) -> SubtreeAltInfo {
     let is_mathml_ns = |d: &Dict| {
-        file.get(d, "NS").as_dict().is_some_and(|ns| {
+        let direct = file.get(d, "NS").as_dict().is_some_and(|ns| {
             file.get(ns, "NS")
                 .as_string()
                 .is_some_and(|s| s.to_text().trim_end_matches('/') == NS_MATHML)
+        });
+        if direct {
+            return true;
+        }
+        file.get(d, "S").as_name().is_some_and(|s_name| {
+            matches!(
+                resolve_role_ua2(file, role_map, d, s_name.to_text().as_ref()),
+                Ua2RoleResolution::Standard { ref ns, .. } if ns == NS_MATHML
+            )
         })
     };
     let mut info = SubtreeAltInfo {
@@ -7491,10 +7580,7 @@ fn collect_subtree_alt_and_mcids(
                     .get(&d, "Alt")
                     .as_string()
                     .is_some_and(|s| !s.to_text().is_empty())
-                    || file
-                        .get(&d, "ActualText")
-                        .as_string()
-                        .is_some_and(|s| !s.to_text().is_empty())
+                    || file.get(&d, "ActualText").as_string().is_some()
                 {
                     info.has_descendant_alt = true;
                 }
@@ -7836,7 +7922,8 @@ fn inspect_structure_tree(
                     .get(&dict, "Alt")
                     .as_string()
                     .is_some_and(|s| !s.to_text().is_empty());
-                let has_own_actual = file
+                let has_own_actual_present = file.get(&dict, "ActualText").as_string().is_some();
+                let has_own_actual_nonempty = file
                     .get(&dict, "ActualText")
                     .as_string()
                     .is_some_and(|s| !s.to_text().is_empty());
@@ -7844,13 +7931,13 @@ fn inspect_structure_tree(
                     .get(&dict, "E")
                     .as_string()
                     .is_some_and(|s| !s.to_text().trim().is_empty());
-                let own_alt = has_own_alt || has_own_actual;
+                let own_alt = has_own_alt || has_own_actual_present;
                 let effective_alt = state.ancestor_alt || own_alt;
 
                 if pdf_ua == PdfUaLevel::Ua1
                     && !effective_lang
                     && !reported_missing_attr_lang
-                    && (has_own_alt || has_own_actual || has_own_expansion)
+                    && (has_own_alt || has_own_actual_nonempty || has_own_expansion)
                 {
                     report.push(
                         std_name,
@@ -8065,7 +8152,7 @@ fn inspect_structure_tree(
                         && !effective_alt
                         && !(pdf_ua == PdfUaLevel::Ua2 && next_state.in_artifact)
                     {
-                        let sub = collect_subtree_alt_and_mcids(file, &dict, elem_pg);
+                        let sub = collect_subtree_alt_and_mcids(file, role_map, &dict, elem_pg);
                         if !sub.has_descendant_alt {
                             findings.pending_alt_checks.push(PendingAltCheck {
                                 is_formula: false,
@@ -8078,7 +8165,7 @@ fn inspect_structure_tree(
                         && !effective_alt
                         && !(pdf_ua == PdfUaLevel::Ua2 && next_state.in_artifact)
                     {
-                        let sub = collect_subtree_alt_and_mcids(file, &dict, elem_pg);
+                        let sub = collect_subtree_alt_and_mcids(file, role_map, &dict, elem_pg);
                         let satisfied = sub.has_descendant_alt
                             || (pdf_ua == PdfUaLevel::Ua2 && sub.has_mathml_or_af);
                         if !satisfied {
@@ -8402,10 +8489,7 @@ fn inspect_stream_ua_content(
                     file.get(d, "Alt")
                         .as_string()
                         .is_some_and(|s| !s.to_text().is_empty())
-                        || file
-                            .get(d, "ActualText")
-                            .as_string()
-                            .is_some_and(|s| !s.to_text().is_empty())
+                        || file.get(d, "ActualText").as_string().is_some()
                 });
                 if (has_mc_alt || alt_depth > 0)
                     && let Some(m) = mcid.or(active_mcid)
@@ -8811,7 +8895,19 @@ fn check_font_dict_pdfua(
                 .map(|n| n.to_text().into_owned())
                 .unwrap_or_default();
             if is_subset_font_name(&base_font) || is_subset_font_name(&fd_font_name) {
-                check_charset_completeness(file, id, fd_dict, subset_clause, std_name, report);
+                check_charset_completeness(
+                    file,
+                    &CharSetCheck {
+                        font_id: id,
+                        font_dict: dict,
+                        fd: fd_dict,
+                        used_texts: used_texts.map(Vec::as_slice),
+                        require_exact: true,
+                        clause: subset_clause,
+                        std_name,
+                    },
+                    report,
+                );
             }
         }
         if *subtype == "CIDFontType2" {
@@ -13347,7 +13443,7 @@ mod tests {
         res.set("Font", fonts);
         let content = edit.add(Stream::new(
             Dict::new(),
-            b"/P << /MCID 0 >> BDC BT /F1 12 Tf (A) Tj /F2 12 Tf (A) Tj /F3 12 Tf <0041> Tj ET EMC"
+            b"/P << /MCID 0 >> BDC BT /F1 12 Tf (AB) Tj /F2 12 Tf (A) Tj /F3 12 Tf <0041> Tj ET EMC"
                 .to_vec(),
         ));
         let mut page = Dict::new();
@@ -13566,6 +13662,153 @@ mod tests {
                 .iter()
                 .any(|v| v.clause == "ISO 14289-1, 7.5"),
             "two-axis TH table without /Scope must still fail ISO 14289-1 7.5: {ua1_ambig}"
+        );
+
+        // 3. Subset Type 1 with extra /z & unused /x passes PDF/A-1 6.3.5; all-TD /Headers table
+        //    passes 7.5/8.2.5.26; Figure with empty /ActualText () passes 7.3/8.2.5.28; Formula
+        //    with RoleMapNS -> MathML passes 8.2.5.29.
+        let mut edit3 = Edit::new(&doc);
+        edit3
+            .update_dict(t1_fd_ref, |d| {
+                d.set("FontName", Object::name("ABCDEF+FullT1"));
+            })
+            .expect("fd");
+        edit3
+            .update_dict(t1_font_ref, |d| {
+                d.set("BaseFont", Object::name("ABCDEF+FullT1"));
+            })
+            .expect("font");
+
+        let th_corner = make_cell(&mut edit3, "TH");
+        let th_col = make_cell(&mut edit3, "TH");
+        let th_row = make_cell(&mut edit3, "TH");
+        let mut td_hdr_attr = Dict::new();
+        td_hdr_attr.set("O", Object::name("Table"));
+        td_hdr_attr.set("Headers", vec![Object::from(PdfString::from_text("Row"))]);
+        let mut td_hdr = Dict::new();
+        td_hdr.set("Type", Object::name("StructElem"));
+        td_hdr.set("S", Object::name("TD"));
+        td_hdr.set("A", td_hdr_attr);
+        let td_hdr_ref = edit3.add(td_hdr);
+        let mut hr0 = Dict::new();
+        hr0.set("Type", Object::name("StructElem"));
+        hr0.set("S", Object::name("TR"));
+        hr0.set(
+            "K",
+            vec![Object::Reference(th_corner), Object::Reference(th_col)],
+        );
+        let hr0_ref = edit3.add(hr0);
+        let mut hr1 = Dict::new();
+        hr1.set("Type", Object::name("StructElem"));
+        hr1.set("S", Object::name("TR"));
+        hr1.set(
+            "K",
+            vec![Object::Reference(th_row), Object::Reference(td_hdr_ref)],
+        );
+        let hr1_ref = edit3.add(hr1);
+        let mut hdr_tbl = Dict::new();
+        hdr_tbl.set("Type", Object::name("StructElem"));
+        hdr_tbl.set("S", Object::name("Table"));
+        hdr_tbl.set(
+            "K",
+            vec![Object::Reference(hr0_ref), Object::Reference(hr1_ref)],
+        );
+        let hdr_tbl_ref = edit3.add(hdr_tbl);
+
+        let mut fig_empty_actual = Dict::new();
+        fig_empty_actual.set("Type", Object::name("StructElem"));
+        fig_empty_actual.set("S", Object::name("Figure"));
+        fig_empty_actual.set("ActualText", PdfString::from_text(""));
+        let fig_empty_ref = edit3.add(fig_empty_actual);
+
+        let mut mathml_ns = Dict::new();
+        mathml_ns.set("Type", Object::name("Namespace"));
+        mathml_ns.set("NS", PdfString::from_text(NS_MATHML));
+        let mathml_ns_ref = edit3.add(mathml_ns);
+        let mut rm_ns = Dict::new();
+        rm_ns.set(
+            "Math",
+            vec![Object::name("math"), Object::Reference(mathml_ns_ref)],
+        );
+        let mut custom_ns = Dict::new();
+        custom_ns.set("Type", Object::name("Namespace"));
+        custom_ns.set("NS", PdfString::from_text("http://example.com/custom"));
+        custom_ns.set("RoleMapNS", rm_ns);
+        let custom_ns_ref = edit3.add(custom_ns);
+        let mut math_child = Dict::new();
+        math_child.set("Type", Object::name("StructElem"));
+        math_child.set("S", Object::name("Math"));
+        math_child.set("NS", custom_ns_ref);
+        let math_child_ref = edit3.add(math_child);
+        let mut formula = Dict::new();
+        formula.set("Type", Object::name("StructElem"));
+        formula.set("S", Object::name("Formula"));
+        formula.set("K", math_child_ref);
+        let formula_ref = edit3.add(formula);
+
+        let mut doc3_el = Dict::new();
+        doc3_el.set("Type", Object::name("StructElem"));
+        doc3_el.set("S", Object::name("Document"));
+        doc3_el.set(
+            "K",
+            vec![
+                Object::Reference(hdr_tbl_ref),
+                Object::Reference(fig_empty_ref),
+                Object::Reference(formula_ref),
+            ],
+        );
+        let doc3_ref = edit3.add(doc3_el);
+        let mut sr3 = Dict::new();
+        sr3.set("Type", Object::name("StructTreeRoot"));
+        sr3.set("K", doc3_ref);
+        let sr3_ref = edit3.add(sr3);
+        edit3.update_root(|r| r.set("StructTreeRoot", sr3_ref));
+
+        let doc3 = edit3.commit();
+        let pdfa1_sub = check_conformance(&doc3, Conformance::pdf_a(PdfALevel::A1b));
+        assert!(
+            !pdfa1_sub
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-1, 6.3.5" && v.message.contains("/CharSet")),
+            "PDF/A-1 6.3.5 must allow extra names & unused glyphs in /CharSet: {pdfa1_sub}"
+        );
+        let ua1_3 = check_conformance(&doc3, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            !ua1_3
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-1, 7.5"),
+            "all-TD /Headers table must pass 7.5: {ua1_3}"
+        );
+        assert!(
+            !ua1_3
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-1, 7.3"),
+            "Figure with empty /ActualText () must pass 7.3: {ua1_3}"
+        );
+        let ua2_3 = check_conformance(&doc3, Conformance::pdf_ua(PdfUaLevel::Ua2));
+        assert!(
+            !ua2_3
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-2, 8.2.5.26"),
+            "all-TD /Headers table must pass 8.2.5.26: {ua2_3}"
+        );
+        assert!(
+            !ua2_3
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-2, 8.2.5.28"),
+            "Figure with empty /ActualText () must pass 8.2.5.28: {ua2_3}"
+        );
+        assert!(
+            !ua2_3
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-2, 8.2.5.29"),
+            "Formula mapped via RoleMapNS to MathML must pass 8.2.5.29: {ua2_3}"
         );
     }
 }
