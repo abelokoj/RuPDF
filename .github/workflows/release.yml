@@ -447,6 +447,7 @@ jobs:
               "${stage_dir}/rupdf-raster" --version
             fi
             tar -C "${stage_dir}" -czf "out/rupdf-${TAG}-macos-${arch}.tar.gz" .
+            rm -rf "${stage_dir}"
           }
 
           package_dmg() {
@@ -468,10 +469,19 @@ jobs:
             ln -s /Applications "${dmg_stage}/Applications"
 
             local dmg_out="out/RuPDF-Viewer-${TAG}-macos-${arch}.dmg"
+            local dmg_mb
+            du -sh "${dmg_stage}"
+            dmg_mb=$(( $(du -sm "${dmg_stage}" | awk '{print $1}') + 128 ))
+            echo "Packaging ${dmg_out} with HFS+ container size ${dmg_mb}m"
             rm -f "${dmg_out}"
-            local attempt
+            local attempt vol
             for attempt in 1 2 3; do
-              if hdiutil create -volname "RuPDF Viewer" -srcfolder "${dmg_stage}" -ov -format UDZO "${dmg_out}"; then
+              for vol in "/Volumes/RuPDF Viewer"*; do
+                if [ -d "${vol}" ]; then
+                  hdiutil detach "${vol}" -force || true
+                fi
+              done
+              if hdiutil create -volname "RuPDF Viewer" -srcfolder "${dmg_stage}" -fs HFS+ -size "${dmg_mb}m" -ov -format UDZO "${dmg_out}"; then
                 break
               fi
               if [ "${attempt}" -eq 3 ]; then
@@ -480,6 +490,7 @@ jobs:
               fi
               sleep 2
             done
+            rm -rf "${dmg_stage}"
           }
 
           package_c_sdk() {
@@ -495,6 +506,7 @@ jobs:
             cp LICENSE "${sdk_stage}/LICENSE"
             write_release_info "${sdk_stage}/RELEASE_INFO.txt" "${target}"
             tar -C "${sdk_stage}" -czf "out/rupdf-c-sdk-${TAG}-macos-${arch}.tar.gz" .
+            rm -rf "${sdk_stage}"
           }
 
           package_c_static() {
@@ -510,15 +522,29 @@ jobs:
             cp LICENSE "${static_stage}/LICENSE"
             write_release_info "${static_stage}/RELEASE_INFO.txt" "${target}"
             tar -C "${static_stage}" -czf "out/rupdf-c-static-${TAG}-macos-${arch}.tar.gz" .
+            rm -rf "${static_stage}"
           }
 
           package_tarball arm64 target/aarch64-apple-darwin/release
           package_tarball x86_64 target/x86_64-apple-darwin/release
           package_tarball universal stage/universal
 
+          df -h .
+          AVAIL_MB=$(df -Pk . | awk 'NR==2 {print int($4 / 1024)}')
+          echo "Available disk space before DMG packaging: ${AVAIL_MB} MiB"
+          if [ "${AVAIL_MB}" -lt 2048 ]; then
+            echo "Low disk space (${AVAIL_MB} MiB < 2048 MiB); pruning intermediate Cargo deps..."
+            rm -rf \
+              target/*/release/deps \
+              bindings/cpp/target/*/release/deps \
+              bindings/java/target/*/release/deps
+            df -h .
+          fi
+
           package_dmg arm64 target/aarch64-apple-darwin/release/rupdf-viewer
           package_dmg x86_64 target/x86_64-apple-darwin/release/rupdf-viewer
           package_dmg universal stage/universal/rupdf-viewer
+          rm -rf stage/universal
 
           package_c_sdk arm64 aarch64-apple-darwin
           package_c_sdk x86_64 x86_64-apple-darwin
