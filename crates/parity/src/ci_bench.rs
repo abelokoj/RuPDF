@@ -12,7 +12,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use rupdf::{Document, OpenOptions, RenderConfig, WriteOptions};
 use rupdf_codec::{encode_ccitt_g4, encode_flate};
@@ -36,6 +37,8 @@ const MAX_BENCH_PAGES: usize = 3;
 const MAX_CORPUS_PDFS: usize = 3;
 /// Maximum corpus PDF size included in the CI benchmark (10 MiB).
 const MAX_CORPUS_PDF_BYTES: u64 = 10 * 1024 * 1024;
+/// Cooldown before re-measuring a single-cell outlier so 100 ms Linux CFS quota windows clear.
+const CFS_COOLDOWN_MS: u64 = 250;
 /// Per-operation median `rupdf / mutool` ratio caps enforced when `--max-median-ratio` is set.
 const PER_OP_MEDIAN_CAPS: [(&str, f64); 4] = [
     ("info", 1.5),
@@ -210,54 +213,43 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
         ("clean", BenchOp::Clean),
     ];
 
+    let cell_env = BenchCellEnv {
+        rupdf_runner: &rupdf_runner,
+        open_opts: &open_opts,
+        mutool_bin: mutool_bin.as_deref(),
+        pdfium_bin: pdfium_bin.as_ref().map(|(bin, _)| bin.as_path()),
+        work_dir: &work_dir,
+        runs: options.runs,
+    };
+
     let mut rows = Vec::with_capacity(fixtures.len() * operations.len());
     let mut mutool_failures = Vec::new();
     for fixture in &fixtures {
         for &(op_name, op) in &operations {
-            let rupdf_median_ms = measure_rupdf(
-                &rupdf_runner,
-                &open_opts,
-                fixture,
-                op,
-                &work_dir,
-                options.runs,
-            )?;
-            let mutool_median_ms = match mutool_bin.as_deref() {
-                Some(bin) => {
-                    match measure_cli_tool(bin, false, fixture, op, &work_dir, options.runs) {
-                        Ok(ms) => Some(ms),
-                        Err(err) => {
-                            mutool_failures.push(format!("{}/{op_name}: {err}", fixture.name));
-                            None
-                        }
-                    }
-                }
-                None => None,
-            };
-            let pdfium_median_ms = match pdfium_bin.as_ref() {
-                Some((bin, _)) => {
-                    match measure_pdfium_tool(bin, fixture, op, &work_dir, options.runs) {
-                        Ok(ms) => ms,
-                        Err(err) => {
-                            eprintln!(
-                                "ci-bench: pdfium failed on {}/{op_name}: {err}",
-                                fixture.name
-                            );
-                            None
-                        }
-                    }
-                }
-                None => None,
-            };
-            rows.push(BenchRow {
-                fixture: fixture.name.clone(),
-                operation: op_name,
-                rupdf_mode: rupdf_runner.label(),
-                runs: options.runs,
-                rupdf_median_ms,
-                mutool_median_ms,
-                pdfium_median_ms,
-            });
+            let row = measure_cell(&cell_env, fixture, op_name, op, &mut mutool_failures)?;
+            rows.push(row);
+        }
+    }
+
+    // Re-measure any single-cell outlier once after a short cooldown so transient 100 ms Linux
+    // CFS quota stalls on shared runners do not flake strict `--max-single-ratio` gates, while
+    // genuine regressions still fail deterministically.
+    if let Some(limit) = options.max_single_ratio {
+        for (idx, row) in rows.iter_mut().enumerate() {
+            if let Some(prev_mutool) = row.mutool_median_ms
+                && exceeds_single_ratio(row, limit)
+            {
+                let fixture = &fixtures[idx / operations.len()];
+                let (op_name, op) = operations[idx % operations.len()];
+                let prev_ratio = row.rupdf_median_ms / prev_mutool;
+                eprintln!(
+                    "ci-bench: re-measuring {}/{op_name} once after outlier ratio \
+                     {prev_ratio:.2}x > {limit:.2}x (rupdf={:.2}ms, mutool={prev_mutool:.2}ms)",
+                    fixture.name, row.rupdf_median_ms
+                );
+                thread::sleep(Duration::from_millis(CFS_COOLDOWN_MS));
+                *row = measure_cell(&cell_env, fixture, op_name, op, &mut mutool_failures)?;
+            }
         }
     }
 
@@ -274,6 +266,11 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
         &tsv_path,
     )?;
     enforce_single_ratio(&rows, &mutool_failures, options.max_single_ratio, &tsv_path)
+}
+
+fn exceeds_single_ratio(row: &BenchRow, limit: f64) -> bool {
+    row.mutool_median_ms
+        .is_some_and(|mutool_ms| mutool_ms > 0.0 && row.rupdf_median_ms / mutool_ms > limit)
 }
 
 fn enforce_single_ratio(
@@ -299,8 +296,8 @@ fn enforce_single_ratio(
             && mutool_ms > 0.0
         {
             compared += 1;
-            let ratio = row.rupdf_median_ms / mutool_ms;
-            if ratio > limit {
+            if exceeds_single_ratio(row, limit) {
+                let ratio = row.rupdf_median_ms / mutool_ms;
                 return Err(format!(
                     "ci-bench gate C-30 failed: {}/{} rupdf/mutool ratio {ratio:.2}x \
                      exceeds --max-single-ratio {limit:.2}x (see {})",
@@ -509,28 +506,123 @@ fn collect_valid_corpus_pdfs(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn measure_rupdf(
-    runner: &RupdfRunner,
-    open_opts: &OpenOptions,
-    fixture: &BenchFixture,
-    op: BenchOp,
-    work_dir: &Path,
+struct BenchCellEnv<'a> {
+    rupdf_runner: &'a RupdfRunner,
+    open_opts: &'a OpenOptions,
+    mutool_bin: Option<&'a Path>,
+    pdfium_bin: Option<&'a Path>,
+    work_dir: &'a Path,
     runs: usize,
-) -> Result<f64, String> {
-    match runner {
-        RupdfRunner::Binary(bin) => measure_cli_tool(bin, true, fixture, op, work_dir, runs),
-        RupdfRunner::InProcess => measure_in_process(open_opts, fixture, op, runs),
-    }
 }
 
-fn measure_cli_tool(
-    binary: &Path,
+fn measure_cell(
+    env: &BenchCellEnv<'_>,
+    fixture: &BenchFixture,
+    op_name: &'static str,
+    op: BenchOp,
+    mutool_failures: &mut Vec<String>,
+) -> Result<BenchRow, String> {
+    let rupdf_args = match env.rupdf_runner {
+        RupdfRunner::Binary(_) => Some(build_cli_args(true, fixture, op, env.work_dir)),
+        RupdfRunner::InProcess => None,
+    };
+    let mutool_args = env
+        .mutool_bin
+        .map(|_| build_cli_args(false, fixture, op, env.work_dir));
+    let pdfium_args =
+        env.pdfium_bin
+            .and_then(|_| match build_pdfium_args(fixture, op, env.work_dir) {
+                Ok(args) => args,
+                Err(err) => {
+                    eprintln!(
+                        "ci-bench: pdfium setup failed on {}/{op_name}: {err}",
+                        fixture.name
+                    );
+                    None
+                }
+            });
+
+    let run_rupdf_once = || -> Result<f64, String> {
+        match (env.rupdf_runner, rupdf_args.as_deref()) {
+            (RupdfRunner::Binary(bin), Some(args)) => run_cli_once(bin, args, fixture, op),
+            _ => run_in_process_once(env.open_opts, fixture, op),
+        }
+    };
+
+    let mut mutool_active = mutool_args.is_some();
+    let mut pdfium_active = pdfium_args.is_some();
+
+    // 1 unmeasured warmup per engine so cold-start caches and shared-library loading do not skew
+    // measured repetitions.
+    run_rupdf_once()?;
+    if mutool_active
+        && let (Some(bin), Some(args)) = (env.mutool_bin, mutool_args.as_deref())
+        && let Err(err) = run_cli_once(bin, args, fixture, op)
+    {
+        mutool_failures.push(format!("{}/{op_name}: {err}", fixture.name));
+        mutool_active = false;
+    }
+    if pdfium_active
+        && let (Some(bin), Some(args)) = (env.pdfium_bin, pdfium_args.as_deref())
+        && let Err(err) = run_cli_once(bin, args, fixture, op)
+    {
+        eprintln!(
+            "ci-bench: pdfium failed on {}/{op_name}: {err}",
+            fixture.name
+        );
+        pdfium_active = false;
+    }
+
+    // Interleave engine repetitions per `(fixture, op)` so transient runner CPU bursts affect
+    // engines symmetrically instead of clustering onto one engine's consecutive block.
+    let mut rupdf_samples = Vec::with_capacity(env.runs);
+    let mut mutool_samples = Vec::with_capacity(env.runs);
+    let mut pdfium_samples = Vec::with_capacity(env.runs);
+
+    for _ in 0..env.runs {
+        rupdf_samples.push(run_rupdf_once()?);
+        if mutool_active && let (Some(bin), Some(args)) = (env.mutool_bin, mutool_args.as_deref()) {
+            match run_cli_once(bin, args, fixture, op) {
+                Ok(ms) => mutool_samples.push(ms),
+                Err(err) => {
+                    mutool_failures.push(format!("{}/{op_name}: {err}", fixture.name));
+                    mutool_active = false;
+                }
+            }
+        }
+        if pdfium_active && let (Some(bin), Some(args)) = (env.pdfium_bin, pdfium_args.as_deref()) {
+            match run_cli_once(bin, args, fixture, op) {
+                Ok(ms) => pdfium_samples.push(ms),
+                Err(err) => {
+                    eprintln!(
+                        "ci-bench: pdfium failed on {}/{op_name}: {err}",
+                        fixture.name
+                    );
+                    pdfium_active = false;
+                }
+            }
+        }
+    }
+
+    Ok(BenchRow {
+        fixture: fixture.name.clone(),
+        operation: op_name,
+        rupdf_mode: env.rupdf_runner.label(),
+        runs: env.runs,
+        rupdf_median_ms: median_ms(&mut rupdf_samples),
+        mutool_median_ms: (mutool_active && !mutool_samples.is_empty())
+            .then(|| median_ms(&mut mutool_samples)),
+        pdfium_median_ms: (pdfium_active && !pdfium_samples.is_empty())
+            .then(|| median_ms(&mut pdfium_samples)),
+    })
+}
+
+fn build_cli_args(
     is_rupdf: bool,
     fixture: &BenchFixture,
     op: BenchOp,
     work_dir: &Path,
-    runs: usize,
-) -> Result<f64, String> {
+) -> Vec<String> {
     let input = fixture.path.to_string_lossy().into_owned();
     let tag = if is_rupdf { "rupdf" } else { "mutool" };
     let ppm_out = work_dir
@@ -548,7 +640,7 @@ fn measure_cli_tool(
     let dpi_str = BENCH_DPI.to_string();
     let range = format!("1-{MAX_BENCH_PAGES}");
 
-    let args: Vec<String> = match op {
+    match op {
         BenchOp::Info => vec!["info".to_owned(), input],
         BenchOp::Draw150 => {
             let mut cmd = vec![
@@ -580,99 +672,95 @@ fn measure_cli_tool(
             range,
         ],
         BenchOp::Clean => vec!["clean".to_owned(), input, clean_out],
-    };
-
-    let mut samples = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let t0 = Instant::now();
-        let status = Command::new(binary)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|err| format!("failed to run {}: {err}", binary.display()))?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if !status.success() {
-            return Err(format!(
-                "{} exited with {:?} on {} ({op:?})",
-                binary.display(),
-                status.code(),
-                fixture.name
-            ));
-        }
-        samples.push(elapsed_ms);
     }
-    Ok(median_ms(&mut samples))
 }
 
-fn measure_in_process(
+fn run_cli_once(
+    binary: &Path,
+    args: &[String],
+    fixture: &BenchFixture,
+    op: BenchOp,
+) -> Result<f64, String> {
+    let t0 = Instant::now();
+    let status = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|err| format!("failed to run {}: {err}", binary.display()))?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    if !status.success() {
+        return Err(format!(
+            "{} exited with {:?} on {} ({op:?})",
+            binary.display(),
+            status.code(),
+            fixture.name
+        ));
+    }
+    Ok(elapsed_ms)
+}
+
+fn run_in_process_once(
     open_opts: &OpenOptions,
     fixture: &BenchFixture,
     op: BenchOp,
-    runs: usize,
 ) -> Result<f64, String> {
-    let mut samples = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let t0 = Instant::now();
-        let doc = Document::open_with(&fixture.path, open_opts)
-            .map_err(|err| format!("in-process open {} failed: {err}", fixture.name))?;
-        match op {
-            BenchOp::Info => {
-                let _pages = doc.page_count();
-                let _title = doc.metadata(MetadataKey::Title);
-                let _fmt = doc.metadata(MetadataKey::Format);
-                let _outline = doc.outline();
-            }
-            BenchOp::Draw150 => {
-                let limit = doc.page_count().min(MAX_BENCH_PAGES);
-                let cfg = RenderConfig::for_dpi(BENCH_DPI as f32);
-                for page_idx in 0..limit {
-                    let page = doc
-                        .page(page_idx)
-                        .map_err(|err| format!("page {page_idx} failed: {err}"))?;
-                    let pixmap = page
-                        .render(&cfg)
-                        .map_err(|err| format!("render page {page_idx} failed: {err}"))?;
-                    if pixmap.width() == 0 || pixmap.height() == 0 {
-                        return Err(format!("empty pixmap for {} page {page_idx}", fixture.name));
-                    }
-                }
-            }
-            BenchOp::Text => {
-                let limit = doc.page_count().min(MAX_BENCH_PAGES);
-                let text_opts = StextOptions::default();
-                for page_idx in 0..limit {
-                    let page = doc
-                        .page(page_idx)
-                        .map_err(|err| format!("page {page_idx} failed: {err}"))?;
-                    let text_page = page
-                        .text(&text_opts)
-                        .map_err(|err| format!("text page {page_idx} failed: {err}"))?;
-                    let _blocks = text_page.blocks().len();
-                }
-            }
-            BenchOp::Clean => {
-                let saved = doc
-                    .save_pdf(&WriteOptions::default())
-                    .map_err(|err| format!("save_pdf {} failed: {err}", fixture.name))?;
-                if saved.is_empty() {
-                    return Err(format!("empty clean output for {}", fixture.name));
+    let t0 = Instant::now();
+    let doc = Document::open_with(&fixture.path, open_opts)
+        .map_err(|err| format!("in-process open {} failed: {err}", fixture.name))?;
+    match op {
+        BenchOp::Info => {
+            let _pages = doc.page_count();
+            let _title = doc.metadata(MetadataKey::Title);
+            let _fmt = doc.metadata(MetadataKey::Format);
+            let _outline = doc.outline();
+        }
+        BenchOp::Draw150 => {
+            let limit = doc.page_count().min(MAX_BENCH_PAGES);
+            let cfg = RenderConfig::for_dpi(BENCH_DPI as f32);
+            for page_idx in 0..limit {
+                let page = doc
+                    .page(page_idx)
+                    .map_err(|err| format!("page {page_idx} failed: {err}"))?;
+                let pixmap = page
+                    .render(&cfg)
+                    .map_err(|err| format!("render page {page_idx} failed: {err}"))?;
+                if pixmap.width() == 0 || pixmap.height() == 0 {
+                    return Err(format!("empty pixmap for {} page {page_idx}", fixture.name));
                 }
             }
         }
-        samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        BenchOp::Text => {
+            let limit = doc.page_count().min(MAX_BENCH_PAGES);
+            let text_opts = StextOptions::default();
+            for page_idx in 0..limit {
+                let page = doc
+                    .page(page_idx)
+                    .map_err(|err| format!("page {page_idx} failed: {err}"))?;
+                let text_page = page
+                    .text(&text_opts)
+                    .map_err(|err| format!("text page {page_idx} failed: {err}"))?;
+                let _blocks = text_page.blocks().len();
+            }
+        }
+        BenchOp::Clean => {
+            let saved = doc
+                .save_pdf(&WriteOptions::default())
+                .map_err(|err| format!("save_pdf {} failed: {err}", fixture.name))?;
+            if saved.is_empty() {
+                return Err(format!("empty clean output for {}", fixture.name));
+            }
+        }
     }
-    Ok(median_ms(&mut samples))
+    Ok(t0.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn measure_pdfium_tool(
-    binary: &Path,
+fn build_pdfium_args(
     fixture: &BenchFixture,
     op: BenchOp,
     work_dir: &Path,
-    runs: usize,
-) -> Result<Option<f64>, String> {
+) -> Result<Option<Vec<String>>, String> {
     let input = fixture.path.to_string_lossy().into_owned();
     let args = match op {
         BenchOp::Draw150 => {
@@ -696,29 +784,7 @@ fn measure_pdfium_tool(
         }
         BenchOp::Info | BenchOp::Clean => return Ok(None),
     };
-
-    let mut samples = Vec::with_capacity(runs);
-    for _ in 0..runs {
-        let t0 = Instant::now();
-        let status = Command::new(binary)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|err| format!("failed to run {}: {err}", binary.display()))?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        if !status.success() {
-            return Err(format!(
-                "{} exited with {:?} on {} ({op:?})",
-                binary.display(),
-                status.code(),
-                fixture.name
-            ));
-        }
-        samples.push(elapsed_ms);
-    }
-    Ok(Some(median_ms(&mut samples)))
+    Ok(Some(args))
 }
 
 pub(crate) fn median_ms(values: &mut [f64]) -> f64 {
@@ -1588,6 +1654,8 @@ mod tests {
                 pdfium_median_ms: None,
             },
         ];
+        assert!(!exceeds_single_ratio(&rows[0], 3.0));
+        assert!(exceeds_single_ratio(&rows[1], 3.0));
         assert!(enforce_single_ratio(&rows, &[], Some(4.0), report).is_ok());
         assert!(enforce_single_ratio(&rows, &[], Some(3.0), report).is_err());
         assert!(enforce_single_ratio(&rows, &[], None, report).is_ok());
