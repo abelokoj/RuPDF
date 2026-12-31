@@ -1471,7 +1471,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             } else if fmt == OutputFormat::Svg && parsed.value('r').is_some() {
                 opt_parts.push(format!("resolution={dpi_x}"));
             }
-            if !extra_writer_opts.is_empty() {
+            let has_extra_writer_opts = !extra_writer_opts.is_empty();
+            if has_extra_writer_opts {
                 opt_parts.push(extra_writer_opts);
             }
             if let Some((order_tok, _)) = reading_order {
@@ -1530,7 +1531,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 ..load_cfg
             };
 
-            if extra_writer_opts.is_empty()
+            if !has_extra_writer_opts
                 && per_page_pattern.is_none()
                 && let Some((stext_fmt, stext_opts)) =
                     direct_text_format_config(fmt, reading_order, doc.limits())

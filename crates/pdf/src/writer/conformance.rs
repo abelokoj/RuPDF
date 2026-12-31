@@ -8434,25 +8434,23 @@ fn scan_content_bytes(
                                 })
                                 .or_insert((q_depth, gstate));
                         }
-                        Some(sub) if *sub == "Image" => {
-                            if gstate.opm == 1 && gstate.op_fill {
-                                let is_mask =
-                                    file.get(&stream.dict, "ImageMask").as_bool() == Some(true);
-                                let img_icc_cmyk = if is_mask {
-                                    gstate.fill_icc_cmyk
-                                } else {
-                                    stream.dict.get("ColorSpace").is_some_and(|cs| {
-                                        is_icc_based_cmyk(file, cs)
-                                            || (default_cmyk_is_icc
-                                                && file
-                                                    .resolve(cs)
-                                                    .as_name()
-                                                    .is_some_and(|n| *n == "DeviceCMYK"))
-                                    })
-                                };
-                                if img_icc_cmyk {
-                                    inline_flags.opm1_icc_cmyk = true;
-                                }
+                        Some(sub) if *sub == "Image" && gstate.opm == 1 && gstate.op_fill => {
+                            let is_mask =
+                                file.get(&stream.dict, "ImageMask").as_bool() == Some(true);
+                            let img_icc_cmyk = if is_mask {
+                                gstate.fill_icc_cmyk
+                            } else {
+                                stream.dict.get("ColorSpace").is_some_and(|cs| {
+                                    is_icc_based_cmyk(file, cs)
+                                        || (default_cmyk_is_icc
+                                            && file
+                                                .resolve(cs)
+                                                .as_name()
+                                                .is_some_and(|n| *n == "DeviceCMYK"))
+                                })
+                            };
+                            if img_icc_cmyk {
+                                inline_flags.opm1_icc_cmyk = true;
                             }
                         }
                         _ => {}

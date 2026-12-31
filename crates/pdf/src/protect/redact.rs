@@ -10645,7 +10645,7 @@ mod tests {
         fa_annot.set("FS", pdf_ref);
         let fa_ref = edit.add(fa_annot);
         edit.update_dict(page_id, |d| {
-            d.set("Annots", vec![Object::Reference(fa_ref)])
+            d.set("Annots", vec![Object::Reference(fa_ref)]);
         })
         .expect("sets FileAttachment annot");
 
