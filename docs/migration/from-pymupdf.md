@@ -25,7 +25,7 @@ RuPDF's official Python package is **`pyrupdf`** (built in pure Rust with PyO3 `
 | Redact & save | `page.add_redact_annot(rect); page.apply_redactions(); doc.save(...)` | `pdf = doc.as_pdf(); pdf.redact(0, rect, overlay_text="[REDACTED]"); pdf.save(...)` |
 | Validate PDF/A or PDF/UA | Requires external tool | `pyrupdf.validate_pdf(doc, pdf_a="2b", pdf_ua="1")` |
 | Compare two documents | Manual pixel or text diff | `pyrupdf.compare_documents(doc_a, doc_b, dpi=150.0)` |
-| Office, EPS, e-books | Partial (requires extra deps or LibreOffice) | Built-in DOCX/XLSX/PPTX, ODT/ODS/ODP, legacy Office, EPS, EPUB, MOBI, DjVu, OFD |
+| Office, EPS, e-books | Partial (requires extra deps or LibreOffice) | Built-in DOCX/XLSX/PPTX, ODT/ODS/ODP, legacy Office, EPS, EPUB, MOBI, DjVu (`IW44`/`TXTz`/`DIRM`), OFD |
 
 ---
 

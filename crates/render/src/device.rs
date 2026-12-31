@@ -42,10 +42,21 @@ const ON_PIXEL: f32 = 1.0 / 4096.0;
 const MAX_RECYCLED_PIXMAPS: usize = 4;
 /// Cumulative per-page edge/cell rasterization work budget.
 ///
-/// Generous enough that real 1M-point scatter plots (~10M–20M units), CAD maps, and 1,500-command
-/// database reports (~2M units) never approach it, while 2M full-page crossing-line `DoS` floods
-/// abort cleanly in well under 4 s.
-const MAX_PAGE_RASTER_WORK: u64 = 200_000_000;
+/// Generous enough that real 1M-point scatter plots (~10M–25M units), CAD maps, and 1,500-command
+/// database reports (~2M units) never approach it, while hostile vector floods abort cleanly.
+const MAX_PAGE_RASTER_WORK: u64 = 60_000_000;
+/// Cumulative pre-rasterizer device-space path/stroke complexity budget per page.
+///
+/// Checked in `O(segments)` float math before stroking, flattening, or cell allocation so a
+/// 2M-line crossing-stroke `DoS` flood aborts in milliseconds instead of minutes, while 1M-point
+/// scatter plots (~4M units) and heavy CAD maps (~10M units) stay well below the cap.
+const MAX_PAGE_PATH_WORK: u64 = 50_000_000;
+/// Minimum device-space segment span (in pixels) treated as a long stroke (weighted 4x for its
+/// two stroke borders and scanline spans).
+const LONG_STROKE_PX: f64 = 64.0;
+/// Segment threshold above which [`RasterDevice::charge_path_work`] scans individual segments
+/// upfront instead of using the `O(1)` transformed control-bounds perimeter.
+const PRE_SCAN_SEGMENTS: usize = 32;
 /// Consecutive identical opaque anti-aliased overdraws kept before deduplicating as saturated.
 const OPAQUE_REPEAT_SATURATION: u32 = 16;
 /// Maximum path segment count compared by value for consecutive opaque draw deduplication.
@@ -259,6 +270,8 @@ pub struct RasterDevice {
     pending_groups: usize,
     /// Cumulative edge/cell rasterization work performed on this page.
     raster_work: u64,
+    /// Cumulative pre-rasterizer path/stroke complexity charged on this page.
+    path_work: u64,
     /// Most recent consecutive opaque path draw, for O(1) deduplication of hostile repeat floods.
     last_opaque_draw: Option<LastOpaqueDraw>,
 }
@@ -305,6 +318,7 @@ impl RasterDevice {
             recycled_pixmaps: Vec::new(),
             pending_groups: 0,
             raster_work: 0,
+            path_work: 0,
             last_opaque_draw: None,
         }
     }
@@ -318,6 +332,7 @@ impl RasterDevice {
             is_cut: Arc::clone(&self.is_cut),
             nesting: self.nesting,
             raster_work: self.raster_work,
+            path_work: self.path_work,
             ..Self::with_layer(Arc::clone(&self.shared), layer)
         }
     }
@@ -622,6 +637,123 @@ impl RasterDevice {
         self.raster_work = self.raster_work.saturating_add(units);
         if self.raster_work > MAX_PAGE_RASTER_WORK {
             return Err(DeviceError::LimitExceeded("page drawing complexity"));
+        }
+        Ok(())
+    }
+
+    /// Charges a lightweight pre-rasterizer path/stroke complexity estimate before stroking,
+    /// flattening, or allocating cells.
+    ///
+    /// Small paths charge their `O(1)` transformed control-bounds span; large multi-segment paths
+    /// scan segments directly in device space and abort immediately if cumulative page complexity
+    /// exceeds [`MAX_PAGE_PATH_WORK`].
+    fn charge_path_work(
+        &mut self,
+        path: &Path,
+        transform: Matrix,
+        is_stroke: bool,
+    ) -> Result<(), DeviceError> {
+        if !transform.is_finite() || self.clip.area.is_empty() {
+            return Ok(());
+        }
+        let clip_diag =
+            (f64::from(self.clip.area.width()) + f64::from(self.clip.area.height())).max(1.0);
+        let segments = path.segments();
+        if segments.len() <= PRE_SCAN_SEGMENTS {
+            let cb = path.control_bounds();
+            if !cb.is_valid() {
+                return Ok(());
+            }
+            let mapped = transform.transform_rect(cb);
+            if !(mapped.x0.is_finite()
+                && mapped.y0.is_finite()
+                && mapped.x1.is_finite()
+                && mapped.y1.is_finite())
+            {
+                return Ok(());
+            }
+            if !is_stroke
+                && (mapped.x1 <= self.clip.area.x0 as f32
+                    || mapped.x0 >= self.clip.area.x1 as f32
+                    || mapped.y1 <= self.clip.area.y0 as f32
+                    || mapped.y0 >= self.clip.area.y1 as f32)
+            {
+                return Ok(());
+            }
+            let span = (f64::from(mapped.width().max(0.0)) + f64::from(mapped.height().max(0.0)))
+                .min(clip_diag);
+            let weight = if is_stroke && span >= LONG_STROKE_PX {
+                4.0
+            } else {
+                1.0
+            };
+            let units = (span * weight).ceil().max(1.0) as u64;
+            self.path_work = self.path_work.saturating_add(units);
+            if self.path_work > MAX_PAGE_PATH_WORK {
+                return Err(DeviceError::LimitExceeded("page drawing complexity"));
+            }
+            return Ok(());
+        }
+
+        let affine = Affine::from(transform);
+        let mut start = None;
+        let mut current = None;
+        let mut add_span = |span: f64| -> Result<(), DeviceError> {
+            let clamped = if span.is_finite() {
+                span.min(clip_diag)
+            } else {
+                clip_diag
+            };
+            let weight = if is_stroke && clamped >= LONG_STROKE_PX {
+                4.0
+            } else {
+                1.0
+            };
+            let units = (clamped * weight).ceil().max(1.0) as u64;
+            self.path_work = self.path_work.saturating_add(units);
+            if self.path_work > MAX_PAGE_PATH_WORK {
+                return Err(DeviceError::LimitExceeded("page drawing complexity"));
+            }
+            Ok(())
+        };
+        for segment in segments {
+            match *segment {
+                PathSegment::MoveTo(point) => {
+                    let pt = affine.apply_point(point);
+                    start = Some(pt);
+                    current = Some(pt);
+                }
+                PathSegment::LineTo(point) => {
+                    let end = affine.apply_point(point);
+                    if let Some(prev) = current {
+                        add_span((end.x - prev.x).abs() + (end.y - prev.y).abs())?;
+                    } else {
+                        start = Some(end);
+                    }
+                    current = Some(end);
+                }
+                PathSegment::CurveTo(c1, c2, end) => {
+                    let [c1, c2, end] = [c1, c2, end].map(|p| affine.apply_point(p));
+                    let prev = current.unwrap_or_else(|| {
+                        start = Some(c1);
+                        c1
+                    });
+                    let poly = (c1.x - prev.x).abs()
+                        + (c1.y - prev.y).abs()
+                        + (c2.x - c1.x).abs()
+                        + (c2.y - c1.y).abs()
+                        + (end.x - c2.x).abs()
+                        + (end.y - c2.y).abs();
+                    add_span(poly)?;
+                    current = Some(end);
+                }
+                PathSegment::Close => {
+                    if let (Some(prev), Some(first)) = (current, start) {
+                        add_span((first.x - prev.x).abs() + (first.y - prev.y).abs())?;
+                        current = Some(first);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1188,6 +1320,7 @@ impl RasterDevice {
         if self.is_redundant_opaque_draw(path, transform, DrawKindRef::Stroke(style), &solid) {
             return Ok(());
         }
+        self.charge_path_work(path, transform, true)?;
         if self.stroke_axis_aligned_line_fast(path, style, transform, &solid)? {
             return Ok(());
         }
@@ -1312,6 +1445,7 @@ impl RasterDevice {
         if self.is_redundant_opaque_draw(path, transform, DrawKindRef::Fill(rule), &solid) {
             return Ok(());
         }
+        self.charge_path_work(path, transform, false)?;
         if let Some(area) = self.whole_pixels(path, transform) {
             let edge_work = (area.width() as u64).saturating_add(area.height() as u64);
             self.charge_raster_work(edge_work.max(1))?;
@@ -1992,6 +2126,7 @@ impl RasterDevice {
                         self.clip.intersect_area(IntRect::default());
                     }
                 } else {
+                    self.charge_path_work(path, transform, false)?;
                     self.clip_to(|device| device.path_shape(path, *rule, transform))?;
                 }
             }
@@ -2001,6 +2136,7 @@ impl RasterDevice {
                 transform,
             } => {
                 let transform = map(*transform);
+                self.charge_path_work(path, transform, true)?;
                 self.clip_to(|device| device.stroke_shape(path, style, transform))?;
             }
             Event::FillText {
@@ -3055,6 +3191,7 @@ mod tests {
         }
         device.finish().expect("finish");
         assert!(device.raster_work < MAX_PAGE_RASTER_WORK / 10);
+        assert!(device.path_work < MAX_PAGE_PATH_WORK / 10);
     }
 
     #[test]
@@ -3086,8 +3223,8 @@ mod tests {
         }
         device.finish().expect("finish");
 
-        // 2. Distinct crossing-line flood exceeding page work budget aborts cleanly with
-        //    `DeviceError::LimitExceeded` instead of hanging for minutes.
+        // 2. Distinct crossing-line flood starting from a fresh device aborts cleanly via the
+        //    pre-rasterizer path-work budget well before millions of strokes run.
         let mut pixmap = Pixmap::new(
             IntRect::new(0, 0, 1024, 1024),
             PixelFormat::new(ColorSpace::device_rgb()),
@@ -3096,12 +3233,10 @@ mod tests {
         .expect("1024x1024 pixmap");
         pixmap.clear(Background::Paper);
         let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
-        // Start near the budget ceiling to verify exact abort behavior in milliseconds.
-        device.raster_work = MAX_PAGE_RASTER_WORK - 50_000;
-        let mut aborted = false;
-        for i in 0..200 {
+        let mut aborted_at = None;
+        for i in 0..20_000 {
             let mut path = Path::new();
-            let offset = (i as f32) * 0.5;
+            let offset = ((i % 200) as f32) * 0.5;
             path.move_to(Point::new(0.0, offset))
                 .line_to(Point::new(1024.0, 1024.0 - offset));
             match device.event(&Event::StrokePath {
@@ -3112,15 +3247,19 @@ mod tests {
             }) {
                 Ok(()) => {}
                 Err(DeviceError::LimitExceeded(_)) => {
-                    aborted = true;
+                    aborted_at = Some(i);
                     break;
                 }
                 Err(other) => panic!("unexpected error: {other:?}"),
             }
         }
-        assert!(aborted, "distinct crossing-line flood must abort cleanly");
+        assert!(
+            aborted_at.is_some_and(|n| n < 10_000),
+            "distinct crossing-line flood must abort early cleanly, got {aborted_at:?}"
+        );
 
-        // 3. Single giant path containing many crossing lines aborts mid-path cleanly too.
+        // 3. Single giant path containing 50,000 full-page crossing lines aborts upfront in
+        //    milliseconds before stroking or rasterizing any cells.
         let mut pixmap = Pixmap::new(
             IntRect::new(0, 0, 1024, 1024),
             PixelFormat::new(ColorSpace::device_rgb()),
@@ -3129,10 +3268,9 @@ mod tests {
         .expect("1024x1024 pixmap");
         pixmap.clear(Background::Paper);
         let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
-        device.raster_work = MAX_PAGE_RASTER_WORK - 50_000;
         let mut giant = Path::new();
-        for i in 0..200 {
-            let offset = (i as f32) * 0.5;
+        for i in 0..50_000 {
+            let offset = ((i % 200) as f32) * 0.5;
             giant
                 .move_to(Point::new(0.0, offset))
                 .line_to(Point::new(1024.0, 1024.0 - offset));
@@ -3144,7 +3282,11 @@ mod tests {
                 transform: Matrix::IDENTITY,
                 paint,
             })
-            .expect_err("giant crossing-line path must abort cleanly mid-path");
+            .expect_err("giant crossing-line path must abort upfront before stroking");
         assert!(matches!(err, DeviceError::LimitExceeded(_)));
+        assert_eq!(
+            device.raster_work, 0,
+            "giant path bomb must abort during pre-scan before touching the rasterizer"
+        );
     }
 }

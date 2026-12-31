@@ -367,14 +367,297 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
     let head: String = text.chars().take(1024).collect();
     let is_xhtml = text.trim_start().starts_with("<?xml")
         || head.contains("http://www.w3.org/1999/xhtml\"") && !head.contains("<!doctype html>");
-    let (format, mut source) = if is_xhtml {
-        (DocumentFormat::Xhtml, HtmlSource::xhtml(text, ""))
+    let (format, syntax) = if is_xhtml {
+        (DocumentFormat::Xhtml, Syntax::Xhtml)
     } else {
-        (DocumentFormat::Html, HtmlSource::new(text, ""))
+        (DocumentFormat::Html, Syntax::Html)
+    };
+    if let Some(chapters) = split_placed_html_pages(&text, syntax) {
+        let book = Book::builder(format).chapters(chapters).build(options);
+        return Ok(Arc::new(book));
+    }
+    let mut source = if is_xhtml {
+        HtmlSource::xhtml(text, "")
+    } else {
+        HtmlSource::new(text, "")
     };
     source.page = PageSizing::Document;
     let book = Book::builder(format).chapter(source).build(options);
     Ok(Arc::new(book))
+}
+
+/// Detects fixed-size placed-page HTML (such as PDF-to-HTML output containing per-page
+/// `<div id="page1" style="position:relative;width:...pt;height:...pt">` or `<section class="rupdf-page">`)
+/// and turns each page container into a dedicated [`PageSizing::Fixed`] [`Chapter`].
+///
+/// Without per-page fixed sizing, a `612pt x 792pt` placed page opened against the default
+/// reflowable layout (`420pt x 595pt` with `2.5em` margins) clips ~23–32% of right-margin words.
+fn split_placed_html_pages(text: &str, syntax: Syntax) -> Option<Vec<Chapter>> {
+    if !text.contains("position:absolute") && !text.contains("position: absolute") {
+        return None;
+    }
+    if text.contains("href=\"#") || text.contains("href='#") {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let body_open = find_tag_start(&lower, "body")?;
+    let body_start = find_tag_end(text, body_open)?;
+    let body_close = lower[body_start..]
+        .rfind("</body")
+        .map_or(text.len(), |rel| body_start + rel);
+    let head_slice = find_tag_start(&lower, "head")
+        .and_then(|start| {
+            let end = lower[start..].find("</head>")?;
+            Some(&text[start..start + end + "</head>".len()])
+        })
+        .unwrap_or("");
+    let body = &text[body_start..body_close];
+    let body_lower = &lower[body_start..body_close];
+
+    let mut pages: Vec<(&str, f32, f32)> = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        pos = skip_ws_and_html_comments(body, pos);
+        if pos >= body.len() {
+            break;
+        }
+        let tag = if body_lower[pos..].starts_with("<div")
+            && body
+                .as_bytes()
+                .get(pos + 4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            "div"
+        } else if body_lower[pos..].starts_with("<section")
+            && body
+                .as_bytes()
+                .get(pos + 8)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            "section"
+        } else {
+            return None;
+        };
+        let open_end = find_tag_end(body, pos)?;
+        let open_tag = &body[pos..open_end];
+        let (width, height) = parse_placed_page_dimensions(open_tag)?;
+        let elem_end = find_matching_close(body, body_lower, open_end, tag)?;
+        pages.push((&body[pos..elem_end], width, height));
+        pos = elem_end;
+    }
+    if pages.is_empty() {
+        return None;
+    }
+
+    let mut chapters = Vec::with_capacity(pages.len());
+    for (idx, (page_html, width, height)) in pages.into_iter().enumerate() {
+        let mut doc = String::with_capacity(head_slice.len() + page_html.len() + 64);
+        if syntax == Syntax::Xhtml {
+            doc.push_str("<html xmlns=\"http://www.w3.org/1999/xhtml\">");
+        } else {
+            doc.push_str("<!DOCTYPE html><html>");
+        }
+        doc.push_str(head_slice);
+        doc.push_str("<body>");
+        doc.push_str(page_html);
+        doc.push_str("</body></html>");
+        let base = format!("placed-page-{}.html", idx + 1);
+        let mut source = if syntax == Syntax::Xhtml {
+            HtmlSource::xhtml(doc, base)
+        } else {
+            HtmlSource::new(doc, base)
+        };
+        source.page = PageSizing::Fixed { width, height };
+        source
+            .css
+            .push("html, body { margin: 0; padding: 0; }".to_owned());
+        chapters.push(Chapter::new(source));
+    }
+    Some(chapters)
+}
+
+fn find_tag_start(lower: &str, name: &str) -> Option<usize> {
+    let needle = format!("<{name}");
+    let mut from = 0;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let pos = from + rel;
+        let after = pos + needle.len();
+        if lower
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        {
+            return Some(pos);
+        }
+        from = after;
+    }
+    None
+}
+
+fn find_tag_end(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn skip_ws_and_html_comments(text: &str, mut pos: usize) -> usize {
+    loop {
+        while let Some(&b) = text.as_bytes().get(pos) {
+            if b.is_ascii_whitespace() {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if text[pos..].starts_with("<!--") {
+            if let Some(end) = text[pos + 4..].find("-->") {
+                pos += 4 + end + 3;
+                continue;
+            }
+            return text.len();
+        }
+        return pos;
+    }
+}
+
+fn find_matching_close(text: &str, lower: &str, mut pos: usize, tag: &str) -> Option<usize> {
+    let open_pat = format!("<{tag}");
+    let close_pat = format!("</{tag}");
+    let mut depth = 1_usize;
+    while pos < lower.len() {
+        let rel = lower[pos..].find('<')?;
+        pos += rel;
+        if lower[pos..].starts_with("<!--") {
+            let end = lower[pos + 4..].find("-->")?;
+            pos += 4 + end + 3;
+            continue;
+        }
+        if lower[pos..].starts_with(&close_pat)
+            && lower
+                .as_bytes()
+                .get(pos + close_pat.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            let end = find_tag_end(text, pos)?;
+            depth -= 1;
+            if depth == 0 {
+                return Some(end);
+            }
+            pos = end;
+        } else if lower[pos..].starts_with(&open_pat)
+            && lower
+                .as_bytes()
+                .get(pos + open_pat.len())
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        {
+            let end = find_tag_end(text, pos)?;
+            if !text[pos..end].trim_end().ends_with("/>") {
+                depth += 1;
+            }
+            pos = end;
+        } else {
+            pos += 1;
+        }
+    }
+    None
+}
+
+fn parse_placed_page_dimensions(open_tag: &str) -> Option<(f32, f32)> {
+    let style = extract_html_attr(open_tag, "style")?;
+    let class_attr = extract_html_attr(open_tag, "class").unwrap_or("");
+    let mut is_positioned = class_attr
+        .split_ascii_whitespace()
+        .any(|c| c == "rupdf-page");
+    let mut width = None;
+    let mut height = None;
+    for decl in style.split(';') {
+        let Some((key, val)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        match key.as_str() {
+            "position" => {
+                if val.eq_ignore_ascii_case("relative") || val.eq_ignore_ascii_case("absolute") {
+                    is_positioned = true;
+                }
+            }
+            "width" => width = parse_css_abs_pt(val),
+            "height" => height = parse_css_abs_pt(val),
+            _ => {}
+        }
+    }
+    if !is_positioned {
+        return None;
+    }
+    let (w, h) = (width?, height?);
+    (w >= 50.0 && h >= 50.0 && w <= 14_400.0 && h <= 14_400.0).then_some((w, h))
+}
+
+fn extract_html_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = lower[i..].find(name) {
+        let pos = i + rel;
+        let before_ok = pos > 0 && bytes[pos - 1].is_ascii_whitespace();
+        let mut after = pos + name.len();
+        while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        if before_ok && bytes.get(after) == Some(&b'=') {
+            after += 1;
+            while bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
+                after += 1;
+            }
+            if let Some(&q @ (b'"' | b'\'')) = bytes.get(after) {
+                let start = after + 1;
+                let end = tag[start..].find(char::from(q))?;
+                return Some(&tag[start..start + end]);
+            }
+        }
+        i = pos + name.len();
+    }
+    None
+}
+
+fn parse_css_abs_pt(raw: &str) -> Option<f32> {
+    let token = raw.split_ascii_whitespace().next()?.trim();
+    if token.is_empty() || token.ends_with('%') {
+        return None;
+    }
+    let lower = token.to_ascii_lowercase();
+    let split = lower
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '+' | '-')))
+        .unwrap_or(lower.len());
+    let num: f32 = lower[..split].parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    let factor = match lower[split..].trim() {
+        "pt" => 1.0,
+        "px" => 0.75,
+        "in" => 72.0,
+        "cm" => 72.0 / 2.54,
+        "mm" => 72.0 / 25.4,
+        "pc" => 12.0,
+        _ => return None,
+    };
+    Some(num * factor)
 }
 
 /// Decodes a file by its byte order mark, its `charset` declaration, or a guess.
@@ -481,5 +764,54 @@ mod tests {
             </head><body><p>Hello</p></body></html>";
         let device_doc = open(Arc::from(device_html.as_bytes()), &opts).expect("opens");
         assert_eq!(device_doc.page_size(0).ok(), Some((200.0, 300.0)));
+    }
+
+    #[test]
+    fn placed_html_pages_preserve_exact_page_size_and_all_right_edge_words() {
+        use rupdf_core::CancelToken;
+        use rupdf_display::{Event, PageOptions};
+        use rupdf_font::FontLibrary;
+
+        let placed = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"/></head><body>\n\
+<div id=\"page1\" style=\"position:relative;width:612pt;height:792pt;background-color:white\">\n\
+<p style=\"position:absolute;white-space:pre;margin:0;padding:0;top:72pt;left:72pt;line-height:14pt\"><span style=\"font-family:Helvetica,sans-serif;font-size:12pt\">LeftWord</span></p>\n\
+<p style=\"position:absolute;white-space:pre;margin:0;padding:0;top:72pt;left:490pt;line-height:14pt\"><span style=\"font-family:Helvetica,sans-serif;font-size:12pt\">RightEdgeWord</span></p>\n\
+<p style=\"position:absolute;white-space:pre;margin:0;padding:0;top:740pt;left:72pt;line-height:14pt\"><span style=\"font-family:Helvetica,sans-serif;font-size:12pt\">BottomEdgeWord</span></p>\n\
+</div>\n\
+<div id=\"page2\" style=\"position:relative;width:792pt;height:612pt;background-color:white\">\n\
+<p style=\"position:absolute;white-space:pre;margin:0;padding:0;top:50pt;left:640pt;line-height:14pt\"><span style=\"font-family:Helvetica,sans-serif;font-size:12pt\">LandscapeRightWord</span></p>\n\
+</div>\n\
+</body></html>";
+
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            ..testing::options(420.0, 595.0)
+        };
+        let doc = open(Arc::from(placed.as_bytes()), &opts).expect("opens placed HTML");
+        assert_eq!(doc.page_count(&CancelToken::new()).ok(), Some(2));
+        assert_eq!(doc.page_size(0).ok(), Some((612.0, 792.0)));
+        assert_eq!(doc.page_size(1).ok(), Some((792.0, 612.0)));
+
+        let collect_text = |page: usize| -> String {
+            let list = doc
+                .display_list(page, &PageOptions::default())
+                .expect("renders page");
+            let mut out = String::new();
+            for event in list.events() {
+                if let Event::FillText { text, .. } = event {
+                    for span in &text.spans {
+                        out.push_str(span.text());
+                    }
+                    out.push(' ');
+                }
+            }
+            out
+        };
+        let p0 = collect_text(0);
+        assert!(p0.contains("LeftWord"), "{p0}");
+        assert!(p0.contains("RightEdgeWord"), "{p0}");
+        assert!(p0.contains("BottomEdgeWord"), "{p0}");
+        let p1 = collect_text(1);
+        assert!(p1.contains("LandscapeRightWord"), "{p1}");
     }
 }

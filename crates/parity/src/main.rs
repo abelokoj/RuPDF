@@ -8,6 +8,7 @@ mod ci_bench;
 mod ci_report;
 mod compare;
 mod coverage;
+mod external_judges;
 mod fuzz_smoke;
 mod golden;
 mod known_text;
@@ -58,6 +59,16 @@ const USAGE: &str = "usage:
                                 [--max-fp N] [--min-recall FLOAT]
                                 [--max-fp-rate FLOAT] [--max-mismatches N]
                                                 score PDF/A & PDF/UA validator precision/recall
+  rupdf-parity pdfua-writer-matrix [--out-dir DIR] [--rupdf BIN] [--verapdf BIN]
+                                   [--min-ua1 N] [--min-ua2 N] [--summary-md PATH]
+                                                validate 37 HTML/Markdown PDF/UA-1 & UA-2 outputs with veraPDF
+  rupdf-parity cff-subset-check [--out-dir DIR] [--rupdf BIN] [--mutool BIN]
+                                [--pdftoppm BIN] [--dpi N] [--max-diff-pct FLOAT]
+                                                verify clean -S CFF subset rendering/text with mutool & pdftoppm
+  rupdf-parity cmyk-500-check [--out-dir DIR] [--rupdf BIN] [--mutool BIN]
+                              [--pdfium BIN] [--max-mean-de FLOAT]
+                              [--max-k100-de FLOAT] [--summary-md PATH]
+                                                measure 500-patch DeviceCMYK CIE76 against mutool & PDFium
   rupdf-parity generate-known-text [--out DIR]  emit the 200 known-text Typst sources + ground truth
   rupdf-parity probe <file>                     answer the questions in a probe file
   rupdf-parity probe draw [--format FMT] [--dpi N] <file> <output>
@@ -100,6 +111,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         ["score-known-text", rest @ ..] => known_text_eval::score_command(&find_root()?, rest),
         ["soak", rest @ ..] => soak::run(&find_root()?, rest),
         ["verapdf-accuracy", rest @ ..] => verapdf_accuracy::run(&find_root()?, rest),
+        ["pdfua-writer-matrix", rest @ ..] => {
+            external_judges::run_pdfua_writer_matrix(&find_root()?, rest)
+        }
+        ["cff-subset-check", rest @ ..] => {
+            external_judges::run_cff_subset_check(&find_root()?, rest)
+        }
+        ["cmyk-500-check", rest @ ..] => external_judges::run_cmyk_500_check(&find_root()?, rest),
         ["generate-known-text", rest @ ..] => known_text::generate_command(&find_root()?, rest),
         ["probe", rest @ ..] => probe::probe(rest),
         _ => Err(USAGE.to_owned()),

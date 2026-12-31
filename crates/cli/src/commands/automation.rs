@@ -137,6 +137,10 @@ const ALL_SUBCOMMANDS: &[(&str, &str)] = &[
         "Convert an existing PDF to PDF/A with a conformance report",
     ),
     (
+        "pdfua",
+        "Prepare, report human todo items for, and validate PDF/UA accessibility",
+    ),
+    (
         "tag",
         "Inspect, edit, or auto-tag PDF structure trees and alt text",
     ),

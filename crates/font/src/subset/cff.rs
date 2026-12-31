@@ -1,6 +1,7 @@
 //! Subsetting of CFF fonts, from Adobe Technical Notes 5176 (the format) and 5177 (charstrings).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use read_fonts::ps::cff::CffFontRef;
 use read_fonts::ps::charstring::CommandSink;
@@ -268,7 +269,10 @@ impl<'a> Font<'a> {
         let mut strings = self.used_strings(usage, is_cid_keyed);
         let new_ros = if has_new_cids {
             let registry = to_i32(STANDARD_STRINGS + strings.len())?;
-            strings.extend([&b"Adobe"[..], b"Identity"]);
+            strings.extend([
+                Cow::Borrowed(&b"Adobe"[..]),
+                Cow::Borrowed(&b"Identity"[..]),
+            ]);
             Some([registry, registry + 1, 0])
         } else {
             None
@@ -373,8 +377,10 @@ impl<'a> Font<'a> {
         out
     }
 
-    /// Returns the custom strings, with those that no longer have a use emptied.
-    fn used_strings(&self, usage: &Usage, is_cid_keyed: bool) -> Vec<&'a [u8]> {
+    /// Returns the custom strings, replacing unused slots with unique non-empty ASCII placeholder
+    /// names so `FreeType` and other CFF readers never alias empty string entries onto subsequent
+    /// glyph names.
+    fn used_strings(&self, usage: &Usage, is_cid_keyed: bool) -> Vec<Cow<'a, [u8]>> {
         let mut used = vec![false; self.strings.len()];
         let mut mark = |id: usize| {
             let index = id.checked_sub(STANDARD_STRINGS);
@@ -405,10 +411,42 @@ impl<'a> Font<'a> {
                 }
             }
         }
+        let needs_placeholders = self
+            .strings
+            .iter()
+            .zip(&used)
+            .any(|(string, &is_used)| !is_used || string.is_empty());
+        if !needs_placeholders {
+            return self
+                .strings
+                .iter()
+                .map(|&string| Cow::Borrowed(string))
+                .collect();
+        }
+        let reserved: HashSet<&[u8]> = self
+            .strings
+            .iter()
+            .zip(&used)
+            .filter_map(|(&string, &is_used)| (is_used && !string.is_empty()).then_some(string))
+            .chain([&b"Adobe"[..], &b"Identity"[..]])
+            .collect();
+        let mut next_placeholder = 0_usize;
         self.strings
             .iter()
             .zip(used)
-            .map(|(string, is_used)| if is_used { *string } else { &[] })
+            .map(|(&string, is_used)| {
+                if is_used && !string.is_empty() {
+                    Cow::Borrowed(string)
+                } else {
+                    loop {
+                        let candidate = format!("u{next_placeholder}").into_bytes();
+                        next_placeholder += 1;
+                        if !reserved.contains(candidate.as_slice()) {
+                            break Cow::Owned(candidate);
+                        }
+                    }
+                }
+            })
             .collect()
     }
 }
@@ -1527,7 +1565,11 @@ pub(super) mod tests {
         assert_eq!(string_id(&subset.data, 1), 34);
         assert_eq!(string_id(&subset.data, 4), 393);
         let font = Font::parse(&subset.data).unwrap();
-        assert_eq!(font.strings, [&b"Full"[..], b"", b"two"]);
+        assert_eq!(font.strings[0], b"Full");
+        assert!(!font.strings[1].is_empty());
+        assert_ne!(font.strings[1], b"Full");
+        assert_ne!(font.strings[1], b"two");
+        assert_eq!(font.strings[2], b"two");
         assert_eq!(font.name, b"Test");
         assert_eq!(font.top.get(op::UNIQUE_ID), None);
 
@@ -1536,7 +1578,91 @@ pub(super) mod tests {
         let ids: Vec<u16> = (0..5).map(|glyph| string_id(&subset.data, glyph)).collect();
         assert_eq!(ids, [0, 10, 11, 20, 21]);
         let font = Font::parse(&subset.data).unwrap();
-        assert_eq!(font.strings, [&b"Adobe"[..], b"Japan1", b""]);
+        assert_eq!(font.strings[0], b"Adobe");
+        assert_eq!(font.strings[1], b"Japan1");
+        assert!(!font.strings[2].is_empty());
+        assert_ne!(font.strings[2], b"Adobe");
+        assert_ne!(font.strings[2], b"Japan1");
+    }
+
+    #[test]
+    fn subset_cff_string_index_has_no_empty_or_colliding_glyph_names() {
+        // Simulates a Turkish/custom-SID CFF font where unused custom strings precede kept glyphs
+        // (`dotlessi`, `scedilla`, `gbreve`, `Idotaccent`) and a kept glyph is named `u0` to
+        // verify placeholders never collide with retained names.
+        let custom_strings: [&[u8]; 8] = [
+            b"TurkishTestFull", // SID 391 (FullName)
+            b"unused_a",        // SID 392 (glyph 1, dropped)
+            b"dotlessi",        // SID 393 (glyph 2, kept)
+            b"unused_b",        // SID 394 (glyph 3, dropped)
+            b"scedilla",        // SID 395 (glyph 4, kept)
+            b"gbreve",          // SID 396 (glyph 5, kept)
+            b"Idotaccent",      // SID 397 (glyph 6, kept)
+            b"u0",              // SID 398 (glyph 7, kept — collides with first placeholder)
+        ];
+        let charstrings: [&[u8]; 8] = [
+            &[14],
+            &[139, 200, 21, 14],
+            &[140, 200, 21, 14],
+            &[141, 200, 21, 14],
+            &[142, 200, 21, 14],
+            &[143, 200, 21, 14],
+            &[144, 200, 21, 14],
+            &[145, 200, 21, 14],
+        ];
+        let private = [14];
+        let mut at = [0_i32; 3];
+        let mut file = Vec::new();
+        for _ in 0..2 {
+            let mut top = Vec::new();
+            push_entry(&mut top, op::FULL_NAME, &[391]);
+            push_entry(&mut top, op::CHARSET, &[at[0]]);
+            push_entry(&mut top, op::CHAR_STRINGS, &[at[1]]);
+            push_entry(&mut top, op::PRIVATE, &[private.len() as i32, at[2]]);
+
+            file = vec![1, 0, 4, 1];
+            file.extend(write_index(&[b"TurkishTest"]).unwrap());
+            file.extend(write_index(&[top]).unwrap());
+            file.extend(write_index(&custom_strings).unwrap());
+            file.extend(write_index::<&[u8]>(&[]).unwrap());
+            let mut add = |index: usize, section: &[u8]| {
+                at[index] = i32::try_from(file.len()).unwrap();
+                file.extend(section);
+            };
+            // Format-0 charset mapping glyphs 1..=7 to SIDs 392..=398.
+            add(0, &write_charset(&[0, 392, 393, 394, 395, 396, 397, 398]));
+            add(1, &write_index(&charstrings).unwrap());
+            add(2, &private);
+        }
+
+        let subset = run(&file, &[2, 4, 5, 6, 7], CffKeying::Preserve);
+        let parsed = Font::parse(&subset.data).unwrap();
+        // (a) Zero empty entries in the CFF String INDEX.
+        assert!(
+            parsed.strings.iter().all(|s| !s.is_empty()),
+            "CFF String INDEX must never contain empty entries: {:?}",
+            parsed.strings
+        );
+        // (b) Every retained glyph resolves to its exact original custom string.
+        for (glyph, want) in [
+            (2_u32, &b"dotlessi"[..]),
+            (4, &b"scedilla"[..]),
+            (5, &b"gbreve"[..]),
+            (6, &b"Idotaccent"[..]),
+            (7, &b"u0"[..]),
+        ] {
+            let sid = usize::from(string_id(&subset.data, glyph));
+            let got = parsed.strings[sid - STANDARD_STRINGS];
+            assert_eq!(got, want, "glyph {glyph} lost its name");
+        }
+        // (c) All entries in the String INDEX are pairwise unique (no placeholder collisions).
+        let unique: HashSet<&[u8]> = parsed.strings.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            parsed.strings.len(),
+            "placeholders must not collide with retained names or each other: {:?}",
+            parsed.strings
+        );
     }
 
     #[test]

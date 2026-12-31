@@ -122,20 +122,26 @@ impl Descriptor {
         };
         let has_sample = |font: &Font| language.is_none() || font.glyph_for_char(sample).is_some();
         let allow_system = !scope.loader().skip_system_fonts();
-        let alias = bundled_alias_standard14(name, query.weight >= 600, is_italic);
+        let alias_tier = bundled_alias_tier(name, query.weight >= 600, is_italic);
 
         // 1. Honor caller-added fonts, custom AssetSource fonts, and exact standard-14 bundled
         //    names FIRST without touching host system fonts.
-        // 2. Map common Windows/Office/Linux/PDF aliases (Arial, TimesNewRoman, CourierNew,
-        //    Calibri, Cambria, Verdana, Georgia, Tahoma, Liberation*, DejaVu*, Nimbus*, Symbol,
-        //    ZapfDingbats) directly to bundled Base35 fonts without triggering OS font discovery.
-        // 3. Only consult host system fonts if not covered by bundled fonts (and allowed).
+        // 2. Tier 1 (true Base14 PDF/PS/URW/Liberation equivalents: Arial, TimesNewRoman,
+        //    CourierNew, Symbol, ZapfDingbats, Nimbus*, Liberation*) resolve directly to bundled
+        //    Base35 fonts without OS font discovery.
+        // 3. When `allow_system` is true (drawing & PDF output), consult installed host fonts
+        //    BEFORE Tier 2 Office look-alikes so installed Calibri, Cambria, Verdana, Georgia,
+        //    Segoe UI, Tahoma, Consolas, etc. keep their authentic shapes and metrics (V-09).
+        // 4. Tier 2 Office/system look-alikes resolve from bundled Base35 when `allow_system` is
+        //    false (fast text extraction) or the host lacks that family.
         let font = (!name.is_empty())
             .then(|| fonts.find_without_system(name, &query))
             .flatten()
             .filter(has_sample)
             .or_else(|| {
-                alias
+                matches!(alias_tier, Some(AliasTier::Base14Exact(_)))
+                    .then(|| alias_tier.map(AliasTier::std_name))
+                    .flatten()
                     .and_then(|std_name| fonts.standard14_without_system(std_name))
                     .filter(has_sample)
             })
@@ -143,6 +149,12 @@ impl Descriptor {
                 (allow_system && !name.is_empty())
                     .then(|| fonts.find(name, &query))
                     .flatten()
+                    .filter(has_sample)
+            })
+            .or_else(|| {
+                alias_tier
+                    .map(AliasTier::std_name)
+                    .and_then(|std_name| fonts.standard14_without_system(std_name))
                     .filter(has_sample)
             })
             .or_else(|| {
@@ -177,14 +189,38 @@ impl Descriptor {
     }
 }
 
+/// Priority tier for bundled Base35 standard-14 aliases (V-09).
+#[derive(Clone, Copy)]
+enum AliasTier {
+    /// True Base14 PDF/`PostScript`/URW/Liberation equivalents: always resolve from bundled Base35
+    /// with zero OS font discovery.
+    Base14Exact(&'static str),
+    /// Distinct Office/system families (Calibri, Cambria, Verdana, Georgia, Segoe UI, etc.):
+    /// prefer an installed exact host match when drawing, and use the bundled look-alike when
+    /// `skip_system_fonts` is enabled or the host lacks that family.
+    OfficeFallback(&'static str),
+}
+
+impl AliasTier {
+    const fn std_name(self) -> &'static str {
+        match self {
+            Self::Base14Exact(name) | Self::OfficeFallback(name) => name,
+        }
+    }
+}
+
 /// Maps common Windows, Office, Linux, and PDF font family names (including bold/italic/PS/MT
 /// variants and subset prefixes) to their bundled Base35 standard-14 equivalent so non-embedded
-/// Western fonts resolve immediately without triggering host OS font discovery.
+/// Western fonts resolve immediately when `skip_system_fonts` is set.
 pub(super) fn bundled_alias_standard14(
     name: &str,
     is_bold: bool,
     is_italic: bool,
 ) -> Option<&'static str> {
+    bundled_alias_tier(name, is_bold, is_italic).map(AliasTier::std_name)
+}
+
+fn bundled_alias_tier(name: &str, is_bold: bool, is_italic: bool) -> Option<AliasTier> {
     let bare = match name.split_once('+') {
         Some((tag, rest))
             if tag.len() == 6
@@ -253,36 +289,48 @@ pub(super) fn bundled_alias_standard14(
     }
 
     let pick = |names: [&'static str; 4]| names[usize::from(bold) + 2 * usize::from(italic)];
+    let helv = [
+        "Helvetica",
+        "Helvetica-Bold",
+        "Helvetica-Oblique",
+        "Helvetica-BoldOblique",
+    ];
+    let times = [
+        "Times-Roman",
+        "Times-Bold",
+        "Times-Italic",
+        "Times-BoldItalic",
+    ];
+    let courier = [
+        "Courier",
+        "Courier-Bold",
+        "Courier-Oblique",
+        "Courier-BoldOblique",
+    ];
     match stem {
-        "helvetica" | "arial" | "arialunicode" | "calibri" | "verdana" | "tahoma" | "trebuchet"
-        | "segoeui" | "aptos" | "liberationsans" | "dejavusans" | "nimbussans" | "nimbussansl"
-        | "freesans" | "arimo" | "carlito" | "opensans" | "roboto" | "cantarell"
-        | "helveticaneue" | "swiss" => Some(pick([
-            "Helvetica",
-            "Helvetica-Bold",
-            "Helvetica-Oblique",
-            "Helvetica-BoldOblique",
-        ])),
-        "times" | "timesroman" | "timesnewroman" | "cambria" | "georgia" | "palatino"
-        | "palatinolinotype" | "bookantiqua" | "garamond" | "century" | "liberationserif"
-        | "dejavuserif" | "nimbusroman" | "nimbusromanno9l" | "freeserif" | "tinos" | "caladea" => {
-            Some(pick([
-                "Times-Roman",
-                "Times-Bold",
-                "Times-Italic",
-                "Times-BoldItalic",
-            ]))
+        // Tier 1: True Base14 PDF/PS/URW/Liberation equivalents (zero OS scan always).
+        "helvetica" | "arial" | "liberationsans" | "nimbussans" | "nimbussansl" | "freesans"
+        | "arimo" | "helveticaneue" | "swiss" => Some(AliasTier::Base14Exact(pick(helv))),
+        "times" | "timesroman" | "timesnewroman" | "liberationserif" | "nimbusroman"
+        | "nimbusromanno9l" | "freeserif" | "tinos" => Some(AliasTier::Base14Exact(pick(times))),
+        "courier" | "couriernew" | "liberationmono" | "nimbusmono" | "nimbusmonol" | "freemono"
+        | "cousine" => Some(AliasTier::Base14Exact(pick(courier))),
+        "symbol" | "standardsymbols" | "standardsymbolsl" => Some(AliasTier::Base14Exact("Symbol")),
+        "zapfdingbats" | "itczapfdingbats" | "d050000l" => {
+            Some(AliasTier::Base14Exact("ZapfDingbats"))
         }
-        "courier" | "couriernew" | "consolas" | "lucidaconsole" | "menlo" | "monaco"
-        | "liberationmono" | "dejavusansmono" | "dejavumono" | "nimbusmono" | "nimbusmonol"
-        | "freemono" | "cousine" => Some(pick([
-            "Courier",
-            "Courier-Bold",
-            "Courier-Oblique",
-            "Courier-BoldOblique",
-        ])),
-        "symbol" | "standardsymbols" | "standardsymbolsl" => Some("Symbol"),
-        "zapfdingbats" | "itczapfdingbats" | "d050000l" => Some("ZapfDingbats"),
+        // Tier 2: Distinct Office/system families (use installed host font first when drawing).
+        "arialunicode" | "calibri" | "verdana" | "tahoma" | "trebuchet" | "segoeui" | "aptos"
+        | "candara" | "corbel" | "dejavusans" | "carlito" | "opensans" | "roboto" | "cantarell" => {
+            Some(AliasTier::OfficeFallback(pick(helv)))
+        }
+        "cambria" | "georgia" | "constantia" | "palatino" | "palatinolinotype" | "bookantiqua"
+        | "garamond" | "century" | "dejavuserif" | "caladea" => {
+            Some(AliasTier::OfficeFallback(pick(times)))
+        }
+        "consolas" | "lucidaconsole" | "menlo" | "monaco" | "dejavusansmono" | "dejavumono" => {
+            Some(AliasTier::OfficeFallback(pick(courier)))
+        }
         _ => None,
     }
 }

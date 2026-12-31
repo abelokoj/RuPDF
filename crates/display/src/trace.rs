@@ -258,12 +258,44 @@ impl<W: Write> Device for TraceDevice<W> {
             // Layers, structure, and metatext may overlap groups, so they are not nested.
             Event::BeginLayer(name) => self.write(&Element::new("begin_layer").word("name", name)),
             Event::EndLayer => self.write(&Element::new("end_layer")),
-            Event::BeginStructure { role, name, index } => self.write(
-                &Element::new("begin_structure")
+            Event::BeginStructure {
+                role,
+                name,
+                index,
+                attrs,
+            } => {
+                let mut element = Element::new("begin_structure")
                     .word("role", role.map_or("", |role| role.name()))
                     .word("name", name)
-                    .word("index", &index.to_string()),
-            ),
+                    .word("index", &index.to_string());
+                if let Some(attrs) = attrs {
+                    if let Some(alt) = &attrs.alt {
+                        element = element.word("alt", alt);
+                    }
+                    if let Some(lang) = &attrs.language {
+                        element = element.word("lang", lang);
+                    }
+                    if let Some(id) = &attrs.id {
+                        element = element.word("id", id);
+                    }
+                    if let Some(scope) = attrs.table_scope {
+                        element = element.word("scope", scope.pdf_name());
+                    }
+                    if let Some(row_span) = attrs.row_span {
+                        element = element.word("row_span", &row_span.to_string());
+                    }
+                    if let Some(col_span) = attrs.col_span {
+                        element = element.word("col_span", &col_span.to_string());
+                    }
+                    if let Some(numbering) = attrs.list_numbering {
+                        element = element.word("list_numbering", numbering.pdf_name());
+                    }
+                    if attrs.is_artifact {
+                        element = element.word("artifact", "yes");
+                    }
+                }
+                self.write(&element)
+            }
             Event::EndStructure => self.write(&Element::new("end_structure")),
             Event::BeginMetatext { kind, text } => self.write(
                 &Element::new("begin_metatext")

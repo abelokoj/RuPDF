@@ -7,7 +7,7 @@ use rupdf_core::{CancelToken, Cancelled, Matrix, Path, Point, Rect};
 use rupdf_display::{
     DisplayList, DisplayListBuilder, Event, FillRule, GlyphDrawing, GlyphProgram, Image, ImageKind,
     ImageRequest, ImageSource, ImageSourceError, MetatextKind, Paint, Raster, RasterSamples,
-    StructureRole, Text, TextFont, TextSpan,
+    StructureAttributes, StructureRole, Text, TextFont, TextSpan,
 };
 use rupdf_font::{GlyphId, WritingMode};
 use rupdf_stext::{
@@ -104,6 +104,7 @@ impl Canvas {
             role: Some(role),
             name: Arc::from(role.name()),
             index,
+            attrs: None,
         });
     }
 
@@ -1409,5 +1410,224 @@ fn hyphenated_line_wraps_join_by_default_while_preserving_compound_prefixes() {
     assert!(
         raw_txt.contains("computa-\ntional"),
         "dehyphenate=no must preserve raw line hyphens: {raw_txt:?}"
+    );
+}
+
+#[test]
+fn real_in_page_hyphenated_compounds_stay_hyphenated_at_line_end() {
+    let mut canvas = Canvas::new();
+    // Compound appears mid-line earlier on the page, then wraps at a line end later.
+    canvas.text(
+        50.0,
+        100.0,
+        10.0,
+        "Die nordrhein-westfälische Landesregierung prüft.",
+    );
+    canvas.text(50.0, 124.0, 10.0, "Für die nordrhein-");
+    canvas.text(50.0, 136.0, 10.0, "westfälische Politik");
+    // Ordinary line-wrapped word without an in-page hyphenated occurrence still joins.
+    canvas.text(50.0, 160.0, 10.0, "early inter-");
+    canvas.text(50.0, 172.0, 10.0, "ventions succeed");
+    // Multi-hyphenated compound keeps its real hyphen.
+    canvas.text(50.0, 196.0, 10.0, "using state-of-the-");
+    canvas.text(50.0, 208.0, 10.0, "art layout");
+
+    let list = canvas.list.finish();
+    let page = TextPage::from_display_list(&list, &StextOptions::default(), &CancelToken::new())
+        .expect("default page");
+    let flat = page.flatten(&FlattenOptions::default());
+    let flat_str = flat.as_str();
+    assert!(
+        flat_str.contains("nordrhein- westfälische") || flat_str.contains("nordrhein-westfälische"),
+        "real compound seen mid-line must not lose its hyphen: {flat_str:?}"
+    );
+    assert!(
+        !flat_str.contains("nordrheinwestfälische"),
+        "must never strip real hyphen from in-page compound: {flat_str:?}"
+    );
+    assert!(
+        flat_str.contains("interventions"),
+        "ordinary broken word must still join: {flat_str:?}"
+    );
+    assert!(
+        !flat_str.contains("state-of-theart"),
+        "multi-hyphen compound must keep its hyphen: {flat_str:?}"
+    );
+
+    let raw = TextPage::from_display_list(
+        &list,
+        &StextOptions {
+            dehyphenate: false,
+            ..StextOptions::default()
+        },
+        &CancelToken::new(),
+    )
+    .expect("keep-hyphens page");
+    assert!(output(&raw, OutputFormat::Text).contains("inter-\nventions"));
+}
+
+#[test]
+fn two_column_paper_with_tight_gutter_and_trailing_spaces_splits_before_lines() {
+    let mut canvas = Canvas::new();
+    let matrix = Matrix {
+        a: 10.0,
+        b: 0.0,
+        c: 0.0,
+        d: -10.0,
+        e: 0.0,
+        f: 0.0,
+    };
+    // 14 rows of 2-column prose with a tight 14 pt (1.4 em) gutter AND an explicit space glyph
+    // at the end of every left-column line (within `line_gap_with_space = 2.0 em`).
+    for r in 0..14 {
+        let y = 140.0 + r as f32 * 15.0;
+        let left_text = format!("Left column prose line number {r:02} ");
+        let mut left_span = TextSpan::new(canvas.font.clone(), matrix, WritingMode::Horizontal);
+        for (i, ch) in left_text.chars().enumerate() {
+            left_span.push(
+                Some(GlyphId(1)),
+                Point::new(50.0 + i as f32 * 5.0, y),
+                0.5,
+                1,
+                &ch.to_string(),
+            );
+        }
+        canvas.paint(
+            Arc::new(Text {
+                spans: vec![left_span],
+            }),
+            Matrix::IDENTITY,
+            Paint::gray(0.0),
+        );
+        // Left column ends at 50 + 33 * 5 = 215.0; right column starts at 229.0 (1.4 em gap).
+        canvas.text(
+            229.0,
+            y,
+            10.0,
+            &format!("Right column body line number {r:02}"),
+        );
+    }
+
+    let page = canvas.page(&StextOptions::default());
+    let extracted = lines(&page);
+    assert!(
+        extracted
+            .iter()
+            .all(|l| !(l.contains("Left column") && l.contains("Right column"))),
+        "tight 1.4 em column gutter with trailing space must split before line assembly: {extracted:?}"
+    );
+    let last_left = extracted
+        .iter()
+        .rposition(|l| l.starts_with("Left column"))
+        .expect("left column");
+    let first_right = extracted
+        .iter()
+        .position(|l| l.starts_with("Right column"))
+        .expect("right column");
+    assert!(
+        last_left < first_right,
+        "all left-column lines must precede right-column lines: {extracted:?}"
+    );
+}
+
+#[test]
+fn web_key_value_table_painted_row_by_row_stays_in_stream_order() {
+    let mut canvas = Canvas::new();
+    canvas.text(50.0, 100.0, 14.0, "System Requirements");
+    let rows = [
+        (
+            "Operating System Support Matrix",
+            "Windows 10 or later, macOS 13, Ubuntu 22.04",
+        ),
+        (
+            "Memory Baseline Requirement",
+            "Minimum 256 MB RAM for single-page rendering",
+        ),
+        (
+            "Disk Footprint Specification",
+            "Under 30 MB installed binary with base fonts",
+        ),
+        (
+            "Thread Scaling Characteristics",
+            "Linear page throughput across 8 CPU threads",
+        ),
+        (
+            "Supported Output Formats List",
+            "PNG, JPEG, WebP, TIFF, SVG, DOCX, EPUB, TXT",
+        ),
+        (
+            "Standards Validation Coverage",
+            "Built-in PDF/A and PDF/UA validation suites",
+        ),
+        (
+            "Encryption Algorithm Profiles",
+            "RC4-128, AES-128, AES-256 standard handlers",
+        ),
+        (
+            "Redaction Verification Policy",
+            "Post-save audit ensures zero leaked content",
+        ),
+    ];
+    for (idx, (key, val)) in rows.iter().enumerate() {
+        let y = 140.0 + idx as f32 * 28.0;
+        canvas.fill(50.0, y - 10.0, 520.0, y - 9.2);
+        canvas.text(50.0, y, 10.0, key);
+        canvas.text(220.0, y, 10.0, val);
+    }
+
+    let page = canvas.page(&StextOptions::default());
+    let flat = page.flatten(&FlattenOptions::default());
+    let text = flat.as_str();
+    let pos = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in {text:?}"))
+    };
+    assert!(
+        pos("Operating System") < pos("Windows 10")
+            && pos("Windows 10") < pos("Memory Baseline")
+            && pos("Memory Baseline") < pos("Minimum 256 MB")
+            && pos("Disk Footprint") < pos("Under 30 MB"),
+        "row-oriented ruled web spec table must stay in row-by-row stream order: {text:?}"
+    );
+}
+
+#[test]
+fn cleanly_tagged_web_page_follows_structure_order_with_artifact_attr() {
+    let mut canvas = Canvas::new();
+    // Decorative header marked via `StructureAttributes::is_artifact`.
+    let mut artifact_attrs = Box::new(StructureAttributes::default());
+    artifact_attrs.is_artifact = true;
+    canvas.list.push(Event::BeginStructure {
+        role: Some(StructureRole::Div),
+        name: Arc::from("Div"),
+        index: 0,
+        attrs: Some(artifact_attrs),
+    });
+    canvas.text(50.0, 40.0, 9.0, "Site Banner");
+    canvas.list.push(Event::EndStructure);
+
+    // Main content tagged with explicit reading order (index 1 painted before index 0).
+    canvas.tag(StructureRole::Document, 0);
+    canvas.tag(StructureRole::Paragraph, 1);
+    canvas.text(50.0, 120.0, 10.0, "Second paragraph body");
+    canvas.list.push(Event::EndStructure);
+    canvas.tag(StructureRole::H1, 0);
+    canvas.text(50.0, 160.0, 14.0, "First heading title");
+    canvas.list.push(Event::EndStructure);
+    canvas.list.push(Event::EndStructure);
+
+    let page = canvas.page(&StextOptions::default());
+    let extracted = lines(&page);
+    let first_idx = extracted
+        .iter()
+        .position(|l| l.contains("First heading"))
+        .expect("heading");
+    let second_idx = extracted
+        .iter()
+        .position(|l| l.contains("Second paragraph"))
+        .expect("paragraph");
+    assert!(
+        first_idx < second_idx,
+        "cleanly tagged page must honor structure reading order: {extracted:?}"
     );
 }

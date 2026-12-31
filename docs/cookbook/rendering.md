@@ -1,6 +1,6 @@
 # Rendering & Color Recipes
 
-Every rendering recipe below works uniformly across PDF, Office documents, EPUB, SVG, XPS, DjVu, OFD, comic archives, and raster images.
+Every rendering recipe below works uniformly across PDF, Office documents, EPUB, SVG, XPS, DjVu (`IW44`/`TXTz`/`DIRM`, `JB2` unsupported), OFD, comic archives, and raster images.
 
 ---
 

@@ -1,6 +1,6 @@
 //! Microsoft `PowerPoint` (`PPTX`, `ECMA-376` `PresentationML`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -13,6 +13,7 @@ use rupdf_display::{MetadataKey, PagedDocument};
 use super::super::markup::{self, Css, Pt, address, font_family, push_text, squeeze};
 use super::super::math::omml_to_mathml;
 use super::super::package::{Package, Relationships, related};
+use super::charts;
 use super::{
     MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHAPES, MAX_SLIDES, NotesPlacement, Theme, alpha_label,
     apply_lum, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt, format_rgb,
@@ -130,6 +131,16 @@ pub fn open_with(
         .iter()
         .find(|(k, _)| *k == MetadataKey::Language)
         .map(|(_, v)| v.as_str());
+    let doc_date = metadata
+        .iter()
+        .find(|(k, _)| *k == MetadataKey::ModificationDate)
+        .or_else(|| {
+            metadata
+                .iter()
+                .find(|(k, _)| *k == MetadataKey::CreationDate)
+        })
+        .map(|(_, v)| v.split('T').next().unwrap_or(v).trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     // Pre-scan slide entries so hidden slides can be skipped while internal slide links resolve.
     let sld_id_nodes: Vec<Node<'_>> = pres_root
@@ -316,13 +327,45 @@ pub fn open_with(
             .and_then(Document::root)
             .is_none_or(|r| !is_false_attr(attr_local(r, "showMasterSp")));
 
+        // Compute effective header/footer/date/slide-number visibility (`p:hf`) and which
+        // placeholder kinds are overridden by the slide or layout.
+        let mut hf = HfVisibility::all_visible();
+        if let Some(mroot) = master_doc.and_then(Document::root) {
+            hf.apply_node(mroot);
+        }
+        if let Some(lroot) = layout_doc.and_then(Document::root) {
+            hf.apply_node(lroot);
+        }
+        hf.apply_node(slide_root);
+
+        let slide_tree = slide_root.child("cSld").and_then(|c| c.child("spTree"));
+        let layout_tree = layout_doc
+            .and_then(Document::root)
+            .and_then(|r| r.child("cSld"))
+            .and_then(|c| c.child("spTree"));
+        let master_tree = master_doc
+            .and_then(Document::root)
+            .and_then(|r| r.child("cSld"))
+            .and_then(|c| c.child("spTree"));
+
+        let slide_hf_kinds = slide_tree
+            .map(|t| collect_hf_placeholder_kinds(t, false))
+            .unwrap_or_default();
+        let layout_hf_kinds = if show_master {
+            layout_tree
+                .map(|t| collect_hf_placeholder_kinds(t, true))
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
+
+        let layout_inherit = hf.without(&slide_hf_kinds);
+        let master_inherit = layout_inherit.without(&layout_hf_kinds);
+
         let mut shapes_left = MAX_SHAPES;
         if show_master
             && show_layout_master
-            && let Some(tree) = master_doc
-                .and_then(Document::root)
-                .and_then(|r| r.child("cSld"))
-                .and_then(|c| c.child("spTree"))
+            && let Some(tree) = master_tree
         {
             render_tree(
                 tree,
@@ -334,9 +377,10 @@ pub fn open_with(
                     placeholders,
                     text_styles,
                     links: &link_targets,
+                    doc_date: doc_date.as_deref(),
                     slide_num,
                     vis_idx,
-                    skip_placeholders: true,
+                    placeholder_mode: PlaceholderMode::Inherited(master_inherit),
                 },
                 Transform::identity(),
                 &mut inner,
@@ -344,12 +388,7 @@ pub fn open_with(
                 &mut shapes_left,
             );
         }
-        if show_master
-            && let Some(tree) = layout_doc
-                .and_then(Document::root)
-                .and_then(|r| r.child("cSld"))
-                .and_then(|c| c.child("spTree"))
-        {
+        if show_master && let Some(tree) = layout_tree {
             render_tree(
                 tree,
                 &ShapeCtx {
@@ -360,9 +399,10 @@ pub fn open_with(
                     placeholders,
                     text_styles,
                     links: &link_targets,
+                    doc_date: doc_date.as_deref(),
                     slide_num,
                     vis_idx,
-                    skip_placeholders: true,
+                    placeholder_mode: PlaceholderMode::Inherited(layout_inherit),
                 },
                 Transform::identity(),
                 &mut inner,
@@ -371,7 +411,7 @@ pub fn open_with(
             );
         }
         let mut slide_title = None;
-        if let Some(tree) = slide_root.child("cSld").and_then(|c| c.child("spTree")) {
+        if let Some(tree) = slide_tree {
             slide_title = extract_slide_title(tree);
             render_tree(
                 tree,
@@ -383,9 +423,10 @@ pub fn open_with(
                     placeholders,
                     text_styles,
                     links: &link_targets,
+                    doc_date: doc_date.as_deref(),
                     slide_num,
                     vis_idx,
-                    skip_placeholders: false,
+                    placeholder_mode: PlaceholderMode::Slide,
                 },
                 Transform::identity(),
                 &mut inner,
@@ -1696,6 +1737,132 @@ fn parse_trailing_digits(path: &str) -> Option<usize> {
 // Shape Tree & `mc:AlternateContent` Rendering
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct HfVisibility {
+    ftr: bool,
+    dt: bool,
+    sld_num: bool,
+    hdr: bool,
+}
+
+impl HfVisibility {
+    const fn all_visible() -> Self {
+        Self {
+            ftr: true,
+            dt: true,
+            sld_num: true,
+            hdr: true,
+        }
+    }
+
+    fn apply_node(&mut self, root: Node<'_>) {
+        if let Some(hf) = root.child("hf") {
+            if let Some(v) = attr_local(hf, "ftr") {
+                self.ftr = !is_false_attr(Some(v));
+            }
+            if let Some(v) = attr_local(hf, "dt") {
+                self.dt = !is_false_attr(Some(v));
+            }
+            if let Some(v) = attr_local(hf, "sldNum") {
+                self.sld_num = !is_false_attr(Some(v));
+            }
+            if let Some(v) = attr_local(hf, "hdr") {
+                self.hdr = !is_false_attr(Some(v));
+            }
+        }
+    }
+
+    fn without(self, excluded: &HashSet<String>) -> Self {
+        Self {
+            ftr: self.ftr && !excluded.contains("ftr"),
+            dt: self.dt && !excluded.contains("dt"),
+            sld_num: self.sld_num && !excluded.contains("sldNum"),
+            hdr: self.hdr && !excluded.contains("hdr"),
+        }
+    }
+
+    fn allows_kind(self, kind: &str) -> bool {
+        match kind {
+            "ftr" => self.ftr,
+            "dt" => self.dt,
+            "sldNum" => self.sld_num,
+            "hdr" => self.hdr,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaceholderMode {
+    /// Render all shapes on the active slide.
+    Slide,
+    /// Render non-placeholder shapes plus enabled inherited header/footer/date/`sldNum` shapes.
+    Inherited(HfVisibility),
+}
+
+fn is_hf_placeholder_kind(kind: &str) -> bool {
+    matches!(kind, "ftr" | "dt" | "sldNum" | "hdr")
+}
+
+fn is_master_template_prompt(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("click to edit master")
+        || matches!(
+            lower.as_str(),
+            "\u{2039}date/time\u{203a}"
+                | "<date/time>"
+                | "\u{2039}footer\u{203a}"
+                | "<footer>"
+                | "\u{2039}header\u{203a}"
+                | "<header>"
+        )
+}
+
+fn shape_has_hf_content(shape: Node<'_>, kind: &str) -> bool {
+    let Some(tx) = shape.child("txBody") else {
+        return false;
+    };
+    if tx.find("fld").is_some() {
+        return true;
+    }
+    let text = squeeze(&tx.text());
+    if kind == "sldNum" {
+        return !text.is_empty();
+    }
+    !is_master_template_prompt(&text)
+}
+
+fn collect_hf_placeholder_kinds(tree: Node<'_>, require_content: bool) -> HashSet<String> {
+    fn walk(node: Node<'_>, require_content: bool, out: &mut HashSet<String>, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for child in node.elements() {
+            match child.local_name() {
+                "sp" => {
+                    if let Some(key) = placeholder_key(child)
+                        && is_hf_placeholder_kind(&key.kind)
+                        && (!require_content || shape_has_hf_content(child, &key.kind))
+                    {
+                        out.insert(key.kind);
+                    }
+                }
+                "grpSp" => walk(child, require_content, out, depth + 1),
+                "AlternateContent" => {
+                    if let Some(branch) = choose_mc_branch(child) {
+                        walk(branch, require_content, out, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk(tree, require_content, &mut out, 0);
+    out
+}
+
 struct ShapeCtx<'a> {
     package: &'a Package,
     rels: &'a Relationships,
@@ -1704,9 +1871,10 @@ struct ShapeCtx<'a> {
     placeholders: &'a HashMap<PhKey, PlaceholderInfo>,
     text_styles: &'a MasterTextStyles,
     links: &'a SlideLinkMap<'a>,
+    doc_date: Option<&'a str>,
     slide_num: usize,
     vis_idx: usize,
-    skip_placeholders: bool,
+    placeholder_mode: PlaceholderMode,
 }
 
 fn choose_mc_branch(ac: Node<'_>) -> Option<Node<'_>> {
@@ -1715,7 +1883,10 @@ fn choose_mc_branch(ac: Node<'_>) -> Option<Node<'_>> {
     if let Some(ch) = choice {
         let has_unsupported_graphic = ch.find_all("graphicData").any(|gd| {
             let uri = attr_local(gd, "uri").unwrap_or_default();
-            !uri.ends_with("/table") && gd.child("tbl").is_none()
+            !uri.ends_with("/table")
+                && gd.child("tbl").is_none()
+                && !uri.ends_with("/chart")
+                && gd.child("chart").is_none()
         });
         let has_renderable = ch.elements().any(|n| {
             matches!(
@@ -1752,21 +1923,28 @@ fn render_tree(
                 }
             }
             "sp" => {
-                if ctx.skip_placeholders && placeholder_key(child).is_some() {
+                if let PlaceholderMode::Inherited(allowed) = ctx.placeholder_mode
+                    && let Some(key) = placeholder_key(child)
+                    && !(allowed.allows_kind(&key.kind) && shape_has_hf_content(child, &key.kind))
+                {
                     continue;
                 }
                 *shapes_left -= 1;
                 render_shape(child, ctx, xform, out);
             }
             "pic" => {
-                if ctx.skip_placeholders && placeholder_key(child).is_some() {
+                if matches!(ctx.placeholder_mode, PlaceholderMode::Inherited(_))
+                    && placeholder_key(child).is_some()
+                {
                     continue;
                 }
                 *shapes_left -= 1;
                 render_picture(child, ctx, xform, out);
             }
             "graphicFrame" => {
-                if ctx.skip_placeholders && placeholder_key(child).is_some() {
+                if matches!(ctx.placeholder_mode, PlaceholderMode::Inherited(_))
+                    && placeholder_key(child).is_some()
+                {
                     continue;
                 }
                 *shapes_left -= 1;
@@ -1778,7 +1956,9 @@ fn render_tree(
                 render_tree(child, ctx, next_xform, out, depth + 1, shapes_left);
             }
             "cxnSp" => {
-                if ctx.skip_placeholders && placeholder_key(child).is_some() {
+                if matches!(ctx.placeholder_mode, PlaceholderMode::Inherited(_))
+                    && placeholder_key(child).is_some()
+                {
                     continue;
                 }
                 *shapes_left -= 1;
@@ -3002,7 +3182,7 @@ fn render_graphic_frame(frame: Node<'_>, ctx: &ShapeCtx<'_>, xform: Transform, o
         && let Some(rel) = ctx.rels.get(rid)
         && !rel.is_external
     {
-        render_chart_fallback(&rel.target, rect, ctx, out);
+        render_chart(&rel.target, frame, rect, ctx, out);
         return;
     }
 
@@ -3108,201 +3288,48 @@ fn render_ppt_table(tbl: Node<'_>, rect: RectPt, ctx: &ShapeCtx<'_>, out: &mut S
     out.push_str("</tbody></table></div>");
 }
 
-struct ChartSeries {
-    name: String,
-    categories: BTreeMap<usize, String>,
-    values: BTreeMap<usize, String>,
-}
+fn render_chart(
+    chart_path: &str,
+    frame: Node<'_>,
+    rect: RectPt,
+    ctx: &ShapeCtx<'_>,
+    out: &mut String,
+) {
+    let model = ctx.package.xml(chart_path).and_then(|doc| {
+        let root = doc.root()?;
+        charts::parse_ooxml_chart(root, &|fill| {
+            eval_color_css(fill, &ctx.theme.base, ctx.cmap, None)
+        })
+    });
 
-fn render_chart_fallback(chart_path: &str, rect: RectPt, ctx: &ShapeCtx<'_>, out: &mut String) {
-    let Some(doc) = ctx.package.xml(chart_path) else {
+    let Some(model) = model else {
+        // Fall back to any embedded preview image inside the graphic frame when chart XML is absent.
+        if let Some(bf) = frame.find("blipFill") {
+            let mut layer = String::new();
+            if render_blip_fill_layer(bf, rect, ctx, &mut layer) {
+                let mut css = Css::default();
+                css.set("overflow", "hidden");
+                apply_rect_css(&mut css, rect);
+                let _ = write!(out, "<div class=\"shape\"{}>{layer}</div>", css.attribute());
+                return;
+            }
+        }
         ctx.package.diagnostics.warn(format!(
-            "slide {}: missing chart part {chart_path}",
+            "slide {}: missing or empty chart part {chart_path}",
             ctx.slide_num
         ));
         return;
     };
-    let Some(root) = doc.root() else {
-        return;
-    };
-    let chart_node = root.child("chart").unwrap_or(root);
-    let title = chart_node
-        .child("title")
-        .map(|t| squeeze(&t.text()))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "Chart".to_owned());
-
-    let plot = chart_node.child("plotArea").unwrap_or(chart_node);
-    let mut chart_kind = "chart";
-    let mut all_series: Vec<ChartSeries> = Vec::new();
-
-    for elem in plot.elements() {
-        let name = elem.local_name();
-        if !name.ends_with("Chart") {
-            continue;
-        }
-        chart_kind = name;
-        for (s_idx, ser) in elem.elements().filter(|n| n.matches("ser")).enumerate() {
-            let s_name = extract_chart_tx(ser).unwrap_or_else(|| format!("Series {}", s_idx + 1));
-            let categories = ser
-                .child("cat")
-                .or_else(|| ser.child("xVal"))
-                .map(extract_chart_pts)
-                .unwrap_or_default();
-            let values = ser
-                .child("val")
-                .or_else(|| ser.child("yVal"))
-                .map(extract_chart_pts)
-                .unwrap_or_default();
-            all_series.push(ChartSeries {
-                name: s_name,
-                categories,
-                values,
-            });
-        }
-    }
 
     ctx.package.diagnostics.warn(format!(
-        "slide {}: approximated {chart_kind} ({chart_path}) as cached data summary",
-        ctx.slide_num
+        "slide {}: rendered {} ({chart_path}) from cached chart data",
+        ctx.slide_num, model.source_kind
     ));
 
+    let svg = charts::render_chart_svg(&model, rect.w.max(140.0), rect.h.max(90.0));
     let mut css = Css::default();
     apply_rect_css(&mut css, rect);
-    let _ = write!(
-        out,
-        "<div class=\"shape\"{}><div class=\"chart-fallback\"><h4>",
-        css.attribute()
-    );
-    push_text(out, &title);
-    out.push_str("</h4>");
-
-    if !all_series.is_empty() {
-        let empty_cats = BTreeMap::new();
-        let cats = all_series
-            .iter()
-            .find(|s| !s.categories.is_empty())
-            .map_or(&empty_cats, |s| &s.categories);
-        let total_pts = all_series
-            .iter()
-            .filter_map(|s| {
-                s.values
-                    .keys()
-                    .next_back()
-                    .copied()
-                    .into_iter()
-                    .chain(s.categories.keys().next_back().copied())
-                    .max()
-                    .map(|k| k.saturating_add(1))
-            })
-            .max()
-            .unwrap_or(0);
-        let max_pts = total_pts.min(32);
-
-        if max_pts > 0 {
-            out.push_str("<table class=\"ppt-table\"><thead><tr><th>Series</th>");
-            for i in 0..max_pts {
-                out.push_str("<th>");
-                if let Some(cat) = cats.get(&i) {
-                    push_text(out, cat);
-                } else {
-                    let _ = write!(out, "#{}", i + 1);
-                }
-                out.push_str("</th>");
-            }
-            out.push_str("</tr></thead><tbody>");
-            for ser in &all_series {
-                out.push_str("<tr><td>");
-                push_text(out, &ser.name);
-                out.push_str("</td>");
-                for i in 0..max_pts {
-                    out.push_str("<td>");
-                    if let Some(val) = ser.values.get(&i) {
-                        push_text(out, &format_cached_chart_num(val));
-                    }
-                    out.push_str("</td>");
-                }
-                out.push_str("</tr>");
-            }
-            out.push_str("</tbody></table>");
-            if total_pts > max_pts {
-                let omitted = total_pts - max_pts;
-                let _ = write!(
-                    out,
-                    "<p class=\"chart-note\">({omitted} more point(s) omitted)</p>"
-                );
-            }
-        }
-    }
-    out.push_str("</div></div>");
-}
-
-fn extract_chart_tx(ser: Node<'_>) -> Option<String> {
-    let tx = ser.child("tx")?;
-    if let Some(pt) = tx.find("pt")
-        && let Some(v) = pt.child("v")
-    {
-        let s = squeeze(&v.text());
-        if !s.is_empty() {
-            return Some(s);
-        }
-    }
-    tx.child("v")
-        .map(|v| squeeze(&v.text()))
-        .filter(|s| !s.is_empty())
-}
-
-fn extract_chart_pts(container: Node<'_>) -> BTreeMap<usize, String> {
-    let mut pts = BTreeMap::new();
-    for (pos, pt) in container.find_all("pt").enumerate() {
-        let idx = attr_local(pt, "idx")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(pos);
-        if idx < MAX_COLS
-            && let Some(v) = pt.child("v")
-        {
-            pts.insert(idx, v.text().trim().to_owned());
-        }
-    }
-    pts
-}
-
-fn format_cached_chart_num(raw: &str) -> String {
-    let Ok(n) = raw.parse::<f64>() else {
-        return raw.to_owned();
-    };
-    if !n.is_finite() {
-        return String::new();
-    }
-    if n == 0.0 {
-        return "0".to_owned();
-    }
-    let abs = n.abs();
-    if n.fract() == 0.0 && abs < 1e14 {
-        return format!("{n:.0}");
-    }
-    if (1e-4..1e6).contains(&abs) {
-        let exp = abs.log10().floor() as i32;
-        let decimals = (5 - exp).clamp(0, 10) as usize;
-        let s = format!("{n:.decimals$}");
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_owned()
-        } else {
-            s
-        }
-    } else {
-        let s = format!("{n:.5e}");
-        if let Some((mant, exp)) = s.split_once('e') {
-            let trimmed = if mant.contains('.') {
-                mant.trim_end_matches('0').trim_end_matches('.')
-            } else {
-                mant
-            };
-            format!("{trimmed}e{exp}")
-        } else {
-            s
-        }
-    }
+    let _ = write!(out, "<div class=\"shape\"{}>{svg}</div>", css.attribute());
 }
 
 fn render_diagram_fallback(frame: Node<'_>, rect: RectPt, ctx: &ShapeCtx<'_>, out: &mut String) {
@@ -3456,14 +3483,36 @@ fn render_text_body(
             p_css.set("direction", "rtl");
         }
 
+        let is_sld_num_ph = ph.is_some_and(|k| k.kind == "sldNum");
         let mut runs_html = String::new();
         for child in para.elements() {
             match child.local_name() {
-                "r" => render_a_run(child, ctx, &eff, font_scale, &mut runs_html),
+                "r" => {
+                    if is_sld_num_ph {
+                        let raw = child.child("t").map(Node::text).unwrap_or_default();
+                        if raw.contains("\u{2039}#\u{203a}") {
+                            let resolved =
+                                raw.replace("\u{2039}#\u{203a}", &ctx.slide_num.to_string());
+                            render_synthetic_run(
+                                &resolved,
+                                child.child("rPr"),
+                                ctx,
+                                &eff,
+                                font_scale,
+                                &mut runs_html,
+                            );
+                        } else {
+                            render_a_run(child, ctx, &eff, font_scale, &mut runs_html);
+                        }
+                    } else {
+                        render_a_run(child, ctx, &eff, font_scale, &mut runs_html);
+                    }
+                }
                 "fld" => {
-                    let is_slidenum =
-                        attr_local(child, "type").is_some_and(|t| t.starts_with("slidenum"));
-                    if is_slidenum {
+                    let fld_type = attr_local(child, "type")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if fld_type.starts_with("slidenum") {
                         render_synthetic_run(
                             &ctx.slide_num.to_string(),
                             child.child("rPr"),
@@ -3472,6 +3521,23 @@ fn render_text_body(
                             font_scale,
                             &mut runs_html,
                         );
+                    } else if fld_type.starts_with("datetime") {
+                        let raw = child.child("t").map(Node::text).unwrap_or_default();
+                        let resolved = if !is_master_template_prompt(&raw) {
+                            Some(raw.as_str())
+                        } else {
+                            ctx.doc_date
+                        };
+                        if let Some(date_str) = resolved {
+                            render_synthetic_run(
+                                date_str,
+                                child.child("rPr"),
+                                ctx,
+                                &eff,
+                                font_scale,
+                                &mut runs_html,
+                            );
+                        }
                     } else {
                         render_a_run(child, ctx, &eff, font_scale, &mut runs_html);
                     }
@@ -4147,9 +4213,10 @@ mod tests {
                     part_to_num: &HashMap::new(),
                     visible_nums: &[1],
                 },
+                doc_date: None,
                 slide_num: 1,
                 vis_idx: 0,
-                skip_placeholders: false,
+                placeholder_mode: PlaceholderMode::Slide,
             },
             Transform::identity(),
             &mut out,
@@ -4216,10 +4283,10 @@ mod tests {
 
     #[test]
     fn pptx_chart_preserves_sparse_point_indices_and_six_sig_digits() {
-        assert_eq!(format_cached_chart_num("0.0012"), "0.0012");
-        assert_eq!(format_cached_chart_num("0.001234567"), "0.00123457");
-        assert_eq!(format_cached_chart_num("123.45678"), "123.457");
-        assert_eq!(format_cached_chart_num("0"), "0");
+        assert_eq!(charts::format_chart_num_str("0.0012"), "0.0012");
+        assert_eq!(charts::format_chart_num_str("0.001234567"), "0.00123457");
+        assert_eq!(charts::format_chart_num_str("123.45678"), "123.457");
+        assert_eq!(charts::format_chart_num_str("0"), "0");
 
         let chart_xml =
             br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
@@ -4238,19 +4305,28 @@ mod tests {
             </c:ser>
           </c:barChart></c:plotArea></c:chart>
         </c:chartSpace>"#;
+        let parsed = Document::parse(chart_xml).expect("valid chart");
+        let model =
+            charts::parse_ooxml_chart(parsed.root().expect("root"), &|_| None).expect("model");
+        assert_eq!(model.categories, vec!["Q1", "Q2", "Q3"]);
+        assert_eq!(model.series[0].values, vec![Some(0.0012), None, Some(3.5)]);
+        assert_eq!(model.series[0].value_labels, vec!["0.0012", "", "3.5"]);
+
         let file = zip(&[("ppt/charts/chart1.xml", chart_xml)]);
         let pkg = Package::open(file, &OpenOptions::default()).expect("pkg");
         let rels = HashMap::new();
         let theme = PptTheme::default();
         let cmap = ColorMap::default();
+        let empty_frame_doc = Document::parse(b"<p:graphicFrame/>").expect("frame");
         let mut out = String::new();
-        render_chart_fallback(
+        render_chart(
             "ppt/charts/chart1.xml",
+            empty_frame_doc.root().expect("frame root"),
             RectPt {
                 x: 0.0,
                 y: 0.0,
-                w: 200.0,
-                h: 100.0,
+                w: 240.0,
+                h: 140.0,
                 rot_deg: 0.0,
                 flip_h: false,
                 flip_v: false,
@@ -4266,15 +4342,158 @@ mod tests {
                     part_to_num: &HashMap::new(),
                     visible_nums: &[1],
                 },
+                doc_date: None,
                 slide_num: 1,
                 vis_idx: 0,
-                skip_placeholders: false,
+                placeholder_mode: PlaceholderMode::Slide,
             },
             &mut out,
         );
+        assert!(out.contains("<svg "), "expected inline SVG chart: {out}");
         assert!(
-            out.contains("<td>Delta</td><td>0.0012</td><td></td><td>3.5</td>"),
-            "sparse chart index or precision wrong: {out}"
+            out.contains("Delta") && out.contains("0.0012") && out.contains("3.5"),
+            "sparse chart values missing: {out}"
+        );
+        assert!(
+            out.contains("Q1") && out.contains("Q2") && out.contains("Q3"),
+            "chart categories missing: {out}"
+        );
+    }
+
+    #[test]
+    fn pptx_inherits_master_footers_dates_slide_numbers_respects_hf_and_renders_svg_charts() {
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
+        </Relationships>"#;
+        let pres_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdS1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+            <Relationship Id="rIdS2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+        </Relationships>"#;
+        let layout_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdM1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
+        </Relationships>"#;
+        let slide1_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdL1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+            <Relationship Id="rIdC1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart1.xml"/>
+        </Relationships>"#;
+        let slide2_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdL1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
+        </Relationships>"#;
+        let pres = br#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <p:sldIdLst>
+              <p:sldId id="256" r:id="rIdS1"/>
+              <p:sldId id="257" r:id="rIdS2"/>
+            </p:sldIdLst>
+            <p:sldSz cx="9144000" cy="6858000"/>
+        </p:presentation>"#;
+        let master = br#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree>
+              <p:sp>
+                <p:nvSpPr><p:cNvPr id="10" name="Date"/><p:nvPr><p:ph type="dt"/></p:nvPr></p:nvSpPr>
+                <p:spPr><a:xfrm><a:off x="457200" y="6300000"/><a:ext cx="2000000" cy="360000"/></a:xfrm></p:spPr>
+                <p:txBody><a:bodyPr/><a:p><a:fld id="{1}" type="datetimeFigureOut"><a:t>2026-12-31</a:t></a:fld></a:p></p:txBody>
+              </p:sp>
+              <p:sp>
+                <p:nvSpPr><p:cNvPr id="11" name="Footer"/><p:nvPr><p:ph type="ftr"/></p:nvPr></p:nvSpPr>
+                <p:spPr><a:xfrm><a:off x="2800000" y="6300000"/><a:ext cx="3400000" cy="360000"/></a:xfrm></p:spPr>
+                <p:txBody><a:bodyPr/><a:p><a:r><a:t>MasterDeckFooter</a:t></a:r></a:p></p:txBody>
+              </p:sp>
+              <p:sp>
+                <p:nvSpPr><p:cNvPr id="12" name="SlideNum"/><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+                <p:spPr><a:xfrm><a:off x="6800000" y="6300000"/><a:ext cx="1800000" cy="360000"/></a:xfrm></p:spPr>
+                <p:txBody><a:bodyPr/><a:p><a:fld id="{2}" type="slidenum"><a:t>&#x2039;#&#x203a;</a:t></a:fld></a:p></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld>
+        </p:sldMaster>"#;
+        let layout = br#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree>
+              <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                <p:spPr><a:xfrm><a:off x="457200" y="274638"/><a:ext cx="8229600" cy="800000"/></a:xfrm></p:spPr></p:sp>
+            </p:spTree></p:cSld>
+        </p:sldLayout>"#;
+        let slide1 = br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+            xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">
+            <p:cSld><p:spTree>
+              <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                <p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Chart Slide</a:t></a:r></a:p></p:txBody></p:sp>
+              <p:graphicFrame>
+                <p:nvGraphicFramePr><p:cNvPr id="3" name="SalesChart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>
+                <p:xfrm><a:off x="914400" y="1400000"/><a:ext cx="6858000" cy="4000000"/></p:xfrm>
+                <a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="rIdC1"/></a:graphicData></a:graphic>
+              </p:graphicFrame>
+            </p:spTree></p:cSld>
+        </p:sld>"#;
+        // Slide 2 suppresses footer via `<p:hf ftr="0"/>` while keeping date & slide number `2`.
+        let slide2 = br#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+            xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree>
+              <p:sp><p:nvSpPr><p:cNvPr id="2" name="Title"/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                <p:spPr/><p:txBody><a:bodyPr/><a:p><a:r><a:t>Closing Slide</a:t></a:r></a:p></p:txBody></p:sp>
+            </p:spTree></p:cSld>
+            <p:hf ftr="0"/>
+        </p:sld>"#;
+        let chart1 = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <c:chart>
+              <c:title><c:tx><c:rich><a:p><a:r><a:t>Forecast Trend</a:t></a:r></a:p></c:rich></c:tx></c:title>
+              <c:plotArea>
+                <c:lineChart>
+                  <c:ser>
+                    <c:tx><c:strRef><c:f>Sheet1!$B$1</c:f><c:strCache><c:pt idx="0"><c:v>Bookings</c:v></c:pt></c:strCache></c:strRef></c:tx>
+                    <c:cat><c:strRef><c:strCache><c:pt idx="0"><c:v>Jan</c:v></c:pt><c:pt idx="1"><c:v>Feb</c:v></c:pt></c:strCache></c:strRef></c:cat>
+                    <c:val><c:numRef><c:numCache><c:pt idx="0"><c:v>75</c:v></c:pt><c:pt idx="1"><c:v>95</c:v></c:pt></c:numCache></c:numRef></c:val>
+                  </c:ser>
+                </c:lineChart>
+                <c:catAx><c:title><c:tx><c:rich><a:p><a:r><a:t>Month</a:t></a:r></a:p></c:rich></c:tx></c:title></c:catAx>
+                <c:valAx><c:title><c:tx><c:rich><a:p><a:r><a:t>Units</a:t></a:r></a:p></c:rich></c:tx></c:title></c:valAx>
+              </c:plotArea>
+              <c:legend/>
+            </c:chart>
+        </c:chartSpace>"#;
+
+        let file = zip(&[
+            ("_rels/.rels", rels),
+            ("ppt/_rels/presentation.xml.rels", pres_rels),
+            ("ppt/presentation.xml", pres),
+            ("ppt/slideMasters/slideMaster1.xml", master),
+            ("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels),
+            ("ppt/slideLayouts/slideLayout1.xml", layout),
+            ("ppt/slides/_rels/slide1.xml.rels", slide1_rels),
+            ("ppt/slides/slide1.xml", slide1),
+            ("ppt/slides/_rels/slide2.xml.rels", slide2_rels),
+            ("ppt/slides/slide2.xml", slide2),
+            ("ppt/charts/chart1.xml", chart1),
+        ]);
+
+        let doc = open(file, &test_options()).expect("opens PPTX");
+        assert_eq!(doc.page_count(&CancelToken::new()).expect("pages"), 2);
+
+        let p0 = collect_page_text(doc.as_ref(), 0);
+        assert!(p0.contains("MasterDeckFooter"), "slide 1 footer: {p0}");
+        assert!(p0.contains("2026-12-31"), "slide 1 date: {p0}");
+        assert!(
+            p0.contains(" 1 ") || p0.starts_with("1 ") || p0.ends_with(" 1"),
+            "slide 1 num: {p0}"
+        );
+        assert!(p0.contains("Forecast Trend"), "chart title: {p0}");
+        assert!(p0.contains("Bookings"), "chart legend/series: {p0}");
+        assert!(p0.contains("Jan") && p0.contains("Feb"), "chart cats: {p0}");
+        assert!(p0.contains("75") && p0.contains("95"), "chart vals: {p0}");
+        assert!(
+            p0.contains("Month") && p0.contains("Units"),
+            "axis titles: {p0}"
+        );
+
+        let p1 = collect_page_text(doc.as_ref(), 1);
+        assert!(
+            !p1.contains("MasterDeckFooter"),
+            "slide 2 <p:hf ftr=\"0\"/> must hide footer: {p1}"
+        );
+        assert!(p1.contains("2026-12-31"), "slide 2 date: {p1}");
+        assert!(
+            p1.contains(" 2 ") || p1.starts_with("2 ") || p1.ends_with(" 2"),
+            "slide 2 num: {p1}"
         );
     }
 }

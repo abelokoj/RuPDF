@@ -32,7 +32,7 @@ pub use natural::natural_cmp;
 pub use path::{Path, PathSegment};
 
 /// Build version string stamped at compile time (`RUPDF_BUILD_VERSION`, defaulting to
-/// `"0.1.0-beta.4"`).
+/// `"0.1.0-beta.5"`).
 pub const BUILD_VERSION: &str = env!("RUPDF_BUILD_VERSION");
 
 /// UTC release or build date (`YYYY-MM-DD`) stamped at compile time (`RUPDF_RELEASE_DATE`).

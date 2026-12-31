@@ -7,7 +7,7 @@ use std::io::Write;
 use rupdf_color::IccSpace;
 use rupdf_core::{Matrix, Rect};
 use rupdf_display::{
-    Destination, Device, DisplayList, DisplayListBuilder, Link, LinkTarget, MetadataKey,
+    Destination, Device, DisplayList, DisplayListBuilder, Event, Link, LinkTarget, MetadataKey,
     OutlineItem, PageOptions, PagedDocument,
 };
 
@@ -15,13 +15,14 @@ use super::conformance::ConformanceContext;
 use super::error::WritePdfError;
 use super::fonts::FontStore;
 use super::navigation::{
-    PageLocator, info_dict, viewer_preferences_dict, write_attachments, write_link_annotation,
-    write_named_destinations, write_outlines, write_page_labels,
+    PageLocator, info_dict, resolve_link_description, viewer_preferences_dict, write_attachments,
+    write_link_annotation, write_named_destinations, write_outlines, write_page_labels,
 };
 use super::objects::{FileTarget, Target, pack, rect_array};
 use super::ocr::{OcrLayerOptions, OcrPage, build_ocr_content_stream};
 use super::options::{
-    ConformanceMode, DocumentMetadata, OutputIntentSpec, PdfWriteOptions, ViewerPreferences,
+    ConformanceMode, DocumentMetadata, OutputIntentSpec, PdfUaLevel, PdfWriteOptions,
+    ViewerPreferences,
 };
 use super::page_device::PageDevice;
 use super::resources::ResourceStore;
@@ -117,6 +118,8 @@ impl<W: Write> PdfWriter<W> {
         if options.conformance.is_some_and(|c| c.pdf_ua.is_some()) {
             options.viewer_preferences.display_doc_title = true;
         }
+        let use_pdf2_ns = version >= PdfVersion::new(2, 0)
+            || options.conformance.and_then(|c| c.pdf_ua) == Some(PdfUaLevel::Ua2);
         let mut target = FileTarget::new_with_object_streams(sink, version, use_obj_streams)?;
         let pages_root_ref = target.allocate()?;
         let resources = ResourceStore::new(&options, version);
@@ -127,7 +130,7 @@ impl<W: Write> PdfWriter<W> {
             options,
             resources,
             fonts,
-            structure: StructureBuilder::new(),
+            structure: StructureBuilder::with_pdf2_namespace(use_pdf2_ns),
             pages_root_ref,
             root_kids: Vec::new(),
             current_branch: None,
@@ -326,15 +329,29 @@ impl<W: Write> PdfWriter<W> {
         // Write page content stream immediately.
         let content_ref = self.target.add(pack(Dict::new(), finished.content))?;
 
-        // Emit link annotations; defer any forward internal links until all page heights are known.
+        // Emit link annotations; defer forward internal links (and all internal/named links in
+        // PDF 2.0 / PDF/UA-2 so `/SD` structure destinations resolve after `structure.write`).
+        let is_pdf2 = self.version >= PdfVersion::new(2, 0)
+            || self.options.conformance.and_then(|c| c.pdf_ua) == Some(PdfUaLevel::Ua2);
         let mut annot_refs: Vec<Object> = Vec::new();
-        for link in links {
+        for raw_link in links {
+            let mut link = raw_link.clone();
+            if link
+                .description
+                .as_deref()
+                .is_none_or(|d| d.trim().is_empty())
+            {
+                let text_hint = extract_link_text_hint(list, &link);
+                link.description = resolve_link_description(&link, text_hint.as_deref());
+            }
             let is_forward = matches!(
                 &link.target,
                 LinkTarget::Internal(dest) if dest.page >= self.written_pages
             );
+            let defer_for_sd =
+                is_pdf2 && matches!(&link.target, LinkTarget::Internal(_) | LinkTarget::Named(_));
             let is_tagged = !self.structure.is_empty();
-            if is_forward {
+            if is_forward || defer_for_sd {
                 let annot_ref = self.target.allocate()?;
                 let sp = is_tagged.then(|| {
                     self.structure.add_link_annotation(
@@ -345,7 +362,7 @@ impl<W: Write> PdfWriter<W> {
                 });
                 self.deferred_links.push(DeferredLink {
                     annot_ref,
-                    link: link.clone(),
+                    link,
                     page_ref,
                     to_pdf,
                     struct_parent: sp,
@@ -371,10 +388,11 @@ impl<W: Write> PdfWriter<W> {
                 if let Some(aref) = write_link_annotation(
                     &mut locator,
                     preallocated,
-                    link,
+                    &link,
                     page_ref,
                     to_pdf,
                     sp,
+                    None,
                     &mut self.resources.conformance,
                 )? {
                     annot_refs.push(aref.into());
@@ -474,7 +492,19 @@ impl<W: Write> PdfWriter<W> {
         self.end_page()?;
         self.flush_current_branch()?;
 
-        // Flush deferred forward link annotations now that all page heights are known.
+        // Write structure tree first so PDF 2.0 / PDF/UA-2 `/SD` structure destinations can point
+        // directly to the written `StructElem` objects in deferred links, outlines, and `/Dests`.
+        self.structure.audit(&mut self.resources.conformance);
+        let written_structure = self.structure.write(&mut self.target)?;
+        let struct_root_ref = written_structure.as_ref().map(|(sr, _)| *sr);
+        let is_pdf2 = self.version >= PdfVersion::new(2, 0)
+            || self.options.conformance.and_then(|c| c.pdf_ua) == Some(PdfUaLevel::Ua2);
+        let struct_dests = is_pdf2
+            .then(|| written_structure.as_ref().map(|(_, map)| map))
+            .flatten();
+
+        // Flush deferred forward/PDF-2.0 link annotations now that all page heights & structure
+        // element refs are known.
         let deferred = std::mem::take(&mut self.deferred_links);
         for item in deferred {
             let mut locator = WriterLocator {
@@ -489,6 +519,7 @@ impl<W: Write> PdfWriter<W> {
                 item.page_ref,
                 item.to_pdf,
                 item.struct_parent,
+                struct_dests,
                 &mut self.resources.conformance,
             )?;
         }
@@ -519,7 +550,12 @@ impl<W: Write> PdfWriter<W> {
                 page_refs: &mut self.page_refs,
                 page_heights: &self.page_heights,
             };
-            write_outlines(&mut locator, &self.outline, &mut self.resources.conformance)?
+            write_outlines(
+                &mut locator,
+                &self.outline,
+                struct_dests,
+                &mut self.resources.conformance,
+            )?
         };
         let page_labels_obj = write_page_labels(&mut self.target, &self.page_labels)?;
         let dests_tree = {
@@ -528,17 +564,13 @@ impl<W: Write> PdfWriter<W> {
                 page_refs: &mut self.page_refs,
                 page_heights: &self.page_heights,
             };
-            write_named_destinations(&mut locator, &self.named_destinations)?
+            write_named_destinations(&mut locator, &self.named_destinations, struct_dests)?
         };
         let (ef_tree, af_refs) = write_attachments(
             &mut self.target,
             &self.attachments,
             &mut self.resources.conformance,
         )?;
-
-        // Write structure tree if any tags were emitted.
-        self.structure.audit(&mut self.resources.conformance);
-        let struct_root_ref = self.structure.write(&mut self.target)?;
 
         // Prepare OutputIntent: use caller's or synthesize sRGB automatically for PDF/A when
         // device RGB or device gray is used (never synthesize for CMYK unless caller supplies one).
@@ -645,6 +677,7 @@ impl<W: Write> PdfWriter<W> {
                 .map(|(_, id)| Object::Reference(*id))
                 .collect();
             let mut default_cfg = Dict::new();
+            default_cfg.set("Name", PdfString::from_text("Default"));
             default_cfg.set("BaseState", Object::name("ON"));
             default_cfg.set("Order", ocgs.clone());
             let mut oc_props = Dict::new();
@@ -793,6 +826,46 @@ pub fn convert_document_pages<W: Write>(
     }
 
     writer.finish()
+}
+
+/// Extracts visible text from `list` overlapping a [`Link`]'s hit areas for `/Contents` fallback.
+fn extract_link_text_hint(list: &DisplayList, link: &Link) -> Option<String> {
+    if link.areas.is_empty() {
+        return None;
+    }
+    let boxes: Vec<Rect> = link
+        .areas
+        .iter()
+        .map(|q| {
+            let r = q.bounds();
+            Rect::new(r.x0 - 2.0, r.y0 - 2.0, r.x1 + 2.0, r.y1 + 2.0)
+        })
+        .collect();
+    let mut out = String::new();
+    for event in list.events() {
+        let Event::FillText {
+            text, transform, ..
+        } = event
+        else {
+            continue;
+        };
+        for span in &text.spans {
+            for glyph in &span.glyphs {
+                let p = transform.transform_point(glyph.origin);
+                if boxes
+                    .iter()
+                    .any(|b| p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1)
+                {
+                    let piece = span.glyph_text(glyph);
+                    if !piece.is_empty() {
+                        out.push_str(piece);
+                    }
+                }
+            }
+        }
+    }
+    let trimmed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 fn populate_metadata(meta: &mut DocumentMetadata, doc: &dyn PagedDocument) {

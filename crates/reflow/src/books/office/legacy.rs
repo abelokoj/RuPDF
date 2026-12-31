@@ -13,11 +13,15 @@ use rupdf_core::text::{Encoding, decode};
 use rupdf_core::{Diagnostics, DocumentFormat};
 use rupdf_display::{MetadataKey, PagedDocument};
 
-use super::super::markup::{self, push_text};
+use super::super::markup::{self, Pt, push_text};
+use super::sheet_layout::{
+    SheetOrientation, SheetPrintSetup, column_range_label, estimate_col_width_pt, paper_size_pt,
+    plan_sheet_layout,
+};
 use super::{
     MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHEETS, MAX_SLIDES,
 };
-use crate::html::{Book, Chapter, HtmlSource};
+use crate::html::{Book, Chapter, HtmlSource, PageSizing};
 use crate::{OpenOptions, ReflowError};
 
 /// Shared stylesheet for `RTF` documents.
@@ -35,7 +39,7 @@ table.eml-headers td { padding: 3pt 6pt; border-bottom: 0.5pt solid #d0d7de; }
 div.eml-body { margin: 8pt 0; }
 div.eml-attachments { margin-top: 12pt; padding: 6pt 8pt; border-top: 1pt solid #cbd5e0; font-size: 9.5pt; color: #4a5568; }";
 
-/// Shared stylesheet for legacy `.doc`, `.xls`, and `.ppt` documents.
+/// Shared stylesheet for legacy `.doc` and `.ppt` documents.
 const LEGACY_OFFICE_STYLE: &str =
     "body { font-family: sans-serif; font-size: 10.5pt; line-height: 1.45; }
 h1, h2 { margin: 0 0 0.6em 0; color: #1a202c; }
@@ -43,7 +47,16 @@ p { margin: 0 0 0.5em 0; }
 table { border-collapse: collapse; margin: 0.6em 0; width: 100%; font-size: 9.5pt; }
 td, th { border: 0.5pt solid #999; padding: 3pt 5pt; text-align: left; vertical-align: top; }
 section.slide { margin: 0 0 14pt 0; padding: 10pt; border: 0.75pt solid #cbd5e0; }
+div.slide-header { font-size: 8.5pt; color: #4a5568; border-bottom: 0.5pt solid #e2e8f0; margin-bottom: 6pt; padding-bottom: 3pt; }
+div.slide-footer { font-size: 8.5pt; color: #4a5568; border-top: 0.5pt solid #e2e8f0; margin-top: 8pt; padding-top: 3pt; }
+div.slide-chart { margin: 6pt 0; padding: 5pt 7pt; border: 0.5pt solid #b0bcc9; background-color: #f8fafc; font-size: 9.5pt; }
 div.page-break { break-before: page; }";
+
+/// Stylesheet for legacy `.xls` spreadsheet chapters.
+const LEGACY_XLS_STYLE: &str = "body { font-family: sans-serif; font-size: 9.5pt; margin: 0; }
+h2.sheet-title { font-size: 12pt; margin: 0 0 6pt 0; break-after: avoid; }
+table.sheet { border-collapse: collapse; table-layout: fixed; }
+table.sheet td { border: 0.5pt solid #999; padding: 2pt 4pt; text-align: left; vertical-align: top; overflow-wrap: break-word; word-break: break-word; }";
 
 // ===========================================================================
 // 1. Rich Text Format (`RTF`)
@@ -1979,14 +1992,24 @@ pub fn open_legacy_xls(
     let mut chapters = Vec::with_capacity(sheets.len());
     for (idx, sheet) in sheets.iter().enumerate() {
         let mut body = String::new();
-        body.push_str("<h2>");
+        body.push_str("<h2 class=\"sheet-title\">");
         push_text(&mut body, &sheet.name);
         body.push_str("</h2>");
-        if sheet.cells.is_empty() {
+
+        let page_css = if sheet.cells.is_empty() {
             body.push_str("<p></p>");
+            plan_sheet_layout(
+                &[],
+                &[],
+                &sheet.print_setup,
+                9.5,
+                &sheet.name,
+                &options.diagnostics,
+            )
+            .page_css()
         } else {
-            // Render populated rows (collapsing empty row gaps > 32 rows) and strictly cap total
-            // emitted cells and chapter HTML bytes so sparse sheets cannot allocate 51M cells.
+            // Render populated rows (collapsing empty row gaps > 32 rows) and paginate wide sheets
+            // across horizontal column bands so 100% of columns fit cleanly inside page bounds.
             let mut populated_rows: Vec<usize> = sheet.cells.keys().map(|(r, _)| *r).collect();
             populated_rows.dedup();
             let max_c = sheet
@@ -1996,6 +2019,10 @@ pub fn open_legacy_xls(
                 .max()
                 .unwrap_or(0)
                 .min(MAX_COLS - 1);
+
+            let visible_cols: Vec<usize> = (0..=max_c)
+                .filter(|c| options.office.include_hidden || !sheet.hidden_cols.contains(c))
+                .collect();
 
             let mut rendered_rows: Vec<usize> = Vec::new();
             let mut prev_r: Option<usize> = None;
@@ -2015,40 +2042,96 @@ pub fn open_legacy_xls(
                 prev_r = Some(r);
             }
 
+            let mut col_max_chars = vec![0_usize; visible_cols.len()];
+            for (&(_, c), val) in &sheet.cells {
+                if let Ok(vi) = visible_cols.binary_search(&c) {
+                    let max_line = val.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+                    col_max_chars[vi] = col_max_chars[vi].max(max_line);
+                }
+            }
+            let natural_widths: Vec<f32> = visible_cols
+                .iter()
+                .enumerate()
+                .map(|(vi, &raw_c)| {
+                    estimate_col_width_pt(
+                        sheet.col_widths_pt.get(&raw_c).copied(),
+                        col_max_chars[vi],
+                    )
+                })
+                .collect();
+
+            let plan = plan_sheet_layout(
+                &natural_widths,
+                &[],
+                &sheet.print_setup,
+                9.5,
+                &sheet.name,
+                &options.diagnostics,
+            );
+
             let mut emitted_cells = 0_usize;
             let mut truncated_emit = false;
-            body.push_str("<table>");
-            for r in rendered_rows {
+            for (band_idx, band) in plan.bands.iter().enumerate() {
                 if emitted_cells >= MAX_CELLS || body.len() >= MAX_CHAPTER_HTML_BYTES {
                     truncated_emit = true;
                     break;
                 }
-                body.push_str("<tr>");
-                for c in 0..=max_c {
+                if band_idx > 0 {
+                    let first_raw = visible_cols[band.first_own_vis];
+                    let last_raw = visible_cols[band.last_own_vis];
+                    let range_lbl = column_range_label(first_raw, last_raw);
+                    body.push_str("<div class=\"sheet-band-cont\"><h3 class=\"sheet-band-title\">");
+                    push_text(&mut body, &format!("{} ({range_lbl})", sheet.name));
+                    body.push_str("</h3>");
+                }
+                let _ = write!(
+                    body,
+                    "<table class=\"sheet\" style=\"width:{};\"><colgroup>",
+                    Pt(band.table_width_pt())
+                );
+                for &w in &band.widths_pt {
+                    let _ = write!(body, "<col style=\"width:{};\"/>", Pt(w));
+                }
+                body.push_str("</colgroup><tbody>");
+                for &r in &rendered_rows {
                     if emitted_cells >= MAX_CELLS || body.len() >= MAX_CHAPTER_HTML_BYTES {
                         truncated_emit = true;
                         break;
                     }
-                    emitted_cells += 1;
-                    body.push_str("<td>");
-                    if let Some(val) = sheet.cells.get(&(r, c)) {
-                        push_text(&mut body, val);
+                    body.push_str("<tr>");
+                    for &vi in &band.vis_indices {
+                        if emitted_cells >= MAX_CELLS || body.len() >= MAX_CHAPTER_HTML_BYTES {
+                            truncated_emit = true;
+                            break;
+                        }
+                        emitted_cells += 1;
+                        let c = visible_cols[vi];
+                        body.push_str("<td>");
+                        if let Some(val) = sheet.cells.get(&(r, c)) {
+                            push_text(&mut body, val);
+                        }
+                        body.push_str("</td>");
                     }
-                    body.push_str("</td>");
+                    body.push_str("</tr>");
                 }
-                body.push_str("</tr>");
+                body.push_str("</tbody></table>");
+                if band_idx > 0 {
+                    body.push_str("</div>");
+                }
             }
-            body.push_str("</table>");
             if truncated_emit {
                 options.diagnostics.warn(format!(
                     "xls sheet '{}': truncated emitted cells or HTML bytes at safety limit",
                     sheet.name
                 ));
             }
-        }
+            plan.page_css()
+        };
         let html = markup::document(&sheet.name, None, "", &body);
         let mut source = HtmlSource::xhtml(html, format!("xls/sheet_{idx}.xhtml"));
-        source.css.push(LEGACY_OFFICE_STYLE.to_owned());
+        source.css.push(LEGACY_XLS_STYLE.to_owned());
+        source.css.push(page_css);
+        source.page = PageSizing::Document;
         chapters.push(Chapter::new(source));
     }
 
@@ -2061,6 +2144,16 @@ pub fn open_legacy_xls(
 struct XlsSheet {
     name: String,
     cells: BTreeMap<(usize, usize), Arc<str>>,
+    col_widths_pt: HashMap<usize, f32>,
+    hidden_cols: HashSet<usize>,
+    print_setup: SheetPrintSetup,
+}
+
+struct BiffWorksheetData {
+    cells: BTreeMap<(usize, usize), Arc<str>>,
+    col_widths_pt: HashMap<usize, f32>,
+    hidden_cols: HashSet<usize>,
+    print_setup: SheetPrintSetup,
 }
 
 struct BoundSheetInfo {
@@ -2252,7 +2345,7 @@ fn parse_biff_workbook(
 
     let mut out = Vec::new();
     if bound_sheets.is_empty() {
-        let cells = parse_biff_worksheet(
+        let ws = parse_biff_worksheet(
             stream,
             0,
             &sst,
@@ -2264,7 +2357,10 @@ fn parse_biff_workbook(
         )?;
         out.push(XlsSheet {
             name: "Sheet1".to_owned(),
-            cells,
+            cells: ws.cells,
+            col_widths_pt: ws.col_widths_pt,
+            hidden_cols: ws.hidden_cols,
+            print_setup: ws.print_setup,
         });
         return Ok(out);
     }
@@ -2282,7 +2378,7 @@ fn parse_biff_workbook(
         } else {
             info.name
         };
-        let cells = parse_biff_worksheet(
+        let ws = parse_biff_worksheet(
             stream,
             info.offset,
             &sst,
@@ -2294,7 +2390,10 @@ fn parse_biff_workbook(
         )?;
         out.push(XlsSheet {
             name: sheet_name,
-            cells,
+            cells: ws.cells,
+            col_widths_pt: ws.col_widths_pt,
+            hidden_cols: ws.hidden_cols,
+            print_setup: ws.print_setup,
         });
     }
     Ok(out)
@@ -2313,10 +2412,15 @@ fn parse_biff_worksheet(
     limit: usize,
     total_bytes: &mut usize,
     diagnostics: &Diagnostics,
-) -> Result<BTreeMap<(usize, usize), Arc<str>>, ReflowError> {
+) -> Result<BiffWorksheetData, ReflowError> {
     const REC_BOF: u16 = 0x0809;
     const REC_EOF: u16 = 0x000A;
     const REC_FORMULA: u16 = 0x0006;
+    const REC_LEFTMARGIN: u16 = 0x0026;
+    const REC_RIGHTMARGIN: u16 = 0x0027;
+    const REC_COLINFO: u16 = 0x007D;
+    const REC_WSBOOL: u16 = 0x0081;
+    const REC_SETUP: u16 = 0x00A1;
     const REC_STRING: u16 = 0x0207;
     const REC_MULRK: u16 = 0x00BD;
     const REC_LABELSST: u16 = 0x00FD;
@@ -2328,6 +2432,11 @@ fn parse_biff_worksheet(
 
     let records = iter_biff_records(stream, start);
     let mut cells: BTreeMap<(usize, usize), Arc<str>> = BTreeMap::new();
+    let mut col_widths_pt: HashMap<usize, f32> = HashMap::new();
+    let mut hidden_cols: HashSet<usize> = HashSet::new();
+    let mut print_setup = SheetPrintSetup::default();
+    let mut left_margin_pt: Option<f32> = None;
+    let mut right_margin_pt: Option<f32> = None;
     let mut depth = 0_usize;
     let mut pending_formula_cell: Option<(usize, usize)> = None;
     let mut truncated_rows = 0_usize;
@@ -2343,18 +2452,107 @@ fn parse_biff_worksheet(
     };
 
     for rec in records {
-        if cells.len() >= MAX_CELLS {
-            truncated_cells = true;
-            break;
-        }
         match rec.id {
-            REC_BOF => depth += 1,
+            REC_BOF => {
+                depth += 1;
+                continue;
+            }
             REC_EOF => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     break;
                 }
+                continue;
             }
+            REC_WSBOOL if rec.payload.len() >= 2 => {
+                let grbit = u16_le(rec.payload, 0).unwrap_or(0);
+                if (grbit & 0x0100) != 0 {
+                    print_setup.fit_to_page = true;
+                }
+                continue;
+            }
+            REC_SETUP if rec.payload.len() >= 12 => {
+                let paper = u16_le(rec.payload, 0).unwrap_or(0);
+                let scale = u16_le(rec.payload, 2).unwrap_or(0);
+                let fit_w = u16_le(rec.payload, 6).unwrap_or(0);
+                let fit_h = u16_le(rec.payload, 8).unwrap_or(0);
+                let grbit = u16_le(rec.payload, 10).unwrap_or(0);
+                let no_pls = (grbit & 0x0004) != 0;
+                if !no_pls {
+                    if paper > 0 {
+                        print_setup.paper_pt = Some(paper_size_pt(u32::from(paper)));
+                    }
+                    print_setup.orientation = Some(if (grbit & 0x0002) != 0 {
+                        SheetOrientation::Portrait
+                    } else {
+                        SheetOrientation::Landscape
+                    });
+                    if (10..=400).contains(&scale) {
+                        print_setup.scale_pct = Some(u32::from(scale));
+                    }
+                }
+                print_setup.fit_to_width = Some(u32::from(fit_w));
+                print_setup.fit_to_height = Some(u32::from(fit_h));
+                continue;
+            }
+            REC_COLINFO if rec.payload.len() >= 10 => {
+                let col_first = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
+                let col_last = usize::from(u16_le(rec.payload, 2).unwrap_or(0)).min(MAX_COLS - 1);
+                let coldx = u16_le(rec.payload, 4).unwrap_or(0);
+                let grbit = u16_le(rec.payload, 8).unwrap_or(0);
+                let is_hidden = (grbit & 0x0001) != 0;
+                let width_pt =
+                    (coldx > 0).then(|| (f32::from(coldx) / 256.0 * 5.25).clamp(16.0, 360.0));
+                if col_first <= col_last {
+                    for c in col_first..=col_last {
+                        if is_hidden {
+                            hidden_cols.insert(c);
+                        } else if let Some(w) = width_pt {
+                            col_widths_pt.insert(c, w);
+                        }
+                    }
+                }
+                continue;
+            }
+            REC_LEFTMARGIN if rec.payload.len() >= 8 => {
+                let inches = f64::from_le_bytes([
+                    rec.payload[0],
+                    rec.payload[1],
+                    rec.payload[2],
+                    rec.payload[3],
+                    rec.payload[4],
+                    rec.payload[5],
+                    rec.payload[6],
+                    rec.payload[7],
+                ]);
+                if inches.is_finite() && inches >= 0.0 {
+                    left_margin_pt = Some((inches as f32 * 72.0).clamp(12.0, 72.0));
+                }
+                continue;
+            }
+            REC_RIGHTMARGIN if rec.payload.len() >= 8 => {
+                let inches = f64::from_le_bytes([
+                    rec.payload[0],
+                    rec.payload[1],
+                    rec.payload[2],
+                    rec.payload[3],
+                    rec.payload[4],
+                    rec.payload[5],
+                    rec.payload[6],
+                    rec.payload[7],
+                ]);
+                if inches.is_finite() && inches >= 0.0 {
+                    right_margin_pt = Some((inches as f32 * 72.0).clamp(12.0, 72.0));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if cells.len() >= MAX_CELLS {
+            truncated_cells = true;
+            continue;
+        }
+        match rec.id {
             REC_LABELSST if rec.payload.len() >= 10 => {
                 let row = usize::from(u16_le(rec.payload, 0).unwrap_or(0));
                 let col = usize::from(u16_le(rec.payload, 2).unwrap_or(0));
@@ -2518,6 +2716,11 @@ fn parse_biff_worksheet(
             _ => {}
         }
     }
+    if let (Some(l), Some(r)) = (left_margin_pt, right_margin_pt) {
+        print_setup.margin_pt = Some((l + r) * 0.5);
+    } else if let Some(m) = left_margin_pt.or(right_margin_pt) {
+        print_setup.margin_pt = Some(m);
+    }
     if truncated_rows > 0 {
         diagnostics.warn(format!(
             "xls sheet '{sheet_name}': truncated {truncated_rows} cell record(s) past row limit {MAX_ROWS}"
@@ -2533,7 +2736,12 @@ fn parse_biff_worksheet(
             "xls sheet '{sheet_name}': truncated cells exceeding limit {MAX_CELLS}"
         ));
     }
-    Ok(cells)
+    Ok(BiffWorksheetData {
+        cells,
+        col_widths_pt,
+        hidden_cols,
+        print_setup,
+    })
 }
 
 struct SstCursor<'a> {
@@ -2753,7 +2961,7 @@ pub fn open_legacy_ppt(
     }
     let current_user = archive.read("Current User", limit).ok();
 
-    let slides = extract_ppt_slides(&stream, current_user.as_deref(), limit)?;
+    let slides = extract_ppt_slides_full(&stream, current_user.as_deref(), Some(&archive), limit)?;
     if slides.is_empty() {
         return Err(ReflowError::Corrupt(
             "PowerPoint Document contains no readable slides",
@@ -2761,10 +2969,16 @@ pub fn open_legacy_ppt(
     }
 
     let mut chapters = Vec::with_capacity(slides.len());
-    for (idx, paragraphs) in slides.iter().enumerate() {
-        let heading = format!("Slide {}", idx + 1);
+    for (idx, slide) in slides.iter().enumerate() {
+        let slide_num = idx + 1;
+        let heading = format!("Slide {slide_num}");
         let mut body = format!("<section class=\"slide\"><h2>{heading}</h2>");
-        for para in paragraphs {
+        if let Some(hdr) = &slide.header {
+            body.push_str("<div class=\"slide-header\">");
+            push_text(&mut body, hdr);
+            body.push_str("</div>");
+        }
+        for para in &slide.paragraphs {
             if body.len() >= MAX_CHAPTER_HTML_BYTES {
                 break;
             }
@@ -2777,6 +2991,39 @@ pub fn open_legacy_ppt(
                 push_text(&mut body, trimmed);
                 body.push_str("</p>");
             }
+        }
+        for chart_lines in &slide.chart_blocks {
+            if body.len() >= MAX_CHAPTER_HTML_BYTES {
+                break;
+            }
+            if chart_lines.is_empty() {
+                continue;
+            }
+            body.push_str("<div class=\"slide-chart\">");
+            for line in chart_lines {
+                if body.len() >= MAX_CHAPTER_HTML_BYTES {
+                    break;
+                }
+                body.push_str("<p>");
+                push_text(&mut body, line);
+                body.push_str("</p>");
+            }
+            body.push_str("</div>");
+        }
+        let mut footer_parts: Vec<String> = Vec::new();
+        if let Some(dt) = &slide.date {
+            footer_parts.push(dt.clone());
+        }
+        if let Some(ftr) = &slide.footer {
+            footer_parts.push(ftr.clone());
+        }
+        if let Some(num) = slide.slide_number {
+            footer_parts.push(num.to_string());
+        }
+        if !footer_parts.is_empty() {
+            body.push_str("<div class=\"slide-footer\">");
+            push_text(&mut body, &footer_parts.join(" | "));
+            body.push_str("</div>");
         }
         body.push_str("</section>");
         let html = markup::document(&heading, None, "", &body);
@@ -2791,19 +3038,466 @@ pub fn open_legacy_ppt(
     Ok(Arc::new(book))
 }
 
-/// Extracts slides in active presentation order by following `Current User` -> `UserEditAtom`
-/// (`0x0FF5`) -> `PersistPtrIncrementalBlock` (`0x1772`) -> `Document` (`0x03E8`) ->
-/// `SlideListWithText` (`0x0FF0`, instance 0) + `SlidePersistAtom` (`0x03F3`) so title/body
-/// placeholder text attaches to its real slide and deleted/replaced slides from older saves are
-/// skipped. Falls back to direct `Slide` container scanning for minimal streams lacking edit chains.
+#[derive(Debug, Clone, Default)]
+struct PptHeadersFooters {
+    has_date: bool,
+    has_user_date: bool,
+    has_slide_number: bool,
+    has_header: bool,
+    has_footer: bool,
+    user_date: Option<String>,
+    header: Option<String>,
+    footer: Option<String>,
+}
+
+impl PptHeadersFooters {
+    fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            has_date: self.has_date,
+            has_user_date: self.has_user_date,
+            has_slide_number: self.has_slide_number,
+            has_header: self.has_header,
+            has_footer: self.has_footer,
+            user_date: self.user_date.clone().or_else(|| base.user_date.clone()),
+            header: self.header.clone().or_else(|| base.header.clone()),
+            footer: self.footer.clone().or_else(|| base.footer.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PptSlideContent {
+    paragraphs: Vec<String>,
+    chart_blocks: Vec<Vec<String>>,
+    header: Option<String>,
+    footer: Option<String>,
+    date: Option<String>,
+    slide_number: Option<usize>,
+}
+
+fn parse_ppt_headers_footers(container_body: &[u8]) -> PptHeadersFooters {
+    const RT_HEADERS_FOOTERS_ATOM: u16 = 0x0FDA;
+    const RT_CSTRING: u16 = 0x0FBA;
+
+    let mut out = PptHeadersFooters::default();
+    let mut at = 0_usize;
+    while at + 8 <= container_body.len() {
+        let ver_inst = u16_le(container_body, at).unwrap_or(0);
+        let rec_inst = ver_inst >> 4;
+        let rec_type = u16_le(container_body, at + 2).unwrap_or(0);
+        let rec_len = u32_le(container_body, at + 4).unwrap_or(0) as usize;
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > container_body.len() {
+            break;
+        }
+        let body = &container_body[at + 8..end];
+        match rec_type {
+            RT_HEADERS_FOOTERS_ATOM if body.len() >= 4 => {
+                let flags = u16_le(body, 2).unwrap_or(0);
+                out.has_date = (flags & 0x0001) != 0;
+                out.has_user_date = (flags & 0x0004) != 0;
+                out.has_slide_number = (flags & 0x0008) != 0;
+                out.has_header = (flags & 0x0010) != 0;
+                out.has_footer = (flags & 0x0020) != 0;
+            }
+            RT_CSTRING => {
+                let text = decode(body, Encoding::Utf16Le).trim().to_owned();
+                if !text.is_empty() {
+                    match rec_inst {
+                        0 => out.user_date = Some(text),
+                        1 => out.header = Some(text),
+                        2 => out.footer = Some(text),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        at = end;
+    }
+    out
+}
+
+fn find_ppt_slide_hf(slice: &[u8]) -> Option<PptHeadersFooters> {
+    const RT_HEADERS_FOOTERS: u16 = 0x0FD9;
+    let mut at = 0_usize;
+    while at + 8 <= slice.len() {
+        let ver_inst = u16_le(slice, at).unwrap_or(0);
+        let rec_ver = ver_inst & 0x000F;
+        let rec_inst = ver_inst >> 4;
+        let rec_type = u16_le(slice, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
+        if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+            break;
+        }
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slice.len() {
+            break;
+        }
+        // `recInstance == 0` (per-slide) or `3` (document slide defaults); `4` is notes.
+        if rec_ver == 0x0F && rec_type == RT_HEADERS_FOOTERS && (rec_inst == 0 || rec_inst == 3) {
+            return Some(parse_ppt_headers_footers(&slice[at + 8..end]));
+        }
+        at = end;
+    }
+    None
+}
+
+fn ppt_slide_shows_master_objects(slide_body: &[u8]) -> bool {
+    const RT_SLIDE_ATOM: u16 = 0x03EF;
+    let mut at = 0_usize;
+    while at + 8 <= slide_body.len() {
+        let rec_type = u16_le(slide_body, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slide_body, at + 4).unwrap_or(0) as usize;
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slide_body.len() {
+            break;
+        }
+        if rec_type == RT_SLIDE_ATOM && rec_len >= 22 {
+            let slide_flags = u16_le(slide_body, at + 8 + 20).unwrap_or(0xFFFF);
+            return (slide_flags & 0x0001) != 0;
+        }
+        at = end;
+    }
+    true
+}
+
+fn is_ppt_master_boilerplate(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("click to edit master")
+        || matches!(
+            lower.as_str(),
+            "master title"
+                | "second level"
+                | "third level"
+                | "fourth level"
+                | "fifth level"
+                | "*"
+                | "\u{2039}#\u{203a}"
+                | "<#>"
+                | "\u{2039}date/time\u{203a}"
+                | "\u{2039}footer\u{203a}"
+                | "\u{2039}header\u{203a}"
+        )
+}
+
+/// Collects author-placed (non-placeholder) text from a `MainMaster` (`0x03F8`) container.
+fn collect_ppt_master_non_placeholder_text(
+    slice: &[u8],
+    depth: usize,
+    limit: usize,
+    total_bytes: &mut usize,
+    out: &mut Vec<String>,
+) -> Result<(), ReflowError> {
+    const RT_OFFICE_ART_SP_CONTAINER: u16 = 0xF004;
+    const RT_OE_PLACEHOLDER_ATOM: u16 = 0x0BC3;
+
+    if depth >= MAX_DEPTH {
+        return Ok(());
+    }
+    let mut at = 0_usize;
+    while at + 8 <= slice.len() {
+        let ver_inst = u16_le(slice, at).unwrap_or(0);
+        let rec_ver = ver_inst & 0x000F;
+        let rec_type = u16_le(slice, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
+        if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+            break;
+        }
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slice.len() {
+            break;
+        }
+        let body = &slice[at + 8..end];
+        if rec_ver == 0x0F {
+            if rec_type == RT_OFFICE_ART_SP_CONTAINER {
+                if !ppt_shape_has_prompt_placeholder(body, 0, RT_OE_PLACEHOLDER_ATOM) {
+                    let mut shape_texts = Vec::new();
+                    collect_ppt_text_atoms(body, depth + 1, limit, total_bytes, &mut shape_texts)?;
+                    for t in shape_texts {
+                        if !is_ppt_master_boilerplate(&t) {
+                            out.push(t);
+                        }
+                    }
+                }
+            } else {
+                collect_ppt_master_non_placeholder_text(body, depth + 1, limit, total_bytes, out)?;
+            }
+        }
+        at = end;
+    }
+    Ok(())
+}
+
+fn ppt_shape_has_prompt_placeholder(slice: &[u8], depth: usize, ph_rec_type: u16) -> bool {
+    if depth >= MAX_DEPTH {
+        return false;
+    }
+    let mut at = 0_usize;
+    while at + 8 <= slice.len() {
+        let ver_inst = u16_le(slice, at).unwrap_or(0);
+        let rec_ver = ver_inst & 0x000F;
+        let rec_type = u16_le(slice, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
+        if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+            break;
+        }
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slice.len() {
+            break;
+        }
+        let body = &slice[at + 8..end];
+        if rec_type == ph_rec_type && body.len() >= 5 {
+            let ph_id = body[4];
+            if ph_id != 0 {
+                return true;
+            }
+        } else if rec_ver == 0x0F && ppt_shape_has_prompt_placeholder(body, depth + 1, ph_rec_type)
+        {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+/// Collects `ExOleObjAtom` (`0x0FC3`) mappings `exObjId -> persistIdRef` from `ExObjList` (`0x0409`).
+fn collect_ppt_ex_ole_map(slice: &[u8], depth: usize, out: &mut HashMap<u32, u32>) {
+    const RT_EX_OLE_OBJ_ATOM: u16 = 0x0FC3;
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let mut at = 0_usize;
+    while at + 8 <= slice.len() {
+        let ver_inst = u16_le(slice, at).unwrap_or(0);
+        let rec_ver = ver_inst & 0x000F;
+        let rec_type = u16_le(slice, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
+        if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+            break;
+        }
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slice.len() {
+            break;
+        }
+        let body = &slice[at + 8..end];
+        if rec_type == RT_EX_OLE_OBJ_ATOM && body.len() >= 20 {
+            let ex_obj_id = u32_le(body, 8).unwrap_or(0);
+            let persist_id = u32_le(body, 16).unwrap_or(0);
+            if ex_obj_id != 0 && persist_id != 0 {
+                out.insert(ex_obj_id, persist_id);
+            }
+        } else if rec_ver == 0x0F {
+            collect_ppt_ex_ole_map(body, depth + 1, out);
+        }
+        at = end;
+    }
+}
+
+/// Collects `ExObjRefAtom` (`0x0EEB`) object IDs referenced by shapes inside a `Slide` container.
+fn collect_ppt_ex_obj_refs(slice: &[u8], depth: usize, out: &mut Vec<u32>) {
+    const RT_EX_OBJ_REF_ATOM: u16 = 0x0EEB;
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let mut at = 0_usize;
+    while at + 8 <= slice.len() {
+        let ver_inst = u16_le(slice, at).unwrap_or(0);
+        let rec_ver = ver_inst & 0x000F;
+        let rec_type = u16_le(slice, at + 2).unwrap_or(0);
+        let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
+        if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
+            break;
+        }
+        let end = at.saturating_add(8).saturating_add(rec_len);
+        if end > slice.len() {
+            break;
+        }
+        let body = &slice[at + 8..end];
+        if rec_type == RT_EX_OBJ_REF_ATOM && body.len() >= 4 {
+            let id = u32_le(body, 0).unwrap_or(0);
+            if id != 0 && !out.contains(&id) {
+                out.push(id);
+            }
+        } else if rec_ver == 0x0F {
+            collect_ppt_ex_obj_refs(body, depth + 1, out);
+        }
+        at = end;
+    }
+}
+
+/// Decodes an `ExOleObjStg` (`0x1011`) record into embedded `BIFF8` chart/table strings.
+fn extract_ppt_ole_storage_chart_lines(
+    stream: &[u8],
+    stg_offset: usize,
+    limit: usize,
+) -> Vec<String> {
+    const RT_EX_OLE_OBJ_STG: u16 = 0x1011;
+    if stg_offset + 8 > stream.len() {
+        return Vec::new();
+    }
+    let ver_inst = u16_le(stream, stg_offset).unwrap_or(0);
+    let rec_inst = ver_inst >> 4;
+    let rec_type = u16_le(stream, stg_offset + 2).unwrap_or(0);
+    let rec_len = u32_le(stream, stg_offset + 4).unwrap_or(0) as usize;
+    if rec_type != RT_EX_OLE_OBJ_STG {
+        return Vec::new();
+    }
+    let Some(body) =
+        stream.get(stg_offset + 8..stg_offset.saturating_add(8).saturating_add(rec_len))
+    else {
+        return Vec::new();
+    };
+    let cap = limit.min(8 << 20);
+    let raw_ole: Vec<u8> = if rec_inst == 1 {
+        let Some(zlib_bytes) = body.get(4..) else {
+            return Vec::new();
+        };
+        let decoded = rupdf_codec::decode(
+            zlib_bytes,
+            &rupdf_codec::Filter::Flate(rupdf_codec::Predictor::default()),
+            cap,
+        );
+        if decoded.data.is_empty() {
+            return Vec::new();
+        }
+        decoded.data
+    } else {
+        body[..body.len().min(cap)].to_vec()
+    };
+
+    let Ok(inner_cfb) = CfbArchive::new(Arc::from(raw_ole)) else {
+        return Vec::new();
+    };
+    extract_cfb_embedded_chart_lines(&inner_cfb, cap)
+}
+
+/// Extracts chart titles (`SeriesText` `0x100D`) and worksheet cell text from an embedded
+/// `BIFF8` / `MSGraph` `Workbook` or `Book` stream inside a `CfbArchive`.
+fn extract_cfb_embedded_chart_lines(cfb: &CfbArchive, limit: usize) -> Vec<String> {
+    let wb_stream = cfb
+        .read("Workbook", limit)
+        .map(|s| (s, false))
+        .or_else(|_| cfb.read("Book", limit).map(|s| (s, true)));
+    let Ok((bytes, is_book)) = wb_stream else {
+        return Vec::new();
+    };
+    extract_biff_chart_strings(&bytes, is_book, limit)
+}
+
+fn extract_biff_chart_strings(stream: &[u8], is_book: bool, limit: usize) -> Vec<String> {
+    const REC_SERIESTEXT: u16 = 0x100D;
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for rec in iter_biff_records(stream, 0) {
+        if rec.id == REC_SERIESTEXT && rec.payload.len() >= 4 {
+            let cch = usize::from(rec.payload[2]);
+            let text = if !is_book {
+                let flags = rec.payload[3];
+                decode_biff8_chars(&rec.payload[4..], cch, (flags & 1) != 0)
+            } else {
+                decode_biff8_chars(&rec.payload[3..], cch, false)
+            };
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                lines.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    let diag = Diagnostics::new();
+    if let Ok(sheets) = parse_biff_workbook(stream, is_book, false, limit, &diag) {
+        for sheet in sheets {
+            let mut by_row: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+            for ((r, _c), val) in sheet.cells {
+                let t = val.trim();
+                if !t.is_empty() {
+                    by_row.entry(r).or_default().push(t.to_owned());
+                }
+            }
+            for (_r, vals) in by_row {
+                let row_line = vals.join(" | ");
+                if !row_line.is_empty() && seen.insert(row_line.clone()) {
+                    lines.push(row_line);
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn apply_ppt_hf_to_slide(slide: &mut PptSlideContent, hf: &PptHeadersFooters, slide_num: usize) {
+    if hf.has_header
+        && let Some(hdr) = &hf.header
+    {
+        slide.header = Some(hdr.clone());
+    }
+    if hf.has_date
+        && hf.has_user_date
+        && let Some(dt) = &hf.user_date
+    {
+        slide.date = Some(dt.clone());
+    }
+    if hf.has_footer
+        && let Some(ftr) = &hf.footer
+    {
+        slide.footer = Some(ftr.clone());
+    }
+    if hf.has_slide_number {
+        slide.slide_number = Some(slide_num);
+    }
+}
+
+#[cfg(test)]
 fn extract_ppt_slides(
     stream: &[u8],
     current_user: Option<&[u8]>,
     limit: usize,
 ) -> Result<Vec<Vec<String>>, ReflowError> {
+    let full = extract_ppt_slides_full(stream, current_user, None, limit)?;
+    Ok(full
+        .into_iter()
+        .map(|s| {
+            let mut out = s.paragraphs;
+            for block in s.chart_blocks {
+                out.extend(block);
+            }
+            if let Some(h) = s.header {
+                out.push(h);
+            }
+            if let Some(d) = s.date {
+                out.push(d);
+            }
+            if let Some(f) = s.footer {
+                out.push(f);
+            }
+            if let Some(n) = s.slide_number {
+                out.push(n.to_string());
+            }
+            out
+        })
+        .collect())
+}
+
+/// Extracts slides in active presentation order by following `Current User` -> `UserEditAtom`
+/// (`0x0FF5`) -> `PersistPtrIncrementalBlock` (`0x1772`) -> `Document` (`0x03E8`) ->
+/// `SlideListWithText` (`0x0FF0`, instance 0) + `SlidePersistAtom` (`0x03F3`), resolving
+/// `HeadersFootersContainer` (`0x0FD9`), non-placeholder `MainMaster` text, and embedded OLE
+/// chart workbooks (`ExOleObjStg` `0x1011` and `CFB` sub-storages).
+fn extract_ppt_slides_full(
+    stream: &[u8],
+    current_user: Option<&[u8]>,
+    archive: Option<&CfbArchive>,
+    limit: usize,
+) -> Result<Vec<PptSlideContent>, ReflowError> {
     const RT_DOCUMENT: u16 = 0x03E8;
     const RT_SLIDE: u16 = 0x03EE;
     const RT_SLIDE_PERSIST_ATOM: u16 = 0x03F3;
+    const RT_MAIN_MASTER: u16 = 0x03F8;
+    const RT_EX_OBJ_LIST: u16 = 0x0409;
     const RT_SLIDE_LIST_WITH_TEXT: u16 = 0x0FF0;
     const RT_USER_EDIT_ATOM: u16 = 0x0FF5;
     const RT_CURRENT_USER_ATOM: u16 = 0x0FF6;
@@ -2859,8 +3553,6 @@ fn extract_ppt_slides(
     }
 
     // 2. Walk `UserEditAtom` chain from newest to oldest to build the live persist directory.
-    // Per `[MS-PPT]` §2.3.3: `offsetLastEdit` at 8..12, `offsetPersistDirectory` at 12..16,
-    // `docPersistIdRef` at 16..20.
     let mut persist_dir: HashMap<u32, usize> = HashMap::new();
     let mut doc_persist_id: Option<u32> = None;
     let mut cur_edit = latest_edit_off;
@@ -2887,7 +3579,6 @@ fn extract_ppt_slides(
             doc_persist_id = Some(doc_id);
         }
 
-        // Parse `PersistPtrIncrementalBlock` / `PersistPtrFullBlock` at `offset_persist_dir`.
         if offset_persist_dir + 8 <= stream.len() {
             let p_type = u16_le(stream, offset_persist_dir + 2).unwrap_or(0);
             let p_len = u32_le(stream, offset_persist_dir + 4).unwrap_or(0) as usize;
@@ -2921,7 +3612,8 @@ fn extract_ppt_slides(
 
     let mut total_text_bytes = 0_usize;
 
-    // 3. Find the active `Document` (`0x03E8`) container and parse its `SlideListWithText` (`0x0FF0`).
+    // 3. Find the active `Document` (`0x03E8`) container and parse its `SlideListWithText` (`0x0FF0`),
+    //    `HeadersFootersContainer` (`0x0FD9`), `MainMaster`s, and `ExObjList` (`0x0409`).
     let doc_body: Option<&[u8]> = doc_persist_id
         .and_then(|id| persist_dir.get(&id).copied())
         .and_then(|off| {
@@ -2934,7 +3626,6 @@ fn extract_ppt_slides(
             }
         })
         .or_else(|| {
-            // Fallback: locate a top-level `Document` container directly when no UserEditAtom exists.
             let mut at = 0_usize;
             while at + 8 <= stream.len() {
                 let ver_inst = u16_le(stream, at).unwrap_or(0);
@@ -2955,8 +3646,14 @@ fn extract_ppt_slides(
             None
         });
 
+    let mut result: Vec<PptSlideContent> = Vec::new();
+    let mut attached_ole_persists: HashSet<u32> = HashSet::new();
+
     if let Some(doc_slice) = doc_body {
+        let doc_hf = find_ppt_slide_hf(doc_slice);
         let mut slwt_slides: Vec<(u32, Vec<String>)> = Vec::new();
+        let mut master_persist_ids: Vec<u32> = Vec::new();
+        let mut ex_ole_map: HashMap<u32, u32> = HashMap::new();
         let mut seen_persist_ids: HashSet<u32> = HashSet::new();
         let mut skip_duplicate_slide = false;
         let mut at = 0_usize;
@@ -2970,8 +3667,28 @@ fn extract_ppt_slides(
             if end > doc_slice.len() {
                 break;
             }
-            // `recInstance == 0` identifies the slide list (1 = master, 2 = notes).
-            if rec_ver == 0x0F && rec_type == RT_SLIDE_LIST_WITH_TEXT && rec_inst == 0 {
+            if rec_ver == 0x0F && rec_type == RT_EX_OBJ_LIST {
+                collect_ppt_ex_ole_map(&doc_slice[at + 8..end], 0, &mut ex_ole_map);
+            } else if rec_ver == 0x0F && rec_type == RT_SLIDE_LIST_WITH_TEXT && rec_inst == 1 {
+                // Master list (`recInstance == 1`).
+                let slwt = &doc_slice[at + 8..end];
+                let mut pos = 0_usize;
+                while pos + 8 <= slwt.len() {
+                    let s_type = u16_le(slwt, pos + 2).unwrap_or(0);
+                    let s_len = u32_le(slwt, pos + 4).unwrap_or(0) as usize;
+                    let s_end = pos.saturating_add(8).saturating_add(s_len);
+                    if s_end > slwt.len() {
+                        break;
+                    }
+                    if s_type == RT_SLIDE_PERSIST_ATOM && s_len >= 4 {
+                        let pid = u32_le(&slwt[pos + 8..s_end], 0).unwrap_or(0);
+                        if pid != 0 && !master_persist_ids.contains(&pid) {
+                            master_persist_ids.push(pid);
+                        }
+                    }
+                    pos = s_end;
+                }
+            } else if rec_ver == 0x0F && rec_type == RT_SLIDE_LIST_WITH_TEXT && rec_inst == 0 {
                 let slwt = &doc_slice[at + 8..end];
                 let mut pos = 0_usize;
                 while pos + 8 <= slwt.len() {
@@ -3030,11 +3747,44 @@ fn extract_ppt_slides(
             at = end;
         }
 
+        // Collect non-placeholder master text (company footers/banners placed on MainMaster).
+        let mut master_texts: Vec<String> = Vec::new();
+        let mut master_hf: Option<PptHeadersFooters> = None;
+        for pid in master_persist_ids {
+            if let Some(&m_off) = persist_dir.get(&pid)
+                && m_off + 8 <= stream.len()
+            {
+                let m_ver = u16_le(stream, m_off).unwrap_or(0) & 0x000F;
+                let m_type = u16_le(stream, m_off + 2).unwrap_or(0);
+                let m_len = u32_le(stream, m_off + 4).unwrap_or(0) as usize;
+                if m_ver == 0x0F
+                    && m_type == RT_MAIN_MASTER
+                    && let Some(m_body) =
+                        stream.get(m_off + 8..m_off.saturating_add(8).saturating_add(m_len))
+                {
+                    if master_hf.is_none() {
+                        master_hf = find_ppt_slide_hf(m_body);
+                    }
+                    let mut extra = Vec::new();
+                    let mut b = total_text_bytes;
+                    collect_ppt_master_non_placeholder_text(m_body, 0, limit, &mut b, &mut extra)?;
+                    for t in extra {
+                        if !master_texts.contains(&t) {
+                            master_texts.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        let default_hf = doc_hf.or(master_hf);
+
         if !slwt_slides.is_empty() {
-            let mut result: Vec<Vec<String>> = Vec::with_capacity(slwt_slides.len());
             let mut seen_slide_offsets: HashSet<usize> = HashSet::new();
-            for (persist_id, mut texts) in slwt_slides {
-                // Also pull any free-floating text boxes inside the corresponding live `Slide` container.
+            for (idx, (persist_id, mut texts)) in slwt_slides.into_iter().enumerate() {
+                let mut slide_hf: Option<PptHeadersFooters> = None;
+                let mut chart_blocks: Vec<Vec<String>> = Vec::new();
+                let mut show_master_objs = true;
+
                 if let Some(&slide_off) = persist_dir.get(&persist_id)
                     && seen_slide_offsets.insert(slide_off)
                     && slide_off + 8 <= stream.len()
@@ -3047,6 +3797,9 @@ fn extract_ppt_slides(
                         && let Some(s_body) = stream
                             .get(slide_off + 8..slide_off.saturating_add(8).saturating_add(s_len))
                     {
+                        show_master_objs = ppt_slide_shows_master_objects(s_body);
+                        slide_hf = find_ppt_slide_hf(s_body);
+
                         let mut extra = Vec::new();
                         let mut extra_bytes = total_text_bytes;
                         collect_ppt_text_atoms(s_body, 0, limit, &mut extra_bytes, &mut extra)?;
@@ -3062,30 +3815,122 @@ fn extract_ppt_slides(
                                 texts.push(t);
                             }
                         }
+
+                        // Resolve embedded OLE charts referenced from this slide via `ExObjRefAtom`.
+                        let mut obj_refs = Vec::new();
+                        collect_ppt_ex_obj_refs(s_body, 0, &mut obj_refs);
+                        for ex_id in obj_refs {
+                            if let Some(&ole_pid) = ex_ole_map.get(&ex_id)
+                                && let Some(&stg_off) = persist_dir.get(&ole_pid)
+                            {
+                                attached_ole_persists.insert(ole_pid);
+                                let lines =
+                                    extract_ppt_ole_storage_chart_lines(stream, stg_off, limit);
+                                if !lines.is_empty() {
+                                    chart_blocks.push(lines);
+                                }
+                            }
+                        }
                     }
                 }
-                result.push(texts);
+
+                if show_master_objs {
+                    for mt in &master_texts {
+                        if !texts.contains(mt) {
+                            texts.push(mt.clone());
+                        }
+                    }
+                }
+
+                let mut slide = PptSlideContent {
+                    paragraphs: texts,
+                    chart_blocks,
+                    ..PptSlideContent::default()
+                };
+                let effective_hf = match (&slide_hf, &default_hf) {
+                    (Some(s), Some(d)) => Some(s.merged_over(d)),
+                    (Some(s), None) => Some(s.clone()),
+                    (None, Some(d)) => Some(d.clone()),
+                    (None, None) => None,
+                };
+                if let Some(hf) = &effective_hf {
+                    apply_ppt_hf_to_slide(&mut slide, hf, idx + 1);
+                }
+                result.push(slide);
             }
-            return Ok(result);
         }
     }
 
     // 4. Fallback for minimal `.ppt` streams without `Document`/`SlideListWithText`.
-    let mut slides: Vec<Vec<String>> = Vec::new();
-    let mut loose_texts: Vec<String> = Vec::new();
-    walk_ppt_records(
-        stream,
-        0,
-        None,
-        limit,
-        &mut total_text_bytes,
-        &mut slides,
-        &mut loose_texts,
-    )?;
-    if slides.is_empty() && !loose_texts.is_empty() {
-        slides.push(loose_texts);
+    if result.is_empty() {
+        let default_hf = find_ppt_slide_hf(stream);
+        let mut slides: Vec<(Vec<String>, Option<PptHeadersFooters>)> = Vec::new();
+        let mut loose_texts: Vec<String> = Vec::new();
+        walk_ppt_records(
+            stream,
+            0,
+            None,
+            limit,
+            &mut total_text_bytes,
+            &mut slides,
+            &mut loose_texts,
+        )?;
+        if slides.is_empty() && !loose_texts.is_empty() {
+            slides.push((loose_texts, None));
+        }
+        for (idx, (paragraphs, slide_hf)) in slides.into_iter().enumerate() {
+            let mut slide = PptSlideContent {
+                paragraphs,
+                ..PptSlideContent::default()
+            };
+            let effective_hf = match (&slide_hf, &default_hf) {
+                (Some(s), Some(d)) => Some(s.merged_over(d)),
+                (Some(s), None) => Some(s.clone()),
+                (None, Some(d)) => Some(d.clone()),
+                (None, None) => None,
+            };
+            if let Some(hf) = &effective_hf {
+                apply_ppt_hf_to_slide(&mut slide, hf, idx + 1);
+            }
+            result.push(slide);
+        }
     }
-    Ok(slides)
+
+    // 5. Attach any embedded `Workbook`/`Book` sub-storages stored directly inside the `.ppt` CFB
+    //    (e.g. `MBDxxxxxxxx/Workbook` or `ObjectPool/.../Workbook`) or unlinked `ExOleObjStg`.
+    if let Some(last_slide) = result.last_mut() {
+        for (&pid, &off) in &persist_dir {
+            if !attached_ole_persists.contains(&pid) {
+                let lines = extract_ppt_ole_storage_chart_lines(stream, off, limit);
+                if !lines.is_empty() {
+                    last_slide.chart_blocks.push(lines);
+                }
+            }
+        }
+        if let Some(cfb) = archive {
+            let cap = limit.min(8 << 20);
+            let mut sub_streams: Vec<String> = cfb
+                .names()
+                .into_iter()
+                .filter(|n| {
+                    let lower = n.to_ascii_lowercase();
+                    lower.ends_with("/workbook") || lower.ends_with("/book")
+                })
+                .collect();
+            sub_streams.sort();
+            for name in sub_streams {
+                if let Ok(bytes) = cfb.read(&name, cap) {
+                    let is_book = name.to_ascii_lowercase().ends_with("/book");
+                    let lines = extract_biff_chart_strings(&bytes, is_book, cap);
+                    if !lines.is_empty() {
+                        last_slide.chart_blocks.push(lines);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 fn collect_ppt_text_atoms(
@@ -3144,12 +3989,13 @@ fn walk_ppt_records(
     active_slide: Option<usize>,
     limit: usize,
     total_bytes: &mut usize,
-    slides: &mut Vec<Vec<String>>,
+    slides: &mut Vec<(Vec<String>, Option<PptHeadersFooters>)>,
     loose: &mut Vec<String>,
 ) -> Result<(), ReflowError> {
     const RT_SLIDE: u16 = 0x03EE;
     const RT_NOTES: u16 = 0x03F0;
     const RT_MAIN_MASTER: u16 = 0x03F8;
+    const RT_HEADERS_FOOTERS: u16 = 0x0FD9;
     const RT_TEXT_CHARS_ATOM: u16 = 0x0FA0;
     const RT_TEXT_BYTES_ATOM: u16 = 0x0FA8;
 
@@ -3160,6 +4006,7 @@ fn walk_ppt_records(
     while at + 8 <= slice.len() {
         let ver_inst = u16_le(slice, at).unwrap_or(0);
         let rec_ver = ver_inst & 0x000F;
+        let rec_inst = ver_inst >> 4;
         let rec_type = u16_le(slice, at + 2).unwrap_or(0);
         let rec_len = u32_le(slice, at + 4).unwrap_or(0) as usize;
         if ver_inst == 0 && rec_type == 0 && rec_len == 0 {
@@ -3177,7 +4024,7 @@ fn walk_ppt_records(
                 RT_SLIDE => {
                     if slides.len() < MAX_SLIDES {
                         let idx = slides.len();
-                        slides.push(Vec::new());
+                        slides.push((Vec::new(), None));
                         walk_ppt_records(
                             body,
                             depth + 1,
@@ -3187,6 +4034,13 @@ fn walk_ppt_records(
                             slides,
                             loose,
                         )?;
+                    }
+                }
+                RT_HEADERS_FOOTERS if rec_inst == 0 || rec_inst == 3 => {
+                    if let Some(idx) = active_slide
+                        && let Some((_, hf_slot)) = slides.get_mut(idx)
+                    {
+                        *hf_slot = Some(parse_ppt_headers_footers(body));
                     }
                 }
                 RT_MAIN_MASTER | RT_NOTES => {
@@ -3218,7 +4072,7 @@ fn walk_ppt_records(
                     return Err(ReflowError::LimitExceeded("PowerPoint slide text"));
                 }
                 if let Some(idx) = active_slide {
-                    if let Some(slot) = slides.get_mut(idx) {
+                    if let Some((slot, _)) = slides.get_mut(idx) {
                         slot.push(t);
                     }
                 } else {
@@ -4092,5 +4946,278 @@ mod tests {
             parse_biff_workbook(&wb, false, false, 2048, &Diagnostics::new()),
             Err(ReflowError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn xls_wide_15_column_sheet_paginates_all_columns_without_clipping() {
+        use rupdf_display::Event;
+        use rupdf_font::FontLibrary;
+
+        fn rec(id: u16, payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + payload.len());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        }
+
+        let bof_global = rec(
+            0x0809,
+            &[0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        let eof_rec = rec(0x000A, &[]);
+        let bs_len = 4 + 4 + 1 + 1 + 1 + 1 + 6; // "Wide15"
+        let sheet_offset = (bof_global.len() + bs_len + eof_rec.len()) as u32;
+        let mut bs = Vec::new();
+        bs.extend_from_slice(&sheet_offset.to_le_bytes());
+        bs.push(0);
+        bs.push(0);
+        bs.push(6);
+        bs.push(0);
+        bs.extend_from_slice(b"Wide15");
+
+        let mut wb = Vec::new();
+        wb.extend(bof_global);
+        wb.extend(rec(0x0085, &bs));
+        wb.extend(&eof_rec);
+
+        // Worksheet BOF + COLINFO (cols 0..=14 width = 22 chars = 22*256 = 5632 -> 115.5pt each).
+        wb.extend(rec(
+            0x0809,
+            &[0x00, 0x06, 0x10, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        let mut colinfo = Vec::new();
+        colinfo.extend_from_slice(&0_u16.to_le_bytes());
+        colinfo.extend_from_slice(&14_u16.to_le_bytes());
+        colinfo.extend_from_slice(&(22_u16 * 256).to_le_bytes());
+        colinfo.extend_from_slice(&0_u16.to_le_bytes());
+        colinfo.extend_from_slice(&0_u16.to_le_bytes());
+        colinfo.extend_from_slice(&0_u16.to_le_bytes());
+        wb.extend(rec(0x007D, &colinfo));
+
+        for c in 0..15_u16 {
+            let hdr = format!("ColHdr{:02}", c + 1);
+            let mut l1 = Vec::new();
+            l1.extend_from_slice(&0_u16.to_le_bytes());
+            l1.extend_from_slice(&c.to_le_bytes());
+            l1.extend_from_slice(&0_u16.to_le_bytes());
+            l1.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            l1.push(0);
+            l1.extend_from_slice(hdr.as_bytes());
+            wb.extend(rec(0x0204, &l1));
+
+            let val = format!("ValCell{:02}", c + 1);
+            let mut l2 = Vec::new();
+            l2.extend_from_slice(&1_u16.to_le_bytes());
+            l2.extend_from_slice(&c.to_le_bytes());
+            l2.extend_from_slice(&0_u16.to_le_bytes());
+            l2.extend_from_slice(&(val.len() as u16).to_le_bytes());
+            l2.push(0);
+            l2.extend_from_slice(val.as_bytes());
+            wb.extend(rec(0x0204, &l2));
+        }
+        wb.extend(&eof_rec);
+
+        let cfb = build_synthetic_cfb(&[("Workbook", &wb)]);
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            ..OpenOptions::default()
+        };
+        let doc = open_legacy_xls(Arc::from(cfb), &opts).expect("opens wide XLS");
+        let page_count = doc.page_count(&CancelToken::new()).expect("pages");
+        assert!(
+            page_count >= 2,
+            "15 wide XLS columns must paginate across >= 2 landscape bands, got {page_count}"
+        );
+
+        let mut all_text = String::new();
+        for p in 0..page_count {
+            let (pw, ph) = doc.page_size(p).expect("page size");
+            assert!(pw > ph, "wide XLS page {p} should be landscape: {pw}x{ph}");
+            let list = doc
+                .display_list(p, &PageOptions::default())
+                .expect("renders page");
+            for event in list.events() {
+                if let Event::FillText {
+                    text: run,
+                    transform,
+                    ..
+                } = event
+                {
+                    for span in &run.spans {
+                        let tx = span.matrix.concat(*transform).e;
+                        assert!(
+                            tx <= pw + 2.0,
+                            "text '{}' at x={tx} clipped past page width {pw}",
+                            span.text()
+                        );
+                        all_text.push_str(span.text());
+                    }
+                    all_text.push(' ');
+                }
+            }
+        }
+        for c in 1..=15 {
+            let hdr = format!("ColHdr{c:02}");
+            let val = format!("ValCell{c:02}");
+            assert!(all_text.contains(&hdr), "missing {hdr} in: {all_text}");
+            assert!(all_text.contains(&val), "missing {val} in: {all_text}");
+        }
+    }
+
+    #[test]
+    fn ppt_renders_headers_footers_dates_slide_numbers_and_embedded_ole_charts() {
+        use rupdf_display::Event;
+        use rupdf_font::FontLibrary;
+
+        fn ppt_rec(ver_inst: u16, rec_type: u16, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&ver_inst.to_le_bytes());
+            out.extend_from_slice(&rec_type.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+        fn biff_rec(id: u16, payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::with_capacity(4 + payload.len());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        }
+        fn utf16_bytes(s: &str) -> Vec<u8> {
+            s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        }
+
+        // Build an embedded BIFF8 chart CFB workbook containing `SeriesText` (`0x100D`) + cells.
+        let mut chart_wb = Vec::new();
+        chart_wb.extend(biff_rec(
+            0x0809,
+            &[0x00, 0x06, 0x05, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ));
+        let mut st_title = vec![0_u8, 0, 14, 0];
+        st_title.extend_from_slice(b"Embedded Chart");
+        chart_wb.extend(biff_rec(0x100D, &st_title));
+        let mut lbl = Vec::new();
+        lbl.extend_from_slice(&0_u16.to_le_bytes());
+        lbl.extend_from_slice(&0_u16.to_le_bytes());
+        lbl.extend_from_slice(&0_u16.to_le_bytes());
+        lbl.extend_from_slice(&7_u16.to_le_bytes());
+        lbl.push(0);
+        lbl.extend_from_slice(b"Q1Sales");
+        chart_wb.extend(biff_rec(0x0204, &lbl));
+        chart_wb.extend(biff_rec(0x000A, &[]));
+        let chart_cfb = build_synthetic_cfb(&[("Workbook", &chart_wb)]);
+        let chart_zlib = rupdf_codec::encode_flate(&chart_cfb, 6);
+        let mut ole_stg_body = (chart_cfb.len() as u32).to_le_bytes().to_vec();
+        ole_stg_body.extend_from_slice(&chart_zlib);
+        // `ExOleObjStg` (`0x1011`), `recInstance = 1` (compressed -> ver_inst = 0x0010).
+        let ole_stg_rec = ppt_rec(0x0010, 0x1011, &ole_stg_body);
+
+        // MainMaster (persistId = 4) with a non-placeholder author banner shape.
+        let master_off = ole_stg_rec.len() as u32;
+        let master_shape = ppt_rec(0x000F, 0xF004, &ppt_rec(0, 0x0FA8, b"Master Banner"));
+        let master_rec = ppt_rec(0x000F, 0x03F8, &master_shape);
+
+        // Slide 1 (persistId = 2) with `SlideAtom` (`fMasterObjects = 1`) and `ExObjRefAtom` (`exObjId = 1`).
+        let slide1_off = master_off + master_rec.len() as u32;
+        let mut slide_atom_body = vec![0_u8; 24];
+        slide_atom_body[20..22].copy_from_slice(&0x0007_u16.to_le_bytes()); // fMasterObjects|Scheme|Bg
+        let mut slide1_body = ppt_rec(0, 0x03EF, &slide_atom_body);
+        slide1_body.extend(ppt_rec(0, 0x0FA8, b"Revenue Slide"));
+        slide1_body.extend(ppt_rec(0, 0x0EEB, &1_u32.to_le_bytes()));
+        let slide1_rec = ppt_rec(0x000F, 0x03EE, &slide1_body);
+
+        // Document (persistId = 1) with `HeadersFootersContainer` (`0x0FD9`, instance 3 -> 0x003F),
+        // `ExObjList` (`0x0409`) mapping `exObjId=1 -> persistIdRef=3`, Master `SlideListWithText`
+        // (`recInstance = 1` -> `0x001F`), and Slide `SlideListWithText` (`recInstance = 0`).
+        let doc_off = slide1_off + slide1_rec.len() as u32;
+        let mut hf_atom = Vec::new();
+        hf_atom.extend_from_slice(&0_u16.to_le_bytes());
+        // fHasDate | fHasUserDate | fHasSlideNumber | fHasHeader | fHasFooter = 0x003D
+        hf_atom.extend_from_slice(&0x003D_u16.to_le_bytes());
+        let mut hf_body = ppt_rec(0, 0x0FDA, &hf_atom);
+        hf_body.extend(ppt_rec(0x0000, 0x0FBA, &utf16_bytes("2026-12-31"))); // inst 0: userDate
+        hf_body.extend(ppt_rec(0x0010, 0x0FBA, &utf16_bytes("Board Header"))); // inst 1: header
+        hf_body.extend(ppt_rec(0x0020, 0x0FBA, &utf16_bytes("Corp Footer"))); // inst 2: footer
+        let hf_rec = ppt_rec(0x003F, 0x0FD9, &hf_body);
+
+        let mut ole_atom = vec![0_u8; 24];
+        ole_atom[8..12].copy_from_slice(&1_u32.to_le_bytes()); // exObjId = 1
+        ole_atom[16..20].copy_from_slice(&3_u32.to_le_bytes()); // persistIdRef = 3 -> ole_stg_rec
+        let ex_obj_list = ppt_rec(0x000F, 0x0409, &ppt_rec(0, 0x0FC3, &ole_atom));
+
+        let mut master_spa = vec![0_u8; 20];
+        master_spa[0..4].copy_from_slice(&4_u32.to_le_bytes()); // persistIdRef = 4 -> master_rec
+        let master_slwt = ppt_rec(0x001F, 0x0FF0, &ppt_rec(0, 0x03F3, &master_spa));
+
+        let mut spa_body = vec![0_u8; 20];
+        spa_body[0..4].copy_from_slice(&2_u32.to_le_bytes()); // persistIdRef = 2 -> slide1_rec
+        let slwt = ppt_rec(0x000F, 0x0FF0, &ppt_rec(0, 0x03F3, &spa_body));
+
+        let mut doc_body = hf_rec;
+        doc_body.extend(ex_obj_list);
+        doc_body.extend(master_slwt);
+        doc_body.extend(slwt);
+        let doc_rec = ppt_rec(0x000F, 0x03E8, &doc_body);
+
+        // PersistPtrIncrementalBlock: id 1 -> doc_off, id 2 -> slide1_off, id 3 -> 0 (ole), id 4 -> master_off.
+        let persist_off = doc_off + doc_rec.len() as u32;
+        let mut persist_body = Vec::new();
+        persist_body.extend_from_slice(&(1_u32 | (4 << 20)).to_le_bytes());
+        persist_body.extend_from_slice(&doc_off.to_le_bytes());
+        persist_body.extend_from_slice(&slide1_off.to_le_bytes());
+        persist_body.extend_from_slice(&0_u32.to_le_bytes());
+        persist_body.extend_from_slice(&master_off.to_le_bytes());
+        let persist_rec = ppt_rec(0, 0x1772, &persist_body);
+
+        let mut ue_body = vec![0_u8; 24];
+        ue_body[12..16].copy_from_slice(&persist_off.to_le_bytes());
+        ue_body[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        let ue_rec = ppt_rec(0, 0x0FF5, &ue_body);
+
+        let mut ppt_stream = ole_stg_rec;
+        ppt_stream.extend(master_rec);
+        ppt_stream.extend(slide1_rec);
+        ppt_stream.extend(doc_rec);
+        ppt_stream.extend(persist_rec);
+        ppt_stream.extend(ue_rec);
+
+        let cfb = build_synthetic_cfb(&[("PowerPoint Document", &ppt_stream)]);
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            ..OpenOptions::default()
+        };
+        let doc = open_legacy_ppt(Arc::from(cfb), &opts).expect("opens PPT with HF + OLE chart");
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("slide 0 renders");
+        let mut text = String::new();
+        for event in list.events() {
+            if let Event::FillText { text: run, .. } = event {
+                for span in &run.spans {
+                    text.push_str(span.text());
+                }
+                text.push(' ');
+            }
+        }
+        assert!(text.contains("Revenue Slide"), "slide text: {text}");
+        assert!(
+            text.contains("Master Banner"),
+            "master text missing: {text}"
+        );
+        assert!(text.contains("Board Header"), "header missing: {text}");
+        assert!(
+            text.contains("2026-12-31") && text.contains("Corp Footer | 1"),
+            "date/footer/slide number missing: {text}"
+        );
+        assert!(
+            text.contains("Embedded Chart"),
+            "SeriesText missing: {text}"
+        );
+        assert!(
+            text.contains("Q1Sales"),
+            "embedded BIFF cell missing: {text}"
+        );
     }
 }

@@ -1243,7 +1243,19 @@ impl Device for TextDevice {
                     self.scope = outer;
                 }
             }
-            Event::BeginStructure { role, name, index } => self.tags.begin(*role, name, *index),
+            Event::BeginStructure {
+                role,
+                name,
+                index,
+                attrs,
+            } => {
+                let effective_role = if attrs.as_deref().is_some_and(|a| a.is_artifact) {
+                    Some(StructureRole::Artifact)
+                } else {
+                    *role
+                };
+                self.tags.begin(effective_role, name, *index);
+            }
             Event::EndStructure => self.tags.end(),
             Event::BeginMetatext { kind, text } => self.begin_metatext(*kind, text),
             Event::EndMetatext => {

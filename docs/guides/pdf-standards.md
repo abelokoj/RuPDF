@@ -8,17 +8,20 @@ RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32
 
 RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and accessible **PDF/UA** (ISO 14289) profiles, plus **WTPDF** and custom declarative JSON compliance policies.
 
-!!! note "Built-In Validator Scope"
-    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Checks cover glyph widths (`6.2.11.5`), XMP schemas (`6.6.2.3.1`), overprint and ICC profiles (`6.2.4.2`), and `/AP` appearances (`6.3.3`–`6.5.1`). They also cover `.notdef`, `/CIDSet`, xref and size limits (`6.1.4`, `6.1.7.2`, `6.1.13`), and PDF/UA (`7.2`, `7.18.1`). The `rupdf pdfa` command repairs glyph widths, generates canonical PDF/A-2b XMP packets, sanitizes overprint and appearances, and self-checks its output honestly. For legally binding archival certification, run external **[`veraPDF`](https://verapdf.org/)** alongside RuPDF.
+!!! note "Built-In Validator Scope & Beta Writing Status"
+    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Checks cover glyph widths (`6.2.11.5`, `7.21.5`), XMP schemas (`6.6.2.3.1`), overprint and ICC profiles (`6.2.4.2`), and `/AP` appearances (`6.3.3`–`6.5.1`). They also cover `.notdef`, `/CIDSet`, xref and size limits (`6.1.4`, `6.1.7.2`, `6.1.13`), table span grids, and PDF/UA-1/UA-2 rules. PDF/A and PDF/UA **writing** remain in active beta (`v0.1.0-beta.5` wires full `StructureAttributes`, unkerned widths, and external `veraPDF 1.30.4` CI checks). Always verify critical archival or accessible files with external **[`veraPDF`](https://verapdf.org/)** (and a real screen reader or PAC for PDF/UA).
 
 ### Supported Profiles
 
-| Standard | Validation Levels | Conversion (`rupdf pdfa`) / Writer (`PdfWriter`) |
+| Standard | Validation Levels | Beta Conversion (`rupdf pdfa`) / Writer (`PdfWriter`) |
 |---|---|---|
-| **PDF/A** | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f` (`--pdfa`), plus `3a`, `3u` (`--level`) | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `3u`, `3a`, `4`, `4e`, `4f` |
-| **PDF/UA** | `1`, `2` (`--pdfua`) | `PdfWriter` with `PdfUaLevel::Ua1` / `Ua2`, plus `rupdf tag --auto` auto-tagging |
+| **PDF/A** | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f` (`--pdfa`), plus `3a`, `3u` (`--level`) | Beta conversion and `PdfWriter` (`1b`–`4f`). Verify critical archives with external `veraPDF`. |
+| **PDF/UA** | `1`, `2` (`--pdfua`) | Beta `PdfWriter` (`PdfUaLevel::Ua1` / `Ua2`), plus `rupdf tag --auto` assistive tagging *(requires human review and `veraPDF` / screen-reader checks)*. |
 | **WTPDF** | `wtpdf`, `wtpdf-reuse` (`--level`) | Structural tag tree & metadata remediation |
 | **Custom Policy** | `--policy <rules.json>` (`check_policy`) | Declarative organizational checks |
+
+!!! warning "Human Review Required After `rupdf tag --auto`"
+    Automated tagging cannot invent meaningful descriptions for photographs, charts, or diagrams. Starting in `v0.1.0-beta.5`, `rupdf tag --auto` never invents `"Figure"` alt text and marks decorative lines and borders as `/Artifact`. It tags detected tables and links, keeps monotonic heading levels, and flags missing picture descriptions for human review (`rupdf tag --set-alt` or `--report` / `--answers`). Verify finished accessible PDFs with `veraPDF`, PAC, and a screen reader such as NVDA.
 
 ### CLI Usage
 
@@ -138,7 +141,7 @@ Drawing a black rectangle over sensitive text in a PDF does **not** remove the u
 - Scrubs intersecting pixels inside raster images, blackening redacted regions in the decoded image data rather than merely overlaying vector shapes. It also removes intersecting vector paths and annotations, and warns when a redacted image XObject is shared across pages.
 - Normalizes straight/curly apostrophes &amp; quotes (`'`/`’`/`‘`, `"`/`“`/`”`), dash variants (`-`/`–`/`—`/`‐`), wide letter spacing, and soft hyphens (`U+00AD`) during pattern search. Also scrubs signature `/Reason`, article `/Title`, `/URI /Base`, `/Collection` schema/item fields, OCG layer names, page labels, and metadata substrings.
 - Inspects and warns loudly about embedded attachments across `/Names/EmbeddedFiles`, `/FileAttachment` annotations, and document or page `/AF` associated files (`uninspected_attachments` in stderr and JSON, naming `rupdf attach --remove <name>`). Pass **`--scrub-attachments`** to remove **every** embedded attachment (text, Word/Office, zip, gzip, PDF, and image files). The CLI returns exit code **`3`** if `0` matches occur (without `--allow-empty`) or if uninspected attachments remain.
-- Runs a **mandatory post-save re-open verification scan** (`verify_redacted_bytes`) across every PDF string, every non-standard PDF Name, decoded indirect streams (`UTF-8`, `UTF-16BE/LE`, `Latin-1`), and raw image streams. If any redacted term survives, the CLI deletes the output file and fails with exit code `3`.
+- Runs a **mandatory post-save re-open verification scan** (`verify_redacted_bytes`) across every PDF string, every non-standard PDF Name, decoded indirect streams (`UTF-8`, `UTF-16BE/LE`, `Latin-1`), and raw image streams. If any redacted term survives, the CLI deletes the output file and fails with **exit code `1`** (refused). Exit code **`3`** is returned when zero matches occur (without `--allow-empty`) or when uninspected attachments remain without `--scrub-attachments`.
 - Supports dry-run previews (`--preview`), literal text (`--text`), regular expressions (`--regex`), built-in **PII detectors** (`--pii email,card,ssn,phone,iban,ipv4,all`), explicit page coordinates (`--rect`), optional overlay text (`--overlay`), and metadata stripping (`strip_metadata`).
 
 ```bash

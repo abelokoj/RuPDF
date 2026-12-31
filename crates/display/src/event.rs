@@ -6,7 +6,8 @@ use rupdf_color::{ColorParams, ColorSpace, DefaultColorSpaces};
 use rupdf_core::{Matrix, Path, Rect};
 
 use crate::{
-    BlendMode, ColorFunction, FillRule, Image, Paint, Shading, StrokeStyle, StructureRole, Text,
+    BlendMode, ColorFunction, FillRule, Image, Paint, Shading, StrokeStyle, StructureAttributes,
+    StructureRole, Text,
 };
 
 /// One step in drawing a page.
@@ -170,6 +171,8 @@ pub enum Event {
         name: Arc<str>,
         /// Position of the element among its siblings.
         index: u32,
+        /// Optional semantic, table, list, formula, or artifact attributes.
+        attrs: Option<Box<StructureAttributes>>,
     },
     /// Ends the most recent structure element.
     EndStructure,

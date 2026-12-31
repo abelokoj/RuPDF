@@ -4,7 +4,7 @@
 //! straight to disk while glyph usage accumulates; [`FontStore::finish`] subsets and writes every
 //! embedded font once at the end of the document.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use rupdf_codec::crypto::sha256;
@@ -171,13 +171,52 @@ impl Type3Bucket {
     }
 }
 
-/// Manages all fonts (CID-keyed Type 0, Type 3 glyph programs, outline-synthesized Type 3,
-/// invisible OCR Type 3, and Standard 14) across a PDF document.
+/// One glyph recorded in an embedded Type 1 font bucket (up to 255 codes per bucket).
+#[derive(Clone)]
+struct Type1GlyphData {
+    glyph_name: String,
+    width_1000: f32,
+    text: Option<String>,
+}
+
+struct EmbeddedType1Bucket {
+    font: Font,
+    font_ref: ObjRef,
+    glyphs: Vec<(u8, Type1GlyphData)>,
+    key_to_code: HashMap<u32, u8>,
+    unmapped_glyphs: BTreeSet<u32>,
+}
+
+impl EmbeddedType1Bucket {
+    fn new(font: Font, font_ref: ObjRef) -> Self {
+        Self {
+            font,
+            font_ref,
+            glyphs: Vec::new(),
+            key_to_code: HashMap::new(),
+            unmapped_glyphs: BTreeSet::new(),
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.glyphs.len() >= 255
+    }
+}
+
+/// Manages all fonts (CID-keyed Type 0, embedded Type 1, Type 3 glyph programs,
+/// outline-synthesized Type 3, invisible OCR Type 3, and Standard 14) across a PDF document.
 pub(super) struct FontStore {
     subset_fonts: bool,
     /// CID-keyed fonts in deterministic first-seen order.
     cid_fonts: Vec<CidFontEntry>,
     cid_index: HashMap<(u64, WritingMode), usize>,
+    /// Font IDs already confirmed to lack embeddable raw bytes (avoids repeated checks per glyph).
+    no_bytes_fonts: HashSet<u64>,
+    /// Embedded Type 1 font buckets (V-15: preserve original Type 1 programs instead of Type 3).
+    type1_buckets: Vec<EmbeddedType1Bucket>,
+    /// Maps `font.id()` -> bucket indices in `type1_buckets` in first-seen order.
+    type1_groups: HashMap<u64, Vec<usize>>,
+    type1_group_order: Vec<u64>,
     /// Type 3 buckets in deterministic first-seen order.
     type3_buckets: Vec<Type3Bucket>,
     /// Maps `(program_key, bucket_seq)` -> index in `type3_buckets`.
@@ -196,6 +235,10 @@ impl FontStore {
             subset_fonts,
             cid_fonts: Vec::new(),
             cid_index: HashMap::new(),
+            no_bytes_fonts: HashSet::new(),
+            type1_buckets: Vec::new(),
+            type1_groups: HashMap::new(),
+            type1_group_order: Vec::new(),
             type3_buckets: Vec::new(),
             type3_groups: HashMap::new(),
             standard_fonts: HashMap::new(),
@@ -230,21 +273,27 @@ impl FontStore {
     }
 
     /// Registers a `Font` for a given `WritingMode` and returns its pre-allocated `/Font` `ObjRef`
-    /// if it can be embedded as a 2-byte CID-keyed Type 0 font, or `None` if it must fall back to
-    /// an outline-synthesized Type 3 font (e.g. a Type 1 font without retained source bytes).
+    /// if it can be embedded as a 2-byte CID-keyed Type 0 font, or `None` if it is a Type 1 font
+    /// or must fall back to an outline-synthesized Type 3 font.
     pub(super) fn ensure_cid_font<T: Target + ?Sized>(
         &mut self,
         target: &mut T,
         font: &Font,
         mode: WritingMode,
     ) -> Result<Option<usize>, WritePdfError> {
-        // Fonts without raw file bytes (e.g. Type 1) or glyph_count > 65535 use Type 3 outlines.
-        if font.to_bytes().is_none() {
-            return Ok(None);
-        }
+        // Fast O(1) lookup first (V-03): never call `to_bytes()` per glyph!
         let key = (font.id(), mode);
         if let Some(&idx) = self.cid_index.get(&key) {
             return Ok(Some(idx));
+        }
+        // Type 1 programs embed as `/Subtype /Type1` `/FontFile` (not CIDFontType0); fonts without
+        // retained bytes fall back to Type 3 outlines.
+        if font.format() == FontFormat::Type1 {
+            return Ok(None);
+        }
+        if self.no_bytes_fonts.contains(&font.id()) || !font.has_bytes() {
+            self.no_bytes_fonts.insert(font.id());
+            return Ok(None);
         }
         let font_ref = target.allocate()?;
         let mut used_glyphs = BTreeSet::new();
@@ -280,21 +329,29 @@ impl FontStore {
             let entry = &mut self.cid_fonts[idx];
             entry.used_glyphs.insert(glyph.0);
 
-            let width_1000 = if advance_em.is_finite() && advance_em >= 0.0 {
+            // V-04: Always record exact unkerned font advance width in `/W` (never kerned
+            // first-use `advance_em`) so widths match the embedded font metrics for PDF/A 6.2.11.5
+            // and PDF/UA 7.21.5; kerning deltas live in `TJ` adjustments.
+            let font_h_w = entry.font.advance(glyph, WritingMode::Horizontal) * 1000.0;
+            let width_1000 = if font_h_w.is_finite() && font_h_w >= 0.0 {
+                font_h_w
+            } else if advance_em.is_finite() && advance_em >= 0.0 {
                 advance_em * 1000.0
             } else {
-                entry.font.advance(glyph, WritingMode::Horizontal) * 1000.0
+                0.0
             };
             let declared = match mode {
                 WritingMode::Horizontal => *entry.widths.entry(glyph.0).or_insert(width_1000),
                 WritingMode::Vertical => {
-                    let h_w = entry.font.advance(glyph, WritingMode::Horizontal) * 1000.0;
-                    entry.widths.entry(glyph.0).or_insert(h_w);
+                    entry.widths.entry(glyph.0).or_insert(width_1000);
                     let v_orig = entry.font.vertical_origin(glyph);
-                    let v_adv = if advance_em.is_finite() && advance_em > 0.0 {
+                    let font_v_adv = entry.font.advance(glyph, WritingMode::Vertical);
+                    let v_adv = if font_v_adv.is_finite() && font_v_adv > 0.0 {
+                        -font_v_adv * 1000.0
+                    } else if advance_em.is_finite() && advance_em > 0.0 {
                         -advance_em * 1000.0
                     } else {
-                        -entry.font.advance(glyph, WritingMode::Vertical) * 1000.0
+                        -1000.0
                     };
                     let rec = entry.vertical.entry(glyph.0).or_insert((
                         v_adv,
@@ -340,12 +397,30 @@ impl FontStore {
             });
         }
 
+        // V-15: Preserve Type 1 fonts as real embedded `/Subtype /Type1` `/FontFile` fonts when
+        // their original PFB/PFA bytes and PostScript glyph names are available.
+        if font.format() == FontFormat::Type1
+            && mode == WritingMode::Horizontal
+            && !self.no_bytes_fonts.contains(&font.id())
+        {
+            if !font.has_bytes() {
+                self.no_bytes_fonts.insert(font.id());
+            } else if let Some(glyph_name) = font.glyph_name(glyph) {
+                return self.record_embedded_type1_glyph(
+                    target, font, glyph, glyph_name, advance_em, text,
+                );
+            }
+        }
+
         // Fallback: synthesize a Type 3 vector glyph from `font.outline(glyph)`.
         let group_key = font.id() ^ 0x5459_5045_3300_0001;
-        let width_1000 = if advance_em.is_finite() && advance_em >= 0.0 {
+        let font_w = font.advance(glyph, mode) * 1000.0;
+        let width_1000 = if font_w.is_finite() && font_w >= 0.0 {
+            font_w
+        } else if advance_em.is_finite() && advance_em >= 0.0 {
             advance_em * 1000.0
         } else {
-            font.advance(glyph, mode) * 1000.0
+            0.0
         };
         let effective_text = if !text.is_empty() {
             Some(text.to_owned())
@@ -547,6 +622,93 @@ impl FontStore {
         })
     }
 
+    fn record_embedded_type1_glyph<T: Target + ?Sized>(
+        &mut self,
+        target: &mut T,
+        font: &Font,
+        glyph: GlyphId,
+        glyph_name: String,
+        advance_em: f32,
+        text: &str,
+    ) -> Result<EncodedGlyph, WritePdfError> {
+        let font_id = font.id();
+        let effective_text = if !text.is_empty() {
+            Some(text.to_owned())
+        } else {
+            font.char_for_glyph(glyph).map(String::from)
+        };
+        if let Some(buckets) = self.type1_groups.get(&font_id) {
+            for &b_idx in buckets {
+                let bucket = &self.type1_buckets[b_idx];
+                if let Some(&code) = bucket.key_to_code.get(&glyph.0) {
+                    let existing = &bucket.glyphs[usize::from(code - 1)].1;
+                    let needs_actual = match (effective_text.as_deref(), existing.text.as_deref()) {
+                        (Some(t), Some(prev)) if !text.is_empty() => t != prev,
+                        _ => false,
+                    };
+                    return Ok(EncodedGlyph {
+                        font_ref: bucket.font_ref,
+                        bytes: [code, 0],
+                        byte_len: 1,
+                        declared_width_1000: existing.width_1000,
+                        needs_actual_text: needs_actual,
+                    });
+                }
+            }
+        }
+
+        let bucket_idx = {
+            if !self.type1_groups.contains_key(&font_id) {
+                self.type1_group_order.push(font_id);
+            }
+            let group = self.type1_groups.entry(font_id).or_default();
+            match group
+                .last()
+                .copied()
+                .filter(|&i| !self.type1_buckets[i].is_full())
+            {
+                Some(i) => i,
+                None => {
+                    let font_ref = target.allocate()?;
+                    let idx = self.type1_buckets.len();
+                    self.type1_buckets
+                        .push(EmbeddedType1Bucket::new(font.clone(), font_ref));
+                    group.push(idx);
+                    idx
+                }
+            }
+        };
+        let font_w = font.advance(glyph, WritingMode::Horizontal) * 1000.0;
+        let width_1000 = if font_w.is_finite() && font_w >= 0.0 {
+            font_w
+        } else if advance_em.is_finite() && advance_em >= 0.0 {
+            advance_em * 1000.0
+        } else {
+            0.0
+        };
+        let bucket = &mut self.type1_buckets[bucket_idx];
+        let code = (bucket.glyphs.len() + 1) as u8;
+        bucket.key_to_code.insert(glyph.0, code);
+        if effective_text.is_none() && glyph.0 != 0 {
+            bucket.unmapped_glyphs.insert(glyph.0);
+        }
+        bucket.glyphs.push((
+            code,
+            Type1GlyphData {
+                glyph_name,
+                width_1000,
+                text: effective_text,
+            },
+        ));
+        Ok(EncodedGlyph {
+            font_ref: bucket.font_ref,
+            bytes: [code, 0],
+            byte_len: 1,
+            declared_width_1000: width_1000,
+            needs_actual_text: false,
+        })
+    }
+
     /// Subsets and writes every allocated font object into `target`.
     pub(super) fn finish<T: Target + ?Sized>(
         &self,
@@ -557,6 +719,15 @@ impl FontStore {
         for entry in &self.cid_fonts {
             conformance.missing_unicode_glyphs += entry.unmapped_glyphs.len();
             write_cid_font(target, entry, self.subset_fonts, pdf_a)?;
+        }
+        for &font_id in &self.type1_group_order {
+            if let Some(bucket_indices) = self.type1_groups.get(&font_id) {
+                for &b_idx in bucket_indices {
+                    conformance.missing_unicode_glyphs +=
+                        self.type1_buckets[b_idx].unmapped_glyphs.len();
+                }
+                write_embedded_type1_group(target, &self.type1_buckets, bucket_indices)?;
+            }
         }
         for bucket in &self.type3_buckets {
             write_type3_font(target, bucket)?;
@@ -667,8 +838,8 @@ fn write_cid_font<T: Target + ?Sized>(
     desc.set("StemV", stem_v);
     desc.set(file_kind.descriptor_key(), font_stream_ref);
 
-    // PDF/A-1b requires /CIDSet bitset stream for subset CIDFonts (ISO 19005-1, 6.3.5).
-    if is_subset && pdf_a == Some(PdfALevel::A1b) {
+    // PDF/A-1 requires /CIDSet bitset stream for subset CIDFonts (ISO 19005-1, 6.3.5).
+    if is_subset && pdf_a.is_some_and(|level| level.part() == 1) {
         let max_cid = entry.used_glyphs.iter().copied().max().unwrap_or(0);
         let mut bits = vec![0u8; (max_cid as usize / 8) + 1];
         for &cid in &entry.used_glyphs {
@@ -735,6 +906,124 @@ fn write_cid_font<T: Target + ?Sized>(
     type0.set("DescendantFonts", vec![Object::Reference(cid_ref)]);
     type0.set("ToUnicode", to_unicode_ref);
     target.put(entry.font_ref, type0.into())
+}
+
+fn write_embedded_type1_group<T: Target + ?Sized>(
+    target: &mut T,
+    all_buckets: &[EmbeddedType1Bucket],
+    bucket_indices: &[usize],
+) -> Result<(), WritePdfError> {
+    let Some(&first_idx) = bucket_indices.first() else {
+        return Ok(());
+    };
+    let font = &all_buckets[first_idx].font;
+    let raw = font
+        .to_bytes()
+        .ok_or(WritePdfError::InvalidInput("Type 1 font lacks file bytes"))?;
+    let embed_opts = EmbedOptions {
+        cmap: CmapPolicy::Drop,
+        keying: CffKeying::Identity,
+        container: CffContainer::Bare,
+    };
+    let all_glyphs: BTreeSet<u32> = (0..font.glyph_count()).collect();
+    let (font_file_data, file_kind, lengths) = match font_file(&raw, 0, &all_glyphs, &embed_opts) {
+        Ok(ff) => (ff.data, ff.kind, ff.lengths),
+        Err(_) => {
+            let len = raw.len();
+            (raw, FontFileKind::Type1, vec![len, 0, 0])
+        }
+    };
+
+    let base_font = sanitize_ps_name(font.name());
+    let mut ff_dict = Dict::new();
+    if let Some(subtype) = file_kind.stream_subtype() {
+        ff_dict.set("Subtype", Object::name(subtype));
+    }
+    for (idx, &len) in lengths.iter().enumerate() {
+        let key = match idx {
+            0 => "Length1",
+            1 => "Length2",
+            2 => "Length3",
+            _ => continue,
+        };
+        ff_dict.set(key, int(len));
+    }
+    let font_stream_ref = target.add(pack(ff_dict, font_file_data))?;
+
+    let metrics = font.metrics();
+    let bbox = font.bbox();
+    let mut flags: i64 = 4; // Symbolic (custom Differences encoding).
+    if font.is_monospace() {
+        flags |= 1;
+    }
+    if font.is_serif() {
+        flags |= 2;
+    }
+    if font.is_italic() {
+        flags |= 64;
+    }
+    let stem_v = if font.is_bold() { 120 } else { 80 };
+    let cap_height = metrics.cap_height.unwrap_or(metrics.ascent * 0.72) * 1000.0;
+
+    let mut desc = Dict::new();
+    desc.set("Type", Object::name("FontDescriptor"));
+    desc.set("FontName", Object::name(&base_font));
+    desc.set("Flags", flags);
+    desc.set(
+        "FontBBox",
+        rect_array(Rect::new(
+            bbox.x0 * 1000.0,
+            bbox.y0 * 1000.0,
+            bbox.x1 * 1000.0,
+            bbox.y1 * 1000.0,
+        )),
+    );
+    desc.set("ItalicAngle", real32(metrics.italic_angle));
+    desc.set("Ascent", real32(metrics.ascent * 1000.0));
+    desc.set("Descent", real32(metrics.descent * 1000.0));
+    desc.set("CapHeight", real32(cap_height));
+    desc.set("StemV", stem_v);
+    desc.set(file_kind.descriptor_key(), font_stream_ref);
+    let desc_ref = target.add(desc)?;
+
+    for &b_idx in bucket_indices {
+        let bucket = &all_buckets[b_idx];
+        let first_char = bucket.glyphs.first().map_or(1, |(c, _)| *c);
+        let last_char = bucket.glyphs.last().map_or(1, |(c, _)| *c);
+        let mut differences: Vec<Object> = Vec::with_capacity(bucket.glyphs.len() + 1);
+        let mut widths: Vec<Object> = Vec::with_capacity(bucket.glyphs.len());
+        let mut to_unicode_map: BTreeMap<u32, String> = BTreeMap::new();
+        if !bucket.glyphs.is_empty() {
+            differences.push(Object::Int(i64::from(first_char)));
+        }
+        for (code, glyph) in &bucket.glyphs {
+            differences.push(Object::name(&glyph.glyph_name));
+            widths.push(real32(glyph.width_1000));
+            if let Some(text) = &glyph.text {
+                to_unicode_map.insert(u32::from(*code), text.clone());
+            }
+        }
+        let mut encoding = Dict::new();
+        encoding.set("Type", Object::name("Encoding"));
+        encoding.set("Differences", differences);
+
+        let mut dict = Dict::new();
+        dict.set("Type", Object::name("Font"));
+        dict.set("Subtype", Object::name("Type1"));
+        dict.set("BaseFont", Object::name(&base_font));
+        dict.set("FirstChar", i64::from(first_char));
+        dict.set("LastChar", i64::from(last_char));
+        dict.set("Widths", widths);
+        dict.set("Encoding", encoding);
+        dict.set("FontDescriptor", desc_ref);
+        if !to_unicode_map.is_empty() {
+            let tu_bytes = write_to_unicode(&to_unicode_map, 1);
+            let tu_ref = target.add(pack(Dict::new(), tu_bytes))?;
+            dict.set("ToUnicode", tu_ref);
+        }
+        target.put(bucket.font_ref, dict.into())?;
+    }
+    Ok(())
 }
 
 fn write_type3_font<T: Target + ?Sized>(

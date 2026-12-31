@@ -87,6 +87,27 @@ pub(super) struct AppearanceInfo<'a> {
     pub(super) signing_time: Option<i64>,
 }
 
+/// Builds a concise accessibility description (`/Contents`, `/TU`, and `<Form> /Alt`) for a
+/// visible signature widget annotation.
+pub(super) fn signature_description(
+    appearance: &VisibleAppearance,
+    info: &AppearanceInfo<'_>,
+) -> String {
+    if let Some(title) = appearance
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return title.to_owned();
+    }
+    let signer = info.signer_name.trim();
+    if !signer.is_empty() {
+        return format!("Digital signature by {signer}");
+    }
+    "Digital signature".to_owned()
+}
+
 /// Builds a self-contained Form `XObject` stream representing a visible signature appearance.
 ///
 /// Embeds bundled sans-serif font programs (`NimbusSans-Regular` / `NimbusSans-Bold`) as

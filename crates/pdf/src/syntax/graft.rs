@@ -6,10 +6,15 @@ use std::sync::Arc;
 use super::edit::Edit;
 use super::error::SyntaxError;
 use super::file::File;
-use super::object::{Dict, Name, ObjRef, Object, Stream};
+use super::object::{Dict, Name, ObjRef, Object, PdfVersion, Stream};
 use super::serialize::MAX_WRITE_DEPTH;
 use super::string::PdfString;
-use super::trees::{LabelRange, LabelStyle, read_name_tree, write_name_tree};
+use super::trees::{
+    LabelRange, LabelStyle, read_name_tree, read_number_tree, write_name_tree, write_number_tree,
+};
+
+/// Maximum nesting depth when traversing `/StructTreeRoot` during merging.
+const MAX_STRUCT_DEPTH: usize = 256;
 
 /// Copies objects from one file into an [`Edit`] of another.
 ///
@@ -107,7 +112,11 @@ impl Graft {
     ///   neutralizing links to unselected pages),
     /// - `/PageLabels` number trees (offsetting ranges at `at` and preventing earlier numbering
     ///   styles from bleeding into unlabelled appended sources),
-    /// - Named destinations (`/Names /Dests` and legacy `/Catalog /Dests`).
+    /// - Named destinations (`/Names /Dests` and legacy `/Catalog /Dests`),
+    /// - Logical structure (`/StructTreeRoot`, `/ParentTree`, `/RoleMap`, `/IDTree`, `/ClassMap`,
+    ///   `/Namespaces`, `/MarkInfo`, `/Lang`, `/ViewerPreferences`, and XMP `/Metadata`), pruning
+    ///   references to unselected pages and disambiguating colliding `/ID` strings and `/Headers`
+    ///   references across merged sources.
     ///
     /// # Errors
     ///
@@ -207,6 +216,7 @@ impl Graft {
 
         // Identify copied annotations, widgets, and their ancestor AcroForm fields.
         let mut copied_annot_nums = HashSet::new();
+        let mut copied_annot_struct_parents: HashMap<u32, i64> = HashMap::new();
         let mut copied_widget_nums = HashSet::new();
         let mut copied_field_nums = HashSet::new();
         let mut widget_target_page: HashMap<u32, ObjRef> = HashMap::new();
@@ -214,13 +224,16 @@ impl Graft {
         for (page, &new_page_id) in found.iter().zip(&ids) {
             let annots = self.source.get(page.dict(), "Annots");
             for item in annots.as_array().unwrap_or_default() {
-                if let Some(aid) = item.as_reference() {
-                    copied_annot_nums.insert(aid.number);
-                }
                 let resolved = self.source.resolve(item);
                 let Some(adict) = resolved.as_dict() else {
                     continue;
                 };
+                if let Some(aid) = item.as_reference() {
+                    copied_annot_nums.insert(aid.number);
+                    if let Some(sp) = self.source.get(adict, "StructParent").as_int() {
+                        copied_annot_struct_parents.insert(aid.number, sp);
+                    }
+                }
                 let is_widget = self
                     .source
                     .get(adict, "Subtype")
@@ -254,11 +267,22 @@ impl Graft {
             }
         }
 
+        let copied_pages_meta: Vec<(Option<u32>, ObjRef, Option<i64>)> = found
+            .iter()
+            .zip(&ids)
+            .map(|(page, &new_id)| {
+                let src_num = page.id().map(|id| id.number);
+                let src_sp = self.source.get(page.dict(), "StructParents").as_int();
+                (src_num, new_id, src_sp)
+            })
+            .collect();
+
         let plan = MergePlan {
             copied_page_map,
             page_index_to_new_ref,
             all_source_page_nums,
             copied_annot_nums,
+            copied_annot_struct_parents,
             copied_widget_nums,
             copied_field_nums,
             widget_target_page,
@@ -266,11 +290,12 @@ impl Graft {
             dest_rename_map,
         };
 
-        // 1. Copy and insert selected pages.
+        // 1. Copy and insert selected pages (preserving `/Tabs` for structure tab order;
+        // `/StructParents` is remapped cleanly in step 7 when merging `/StructTreeRoot`).
         let mut copies = Vec::with_capacity(found.len());
         for (page, &new_page_id) in found.iter().zip(&ids) {
             let mut dict = page.to_standalone_dict();
-            for key in ["Parent", "StructParents", "Tabs", "B"] {
+            for key in ["Parent", "StructParents", "B"] {
                 dict.remove(key);
             }
             let mut waiting = Vec::new();
@@ -330,6 +355,11 @@ impl Graft {
             target_had_page_labels,
             &before_labels,
         );
+
+        // 7. Merge logical structure (/StructTreeRoot, /ParentTree, /RoleMap, /IDTree,
+        // /ClassMap, /Namespaces) and accessibility metadata (/MarkInfo, /Lang,
+        // /ViewerPreferences, XMP /Metadata, /Info).
+        self.merge_structure_and_metadata(edit, &plan, &copied_pages_meta);
 
         Ok(ids)
     }
@@ -517,7 +547,8 @@ impl Graft {
         for (key, value) in dict.iter() {
             let key_bytes = key.as_bytes();
 
-            // Strip logical structure back-pointers since pages are copied without StructTreeRoot.
+            // Strip stale `/StructParent` during initial translation; `merge_structure_and_metadata`
+            // writes remapped `/StructParent` keys for surviving tagged annotations.
             if (is_annotation || is_field || is_widget) && key_bytes == b"StructParent" {
                 continue;
             }
@@ -1316,11 +1347,929 @@ impl Graft {
         }
         edit.set_page_labels(&merged_ranges);
     }
+
+    fn merge_structure_and_metadata(
+        &mut self,
+        edit: &mut Edit,
+        plan: &MergePlan,
+        copied_pages: &[(Option<u32>, ObjRef, Option<i64>)],
+    ) {
+        let src_root = self.source.root();
+        let src_sr_opt = self
+            .source
+            .get(&src_root, "StructTreeRoot")
+            .as_dict()
+            .cloned();
+        let src_is_marked = self
+            .source
+            .get(&src_root, "MarkInfo")
+            .as_dict()
+            .and_then(|d| self.source.get(d, "Marked").as_bool())
+            == Some(true);
+
+        // Preserve document-level accessibility metadata (/Lang, /ViewerPreferences, XMP /Metadata,
+        // /Info, PDF 2.0 /Version) when present on tagged inputs.
+        if src_sr_opt.is_some() || src_is_marked {
+            self.merge_catalog_accessibility_metadata(edit, plan, &src_root);
+        }
+
+        let Some(src_sr) = src_sr_opt else {
+            // Strip any stale /StructParents from copied Form XObjects when source has no structure.
+            self.strip_stale_form_struct_parents(edit);
+            return;
+        };
+
+        // Read source /IDTree so elements whose IDs appear in /IDTree are tracked.
+        let mut src_id_tree: HashMap<u32, Vec<PdfString>> = HashMap::new();
+        if let Some(id_tree_obj) = src_sr.get("IDTree") {
+            for (id_key, val) in read_name_tree(&self.source, id_tree_obj) {
+                if let Some(r) = val.as_reference() {
+                    src_id_tree.entry(r.number).or_default().push(id_key);
+                }
+            }
+        }
+
+        // Read source /ParentTree for page/annotation/form remapping.
+        let mut src_parent_tree: HashMap<i64, Object> = HashMap::new();
+        if let Some(pt_obj) = src_sr.get("ParentTree") {
+            for (k, v) in read_number_tree(&self.source, pt_obj) {
+                src_parent_tree.insert(k, v);
+            }
+        }
+
+        // Prune source /StructTreeRoot /K to only items belonging to the copied pages.
+        let mut visited = HashSet::new();
+        let mut pruned_roots: Vec<PrunedStructElem> = Vec::new();
+        if let Some(src_k) = src_sr.get("K") {
+            let kids = self.prune_struct_k(src_k, None, plan, &mut visited, 0);
+            for kid in kids {
+                if let PrunedStructKid::Elem(elem) = kid {
+                    pruned_roots.push(elem);
+                }
+            }
+        }
+
+        if pruned_roots.is_empty() {
+            self.strip_stale_form_struct_parents(edit);
+            return;
+        }
+
+        // Inspect existing target /StructTreeRoot state.
+        let snap = edit.file().clone();
+        let target_root = snap.root();
+        let existing_sr_ref = target_root
+            .get("StructTreeRoot")
+            .and_then(Object::as_reference);
+        let existing_sr = snap.get(&target_root, "StructTreeRoot").as_dict().cloned();
+
+        let mut existing_id_tree: Vec<(PdfString, Object)> = Vec::new();
+        let mut used_ids: HashSet<Vec<u8>> = HashSet::new();
+        if let Some(sr) = &existing_sr {
+            if let Some(id_tree_obj) = sr.get("IDTree") {
+                for (k, v) in read_name_tree(&snap, id_tree_obj) {
+                    used_ids.insert(k.as_bytes().to_vec());
+                    existing_id_tree.push((k, v));
+                }
+            }
+            collect_existing_struct_ids(&snap, sr, &mut used_ids);
+        }
+
+        let mut all_parent_tree: Vec<(i64, Object)> = Vec::new();
+        let mut next_parent_key = existing_sr
+            .as_ref()
+            .and_then(|d| snap.get(d, "ParentTreeNextKey").as_int())
+            .unwrap_or(0)
+            .max(0);
+        if let Some(sr) = &existing_sr
+            && let Some(pt_obj) = sr.get("ParentTree")
+        {
+            for (k, v) in read_number_tree(&snap, pt_obj) {
+                if k >= next_parent_key {
+                    next_parent_key = k.saturating_add(1);
+                }
+                all_parent_tree.push((k, v));
+            }
+        }
+
+        // Disambiguate colliding /ID strings deterministically (e.g. `id` -> `doc2_id`).
+        let mut id_rename_map: HashMap<Vec<u8>, PdfString> = HashMap::new();
+        for root_elem in &pruned_roots {
+            plan_struct_id_renames(
+                &self.source,
+                root_elem,
+                &src_id_tree,
+                &mut used_ids,
+                &mut id_rename_map,
+            );
+        }
+
+        // Merge /RoleMap.
+        let mut merged_role_map = existing_sr
+            .as_ref()
+            .and_then(|sr| snap.get(sr, "RoleMap").as_dict().cloned())
+            .unwrap_or_default();
+        if let Some(src_rm) = self.source.get(&src_sr, "RoleMap").as_dict() {
+            for (k, v) in src_rm.iter() {
+                if merged_role_map.get_bytes(k.as_bytes()).is_none() {
+                    merged_role_map.insert(k.clone(), self.source.resolve(v));
+                }
+            }
+        }
+
+        // Merge /ClassMap, disambiguating colliding class names with differing definitions.
+        let mut merged_class_map = existing_sr
+            .as_ref()
+            .and_then(|sr| snap.get(sr, "ClassMap").as_dict().cloned())
+            .unwrap_or_default();
+        let mut class_rename_map: HashMap<Name, Name> = HashMap::new();
+        if let Some(src_cm) = self.source.get(&src_sr, "ClassMap").as_dict() {
+            for (k, v) in src_cm.iter() {
+                let mut waiting = Vec::new();
+                let mut translated = self.translate_merge(edit, plan, None, v, &mut waiting, 0);
+                self.finish_merge(edit, plan, waiting);
+                if !id_rename_map.is_empty() {
+                    translated = rewrite_headers_in_object(edit, &translated, &id_rename_map, 0);
+                }
+                if merged_class_map.get_bytes(k.as_bytes()).is_none() {
+                    merged_class_map.insert(k.clone(), translated);
+                } else if merged_class_map.get_bytes(k.as_bytes()) != Some(&translated) {
+                    let orig = k.to_text();
+                    let mut n = 2_usize;
+                    let unique = loop {
+                        let cand = Name::new(format!("doc{n}_{orig}"));
+                        if merged_class_map.get_bytes(cand.as_bytes()).is_none() {
+                            break cand;
+                        }
+                        n += 1;
+                    };
+                    merged_class_map.insert(unique.clone(), translated);
+                    class_rename_map.insert(k.clone(), unique);
+                }
+            }
+        }
+
+        // Merge /Namespaces (PDF 2.0 / PDF/UA-2).
+        let mut merged_namespaces: Vec<Object> = existing_sr
+            .as_ref()
+            .and_then(|sr| {
+                snap.get(sr, "Namespaces")
+                    .as_array()
+                    .map(<[Object]>::to_vec)
+            })
+            .unwrap_or_default();
+        let mut existing_ns_uris: HashMap<Vec<u8>, ObjRef> = HashMap::new();
+        for item in &merged_namespaces {
+            if let Some(ns_ref) = item.as_reference()
+                && let Some(ns_dict) = snap.object(ns_ref).as_dict()
+                && let Some(uri) = snap.get(ns_dict, "NS").as_string()
+            {
+                existing_ns_uris.insert(uri.as_bytes().to_vec(), ns_ref);
+            }
+        }
+        let mut src_ns_remap: HashMap<u32, ObjRef> = HashMap::new();
+        if let Some(src_ns_arr) = self.source.get(&src_sr, "Namespaces").as_array() {
+            for item in src_ns_arr {
+                let src_ns_ref = item.as_reference();
+                let resolved = self.source.resolve(item);
+                let Some(ns_dict) = resolved.as_dict() else {
+                    continue;
+                };
+                if let Some(uri) = self.source.get(ns_dict, "NS").as_string()
+                    && let Some(&existing_ref) = existing_ns_uris.get(uri.as_bytes())
+                {
+                    if let Some(r) = src_ns_ref {
+                        src_ns_remap.insert(r.number, existing_ref);
+                    }
+                    continue;
+                }
+                let mut waiting = Vec::new();
+                let translated =
+                    self.translate_merge_dict(edit, plan, None, None, ns_dict, &mut waiting, 0);
+                self.finish_merge(edit, plan, waiting);
+                let new_ref = edit.add(translated);
+                if let Some(uri) = self.source.get(ns_dict, "NS").as_string() {
+                    existing_ns_uris.insert(uri.as_bytes().to_vec(), new_ref);
+                }
+                if let Some(r) = src_ns_ref {
+                    src_ns_remap.insert(r.number, new_ref);
+                }
+                merged_namespaces.push(Object::Reference(new_ref));
+            }
+        }
+
+        let struct_root_ref = match existing_sr_ref {
+            Some(r) if snap.object(r).as_dict().is_some() => r,
+            _ => edit.allocate(),
+        };
+
+        let mut emit_ctx = StructEmitCtx {
+            plan,
+            src_id_tree: &src_id_tree,
+            id_rename_map: &id_rename_map,
+            class_rename_map: &class_rename_map,
+            src_ns_remap: &src_ns_remap,
+            src_elem_to_dst_ref: HashMap::new(),
+            page_mcid_parents: BTreeMap::new(),
+            objr_annot_parents: HashMap::new(),
+            new_id_tree_entries: Vec::new(),
+        };
+
+        let target_catalog_lang = snap
+            .get(&target_root, "Lang")
+            .as_string()
+            .map(|s| s.to_text().trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let final_root_k: Object = if let Some(sr_dict) = &existing_sr {
+            // Merge into existing target /StructTreeRoot /K without creating illegal nested or
+            // duplicate sibling Document elements.
+            let existing_k = sr_dict.get("K").cloned();
+            let single_doc_ref = existing_k
+                .as_ref()
+                .and_then(Object::as_reference)
+                .filter(|&r| {
+                    snap.object(r)
+                        .as_dict()
+                        .and_then(|d| snap.get(d, "S").as_name())
+                        .is_some_and(|n| *n == "Document")
+                });
+
+            if let Some(doc_ref) = single_doc_ref {
+                let mut added_children: Vec<ObjRef> = Vec::new();
+                for mut root_elem in pruned_roots {
+                    let is_doc = self
+                        .source
+                        .get(&root_elem.dict, "S")
+                        .as_name()
+                        .is_some_and(|n| *n == "Document");
+                    let has_distinct_meta = root_elem.dict.contains_key("ID")
+                        || root_elem.dict.contains_key("T")
+                        || self
+                            .source
+                            .get(&root_elem.dict, "Lang")
+                            .as_string()
+                            .map(|s| s.to_text().trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .is_some_and(|l| target_catalog_lang.as_deref() != Some(l.as_str()));
+                    if is_doc && !has_distinct_meta {
+                        for kid in root_elem.kids {
+                            if let PrunedStructKid::Elem(child) = kid {
+                                let child_ref = self.emit_pruned_struct_elem(
+                                    edit,
+                                    &child,
+                                    doc_ref,
+                                    root_elem.pg,
+                                    &mut emit_ctx,
+                                );
+                                added_children.push(child_ref);
+                            }
+                        }
+                    } else {
+                        if is_doc {
+                            root_elem.dict.set("S", Object::name("Part"));
+                        }
+                        let elem_ref = self.emit_pruned_struct_elem(
+                            edit,
+                            &root_elem,
+                            doc_ref,
+                            None,
+                            &mut emit_ctx,
+                        );
+                        added_children.push(elem_ref);
+                    }
+                }
+                if !added_children.is_empty() {
+                    let mut doc_kids: Vec<Object> = match snap
+                        .object(doc_ref)
+                        .as_dict()
+                        .and_then(|d| d.get("K").cloned())
+                    {
+                        Some(Object::Array(arr)) => Vec::clone(&arr),
+                        Some(single) => vec![single],
+                        None => Vec::new(),
+                    };
+                    for child_ref in added_children {
+                        doc_kids.push(Object::Reference(child_ref));
+                    }
+                    let _ = edit.update_dict(doc_ref, |d| {
+                        if doc_kids.len() == 1 {
+                            d.set("K", doc_kids.remove(0));
+                        } else {
+                            d.set("K", doc_kids);
+                        }
+                    });
+                }
+                Object::Reference(doc_ref)
+            } else {
+                let mut combined_roots: Vec<Object> = match existing_k {
+                    Some(Object::Array(arr)) => Vec::clone(&arr),
+                    Some(single) => vec![single],
+                    None => Vec::new(),
+                };
+                let target_has_doc = combined_roots.iter().any(|item| {
+                    snap.resolve(item)
+                        .as_dict()
+                        .and_then(|d| snap.get(d, "S").as_name())
+                        .is_some_and(|n| *n == "Document")
+                });
+                for mut root_elem in pruned_roots {
+                    if target_has_doc
+                        && self
+                            .source
+                            .get(&root_elem.dict, "S")
+                            .as_name()
+                            .is_some_and(|n| *n == "Document")
+                    {
+                        root_elem.dict.set("S", Object::name("Part"));
+                    }
+                    let elem_ref = self.emit_pruned_struct_elem(
+                        edit,
+                        &root_elem,
+                        struct_root_ref,
+                        None,
+                        &mut emit_ctx,
+                    );
+                    combined_roots.push(Object::Reference(elem_ref));
+                }
+                if combined_roots.len() == 1 {
+                    combined_roots.remove(0)
+                } else {
+                    combined_roots.into()
+                }
+            }
+        } else {
+            let mut root_refs: Vec<Object> = Vec::with_capacity(pruned_roots.len());
+            for root_elem in pruned_roots {
+                let elem_ref = self.emit_pruned_struct_elem(
+                    edit,
+                    &root_elem,
+                    struct_root_ref,
+                    None,
+                    &mut emit_ctx,
+                );
+                root_refs.push(Object::Reference(elem_ref));
+            }
+            if root_refs.len() == 1 {
+                root_refs.remove(0)
+            } else {
+                root_refs.into()
+            }
+        };
+
+        // Build per-page /ParentTree entries and write /StructParents onto each copied page.
+        let mut seen_dst_pages = HashSet::new();
+        for &(_, dst_page_ref, src_sp_opt) in copied_pages {
+            if !seen_dst_pages.insert(dst_page_ref.number) {
+                continue;
+            }
+            let mut mcid_slots: BTreeMap<i64, ObjRef> = BTreeMap::new();
+            if let Some(old_sp) = src_sp_opt
+                && let Some(pt_val) = src_parent_tree.get(&old_sp)
+                && let Some(arr) = self.source.resolve(pt_val).as_array()
+            {
+                for (slot_idx, item) in arr.iter().enumerate() {
+                    if let Some(r) = item.as_reference()
+                        && let Some(&dst_elem) = emit_ctx.src_elem_to_dst_ref.get(&r.number)
+                        && let Ok(mcid) = i64::try_from(slot_idx)
+                    {
+                        mcid_slots.insert(mcid, dst_elem);
+                    }
+                }
+            }
+            if let Some(from_elems) = emit_ctx.page_mcid_parents.get(&dst_page_ref.number) {
+                for (&mcid, &dst_elem) in from_elems {
+                    mcid_slots.insert(mcid, dst_elem);
+                }
+            }
+            if !mcid_slots.is_empty() {
+                let max_mcid = mcid_slots
+                    .keys()
+                    .copied()
+                    .filter(|&m| m >= 0)
+                    .max()
+                    .unwrap_or(-1);
+                let slot_count = usize::try_from(max_mcid + 1).unwrap_or(0);
+                let mut arr = vec![Object::Null; slot_count];
+                for (mcid, elem_ref) in mcid_slots {
+                    if let Ok(slot) = usize::try_from(mcid)
+                        && slot < arr.len()
+                    {
+                        arr[slot] = Object::Reference(elem_ref);
+                    }
+                }
+                let new_sp = next_parent_key;
+                next_parent_key = next_parent_key.saturating_add(1);
+                let arr_ref = edit.add(arr);
+                all_parent_tree.push((new_sp, Object::Reference(arr_ref)));
+                let _ = edit.update_dict(dst_page_ref, |d| {
+                    d.set("StructParents", new_sp);
+                    if !d.contains_key("Tabs") {
+                        d.set("Tabs", Object::name("S"));
+                    }
+                });
+            }
+        }
+
+        // Remap annotation /StructParent entries and add them to /ParentTree.
+        let mut sorted_annots: Vec<u32> = plan.copied_annot_nums.iter().copied().collect();
+        sorted_annots.sort_unstable();
+        for src_annot_num in sorted_annots {
+            let Some(&dst_annot_ref) = self.map.get(&src_annot_num) else {
+                continue;
+            };
+            let target_elem = emit_ctx
+                .objr_annot_parents
+                .get(&dst_annot_ref.number)
+                .copied()
+                .or_else(|| {
+                    let old_sp = plan.copied_annot_struct_parents.get(&src_annot_num)?;
+                    let pt_val = src_parent_tree.get(old_sp)?;
+                    let src_elem = pt_val.as_reference()?;
+                    emit_ctx.src_elem_to_dst_ref.get(&src_elem.number).copied()
+                });
+            if let Some(elem_ref) = target_elem {
+                let new_sp = next_parent_key;
+                next_parent_key = next_parent_key.saturating_add(1);
+                all_parent_tree.push((new_sp, Object::Reference(elem_ref)));
+                let _ = edit.update_dict(dst_annot_ref, |d| {
+                    d.set("StructParent", new_sp);
+                });
+            }
+        }
+
+        // Remap or strip /StructParents on copied Form XObjects.
+        let mut form_entries: Vec<(u32, ObjRef)> = self.map.iter().map(|(&k, &v)| (k, v)).collect();
+        form_entries.sort_unstable_by_key(|(k, _)| *k);
+        for (src_num, dst_ref) in form_entries {
+            let Object::Stream(src_stm) = self.source.object(ObjRef::new(src_num, 0)) else {
+                continue;
+            };
+            if !self
+                .source
+                .get(&src_stm.dict, "Subtype")
+                .as_name()
+                .is_some_and(|n| *n == "Form")
+            {
+                continue;
+            }
+            let Some(old_sp) = self.source.get(&src_stm.dict, "StructParents").as_int() else {
+                continue;
+            };
+            let mapped_slots: Option<Vec<Object>> = src_parent_tree
+                .get(&old_sp)
+                .and_then(|v| self.source.resolve(v).as_array().map(<[Object]>::to_vec))
+                .map(|arr| {
+                    arr.into_iter()
+                        .map(|item| {
+                            item.as_reference()
+                                .and_then(|r| emit_ctx.src_elem_to_dst_ref.get(&r.number).copied())
+                                .map_or(Object::Null, Object::Reference)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|arr| arr.iter().any(|o| !o.is_null()));
+            if let Some(arr) = mapped_slots {
+                let new_sp = next_parent_key;
+                next_parent_key = next_parent_key.saturating_add(1);
+                let arr_ref = edit.add(arr);
+                all_parent_tree.push((new_sp, Object::Reference(arr_ref)));
+                let _ = edit.update_dict(dst_ref, |d| d.set("StructParents", new_sp));
+            } else {
+                let _ = edit.update_dict(dst_ref, |d| {
+                    d.remove("StructParents");
+                });
+            }
+        }
+
+        // Write updated /ParentTree, /IDTree, and /StructTreeRoot.
+        let pt_obj = write_number_tree(edit, all_parent_tree);
+        let pt_ref = match pt_obj {
+            Object::Reference(r) => r,
+            other => edit.add(other),
+        };
+
+        let mut sr = existing_sr.unwrap_or_default();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", final_root_k);
+        sr.set("ParentTree", pt_ref);
+        sr.set("ParentTreeNextKey", next_parent_key);
+        if !merged_role_map.is_empty() {
+            sr.set("RoleMap", merged_role_map);
+        }
+        if !merged_class_map.is_empty() {
+            sr.set("ClassMap", merged_class_map);
+        }
+        if !merged_namespaces.is_empty() {
+            sr.set("Namespaces", merged_namespaces);
+        }
+        existing_id_tree.extend(emit_ctx.new_id_tree_entries);
+        if !existing_id_tree.is_empty() {
+            let id_tree_obj = write_name_tree(edit, existing_id_tree);
+            let id_tree_ref = match id_tree_obj {
+                Object::Reference(r) => r,
+                other => edit.add(other),
+            };
+            sr.set("IDTree", id_tree_ref);
+        }
+        edit.set(struct_root_ref, sr);
+
+        let mut mark_info = edit
+            .file()
+            .get(&edit.file().root(), "MarkInfo")
+            .as_dict()
+            .cloned()
+            .unwrap_or_default();
+        mark_info.set("Marked", true);
+        mark_info.remove("Suspects");
+        edit.update_root(|root| {
+            root.set("StructTreeRoot", struct_root_ref);
+            root.set("MarkInfo", mark_info);
+        });
+    }
+
+    fn strip_stale_form_struct_parents(&self, edit: &mut Edit) {
+        for (&src_num, &dst_ref) in &self.map {
+            if let Object::Stream(src_stm) = self.source.object(ObjRef::new(src_num, 0))
+                && src_stm.dict.contains_key("StructParents")
+            {
+                let _ = edit.update_dict(dst_ref, |d| {
+                    d.remove("StructParents");
+                });
+            }
+        }
+    }
+
+    fn merge_catalog_accessibility_metadata(
+        &mut self,
+        edit: &mut Edit,
+        plan: &MergePlan,
+        src_root: &Dict,
+    ) {
+        let snap = edit.file().clone();
+        let target_root = snap.root();
+
+        // /Lang
+        if !target_root.contains_key("Lang")
+            && let Some(lang) = self.source.get(src_root, "Lang").as_string().cloned()
+        {
+            edit.update_root(|r| r.set("Lang", lang));
+        }
+
+        // /ViewerPreferences (/DisplayDocTitle)
+        if let Some(src_vp) = self.source.get(src_root, "ViewerPreferences").as_dict()
+            && self.source.get(src_vp, "DisplayDocTitle").as_bool() == Some(true)
+        {
+            let mut vp = edit
+                .file()
+                .get(&edit.file().root(), "ViewerPreferences")
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
+            vp.set("DisplayDocTitle", true);
+            edit.update_root(|r| r.set("ViewerPreferences", vp));
+        }
+
+        // XMP /Metadata (preserves pdfuaid / dc:title across merge and split).
+        if !edit.file().root().contains_key("Metadata")
+            && let Some(meta_obj) = src_root.get("Metadata")
+        {
+            let mut waiting = Vec::new();
+            let translated = self.translate_merge(edit, plan, None, meta_obj, &mut waiting, 0);
+            self.finish_merge(edit, plan, waiting);
+            if !translated.is_null() {
+                let meta_ref = match translated {
+                    Object::Reference(r) => r,
+                    other => edit.add(other),
+                };
+                edit.update_root(|r| r.set("Metadata", meta_ref));
+            }
+        }
+
+        // Trailer /Info (preserves /Title etc. when starting from File::empty()).
+        if !edit.file().trailer().contains_key("Info")
+            && let Some(info_obj) = self.source.trailer().get("Info")
+        {
+            let mut waiting = Vec::new();
+            let translated = self.translate_merge(edit, plan, None, info_obj, &mut waiting, 0);
+            self.finish_merge(edit, plan, waiting);
+            if !translated.is_null() {
+                let info_ref = match translated {
+                    Object::Reference(r) => r,
+                    other => edit.add(other),
+                };
+                edit.set_trailer_entry("Info", Some(Object::Reference(info_ref)));
+            }
+        }
+
+        // Preserve PDF 2.0 /Version for PDF/UA-2 files.
+        if !edit.file().root().contains_key("Version")
+            && self.source.version() >= PdfVersion::new(2, 0)
+        {
+            edit.update_root(|r| r.set("Version", Object::name("2.0")));
+        }
+    }
+
+    fn prune_struct_k(
+        &self,
+        item: &Object,
+        inherited_src_pg: Option<u32>,
+        plan: &MergePlan,
+        visited: &mut HashSet<u32>,
+        depth: usize,
+    ) -> Vec<PrunedStructKid> {
+        if depth >= MAX_STRUCT_DEPTH {
+            return Vec::new();
+        }
+        let item_ref = item.as_reference();
+        if let Some(r) = item_ref
+            && !visited.insert(r.number)
+        {
+            return Vec::new();
+        }
+
+        match self.source.resolve(item) {
+            Object::Int(mcid) => {
+                if inherited_src_pg.is_some_and(|pg| plan.copied_page_map.contains_key(&pg)) {
+                    vec![PrunedStructKid::Mcid(mcid)]
+                } else {
+                    Vec::new()
+                }
+            }
+            Object::Array(items) => {
+                let mut out = Vec::new();
+                for kid in items.iter() {
+                    out.extend(self.prune_struct_k(
+                        kid,
+                        inherited_src_pg,
+                        plan,
+                        visited,
+                        depth + 1,
+                    ));
+                }
+                out
+            }
+            Object::Dict(dict) => {
+                let obj_type = self.source.get(&dict, "Type");
+                let type_name = obj_type.as_name();
+                if type_name.is_some_and(|n| *n == "MCR") {
+                    let Some(mcid) = self.source.get(&dict, "MCID").as_int() else {
+                        return Vec::new();
+                    };
+                    let mcr_src_pg = dict
+                        .get("Pg")
+                        .and_then(Object::as_reference)
+                        .map(|r| r.number)
+                        .or(inherited_src_pg);
+                    let Some(dst_pg) =
+                        mcr_src_pg.and_then(|n| plan.copied_page_map.get(&n).copied())
+                    else {
+                        return Vec::new();
+                    };
+                    let stm = if let Some(stm_obj) = dict.get("Stm") {
+                        let Some(stm_ref) = stm_obj.as_reference() else {
+                            return Vec::new();
+                        };
+                        let Some(&mapped_stm) = self.map.get(&stm_ref.number) else {
+                            return Vec::new();
+                        };
+                        Some(mapped_stm)
+                    } else {
+                        None
+                    };
+                    return vec![PrunedStructKid::Mcr {
+                        mcid,
+                        pg: Some(dst_pg),
+                        stm,
+                    }];
+                }
+                if type_name.is_some_and(|n| *n == "OBJR") {
+                    let Some(obj_ref) = dict.get("Obj").and_then(Object::as_reference) else {
+                        return Vec::new();
+                    };
+                    let Some(&dst_obj) = self.map.get(&obj_ref.number) else {
+                        return Vec::new();
+                    };
+                    let dst_pg = if let Some(pg_ref) = dict.get("Pg").and_then(Object::as_reference)
+                    {
+                        let Some(&mapped_pg) = plan.copied_page_map.get(&pg_ref.number) else {
+                            return Vec::new();
+                        };
+                        Some(mapped_pg)
+                    } else if let Some(inh_pg) = inherited_src_pg {
+                        if plan.all_source_page_nums.contains(&inh_pg)
+                            && !plan.copied_page_map.contains_key(&inh_pg)
+                        {
+                            return Vec::new();
+                        }
+                        plan.copied_page_map.get(&inh_pg).copied()
+                    } else {
+                        None
+                    };
+                    return vec![PrunedStructKid::Objr {
+                        obj: dst_obj,
+                        pg: dst_pg,
+                    }];
+                }
+                if !dict.contains_key("S") {
+                    return Vec::new();
+                }
+
+                let elem_src_pg = dict
+                    .get("Pg")
+                    .and_then(Object::as_reference)
+                    .map(|r| r.number);
+                let own_dst_pg = elem_src_pg.and_then(|n| plan.copied_page_map.get(&n).copied());
+                let child_inherited = elem_src_pg.or(inherited_src_pg);
+
+                let had_k = dict.contains_key("K");
+                let kept_kids = match dict.get("K") {
+                    Some(k) => self.prune_struct_k(k, child_inherited, plan, visited, depth + 1),
+                    None => Vec::new(),
+                };
+
+                // Keep element if it retained any descendants, or was an intentionally empty leaf
+                // directly on a copied page (such as an empty table cell).
+                let keep_empty_leaf = !had_k && own_dst_pg.is_some();
+                if kept_kids.is_empty() && !keep_empty_leaf {
+                    return Vec::new();
+                }
+
+                vec![PrunedStructKid::Elem(PrunedStructElem {
+                    src_num: item_ref.map(|r| r.number),
+                    dict: Dict::clone(&dict),
+                    pg: own_dst_pg,
+                    kids: kept_kids,
+                })]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn emit_pruned_struct_elem(
+        &mut self,
+        edit: &mut Edit,
+        elem: &PrunedStructElem,
+        parent_ref: ObjRef,
+        inherited_dst_pg: Option<ObjRef>,
+        ctx: &mut StructEmitCtx<'_>,
+    ) -> ObjRef {
+        let elem_ref = edit.allocate();
+        if let Some(src_num) = elem.src_num {
+            ctx.src_elem_to_dst_ref.insert(src_num, elem_ref);
+        }
+
+        let effective_pg = elem.pg.or(inherited_dst_pg);
+        let mut dict = Dict::new();
+        dict.set("Type", Object::name("StructElem"));
+        dict.set("P", parent_ref);
+        if let Some(pg) = elem.pg {
+            dict.set("Pg", pg);
+        }
+
+        for (key, value) in elem.dict.iter() {
+            match key.as_bytes() {
+                b"Type" | b"P" | b"Pg" | b"K" => continue,
+                b"ID" => {
+                    if let Some(orig_id) = self.source.resolve(value).as_string().cloned() {
+                        let final_id = ctx
+                            .id_rename_map
+                            .get(orig_id.as_bytes())
+                            .cloned()
+                            .unwrap_or(orig_id);
+                        dict.set("ID", final_id.clone());
+                        ctx.new_id_tree_entries
+                            .push((final_id, Object::Reference(elem_ref)));
+                    }
+                }
+                b"A" => {
+                    let mut waiting = Vec::new();
+                    let mut translated =
+                        self.translate_merge(edit, ctx.plan, None, value, &mut waiting, 0);
+                    self.finish_merge(edit, ctx.plan, waiting);
+                    if !ctx.id_rename_map.is_empty() {
+                        translated =
+                            rewrite_headers_in_object(edit, &translated, ctx.id_rename_map, 0);
+                    }
+                    dict.insert(key.clone(), translated);
+                }
+                b"C" => {
+                    let mut waiting = Vec::new();
+                    let mut translated =
+                        self.translate_merge(edit, ctx.plan, None, value, &mut waiting, 0);
+                    self.finish_merge(edit, ctx.plan, waiting);
+                    if !ctx.class_rename_map.is_empty() {
+                        translated = remap_class_names(&translated, ctx.class_rename_map);
+                    }
+                    dict.insert(key.clone(), translated);
+                }
+                b"NS" => {
+                    if let Some(ns_ref) = value.as_reference()
+                        && let Some(&mapped_ns) = ctx.src_ns_remap.get(&ns_ref.number)
+                    {
+                        dict.set("NS", mapped_ns);
+                    } else {
+                        let mut waiting = Vec::new();
+                        let translated =
+                            self.translate_merge(edit, ctx.plan, None, value, &mut waiting, 0);
+                        self.finish_merge(edit, ctx.plan, waiting);
+                        dict.insert(key.clone(), translated);
+                    }
+                }
+                _ => {
+                    let mut waiting = Vec::new();
+                    let translated =
+                        self.translate_merge(edit, ctx.plan, None, value, &mut waiting, 0);
+                    self.finish_merge(edit, ctx.plan, waiting);
+                    dict.insert(key.clone(), translated);
+                }
+            }
+        }
+
+        // Also register any /IDTree keys for this element that weren't stored directly in /ID.
+        if let Some(src_num) = elem.src_num
+            && let Some(tree_ids) = ctx.src_id_tree.get(&src_num)
+        {
+            for orig_id in tree_ids {
+                let final_id = ctx
+                    .id_rename_map
+                    .get(orig_id.as_bytes())
+                    .cloned()
+                    .unwrap_or_else(|| orig_id.clone());
+                let already = ctx
+                    .new_id_tree_entries
+                    .iter()
+                    .any(|(k, _)| k.as_bytes() == final_id.as_bytes());
+                if !already {
+                    ctx.new_id_tree_entries
+                        .push((final_id, Object::Reference(elem_ref)));
+                }
+            }
+        }
+
+        let mut emitted_kids: Vec<Object> = Vec::with_capacity(elem.kids.len());
+        for kid in &elem.kids {
+            match kid {
+                PrunedStructKid::Elem(child) => {
+                    let child_ref =
+                        self.emit_pruned_struct_elem(edit, child, elem_ref, effective_pg, ctx);
+                    emitted_kids.push(Object::Reference(child_ref));
+                }
+                PrunedStructKid::Mcid(mcid) => {
+                    if let Some(pg) = effective_pg {
+                        ctx.page_mcid_parents
+                            .entry(pg.number)
+                            .or_default()
+                            .insert(*mcid, elem_ref);
+                    }
+                    emitted_kids.push(Object::Int(*mcid));
+                }
+                PrunedStructKid::Mcr { mcid, pg, stm } => {
+                    if let Some(pg_ref) = *pg
+                        && stm.is_none()
+                    {
+                        ctx.page_mcid_parents
+                            .entry(pg_ref.number)
+                            .or_default()
+                            .insert(*mcid, elem_ref);
+                    }
+                    let mut mcr = Dict::new();
+                    mcr.set("Type", Object::name("MCR"));
+                    if let Some(pg_ref) = *pg {
+                        mcr.set("Pg", pg_ref);
+                    }
+                    if let Some(stm_ref) = *stm {
+                        mcr.set("Stm", stm_ref);
+                    }
+                    mcr.set("MCID", *mcid);
+                    emitted_kids.push(Object::Dict(Arc::new(mcr)));
+                }
+                PrunedStructKid::Objr { obj, pg } => {
+                    ctx.objr_annot_parents.insert(obj.number, elem_ref);
+                    let mut objr = Dict::new();
+                    objr.set("Type", Object::name("OBJR"));
+                    if let Some(pg_ref) = *pg {
+                        objr.set("Pg", pg_ref);
+                    }
+                    objr.set("Obj", *obj);
+                    emitted_kids.push(Object::Dict(Arc::new(objr)));
+                }
+            }
+        }
+
+        if emitted_kids.len() == 1 {
+            dict.set("K", emitted_kids.remove(0));
+        } else if !emitted_kids.is_empty() {
+            dict.set("K", emitted_kids);
+        }
+
+        edit.set(elem_ref, dict);
+        elem_ref
+    }
 }
 
 /// Merges selected page slices from multiple `(source, pages)` pairs into a new [`File`],
 /// preserving `/AcroForm` fields, `/OCProperties` layers, `/Outlines` bookmarks, `/PageLabels`,
-/// and named destinations.
+/// named destinations, `/StructTreeRoot` logical structure, and accessibility metadata.
 ///
 /// # Errors
 ///
@@ -1341,11 +2290,226 @@ struct MergePlan {
     page_index_to_new_ref: HashMap<usize, ObjRef>,
     all_source_page_nums: HashSet<u32>,
     copied_annot_nums: HashSet<u32>,
+    copied_annot_struct_parents: HashMap<u32, i64>,
     copied_widget_nums: HashSet<u32>,
     copied_field_nums: HashSet<u32>,
     widget_target_page: HashMap<u32, ObjRef>,
     valid_src_named_dests: HashSet<Vec<u8>>,
     dest_rename_map: HashMap<Vec<u8>, PdfString>,
+}
+
+struct PrunedStructElem {
+    src_num: Option<u32>,
+    dict: Dict,
+    pg: Option<ObjRef>,
+    kids: Vec<PrunedStructKid>,
+}
+
+enum PrunedStructKid {
+    Elem(PrunedStructElem),
+    Mcid(i64),
+    Mcr {
+        mcid: i64,
+        pg: Option<ObjRef>,
+        stm: Option<ObjRef>,
+    },
+    Objr {
+        obj: ObjRef,
+        pg: Option<ObjRef>,
+    },
+}
+
+struct StructEmitCtx<'a> {
+    plan: &'a MergePlan,
+    src_id_tree: &'a HashMap<u32, Vec<PdfString>>,
+    id_rename_map: &'a HashMap<Vec<u8>, PdfString>,
+    class_rename_map: &'a HashMap<Name, Name>,
+    src_ns_remap: &'a HashMap<u32, ObjRef>,
+    src_elem_to_dst_ref: HashMap<u32, ObjRef>,
+    page_mcid_parents: BTreeMap<u32, BTreeMap<i64, ObjRef>>,
+    objr_annot_parents: HashMap<u32, ObjRef>,
+    new_id_tree_entries: Vec<(PdfString, Object)>,
+}
+
+fn collect_existing_struct_ids(file: &File, struct_root: &Dict, used_ids: &mut HashSet<Vec<u8>>) {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<(Object, usize)> = Vec::new();
+    if let Some(k) = struct_root.get("K") {
+        stack.push((k.clone(), 0));
+    }
+    while let Some((item, depth)) = stack.pop() {
+        if depth >= MAX_STRUCT_DEPTH {
+            continue;
+        }
+        if let Some(r) = item.as_reference()
+            && !visited.insert(r.number)
+        {
+            continue;
+        }
+        match file.resolve(&item) {
+            Object::Array(items) => {
+                for child in items.iter() {
+                    stack.push((child.clone(), depth + 1));
+                }
+            }
+            Object::Dict(dict) => {
+                if let Some(id_str) = file.get(&dict, "ID").as_string() {
+                    used_ids.insert(id_str.as_bytes().to_vec());
+                }
+                if let Some(k) = dict.get("K") {
+                    stack.push((k.clone(), depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn plan_struct_id_renames(
+    source: &File,
+    elem: &PrunedStructElem,
+    src_id_tree: &HashMap<u32, Vec<PdfString>>,
+    used_ids: &mut HashSet<Vec<u8>>,
+    rename_map: &mut HashMap<Vec<u8>, PdfString>,
+) {
+    let mut register = |orig_id: &PdfString| {
+        let orig_bytes = orig_id.as_bytes().to_vec();
+        if rename_map.contains_key(&orig_bytes) {
+            return;
+        }
+        if used_ids.contains(&orig_bytes) {
+            let orig_text = orig_id.to_text();
+            let mut n = 2_usize;
+            let disambiguated = loop {
+                let candidate = format!("doc{n}_{orig_text}");
+                let pdf_str = PdfString::from_text(&candidate);
+                if !used_ids.contains(pdf_str.as_bytes()) {
+                    break pdf_str;
+                }
+                n += 1;
+            };
+            used_ids.insert(disambiguated.as_bytes().to_vec());
+            rename_map.insert(orig_bytes, disambiguated);
+        } else {
+            used_ids.insert(orig_bytes);
+        }
+    };
+
+    if let Some(id_str) = source.get(&elem.dict, "ID").as_string() {
+        register(id_str);
+    }
+    if let Some(src_num) = elem.src_num
+        && let Some(tree_ids) = src_id_tree.get(&src_num)
+    {
+        for id_str in tree_ids {
+            register(id_str);
+        }
+    }
+    for kid in &elem.kids {
+        if let PrunedStructKid::Elem(child) = kid {
+            plan_struct_id_renames(source, child, src_id_tree, used_ids, rename_map);
+        }
+    }
+}
+
+fn rewrite_headers_in_object(
+    edit: &mut Edit,
+    obj: &Object,
+    rename_map: &HashMap<Vec<u8>, PdfString>,
+    depth: usize,
+) -> Object {
+    if depth >= 16 || rename_map.is_empty() {
+        return obj.clone();
+    }
+    match obj {
+        Object::Reference(r) => {
+            let resolved = edit.file().object(*r);
+            match resolved {
+                Object::Dict(dict) => {
+                    if let Some(updated) = rewrite_headers_in_dict(edit, &dict, rename_map) {
+                        Object::Reference(edit.add(updated))
+                    } else {
+                        Object::Reference(*r)
+                    }
+                }
+                Object::Array(items) => {
+                    let mut changed = false;
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        let mapped = rewrite_headers_in_object(edit, item, rename_map, depth + 1);
+                        if mapped != *item {
+                            changed = true;
+                        }
+                        out.push(mapped);
+                    }
+                    if changed {
+                        Object::Reference(edit.add(out))
+                    } else {
+                        Object::Reference(*r)
+                    }
+                }
+                _ => Object::Reference(*r),
+            }
+        }
+        Object::Dict(dict) => rewrite_headers_in_dict(edit, dict, rename_map)
+            .map_or_else(|| obj.clone(), Object::from),
+        Object::Array(items) => {
+            let mut changed = false;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                let mapped = rewrite_headers_in_object(edit, item, rename_map, depth + 1);
+                if mapped != *item {
+                    changed = true;
+                }
+                out.push(mapped);
+            }
+            if changed { out.into() } else { obj.clone() }
+        }
+        _ => obj.clone(),
+    }
+}
+
+fn rewrite_headers_in_dict(
+    edit: &Edit,
+    dict: &Dict,
+    rename_map: &HashMap<Vec<u8>, PdfString>,
+) -> Option<Dict> {
+    let headers_obj = dict.get("Headers")?;
+    let resolved = edit.file().resolve(headers_obj);
+    let items = resolved.as_array()?;
+    let mut changed = false;
+    let mut new_headers: Vec<Object> = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(s) = edit.file().resolve(item).as_string()
+            && let Some(renamed) = rename_map.get(s.as_bytes())
+        {
+            new_headers.push(Object::String(renamed.clone()));
+            changed = true;
+        } else {
+            new_headers.push(item.clone());
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut updated = dict.clone();
+    updated.set("Headers", new_headers);
+    Some(updated)
+}
+
+fn remap_class_names(obj: &Object, rename_map: &HashMap<Name, Name>) -> Object {
+    match obj {
+        Object::Name(n) => rename_map
+            .get(n)
+            .cloned()
+            .map_or_else(|| obj.clone(), Object::Name),
+        Object::Array(items) => items
+            .iter()
+            .map(|item| remap_class_names(item, rename_map))
+            .collect::<Vec<_>>()
+            .into(),
+        _ => obj.clone(),
+    }
 }
 
 enum OutlineTarget {
@@ -2112,5 +3276,271 @@ mod tests {
             "ON: {on_names:?}"
         );
         assert_eq!(off_names, vec!["HiddenB".to_owned()]);
+    }
+
+    fn make_tagged_test_file(
+        page_count: usize,
+        role_custom: (&str, &str),
+        header_id: &str,
+        lang: &str,
+    ) -> File {
+        let mut e = Edit::new(&File::empty());
+        let mut page_refs = Vec::with_capacity(page_count);
+        for i in 0..page_count {
+            let mut p = Dict::new();
+            p.set(
+                "MediaBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(612),
+                    Object::Int(792),
+                ],
+            );
+            p.set("Tabs", Object::name("S"));
+            p.set("StructParents", i as i64);
+            let content = format!(
+                "/TH <</MCID 0>> BDC BT (Hdr{i}) Tj ET EMC /TD <</MCID 1>> BDC BT (Cell{i}) Tj ET EMC"
+            );
+            let stm = e.add(Stream::new(Dict::new(), content.into_bytes()));
+            p.set("Contents", stm);
+            page_refs.push(e.insert_page(i, p).expect("inserts page"));
+        }
+
+        let sr_ref = e.allocate();
+        let doc_ref = e.allocate();
+        let mut doc_kids = Vec::new();
+        let mut pt_entries = Vec::new();
+        let mut id_entries = Vec::new();
+
+        for (i, &pg_ref) in page_refs.iter().enumerate() {
+            let table_ref = e.allocate();
+            let tr_ref = e.allocate();
+            let th_ref = e.allocate();
+            let td_ref = e.allocate();
+
+            let elem_id = if i == 0 {
+                header_id.to_owned()
+            } else {
+                format!("{header_id}_p{i}")
+            };
+
+            let mut th_attr = Dict::new();
+            th_attr.set("O", Object::name("Table"));
+            th_attr.set("Scope", Object::name("Column"));
+
+            let mut th = Dict::new();
+            th.set("Type", Object::name("StructElem"));
+            th.set("S", Object::name("TH"));
+            th.set("P", tr_ref);
+            th.set("Pg", pg_ref);
+            th.set("ID", PdfString::from_text(&elem_id));
+            th.set("A", th_attr);
+            th.set("K", 0_i64);
+            e.set(th_ref, th);
+
+            let mut td_attr = Dict::new();
+            td_attr.set("O", Object::name("Table"));
+            td_attr.set(
+                "Headers",
+                vec![Object::String(PdfString::from_text(&elem_id))],
+            );
+
+            let mut td = Dict::new();
+            td.set("Type", Object::name("StructElem"));
+            td.set("S", Object::name("TD"));
+            td.set("P", tr_ref);
+            td.set("Pg", pg_ref);
+            td.set("A", td_attr);
+            td.set("K", 1_i64);
+            e.set(td_ref, td);
+
+            let mut tr = Dict::new();
+            tr.set("Type", Object::name("StructElem"));
+            tr.set("S", Object::name("TR"));
+            tr.set("P", table_ref);
+            tr.set(
+                "K",
+                vec![Object::Reference(th_ref), Object::Reference(td_ref)],
+            );
+            e.set(tr_ref, tr);
+
+            let mut table = Dict::new();
+            table.set("Type", Object::name("StructElem"));
+            table.set("S", Object::name("Table"));
+            table.set("P", doc_ref);
+            table.set("K", tr_ref);
+            e.set(table_ref, table);
+
+            doc_kids.push(Object::Reference(table_ref));
+            let arr_ref = e.add(vec![Object::Reference(th_ref), Object::Reference(td_ref)]);
+            pt_entries.push((i as i64, Object::Reference(arr_ref)));
+            id_entries.push((PdfString::from_text(&elem_id), Object::Reference(th_ref)));
+        }
+
+        let mut doc_dict = Dict::new();
+        doc_dict.set("Type", Object::name("StructElem"));
+        doc_dict.set("S", Object::name("Document"));
+        doc_dict.set("P", sr_ref);
+        doc_dict.set("K", doc_kids);
+        e.set(doc_ref, doc_dict);
+
+        let pt_obj = write_number_tree(&mut e, pt_entries);
+        let pt_ref = e.add(pt_obj);
+        let id_obj = write_name_tree(&mut e, id_entries);
+        let id_ref = e.add(id_obj);
+
+        let mut rm = Dict::new();
+        rm.set(role_custom.0, Object::name(role_custom.1));
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        sr.set("ParentTree", pt_ref);
+        sr.set("ParentTreeNextKey", page_count as i64);
+        sr.set("RoleMap", rm);
+        sr.set("IDTree", id_ref);
+        e.set(sr_ref, sr);
+
+        let xmp_bytes = b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
+            <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+            <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+            <rdf:Description xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\" \
+            xmlns:dc=\"http://purl.org/dc/elements/1.1/\" rdf:about=\"\">\
+            <pdfuaid:part>1</pdfuaid:part>\
+            <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Tagged Doc</rdf:li></rdf:Alt></dc:title>\
+            </rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+        let mut meta_dict = Dict::new();
+        meta_dict.set("Type", Object::name("Metadata"));
+        meta_dict.set("Subtype", Object::name("XML"));
+        let meta_ref = e.add(Stream::new(meta_dict, xmp_bytes.to_vec()));
+
+        let mut mark_info = Dict::new();
+        mark_info.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+
+        e.update_root(|r| {
+            r.set("StructTreeRoot", sr_ref);
+            r.set("MarkInfo", mark_info);
+            r.set("Lang", PdfString::from_text(lang));
+            r.set("ViewerPreferences", vp);
+            r.set("Metadata", meta_ref);
+        });
+        e.commit()
+    }
+
+    #[test]
+    fn merge_files_preserves_struct_tree_rolemap_idtree_disambiguation_headers_and_metadata() {
+        let doc_a = make_tagged_test_file(1, ("CustomA", "P"), "col_hdr", "en-US");
+        let doc_b = make_tagged_test_file(2, ("CustomB", "Span"), "col_hdr", "en-US");
+
+        // 1. Single-file merge preserves all tags and metadata intact.
+        let single = merge_files(&[(&doc_a, &[0])]).expect("single merge");
+        let s_root = single.root();
+        assert!(single.get(&s_root, "StructTreeRoot").as_dict().is_some());
+        assert_eq!(
+            single
+                .get(&s_root, "MarkInfo")
+                .as_dict()
+                .and_then(|d| single.get(d, "Marked").as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            single
+                .get(&s_root, "Lang")
+                .as_string()
+                .map(PdfString::to_text),
+            Some("en-US".to_owned())
+        );
+        assert_eq!(
+            single
+                .get(&s_root, "ViewerPreferences")
+                .as_dict()
+                .and_then(|d| single.get(d, "DisplayDocTitle").as_bool()),
+            Some(true)
+        );
+        assert!(single.get(&s_root, "Metadata").as_stream().is_some());
+
+        // 2. Two-file merge disambiguates colliding "col_hdr" -> "doc2_col_hdr" and updates
+        // /Headers references while merging /RoleMap, /ParentTree, and /IDTree.
+        let merged = merge_files(&[(&doc_a, &[0]), (&doc_b, &[0])]).expect("two-file merge");
+        assert_eq!(merged.page_count(), 2);
+        let root = merged.root();
+        let sr = merged
+            .get(&root, "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let rm = merged
+            .get(&sr, "RoleMap")
+            .as_dict()
+            .cloned()
+            .expect("RoleMap");
+        assert!(rm.contains_key("CustomA"));
+        assert!(rm.contains_key("CustomB"));
+
+        let id_entries = read_name_tree(&merged, sr.get("IDTree").expect("IDTree"));
+        let ids: Vec<String> = id_entries.iter().map(|(k, _)| k.to_text()).collect();
+        assert!(ids.contains(&"col_hdr".to_owned()), "ids: {ids:?}");
+        assert!(ids.contains(&"doc2_col_hdr".to_owned()), "ids: {ids:?}");
+        // Page 1 of doc_b was NOT copied, so its ID must be pruned!
+        assert!(
+            !ids.contains(&"col_hdr_p1".to_owned()),
+            "uncopied page ID must be pruned: {ids:?}"
+        );
+
+        // Verify both pages have distinct valid /StructParents present in /ParentTree.
+        let sp0 = merged
+            .get(merged.page(0).expect("p0").dict(), "StructParents")
+            .as_int()
+            .expect("p0 StructParents");
+        let sp1 = merged
+            .get(merged.page(1).expect("p1").dict(), "StructParents")
+            .as_int()
+            .expect("p1 StructParents");
+        assert_ne!(sp0, sp1);
+        let pt = read_number_tree(&merged, sr.get("ParentTree").expect("ParentTree"));
+        assert!(pt.iter().any(|(k, _)| *k == sp0));
+        assert!(pt.iter().any(|(k, _)| *k == sp1));
+        assert!(
+            merged
+                .get(&sr, "ParentTreeNextKey")
+                .as_int()
+                .is_some_and(|n| n > sp0.max(sp1))
+        );
+
+        // Verify page 1's TD /A /Headers was updated to ["doc2_col_hdr"]!
+        let p1_arr_obj = pt
+            .iter()
+            .find(|(k, _)| *k == sp1)
+            .map(|(_, v)| merged.resolve(v))
+            .expect("p1 ParentTree entry");
+        let p1_arr = p1_arr_obj.as_array().expect("p1 MCID array");
+        let td_ref = p1_arr[1].as_reference().expect("TD ref");
+        let td_dict = merged.object(td_ref).as_dict().cloned().expect("TD dict");
+        let td_attr = merged.get(&td_dict, "A").as_dict().cloned().expect("TD /A");
+        let headers = merged
+            .get(&td_attr, "Headers")
+            .as_array()
+            .expect("TD /Headers")
+            .iter()
+            .filter_map(|o| merged.resolve(o).as_string().map(PdfString::to_text))
+            .collect::<Vec<_>>();
+        assert_eq!(headers, vec!["doc2_col_hdr".to_owned()]);
+
+        // 3. Split subset (page 1 only of 2-page doc_b): page 0's tags are pruned, page 1's kept.
+        let split_p1 = merge_files(&[(&doc_b, &[1])]).expect("split page 1");
+        assert_eq!(split_p1.page_count(), 1);
+        let s_sr = split_p1
+            .get(&split_p1.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("split StructTreeRoot");
+        let split_ids: Vec<String> = read_name_tree(&split_p1, s_sr.get("IDTree").expect("IDTree"))
+            .into_iter()
+            .map(|(k, _)| k.to_text())
+            .collect();
+        assert_eq!(split_ids, vec!["col_hdr_p1".to_owned()]);
     }
 }

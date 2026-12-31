@@ -10,7 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rupdf_core::Rect;
 
-use super::appearance::{AppearanceInfo, VisibleAppearance, build_appearance_stream};
+use super::appearance::{
+    AppearanceInfo, VisibleAppearance, build_appearance_stream, signature_description,
+};
 use super::asn1::Element;
 use super::certificate::Certificate;
 use super::chain::{self, CertificateChain, Usage};
@@ -25,6 +27,7 @@ use crate::protect::read;
 use crate::syntax::write::{WriteMode, WriteOptions, write};
 use crate::syntax::{
     Dict, Edit, File, ObjRef, Object, OpenOptions, PdfDate, PdfString, PdfVersion,
+    read_number_tree, write_number_tree,
 };
 
 /// Minimum reserved size in bytes for `/Contents` DER payloads.
@@ -485,6 +488,7 @@ pub fn sign_document_with_report(
         if let Some(lock) = &options.field_lock {
             field_dict.set("Lock", lock.to_dict("SigFieldLock", false));
         }
+        let mut visible_tag: Option<(usize, String)> = None;
         if let Some(vis) = &options.appearance {
             let page = base.page(vis.page)?;
             let pdf_rect = page.geometry(&base).to_pdf().transform_rect(vis.rect);
@@ -497,27 +501,45 @@ pub fn sign_document_with_report(
             // NoView (32), and ToggleNoView (256) cleared.
             let cur_flags = base.get(&field_dict, "F").as_int().unwrap_or(0);
             field_dict.set("F", (cur_flags | 4) & !(1 | 2 | 32 | 256));
+            let desc = signature_description(vis, &appearance_info);
+            if read::text(&base, &field_dict, "Contents").is_none_or(|c| c.trim().is_empty()) {
+                field_dict.set("Contents", PdfString::from_text(&desc));
+            }
+            if read::text(&base, &field_dict, "TU").is_none_or(|c| c.trim().is_empty()) {
+                field_dict.set("TU", PdfString::from_text(&desc));
+            }
+            visible_tag = Some((vis.page, desc));
         }
         edit.set(field_id, field_dict);
+        if let Some((vis_page, desc)) = visible_tag {
+            tag_visible_signature_widget(&mut edit, field_id, vis_page, &desc)?;
+        }
     } else {
-        let (page_index, pdf_rect, ap_ref) = match &options.appearance {
+        let (page_index, pdf_rect, ap_ref, visible_desc) = match &options.appearance {
             Some(vis) => {
                 let page = base.page(vis.page)?;
                 let pdf_rect = page.geometry(&base).to_pdf().transform_rect(vis.rect);
                 let form_ref = build_appearance_stream(&mut edit, vis, pdf_rect, &appearance_info);
-                (vis.page, pdf_rect, Some(form_ref))
+                let desc = signature_description(vis, &appearance_info);
+                (vis.page, pdf_rect, Some(form_ref), Some(desc))
             }
-            None => (0, Rect::new(0.0, 0.0, 0.0, 0.0), None),
+            None => (0, Rect::new(0.0, 0.0, 0.0, 0.0), None, None),
         };
-        attach_new_signature_field(
+        let widget_ref = attach_new_signature_field(
             &mut edit,
-            &target_name,
-            sig_obj_ref,
-            page_index,
-            pdf_rect,
-            ap_ref,
-            options.field_lock.as_ref(),
+            &NewSignatureWidget {
+                field_name: &target_name,
+                sig_obj_ref,
+                page_index,
+                pdf_rect,
+                ap_ref,
+                field_lock: options.field_lock.as_ref(),
+                description: visible_desc.as_deref(),
+            },
         )?;
+        if let Some(desc) = visible_desc {
+            tag_visible_signature_widget(&mut edit, widget_ref, page_index, &desc)?;
+        }
     }
 
     set_sig_flags(&mut edit, 3);
@@ -721,12 +743,15 @@ pub fn add_document_timestamp(
 
     attach_new_signature_field(
         &mut edit,
-        &field_name,
-        ts_obj_ref,
-        0,
-        Rect::new(0.0, 0.0, 0.0, 0.0),
-        None,
-        None,
+        &NewSignatureWidget {
+            field_name: &field_name,
+            sig_obj_ref: ts_obj_ref,
+            page_index: 0,
+            pdf_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+            ap_ref: None,
+            field_lock: None,
+            description: None,
+        },
     )?;
     set_sig_flags(&mut edit, 3);
 
@@ -1830,16 +1855,21 @@ fn open_with_password(bytes: Vec<u8>, password: Option<&str>) -> Result<File, Pr
     Ok(File::open(Arc::from(bytes), &options)?)
 }
 
-fn attach_new_signature_field(
-    edit: &mut Edit,
-    field_name: &str,
+struct NewSignatureWidget<'a> {
+    field_name: &'a str,
     sig_obj_ref: ObjRef,
     page_index: usize,
     pdf_rect: Rect,
     ap_ref: Option<ObjRef>,
-    field_lock: Option<&FieldLock>,
+    field_lock: Option<&'a FieldLock>,
+    description: Option<&'a str>,
+}
+
+fn attach_new_signature_field(
+    edit: &mut Edit,
+    spec: &NewSignatureWidget<'_>,
 ) -> Result<ObjRef, ProtectError> {
-    let page = edit.file().page(page_index)?;
+    let page = edit.file().page(spec.page_index)?;
     let page_id = page.id().ok_or(ProtectError::Unsupported(
         "signing a file with inline page dictionary",
     ))?;
@@ -1848,18 +1878,22 @@ fn attach_new_signature_field(
     widget.set("Type", Object::name("Annot"));
     widget.set("Subtype", Object::name("Widget"));
     widget.set("FT", Object::name("Sig"));
-    widget.set("T", PdfString::from_text(field_name));
-    widget.set("V", sig_obj_ref);
-    widget.set("Rect", read::rect_object(pdf_rect));
+    widget.set("T", PdfString::from_text(spec.field_name));
+    widget.set("V", spec.sig_obj_ref);
+    widget.set("Rect", read::rect_object(spec.pdf_rect));
     // Print (4) | Locked (128) = 132.
     widget.set("F", 132);
     widget.set("P", page_id);
-    if let Some(ap_form) = ap_ref {
+    if let Some(desc) = spec.description.filter(|s| !s.trim().is_empty()) {
+        widget.set("Contents", PdfString::from_text(desc));
+        widget.set("TU", PdfString::from_text(desc));
+    }
+    if let Some(ap_form) = spec.ap_ref {
         let mut ap = Dict::new();
         ap.set("N", ap_form);
         widget.set("AP", ap);
     }
-    if let Some(lock) = field_lock {
+    if let Some(lock) = spec.field_lock {
         widget.set("Lock", lock.to_dict("SigFieldLock", false));
     }
     let field_ref = edit.add(widget);
@@ -1885,6 +1919,187 @@ fn attach_new_signature_field(
     }
 
     Ok(field_ref)
+}
+
+/// Wires a visible signature widget into an existing `/StructTreeRoot` as a `Form` structure
+/// element with an `/OBJR` child, assigns `/StructParent` on the widget, updates `/ParentTree`
+/// and `/ParentTreeNextKey`, and ensures the target page specifies `/Tabs /S`.
+fn tag_visible_signature_widget(
+    edit: &mut Edit,
+    widget_ref: ObjRef,
+    page_index: usize,
+    description: &str,
+) -> Result<(), ProtectError> {
+    let snap = edit.file().clone();
+    let root = snap.root();
+    let Some(mut sr_dict) = snap.get(&root, "StructTreeRoot").as_dict().cloned() else {
+        return Ok(());
+    };
+    let page = snap.page(page_index)?;
+    let Some(page_id) = page.id() else {
+        return Ok(());
+    };
+
+    // Ensure `/Tabs /S` on the page holding the visible signature annotation (ISO 14289-1, 7.18.3).
+    if read::name(&snap, page.dict(), "Tabs").as_deref() != Some("S") {
+        edit.update_dict(page_id, |d| d.set("Tabs", Object::name("S")))?;
+    }
+
+    // Do not duplicate if the existing signature field was already tagged via `/OBJR`.
+    if struct_tree_references_annot(&snap, &sr_dict, widget_ref.number) {
+        return Ok(());
+    }
+
+    let (sr_ref, sr_was_inline) = match root.get("StructTreeRoot").and_then(Object::as_reference) {
+        Some(r) if snap.object(r).as_dict().is_some() => (r, false),
+        _ => (edit.allocate(), true),
+    };
+
+    // Attach inside the top-level `Document` element when present so PDF/UA-2's single-root
+    // `Document` invariant and PDF/UA-1 hierarchy both stay valid.
+    let single_doc_ref = sr_dict
+        .get("K")
+        .and_then(Object::as_reference)
+        .filter(|&r| {
+            snap.object(r)
+                .as_dict()
+                .and_then(|d| read::name(&snap, d, "S"))
+                .is_some_and(|s| matches!(s.as_str(), "Document" | "Part" | "Sect"))
+        });
+
+    let (attach_parent, inherited_ns) = match single_doc_ref {
+        Some(doc_ref) => {
+            let ns = snap
+                .object(doc_ref)
+                .as_dict()
+                .and_then(|d| d.get("NS").cloned());
+            (doc_ref, ns)
+        }
+        None => (sr_ref, None),
+    };
+
+    let mut objr = Dict::new();
+    objr.set("Type", Object::name("OBJR"));
+    objr.set("Pg", page_id);
+    objr.set("Obj", widget_ref);
+
+    let mut form_elem = Dict::new();
+    form_elem.set("Type", Object::name("StructElem"));
+    form_elem.set("S", Object::name("Form"));
+    form_elem.set("P", attach_parent);
+    form_elem.set("Pg", page_id);
+    if !description.trim().is_empty() {
+        form_elem.set("Alt", PdfString::from_text(description));
+    }
+    if let Some(ns) = inherited_ns {
+        form_elem.set("NS", ns);
+    }
+    form_elem.set("K", objr);
+    let form_elem_ref = edit.add(form_elem);
+
+    if let Some(doc_ref) = single_doc_ref {
+        let mut kids: Vec<Object> = match snap
+            .object(doc_ref)
+            .as_dict()
+            .and_then(|d| d.get("K").cloned())
+        {
+            Some(Object::Array(arr)) => Vec::clone(&arr),
+            Some(single) => vec![single],
+            None => Vec::new(),
+        };
+        kids.push(Object::Reference(form_elem_ref));
+        edit.update_dict(doc_ref, |d| {
+            if kids.len() == 1 {
+                d.set("K", kids.remove(0));
+            } else {
+                d.set("K", kids);
+            }
+        })?;
+    } else {
+        let mut kids: Vec<Object> = match sr_dict.get("K").cloned() {
+            Some(Object::Array(arr)) => Vec::clone(&arr),
+            Some(single) => vec![single],
+            None => Vec::new(),
+        };
+        kids.push(Object::Reference(form_elem_ref));
+        if kids.len() == 1 {
+            sr_dict.set("K", kids.remove(0));
+        } else {
+            sr_dict.set("K", kids);
+        }
+    }
+
+    // Allocate a fresh `/StructParent` key in `/ParentTree` and write it onto the widget.
+    let mut pt_entries = sr_dict
+        .get("ParentTree")
+        .map(|pt| read_number_tree(&snap, pt))
+        .unwrap_or_default();
+    let mut next_key = snap
+        .get(&sr_dict, "ParentTreeNextKey")
+        .as_int()
+        .unwrap_or(0)
+        .max(0);
+    for &(k, _) in &pt_entries {
+        if k >= next_key {
+            next_key = k.saturating_add(1);
+        }
+    }
+    pt_entries.push((next_key, Object::Reference(form_elem_ref)));
+    let new_pt_obj = write_number_tree(edit, pt_entries);
+    let new_pt_ref = match new_pt_obj {
+        Object::Reference(r) => r,
+        other => edit.add(other),
+    };
+
+    edit.update_dict(widget_ref, |d| d.set("StructParent", next_key))?;
+    sr_dict.set("ParentTree", new_pt_ref);
+    sr_dict.set("ParentTreeNextKey", next_key.saturating_add(1));
+    edit.set(sr_ref, sr_dict);
+    if sr_was_inline {
+        edit.update_root(|r| r.set("StructTreeRoot", sr_ref));
+    }
+
+    Ok(())
+}
+
+fn struct_tree_references_annot(file: &File, sr_dict: &Dict, annot_num: u32) -> bool {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<(Object, usize)> = Vec::new();
+    if let Some(k) = sr_dict.get("K") {
+        stack.push((k.clone(), 0));
+    }
+    while let Some((item, depth)) = stack.pop() {
+        if depth >= 256 {
+            continue;
+        }
+        if let Some(r) = item.as_reference()
+            && !visited.insert(r.number)
+        {
+            continue;
+        }
+        match file.resolve(&item) {
+            Object::Array(items) => {
+                for child in items.iter() {
+                    stack.push((child.clone(), depth + 1));
+                }
+            }
+            Object::Dict(dict) => {
+                if read::name(file, &dict, "Type").as_deref() == Some("OBJR")
+                    && dict
+                        .get("Obj")
+                        .and_then(Object::as_reference)
+                        .is_some_and(|r| r.number == annot_num)
+                {
+                    return true;
+                }
+                if let Some(k) = dict.get("K") {
+                    stack.push((k.clone(), depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn set_sig_flags(edit: &mut Edit, flags: i64) {
@@ -2763,6 +2978,141 @@ mod tests {
                 .any(|w| w.contains("signing certificate") && w.contains("not yet valid until")),
             "expected not-yet-valid certificate warning, got {:?}",
             not_yet_valid.warnings
+        );
+    }
+
+    #[test]
+    fn visible_signature_on_tagged_pdfua1_tags_form_objr_contents_and_stays_conformant() {
+        use crate::writer::{Conformance, PdfUaLevel, XmpPacket, check_conformance};
+
+        let mut edit = Edit::new(&File::empty());
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            read::rect_object(Rect::new(0.0, 0.0, 612.0, 792.0)),
+        );
+        let stm_ref = edit.add(Stream::new(Dict::new(), b"/Artifact BMC q Q EMC".to_vec()));
+        page.set("Contents", stm_ref);
+        let _ = edit.insert_page(0, page).expect("page 0");
+
+        let sr_ref = edit.allocate();
+        let doc_ref = edit.allocate();
+        let mut doc_elem = Dict::new();
+        doc_elem.set("Type", Object::name("StructElem"));
+        doc_elem.set("S", Object::name("Document"));
+        doc_elem.set("P", sr_ref);
+        edit.set(doc_ref, doc_elem);
+
+        let pt_obj = write_number_tree(&mut edit, Vec::new());
+        let pt_ref = edit.add(pt_obj);
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        sr.set("ParentTree", pt_ref);
+        sr.set("ParentTreeNextKey", 0_i64);
+        edit.set(sr_ref, sr);
+
+        let mut mark = Dict::new();
+        mark.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+        edit.update_root(|r| {
+            r.set("StructTreeRoot", sr_ref);
+            r.set("MarkInfo", mark);
+            r.set("Lang", PdfString::from_text("en-US"));
+            r.set("ViewerPreferences", vp);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Signed Accessible Document".to_owned());
+        xmp.pdfua_part = Some(1);
+        xmp.write_to_edit(&mut edit);
+
+        let base_bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes base");
+        let base = File::open(Arc::from(base_bytes), &OpenOptions::default()).expect("opens base");
+
+        let signer = testing::signer();
+        let signed = sign_document(
+            &base,
+            &signer,
+            &SignOptions {
+                level: SignatureLevel::PadesBB,
+                appearance: Some(VisibleAppearance::new(
+                    0,
+                    Rect::new(36.0, 36.0, 240.0, 100.0),
+                )),
+                reason: Some("Approved".to_owned()),
+                signing_time: Some(testing::NOW),
+                ..SignOptions::default()
+            },
+        )
+        .expect("visibly signs tagged PDF/UA-1");
+
+        // 1. Cryptographic signature verifies cleanly over the entire signed file.
+        let verify_reports = verify(
+            &signed,
+            &VerifyOptions {
+                roots: vec![test_root()],
+                validation_time: Some(testing::NOW),
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("verifies");
+        assert_eq!(verify_reports.len(), 1);
+        assert!(verify_reports[0].digest_matches);
+        assert_eq!(verify_reports[0].signature_check, SignatureCheck::Valid);
+        assert_eq!(verify_reports[0].coverage, ByteRangeCoverage::WholeFile);
+
+        // 2. Visible widget has /Contents, /TU, /StructParent, /Tabs /S, and Form /OBJR in /ParentTree.
+        let base_p0_id = base.page(0).expect("base page 0").id();
+        let p0 = signed.page(0).expect("page 0");
+        assert_eq!(p0.id(), base_p0_id);
+        assert_eq!(read::name(&signed, p0.dict(), "Tabs").as_deref(), Some("S"));
+        let annots = read::array(&signed, p0.dict(), "Annots");
+        assert_eq!(annots.len(), 1);
+        let w_ref = annots[0].as_reference().expect("widget ref");
+        let w_dict = signed
+            .object(w_ref)
+            .as_dict()
+            .cloned()
+            .expect("widget dict");
+        let contents = read::text(&signed, &w_dict, "Contents").expect("/Contents");
+        assert!(contents.contains("Digital signature"), "got {contents:?}");
+        let sp = read::int(&signed, &w_dict, "StructParent").expect("/StructParent");
+
+        let clean_sr = signed
+            .get(&signed.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let pt = read_number_tree(&signed, clean_sr.get("ParentTree").expect("ParentTree"));
+        let form_ref = pt
+            .iter()
+            .find(|(k, _)| *k == sp)
+            .and_then(|(_, v)| v.as_reference())
+            .expect("ParentTree Form entry");
+        let form_dict = signed
+            .object(form_ref)
+            .as_dict()
+            .cloned()
+            .expect("Form StructElem");
+        assert_eq!(
+            read::name(&signed, &form_dict, "S").as_deref(),
+            Some("Form")
+        );
+        let objr = signed
+            .get(&form_dict, "K")
+            .as_dict()
+            .cloned()
+            .expect("OBJR dict");
+        assert_eq!(read::name(&signed, &objr, "Type").as_deref(), Some("OBJR"));
+        assert_eq!(objr.get("Obj").and_then(Object::as_reference), Some(w_ref));
+
+        // 3. Visibly signed PDF/UA-1 passes conformance with 0 violations!
+        let ua_rep = check_conformance(&signed, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            ua_rep.violations.is_empty(),
+            "visibly signed PDF/UA-1 must have 0 violations: {:?}",
+            ua_rep.violations
         );
     }
 }

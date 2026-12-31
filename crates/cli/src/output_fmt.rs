@@ -3,8 +3,9 @@
 use std::borrow::Cow;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use rupdf::{NotesPlacement, OfficeOptions, TrackedChanges};
@@ -21,6 +22,8 @@ use rupdf_ocr::OcrOutputFormat;
 use rupdf_output::OutputFormat;
 use rupdf_pdf::PdfDocument;
 use rupdf_pdf::resource::LoaderOptions;
+use rupdf_pdf::syntax::File as PdfFile;
+use rupdf_pdf::syntax::write::{WriteOptions as PdfWriteOptions, save as save_pdf_file};
 use rupdf_render::{AlphaChannel, Depth, Pixmap, Samples};
 use rupdf_stext::{ReadingOrder, StextOptions, TextDevice, TextPage};
 
@@ -979,11 +982,113 @@ pub(crate) fn pixmap_into_image_data(pixmap: Pixmap) -> CliResult<ImageData> {
     pixmap_to_image_data(&pixmap)
 }
 
-/// Writes `bytes` to `path` (or to `io.stdout` when `path == "-"`).
+/// Monotonic per-process counter ensuring sibling staging paths never collide across threads.
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Staging-path guard that writes to a sibling temporary file (`<dir>/.<name>.rupdf-tmp-<pid>-<seq>`)
+/// and atomically renames it into `final_path` only when [`Self::commit`] is called.
+///
+/// Dropping an uncommitted guard removes the temporary file automatically so failed or refused
+/// operations (such as a refused `--pdfua` or `--pdfa` conversion) never leave a partial or broken
+/// file at the destination path.
+pub(crate) struct AtomicOutputPath {
+    final_path: PathBuf,
+    temp_path: PathBuf,
+    committed: bool,
+}
+
+impl AtomicOutputPath {
+    /// Prepares parent directories and returns a fresh sibling staging path for `final_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Io`] if parent directories cannot be created.
+    pub(crate) fn new(final_path: impl AsRef<Path>) -> CliResult<Self> {
+        let final_path = final_path.as_ref().to_path_buf();
+        if let Some(parent) = final_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let base_name = final_path
+            .file_name()
+            .map_or_else(|| "output".to_owned(), |n| n.to_string_lossy().into_owned());
+        let tmp_name = format!(".{base_name}.rupdf-tmp-{pid}-{seq}");
+        let temp_path = match final_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+        Ok(Self {
+            final_path,
+            temp_path,
+            committed: false,
+        })
+    }
+
+    /// Returns the sibling staging path to write output bytes into before [`Self::commit`].
+    #[must_use]
+    pub(crate) fn temp_path(&self) -> &Path {
+        &self.temp_path
+    }
+
+    /// Atomically moves the staged file into its final destination path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::Io`] if the rename fails (the staging file is removed on drop).
+    pub(crate) fn commit(mut self) -> CliResult<()> {
+        if let Err(err) = fs::rename(&self.temp_path, &self.final_path) {
+            if matches!(
+                err.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::PermissionDenied
+            ) && self.final_path.exists()
+            {
+                fs::remove_file(&self.final_path)?;
+                fs::rename(&self.temp_path, &self.final_path)?;
+            } else {
+                return Err(err.into());
+            }
+        }
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for AtomicOutputPath {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+/// Saves a `PDF` [`PdfFile`] to `output_path` atomically via a sibling temporary file so any write
+/// failure never leaves a partial file at `output_path`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Io`] on write failure.
+/// Returns [`CliError`] if serialization or atomic rename fails.
+pub(crate) fn save_pdf_atomic(
+    file: &PdfFile,
+    output_path: &str,
+    opts: &PdfWriteOptions,
+) -> CliResult<()> {
+    if is_null_output(output_path) {
+        return Ok(());
+    }
+    let staging = AtomicOutputPath::new(output_path)?;
+    save_pdf_file(file, staging.temp_path(), opts)?;
+    staging.commit()
+}
+
+/// Writes `bytes` to `path` (atomically via a sibling staging file), discarding for null sinks or
+/// streaming to `io.stdout` when `path` is `None` or `"-"`.
+///
+/// # Errors
+///
+/// Returns [`CliError::Io`] if creating directories, writing, or renaming fails.
 pub(crate) fn write_output_bytes(
     io: &mut RunIo<'_>,
     path: Option<&str>,
@@ -995,14 +1100,11 @@ pub(crate) fn write_output_bytes(
             io.stdout.flush()?;
             Ok(())
         }
+        Some(dest) if is_null_output(dest) => Ok(()),
         Some(dest) => {
-            if let Some(parent) = Path::new(dest).parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(dest, bytes)?;
-            Ok(())
+            let staging = AtomicOutputPath::new(dest)?;
+            fs::write(staging.temp_path(), bytes)?;
+            staging.commit()
         }
     }
 }
@@ -1044,6 +1146,37 @@ pub(crate) const fn is_stext_backed_format(fmt: OutputFormat) -> bool {
             | OutputFormat::StextJson
             | OutputFormat::Markdown
             | OutputFormat::Csv
+            | OutputFormat::Docx
+            | OutputFormat::Odt
+            | OutputFormat::Xlsx
+            | OutputFormat::Ods
+            | OutputFormat::Pptx
+            | OutputFormat::Epub
+    )
+}
+
+/// Returns `true` when `fmt` always writes all selected pages into a single output file (never
+/// fanning out into per-page numbered filenames), making atomic sibling staging safe.
+#[must_use]
+pub(crate) const fn is_single_file_output_format(fmt: OutputFormat) -> bool {
+    matches!(
+        fmt,
+        OutputFormat::Pdf
+            | OutputFormat::Cbz
+            | OutputFormat::Pcl
+            | OutputFormat::Pclm
+            | OutputFormat::PostScript
+            | OutputFormat::Pwg
+            | OutputFormat::Urf
+            | OutputFormat::Text
+            | OutputFormat::FlatText
+            | OutputFormat::Html
+            | OutputFormat::Xhtml
+            | OutputFormat::StextXml
+            | OutputFormat::StextJson
+            | OutputFormat::Markdown
+            | OutputFormat::Csv
+            | OutputFormat::Trace
             | OutputFormat::Docx
             | OutputFormat::Odt
             | OutputFormat::Xlsx
@@ -1255,5 +1388,52 @@ mod tests {
             assert!(!opts.skip_system_fonts);
             assert!(!opts.skip_images_and_clips);
         }
+    }
+
+    #[test]
+    fn beta5_atomic_output_path_cleans_up_on_drop_and_commits_on_success() {
+        let dir = env::temp_dir().join(format!(
+            "rupdf-atomic-out-test-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        // 1. Uncommitted drop deletes staging file and leaves no destination file behind.
+        let aborted_dst = dir.join("refused.pdf");
+        let staged_tmp = {
+            let guard = AtomicOutputPath::new(&aborted_dst).expect("create guard");
+            let tmp = guard.temp_path().to_path_buf();
+            fs::write(&tmp, b"%PDF-1.7 partial").expect("write staged partial");
+            assert!(tmp.exists());
+            assert!(!aborted_dst.exists());
+            tmp
+        };
+        assert!(
+            !staged_tmp.exists(),
+            "dropping uncommitted guard must remove staging temp file"
+        );
+        assert!(
+            !aborted_dst.exists(),
+            "aborted conversion must not create destination file"
+        );
+
+        // 2. Committed guard moves staged bytes atomically into place and overwrites cleanly.
+        let ok_dst = dir.join("ok.pdf");
+        let guard1 = AtomicOutputPath::new(&ok_dst).expect("create commit guard 1");
+        let tmp1 = guard1.temp_path().to_path_buf();
+        fs::write(&tmp1, b"first-version").expect("write first version");
+        guard1.commit().expect("commit first version");
+        assert!(!tmp1.exists());
+        assert_eq!(fs::read(&ok_dst).expect("read first"), b"first-version");
+
+        let guard2 = AtomicOutputPath::new(&ok_dst).expect("create commit guard 2");
+        let tmp2 = guard2.temp_path().to_path_buf();
+        fs::write(&tmp2, b"second-version").expect("write second version");
+        guard2.commit().expect("commit second version");
+        assert!(!tmp2.exists());
+        assert_eq!(fs::read(&ok_dst).expect("read second"), b"second-version");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

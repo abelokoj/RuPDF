@@ -170,6 +170,8 @@ pub(super) struct Span {
     /// Whether the element starts here, and is not the rest of one that a block interrupted.
     pub(super) is_start: bool,
     pub(super) is_end: bool,
+    /// Whether this span carries generated `::marker` content for a list item.
+    pub(super) is_marker: bool,
 }
 
 /// Content of a paragraph at a byte offset of its text.
@@ -270,6 +272,18 @@ impl BoxTree {
     pub(super) fn root_style(&self) -> &Arc<Style> {
         self.root
             .map_or(Style::initial(), |root| &self.get(root).style)
+    }
+
+    /// Returns all line-paragraph boxes in the tree for parallel pre-shaping.
+    pub(super) fn line_paragraphs(&self) -> Vec<(BoxId, &Paragraph)> {
+        self.boxes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| match &item.kind {
+                BoxKind::Lines(paragraph) => Some((BoxId(idx as u32), paragraph)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Returns the names of the pages that boxes ask for.
@@ -736,10 +750,10 @@ impl Builder<'_> {
             if style.list_position == ListPosition::Inside {
                 self.push_marker(&mut flow, &own, node);
             } else {
-                let mut inside = Flow::new(&own, None);
+                let mut inside = Flow::new(&own, Some(node));
                 self.push_marker(&mut inside, &own, node);
                 if !inside.paragraph.paragraph.items.is_empty() {
-                    marker = Some(self.finish_flow(inside, &own, None));
+                    marker = Some(self.finish_flow(inside, &own, Some(node)));
                 }
             }
         }
@@ -1038,16 +1052,17 @@ impl Builder<'_> {
         let own = Arc::new(own.with_changes(&flow.style, &style));
         let first = &text[..end];
         let source = node.map(|node| (node, 0));
+        let owner = flow.paragraph.current_node().or(node);
         if own.float == Float::None {
-            flow.paragraph.open(&own, None);
+            flow.paragraph.open_pseudo(&own, owner);
             let length = flow.paragraph.push_text(first, &own, source);
             flow.paragraph.close();
             flow.paragraph
                 .push_text(&text[end..], &style, node.map(|node| (node, length)));
         } else {
-            let mut inside = Flow::new(&own, None);
+            let mut inside = Flow::new(&own, owner);
             let length = inside.paragraph.push_text(first, &own, source);
-            let id = self.finish_flow(inside, &own, None);
+            let id = self.finish_flow(inside, &own, owner);
             flow.paragraph.float(id);
             flow.paragraph
                 .push_text(&text[end..], &style, node.map(|node| (node, length)));
@@ -1076,13 +1091,13 @@ impl Builder<'_> {
         self.counters
             .enter(&own, ListNumbering::default(), self.level);
         if matches!(own.display, Display::Inline | Display::Contents) {
-            flow.paragraph.open(&own, None);
+            flow.paragraph.open_pseudo(&own, Some(node));
             self.push_items(flow, items, node, &own);
             flow.paragraph.close();
         } else if depth < MAX_DEPTH {
-            let mut inside = Flow::new(&own, None);
+            let mut inside = Flow::new(&own, Some(node));
             self.push_items(&mut inside, items, node, &own);
-            let id = self.finish_flow(inside, &own, None);
+            let id = self.finish_flow(inside, &own, Some(node));
             self.place(flow, id, &own);
         }
         Ok(())
@@ -1157,7 +1172,7 @@ impl Builder<'_> {
     }
 
     fn push_marker(&mut self, flow: &mut Flow, style: &Arc<Style>, node: NodeId) {
-        flow.paragraph.open(style, None);
+        flow.paragraph.open_marker(style, node);
         if let Content::Items(items) = &style.content {
             let items = Arc::clone(items);
             self.push_items(flow, &items, node, style);
@@ -1852,6 +1867,7 @@ impl ParagraphBuilder {
                     parent: None,
                     is_start: true,
                     is_end: true,
+                    is_marker: false,
                 }],
                 ..Paragraph::default()
             },
@@ -1896,6 +1912,27 @@ impl ParagraphBuilder {
         self.open.last().map_or(0, |(span, _)| *span)
     }
 
+    fn current_node(&self) -> Option<NodeId> {
+        self.paragraph.spans[self.current()].node
+    }
+
+    fn open_marker(&mut self, style: &Arc<Style>, node: NodeId) {
+        self.open(style, Some(node));
+        if let Some(span) = self.paragraph.spans.last_mut() {
+            span.is_marker = true;
+            span.is_start = false;
+        }
+    }
+
+    /// Opens a generated-content span (`::before`, `::after`, `::first-letter`) tied to its owner
+    /// element for structure tagging without recording duplicate DOM start marks.
+    fn open_pseudo(&mut self, style: &Arc<Style>, node: Option<NodeId>) {
+        self.open(style, node);
+        if let Some(span) = self.paragraph.spans.last_mut() {
+            span.is_start = false;
+        }
+    }
+
     fn open(&mut self, style: &Arc<Style>, node: Option<NodeId>) {
         if self.open.len() >= MAX_SPANS
             && let Some((_, count)) = self.open.last_mut()
@@ -1910,6 +1947,7 @@ impl ParagraphBuilder {
             parent: Some(self.current()),
             is_start: true,
             is_end: true,
+            is_marker: false,
         });
         let at = self.paragraph.text.len();
         self.paragraph.items.push(InlineItem::Open { at, span });

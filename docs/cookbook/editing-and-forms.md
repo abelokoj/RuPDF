@@ -151,7 +151,7 @@ rupdf stamp --remove wm-conf -o clean-bates.pdf paginated.pdf
 rupdf redact --pii email,ssn,card --regex "ACCT-[0-9]{8}" --preview --json disclosure.pdf
 
 # Step 2: Permanently scrub matched text/image pixels, remove embedded attachments,
-# and burn overlay text (exits 3 if zero matches found or uninspected attachments remain)
+# and burn overlay text (exits 1 if surviving text is detected, 3 on zero matches or uninspected attachments)
 rupdf redact --pii email,ssn,card --regex "ACCT-[0-9]{8}" --scrub-attachments \
   --overlay "[REDACTED]" -o disclosure-safe.pdf disclosure.pdf
 ```

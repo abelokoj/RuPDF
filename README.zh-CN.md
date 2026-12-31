@@ -12,7 +12,7 @@
 
 **RuPDF 用于读取、渲染、编辑、签名与脱敏 PDF 文件。** 它也能将 Office 套件、电子书、矢量图形和图像转换为 35+ 种输出格式。全部功能在单一纯 Rust 引擎内离线运行，零 C/C++ 依赖，覆盖 CLI、桌面阅读器、浏览器 WebViewer、MCP 服务器及六大语言绑定。
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.4-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.4"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.5"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
@@ -23,38 +23,43 @@
 
 <a href="#download">下载安装</a> · <a href="#quickstart">快速上手</a> · <a href="#features">核心功能</a> · <a href="#independent-benchmarks">基准测试</a> · <a href="#cli-and-sdks">SDK</a> · <a href="#security-and-safety">安全性</a> · <a href="#build-it-yourself">自行构建</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.4-168349?style=for-the-badge&logo=github&logoColor=white" alt="下载 v0.1.0-beta.4"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="下载 v0.1.0-beta.5"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="阅读文档"></a>
 
 </div>
 
 ---
 
-> **Beta 状态（`v0.1.0-beta.4`）：** 适用于评估试用、页面渲染、格式转换、文本提取及可校验流水线。对于具法律效力的 PDF/A 归档认证，请同时运行外部 [`veraPDF`](https://verapdf.org/)。详情请参阅[已知限制](docs/reference/known-limits.md)、[故障排查](docs/guides/troubleshooting.md)与 [`CHANGELOG.md`](CHANGELOG.md)。在线文档托管于 **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)**（镜像位于 [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)）。
+> **Beta 状态（`v0.1.0-beta.5`）：** 适用于评估试用、PDF 渲染、文本提取、验证式脱敏与文档转换。PDF/A 与 PDF/UA 写入仍处于活跃 Beta 阶段，关键归档或无障碍文件请使用外部 [`veraPDF`](https://verapdf.org/)（以及屏幕阅读器或 PAC）复核。详情请参阅[已知限制](docs/reference/known-limits.md)、[故障排查](docs/guides/troubleshooting.md)与 [`CHANGELOG.md`](CHANGELOG.md)。在线文档托管于 **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)**（镜像位于 [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)）。
+
+<p align="center">
+  <a href="docs/guides/viewer.md"><img src="docs/assets/viewer-preview.svg" alt="RuPDF 原生 GPU 桌面阅读器预览，展示带矢量散点图的科研 PDF 页面" width="900"></a>
+</p>
+<p align="center"><em><strong>RuPDF 原生 GPU 桌面阅读器（<code>rupdf-viewer</code>）。</strong> 多标签渲染、即时搜索、ICC 色彩管理、批注、AcroForm 表单与脱敏（<a href="docs/guides/viewer.md">阅读器指南</a>）。</em></p>
 
 <a id="download"></a><a id="install"></a>
 
 ## 📥 应该下载哪个文件？
 
-请从 **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4)** 获取经校验的 **`v0.1.0-beta.4`** 二进制文件与 `SHA256SUMS.txt`（Beta 阶段 crates.io、PyPI、npm、NuGet 与 Maven Central 尚未正式上线）：
+请从 **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)** 获取经校验的 **`v0.1.0-beta.5`** 二进制文件与 `SHA256SUMS.txt`（Beta 阶段 crates.io、PyPI、npm、NuGet 与 Maven Central 尚未正式上线）：
 
-| 使用目标 | 选择此文件（`v0.1.0-beta.4`） | 后续步骤 |
+| 使用目标 | 选择此文件（`v0.1.0-beta.5`） | 后续步骤 |
 |---|---|---|
-| **Windows 桌面阅读器** | `RuPDF-Viewer-v0.1.0-beta.4-windows-x64.msi` | 运行安装包（同样提供 `x86` 与 `arm64`） |
-| **Windows 命令行** | `rupdf-v0.1.0-beta.4-windows-x64.msi` | 运行安装包，打开终端执行 `rupdf --version` |
-| **macOS 桌面阅读器** | `RuPDF-Viewer-v0.1.0-beta.4-macos-universal.dmg` | 打开 `.dmg`，将 `RuPDF Viewer` 拖入应用程序 |
-| **macOS 命令行** | `rupdf-v0.1.0-beta.4-macos-universal.tar.gz` | 解压并将 `rupdf` 加入 `PATH` |
-| **Linux（Debian / Ubuntu）** | `rupdf_0.1.0.beta.4_amd64.deb` | 运行 `sudo apt install ./rupdf_0.1.0.beta.4_amd64.deb`（亦提供 `arm64`） |
-| **Linux（Fedora / RHEL 9+）** | `rupdf-0.1.0.beta.4-1.x86_64.rpm` | 运行 `sudo dnf install ./rupdf-0.1.0.beta.4-1.x86_64.rpm`（亦提供 `aarch64`） |
-| **旧版 Linux / Alpine / 容器** | `rupdf-v0.1.0-beta.4-linux-x86_64-musl.tar.gz` | 解压即可直接运行（零动态库依赖） |
-| **Python 3.9+（`pyrupdf`）** | 对应系统的 `pyrupdf-0.1.0b4-cp39-abi3-*.whl` | 在该目录运行 `pip install --find-links . pyrupdf --pre`（请**勿**安装 `rupdf`） |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.4.nupkg` | 运行 `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.4.jar` | 加入 classpath（自动解包并缓存内置 JNI 库） |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.4-android.aar` | 放入 `app/libs/`（内置全部 4 个 ABI） |
-| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.4-apple-xcframework.zip` | 解压并作为本地 Swift Package 依赖引入 |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.4.tar.gz` | 解压并对内置 tarball 运行 `npm install` |
+| **Windows 桌面阅读器** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | 运行安装包（同样提供 `x86` 与 `arm64`） |
+| **Windows 命令行** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | 运行安装包，打开终端执行 `rupdf --version` |
+| **macOS 桌面阅读器** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | 打开 `.dmg`，将 `RuPDF Viewer` 拖入应用程序 |
+| **macOS 命令行** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | 解压并将 `rupdf` 加入 `PATH` |
+| **Linux（Debian / Ubuntu）** | `rupdf_0.1.0.beta.5_amd64.deb` | 运行 `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb`（亦提供 `arm64`） |
+| **Linux（Fedora / RHEL 9+）** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | 运行 `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm`（亦提供 `aarch64`） |
+| **旧版 Linux / Alpine / 容器** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | 解压即可直接运行（零动态库依赖） |
+| **Python 3.9+（`pyrupdf`）** | 对应系统的 `pyrupdf-0.1.0b5-cp39-abi3-*.whl` | 在该目录运行 `pip install --find-links . pyrupdf --pre`（请**勿**安装 `rupdf`） |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | 运行 `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | 加入 classpath（自动解包并缓存内置 JNI 库） |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | 放入 `app/libs/`（内置全部 4 个 ABI） |
+| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | 解压并作为本地 Swift Package 依赖引入 |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | 解压并对内置 tarball 运行 `npm install` |
 
-从 `v0.1.0-beta.2` 升级 Debian `.deb` 需执行一次 `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.4_amd64.deb`。包内版本号已改用 `0.1.0~beta.4`，确保未来 `0.1.0` 正式版可平滑升级。C/C++ SDK、Cargo 特性裁剪与包管理器清单模板详见完整[安装指南](docs/getting-started/installation.md)。
+从 `v0.1.0-beta.2` 升级 Debian `.deb` 需执行一次 `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb`。包内版本号使用 `0.1.0~beta.5`，确保未来 `0.1.0` 正式版可平滑升级。C/C++ SDK、Cargo 特性裁剪与包管理器清单模板详见完整[安装指南](docs/getting-started/installation.md)。
 
 <a id="quickstart"></a>
 
@@ -64,7 +69,7 @@
 # 以 150 DPI 将页面渲染为 PNG
 rupdf draw -r 150 -o page-%d.png report.pdf
 
-# 按阅读顺序提取纯文本或 Markdown
+# 按阅读顺序提取纯文本（附加 --keep-hyphens 保留行尾连字符）
 rupdf draw -F txt -o report.txt report.pdf
 
 # 永久脱敏 PII 并移除全部内嵌附件（退出码 0 前自动二次扫描验证）
@@ -77,16 +82,12 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ## ✨ RuPDF 核心能力
 
-<p align="center">
-  <a href="docs/guides/viewer.md"><img src="docs/assets/viewer-preview.svg" alt="RuPDF GPU 桌面阅读器界面预览，展示带矢量散点图的科研 PDF 页面" width="880"></a>
-</p>
-
 | 领域 | 亮点 |
 |---|---|
 | 🖼️ **渲染与阅读** | 纯 Rust 软件光栅化器、ICC v2/v4 色彩管理、CMYK 叠印、600+ DPI 分带流式输出（`rupdf raster`）、原生 GPU 桌面阅读器（`rupdf-viewer`）及零框架浏览器 WebViewer（`apps/webviewer/`）。 |
-| 🔄 **29+ 输入转 35+ 输出** | 支持 PDF 1.0–2.0、EPS、DOCX/XLSX/PPTX、ODT/ODS/ODP、旧版 DOC/XLS/PPT、HWPX、EPUB、MOBI/AZW3、FB2、CHM、RTF、EML、HTML、Markdown、XPS、SVG、DjVu、OFD、漫画及 15+ 图像编解码。一键预设 `--preset <archive\|print\|web\|rag\|editable>` 导出 PDF、EPS、SVG、图像、打印流、Markdown、Office 或 EPUB。 |
-| ✍️ **编辑、表单与签名** | 不可变快照编辑、AcroForm 表单、CSV/JSON `multifill` 批量填充、XFDF/FDF、可移除印章与 Bates 编号、PDF/A（`1b`–`4f`）、PDF/UA、PDF/X、Factur-X/ZUGFeRD 发票及 SHA-256 PAdES / Ed25519 签名。 |
-| 🔍 **文本、表格、OCR 与 RAG** | 按页阅读顺序提取（`--order <auto\|stream\|layout\|visual\|tags>`）、5 策略表格识别、标题感知 RAG 分块（`rupdf chunks`）、三元组与模糊搜索、离线纯 Rust OCR（`ocrs`/`rten`）及 21 种条码制式。 |
+| 🔄 **29+ 输入转 35+ 输出** | 支持 PDF 1.0–2.0、EPS、DOCX/XLSX/PPTX、ODT/ODS/ODP、旧版 DOC/XLS/PPT、HWPX、EPUB、MOBI/AZW3、FB2、CHM、RTF、EML、HTML、Markdown、XPS、SVG、DjVu（`IW44`/`TXTz`/`DIRM`，不支持 `JB2`）、OFD、漫画及 15+ 图像编解码。一键预设 `--preset <archive\|print\|web\|rag\|editable>` 导出 PDF、EPS、SVG、图像、打印流、Markdown、Office 或 EPUB。 |
+| ✍️ **编辑、表单与签名** | 不可变快照编辑、AcroForm 表单、CSV/JSON `multifill` 批量填充、XFDF/FDF、可移除印章与 Bates 编号、PDF/A（`1b`–`4f`）与 PDF/UA（`1`/`2`）校验与 Beta 写入、PDF/X、Factur-X/ZUGFeRD 发票及 SHA-256 PAdES / Ed25519 签名。 |
+| 🔍 **文本、表格、OCR 与 RAG** | 按页阅读顺序提取（`--order <auto\|stream\|layout\|visual\|tags>`、`--keep-hyphens`）、5 策略表格识别、标题感知 RAG 分块（`rupdf chunks`）、三元组与模糊搜索、离线纯 Rust OCR（`ocrs`/`rten`）及 21 种条码制式。 |
 | 🔐 **真正脱敏与安全加固** | 清除内容流、光栅像素、链接目标、流式表单、OCG 图层名、页码标签、JPEG 元数据与全部附件，并强制执行覆盖字符串、非标准 PDF 名称与数据流的保存后验证。全工作区 `#![forbid(unsafe_code)]`、`--timeout` 与 `--strict-warnings`。 |
 | 🧩 **模块化 Crate、MCP 与 SDK** | 统一 `rupdf` Crate（7 个可叠加 Cargo 特性）、轻量 `ruoffice` Office Crate、43 子命令 CLI、11 工具沙箱化 MCP 服务器（`rupdf-mcp`），及 C11、C++20、.NET 8、Python（`pyrupdf`）、Java/Android、iOS/Swift 与 `@rupdf/wasm`。 |
 
@@ -94,22 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 独立基准测试（`v0.1.0-beta.3`，2026 年 12 月 30 日）
+## 📊 独立基准测试（`v0.1.0-beta.4`，2026 年 12 月 31 日）
 
-独立审计于 2026 年 12 月 30 日评测了已发布的 **`v0.1.0-beta.3`** 二进制文件（AMD Ryzen 7 6800H，Ubuntu 26.04/WSL，150 DPI 未压缩输出，未注明处均为单线程）。置信区间、完整数据表与 `v0.1.0-beta.4` 性能升级见[基准测试与验证](docs/benchmarks/index.md)，完整边界说明见[已知限制](docs/reference/known-limits.md)。
+独立审计于 2026 年 12 月 31 日评测了已发布的 **`v0.1.0-beta.4`** 二进制文件（AMD Ryzen 7 6800H，Ubuntu 26.04/WSL，150 DPI，绘图均为单线程）。完整表格、格式转换与 `v0.1.0-beta.5` 修复见[基准测试与验证](docs/benchmarks/index.md)，边界说明见[已知限制](docs/reference/known-limits.md)。
 
-| 基准项目 | RuPDF `beta.3` | MuPDF `1.28.7` | PDFium `162.0` | 说明与 `v0.1.0-beta.4` 更新 |
+| 基准项目 | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | 说明与 `v0.1.0-beta.5` 更新 |
 |---|---|---|---|---|
-| **视觉准确度**（1,509 份文件，2,252 次页面核验） | **`0 / 2,252`（`0.00%`）** | `24 / 2,303` | `3 / 2,294` | 226 份未见 GovDocs1 达 `0 / 355`（与 Xpdf 并列第一，相对 `beta.2` 零退化） |
-| **长篇书籍**（12 本已知 / 10 本新书，每文件启动） | **`19.1 s`** / **`14.5 s`** | `21.8 s` / `22.4 s` | `22.8 s` / `19.6 s` | 总耗时最低（hayro `32.8 s` / `26.1 s`）。常驻纯正文耗时 `18.9 s` / `14.2 s` |
-| **混合文件**（40 份已知 / 40 份新文件，每文件启动） | **`9.8 s`** / **`9.4 s`** | `10.1 s` / `10.2 s` | `11.4 s` / `10.2 s` | 纯正文耗时 PDFium `8.9 s` / `7.7 s`，RuPDF `9.3 s` / `8.5 s`，MuPDF `9.9 s` / `10.0 s`。`beta.4` 接入紧缩 1 位扫描（`U-08`）与 1:1 图像/矢量快速路径 |
-| **多线程**（300 页，8 线程，CLI） | **`2.63 s`** | `8.89 s` | 单线程 | 单线程 `7.15 s` 对比 MuPDF `10.2 s`。`beta.4` 新增动态任务窃取与单页分带并行 |
-| **文本速度**（40 份已知 / 40 份新文件） | `2.39 s` / `2.86 s` | `2.19 s` / **`1.80 s`** | `4.06 s` / `3.73 s` | `beta.3` 在文本命令中仍查询系统字体（`U-07`）。`beta.4` 启用 `skip_system_fonts`、`skip_images_and_clips` 与 Base 35 别名 |
-| **网页文本召回**（254 份，词数 / 含顺序） | **`97.98%`** / `93.58%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | `--order stream` 达 `95.86%`（`beta.4` 优化多栏/行序与连字符拼接，`U-10`） |
-| **损坏 PDF**（4,400 份新损坏文件） | **`0` 崩溃 / `0` 卡死**（打开 `3,835`） | `0` 崩溃（`1` 份 &gt;15 s） | `0` 崩溃（`2` 份 &gt;15 s） | hayro `805` 次崩溃，Poppler `10` 份 &gt;15 s。仅 RuPDF 打开的文件中 `39%` 呈空白并附警告 |
-| **印刷色彩**（500 块 CMYK 色块，CIE76） | 平均 `2.8` | 平均 **`0.2`** | 平均 `0.7` | 较 `beta.2` 的 `5.8` 明显改善（Poppler `5.0`）。`beta.4` 升级为 4D 铜版纸 CMYK 查找表，目标 `< 1.0` |
-| **PDF/A & PDF/UA**（完整 `veraPDF` 语料） | `1,026/1,333` PDF/A（`77%`），`119/240` PDF/UA | — | — | PDF/A 误报率 `6%`，**`10/10`** 转换并可见签名文件通过 `veraPDF`。`beta.4` 补齐 7 项转换校验与高频规则（`U-03`、`U-09`） |
-| **签名、脱敏与绘图** | **`18/18`** 签名，旧用例清除 `35/39` | — | — | `beta.4` 在 `--scrub-attachments` 下移除全部附件（`U-04`），扫描全部非标准 PDF 名称（`U-06`），并修复论文内嵌散点图（`U-01`） |
+| **混合文件**（40 新 / 40 已知，每文件启动） | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | 全部 8 项速度列总耗时第一。常驻纯正文 `8.4 s` / `10.5 s`（hayro `13.3 s` / `13.8 s`） |
+| **长篇文档**（10 新 / 12 已知，每文件启动） | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | 常驻纯正文 `21.9 s` / `24.9 s`（hayro `33.1 s` / `40.4 s`）。扫描件较 `beta.3` 快约 2 倍 |
+| **多线程**（300 页，8 线程，CLI） | **`2.7 s`** | `12.8 s` | 单线程 | 单线程 `8.3 s` 对比 MuPDF `13.5 s`。40 新文件峰值内存由 `156 MB` 降至 **`92 MB`**（典型 `28 MB`） |
+| **文本速度**（40 新 / 40 已知文件） | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | 默认多线程提取。单线程 `-T 1` 为 `1.50 s` 对比 MuPDF `1.51 s`（`beta.3` 为 `2.16 s`） |
+| **视觉准确度**（233 未见 / 1,283 既往文件） | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 未见 GovDocs1 零异常。既往集唯一差异是将 `Arial Black` 准确绘粗 |
+| **文本准确度**（254 网页 / 15 论文，词数与顺序） | `97.67%` / `93.57%` 与 `95.47%` / `96.51%` | `97.11%` / `97.93%` 与 `94.13%` / `98.17%` | `97.85%` / **`98.22%`** 与 `94.28%` / `98.06%` | 论文顺序由 `93.75%` 升至 `96.51%`。`beta.5` 新增 `--keep-hyphens`（`V-19`）与标签感知排序（`U-10`） |
+| **损坏 PDF**（3,800 份新损坏文件） | **`0` 崩溃 / `0` 卡死**（打开 `3,339`） | `0` 崩溃（`2` 份 &gt;15 s） | `0` 崩溃（`1` 份 &gt;15 s） | 打开率 `88%`（hayro `708` 次崩溃，Poppler `1` 次崩溃）。仅 RuPDF 打开的文件中 `42%` 呈空白并附警告 |
+| **脱敏与签名**（63 处隐藏位 / 18 份签名） | **`0` 泄漏**（`54` 清除，`9` 拒绝），**`18/18`** 签名 | — | — | 覆盖 45 旧 + 18 新测试零泄漏。`beta.5` 修复 `clean -S` CFF 字体子集化（`V-17`） |
+| **印刷色彩**（500 块 CMYK 色块，CIE76） | 平均 `4.0`（`beta.3` `2.8`） | 平均 **`0.2`** | 平均 `0.7` | 0% 黑墨改善（`1.7` 降至 `1.5`），高黑墨偏亮（`V-18`）。`beta.5` 引入黑点补偿与 500 色块外部 CI 门禁 |
+| **PDF/A & PDF/UA**（完整 `veraPDF` 语料） | **`1,162/1,333`** PDF/A（`87%`），`140/240` PDF/UA | — | — | `beta.5` 实现约 200 倍 PDF 写入加速（`V-03`）、粗斜体保留（`V-02`）、ODS（`V-07`）、宽表分页（`V-08`）、DjVu（`V-01`）及 PDF/UA 写入与标记修复（`V-04`–`V-06`、`V-11`） |
 
 ---
 
@@ -123,11 +124,11 @@ Beta 期间 Crate 尚未发布至 crates.io，请通过固定 Git 标签引入�
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 # 精简纯 PDF 构建：
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
 # 轻量纯 Office Crate（不含 JS、OCR 与条码依赖）：
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 ```
 
 ```rust
@@ -173,7 +174,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS 与 WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM 与 TS 参考](docs/reference/wasm-typescript.md) |
 | **C11 与 C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C、C++ 与 C# 参考](docs/reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C、C++ 与 C# 参考](docs/reference/c-cpp-csharp.md) |
-| **Java、Android 与 iOS** | `rupdf-java-0.1.0-beta.4.jar`、`rupdf-v0.1.0-beta.4-android.aar`、`RuPDF.xcframework` | [Java、Android 与 iOS](docs/reference/java-android.md) |
+| **Java、Android 与 iOS** | `rupdf-java-0.1.0-beta.5.jar`、`rupdf-v0.1.0-beta.5-android.aar`、`RuPDF.xcframework` | [Java、Android 与 iOS](docs/reference/java-android.md) |
 | **从其他工具迁移** | 并排 CLI 与 API 对照表 | [从 MuPDF 迁移](docs/migration/from-mupdf.md) · [从 PDFium / Poppler / qpdf 迁移](docs/migration/from-pdfium-poppler-qpdf.md) |
 
 ---

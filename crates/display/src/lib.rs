@@ -36,7 +36,7 @@ pub use image::{
 pub use list::{DisplayList, DisplayListBuilder, ReplayOptions};
 pub use paint::{BlendMode, FillRule, LineCap, LineJoin, Paint, StrokeStyle};
 pub use shading::{ColorFunction, Mesh, MeshPart, MeshVertex, Shading, ShadingKind};
-pub use structure::StructureRole;
+pub use structure::{ListNumbering, StructureAttributes, StructureRole, TableScope};
 pub use text::{GlyphDrawing, GlyphProgram, Text, TextFont, TextGlyph, TextSpan};
 pub use trace::TraceDevice;
 
@@ -47,5 +47,6 @@ const _: () = {
     assert_shared::<Image>();
     assert_shared::<PageOptions>();
     assert_shared::<Shading>();
+    assert_shared::<StructureAttributes>();
     assert_shared::<Text>();
 };

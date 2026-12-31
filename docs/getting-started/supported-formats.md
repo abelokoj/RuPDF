@@ -14,10 +14,10 @@ All 29 variants defined in `rupdf_core::DocumentFormat` (non-exhaustive):
 | `Xps` | `.xps`, `.oxps` | `application/oxps`, `application/vnd.ms-xpsdocument` | ZIP containing `.fdseq` or `.fpage` parts. Fixed-page vector & text rendering |
 | `Svg` | `.svg` (`.svgz` via `Gzip`) | `image/svg+xml`, `image/svg` | Root `<svg>` element. Vector paths, gradients, text, masks, and rasterized SVG pixel filters |
 | `Eps` | `.eps`, `.epsi`, `.epsf` | `application/postscript`, `image/x-eps` | ASCII `%!PS-Adobe-` + `EPSF` header or binary DOS EPSF magic (`0xC5 0xD0 0xD3 0xC6`). Pure-Rust bounded PostScript graphics subset reader storing construction-time CTM coordinates (`moveto`/`rlineto`/`arc`/`show`), RGB/CMYK/Gray/`Separation` colors, clipping, fonts/text, filtered single- and multi-plane `image`/`colorimage` (`ASCII85Decode`, `RunLengthDecode`, `ASCIIHexDecode`, `FlateDecode`, `LZWDecode`), `copy`, `cvrs`, prolog stack/dict/array ops, and bounded control flow honoring `Limits` &amp; `CancelToken`. Unsupported operators or `eexec` fonts refuse cleanly while naming the operator |
-| `DjVu` | `.djvu`, `.djv` | `image/vnd.djvu`, `image/x-djvu` | `AT&TFORM` container signature. Multi-page scanned document decoding (`INFO`, `BZZ`, `IW44` `BG44`/masked `FG44`, `BGjp`, `TXTa`/`TXTz`). Bitonal `Sjbz` JB2 returns `Unsupported` |
+| `DjVu` | `.djvu`, `.djv` | `image/vnd.djvu`, `image/x-djvu` | `AT&TFORM` container signature. Starting in `v0.1.0-beta.5`, uses the authentic DjVu v3 ZP-coder verified against `DjVuLibre` (`INFO`, `BZZ`, `IW44` `BG44`/`FG44`, `BGjp`, `TXTa`/`TXTz`, multi-page `DIRM`). Bi-level `Sjbz` `JB2` scanned pages remain unsupported and return a clean error |
 | `Ofd` | `.ofd` | `application/ofd`, `application/vnd.ofd` | ZIP containing `ofd.xml`. GB/T 33190 Open Fixed-layout Document |
 | `Cbz` | `.cbz`, `.cbt`, `.cbr`, `.cb7`, `.zip`, `.tar`, `.rar`, `.7z`, `.cab` | `application/vnd.comicbook+zip`, `application/x-cbz`, `application/x-cbt`, `application/x-cbr`, `application/x-cb7`, etc. | Archive signatures (`PK`, `ustar`, `Rar!`, `7z`, `MSCF`) containing naturally sorted page images (`7z` gated by `sevenz` feature) |
-| `Image` | `.png`, `.jpg`/`.jpeg`/`.jpe`/`.jfif`, `.gif`, `.tif`/`.tiff`, `.webp`, `.bmp`/`.dib`, `.jp2`/`.j2k`/`.j2c`/`.jpc`/`.jpf`/`.jpx`, `.jxl`, `.jxr`/`.hdp`/`.wdp`, `.jb2`/`.jbig2`, `.avif`, `.psd`/`.psb`, `.pnm`/`.pbm`/`.pgm`/`.ppm`/`.pam`/`.pfm`, `.pkm` | `image/*` | 17 fixed binary signatures plus WebP RIFF, BMP/OS2, AVIF `ftyp`, and Netpbm `P1`–`P7`/`PF`/`Pf`. Multi-page TIFF &amp; BigTIFF supported *(AVIF probes ISOBMFF/`av1C` metadata, while compressed AV1 pixel decode returns `Unsupported` and emits a CLI warning)* |
+| `Image` | `.png`, `.jpg`/`.jpeg`/`.jpe`/`.jfif`, `.gif`, `.tif`/`.tiff`, `.webp`, `.bmp`/`.dib`, `.jp2`/`.j2k`/`.j2c`/`.jpc`/`.jpf`/`.jpx`, `.jxl`, `.jxr`/`.hdp`/`.wdp`, `.jb2`/`.jbig2`, `.avif`, `.psd`/`.psb`, `.pnm`/`.pbm`/`.pgm`/`.ppm`/`.pam`/`.pfm`, `.pkm` | `image/*` | 17 fixed binary signatures plus WebP RIFF, BMP/OS2, AVIF `ftyp`, and Netpbm `P1`–`P7`/`PF`/`Pf`. Multi-page TIFF &amp; BigTIFF supported *(AVIF probes ISOBMFF/`av1C` metadata, while compressed AV1 pixel decode returns an explicit `Unsupported` error rather than a blank page)* |
 
 ### Reflowable E-Book, Markup & Document Formats
 
@@ -39,15 +39,15 @@ All 29 variants defined in `rupdf_core::DocumentFormat` (non-exhaustive):
 | Variant | Extensions | MIME Types | Detection & Capabilities |
 |---|---|---|---|
 | `Docx` | `.docx`, `.docm`, `.dotx`, `.dotm` | `application/vnd.openxmlformats-officedocument.wordprocessingml.*` | ZIP with `word/` entries. Styles, tables, headers/footers, tracked changes (`Accept`/`Reject`/`ShowMarkup`), comments |
-| `Xlsx` | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` | `application/vnd.openxmlformats-officedocument.spreadsheetml.*` | ZIP with `xl/` entries. Multi-sheet tables, formulas, optional hidden sheets |
-| `Pptx` | `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm` | `application/vnd.openxmlformats-officedocument.presentationml.*` | ZIP with `ppt/` entries. Slides, speaker notes (`after`/`slide`/`omit`), optional hidden slides |
+| `Xlsx` | `.xlsx`, `.xlsm`, `.xltx`, `.xltm` | `application/vnd.openxmlformats-officedocument.spreadsheetml.*` | ZIP with `xl/` entries. Multi-sheet tables, formulas, print settings, auto-landscape scaling, wide-column PDF pagination, and optional hidden sheets |
+| `Pptx` | `.pptx`, `.pptm`, `.ppsx`, `.ppsm`, `.potx`, `.potm` | `application/vnd.openxmlformats-officedocument.presentationml.*` | ZIP with `ppt/` entries. Slides, charts, master footers/dates/slide numbers, speaker notes (`after`/`slide`/`omit`), and optional hidden slides |
 | `Odt` | `.odt`, `.ott` | `application/vnd.oasis.opendocument.text*` | ZIP `mimetype`. OpenDocument Text with tracked changes and comments |
-| `Ods` | `.ods`, `.ots` | `application/vnd.oasis.opendocument.spreadsheet*` | ZIP `mimetype`. OpenDocument Spreadsheet |
-| `Odp` | `.odp`, `.otp` | `application/vnd.oasis.opendocument.presentation*` | ZIP `mimetype`. OpenDocument Presentation with speaker notes |
-| `Hwpx` | `.hwpx` | `application/hwp+zip`, `application/vnd.hancom.hwpx` | ZIP `mimetype` or `contents/content.hpf`. Hancom Office HWPX |
+| `Ods` | `.ods`, `.ots` | `application/vnd.oasis.opendocument.spreadsheet*` | ZIP `mimetype`. OpenDocument Spreadsheet with fast empty-cell trimming, print settings, and wide-column PDF pagination |
+| `Odp` | `.odp`, `.otp` | `application/vnd.oasis.opendocument.presentation*` | ZIP `mimetype`. OpenDocument Presentation with charts, footers, slide numbers, and speaker notes |
+| `Hwpx` | `.hwpx` | `application/hwp+zip`, `application/vnd.hancom.hwpx` | ZIP `mimetype` or `contents/content.hpf`. Hancom Office HWPX supporting both package-root and manifest-relative section paths |
 | `Doc` | `.doc` | `application/msword` | Compound File Binary (CFB) legacy Microsoft Word |
-| `Xls` | `.xls` | `application/vnd.ms-excel` | CFB / BIFF8 legacy Microsoft Excel |
-| `Ppt` | `.ppt` | `application/vnd.ms-powerpoint` | CFB legacy Microsoft PowerPoint |
+| `Xls` | `.xls` | `application/vnd.ms-excel` | CFB / BIFF8 legacy Microsoft Excel with wide-column PDF pagination |
+| `Ppt` | `.ppt` | `application/vnd.ms-powerpoint` | CFB legacy Microsoft PowerPoint with charts, footers, and slide numbers |
 
 ### Transparent Compression Wrapper
 
@@ -85,7 +85,7 @@ All 35 variants defined in `rupdf_output::OutputFormat` (written via `rupdf::cre
 
 | Variant | CLI Names / Extensions | Media Type | Notes |
 |---|---|---|---|
-| `Pdf` | `pdf` | `application/pdf` | Native `PdfWriter` covering `PDF 1.4`–`2.0`, outlines, links, page labels, font subsetting, and all PDF/A (`1b`–`4f`) and PDF/UA (`1`/`2`) levels listed in [Supported Profiles](../guides/pdf-standards.md#supported-profiles) |
+| `Pdf` | `pdf` | `application/pdf` | Native `PdfWriter` covering `PDF 1.4`–`2.0`, outlines, links, page labels, font subsetting, and beta/evolving PDF/A (`1b`–`4f`) and PDF/UA (`1`/`2`) output listed in [Supported Profiles](../guides/pdf-standards.md#supported-profiles) *(verify critical archival or accessible files with external `veraPDF`)* |
 | `Svg` | `svg` | `image/svg+xml` | Scalable vector output with text, paths, clips, and embedded images |
 | `Eps` | `eps`, `epsi`, `epsf` | `image/x-eps` | Valid single-page `%!PS-Adobe-3.0 EPSF-3.0` with exact `%%BoundingBox` / `%%HiResBoundingBox`, vector paths, fills/strokes, and images |
 | `Pwg` | `pwg` | `image/pwg-raster` | PWG Raster for IPP Everywhere printers (banded streaming via `rupdf-raster`) |

@@ -13,6 +13,7 @@ use super::objects::{
     Target, f32_array, pack, real32, rect_array, write_name_tree_target, write_number_tree_target,
 };
 use super::options::{DocumentMetadata, PdfALevel, ViewerPreferences};
+use super::structure::StructureDestMap;
 use crate::syntax::object::int;
 use crate::syntax::{Dict, FileSpec, LabelRange, LabelStyle, ObjRef, Object, PdfString};
 
@@ -69,17 +70,44 @@ pub(super) fn destination_array<L: PageLocator + ?Sized>(
 }
 
 /// Converts a [`LinkTarget`] into either a `/Dest` object or an `/A` action dictionary.
+///
+/// When `struct_dests` is `Some` (PDF 2.0 / PDF/UA-2), internal `/GoTo` actions include a `/SD`
+/// structure destination pointing into `/StructTreeRoot` (ISO 14289-2, 8.8).
 pub(super) fn target_entry<L: PageLocator + ?Sized>(
     target: &LinkTarget,
     locator: &mut L,
     conformance: &mut WriterConformanceState,
+    struct_dests: Option<&StructureDestMap>,
 ) -> Result<Option<(&'static str, Object)>, WritePdfError> {
     match target {
         LinkTarget::Internal(dest) => {
             let arr = destination_array(dest, locator)?;
+            if let Some(sd_map) = struct_dests {
+                let page_ref = locator.page_ref(dest.page)?;
+                if let Some(elem_ref) = sd_map.resolve(page_ref, None) {
+                    let mut action = Dict::new();
+                    action.set("Type", Object::name("Action"));
+                    action.set("S", Object::name("GoTo"));
+                    action.set("D", arr);
+                    action.set("SD", vec![Object::Reference(elem_ref), Object::name("Fit")]);
+                    return Ok(Some(("A", action.into())));
+                }
+            }
             Ok(Some(("Dest", arr)))
         }
-        LinkTarget::Named(name) => Ok(Some(("Dest", PdfString::from_text(name).into()))),
+        LinkTarget::Named(name) => {
+            if let Some(sd_map) = struct_dests
+                && let Some(elem_ref) = sd_map.resolve_named(name)
+            {
+                let mut action = Dict::new();
+                action.set("Type", Object::name("Action"));
+                action.set("S", Object::name("GoTo"));
+                action.set("D", PdfString::from_text(name));
+                action.set("SD", vec![Object::Reference(elem_ref), Object::name("Fit")]);
+                return Ok(Some(("A", action.into())));
+            }
+            Ok(Some(("Dest", PdfString::from_text(name).into())))
+        }
         LinkTarget::Uri(uri) => {
             let mut action = Dict::new();
             action.set("Type", Object::name("Action"));
@@ -183,9 +211,54 @@ fn remote_dest_object(target: &LinkTarget) -> Option<Object> {
     }
 }
 
+/// Derives a human-readable `/Contents` description for a `Link` annotation following priority:
+/// explicit `link.description` (`title`/`aria-label`) -> visible link text -> target URI / label.
+pub(super) fn resolve_link_description(link: &Link, text_hint: Option<&str>) -> Option<String> {
+    if let Some(desc) = link.description.as_deref() {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(hint) = text_hint {
+        let trimmed = hint.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    match &link.target {
+        LinkTarget::Uri(uri) => {
+            let trimmed = uri.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        LinkTarget::File { path, .. } => {
+            let trimmed = path.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        LinkTarget::Attachment { name, .. } => {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        LinkTarget::Named(name) => {
+            let trimmed = name.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        LinkTarget::Internal(dest) => Some(format!("Link to page {}", dest.page + 1)),
+        LinkTarget::Command(cmd) => {
+            let trimmed = cmd.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Writes a `/Subtype /Link` annotation for `link` on `page_ref` and returns its [`ObjRef`].
 ///
 /// If `preallocated` is `Some`, writes into that object number instead of allocating a new one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "link annotation emitter threads locator, optional preallocated ref, link data, page geometry, structure parent/dest map, and conformance state"
+)]
 pub(super) fn write_link_annotation<L: PageLocator + ?Sized>(
     locator: &mut L,
     preallocated: Option<ObjRef>,
@@ -193,6 +266,7 @@ pub(super) fn write_link_annotation<L: PageLocator + ?Sized>(
     page_ref: ObjRef,
     to_pdf: Matrix,
     struct_parent: Option<i64>,
+    struct_dests: Option<&StructureDestMap>,
     conformance: &mut WriterConformanceState,
 ) -> Result<Option<ObjRef>, WritePdfError> {
     if link.areas.is_empty() {
@@ -225,17 +299,15 @@ pub(super) fn write_link_annotation<L: PageLocator + ?Sized>(
     if link.areas.len() > 1 || !is_axis_aligned_rect(&link.areas[0], bounds, to_pdf) {
         dict.set("QuadPoints", f32_array(&quad_points));
     }
-    if let Some(desc) = &link.description
-        && !desc.trim().is_empty()
-    {
-        dict.set("Contents", PdfString::from_text(desc));
+    if let Some(desc) = resolve_link_description(link, None) {
+        dict.set("Contents", PdfString::from_text(&desc));
     } else {
         conformance.links_missing_alt += 1;
     }
     if let Some(sp) = struct_parent {
         dict.set("StructParent", sp);
     }
-    if let Some((key, val)) = target_entry(&link.target, locator, conformance)? {
+    if let Some((key, val)) = target_entry(&link.target, locator, conformance, struct_dests)? {
         dict.set(key, val);
     }
     let id = match preallocated {
@@ -261,13 +333,15 @@ fn is_axis_aligned_rect(quad: &Quad, pdf_bounds: Rect, to_pdf: Matrix) -> bool {
 pub(super) fn write_outlines<L: PageLocator + ?Sized>(
     locator: &mut L,
     items: &[OutlineItem],
+    struct_dests: Option<&StructureDestMap>,
     conformance: &mut WriterConformanceState,
 ) -> Result<Option<ObjRef>, WritePdfError> {
     if items.is_empty() {
         return Ok(None);
     }
     let root_ref = locator.allocate()?;
-    let (first, last, visible) = write_outline_siblings(locator, items, root_ref, conformance)?;
+    let (first, last, visible) =
+        write_outline_siblings(locator, items, root_ref, struct_dests, conformance)?;
     let mut root = Dict::new();
     root.set("Type", Object::name("Outlines"));
     if let (Some(first), Some(last)) = (first, last) {
@@ -283,6 +357,7 @@ fn write_outline_siblings<L: PageLocator + ?Sized>(
     locator: &mut L,
     items: &[OutlineItem],
     parent: ObjRef,
+    struct_dests: Option<&StructureDestMap>,
     conformance: &mut WriterConformanceState,
 ) -> Result<(Option<ObjRef>, Option<ObjRef>, i64), WritePdfError> {
     if items.is_empty() {
@@ -296,7 +371,7 @@ fn write_outline_siblings<L: PageLocator + ?Sized>(
     for (idx, item) in items.iter().enumerate() {
         let id = refs[idx];
         let (child_first, child_last, child_visible) =
-            write_outline_siblings(locator, &item.children, id, conformance)?;
+            write_outline_siblings(locator, &item.children, id, struct_dests, conformance)?;
         let mut dict = Dict::new();
         dict.set("Title", PdfString::from_text(&item.title));
         dict.set("Parent", parent);
@@ -317,7 +392,7 @@ fn write_outline_siblings<L: PageLocator + ?Sized>(
             dict.set("Count", count);
         }
         if let Some(link_target) = &item.target
-            && let Some((key, val)) = target_entry(link_target, locator, conformance)?
+            && let Some((key, val)) = target_entry(link_target, locator, conformance, struct_dests)?
         {
             dict.set(key, val);
         }
@@ -383,6 +458,7 @@ pub(super) fn write_page_labels<T: Target + ?Sized>(
 pub(super) fn write_named_destinations<L: PageLocator + ?Sized>(
     locator: &mut L,
     dests: &BTreeMap<String, Destination>,
+    struct_dests: Option<&StructureDestMap>,
 ) -> Result<Option<Object>, WritePdfError> {
     if dests.is_empty() {
         return Ok(None);
@@ -391,6 +467,12 @@ pub(super) fn write_named_destinations<L: PageLocator + ?Sized>(
     for (name, dest) in dests {
         let mut d = Dict::new();
         d.set("D", destination_array(dest, locator)?);
+        if let Some(sd_map) = struct_dests {
+            let page_ref = locator.page_ref(dest.page)?;
+            if let Some(elem_ref) = sd_map.resolve(page_ref, Some(name)) {
+                d.set("SD", vec![Object::Reference(elem_ref), Object::name("Fit")]);
+            }
+        }
         let d_ref = locator.add(d)?;
         entries.push((PdfString::from_text(name), Object::Reference(d_ref)));
     }

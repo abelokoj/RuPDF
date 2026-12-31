@@ -2796,7 +2796,10 @@ mod tests {
         .expect("opens encrypted");
         let copied = copy_encryption_settings(&enc_file).expect("copies settings");
         assert_eq!(copied.method, EncryptionMethod::Aes256);
-        assert_eq!(copied.permissions, Permissions::PRINT);
+        assert_eq!(
+            copied.permissions,
+            Permissions::PRINT.with(Permissions::ACCESSIBILITY)
+        );
         assert!(copied.plain_metadata);
 
         let unrestricted = remove_usage_restrictions(&enc_file).expect("removes restrictions");

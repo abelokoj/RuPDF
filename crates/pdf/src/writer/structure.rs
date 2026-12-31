@@ -4,67 +4,60 @@
 //! `/Lang`, `/Artifact`, and table attributes (`TH` with `/Scope`, `RowSpan`, `ColSpan`, and
 //! `Headers`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use rupdf_codec::crypto::md5;
+pub use rupdf_display::{ListNumbering, StructureAttributes, TableScope};
 use rupdf_display::{MetatextKind, StructureRole};
 
 use super::conformance::WriterConformanceState;
 use super::error::WritePdfError;
-use super::objects::{Target, write_number_tree_target};
+use super::objects::{Target, pack, write_name_tree_target, write_number_tree_target};
 use crate::syntax::object::int;
 use crate::syntax::{
     Dict, Edit, Name, ObjRef, Object, PdfString, read_number_tree, write_number_tree,
 };
 
-/// Scope of a table header cell (`TH`) for accessibility (ISO 32000-2, Table 384).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TableScope {
-    /// Header applies to cells in the same row.
-    Row,
-    /// Header applies to cells in the same column.
-    Column,
-    /// Header applies to both its row and its column.
-    Both,
+/// Standard PDF 2.0 structure namespace URI (ISO 32000-2, 14.8.6).
+const PDF2_STANDARD_NAMESPACE: &str = "http://iso.org/pdf2/ssn";
+
+/// Lookup map from written structure elements to their indirect [`ObjRef`]s for PDF 2.0 /
+/// PDF/UA-2 `/SD` structure destinations (ISO 14289-2, 8.8).
+#[derive(Debug, Default, Clone)]
+pub(super) struct StructureDestMap {
+    root_elem: Option<ObjRef>,
+    id_to_elem: HashMap<String, ObjRef>,
+    page_first_elem: HashMap<ObjRef, ObjRef>,
+    page_headings: HashMap<ObjRef, Vec<ObjRef>>,
 }
 
-impl TableScope {
-    /// Returns the PDF name for `/Scope`.
+impl StructureDestMap {
+    /// Resolves a structure element [`ObjRef`] for a link or outline targeting `page_ref` (and
+    /// optional named anchor / element ID `name_hint`), falling back to the page's first heading,
+    /// the page's first tagged element, or the root `Document` element.
     #[must_use]
-    pub const fn pdf_name(self) -> &'static str {
-        match self {
-            Self::Row => "Row",
-            Self::Column => "Column",
-            Self::Both => "Both",
+    pub(super) fn resolve(&self, page_ref: ObjRef, name_hint: Option<&str>) -> Option<ObjRef> {
+        if let Some(hint) = name_hint
+            && let Some(&elem) = self.id_to_elem.get(hint)
+        {
+            return Some(elem);
         }
+        if let Some(headings) = self.page_headings.get(&page_ref)
+            && let Some(&first_h) = headings.first()
+        {
+            return Some(first_h);
+        }
+        self.page_first_elem
+            .get(&page_ref)
+            .copied()
+            .or(self.root_elem)
     }
-}
 
-/// Optional attributes attached to a structure element.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[non_exhaustive]
-pub struct StructureAttributes {
-    /// Alternate description for non-textual content (`/Alt`).
-    pub alt: Option<String>,
-    /// Replacement text (`/ActualText`).
-    pub actual_text: Option<String>,
-    /// Expanded form of an abbreviation (`/E`).
-    pub expansion: Option<String>,
-    /// Title of the structure element (`/T`).
-    pub title: Option<String>,
-    /// BCP 47 language tag overriding the document language (`/Lang`).
-    pub language: Option<String>,
-    /// Element identifier (`/ID`), useful for table `Headers` references.
-    pub id: Option<String>,
-    /// Table header scope (`/Scope` in `/O /Table` attribute dictionary).
-    pub table_scope: Option<TableScope>,
-    /// Number of rows spanned by a `TH` or `TD` cell (when > 1).
-    pub row_span: Option<u32>,
-    /// Number of columns spanned by a `TH` or `TD` cell (when > 1).
-    pub col_span: Option<u32>,
-    /// IDs of `TH` header cells associated with a `TD` cell (`/Headers`).
-    pub headers: Vec<String>,
-    /// Optional summary of a `Table` element (`/Summary`).
-    pub table_summary: Option<String>,
+    /// Resolves a structure element [`ObjRef`] for a named destination without a page hint.
+    #[must_use]
+    pub(super) fn resolve_named(&self, name: &str) -> Option<ObjRef> {
+        self.id_to_elem.get(name).copied().or(self.root_elem)
+    }
 }
 
 /// Handle identifying an element inside [`StructureBuilder`].
@@ -91,6 +84,8 @@ struct ElementNode {
     role: Option<StructureRole>,
     parent: Option<usize>,
     page_ref: Option<ObjRef>,
+    /// Upstream element index from `Event::BeginStructure` for merging cross-page `Table`s.
+    source_index: u32,
     attrs: StructureAttributes,
     kids: Vec<Kid>,
 }
@@ -99,8 +94,8 @@ struct ElementNode {
 #[derive(Debug, Default)]
 pub struct StructureBuilder {
     nodes: Vec<ElementNode>,
-    /// Stack of open structure elements (indexes into `nodes`), starting at root `Document` (0).
-    stack: Vec<usize>,
+    /// Stack of open structure elements `(node_index, is_auto_li)` starting at root `Document` (0).
+    stack: Vec<(usize, bool)>,
     /// Custom structure type name -> standard PDF role name (`/RoleMap`).
     role_map: BTreeMap<String, String>,
     /// Per-page parent tree entries: `struct_parents_key -> Vec<element_index>` indexed by MCID.
@@ -111,6 +106,8 @@ pub struct StructureBuilder {
     next_parent_key: i64,
     /// Last seen heading level (1..=6) for PDF/UA heading order diagnostics.
     last_heading: Option<u8>,
+    /// Emit PDF 2.0 `/NS` (`http://iso.org/pdf2/ssn`) on standard elements (PDF 2.0 / PDF/UA-2).
+    use_pdf2_ns: bool,
 }
 
 impl StructureBuilder {
@@ -118,6 +115,16 @@ impl StructureBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty structure builder configured for PDF 2.0 / PDF/UA-2 namespaces when
+    /// `use_pdf2_ns` is `true`.
+    #[must_use]
+    pub(super) fn with_pdf2_namespace(use_pdf2_ns: bool) -> Self {
+        Self {
+            use_pdf2_ns,
+            ..Self::default()
+        }
     }
 
     /// Creates a structure builder whose `/ParentTree` keys begin at `start_key` so newly inserted
@@ -144,10 +151,11 @@ impl StructureBuilder {
                 role: Some(StructureRole::Document),
                 parent: None,
                 page_ref: None,
+                source_index: 0,
                 attrs: StructureAttributes::default(),
                 kids: Vec::new(),
             });
-            self.stack.push(0);
+            self.stack.push((0, false));
         }
         0
     }
@@ -177,47 +185,158 @@ impl StructureBuilder {
         page_ref: Option<ObjRef>,
         attrs: StructureAttributes,
     ) -> StructureNodeId {
+        self.begin_element_with_index(role, name, page_ref, 0, attrs)
+    }
+
+    /// Opens a structure element with an upstream `source_index` used to keep cross-page `Table`
+    /// and `TBody` elements unified across page breaks.
+    pub(super) fn begin_element_with_index(
+        &mut self,
+        role: Option<StructureRole>,
+        name: &str,
+        page_ref: Option<ObjRef>,
+        source_index: u32,
+        mut attrs: StructureAttributes,
+    ) -> StructureNodeId {
         let root = self.ensure_root();
-        let parent = self.stack.last().copied().unwrap_or(root);
-        let elem_name = if name.is_empty() {
+        let mut elem_name = if name.is_empty() {
             role.map_or("Span", StructureRole::name).to_owned()
         } else {
             name.to_owned()
         };
-        if let Some(std_role) = role {
+        let eff_role = role.or_else(|| StructureRole::from_name(&elem_name));
+
+        // PDF/UA-2 (ISO 14289-2, 8.2.5.12) forbids unnumbered `H`; promote to `H1`.
+        if self.use_pdf2_ns && elem_name == "H" {
+            elem_name = "H1".to_owned();
+        }
+
+        // Handle RoleMap entries cleanly for PDF 1.7 vs PDF 2.0.
+        if !self.use_pdf2_ns {
+            if let Some(fallback) = pdf17_role_fallback(&elem_name) {
+                self.role_map
+                    .entry(elem_name.clone())
+                    .or_insert_with(|| fallback.to_owned());
+            } else if let Some(std_role) = role {
+                let std_name = std_role.name();
+                let mapped_std = pdf17_role_fallback(std_name).unwrap_or(std_name);
+                if elem_name != mapped_std && StructureRole::from_name(&elem_name).is_none() {
+                    self.role_map
+                        .entry(elem_name.clone())
+                        .or_insert_with(|| mapped_std.to_owned());
+                }
+            }
+        } else if let Some(std_role) = role {
             let std_name = std_role.name();
-            if elem_name != std_name && StructureRole::from_name(&elem_name).is_none() {
+            if elem_name != std_name && !is_pdf2_standard_role(&elem_name) {
                 self.role_map
                     .entry(elem_name.clone())
                     .or_insert_with(|| std_name.to_owned());
             }
         }
+
+        // Ensure `Formula` with MathML source always carries readable `/Alt` fallback text.
+        if eff_role == Some(StructureRole::Formula)
+            && attrs.alt.as_deref().is_none_or(|s| s.trim().is_empty())
+            && attrs
+                .actual_text
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            && let Some(mml) = &attrs.math_ml
+        {
+            let plain = mathml_fallback_alt(mml);
+            if !plain.is_empty() {
+                attrs.alt = Some(plain);
+            }
+        }
+
+        // Automatically wrap bare `Lbl`/`LBody` inside `L` (e.g. HTML `<dl>` definition lists)
+        // inside a synthetic `LI` so PDF/UA-1 (7.2 tests 18-19) and PDF/UA-2 stay valid.
+        if matches!(
+            eff_role,
+            Some(StructureRole::Label | StructureRole::ListBody)
+        ) {
+            let top = self.stack.last().copied().unwrap_or((root, false));
+            if top.1 && eff_role == Some(StructureRole::Label) {
+                // Starting the next `<dt>` closes the previous auto-wrapped `LI`.
+                self.stack.pop();
+            }
+            let cur_top = self.stack.last().copied().unwrap_or((root, false));
+            if self.nodes[cur_top.0].role == Some(StructureRole::List) {
+                let li_idx = self.nodes.len();
+                self.nodes.push(ElementNode {
+                    name: "LI".to_owned(),
+                    role: Some(StructureRole::ListItem),
+                    parent: Some(cur_top.0),
+                    page_ref,
+                    source_index: 0,
+                    attrs: StructureAttributes::default(),
+                    kids: Vec::new(),
+                });
+                self.nodes[cur_top.0].kids.push(Kid::Element(li_idx));
+                self.stack.push((li_idx, true));
+            }
+        } else if self.stack.last().is_some_and(|&(_, auto_li)| auto_li)
+            && self.stack.len() >= 2
+            && self.nodes[self.stack[self.stack.len() - 2].0].role == Some(StructureRole::List)
+            && matches!(eff_role, Some(StructureRole::ListItem))
+        {
+            self.stack.pop();
+        }
+
+        let parent = self.stack.last().map_or(root, |&(idx, _)| idx);
+
         // Avoid nesting a redundant top-level Document directly inside the synthetic Document root.
         if parent == 0
             && self.nodes[0].kids.is_empty()
-            && role == Some(StructureRole::Document)
+            && eff_role == Some(StructureRole::Document)
             && elem_name == "Document"
         {
             self.nodes[0].attrs = attrs;
-            self.stack.push(0);
+            self.stack.push((0, false));
             return StructureNodeId(0);
         }
+
+        // Keep one logical `Table` (and `TBody`) element across page breaks when a continuation
+        // arrives on a later page with the same non-zero `source_index` or matching `/ID`.
+        if matches!(
+            eff_role,
+            Some(StructureRole::Table | StructureRole::TableBody)
+        ) && let Some(&Kid::Element(prev_idx)) = self.nodes[parent].kids.last()
+        {
+            let prev = &self.nodes[prev_idx];
+            let same_role = prev.role == eff_role && prev.name == elem_name;
+            let same_id = attrs.id.is_some() && prev.attrs.id == attrs.id;
+            let cross_page_continuation =
+                source_index != 0 && prev.source_index == source_index && prev.page_ref != page_ref;
+            if same_role && (same_id || cross_page_continuation) {
+                self.stack.push((prev_idx, false));
+                return StructureNodeId(prev_idx);
+            }
+        }
+
         let index = self.nodes.len();
         self.nodes.push(ElementNode {
             name: elem_name,
-            role,
+            role: eff_role,
             parent: Some(parent),
             page_ref,
+            source_index,
             attrs,
             kids: Vec::new(),
         });
         self.nodes[parent].kids.push(Kid::Element(index));
-        self.stack.push(index);
+        self.stack.push((index, false));
         StructureNodeId(index)
     }
 
     /// Closes the most recently opened structure element.
     pub fn end_element(&mut self) {
+        // If an auto-wrapped `LI` is sitting on top of `L` and the caller closes `L`, pop the
+        // auto-wrapped `LI` first so `L` itself closes cleanly.
+        if self.stack.len() > 2 && self.stack.last().is_some_and(|&(_, auto_li)| auto_li) {
+            self.stack.pop();
+        }
         if self.stack.len() > 1 {
             self.stack.pop();
         }
@@ -226,10 +345,16 @@ impl StructureBuilder {
     /// Returns the currently open structure element index, if any (excluding empty tree).
     #[must_use]
     pub(super) fn current(&self) -> Option<usize> {
-        self.stack.last().copied()
+        self.stack.last().map(|&(idx, _)| idx)
     }
 
-    /// Attaches a metatext property (`/Alt`, `/ActualText`, `/E`, or `/T`) to the current element.
+    /// Attaches a metatext property (`/Alt`, `/E`, or `/T`) to the current element when
+    /// semantically appropriate.
+    ///
+    /// Never overwrites `/ActualText` on an enclosing block structure element (such as `P`,
+    /// `H1`..`H6`, `LI`, `TD`, `TH`) from an inline `BeginMetatext` (V-20): inline `ActualText`
+    /// belongs strictly on the inline `/Span << /ActualText (...) >> BDC ... EMC` sequence around
+    /// the affected glyph(s).
     pub(super) fn set_metatext(&mut self, kind: MetatextKind, text: &str) {
         let Some(idx) = self.current() else {
             return;
@@ -237,11 +362,42 @@ impl StructureBuilder {
         let Some(node) = self.nodes.get_mut(idx) else {
             return;
         };
+        let role = node.role.or_else(|| StructureRole::from_name(&node.name));
         match kind {
-            MetatextKind::Alternate => node.attrs.alt = Some(text.to_owned()),
-            MetatextKind::ActualText => node.attrs.actual_text = Some(text.to_owned()),
-            MetatextKind::Expansion => node.attrs.expansion = Some(text.to_owned()),
-            MetatextKind::Title => node.attrs.title = Some(text.to_owned()),
+            MetatextKind::Alternate => {
+                if matches!(
+                    role,
+                    Some(
+                        StructureRole::Figure
+                            | StructureRole::Formula
+                            | StructureRole::Form
+                            | StructureRole::Link
+                    )
+                ) && node.attrs.alt.is_none()
+                {
+                    node.attrs.alt = Some(text.to_owned());
+                }
+            }
+            MetatextKind::ActualText => {
+                // Only attach to a dedicated inline `Span` that has no kids/ActualText yet; never
+                // stamp inline soft-hyphen ActualText onto an enclosing paragraph or block (V-20).
+                if role == Some(StructureRole::Span)
+                    && node.kids.is_empty()
+                    && node.attrs.actual_text.is_none()
+                {
+                    node.attrs.actual_text = Some(text.to_owned());
+                }
+            }
+            MetatextKind::Expansion => {
+                if role == Some(StructureRole::Span) && node.attrs.expansion.is_none() {
+                    node.attrs.expansion = Some(text.to_owned());
+                }
+            }
+            MetatextKind::Title => {
+                if node.attrs.title.is_none() {
+                    node.attrs.title = Some(text.to_owned());
+                }
+            }
         }
     }
 
@@ -286,6 +442,10 @@ impl StructureBuilder {
 
     /// Attaches a link annotation object reference (`OBJR`) into the structure tree and returns
     /// its `/StructParent` key.
+    ///
+    /// Pairs with the next unmatched `Link` structure element already created on `page_ref` (so
+    /// text MCIDs and the annotation `OBJR` live inside the same `Link` element per ISO 14289-1
+    /// 7.18.5 / ISO 14289-2 8.9.2.4), creating a new `Link` element only when none exists.
     pub(super) fn add_link_annotation(
         &mut self,
         page_ref: ObjRef,
@@ -293,24 +453,39 @@ impl StructureBuilder {
         alt: Option<&str>,
     ) -> i64 {
         let root = self.ensure_root();
-        let parent = self.stack.last().copied().unwrap_or(root);
+        let parent = self.stack.last().map_or(root, |&(idx, _)| idx);
+        let existing_link_on_page = self.nodes.iter().enumerate().find_map(|(idx, node)| {
+            let is_link = node.role == Some(StructureRole::Link) || node.name == "Link";
+            let on_page = node.page_ref == Some(page_ref);
+            let has_objr = node
+                .kids
+                .iter()
+                .any(|kid| matches!(kid, Kid::ObjectRef { .. }));
+            (is_link && on_page && !has_objr).then_some(idx)
+        });
         let link_idx = if self
             .nodes
             .get(parent)
             .is_some_and(|n| n.role == Some(StructureRole::Link))
         {
             parent
+        } else if let Some(existing) = existing_link_on_page {
+            if let Some(desc) = alt.filter(|s| !s.trim().is_empty())
+                && self.nodes[existing].attrs.alt.is_none()
+            {
+                self.nodes[existing].attrs.alt = Some(desc.to_owned());
+            }
+            existing
         } else {
             let idx = self.nodes.len();
-            let attrs = StructureAttributes {
-                alt: alt.map(str::to_owned),
-                ..StructureAttributes::default()
-            };
+            let mut attrs = StructureAttributes::default();
+            attrs.alt = alt.map(str::to_owned);
             self.nodes.push(ElementNode {
                 name: "Link".to_owned(),
                 role: Some(StructureRole::Link),
                 parent: Some(parent),
                 page_ref: Some(page_ref),
+                source_index: 0,
                 attrs,
                 kids: Vec::new(),
             });
@@ -330,7 +505,7 @@ impl StructureBuilder {
     pub(super) fn audit(&mut self, state: &mut WriterConformanceState) {
         state.has_structure = !self.nodes.is_empty();
         self.last_heading = None;
-        for (idx, node) in self.nodes.iter().enumerate() {
+        for node in &self.nodes {
             let role = node.role.or_else(|| StructureRole::from_name(&node.name));
             if role == Some(StructureRole::Figure) {
                 let has_alt = node
@@ -355,38 +530,17 @@ impl StructureBuilder {
                 }
                 self.last_heading = Some(level);
             }
-            if role == Some(StructureRole::Table) && !self.subtree_has_th(idx) {
-                state.tables_without_headers += 1;
-            }
         }
     }
 
-    fn subtree_has_th(&self, start: usize) -> bool {
-        let mut stack = vec![start];
-        while let Some(idx) = stack.pop() {
-            let Some(node) = self.nodes.get(idx) else {
-                continue;
-            };
-            let role = node.role.or_else(|| StructureRole::from_name(&node.name));
-            if role == Some(StructureRole::TableHeader) {
-                return true;
-            }
-            for kid in &node.kids {
-                if let Kid::Element(child) = *kid {
-                    stack.push(child);
-                }
-            }
-        }
-        false
-    }
-
-    /// Writes `/StructTreeRoot`, all structure elements, `/ParentTree`, and `/RoleMap` to `target`.
+    /// Writes `/StructTreeRoot`, all structure elements, `/ParentTree`, `/RoleMap`, `/IDTree`,
+    /// PDF 2.0 `/Namespaces`, and Formula `MathML` `/AF` streams to `target`.
     ///
     /// Returns `Ok(None)` if no structure elements were created.
     pub(super) fn write<T: Target + ?Sized>(
         &self,
         target: &mut T,
-    ) -> Result<Option<ObjRef>, WritePdfError> {
+    ) -> Result<Option<(ObjRef, StructureDestMap)>, WritePdfError> {
         if self.nodes.is_empty() {
             return Ok(None);
         }
@@ -396,11 +550,32 @@ impl StructureBuilder {
             elem_refs.push(target.allocate()?);
         }
 
+        let pdf2_ns_ref = if self.use_pdf2_ns {
+            let mut ns = Dict::new();
+            ns.set("Type", Object::name("Namespace"));
+            ns.set("NS", PdfString::new(PDF2_STANDARD_NAMESPACE.as_bytes()));
+            Some(target.add(ns)?)
+        } else {
+            None
+        };
+
+        let mut dest_map = StructureDestMap {
+            root_elem: Some(elem_refs[0]),
+            ..StructureDestMap::default()
+        };
+        let mut id_entries: Vec<(PdfString, Object)> = Vec::new();
+        let mut formula_seq = 0usize;
+
         // Emit every structure element dictionary.
         for (idx, node) in self.nodes.iter().enumerate() {
             let mut dict = Dict::new();
             dict.set("Type", Object::name("StructElem"));
             dict.set("S", Object::name(&node.name));
+            if let Some(ns_ref) = pdf2_ns_ref
+                && is_pdf2_standard_role(&node.name)
+            {
+                dict.set("NS", ns_ref);
+            }
             let parent_ref = match node.parent {
                 Some(p) => elem_refs[p],
                 None => struct_root_ref,
@@ -408,6 +583,16 @@ impl StructureBuilder {
             dict.set("P", parent_ref);
             if let Some(pg) = node.page_ref {
                 dict.set("Pg", pg);
+                if idx > 0 {
+                    dest_map.page_first_elem.entry(pg).or_insert(elem_refs[idx]);
+                    if heading_level(node.role).is_some() {
+                        dest_map
+                            .page_headings
+                            .entry(pg)
+                            .or_default()
+                            .push(elem_refs[idx]);
+                    }
+                }
             }
             if let Some(alt) = &node.attrs.alt {
                 dict.set("Alt", PdfString::from_text(alt));
@@ -425,10 +610,27 @@ impl StructureBuilder {
                 dict.set("Lang", PdfString::from_text(lang));
             }
             if let Some(elem_id) = &node.attrs.id {
-                dict.set("ID", PdfString::new(elem_id.as_bytes()));
+                let id_str = PdfString::new(elem_id.as_bytes());
+                dict.set("ID", id_str.clone());
+                id_entries.push((id_str, Object::Reference(elem_refs[idx])));
+                dest_map
+                    .id_to_elem
+                    .entry(elem_id.clone())
+                    .or_insert(elem_refs[idx]);
             }
-            if let Some(table_attr) = build_table_attributes(&node.attrs) {
-                dict.set("A", table_attr);
+            let list_num_override = (self.use_pdf2_ns
+                && self.list_has_labels(node)
+                && matches!(node.attrs.list_numbering, None | Some(ListNumbering::None)))
+            .then_some("Description");
+            if let Some(attr_obj) = build_structure_attributes(&node.attrs, list_num_override) {
+                dict.set("A", attr_obj);
+            }
+            if let Some(mml) = &node.attrs.math_ml
+                && !mml.trim().is_empty()
+            {
+                formula_seq += 1;
+                let af_ref = write_mathml_filespec(target, mml, formula_seq)?;
+                dict.set("AF", vec![Object::Reference(af_ref)]);
             }
 
             let kids: Vec<Object> = node
@@ -495,6 +697,14 @@ impl StructureBuilder {
         root_dict.set("K", elem_refs[0]);
         root_dict.set("ParentTree", parent_tree_ref);
         root_dict.set("ParentTreeNextKey", self.next_parent_key);
+        if let Some(ns_ref) = pdf2_ns_ref {
+            root_dict.set("Namespaces", vec![Object::Reference(ns_ref)]);
+        }
+        if !id_entries.is_empty() {
+            let id_tree = write_name_tree_target(target, id_entries)?;
+            let id_tree_ref = target.add(id_tree)?;
+            root_dict.set("IDTree", id_tree_ref);
+        }
         if !self.role_map.is_empty() {
             let mut rm = Dict::new();
             for (custom, std_name) in &self.role_map {
@@ -503,7 +713,7 @@ impl StructureBuilder {
             root_dict.set("RoleMap", rm);
         }
         target.put(struct_root_ref, root_dict.into())?;
-        Ok(Some(struct_root_ref))
+        Ok(Some((struct_root_ref, dest_map)))
     }
 
     /// Writes a new `/StructTreeRoot` or merges newly created structure elements, `/ParentTree`
@@ -519,7 +729,7 @@ impl StructureBuilder {
             .as_ref()
             .and_then(|o| snap.resolve(o).as_dict().cloned())
         else {
-            return self.write(edit);
+            return Ok(self.write(edit)?.map(|(sr, _)| sr));
         };
 
         let struct_root_ref = match existing_sr_entry.as_ref().and_then(Object::as_reference) {
@@ -576,8 +786,12 @@ impl StructureBuilder {
             if let Some(elem_id) = &node.attrs.id {
                 dict.set("ID", PdfString::new(elem_id.as_bytes()));
             }
-            if let Some(table_attr) = build_table_attributes(&node.attrs) {
-                dict.set("A", table_attr);
+            let list_num_override = (self.use_pdf2_ns
+                && self.list_has_labels(node)
+                && matches!(node.attrs.list_numbering, None | Some(ListNumbering::None)))
+            .then_some("Description");
+            if let Some(attr_obj) = build_structure_attributes(&node.attrs, list_num_override) {
+                dict.set("A", attr_obj);
             }
 
             let kids: Vec<Object> = node
@@ -700,40 +914,211 @@ impl StructureBuilder {
         edit.set(struct_root_ref, updated_sr);
         Ok(Some(struct_root_ref))
     }
+    fn list_has_labels(&self, node: &ElementNode) -> bool {
+        if node.role != Some(StructureRole::List) && node.name != "L" {
+            return false;
+        }
+        node.kids.iter().any(|kid| {
+            let Kid::Element(li_idx) = *kid else {
+                return false;
+            };
+            let Some(li) = self.nodes.get(li_idx) else {
+                return false;
+            };
+            (li.role == Some(StructureRole::ListItem) || li.name == "LI")
+                && li.kids.iter().any(|lk| {
+                    matches!(
+                        *lk,
+                        Kid::Element(lbl_idx)
+                            if self.nodes.get(lbl_idx).is_some_and(|n| {
+                                n.role == Some(StructureRole::Label) || n.name == "Lbl"
+                            })
+                    )
+                })
+        })
+    }
 }
 
-fn build_table_attributes(attrs: &StructureAttributes) -> Option<Object> {
+fn build_structure_attributes(
+    attrs: &StructureAttributes,
+    list_numbering_override: Option<&'static str>,
+) -> Option<Object> {
+    let mut dicts: Vec<Object> = Vec::new();
     let has_table = attrs.table_scope.is_some()
         || attrs.row_span.is_some_and(|n| n > 1)
         || attrs.col_span.is_some_and(|n| n > 1)
         || !attrs.headers.is_empty()
         || attrs.table_summary.is_some();
-    if !has_table {
-        return None;
+    if has_table {
+        let mut dict = Dict::new();
+        dict.set("O", Object::name("Table"));
+        if let Some(scope) = attrs.table_scope {
+            dict.set("Scope", Object::name(scope.pdf_name()));
+        }
+        if let Some(rows) = attrs.row_span.filter(|&n| n > 1) {
+            dict.set("RowSpan", int(rows as usize));
+        }
+        if let Some(cols) = attrs.col_span.filter(|&n| n > 1) {
+            dict.set("ColSpan", int(cols as usize));
+        }
+        if !attrs.headers.is_empty() {
+            let headers: Vec<Object> = attrs
+                .headers
+                .iter()
+                .map(|h| Object::String(PdfString::new(h.as_bytes())))
+                .collect();
+            dict.set("Headers", headers);
+        }
+        if let Some(summary) = &attrs.table_summary {
+            dict.set("Summary", PdfString::from_text(summary));
+        }
+        dicts.push(dict.into());
     }
-    let mut dict = Dict::new();
-    dict.set("O", Object::name("Table"));
-    if let Some(scope) = attrs.table_scope {
-        dict.set("Scope", Object::name(scope.pdf_name()));
+    if let Some(num_name) =
+        list_numbering_override.or_else(|| attrs.list_numbering.map(ListNumbering::pdf_name))
+    {
+        let mut dict = Dict::new();
+        dict.set("O", Object::name("List"));
+        dict.set("ListNumbering", Object::name(num_name));
+        dicts.push(dict.into());
     }
-    if let Some(rows) = attrs.row_span.filter(|&n| n > 1) {
-        dict.set("RowSpan", int(rows as usize));
+    match dicts.len() {
+        0 => None,
+        1 => dicts.pop(),
+        _ => Some(dicts.into()),
     }
-    if let Some(cols) = attrs.col_span.filter(|&n| n > 1) {
-        dict.set("ColSpan", int(cols as usize));
+}
+
+fn write_mathml_filespec<T: Target + ?Sized>(
+    target: &mut T,
+    mathml: &str,
+    seq: usize,
+) -> Result<ObjRef, WritePdfError> {
+    let data = mathml.as_bytes();
+    let filename = format!("formula-{seq}.mml");
+    let mut params = Dict::new();
+    params.set("Size", int(data.len()));
+    params.set("CheckSum", PdfString::new_hex(md5(data)));
+    params.set("ModDate", PdfString::new(b"D:20260101000000Z"));
+    let mut stream_dict = Dict::new();
+    stream_dict.set("Type", Object::name("EmbeddedFile"));
+    stream_dict.set("Subtype", Object::name("application/mathml+xml"));
+    stream_dict.set("Params", params);
+    let ef_ref = target.add(pack(stream_dict, data.to_vec()))?;
+
+    let mut ef = Dict::new();
+    ef.set("F", ef_ref);
+    ef.set("UF", ef_ref);
+
+    let mut fs = Dict::new();
+    fs.set("Type", Object::name("Filespec"));
+    fs.set("F", PdfString::from_text(&filename));
+    fs.set("UF", PdfString::from_text(&filename));
+    fs.set("EF", ef);
+    fs.set("Desc", PdfString::from_text("MathML formula"));
+    fs.set("AFRelationship", Object::name("Supplement"));
+    target.add(fs)
+}
+
+fn mathml_fallback_alt(mathml: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    let mut last_space = true;
+    for ch in mathml.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                if !last_space && !out.is_empty() {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            '>' => in_tag = false,
+            _ if in_tag => {}
+            c if c.is_whitespace() => {
+                if !last_space && !out.is_empty() {
+                    out.push(' ');
+                    last_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                last_space = false;
+            }
+        }
     }
-    if !attrs.headers.is_empty() {
-        let headers: Vec<Object> = attrs
-            .headers
-            .iter()
-            .map(|h| Object::String(PdfString::new(h.as_bytes())))
-            .collect();
-        dict.set("Headers", headers);
+    out.trim().to_owned()
+}
+
+/// PDF 2.0-only standard structure types that require a `/RoleMap` entry in PDF 1.7 / PDF/UA-1.
+fn pdf17_role_fallback(name: &str) -> Option<&'static str> {
+    match name {
+        "Strong" | "Em" | "Sub" => Some("Span"),
+        "Title" => Some("P"),
+        "Aside" => Some("Sect"),
+        "FENote" => Some("Note"),
+        "DocumentFragment" => Some("Part"),
+        _ => None,
     }
-    if let Some(summary) = &attrs.table_summary {
-        dict.set("Summary", PdfString::from_text(summary));
-    }
-    Some(dict.into())
+}
+
+/// Returns `true` if `name` is a standard structure element type in the PDF 2.0 namespace
+/// (`http://iso.org/pdf2/ssn`, ISO 32000-2, 14.8.4).
+///
+/// Legacy PDF 1.7-only types (`Art`, `BlockQuote`, `Code`, `Quote`, `Note`, `Reference`,
+/// `BibEntry`, `TOC`, `TOCI`, `Index`) intentionally return `false` so they remain in the
+/// default PDF 1.7 namespace (`http://iso.org/pdf/ssn`) per ISO/TS 32005 rather than being
+/// mislabelled as `http://iso.org/pdf2/ssn`.
+fn is_pdf2_standard_role(name: &str) -> bool {
+    matches!(
+        name,
+        "Document"
+            | "DocumentFragment"
+            | "Part"
+            | "Sect"
+            | "Div"
+            | "Aside"
+            | "NonStruct"
+            | "P"
+            | "H"
+            | "H1"
+            | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "Title"
+            | "FENote"
+            | "Sub"
+            | "Lbl"
+            | "Span"
+            | "Em"
+            | "Strong"
+            | "Link"
+            | "Annot"
+            | "Form"
+            | "Ruby"
+            | "RB"
+            | "RT"
+            | "RP"
+            | "Warichu"
+            | "WT"
+            | "WP"
+            | "L"
+            | "LI"
+            | "LBody"
+            | "Table"
+            | "TR"
+            | "TH"
+            | "TD"
+            | "THead"
+            | "TBody"
+            | "TFoot"
+            | "Caption"
+            | "Figure"
+            | "Formula"
+            | "Artifact"
+    )
 }
 
 fn heading_level(role: Option<StructureRole>) -> Option<u8> {

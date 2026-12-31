@@ -15,16 +15,19 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rupdf_codec::encode_flate;
-use rupdf_core::Matrix;
+use rupdf_core::{Matrix, Point, Rect};
 use rupdf_display::StructureRole;
 
 use super::error::InteractiveError;
 use super::read;
-use crate::content::{Operation, OperationParser, Properties, TextItem, write_operations};
-use crate::syntax::{
-    Dict, Edit, File, Name, ObjRef, Object, PdfString, Stream, decode_pdf_doc, read_name_tree,
-    read_number_tree, write_name_tree, write_number_tree,
+use crate::content::{
+    Operation, OperationParser, PathPainting, Properties, TextItem, write_operations,
 };
+use crate::syntax::{
+    Dict, Edit, File, Name, ObjRef, Object, Page, PdfString, Stream, decode_pdf_doc,
+    read_name_tree, read_number_tree, write_name_tree, write_number_tree,
+};
+use crate::writer::XmpPacket;
 
 /// Maximum structure elements visited when reading an existing `/StructTreeRoot`.
 const MAX_TREE_NODES: usize = 100_000;
@@ -898,6 +901,27 @@ impl TagEditor {
             .and_then(Option::as_mut)
             .ok_or(InteractiveError::InvalidData("tag node not found"))
     }
+
+    fn set_table_scope(&mut self, id: TagNodeId, scope: &str) {
+        if let Some(extras) = self.extras.get_mut(id.0) {
+            let mut attr = Dict::new();
+            attr.set("O", Object::name("Table"));
+            attr.set("Scope", Object::name(scope));
+            extras.attributes = Some(attr.into());
+        }
+    }
+
+    fn reserve_parent_tree_node(&mut self, id: TagNodeId) -> i64 {
+        let next_key = self
+            .preserved_parent_tree
+            .iter()
+            .map(|(k, _)| k.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.preserved_parent_tree
+            .push((next_key, PreservedParentEntry::NodeRef(id)));
+        next_key
+    }
 }
 
 fn map_parent_array_slots(
@@ -1095,8 +1119,11 @@ pub struct AutoTagOptions {
     pub h2_ratio: f32,
     /// Minimum ratio of text size to median body size classified as `H3` (default `1.15`).
     pub h3_ratio: f32,
-    /// Default `/Alt` description assigned to detected `Figure` elements.
-    pub default_figure_alt: String,
+    /// Optional `/Alt` description assigned to detected `Figure` elements.
+    ///
+    /// Defaults to `None` so untitled figures are never given fabricated descriptions; figures
+    /// without `/Alt` are recorded in [`AutoTagReport::figures_missing_alt`] for human review.
+    pub default_figure_alt: Option<String>,
     /// Whether to overwrite an existing structure tree.
     pub overwrite: TagOverwritePolicy,
 }
@@ -1108,7 +1135,7 @@ impl Default for AutoTagOptions {
             h1_ratio: 1.6,
             h2_ratio: 1.35,
             h3_ratio: 1.15,
-            default_figure_alt: "Figure".to_owned(),
+            default_figure_alt: None,
             overwrite: TagOverwritePolicy::PreserveExisting,
         }
     }
@@ -1120,7 +1147,7 @@ impl Default for AutoTagOptions {
 pub struct AutoTagReport {
     /// Number of pages whose content streams were tagged.
     pub pages_tagged: usize,
-    /// Number of heading elements (`H1`, `H2`, `H3`) created.
+    /// Number of heading elements (`H1`..=`H6`) created.
     pub headings: usize,
     /// Number of paragraph elements (`P`) created.
     pub paragraphs: usize,
@@ -1128,21 +1155,35 @@ pub struct AutoTagReport {
     pub lists: usize,
     /// Number of list item elements (`LI`) created.
     pub list_items: usize,
+    /// Number of table elements (`Table`) created.
+    pub tables: usize,
+    /// Number of link structure elements (`Link`) created.
+    pub links: usize,
     /// Number of figure elements (`Figure`) created.
     pub figures: usize,
+    /// Number of `/Artifact` sequences created (decorative vector graphics and repeated
+    /// headers/footers).
+    pub artifacts: usize,
     /// Total marked-content IDs (`/MCID`) inserted across all pages.
     pub total_mcids: usize,
+    /// Node identifiers of `Figure` elements lacking `/Alt` descriptions that require human review.
+    pub figures_missing_alt: Vec<TagNodeId>,
+    /// Human-actionable accessibility warnings (for example figures missing `/Alt` or missing
+    /// document metadata).
+    pub warnings: Vec<String>,
     /// `true` when the document was already tagged and [`TagOverwritePolicy::PreserveExisting`]
     /// skipped modification.
     pub skipped_already_tagged: bool,
 }
 
-/// Automatically tags an untagged PDF using layout heuristics (font size ratios for `H1`/`H2`/`H3`,
-/// bullet/numbered prefix detection for `L`/`LI`, text runs for `P`, and images or vector graphics
-/// for `Figure`).
+/// Automatically tags an untagged PDF using layout heuristics (monotonic headings `H1`..=`H6`,
+/// bullet/numbered lists `L`/`LI`, aligned tables `Table`/`TR`/`TH`/`TD`, link annotations via
+/// `Link` `/OBJR`, text runs for `P`, genuine raster images for `Figure`, and decorative vector
+/// paths or repeated headers/footers as `/Artifact`).
 ///
-/// Wraps page content operators in `/<Tag> << /MCID n >> BDC ... EMC` sequences and builds a
-/// complete `/StructTreeRoot`, `/ParentTree`, and `/MarkInfo << /Marked true >>`.
+/// Wraps page content operators in `/<Tag> << /MCID n >> BDC ... EMC` or `/Artifact` sequences and
+/// builds a complete `/StructTreeRoot`, `/ParentTree`, `/MarkInfo << /Marked true >>`,
+/// `/ViewerPreferences << /DisplayDocTitle true >>`, and per-page `/Tabs /S`.
 ///
 /// # Errors
 ///
@@ -1152,12 +1193,10 @@ pub fn auto_tag_pdf(
     options: &AutoTagOptions,
 ) -> Result<(File, AutoTagReport), InteractiveError> {
     let root = file.root();
-    let already_tagged = read::bool(file, &read::dict(file, &root, "MarkInfo"), "Marked")
-        == Some(true)
-        && file
-            .get(&root, "StructTreeRoot")
-            .as_dict()
-            .is_some_and(|d| d.contains_key("K"));
+    let already_tagged = file
+        .get(&root, "StructTreeRoot")
+        .as_dict()
+        .is_some_and(|d| d.contains_key("K"));
 
     if already_tagged && options.overwrite == TagOverwritePolicy::PreserveExisting {
         return Ok((
@@ -1171,6 +1210,7 @@ pub fn auto_tag_pdf(
 
     let page_count = file.page_count();
     let mut page_ops: Vec<Vec<Operation>> = Vec::with_capacity(page_count);
+    let mut page_boxes: Vec<Rect> = Vec::with_capacity(page_count);
     let mut all_font_sizes: Vec<f32> = Vec::new();
 
     for idx in 0..page_count {
@@ -1178,35 +1218,85 @@ pub fn auto_tag_pdf(
         let content = read_page_content(file, &page);
         let ops: Vec<Operation> = OperationParser::new(&content, 64).collect();
         collect_font_sizes(&ops, &mut all_font_sizes);
+        page_boxes.push(page.media_box(file));
         page_ops.push(ops);
     }
 
     let body_size = median_font_size(&mut all_font_sizes).unwrap_or(11.0);
+
+    // Phase 1: Parse each page into structured elements with positioned text runs.
+    let mut parsed_pages: Vec<ParsedPage> = Vec::with_capacity(page_count);
+    for (page_idx, ops) in page_ops.into_iter().enumerate() {
+        let page = file.page(page_idx)?;
+        let xobject_kinds = collect_xobject_kinds(file, &page, body_size, options);
+        let mcid_prop_names = collect_mcid_property_names(file, &page);
+        let parsed = parse_page_segments(
+            &ops,
+            page_boxes[page_idx],
+            &xobject_kinds,
+            &mcid_prop_names,
+            body_size,
+            options,
+        );
+        parsed_pages.push(parsed);
+    }
+
+    // Phase 1b: Detect repeated headers/footers and page numbers across multi-page documents.
+    if page_count >= 2 {
+        mark_pagination_artifacts(&mut parsed_pages);
+    }
+
+    // Phase 1c: Detect aligned multi-column tabular grids per page.
+    for parsed in &mut parsed_pages {
+        detect_page_tables(parsed, body_size);
+    }
+
+    // Phase 1d: Normalize heading levels across the whole document so the first heading is always
+    // H1 and no heading level ever jumps by more than +1.
+    normalize_document_headings(&mut parsed_pages);
+
+    // Phase 2: Emit tagged content streams, build structure tree, tag Link annotations, and set
+    // document accessibility metadata.
     let mut editor = TagEditor::new_empty();
     let doc_root = editor.root();
     let lang = options
         .language
-        .clone()
-        .or_else(|| read::text(file, &root, "Lang"));
-    editor.set_document_lang(lang);
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            read::text(file, &root, "Lang")
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        });
+    editor.set_document_lang(lang.clone());
 
     let mut edit = Edit::new(file);
     let mut report = AutoTagReport::default();
 
-    for (page_idx, ops) in page_ops.into_iter().enumerate() {
+    let default_alt = options
+        .default_figure_alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    for (page_idx, parsed) in parsed_pages.iter().enumerate() {
         let page = file.page(page_idx)?;
         let Some(page_id) = page.id() else {
             continue;
         };
-        let xobject_kinds = collect_xobject_kinds(file, &page, body_size, options);
-        let mcid_prop_names = collect_mcid_property_names(file, &page);
-        let (tagged_ops, items) =
-            tag_page_operations(&ops, &xobject_kinds, &mcid_prop_names, body_size, options);
+
+        let emitted = emit_tagged_page_operations(parsed, body_size);
+        report.artifacts += emitted.artifacts;
+        report.total_mcids += emitted.mcid_count;
 
         let mut active_list: Option<TagNodeId> = None;
-        for item in &items {
-            match item.kind {
-                DetectedKind::ListItem => {
+        let mut emitted_tables: HashSet<usize> = HashSet::new();
+
+        for item in &emitted.items {
+            match item {
+                EmittedItem::ListItem { mcid } => {
                     let list_id = match active_list {
                         Some(id) => id,
                         None => {
@@ -1217,39 +1307,77 @@ pub fn auto_tag_pdf(
                         }
                     };
                     let li = editor.add_child(list_id, "LI")?;
-                    editor.set_page_mcids(li, Some(page_idx), vec![item.mcid])?;
+                    editor.set_page_mcids(li, Some(page_idx), vec![*mcid])?;
                     report.list_items += 1;
                 }
-                DetectedKind::Heading(level) => {
+                EmittedItem::Heading { level, mcid } => {
                     active_list = None;
-                    let role = match level {
-                        1 => "H1",
-                        2 => "H2",
-                        _ => "H3",
-                    };
-                    let node = editor.add_child(doc_root, role)?;
-                    editor.set_page_mcids(node, Some(page_idx), vec![item.mcid])?;
+                    let node = editor.add_child(doc_root, heading_role(*level))?;
+                    editor.set_page_mcids(node, Some(page_idx), vec![*mcid])?;
                     report.headings += 1;
                 }
-                DetectedKind::Paragraph => {
+                EmittedItem::Paragraph { mcid } => {
                     active_list = None;
                     let node = editor.add_child(doc_root, "P")?;
-                    editor.set_page_mcids(node, Some(page_idx), vec![item.mcid])?;
+                    editor.set_page_mcids(node, Some(page_idx), vec![*mcid])?;
                     report.paragraphs += 1;
                 }
-                DetectedKind::Figure => {
+                EmittedItem::Figure { mcid } => {
                     active_list = None;
                     let node = editor.add_child(doc_root, "Figure")?;
-                    editor.set_page_mcids(node, Some(page_idx), vec![item.mcid])?;
-                    editor.set_alt_text(node, Some(options.default_figure_alt.clone()))?;
+                    editor.set_page_mcids(node, Some(page_idx), vec![*mcid])?;
+                    if let Some(alt) = default_alt {
+                        editor.set_alt_text(node, Some(alt.to_owned()))?;
+                    } else {
+                        report.figures_missing_alt.push(node);
+                    }
                     report.figures += 1;
+                }
+                EmittedItem::Table { table_idx } => {
+                    active_list = None;
+                    if emitted_tables.insert(*table_idx)
+                        && let Some(table) = parsed.tables.get(*table_idx)
+                    {
+                        let table_node = editor.add_child(doc_root, "Table")?;
+                        report.tables += 1;
+                        for r in 0..table.num_rows {
+                            let tr = editor.add_child(table_node, "TR")?;
+                            for c in 0..table.num_cols {
+                                let role = if r == 0 { "TH" } else { "TD" };
+                                let cell_node = editor.add_child(tr, role)?;
+                                if r == 0 {
+                                    editor.set_table_scope(cell_node, "Column");
+                                }
+                                if let Some(mcids) =
+                                    emitted.table_cell_mcids.get(&(*table_idx, r, c))
+                                {
+                                    for &mcid in mcids {
+                                        if let Ok(mcid_i32) = i32::try_from(mcid) {
+                                            editor.add_mcid(cell_node, page_idx, mcid_i32)?;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
-        report.total_mcids += items.len();
+
+        // Tag every visible Link annotation on this page via Link + /OBJR + /StructParent + /Contents.
+        let annots_updated = tag_page_link_annotations(
+            file,
+            &page,
+            page_idx,
+            parsed,
+            &mut edit,
+            &mut editor,
+            &mut report,
+        )?;
+
         report.pages_tagged += 1;
 
-        let encoded = write_operations(&tagged_ops);
+        let encoded = write_operations(&emitted.ops);
         let mut stm_dict = Dict::new();
         let compressed = encode_flate(&encoded, FLATE_LEVEL);
         let stream = if compressed.len() < encoded.len() {
@@ -1261,12 +1389,59 @@ pub fn auto_tag_pdf(
         let stm_ref = edit.add(stream);
         edit.update_dict(page_id, |dict| {
             dict.set("Contents", stm_ref);
+            dict.set("Tabs", Object::name("S"));
+            if let Some(new_annots) = annots_updated {
+                dict.set("Annots", new_annots);
+            }
         })?;
+    }
+
+    // Ensure /ViewerPreferences << /DisplayDocTitle true >> on the catalog.
+    let mut viewer_prefs = read::dict(file, &root, "ViewerPreferences");
+    viewer_prefs.set("DisplayDocTitle", true);
+    edit.update_root(|cat| {
+        cat.set("ViewerPreferences", viewer_prefs);
+    });
+
+    if !report.figures_missing_alt.is_empty() {
+        report.warnings.push(format!(
+            "{} figure(s) have no /Alt description and require human review",
+            report.figures_missing_alt.len()
+        ));
+    }
+    if lang.is_none() {
+        report.warnings.push(
+            "document has no /Lang set; specify a BCP 47 language tag for accessibility".to_owned(),
+        );
+    }
+    let has_info_title = file
+        .get(file.trailer(), "Info")
+        .as_dict()
+        .and_then(|info| read::text(file, info, "Title"))
+        .is_some_and(|t| !t.trim().is_empty());
+    let has_xmp_title = XmpPacket::from_file(file)
+        .and_then(|xmp| xmp.title)
+        .is_some_and(|t| !t.trim().is_empty());
+    if !has_info_title && !has_xmp_title {
+        report
+            .warnings
+            .push("document has no title; set a descriptive document title".to_owned());
     }
 
     let with_content = edit.commit();
     let tagged = editor.commit(&with_content)?;
     Ok((tagged, report))
+}
+
+const fn heading_role(level: u8) -> &'static str {
+    match level {
+        1 => "H1",
+        2 => "H2",
+        3 => "H3",
+        4 => "H4",
+        5 => "H5",
+        _ => "H6",
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1280,9 +1455,7 @@ enum DetectedKind {
 impl DetectedKind {
     const fn pdf_tag(self) -> &'static str {
         match self {
-            Self::Heading(1) => "H1",
-            Self::Heading(2) => "H2",
-            Self::Heading(_) => "H3",
+            Self::Heading(level) => heading_role(level),
             Self::Paragraph => "P",
             Self::ListItem => "LI",
             Self::Figure => "Figure",
@@ -1290,15 +1463,101 @@ impl DetectedKind {
     }
 }
 
-struct TaggedItem {
-    kind: DetectedKind,
-    mcid: i64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunRole {
+    Heading(u8),
+    Paragraph,
+    ListItem,
+    TableHeader {
+        table_idx: usize,
+        row: usize,
+        col: usize,
+    },
+    TableCell {
+        table_idx: usize,
+        row: usize,
+        col: usize,
+    },
+    PaginationArtifact,
+    Raw,
+}
+
+impl RunRole {
+    const fn pdf_tag(self) -> Option<&'static str> {
+        match self {
+            Self::Heading(level) => Some(heading_role(level)),
+            Self::Paragraph => Some("P"),
+            Self::ListItem => Some("LI"),
+            Self::TableHeader { .. } => Some("TH"),
+            Self::TableCell { .. } => Some("TD"),
+            Self::PaginationArtifact | Self::Raw => None,
+        }
+    }
+}
+
+struct TextRunInfo {
+    text: String,
+    effective_size: f32,
+    pos: Point,
+    bbox: Rect,
+    leading_dy: f32,
+    same_line_split: bool,
+    role: RunRole,
+}
+
+struct DetectedTable {
+    num_rows: usize,
+    num_cols: usize,
+}
+
+enum TextBlockPart {
+    RawOp(Operation),
+    Run { run_idx: usize, ops: Vec<Operation> },
+}
+
+enum PageElem {
+    RawOp(Operation),
+    TextBlock {
+        has_end_text: bool,
+        saw_preserved_marked: bool,
+        parts: Vec<TextBlockPart>,
+    },
+    Figure(Operation),
+    FormText {
+        op: Operation,
+        kind: DetectedKind,
+    },
+    VectorArtifact(Vec<Operation>),
+}
+
+struct ParsedPage {
+    media_box: Rect,
+    elems: Vec<PageElem>,
+    runs: Vec<TextRunInfo>,
+    tables: Vec<DetectedTable>,
+}
+
+enum EmittedItem {
+    Heading { level: u8, mcid: i64 },
+    Paragraph { mcid: i64 },
+    ListItem { mcid: i64 },
+    Figure { mcid: i64 },
+    Table { table_idx: usize },
+}
+
+struct EmittedPage {
+    ops: Vec<Operation>,
+    items: Vec<EmittedItem>,
+    table_cell_mcids: HashMap<(usize, usize, usize), Vec<i64>>,
+    mcid_count: usize,
+    artifacts: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum XObjectTagKind {
     Image,
     Form(DetectedKind),
+    ArtifactForm,
     AlreadyStructuredForm,
 }
 
@@ -1321,6 +1580,9 @@ struct TextChunk {
     text: String,
     max_effective_size: f32,
     leading_dy: f32,
+    same_line_split: bool,
+    start_pos: Option<Point>,
+    end_x: f32,
     in_artifact: bool,
 }
 
@@ -1331,6 +1593,9 @@ impl TextChunk {
             text: String::new(),
             max_effective_size: 0.0,
             leading_dy: 0.0,
+            same_line_split: false,
+            start_pos: None,
+            end_x: 0.0,
             in_artifact,
         }
     }
@@ -1338,34 +1603,69 @@ impl TextChunk {
     fn has_text(&self) -> bool {
         !self.text.trim().is_empty()
     }
+
+    fn record_show(&mut self, decoded: &str, pos: Point, eff_size: f32) {
+        if eff_size > self.max_effective_size {
+            self.max_effective_size = eff_size;
+        }
+        if self.start_pos.is_none() {
+            self.start_pos = Some(pos);
+            self.end_x = pos.x;
+        }
+        let est_w = (decoded.chars().count() as f32) * eff_size.max(1.0) * 0.52;
+        self.end_x = self.end_x.max(pos.x) + est_w;
+        self.text.push_str(decoded);
+    }
+
+    fn into_run_info(
+        self,
+        body_size: f32,
+        options: &AutoTagOptions,
+    ) -> (TextRunInfo, Vec<Operation>) {
+        let eff = if self.max_effective_size > 0.0 {
+            self.max_effective_size
+        } else {
+            body_size
+        };
+        let pos = self.start_pos.unwrap_or(Point::new(0.0, 0.0));
+        let width = (self.end_x - pos.x).max(eff * 0.5);
+        let bbox = Rect::new(pos.x, pos.y - eff * 0.25, pos.x + width, pos.y + eff * 0.95);
+        let role = if !self.in_artifact && self.has_text() {
+            match classify_text_block(&self.text, eff, body_size, options) {
+                DetectedKind::Heading(lvl) => RunRole::Heading(lvl),
+                DetectedKind::Paragraph => RunRole::Paragraph,
+                DetectedKind::ListItem => RunRole::ListItem,
+                DetectedKind::Figure => RunRole::Raw,
+            }
+        } else {
+            RunRole::Raw
+        };
+        let info = TextRunInfo {
+            text: self.text,
+            effective_size: eff,
+            pos,
+            bbox,
+            leading_dy: self.leading_dy,
+            same_line_split: self.same_line_split,
+            role,
+        };
+        (info, self.ops)
+    }
 }
 
-enum TextBlockPart {
-    RawOp(Operation),
-    Run {
-        kind: Option<DetectedKind>,
-        ops: Vec<Operation>,
-    },
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "BT..ET segmentation needs graphics/marked-content state and classification options"
-)]
-fn tag_text_block(
-    block_ops: &[Operation],
+struct ParseState<'a> {
     ctm: Matrix,
-    font_size: &mut f32,
+    font_size: f32,
+    leading: f32,
     body_size: f32,
-    options: &AutoTagOptions,
-    mcid_prop_names: &HashSet<Name>,
-    marked_stack: &mut Vec<MarkedFrame>,
-    artifact_depth: &mut usize,
-    next_mcid: &mut i64,
-    out: &mut Vec<Operation>,
-    items: &mut Vec<TaggedItem>,
-) {
-    // Strip the outer BT and optional trailing ET to inspect inner ops.
+    options: &'a AutoTagOptions,
+    mcid_prop_names: &'a HashSet<Name>,
+    marked_stack: Vec<MarkedFrame>,
+    artifact_depth: usize,
+    runs: Vec<TextRunInfo>,
+}
+
+fn parse_text_block(block_ops: &[Operation], state: &mut ParseState<'_>) -> PageElem {
     let inner_start = 1;
     let has_end_text = block_ops.len() > 1 && matches!(block_ops.last(), Some(Operation::EndText));
     let inner_end = if has_end_text {
@@ -1375,182 +1675,216 @@ fn tag_text_block(
     };
     let inner = &block_ops[inner_start..inner_end];
 
-    let mut local_size = *font_size;
+    let mut local_size = state.font_size;
+    let mut local_leading = state.leading;
+    let mut tm = Matrix::IDENTITY;
+    let mut tlm = Matrix::IDENTITY;
     let mut text_scale_y = 1.0_f32;
-    let mut prev_tm_y: Option<f32> = None;
     let mut saw_preserved_marked = false;
 
     let mut parts: Vec<TextBlockPart> = Vec::new();
-    let mut cur = TextChunk::new(*artifact_depth > 0);
-    let mut pending_chunks: Vec<TextChunk> = Vec::new();
+    let mut cur = TextChunk::new(state.artifact_depth > 0);
 
-    let flush_pending_chunks = |pending: &mut Vec<TextChunk>,
-                                parts: &mut Vec<TextBlockPart>,
-                                body_size: f32,
-                                options: &AutoTagOptions| {
-        let mut merged: Vec<(Option<DetectedKind>, Vec<Operation>, f32)> = Vec::new();
-        for chunk in pending.drain(..) {
-            if chunk.ops.is_empty() {
-                continue;
-            }
-            let kind = if !chunk.in_artifact && chunk.has_text() {
-                let eff = if chunk.max_effective_size > 0.0 {
-                    chunk.max_effective_size
-                } else {
-                    body_size
-                };
-                Some(classify_text_block(&chunk.text, eff, body_size, options))
-            } else {
-                None
-            };
-            let eff_for_gap = if chunk.max_effective_size > 0.0 {
-                chunk.max_effective_size
-            } else {
-                body_size
-            };
-            let can_merge = if let Some((prev_kind, _, prev_size)) = merged.last() {
-                match (*prev_kind, kind) {
-                    (Some(pk), Some(ck)) if pk == ck && !matches!(ck, DetectedKind::ListItem) => {
-                        let gap_limit = prev_size.max(eff_for_gap).max(1.0) * 1.8;
-                        chunk.leading_dy.abs() <= gap_limit
-                    }
-                    (None, None) => true,
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            if can_merge {
-                if let Some((_, prev_ops, prev_size)) = merged.last_mut() {
-                    prev_ops.extend(chunk.ops);
-                    *prev_size = prev_size.max(eff_for_gap);
-                }
-            } else {
-                merged.push((kind, chunk.ops, eff_for_gap));
-            }
+    let push_chunk = |chunk: TextChunk,
+                      parts: &mut Vec<TextBlockPart>,
+                      runs: &mut Vec<TextRunInfo>,
+                      body_size: f32,
+                      options: &AutoTagOptions| {
+        if chunk.ops.is_empty() {
+            return;
         }
-        for (kind, ops, _) in merged {
-            parts.push(TextBlockPart::Run { kind, ops });
-        }
+        let (info, ops) = chunk.into_run_info(body_size, options);
+        let run_idx = runs.len();
+        runs.push(info);
+        parts.push(TextBlockPart::Run { run_idx, ops });
     };
 
     for op in inner {
         match op {
             Operation::BeginMarked { tag, properties } => {
-                if has_mcid_property(properties.as_ref(), mcid_prop_names) {
-                    marked_stack.push(MarkedFrame {
+                if has_mcid_property(properties.as_ref(), state.mcid_prop_names) {
+                    state.marked_stack.push(MarkedFrame {
                         strip: true,
                         is_artifact: false,
                     });
                 } else {
                     saw_preserved_marked = true;
-                    if !cur.ops.is_empty() {
-                        pending_chunks.push(cur);
-                    }
-                    flush_pending_chunks(&mut pending_chunks, &mut parts, body_size, options);
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
                     let is_artifact = *tag == "Artifact";
-                    marked_stack.push(MarkedFrame {
+                    state.marked_stack.push(MarkedFrame {
                         strip: false,
                         is_artifact,
                     });
                     if is_artifact {
-                        *artifact_depth += 1;
+                        state.artifact_depth += 1;
                     }
                     parts.push(TextBlockPart::RawOp(op.clone()));
-                    cur = TextChunk::new(*artifact_depth > 0);
+                    cur = TextChunk::new(state.artifact_depth > 0);
                 }
             }
             Operation::EndMarked => {
-                if let Some(frame) = marked_stack.pop()
+                if let Some(frame) = state.marked_stack.pop()
                     && !frame.strip
                 {
                     saw_preserved_marked = true;
-                    if !cur.ops.is_empty() {
-                        pending_chunks.push(cur);
-                    }
-                    flush_pending_chunks(&mut pending_chunks, &mut parts, body_size, options);
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
                     if frame.is_artifact {
-                        *artifact_depth = artifact_depth.saturating_sub(1);
+                        state.artifact_depth = state.artifact_depth.saturating_sub(1);
                     }
                     parts.push(TextBlockPart::RawOp(op.clone()));
-                    cur = TextChunk::new(*artifact_depth > 0);
+                    cur = TextChunk::new(state.artifact_depth > 0);
                 }
             }
             Operation::MarkPoint { properties, .. } => {
-                if !has_mcid_property(properties.as_ref(), mcid_prop_names) {
+                if !has_mcid_property(properties.as_ref(), state.mcid_prop_names) {
                     cur.ops.push(op.clone());
                 }
             }
             Operation::Font { size, .. } => {
                 let new_size = size.abs();
                 if cur.has_text() && (new_size - local_size).abs() > 0.25 {
-                    pending_chunks.push(cur);
-                    cur = TextChunk::new(*artifact_depth > 0);
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
+                    cur = TextChunk::new(state.artifact_depth > 0);
                 }
                 local_size = new_size;
                 cur.ops.push(op.clone());
             }
+            Operation::Leading(tl) => {
+                local_leading = *tl;
+                cur.ops.push(op.clone());
+            }
             Operation::MoveText(pt) | Operation::MoveTextSetLeading(pt) => {
-                if cur.has_text() && pt.y.abs() > 0.5 {
-                    pending_chunks.push(cur);
-                    cur = TextChunk::new(*artifact_depth > 0);
-                    cur.leading_dy = pt.y;
+                if matches!(op, Operation::MoveTextSetLeading(_)) {
+                    local_leading = -pt.y;
+                }
+                let prev_pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                tlm = Matrix::translate(pt.x, pt.y).concat(tlm);
+                tm = tlm;
+                let new_pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                let dy = new_pos.y - prev_pos.y;
+                let eff = effective_text_size(local_size, text_scale_y, state.ctm).max(1.0);
+                let horiz_jump = cur.start_pos.is_some_and(|sp| {
+                    (new_pos.x - cur.end_x) > eff * 1.4 || new_pos.x < sp.x - eff * 0.5
+                });
+                if cur.has_text() && (dy.abs() > 0.5 || horiz_jump) {
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
+                    cur = TextChunk::new(state.artifact_depth > 0);
+                    cur.leading_dy = dy;
+                    cur.same_line_split = dy.abs() <= 0.5 && horiz_jump;
                 }
                 cur.ops.push(op.clone());
             }
             Operation::NextLine => {
+                let prev_pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                tlm = Matrix::translate(0.0, -local_leading).concat(tlm);
+                tm = tlm;
+                let new_pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
                 if cur.has_text() {
-                    pending_chunks.push(cur);
-                    cur = TextChunk::new(*artifact_depth > 0);
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
+                    cur = TextChunk::new(state.artifact_depth > 0);
+                    cur.leading_dy = new_pos.y - prev_pos.y;
                 }
                 cur.ops.push(op.clone());
             }
-            Operation::TextMatrix(tm) => {
-                let s = tm.d.hypot(tm.c).max(tm.a.hypot(tm.b));
-                let dy = prev_tm_y.map_or(0.0, |py| tm.f - py);
-                if cur.has_text()
-                    && (dy.abs() > 0.5 || (s > 0.0 && (s - text_scale_y).abs() > 0.05))
-                {
-                    pending_chunks.push(cur);
-                    cur = TextChunk::new(*artifact_depth > 0);
+            Operation::TextMatrix(new_tm) => {
+                let prev_pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                let s = new_tm.d.hypot(new_tm.c).max(new_tm.a.hypot(new_tm.b));
+                let new_pos = new_tm
+                    .concat(state.ctm)
+                    .transform_point(Point::new(0.0, 0.0));
+                let dy = new_pos.y - prev_pos.y;
+                let eff = effective_text_size(local_size, text_scale_y, state.ctm).max(1.0);
+                let horiz_jump = cur.start_pos.is_some_and(|sp| {
+                    (new_pos.x - cur.end_x) > eff * 1.4 || new_pos.x < sp.x - eff * 0.5
+                });
+                let scale_changed = s > 0.0 && (s - text_scale_y).abs() > 0.05;
+                if cur.has_text() && (dy.abs() > 0.5 || horiz_jump || scale_changed) {
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
+                    cur = TextChunk::new(state.artifact_depth > 0);
                     cur.leading_dy = dy;
+                    cur.same_line_split = dy.abs() <= 0.5 && horiz_jump;
                 }
+                tm = *new_tm;
+                tlm = *new_tm;
                 if s > 0.0 {
                     text_scale_y = s;
                 }
-                prev_tm_y = Some(tm.f);
                 cur.ops.push(op.clone());
             }
             Operation::ShowText(s) => {
-                let eff = effective_text_size(local_size, text_scale_y, ctm);
-                if eff > cur.max_effective_size {
-                    cur.max_effective_size = eff;
-                }
-                cur.text.push_str(&decode_pdf_doc(s.as_bytes()));
+                let pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                let eff = effective_text_size(local_size, text_scale_y, state.ctm);
+                let decoded = decode_pdf_doc(s.as_bytes());
+                cur.record_show(&decoded, pos, eff);
                 cur.ops.push(op.clone());
             }
             Operation::NextLineShow(s) | Operation::NextLineShowSpaced { text: s, .. } => {
+                let prev_pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                tlm = Matrix::translate(0.0, -local_leading).concat(tlm);
+                tm = tlm;
+                let pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
                 if cur.has_text() {
-                    pending_chunks.push(cur);
-                    cur = TextChunk::new(*artifact_depth > 0);
+                    push_chunk(
+                        cur,
+                        &mut parts,
+                        &mut state.runs,
+                        state.body_size,
+                        state.options,
+                    );
+                    cur = TextChunk::new(state.artifact_depth > 0);
+                    cur.leading_dy = pos.y - prev_pos.y;
                 }
-                let eff = effective_text_size(local_size, text_scale_y, ctm);
-                if eff > cur.max_effective_size {
-                    cur.max_effective_size = eff;
-                }
-                cur.text.push_str(&decode_pdf_doc(s.as_bytes()));
+                let eff = effective_text_size(local_size, text_scale_y, state.ctm);
+                let decoded = decode_pdf_doc(s.as_bytes());
+                cur.record_show(&decoded, pos, eff);
                 cur.ops.push(op.clone());
             }
             Operation::ShowAdjusted(arr) => {
-                let eff = effective_text_size(local_size, text_scale_y, ctm);
-                if eff > cur.max_effective_size {
-                    cur.max_effective_size = eff;
-                }
+                let pos = tm.concat(state.ctm).transform_point(Point::new(0.0, 0.0));
+                let eff = effective_text_size(local_size, text_scale_y, state.ctm);
+                let mut decoded = String::new();
                 for ti in arr.iter() {
                     if let TextItem::Text(s) = ti {
-                        cur.text.push_str(&decode_pdf_doc(s.as_bytes()));
+                        decoded.push_str(&decode_pdf_doc(s.as_bytes()));
                     }
                 }
+                cur.record_show(&decoded, pos, eff);
                 cur.ops.push(op.clone());
             }
             _ => {
@@ -1558,140 +1892,109 @@ fn tag_text_block(
             }
         }
     }
-    if !cur.ops.is_empty() {
-        pending_chunks.push(cur);
-    }
-    flush_pending_chunks(&mut pending_chunks, &mut parts, body_size, options);
-    *font_size = local_size;
 
-    let tagged_run_count = parts
-        .iter()
-        .filter(|p| matches!(p, TextBlockPart::Run { kind: Some(_), .. }))
-        .count();
+    push_chunk(
+        cur,
+        &mut parts,
+        &mut state.runs,
+        state.body_size,
+        state.options,
+    );
+    state.font_size = local_size;
+    state.leading = local_leading;
 
-    if !saw_preserved_marked && tagged_run_count == 1 && parts.len() == 1 {
-        if let Some(TextBlockPart::Run {
-            kind: Some(kind),
-            ops: run_ops,
-        }) = parts.into_iter().next()
-        {
-            let mcid = *next_mcid;
-            *next_mcid += 1;
-            out.push(make_bdc(kind.pdf_tag(), mcid));
-            out.push(Operation::BeginText);
-            out.extend(run_ops);
-            if has_end_text {
-                out.push(Operation::EndText);
-            }
-            out.push(Operation::EndMarked);
-            items.push(TaggedItem { kind, mcid });
-        }
-        return;
-    }
-
-    out.push(Operation::BeginText);
-    for part in parts {
-        match part {
-            TextBlockPart::RawOp(op) => out.push(op),
-            TextBlockPart::Run {
-                kind: Some(kind),
-                ops: run_ops,
-            } => {
-                let mcid = *next_mcid;
-                *next_mcid += 1;
-                out.push(make_bdc(kind.pdf_tag(), mcid));
-                out.extend(run_ops);
-                out.push(Operation::EndMarked);
-                items.push(TaggedItem { kind, mcid });
-            }
-            TextBlockPart::Run {
-                kind: None,
-                ops: run_ops,
-            } => {
-                out.extend(run_ops);
-            }
-        }
-    }
-    if has_end_text {
-        out.push(Operation::EndText);
+    PageElem::TextBlock {
+        has_end_text,
+        saw_preserved_marked,
+        parts,
     }
 }
 
-fn tag_page_operations(
+fn parse_page_segments(
     ops: &[Operation],
+    media_box: Rect,
     xobject_kinds: &HashMap<Name, XObjectTagKind>,
     mcid_prop_names: &HashSet<Name>,
     body_size: f32,
     options: &AutoTagOptions,
-) -> (Vec<Operation>, Vec<TaggedItem>) {
-    let mut out: Vec<Operation> = Vec::with_capacity(ops.len() + 32);
-    let mut items: Vec<TaggedItem> = Vec::new();
-    let mut next_mcid = 0_i64;
-
-    let mut ctm = Matrix::IDENTITY;
+) -> ParsedPage {
+    let mut elems: Vec<PageElem> = Vec::with_capacity(ops.len());
     let mut ctm_stack: Vec<Matrix> = Vec::new();
-    let mut marked_stack: Vec<MarkedFrame> = Vec::new();
-    let mut artifact_depth = 0_usize;
-    let mut font_size = body_size;
-    let mut i = 0;
+    let mut state = ParseState {
+        ctm: Matrix::IDENTITY,
+        font_size: body_size,
+        leading: body_size * 1.2,
+        body_size,
+        options,
+        mcid_prop_names,
+        marked_stack: Vec::new(),
+        artifact_depth: 0,
+        runs: Vec::new(),
+    };
 
+    let mut i = 0;
     while i < ops.len() {
         match &ops[i] {
             Operation::Save => {
-                ctm_stack.push(ctm);
-                out.push(ops[i].clone());
+                ctm_stack.push(state.ctm);
+                elems.push(PageElem::RawOp(ops[i].clone()));
                 i += 1;
             }
             Operation::Restore => {
-                ctm = ctm_stack.pop().unwrap_or(Matrix::IDENTITY);
-                out.push(ops[i].clone());
+                state.ctm = ctm_stack.pop().unwrap_or(Matrix::IDENTITY);
+                elems.push(PageElem::RawOp(ops[i].clone()));
                 i += 1;
             }
             Operation::Concat(m) => {
-                ctm = m.concat(ctm);
-                out.push(ops[i].clone());
+                state.ctm = m.concat(state.ctm);
+                elems.push(PageElem::RawOp(ops[i].clone()));
                 i += 1;
             }
             Operation::Font { size, .. } => {
-                font_size = size.abs();
-                out.push(ops[i].clone());
+                state.font_size = size.abs();
+                elems.push(PageElem::RawOp(ops[i].clone()));
+                i += 1;
+            }
+            Operation::Leading(tl) => {
+                state.leading = *tl;
+                elems.push(PageElem::RawOp(ops[i].clone()));
                 i += 1;
             }
             // Strip only marked-content sequences carrying /MCID; preserve /OC layers and
             // non-MCID /Artifact wrappers intact.
             Operation::BeginMarked { tag, properties } => {
                 if has_mcid_property(properties.as_ref(), mcid_prop_names) {
-                    marked_stack.push(MarkedFrame {
+                    state.marked_stack.push(MarkedFrame {
                         strip: true,
                         is_artifact: false,
                     });
                 } else {
                     let is_artifact = *tag == "Artifact";
-                    marked_stack.push(MarkedFrame {
+                    state.marked_stack.push(MarkedFrame {
                         strip: false,
                         is_artifact,
                     });
                     if is_artifact {
-                        artifact_depth += 1;
+                        state.artifact_depth += 1;
                     }
-                    out.push(ops[i].clone());
+                    elems.push(PageElem::RawOp(ops[i].clone()));
                 }
                 i += 1;
             }
             Operation::EndMarked => {
-                if let Some(frame) = marked_stack.pop()
+                if let Some(frame) = state.marked_stack.pop()
                     && !frame.strip
                 {
                     if frame.is_artifact {
-                        artifact_depth = artifact_depth.saturating_sub(1);
+                        state.artifact_depth = state.artifact_depth.saturating_sub(1);
                     }
-                    out.push(ops[i].clone());
+                    elems.push(PageElem::RawOp(ops[i].clone()));
                 }
                 i += 1;
             }
             Operation::MarkPoint { properties, .. } => {
                 if !has_mcid_property(properties.as_ref(), mcid_prop_names) {
-                    out.push(ops[i].clone());
+                    elems.push(PageElem::RawOp(ops[i].clone()));
                 }
                 i += 1;
             }
@@ -1705,100 +2008,770 @@ fn tag_page_operations(
                     }
                     end += 1;
                 }
-                tag_text_block(
-                    &ops[start..end],
-                    ctm,
-                    &mut font_size,
-                    body_size,
-                    options,
-                    mcid_prop_names,
-                    &mut marked_stack,
-                    &mut artifact_depth,
-                    &mut next_mcid,
-                    &mut out,
-                    &mut items,
-                );
+                elems.push(parse_text_block(&ops[start..end], &mut state));
                 i = end;
             }
-            Operation::XObject(name) if artifact_depth == 0 => {
+            Operation::XObject(name) if state.artifact_depth == 0 => {
                 match xobject_kinds.get(name).copied() {
-                    Some(XObjectTagKind::Image) => {
-                        let mcid = next_mcid;
-                        next_mcid += 1;
-                        out.push(make_bdc("Figure", mcid));
-                        out.push(ops[i].clone());
-                        out.push(Operation::EndMarked);
-                        items.push(TaggedItem {
-                            kind: DetectedKind::Figure,
-                            mcid,
-                        });
+                    Some(XObjectTagKind::Image | XObjectTagKind::Form(DetectedKind::Figure)) => {
+                        elems.push(PageElem::Figure(ops[i].clone()));
                     }
                     Some(XObjectTagKind::Form(kind)) => {
-                        let mcid = next_mcid;
-                        next_mcid += 1;
-                        out.push(make_bdc(kind.pdf_tag(), mcid));
-                        out.push(ops[i].clone());
-                        out.push(Operation::EndMarked);
-                        items.push(TaggedItem { kind, mcid });
+                        elems.push(PageElem::FormText {
+                            op: ops[i].clone(),
+                            kind,
+                        });
+                    }
+                    Some(XObjectTagKind::ArtifactForm) => {
+                        elems.push(PageElem::VectorArtifact(vec![ops[i].clone()]));
                     }
                     Some(XObjectTagKind::AlreadyStructuredForm) | None => {
-                        out.push(ops[i].clone());
+                        elems.push(PageElem::RawOp(ops[i].clone()));
                     }
                 }
                 i += 1;
             }
-            Operation::InlineImage(_) | Operation::Shading(_) if artifact_depth == 0 => {
-                let mcid = next_mcid;
-                next_mcid += 1;
-                out.push(make_bdc("Figure", mcid));
-                out.push(ops[i].clone());
-                out.push(Operation::EndMarked);
-                items.push(TaggedItem {
-                    kind: DetectedKind::Figure,
-                    mcid,
-                });
+            Operation::InlineImage(_) if state.artifact_depth == 0 => {
+                elems.push(PageElem::Figure(ops[i].clone()));
                 i += 1;
             }
-            op if op.builds_path() => {
+            Operation::Shading(_) if state.artifact_depth == 0 => {
+                elems.push(PageElem::VectorArtifact(vec![ops[i].clone()]));
+                i += 1;
+            }
+            op if is_path_construction_op(op) => {
                 // Collect a contiguous path construction + painting sequence.
                 let start = i;
                 let mut end = i + 1;
                 let mut paints = false;
                 while end < ops.len() {
                     let cur = &ops[end];
-                    if cur.builds_path() || matches!(cur, Operation::Clip(_)) {
+                    if is_path_construction_op(cur) || matches!(cur, Operation::Clip(_)) {
                         end += 1;
                     } else if let Operation::PaintPath(p) = cur {
-                        paints = !matches!(p, crate::content::PathPainting::Discard);
+                        paints = !matches!(p, PathPainting::Discard);
                         end += 1;
                         break;
                     } else {
                         break;
                     }
                 }
-                if paints && artifact_depth == 0 {
-                    let mcid = next_mcid;
-                    next_mcid += 1;
-                    out.push(make_bdc("Figure", mcid));
-                    out.extend_from_slice(&ops[start..end]);
-                    out.push(Operation::EndMarked);
-                    items.push(TaggedItem {
-                        kind: DetectedKind::Figure,
-                        mcid,
-                    });
+                if paints && state.artifact_depth == 0 {
+                    elems.push(PageElem::VectorArtifact(ops[start..end].to_vec()));
                 } else {
-                    out.extend_from_slice(&ops[start..end]);
+                    for raw_op in &ops[start..end] {
+                        elems.push(PageElem::RawOp(raw_op.clone()));
+                    }
                 }
                 i = end;
             }
             _ => {
-                out.push(ops[i].clone());
+                elems.push(PageElem::RawOp(ops[i].clone()));
                 i += 1;
             }
         }
     }
 
-    (out, items)
+    ParsedPage {
+        media_box,
+        elems,
+        runs: state.runs,
+        tables: Vec::new(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MarginBand {
+    Top,
+    Bottom,
+}
+
+fn margin_band(pos: Point, media_box: Rect) -> Option<MarginBand> {
+    let height = media_box.height();
+    if !height.is_finite() || height <= 1.0 {
+        return None;
+    }
+    let rel_y = (pos.y - media_box.y0) / height;
+    if rel_y >= 0.88 {
+        Some(MarginBand::Top)
+    } else if rel_y <= 0.12 {
+        Some(MarginBand::Bottom)
+    } else {
+        None
+    }
+}
+
+fn normalize_margin_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = true;
+    for ch in text.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_ascii_digit() {
+            out.push('#');
+            prev_space = false;
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn is_standalone_page_number(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return false;
+    }
+    let cleaned = trimmed.trim_matches(|c: char| matches!(c, '-' | '\u{2013}' | '\u{2014}' | ' '));
+    if cleaned.is_empty() {
+        return false;
+    }
+    if cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("page ") {
+        let rest = rest.trim();
+        if rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if let Some((a, b)) = rest.split_once(" of ") {
+            return !a.is_empty()
+                && !b.is_empty()
+                && a.trim().bytes().all(|c| c.is_ascii_digit())
+                && b.trim().bytes().all(|c| c.is_ascii_digit());
+        }
+    }
+    if let Some((a, b)) = lower.split_once('/') {
+        let a = a.trim();
+        let b = b.trim();
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+fn mark_pagination_artifacts(pages: &mut [ParsedPage]) {
+    let mut band_pages: HashMap<(MarginBand, String), HashSet<usize>> = HashMap::new();
+    for (page_idx, page) in pages.iter().enumerate() {
+        for run in &page.runs {
+            if run.role == RunRole::Raw {
+                continue;
+            }
+            if let Some(band) = margin_band(run.pos, page.media_box) {
+                let norm = normalize_margin_text(&run.text);
+                if !norm.is_empty() {
+                    band_pages.entry((band, norm)).or_default().insert(page_idx);
+                }
+            }
+        }
+    }
+
+    for page in pages {
+        let mb = page.media_box;
+        for run in &mut page.runs {
+            if run.role == RunRole::Raw {
+                continue;
+            }
+            let Some(band) = margin_band(run.pos, mb) else {
+                continue;
+            };
+            let norm = normalize_margin_text(&run.text);
+            let repeats = band_pages
+                .get(&(band, norm))
+                .is_some_and(|set| set.len() >= 2);
+            if repeats || is_standalone_page_number(&run.text) {
+                run.role = RunRole::PaginationArtifact;
+            }
+        }
+    }
+}
+
+fn detect_page_tables(page: &mut ParsedPage, body_size: f32) {
+    let mut candidates: Vec<usize> = page
+        .runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !matches!(r.role, RunRole::Raw | RunRole::PaginationArtifact))
+        .map(|(idx, _)| idx)
+        .collect();
+    if candidates.len() < 4 {
+        return;
+    }
+
+    candidates.sort_by(|&a, &b| {
+        page.runs[b]
+            .pos
+            .y
+            .total_cmp(&page.runs[a].pos.y)
+            .then_with(|| page.runs[a].pos.x.total_cmp(&page.runs[b].pos.x))
+    });
+
+    let row_tol = (body_size * 0.65).max(4.0);
+    let mut rows: Vec<(f32, Vec<usize>)> = Vec::new();
+    for run_idx in candidates {
+        let y = page.runs[run_idx].pos.y;
+        if let Some((row_y, row_runs)) = rows.last_mut()
+            && (*row_y - y).abs() <= row_tol
+        {
+            row_runs.push(run_idx);
+        } else {
+            rows.push((y, vec![run_idx]));
+        }
+    }
+    for (_, row_runs) in &mut rows {
+        row_runs.sort_by(|&a, &b| page.runs[a].pos.x.total_cmp(&page.runs[b].pos.x));
+    }
+
+    let max_row_gap = (body_size * 4.5).max(54.0);
+    let min_col_gap = (body_size * 1.5).max(16.0);
+
+    let mut i = 0;
+    while i < rows.len() {
+        if rows[i].1.len() < 2 {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut end = i + 1;
+        while end < rows.len() {
+            let gap = rows[end - 1].0 - rows[end].0;
+            if rows[end].1.len() >= 2 && gap > 0.0 && gap <= max_row_gap {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end - start >= 2
+            && let Some((num_cols, assignments)) =
+                match_table_columns(&rows[start..end], &page.runs, min_col_gap)
+        {
+            let table_idx = page.tables.len();
+            let num_rows = end - start;
+            page.tables.push(DetectedTable { num_rows, num_cols });
+            for (r, row_assign) in assignments.into_iter().enumerate() {
+                for (run_idx, col) in row_assign {
+                    page.runs[run_idx].role = if r == 0 {
+                        RunRole::TableHeader {
+                            table_idx,
+                            row: r,
+                            col,
+                        }
+                    } else {
+                        RunRole::TableCell {
+                            table_idx,
+                            row: r,
+                            col,
+                        }
+                    };
+                }
+            }
+        }
+        i = end;
+    }
+}
+
+fn match_table_columns(
+    rows: &[(f32, Vec<usize>)],
+    runs: &[TextRunInfo],
+    min_col_gap: f32,
+) -> Option<(usize, Vec<Vec<(usize, usize)>>)> {
+    let num_cols = rows.iter().map(|(_, r)| r.len()).max()?;
+    if num_cols < 2 {
+        return None;
+    }
+
+    // Compute average X anchor for each column from rows containing all `num_cols` cells.
+    let mut col_sums = vec![0.0_f32; num_cols];
+    let mut full_rows = 0_usize;
+    for (_, row_runs) in rows {
+        if row_runs.len() == num_cols {
+            full_rows += 1;
+            for (col, &run_idx) in row_runs.iter().enumerate() {
+                col_sums[col] += runs[run_idx].pos.x;
+            }
+        }
+    }
+    if full_rows == 0 {
+        return None;
+    }
+    let col_anchors: Vec<f32> = col_sums.iter().map(|s| s / full_rows as f32).collect();
+    for pair in col_anchors.windows(2) {
+        if pair[1] - pair[0] < min_col_gap {
+            return None;
+        }
+    }
+
+    // Guard against misclassifying two-column full-page prose as a 2-column table.
+    if num_cols == 2 {
+        let total_cells: usize = rows.iter().map(|(_, r)| r.len()).sum();
+        let total_chars: usize = rows
+            .iter()
+            .flat_map(|(_, r)| r.iter())
+            .map(|&idx| runs[idx].text.trim().chars().count())
+            .sum();
+        if total_cells > 0 && total_chars / total_cells > 80 {
+            return None;
+        }
+    }
+
+    let mut col_min_x = vec![f32::INFINITY; num_cols];
+    let mut col_max_x = vec![f32::NEG_INFINITY; num_cols];
+    let mut assignments: Vec<Vec<(usize, usize)>> = Vec::with_capacity(rows.len());
+
+    for (_, row_runs) in rows {
+        let mut used_cols: HashSet<usize> = HashSet::with_capacity(row_runs.len());
+        let mut row_assign: Vec<(usize, usize)> = Vec::with_capacity(row_runs.len());
+        for &run_idx in row_runs {
+            let x = runs[run_idx].pos.x;
+            let (best_col, best_dist) = col_anchors
+                .iter()
+                .enumerate()
+                .map(|(c, &ax)| (c, (x - ax).abs()))
+                .min_by(|a, b| a.1.total_cmp(&b.1))?;
+            let max_tol = {
+                let left_gap = if best_col > 0 {
+                    (col_anchors[best_col] - col_anchors[best_col - 1]) * 0.48
+                } else {
+                    f32::INFINITY
+                };
+                let right_gap = if best_col + 1 < num_cols {
+                    (col_anchors[best_col + 1] - col_anchors[best_col]) * 0.48
+                } else {
+                    f32::INFINITY
+                };
+                left_gap.min(right_gap).max(min_col_gap * 0.5)
+            };
+            if best_dist > max_tol || !used_cols.insert(best_col) {
+                return None;
+            }
+            col_min_x[best_col] = col_min_x[best_col].min(x);
+            col_max_x[best_col] = col_max_x[best_col].max(x);
+            row_assign.push((run_idx, best_col));
+        }
+        assignments.push(row_assign);
+    }
+
+    // Verify column intervals are strictly separated left-to-right.
+    for c in 0..num_cols - 1 {
+        if col_max_x[c] + 1.0 >= col_min_x[c + 1] {
+            return None;
+        }
+    }
+
+    Some((num_cols, assignments))
+}
+
+fn normalize_document_headings(pages: &mut [ParsedPage]) {
+    let mut min_raw: Option<u8> = None;
+    for page in pages.iter() {
+        for elem in &page.elems {
+            match elem {
+                PageElem::TextBlock { parts, .. } => {
+                    for part in parts {
+                        if let TextBlockPart::Run { run_idx, .. } = part
+                            && let RunRole::Heading(lvl) = page.runs[*run_idx].role
+                        {
+                            min_raw = Some(min_raw.map_or(lvl, |m| m.min(lvl)));
+                        }
+                    }
+                }
+                PageElem::FormText {
+                    kind: DetectedKind::Heading(lvl),
+                    ..
+                } => {
+                    min_raw = Some(min_raw.map_or(*lvl, |m| m.min(*lvl)));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Some(min_lvl) = min_raw else {
+        return;
+    };
+    let shift = min_lvl.saturating_sub(1);
+    let mut prev_level: Option<u8> = None;
+
+    for page in pages.iter_mut() {
+        for elem in &mut page.elems {
+            match elem {
+                PageElem::TextBlock { parts, .. } => {
+                    for part in parts {
+                        if let TextBlockPart::Run { run_idx, .. } = part
+                            && let RunRole::Heading(raw) = page.runs[*run_idx].role
+                        {
+                            let shifted = raw.saturating_sub(shift).max(1);
+                            let normalized = match prev_level {
+                                None => 1,
+                                Some(prev) => shifted.min(prev.saturating_add(1)).clamp(1, 6),
+                            };
+                            page.runs[*run_idx].role = RunRole::Heading(normalized);
+                            prev_level = Some(normalized);
+                        }
+                    }
+                }
+                PageElem::FormText {
+                    kind: DetectedKind::Heading(raw),
+                    ..
+                } => {
+                    let shifted = raw.saturating_sub(shift).max(1);
+                    let normalized = match prev_level {
+                        None => 1,
+                        Some(prev) => shifted.min(prev.saturating_add(1)).clamp(1, 6),
+                    };
+                    *raw = normalized;
+                    prev_level = Some(normalized);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct EmitPageState {
+    next_mcid: i64,
+    artifacts: usize,
+    out: Vec<Operation>,
+    items: Vec<EmittedItem>,
+    table_cell_mcids: HashMap<(usize, usize, usize), Vec<i64>>,
+}
+
+fn emit_tagged_page_operations(parsed: &ParsedPage, body_size: f32) -> EmittedPage {
+    let mut emit = EmitPageState {
+        next_mcid: 0,
+        artifacts: 0,
+        out: Vec::with_capacity(parsed.elems.len() * 2 + 32),
+        items: Vec::new(),
+        table_cell_mcids: HashMap::new(),
+    };
+
+    for elem in &parsed.elems {
+        match elem {
+            PageElem::RawOp(op) => emit.out.push(op.clone()),
+            PageElem::Figure(op) => {
+                let mcid = emit.next_mcid;
+                emit.next_mcid += 1;
+                emit.out.push(make_bdc("Figure", mcid));
+                emit.out.push(op.clone());
+                emit.out.push(Operation::EndMarked);
+                emit.items.push(EmittedItem::Figure { mcid });
+            }
+            PageElem::FormText { op, kind } => {
+                let mcid = emit.next_mcid;
+                emit.next_mcid += 1;
+                emit.out.push(make_bdc(kind.pdf_tag(), mcid));
+                emit.out.push(op.clone());
+                emit.out.push(Operation::EndMarked);
+                match *kind {
+                    DetectedKind::Heading(level) => {
+                        emit.items.push(EmittedItem::Heading { level, mcid });
+                    }
+                    DetectedKind::Paragraph => emit.items.push(EmittedItem::Paragraph { mcid }),
+                    DetectedKind::ListItem => emit.items.push(EmittedItem::ListItem { mcid }),
+                    DetectedKind::Figure => emit.items.push(EmittedItem::Figure { mcid }),
+                }
+            }
+            PageElem::VectorArtifact(vops) => {
+                emit.out.push(make_artifact_bmc());
+                emit.out.extend(vops.iter().cloned());
+                emit.out.push(Operation::EndMarked);
+                emit.artifacts += 1;
+            }
+            PageElem::TextBlock {
+                has_end_text,
+                saw_preserved_marked,
+                parts,
+            } => {
+                emit_text_block(
+                    *has_end_text,
+                    *saw_preserved_marked,
+                    parts,
+                    &parsed.runs,
+                    body_size,
+                    &mut emit,
+                );
+            }
+        }
+    }
+
+    EmittedPage {
+        ops: emit.out,
+        items: emit.items,
+        table_cell_mcids: emit.table_cell_mcids,
+        mcid_count: usize::try_from(emit.next_mcid).unwrap_or(0),
+        artifacts: emit.artifacts,
+    }
+}
+
+enum CoalescedPart {
+    RawOp(Operation),
+    Run { role: RunRole, ops: Vec<Operation> },
+}
+
+fn emit_text_block(
+    has_end_text: bool,
+    saw_preserved_marked: bool,
+    parts: &[TextBlockPart],
+    runs: &[TextRunInfo],
+    body_size: f32,
+    emit: &mut EmitPageState,
+) {
+    // Coalesce vertically-adjacent same-role runs inside the same BT..ET when they belong to the
+    // same paragraph or heading (never merging distinct list items, table cells, or split columns).
+    let mut coalesced: Vec<CoalescedPart> = Vec::with_capacity(parts.len());
+    let mut prev_meta: Option<(RunRole, f32, f32)> = None;
+
+    for part in parts {
+        match part {
+            TextBlockPart::RawOp(op) => {
+                prev_meta = None;
+                coalesced.push(CoalescedPart::RawOp(op.clone()));
+            }
+            TextBlockPart::Run { run_idx, ops } => {
+                let info = &runs[*run_idx];
+                let eff = if info.effective_size > 0.0 {
+                    info.effective_size
+                } else {
+                    body_size
+                };
+                let can_merge = if let Some((prev_role, prev_size, prev_x)) = prev_meta {
+                    match (prev_role, info.role) {
+                        (RunRole::Paragraph, RunRole::Paragraph)
+                        | (RunRole::Heading(_), RunRole::Heading(_))
+                            if prev_role == info.role && !info.same_line_split =>
+                        {
+                            let gap_limit = prev_size.max(eff).max(1.0) * 1.8;
+                            let x_limit = prev_size.max(eff).max(1.0) * 4.0;
+                            info.leading_dy.abs() <= gap_limit
+                                && (info.pos.x - prev_x).abs() <= x_limit
+                        }
+                        (RunRole::Raw, RunRole::Raw) => true,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+
+                if can_merge {
+                    if let Some(CoalescedPart::Run { ops: prev_ops, .. }) = coalesced.last_mut() {
+                        prev_ops.extend(ops.iter().cloned());
+                    }
+                    if let Some((_, prev_size, _)) = prev_meta.as_mut() {
+                        *prev_size = prev_size.max(eff);
+                    }
+                } else {
+                    prev_meta = Some((info.role, eff, info.pos.x));
+                    coalesced.push(CoalescedPart::Run {
+                        role: info.role,
+                        ops: ops.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let push_emitted_item = |role: RunRole, mcid: i64, emit: &mut EmitPageState| match role {
+        RunRole::Heading(level) => emit.items.push(EmittedItem::Heading { level, mcid }),
+        RunRole::Paragraph => emit.items.push(EmittedItem::Paragraph { mcid }),
+        RunRole::ListItem => emit.items.push(EmittedItem::ListItem { mcid }),
+        RunRole::TableHeader {
+            table_idx,
+            row,
+            col,
+        }
+        | RunRole::TableCell {
+            table_idx,
+            row,
+            col,
+        } => {
+            emit.table_cell_mcids
+                .entry((table_idx, row, col))
+                .or_default()
+                .push(mcid);
+            emit.items.push(EmittedItem::Table { table_idx });
+        }
+        RunRole::PaginationArtifact | RunRole::Raw => {}
+    };
+
+    if !saw_preserved_marked && coalesced.len() == 1 {
+        if let Some(CoalescedPart::Run { role, ops: run_ops }) = coalesced.into_iter().next() {
+            if let Some(tag) = role.pdf_tag() {
+                let mcid = emit.next_mcid;
+                emit.next_mcid += 1;
+                emit.out.push(make_bdc(tag, mcid));
+                emit.out.push(Operation::BeginText);
+                emit.out.extend(run_ops);
+                if has_end_text {
+                    emit.out.push(Operation::EndText);
+                }
+                emit.out.push(Operation::EndMarked);
+                push_emitted_item(role, mcid, emit);
+            } else if role == RunRole::PaginationArtifact {
+                emit.out.push(make_pagination_artifact_bdc());
+                emit.out.push(Operation::BeginText);
+                emit.out.extend(run_ops);
+                if has_end_text {
+                    emit.out.push(Operation::EndText);
+                }
+                emit.out.push(Operation::EndMarked);
+                emit.artifacts += 1;
+            } else {
+                emit.out.push(Operation::BeginText);
+                emit.out.extend(run_ops);
+                if has_end_text {
+                    emit.out.push(Operation::EndText);
+                }
+            }
+        }
+        return;
+    }
+
+    emit.out.push(Operation::BeginText);
+    for part in coalesced {
+        match part {
+            CoalescedPart::RawOp(op) => emit.out.push(op),
+            CoalescedPart::Run { role, ops: run_ops } => {
+                if let Some(tag) = role.pdf_tag() {
+                    let mcid = emit.next_mcid;
+                    emit.next_mcid += 1;
+                    emit.out.push(make_bdc(tag, mcid));
+                    emit.out.extend(run_ops);
+                    emit.out.push(Operation::EndMarked);
+                    push_emitted_item(role, mcid, emit);
+                } else if role == RunRole::PaginationArtifact {
+                    emit.out.push(make_pagination_artifact_bdc());
+                    emit.out.extend(run_ops);
+                    emit.out.push(Operation::EndMarked);
+                    emit.artifacts += 1;
+                } else {
+                    emit.out.extend(run_ops);
+                }
+            }
+        }
+    }
+    if has_end_text {
+        emit.out.push(Operation::EndText);
+    }
+}
+
+fn tag_page_link_annotations(
+    file: &File,
+    page: &Page,
+    page_idx: usize,
+    parsed: &ParsedPage,
+    edit: &mut Edit,
+    editor: &mut TagEditor,
+    report: &mut AutoTagReport,
+) -> Result<Option<Vec<Object>>, InteractiveError> {
+    let doc_root = editor.root();
+    let annots_obj = file.get(page.dict(), "Annots");
+    let Some(annots) = annots_obj.as_array() else {
+        return Ok(None);
+    };
+    if annots.is_empty() {
+        return Ok(None);
+    }
+
+    let mut updated_annots: Vec<Object> = Vec::with_capacity(annots.len());
+    let mut annots_array_changed = false;
+
+    for item in annots {
+        let resolved = file.resolve(item);
+        let Some(dict) = resolved.as_dict() else {
+            updated_annots.push(item.clone());
+            continue;
+        };
+        if read::name_text(file, dict, "Subtype").as_deref() != Some("Link") {
+            updated_annots.push(item.clone());
+            continue;
+        }
+        let flags = file.get(dict, "F").as_int().unwrap_or(0);
+        if (flags & (1 | 2 | 32)) != 0 {
+            updated_annots.push(item.clone());
+            continue;
+        }
+
+        let contents = resolve_link_contents(file, dict, parsed);
+        let link_node = editor.add_child(doc_root, "Link")?;
+        if let Ok(node) = editor.node_mut(link_node) {
+            node.page_index = Some(page_idx);
+        }
+        let sp_key = editor.reserve_parent_tree_node(link_node);
+
+        let annot_ref = if let Some(existing_ref) = item.as_reference() {
+            edit.update_dict(existing_ref, |ad| {
+                ad.set("StructParent", sp_key);
+                if read::text(file, ad, "Contents").is_none_or(|c| c.trim().is_empty()) {
+                    ad.set("Contents", PdfString::from_text(&contents));
+                }
+            })?;
+            updated_annots.push(item.clone());
+            existing_ref
+        } else {
+            let mut promoted = dict.clone();
+            promoted.set("StructParent", sp_key);
+            if read::text(file, &promoted, "Contents").is_none_or(|c| c.trim().is_empty()) {
+                promoted.set("Contents", PdfString::from_text(&contents));
+            }
+            let new_ref = edit.add(promoted);
+            updated_annots.push(Object::Reference(new_ref));
+            annots_array_changed = true;
+            new_ref
+        };
+
+        editor.add_objr(link_node, annot_ref, Some(page_idx))?;
+        report.links += 1;
+    }
+
+    Ok(annots_array_changed.then_some(updated_annots))
+}
+
+fn resolve_link_contents(file: &File, dict: &Dict, parsed: &ParsedPage) -> String {
+    if let Some(existing) = read::text(file, dict, "Contents")
+        && !existing.trim().is_empty()
+    {
+        return existing;
+    }
+    if let Some(action) = file.get(dict, "A").as_dict()
+        && let Some(uri) = read::text(file, action, "URI")
+        && !uri.trim().is_empty()
+    {
+        return uri;
+    }
+    if let Some(link_rect) = read::rect(file, dict, "Rect")
+        && !link_rect.is_empty()
+    {
+        let mut overlapped: Vec<&str> = Vec::new();
+        for run in &parsed.runs {
+            let trimmed = run.text.trim();
+            if !trimmed.is_empty() && !run.bbox.intersect(link_rect).is_empty() {
+                overlapped.push(trimmed);
+            }
+        }
+        if !overlapped.is_empty() {
+            return overlapped.join(" ");
+        }
+    }
+    if dict.contains_key("Dest")
+        || file
+            .get(dict, "A")
+            .as_dict()
+            .and_then(|a| read::name_text(file, a, "S"))
+            .as_deref()
+            == Some("GoTo")
+    {
+        return "Internal link".to_owned();
+    }
+    "Link".to_owned()
 }
 
 fn make_bdc(tag: &str, mcid: i64) -> Operation {
@@ -1808,6 +2781,35 @@ fn make_bdc(tag: &str, mcid: i64) -> Operation {
         tag: Name::new(tag),
         properties: Some(Properties::Inline(Arc::new(props))),
     }
+}
+
+fn make_artifact_bmc() -> Operation {
+    Operation::BeginMarked {
+        tag: Name::new("Artifact"),
+        properties: None,
+    }
+}
+
+fn make_pagination_artifact_bdc() -> Operation {
+    let mut props = Dict::new();
+    props.set("Type", Object::name("Pagination"));
+    Operation::BeginMarked {
+        tag: Name::new("Artifact"),
+        properties: Some(Properties::Inline(Arc::new(props))),
+    }
+}
+
+const fn is_path_construction_op(op: &Operation) -> bool {
+    matches!(
+        op,
+        Operation::MoveTo(_)
+            | Operation::LineTo(_)
+            | Operation::CurveTo(..)
+            | Operation::CurveFromCurrent(..)
+            | Operation::CurveToFinal(..)
+            | Operation::ClosePath
+            | Operation::Rectangle { .. }
+    )
 }
 
 fn effective_text_size(font_size: f32, text_scale: f32, ctm: Matrix) -> f32 {
@@ -1902,7 +2904,7 @@ fn median_font_size(sizes: &mut [f32]) -> Option<f32> {
     Some(sizes[sizes.len() / 2])
 }
 
-fn read_page_content(file: &File, page: &crate::syntax::Page) -> Vec<u8> {
+fn read_page_content(file: &File, page: &Page) -> Vec<u8> {
     let contents = file.get(page.dict(), "Contents");
     let parts = match &contents {
         Object::Array(arr) => arr.as_slice(),
@@ -1918,7 +2920,7 @@ fn read_page_content(file: &File, page: &crate::syntax::Page) -> Vec<u8> {
     out
 }
 
-fn collect_mcid_property_names(file: &File, page: &crate::syntax::Page) -> HashSet<Name> {
+fn collect_mcid_property_names(file: &File, page: &Page) -> HashSet<Name> {
     let mut names = HashSet::new();
     let Some(res_obj) = page.attribute("Resources") else {
         return names;
@@ -1942,7 +2944,7 @@ fn collect_mcid_property_names(file: &File, page: &crate::syntax::Page) -> HashS
 
 fn collect_xobject_kinds(
     file: &File,
-    page: &crate::syntax::Page,
+    page: &Page,
     body_size: f32,
     options: &AutoTagOptions,
 ) -> HashMap<Name, XObjectTagKind> {
@@ -1971,19 +2973,37 @@ fn collect_xobject_kinds(
                 }
                 let form_bytes = file.stream_bytes(&stream).data;
                 let form_ops: Vec<Operation> = OperationParser::new(&form_bytes, 64).collect();
-                let kind = classify_form_xobject(&form_ops, body_size, options);
-                kinds.insert(name.clone(), XObjectTagKind::Form(kind));
+                let form_has_image = form_xobject_has_image(file, &stream.dict, &form_ops);
+                let kind = classify_form_xobject(&form_ops, form_has_image, body_size, options);
+                kinds.insert(name.clone(), kind);
             }
         }
     }
     kinds
 }
 
+fn form_xobject_has_image(file: &File, form_dict: &Dict, ops: &[Operation]) -> bool {
+    if ops.iter().any(|op| matches!(op, Operation::InlineImage(_))) {
+        return true;
+    }
+    let Some(res) = file.get(form_dict, "Resources").as_dict() else {
+        return false;
+    };
+    let Some(xobjs) = file.get(res, "XObject").as_dict() else {
+        return false;
+    };
+    xobjs.iter().any(|(_, val)| {
+        matches!(file.resolve(val), Object::Stream(s)
+            if file.get(&s.dict, "Subtype").as_name().is_some_and(|n| *n == "Image"))
+    })
+}
+
 fn classify_form_xobject(
     ops: &[Operation],
+    has_image: bool,
     body_size: f32,
     options: &AutoTagOptions,
-) -> DetectedKind {
+) -> XObjectTagKind {
     let mut text = String::new();
     let mut local_size = body_size;
     let mut max_size = 0.0_f32;
@@ -2015,11 +3035,13 @@ fn classify_form_xobject(
             _ => {}
         }
     }
-    if text.trim().is_empty() {
-        DetectedKind::Figure
-    } else {
+    if !text.trim().is_empty() {
         let eff = if max_size > 0.0 { max_size } else { body_size };
-        classify_text_block(&text, eff, body_size, options)
+        XObjectTagKind::Form(classify_text_block(&text, eff, body_size, options))
+    } else if has_image {
+        XObjectTagKind::Form(DetectedKind::Figure)
+    } else {
+        XObjectTagKind::ArtifactForm
     }
 }
 
@@ -2061,8 +3083,20 @@ BT /F1 12 Tf 72 680 Td (First body paragraph line.) Tj ET
 BT /F1 12 Tf 72 660 Td (Second body paragraph line.) Tj ET
 BT /F1 12 Tf 72 640 Td (- Bullet item one) Tj ET
 BT /F1 12 Tf 72 620 Td (- Bullet item two) Tj ET
-10 10 80 40 re f";
-        let file = make_untagged_pdf(content);
+10 10 80 40 re f
+q 80 0 0 40 72 500 cm /Im1 Do Q";
+        let raw = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >> endobj\n\
+             4 0 obj << /Length {} >>\nstream\n{content}\nendstream\nendobj\n\
+             5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+             6 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n\x00\nendstream\nendobj\n\
+             trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
+            content.len()
+        );
+        let file = File::open(Arc::from(raw.into_bytes()), &OpenOptions::default()).expect("opens");
 
         let opts = AutoTagOptions {
             language: Some("en-US".to_owned()),
@@ -2076,6 +3110,8 @@ BT /F1 12 Tf 72 620 Td (- Bullet item two) Tj ET
         assert_eq!(report.lists, 1);
         assert_eq!(report.list_items, 2);
         assert_eq!(report.figures, 1);
+        assert_eq!(report.artifacts, 1);
+        assert_eq!(report.figures_missing_alt.len(), 1);
         assert_eq!(report.total_mcids, 6);
 
         let root = tagged.root();
@@ -2084,6 +3120,13 @@ BT /F1 12 Tf 72 620 Td (- Bullet item two) Tj ET
                 .get(&root, "MarkInfo")
                 .as_dict()
                 .and_then(|d| tagged.get(d, "Marked").as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            tagged
+                .get(&root, "ViewerPreferences")
+                .as_dict()
+                .and_then(|d| tagged.get(d, "DisplayDocTitle").as_bool()),
             Some(true)
         );
         assert!(tagged.get(&root, "StructTreeRoot").as_dict().is_some());
@@ -2096,6 +3139,11 @@ BT /F1 12 Tf 72 620 Td (- Bullet item two) Tj ET
         assert_eq!(editor.node(children[0]).expect("h1").role, "H1");
         assert_eq!(editor.node(children[3]).expect("list").role, "L");
         assert_eq!(editor.node(children[4]).expect("fig").role, "Figure");
+        assert_eq!(
+            editor.node(children[4]).expect("fig").alt,
+            None,
+            "auto_tag_pdf must never invent fake Figure alt text"
+        );
 
         editor
             .set_alt_text(children[4], Some("Revenue Chart".to_owned()))
@@ -2279,7 +3327,7 @@ startxref
 
     #[test]
     fn auto_tag_preserves_oc_layers_and_artifacts_splits_bt_and_tags_forms() {
-        let form_content = "0 0 50 50 re f";
+        let form_content = "q 50 0 0 50 0 0 cm /Im1 Do Q";
         let page_content = "/OC /OC1 BDC\n\
              BT\n\
              /F1 24 Tf 72 720 Td (Big Title) Tj\n\
@@ -2299,8 +3347,9 @@ startxref
              3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> /Properties << /OC1 7 0 R >> >> >> endobj\n\
              4 0 obj << /Length {} >>\nstream\n{page_content}\nendstream\nendobj\n\
              5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
-             6 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Length {} >>\nstream\n{form_content}\nendstream\nendobj\n\
+             6 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /XObject << /Im1 8 0 R >> >> /Length {} >>\nstream\n{form_content}\nendstream\nendobj\n\
              7 0 obj << /Type /OCG /Name (Layer 1) >> endobj\n\
+             8 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n\x00\nendstream\nendobj\n\
              trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
             page_content.len(),
             form_content.len()
@@ -2312,8 +3361,10 @@ startxref
         assert_eq!(report.paragraphs, 1);
         assert_eq!(report.lists, 1);
         assert_eq!(report.list_items, 1);
-        // Only /Fm1 is tagged as Figure; Footer stamp inside /Artifact is NOT tagged.
+        // Only /Fm1 (containing raster image /Im1) is tagged as Figure; Footer stamp inside
+        // /Artifact is NOT tagged.
         assert_eq!(report.figures, 1);
+        assert_eq!(report.figures_missing_alt.len(), 1);
 
         let page = tagged.page(0).expect("page 0");
         let rewritten = read_page_content(&tagged, &page);
@@ -2343,5 +3394,251 @@ startxref
             .filter(|op| matches!(op, Operation::EndMarked))
             .count();
         assert_eq!(begin_count, end_count, "BDC/EMC must stay balanced");
+    }
+
+    #[test]
+    fn auto_tag_marks_vector_lines_as_artifacts_and_never_invents_figure_alt() {
+        let mut content = String::from("BT /F1 12 Tf 72 720 Td (Bordered document body.) Tj ET\n");
+        for i in 0..25 {
+            let y = 100 + i * 10;
+            let _ = writeln!(content, "72 {y} m 540 {y} l S");
+            let _ = writeln!(content, "72 {y} 468 8 re S");
+        }
+        content.push_str("q 100 0 0 60 72 400 cm /Im1 Do Q\n");
+        let raw = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im1 6 0 R >> >> >> endobj\n\
+             4 0 obj << /Length {} >>\nstream\n{content}\nendstream\nendobj\n\
+             5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+             6 0 obj << /Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n\x00\nendstream\nendobj\n\
+             trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
+            content.len()
+        );
+        let file = File::open(Arc::from(raw.into_bytes()), &OpenOptions::default()).expect("opens");
+
+        let (tagged, report) = auto_tag_pdf(&file, &AutoTagOptions::default()).expect("auto-tags");
+        assert_eq!(
+            report.figures, 1,
+            "only the 1 raster image becomes a Figure"
+        );
+        assert_eq!(
+            report.artifacts, 50,
+            "all 50 vector lines/rects become /Artifact"
+        );
+        assert_eq!(report.figures_missing_alt.len(), 1);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("/Alt")),
+            "expected missing /Alt warning: {:?}",
+            report.warnings
+        );
+
+        let editor = TagEditor::load(&tagged);
+        let figures: Vec<&TagNode> = editor
+            .preorder()
+            .into_iter()
+            .map(|(_, n)| n)
+            .filter(|n| n.role == "Figure")
+            .collect();
+        assert_eq!(figures.len(), 1);
+        assert_eq!(figures[0].alt, None, "must not invent 'Figure' alt text");
+
+        let page = tagged.page(0).expect("page 0");
+        assert_eq!(
+            tagged
+                .get(page.dict(), "Tabs")
+                .as_name()
+                .map(|n| n.to_text().into_owned()),
+            Some("S".to_owned())
+        );
+        let ops: Vec<Operation> =
+            OperationParser::new(&read_page_content(&tagged, &page), 64).collect();
+        let artifact_count = ops
+            .iter()
+            .filter(|op| matches!(op, Operation::BeginMarked { tag, .. } if *tag == "Artifact"))
+            .count();
+        assert_eq!(artifact_count, 50);
+    }
+
+    #[test]
+    fn auto_tag_normalizes_headings_monotonically_with_zero_level_jumps() {
+        let content = "\
+BT /F1 24 Tf 72 720 Td (Main Heading) Tj ET
+BT /F1 12 Tf 72 690 Td (Body paragraph one for median.) Tj ET
+BT /F1 12 Tf 72 670 Td (Body paragraph two for median.) Tj ET
+BT /F1 12 Tf 72 650 Td (Body paragraph three for median.) Tj ET
+BT /F1 12 Tf 72 630 Td (Body paragraph four for median.) Tj ET
+BT /F1 14 Tf 72 600 Td (Smaller Subheading) Tj ET
+BT /F1 12 Tf 72 580 Td (More body text.) Tj ET
+BT /F1 18 Tf 72 540 Td (Medium Section Heading) Tj ET";
+        let file = make_untagged_pdf(content);
+
+        let (tagged, report) = auto_tag_pdf(&file, &AutoTagOptions::default()).expect("auto-tags");
+        assert_eq!(report.headings, 3);
+
+        let editor = TagEditor::load(&tagged);
+        let headings: Vec<String> = editor
+            .preorder()
+            .into_iter()
+            .map(|(_, n)| n.role.clone())
+            .filter(|r| matches!(r.as_str(), "H1" | "H2" | "H3" | "H4" | "H5" | "H6"))
+            .collect();
+        assert_eq!(headings, vec!["H1", "H2", "H2"]);
+    }
+
+    #[test]
+    fn auto_tag_emits_tables_link_objr_and_pagination_artifacts() {
+        // Two-page PDF with repeated top header + bottom page number, a 3x3 tabular grid,
+        // and a Link annotation without /Contents.
+        let page1_content = "\
+BT /F1 10 Tf 72 760 Td (Quarterly Report Header) Tj ET
+BT /F1 12 Tf 72 680 Td (Item) Tj ET
+BT /F1 12 Tf 220 680 Td (Qty) Tj ET
+BT /F1 12 Tf 360 680 Td (Price) Tj ET
+BT /F1 12 Tf 72 660 Td (Apples) Tj ET
+BT /F1 12 Tf 220 660 Td (10) Tj ET
+BT /F1 12 Tf 360 660 Td ($5.00) Tj ET
+BT /F1 12 Tf 72 640 Td (Oranges) Tj ET
+BT /F1 12 Tf 220 640 Td (20) Tj ET
+BT /F1 12 Tf 360 640 Td ($8.00) Tj ET
+BT /F1 12 Tf 72 580 Td (Visit Example) Tj ET
+BT /F1 10 Tf 280 30 Td (Page 1 of 2) Tj ET";
+        let page2_content = "\
+BT /F1 10 Tf 72 760 Td (Quarterly Report Header) Tj ET
+BT /F1 12 Tf 72 680 Td (Second page paragraph.) Tj ET
+BT /F1 10 Tf 280 30 Td (Page 2 of 2) Tj ET";
+        let raw = format!(
+            "%PDF-1.7\n\
+             1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+             2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] >> endobj\n\
+             3 0 obj << /Type /Page /Parent 2 0 R /Contents 5 0 R /Annots [7 0 R] /Resources << /Font << /F1 8 0 R >> >> >> endobj\n\
+             4 0 obj << /Type /Page /Parent 2 0 R /Contents 6 0 R /Resources << /Font << /F1 8 0 R >> >> >> endobj\n\
+             5 0 obj << /Length {} >>\nstream\n{page1_content}\nendstream\nendobj\n\
+             6 0 obj << /Length {} >>\nstream\n{page2_content}\nendstream\nendobj\n\
+             7 0 obj << /Type /Annot /Subtype /Link /Rect [70 570 180 595] /A << /S /URI /URI (https://example.org) >> >> endobj\n\
+             8 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+             trailer << /Root 1 0 R >>\nstartxref\n0\n%%EOF\n",
+            page1_content.len(),
+            page2_content.len()
+        );
+        let file = File::open(Arc::from(raw.into_bytes()), &OpenOptions::default()).expect("opens");
+
+        let opts = AutoTagOptions {
+            language: Some("en-US".to_owned()),
+            ..Default::default()
+        };
+        let (tagged, report) = auto_tag_pdf(&file, &opts).expect("auto-tags");
+
+        assert_eq!(report.pages_tagged, 2);
+        assert_eq!(report.tables, 1);
+        assert_eq!(report.links, 1);
+        // 2 repeated headers + 2 bottom page numbers = 4 pagination artifacts.
+        assert_eq!(report.artifacts, 4);
+
+        // Verify Table -> TR -> TH (with /O /Table /Scope /Column) / TD hierarchy.
+        let editor = TagEditor::load(&tagged);
+        let roles: Vec<&str> = editor
+            .preorder()
+            .into_iter()
+            .map(|(_, n)| n.role.as_str())
+            .collect();
+        assert_eq!(roles.iter().filter(|&&r| r == "Table").count(), 1);
+        assert_eq!(roles.iter().filter(|&&r| r == "TR").count(), 3);
+        assert_eq!(roles.iter().filter(|&&r| r == "TH").count(), 3);
+        assert_eq!(roles.iter().filter(|&&r| r == "TD").count(), 6);
+        assert_eq!(roles.iter().filter(|&&r| r == "Link").count(), 1);
+
+        // Verify TH nodes carry /A << /O /Table /Scope /Column >> in the committed PDF.
+        let mut th_with_scope = 0_usize;
+        for id in tagged.object_ids() {
+            if let Object::Dict(d) = tagged.object(id)
+                && tagged.get(&d, "S").as_name().is_some_and(|n| *n == "TH")
+                && let Some(attr) = tagged.get(&d, "A").as_dict()
+                && tagged
+                    .get(attr, "O")
+                    .as_name()
+                    .is_some_and(|n| *n == "Table")
+                && tagged
+                    .get(attr, "Scope")
+                    .as_name()
+                    .is_some_and(|n| *n == "Column")
+            {
+                th_with_scope += 1;
+            }
+        }
+        assert_eq!(th_with_scope, 3, "all 3 TH headers must have Scope /Column");
+
+        // Verify Link annotation got /Contents, /StructParent, /OBJR, and /ParentTree entry.
+        let annot = tagged
+            .object(ObjRef::new(7, 0))
+            .as_dict()
+            .cloned()
+            .expect("link annot");
+        assert_eq!(
+            read::text(&tagged, &annot, "Contents").as_deref(),
+            Some("https://example.org")
+        );
+        let sp = tagged
+            .get(&annot, "StructParent")
+            .as_int()
+            .expect("Link must have /StructParent");
+        let sr = tagged
+            .get(&tagged.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let pt = read_number_tree(&tagged, sr.get("ParentTree").expect("ParentTree"));
+        let link_ref = pt
+            .iter()
+            .find(|(k, _)| *k == sp)
+            .and_then(|(_, v)| v.as_reference())
+            .expect("ParentTree entry for Link StructParent");
+        let link_dict = tagged
+            .object(link_ref)
+            .as_dict()
+            .cloned()
+            .expect("Link StructElem");
+        assert!(
+            tagged
+                .get(&link_dict, "S")
+                .as_name()
+                .is_some_and(|n| *n == "Link")
+        );
+        let k_dict = tagged
+            .get(&link_dict, "K")
+            .as_dict()
+            .cloned()
+            .expect("Link /K OBJR");
+        assert!(
+            tagged
+                .get(&k_dict, "Type")
+                .as_name()
+                .is_some_and(|n| *n == "OBJR")
+        );
+
+        // Verify repeated headers/footers were wrapped in /Artifact << /Type /Pagination >> BDC.
+        let p1_ops: Vec<Operation> = OperationParser::new(
+            &read_page_content(&tagged, &tagged.page(0).expect("p0")),
+            64,
+        )
+        .collect();
+        let pagination_count = p1_ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Operation::BeginMarked { tag, properties: Some(Properties::Inline(d)) }
+                    if *tag == "Artifact"
+                        && tagged.get(d, "Type").as_name().is_some_and(|n| *n == "Pagination")
+                )
+            })
+            .count();
+        assert_eq!(pagination_count, 2);
+
+        // Verify PreserveExisting skips re-tagging an already tagged PDF.
+        let (_, skipped_report) =
+            auto_tag_pdf(&tagged, &AutoTagOptions::default()).expect("preserves");
+        assert!(skipped_report.skipped_already_tagged);
     }
 }

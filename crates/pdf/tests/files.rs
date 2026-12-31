@@ -97,7 +97,10 @@ fn encryption_survives_every_way_of_writing() {
             let file = open(&bytes, Some("user")).expect("opens");
             assert!(!file.was_repaired());
             assert_eq!(file.access(), Some(Access::User));
-            assert_eq!(file.permissions(), Permissions::PRINT);
+            assert_eq!(
+                file.permissions(),
+                Permissions::PRINT.with(Permissions::ACCESSIBILITY)
+            );
             let owner = open(&bytes, Some("owner")).expect("opens");
             assert_eq!(owner.permissions(), Permissions::ALL);
 

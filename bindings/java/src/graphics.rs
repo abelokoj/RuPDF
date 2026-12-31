@@ -2682,6 +2682,7 @@ pub extern "system" fn Java_org_rupdf_NativeBridge_deviceBeginNamed<'local>(
                     role: StructureRole::from_name(&label),
                     name: Arc::from(label.as_str()),
                     index: u32::try_from(index.max(0)).unwrap_or(0),
+                    attrs: None,
                 }
             } else {
                 Event::BeginLayer(Arc::from(label.as_str()))

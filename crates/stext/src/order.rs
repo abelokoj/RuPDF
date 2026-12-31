@@ -71,7 +71,7 @@ pub(crate) struct Page<'page> {
 /// `true` when body lines progress smoothly in painting order (tolerating forward column breaks
 /// and isolated jumps), and `false` when backward or wrong-column upward jumps occur repeatedly
 /// across a meaningful share of body transitions.
-pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
+pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect, rules: &[Rule]) -> bool {
     if lines.len() < 3 {
         return true;
     }
@@ -127,7 +127,7 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
         }
     });
     let is_rtl = rtl_chars > ltr_chars;
-    if has_interleaved_body_columns(&body_lines, bounds, is_rtl) {
+    if has_interleaved_body_columns(&body_lines, bounds, rules, is_rtl) {
         return false;
     }
     let mut transitions = 0_usize;
@@ -162,15 +162,21 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
     !(too_many_major || too_many_backward)
 }
 
-/// Returns `true` when `body_lines` form two or more dense prose columns separated by a consistent
-/// vertical gutter and content-stream order interleaves them row-by-row or paints a later column
-/// before an earlier one.
-fn has_interleaved_body_columns(body_lines: &[&RawLine], bounds: Rect, is_rtl: bool) -> bool {
-    const MIN_COL_LINES: usize = 4;
+/// Returns `true` when `body_lines` form two or more dense balanced prose columns separated by a
+/// consistent vertical gutter (not a ruled table or narrow key-value list) and content-stream order
+/// interleaves them row-by-row or paints a later column before an earlier one.
+fn has_interleaved_body_columns(
+    body_lines: &[&RawLine],
+    bounds: Rect,
+    rules: &[Rule],
+    is_rtl: bool,
+) -> bool {
+    const MIN_COL_LINES: usize = 5;
     const MIN_COL_WIDTH_SHARE: f32 = 0.15;
     const MAX_COL_WIDTH_SHARE: f32 = 0.58;
-    const MIN_COL_EM_WIDTH: f32 = 10.0;
+    const MIN_COL_EM_WIDTH: f32 = 14.0;
     const MIN_COL_HEIGHT_SHARE: f32 = 0.20;
+    const MIN_COL_WIDTH_RATIO: f32 = 0.55;
 
     if body_lines.len() < 2 * MIN_COL_LINES {
         return false;
@@ -215,6 +221,8 @@ fn has_interleaved_body_columns(body_lines: &[&RawLine], bounds: Rect, is_rtl: b
         return false;
     }
     let mut valid_cols: Vec<Span> = Vec::new();
+    let mut band_min_v = f32::INFINITY;
+    let mut band_max_v = f32::NEG_INFINITY;
     for col in cols {
         let (mut min_v, mut max_v, mut count) = (f32::INFINITY, f32::NEG_INFINITY, 0_usize);
         for &line in &col_candidates {
@@ -226,10 +234,39 @@ fn has_interleaved_body_columns(body_lines: &[&RawLine], bounds: Rect, is_rtl: b
             }
         }
         if count >= MIN_COL_LINES && (max_v - min_v) >= MIN_COL_HEIGHT_SHARE * page_height {
+            band_min_v = band_min_v.min(min_v);
+            band_max_v = band_max_v.max(max_v);
             valid_cols.push(col);
         }
     }
     if valid_cols.len() < 2 {
+        return false;
+    }
+    // Real multi-column prose pages have balanced column widths; unbalanced label/value tables
+    // and narrow callout sidebars stay in stream order.
+    let (min_col_w, max_col_w) = valid_cols
+        .iter()
+        .map(|col| (col.end - col.start).max(0.0))
+        .fold((f32::INFINITY, 0.0_f32), |(lo, hi), w| {
+            (lo.min(w), hi.max(w))
+        });
+    if max_col_w <= 0.0 || min_col_w < MIN_COL_WIDTH_RATIO * max_col_w {
+        return false;
+    }
+    // Two or more horizontal rules crossing between adjacent columns mark a row-oriented table.
+    let first_end = valid_cols[0].end;
+    let second_start = valid_cols[1].start;
+    let crossing_rules = rules
+        .iter()
+        .filter(|rule| {
+            rule.is_horizontal
+                && rule.at >= band_min_v - body_size
+                && rule.at <= band_max_v + body_size
+                && rule.from <= first_end
+                && rule.to >= second_start
+        })
+        .count();
+    if crossing_rules >= 2 {
         return false;
     }
     if is_rtl {
@@ -680,8 +717,9 @@ impl Layout<'_> {
             let (mut tagged, extras): (Vec<Slot>, Vec<Slot>) = slots
                 .into_iter()
                 .partition(|slot| slot.node != 0 && !tags.is_artifact(slot.node));
-            // The sort is stable, so parts of one element stay in the order found above.
-            tagged.sort_by_key(|slot| tags.rank(slot.node));
+            // Sort cleanly by logical structure rank, breaking ties within a shared container in
+            // content-stream order so multi-column web blocks never scramble under geometric layout.
+            tagged.sort_by_key(|slot| (tags.rank(slot.node), slot.seq));
             let merged = if extras.is_empty() {
                 tagged
             } else if tagged.is_empty() {

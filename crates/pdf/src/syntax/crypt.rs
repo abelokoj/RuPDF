@@ -646,7 +646,10 @@ impl Security {
         dict.set("V", version);
         dict.set("R", revision);
         dict.set("Length", length * 8);
-        let permissions = settings.permissions.to_entry();
+        // ISO 32000-2 Table 22 and ISO 14289-1/2 require accessibility extraction (bit 10) to
+        // always remain permitted on encrypted documents.
+        let effective_permissions = settings.permissions.with(Permissions::ACCESSIBILITY);
+        let permissions = effective_permissions.to_entry();
         dict.set("P", permissions);
         let encrypt_metadata = !settings.plain_metadata;
 
@@ -726,7 +729,7 @@ impl Security {
             embedded_files: cipher,
             named,
             encrypt_metadata,
-            permissions: settings.permissions,
+            permissions: effective_permissions,
             access: Access::Owner,
             dict,
         })
@@ -1097,6 +1100,7 @@ mod tests {
             assert_eq!(user.access(), Access::User, "{method:?}");
             assert_eq!(user.key, made.key, "{method:?}");
             assert!(user.permissions().allows(Permissions::COPY));
+            assert!(user.permissions().allows(Permissions::ACCESSIBILITY));
             assert!(!user.permissions().allows(Permissions::MODIFY));
             assert!(permissions_are_intact(&user), "{method:?}");
             let owner = Security::open(&made.dict, ID, Some("\u{f6}wner")).expect("owner password");
@@ -1219,7 +1223,10 @@ mod tests {
         let mut sec = Security::open(&tampered_p, ID, Some("user")).expect("opens");
         assert!(!permissions_are_intact(&sec));
         sec.enforce_authenticated_permissions();
-        assert_eq!(sec.permissions(), Permissions::PRINT);
+        assert_eq!(
+            sec.permissions(),
+            Permissions::PRINT.with(Permissions::ACCESSIBILITY)
+        );
 
         // 2. Tamper plaintext /EncryptMetadata to false while /Perms says 'T'.
         let mut tampered_meta = made.dict.clone();
@@ -1236,5 +1243,34 @@ mod tests {
         assert!(!permissions_are_intact(&sec_bad));
         sec_bad.enforce_authenticated_permissions();
         assert_eq!(sec_bad.permissions(), Permissions::NONE);
+    }
+
+    #[test]
+    fn encryption_always_enables_accessibility_permission_bit() {
+        for method in METHODS {
+            for requested in [Permissions::NONE, Permissions::PRINT] {
+                let mut cfg = settings(method, "user", "owner");
+                cfg.permissions = requested;
+                let made = create(&cfg);
+                let p_entry = made
+                    .dict
+                    .get("P")
+                    .and_then(Object::as_int)
+                    .expect("/P entry");
+                assert_ne!(
+                    p_entry & (1 << 9),
+                    0,
+                    "{method:?} with {requested:?} must set bit 10 (ACCESSIBILITY)"
+                );
+                let user = Security::open(&made.dict, ID, Some("user")).expect("opens");
+                assert!(user.permissions().allows(Permissions::ACCESSIBILITY));
+                assert_eq!(
+                    user.permissions(),
+                    requested.with(Permissions::ACCESSIBILITY)
+                );
+            }
+        }
+        // Raw Permissions::NONE bitflag conversion remains unchanged.
+        assert_eq!(Permissions::NONE.to_entry() & (1 << 9), 0);
     }
 }

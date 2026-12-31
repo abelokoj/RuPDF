@@ -12,7 +12,7 @@
 
 **RuPDF, PDF dosyalarını okur, çizer, düzenler, imzalar ve kalıcı olarak redakte eder.** Ayrıca Office belgelerini, e-kitapları, vektör grafikleri ve görüntüleri 35'ten fazla çıktı biçimine dönüştürür. Her şey tek bir Saf Rust motorunda sıfır C veya C++ bağımlılığıyla çevrimdışı çalışır ve CLI, masaüstü görüntüleyici, tarayıcı WebViewer, MCP sunucusu ile altı dil bağlaması sunar.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.4-168349?style=flat-square&logo=github&logoColor=white" alt="Sürüm v0.1.0-beta.4"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="Sürüm v0.1.0-beta.5"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android ve WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Durumu"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code yasak"></a>
@@ -23,38 +23,43 @@
 
 <a href="#download">İndir</a> · <a href="#quickstart">Hızlı Başlangıç</a> · <a href="#features">Özellikler</a> · <a href="#independent-benchmarks">Kıyaslamalar</a> · <a href="#cli-and-sdks">SDK'lar</a> · <a href="#security-and-safety">Güvenlik</a> · <a href="#build-it-yourself">Derle</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.4-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.4 İndir"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.5 İndir"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="Belgeleri Oku"></a>
 
 </div>
 
 ---
 
-> **Beta Durumu (`v0.1.0-beta.4`):** Değerlendirme, görüntü oluşturma, dönüştürme, metin çıkarma ve doğrulanabilir iş akışları için hazırdır. Hukuken bağlayıcı PDF/A arşiv sertifikasyonu için RuPDF'in yanında harici [`veraPDF`](https://verapdf.org/) aracını çalıştırın. [Bilinen Sınırlar](../reference/known-limits.md), [Sorun Giderme](../guides/troubleshooting.md) ve [`CHANGELOG.md`](../../CHANGELOG.md) sayfalarını okuyun. Belgeler **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** adresindedir ([rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/) aynasıyla birlikte).
+> **Beta Durumu (`v0.1.0-beta.5`):** Değerlendirme, PDF görüntü oluşturma, metin çıkarma, doğrulanmış redaksiyon ve belge dönüştürme için hazırdır. PDF/A ve PDF/UA yazma etkin beta aşamasındadır, bu nedenle kritik arşiv veya erişilebilir dosyaları harici [`veraPDF`](https://verapdf.org/) (ve PDF/UA için ekran okuyucu veya PAC) ile doğrulayın. [Bilinen Sınırlar](../reference/known-limits.md), [Sorun Giderme](../guides/troubleshooting.md) ve [`CHANGELOG.md`](../../CHANGELOG.md) sayfalarını okuyun. Belgeler **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** adresindedir ([rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/) aynasıyla birlikte).
+
+<p align="center">
+  <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="Gömülü vektör dağılım grafiği içeren bilimsel bir PDF dosyasını gösteren RuPDF Yerel GPU Masaüstü Görüntüleyici önizlemesi" width="900"></a>
+</p>
+<p align="center"><em><strong>RuPDF Yerel GPU Masaüstü Görüntüleyici (<code>rupdf-viewer</code>).</strong> Çok sekmeli çizim, anlık arama, ICC renk yönetimi, açıklamalar, AcroForms ve redaksiyon (<a href="../guides/viewer.md">Görüntüleyici Kılavuzu</a>).</em></p>
 
 <a id="download"></a><a id="install"></a>
 
 ## 📥 Hangi dosyayı indirmeliyim?
 
-Doğrulanmış **`v0.1.0-beta.4`** ikililerini ve `SHA256SUMS.txt` dosyasını **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4)** üzerinden edinin (beta süresince crates.io, PyPI, npm, NuGet ve Maven Central kayıtları henüz aktif değildir):
+Doğrulanmış **`v0.1.0-beta.5`** ikililerini ve `SHA256SUMS.txt` dosyasını **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)** üzerinden edinin (beta süresince crates.io, PyPI, npm, NuGet ve Maven Central kayıtları henüz aktif değildir):
 
-| Hedefiniz | Bu Dosyayı Alın (`v0.1.0-beta.4`) | Sonra Bunu Yapın |
+| Hedefiniz | Bu Dosyayı Alın (`v0.1.0-beta.5`) | Sonra Bunu Yapın |
 |---|---|---|
-| **Windows masaüstü görüntüleyici** | `RuPDF-Viewer-v0.1.0-beta.4-windows-x64.msi` | Kurulum dosyasını çalıştırın (`x86` ve `arm64` sürümleri de mevcuttur) |
-| **Windows komut satırı** | `rupdf-v0.1.0-beta.4-windows-x64.msi` | Kurulumu tamamlayın, ardından terminal açıp `rupdf --version` çalıştırın |
-| **macOS masaüstü görüntüleyici** | `RuPDF-Viewer-v0.1.0-beta.4-macos-universal.dmg` | `.dmg` dosyasını açıp `RuPDF Viewer` uygulamasını Applications klasörüne sürükleyin |
-| **macOS komut satırı** | `rupdf-v0.1.0-beta.4-macos-universal.tar.gz` | Arşivi açın ve `rupdf` ikilisini `PATH` yolunuza ekleyin |
-| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.4_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.4_amd64.deb` komutunu çalıştırın (`arm64` de mevcuttur) |
-| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.4-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.4-1.x86_64.rpm` komutunu çalıştırın (`aarch64` de mevcuttur) |
-| **Eski Linux / Alpine / kapsayıcılar** | `rupdf-v0.1.0-beta.4-linux-x86_64-musl.tar.gz` | Arşivi açıp doğrudan çalıştırın (sıfır dinamik kütüphane bağımlılığı) |
-| **Python 3.9+ (`pyrupdf`)** | İşletim sisteminiz için `pyrupdf-0.1.0b4-cp39-abi3-*.whl` | `pip install --find-links . pyrupdf --pre` çalıştırın (`rupdf` paketini **kurmayın**) |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.4.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` çalıştırın |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.4.jar` | classpath'e ekleyin (gömülü JNI kütüphanelerini otomatik çıkarır ve önbelleğe alır) |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.4-android.aar` | `app/libs/` klasörüne koyun (4 ABI'nin tamamını içerir) |
-| **Apple iOS ve macOS** | `rupdf-v0.1.0-beta.4-apple-xcframework.zip` | Arşivi açın ve yerel Swift Package bağımlılığı olarak ekleyin |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.4.tar.gz` | Arşivi açın ve içindeki paketle `npm install` çalıştırın |
+| **Windows masaüstü görüntüleyici** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | Kurulum dosyasını çalıştırın (`x86` ve `arm64` sürümleri de mevcuttur) |
+| **Windows komut satırı** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | Kurulumu tamamlayın, ardından terminal açıp `rupdf --version` çalıştırın |
+| **macOS masaüstü görüntüleyici** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | `.dmg` dosyasını açıp `RuPDF Viewer` uygulamasını Applications klasörüne sürükleyin |
+| **macOS komut satırı** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | Arşivi açın ve `rupdf` ikilisini `PATH` yolunuza ekleyin |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.5_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb` komutunu çalıştırın (`arm64` de mevcuttur) |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm` komutunu çalıştırın (`aarch64` de mevcuttur) |
+| **Eski Linux / Alpine / kapsayıcılar** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | Arşivi açıp doğrudan çalıştırın (sıfır dinamik kütüphane bağımlılığı) |
+| **Python 3.9+ (`pyrupdf`)** | İşletim sisteminiz için `pyrupdf-0.1.0b5-cp39-abi3-*.whl` | `pip install --find-links . pyrupdf --pre` çalıştırın (`rupdf` paketini **kurmayın**) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` çalıştırın |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | classpath'e ekleyin (gömülü JNI kütüphanelerini otomatik çıkarır ve önbelleğe alır) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | `app/libs/` klasörüne koyun (4 ABI'nin tamamını içerir) |
+| **Apple iOS ve macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | Arşivi açın ve yerel Swift Package bağımlılığı olarak ekleyin |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | Arşivi açın ve içindeki paketle `npm install` çalıştırın |
 
-Debian `.deb` paketini `v0.1.0-beta.2` sürümünden yükseltmek için bir kez `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.4_amd64.deb` çalıştırmanız gerekir. Paket üstverisi `0.1.0~beta.4` kullandığından kararlı `0.1.0` sürümüne yükseltme sorunsuz gerçekleşir. C/C++ SDK'ları, Cargo özellikleri ve paket yöneticisi şablonları için tam [Kurulum Kılavuzu](../getting-started/installation.md) sayfasına bakın.
+Debian `.deb` paketini `v0.1.0-beta.2` sürümünden yükseltmek için bir kez `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb` çalıştırmanız gerekir. Paket üstverisi `0.1.0~beta.5` kullandığından kararlı `0.1.0` sürümüne yükseltme sorunsuz gerçekleşir. C/C++ SDK'ları, Cargo özellikleri ve paket yöneticisi şablonları için tam [Kurulum Kılavuzu](../getting-started/installation.md) sayfasına bakın.
 
 <a id="quickstart"></a>
 
@@ -64,7 +69,7 @@ Debian `.deb` paketini `v0.1.0-beta.2` sürümünden yükseltmek için bir kez `
 # Render pages to PNG at 150 DPI
 rupdf draw -r 150 -o page-%d.png report.pdf
 
-# Extract reading-order plain text or Markdown
+# Extract reading-order plain text (pass --keep-hyphens to preserve line-end hyphens)
 rupdf draw -F txt -o report.txt report.pdf
 
 # Permanently scrub PII and all embedded attachments (verifies output before exiting 0)
@@ -77,14 +82,12 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ## ✨ RuPDF Neler İçerir
 
-<p align="center"><a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="Gömülü vektör dağılım grafiği içeren bilimsel bir PDF dosyasını gösteren RuPDF GPU Masaüstü Görüntüleyici önizlemesi" width="880"></a></p>
-
 | Alan | Öne Çıkanlar |
 |---|---|
 | 🖼️ **Görüntüleme ve Çizim** | Saf Rust yazılım rasterleştiricisi, ICC v2/v4 renk yönetimi, CMYK üst baskı, 600+ DPI şeritli akış (`rupdf raster`), yerel GPU masaüstü görüntüleyici (`rupdf-viewer`) ve çerçevesiz tarayıcı WebViewer (`apps/webviewer/`). |
-| 🔄 **29+ Girdiden 35+ Çıktıya** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, eski DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu, OFD, çizgi roman ve 15+ görüntü kod çözücüsünü açın. `--preset <archive\|print\|web\|rag\|editable>` ile PDF, EPS, SVG, görüntü, baskı akışı, Markdown, Office veya EPUB olarak dışa aktarın. |
-| ✍️ **Düzenleme, Formlar ve İmzalama** | Değişmez anlık görüntü düzenleme, AcroForms, CSV/JSON `multifill`, XFDF/FDF, kaldırılabilir damgalar ve Bates numaralandırma, PDF/A (`1b`–`4f`), PDF/UA, PDF/X, Factur-X/ZUGFeRD faturaları ve SHA-256 PAdES / Ed25519 imzalama. |
-| 🔍 **Metin, Tablo, OCR ve RAG** | Sayfa bazlı okuma sırası metin çıkarma (`--order <auto\|stream\|layout\|visual\|tags>`), 5 stratejili tablo algılama, başlık duyarlı RAG parçaları (`rupdf chunks`), trigram ve bulanık arama, çevrimdışı Saf Rust OCR (`ocrs`/`rten`) ve 21 barkod türü. |
+| 🔄 **29+ Girdiden 35+ Çıktıya** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, eski DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu (`IW44`/`TXTz`/`DIRM`, `JB2` desteklenmez), OFD, çizgi roman ve 15+ görüntü kod çözücüsünü açın. `--preset <archive\|print\|web\|rag\|editable>` ile PDF, EPS, SVG, görüntü, baskı akışı, Markdown, Office veya EPUB olarak dışa aktarın. |
+| ✍️ **Düzenleme, Formlar ve İmzalama** | Değişmez anlık görüntü düzenleme, AcroForms, CSV/JSON `multifill`, XFDF/FDF, kaldırılabilir damgalar ve Bates numaralandırma, PDF/A (`1b`–`4f`) ve PDF/UA (`1`/`2`) doğrulama ile beta yazma, PDF/X, Factur-X/ZUGFeRD faturaları ve SHA-256 PAdES / Ed25519 imzalama. |
+| 🔍 **Metin, Tablo, OCR ve RAG** | Sayfa bazlı okuma sırası metin çıkarma (`--order <auto\|stream\|layout\|visual\|tags>`, `--keep-hyphens`), 5 stratejili tablo algılama, başlık duyarlı RAG parçaları (`rupdf chunks`), trigram ve bulanık arama, çevrimdışı Saf Rust OCR (`ocrs`/`rten`) ve 21 barkod türü. |
 | 🔐 **Gerçek Redaksiyon ve Sağlamlaştırma** | İçerik akışı, piksel, bağlantı hedefi, akış formu, OCG, sayfa etiketi, JPEG üstverisi ve tam ek temizliği ile dizeler, standart dışı PDF adları ve akışlar genelinde kayıt sonrası zorunlu doğrulama. Çalışma alanı genelinde `#![forbid(unsafe_code)]`, `--timeout` ve `--strict-warnings`. |
 | 🧩 **Modüler Crate'ler, MCP ve SDK'lar** | Birleşik `rupdf` crate'i (7 eklenebilir Cargo özelliği), yalın `ruoffice` Office crate'i, 43 alt komutlu CLI, 11 araçlı izole MCP sunucusu (`rupdf-mcp`) ile C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift ve `@rupdf/wasm`. |
 
@@ -92,22 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 Bağımsız Kıyaslamalar (`v0.1.0-beta.3`, 30 Aralık 2026)
+## 📊 Bağımsız Kıyaslamalar (`v0.1.0-beta.4`, 31 Aralık 2026)
 
-Bağımsız bir denetim 30 Aralık 2026'da yayımlanan **`v0.1.0-beta.3`** ikililerini ölçtü (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI sıkıştırılmamış, aksi belirtilmedikçe tek iş parçacığı). Güven aralıkları, tam tablolar ve `v0.1.0-beta.4` performans değişiklikleri için [Kıyaslamalar ve Doğrulama](../benchmarks/index.md), uyarılar için [Bilinen Sınırlar](../reference/known-limits.md) sayfasını okuyun.
+Bağımsız bir denetim 31 Aralık 2026'da yayımlanan **`v0.1.0-beta.4`** ikililerini ölçtü (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, aksi belirtilmedikçe çizim için tek iş parçacığı). Tam tablolar, dönüşümler ve `v0.1.0-beta.5` düzeltmeleri için [Kıyaslamalar ve Doğrulama](../benchmarks/index.md), uyarılar için [Bilinen Sınırlar](../reference/known-limits.md) sayfasını okuyun.
 
-| Kıyaslama | RuPDF `beta.3` | MuPDF `1.28.7` | PDFium `162.0` | Notlar ve `v0.1.0-beta.4` Güncellemeleri |
+| Kıyaslama | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | Notlar ve `v0.1.0-beta.5` Güncellemeleri |
 |---|---|---|---|---|
-| **Görsel doğruluk** (1,509 dosya, 2,252 kontrol) | **`0 / 2,252` (`0.00%`)** | `24 / 2,303` | `3 / 2,294` | 226 görülmemiş GovDocs1 dosyasında `0 / 355` (Xpdf ile ortak #1, `beta.2`'ye karşı sıfır kayıp) |
-| **Uzun kitaplar** (12 bilinen / 10 yeni, 1 başlatma/dosya) | **`19.1 s`** / **`14.5 s`** | `21.8 s` / `22.4 s` | `22.8 s` / `19.6 s` | En düşük toplam süre (hayro `32.8 s` / `26.1 s`). Yalnızca çalışma toplamları `18.9 s` / `14.2 s` |
-| **Karma dosyalar** (40 bilinen / 40 yeni, 1 başlatma/dosya) | **`9.8 s`** / **`9.4 s`** | `10.1 s` / `10.2 s` | `11.4 s` / `10.2 s` | Yalnızca çalışma toplamları PDFium `8.9 s` / `7.7 s`, RuPDF `9.3 s` / `8.5 s`, MuPDF `9.9 s` / `10.0 s`. `beta.4` paketli 1-bit taramaları (`U-08`) ve hızlı `1:1`/vektör yollarını etkinleştirir |
-| **Çok iş parçacıklı** (300 sayfa, 8 iş parçacığı, CLI) | **`2.63 s`** | `8.89 s` | Tek iş parçacığı | 1 iş parçacığı `7.15 s` iken MuPDF `10.2 s`. `beta.4` dinamik iş çalma ve şeritli tek sayfa çoklu iş parçacığı ekler |
-| **Metin hızı** (40 bilinen / 40 yeni dosya) | `2.39 s` / `2.86 s` | `2.19 s` / **`1.80 s`** | `4.06 s` / `3.73 s` | `beta.3` metin komutlarında sistem yazı tiplerini sorguluyordu (`U-07`). `beta.4` `skip_system_fonts`, `skip_images_and_clips` ve Base 35 takma adlarını etkinleştirir |
-| **Web metin yakalama** (254 dosya, kelime / sıra) | **`97.98%`** / `93.58%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | `--order stream` sonucu `95.86%` (`beta.4` sütun/satır sırasını ve tire birleştirmeyi iyileştirir, `U-10`) |
-| **Bozuk PDF'ler** (4,400 yeni bozulmuş dosya) | **`0` çökme / `0` takılma** (`3,835` açıldı) | `0` çökme (`1` &gt;15 s) | `0` çökme (`2` &gt;15 s) | hayro `805` çökme, Poppler `10` &gt;15 s. Yalnızca RuPDF'in açtıklarının `%39`'u uyarılarla boş çizildi |
-| **Baskı renkleri** (500 CMYK örneği, CIE76) | ort. `2.8` | ort. **`0.2`** | ort. `0.7` | `beta.2`'deki `5.8` değerinden iyileşti (Poppler `5.0`). `beta.4`, `< 1.0` hedefiyle kuşe kağıt 4D CMYK LUT'una geçer |
-| **PDF/A ve PDF/UA** (tam `veraPDF` derlemi) | `1,026/1,333` PDF/A (`77%`), `119/240` PDF/UA | — | — | `%6` PDF/A yanlış alarm, **`10/10`** dönüştürülen ve imzalanan dosya `veraPDF` geçti. `beta.4` 7 dönüştürücü kontrolü ve eksik ana kuralları ekler (`U-03`, `U-09`) |
-| **İmzalar, Redaksiyon ve Grafikler** | **`18/18`** imza, `35/39` eski gizli veri | — | — | `beta.4`, `--scrub-attachments` ile tüm ekleri kaldırır (`U-04`), standart dışı PDF adlarını doğrular (`U-06`) ve iç içe LaTeX/Typst grafiklerini düzeltir (`U-01`) |
+| **Karma dosyalar** (40 yeni / 40 bilinen, 1 başlatma/dosya) | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | 8 hız sütununun tamamında #1 toplam. Yalnızca çalışma toplamları `8.4 s` / `10.5 s` (hayro `13.3 s` / `13.8 s`) |
+| **Uzun belgeler** (10 yeni / 12 bilinen, 1 başlatma/dosya) | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | Yalnızca çalışma toplamları `21.9 s` / `24.9 s` (hayro `33.1 s` / `40.4 s`). Taramalar `beta.3`'ten ~2&times; hızlı |
+| **Çok iş parçacıklı** (300 sayfa, 8 iş parçacığı, CLI) | **`2.7 s`** | `12.8 s` | Tek iş parçacığı | 1 iş parçacığı `8.3 s` iken MuPDF `13.5 s`. 40 yeni dosyada tepe RAM `156 MB`'dan **`92 MB`**'a düştü (`28 MB` tipik) |
+| **Metin hızı** (40 yeni / 40 bilinen dosya) | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | Varsayılan olarak çok iş parçacıklı. Tek iş parçacıklı `-T 1` `1.50 s` iken MuPDF `1.51 s` (`beta.3` `2.16 s` idi) |
+| **Görsel doğruluk** (233 görülmemiş / 1,283 önceki) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | `0` görülmemiş GovDocs1 aykırısı. Önceki tek fark `Arial Black` yazı tipini doğru biçimde kalın çizdi |
+| **Metin doğruluğu** (254 web / 15 makale, kelime ve sıra) | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | Makale sırası `93.75%`'ten `96.51%`'e çıktı. `beta.5` `--keep-hyphens` (`V-19`) ve etiket duyarlı web sırası (`U-10`) ekler |
+| **Bozuk PDF'ler** (3,800 yeni bozulmuş dosya) | **`0` çökme / `0` takılma** (`3,339` açıldı) | `0` çökme (`2` &gt;15 s) | `0` çökme (`1` &gt;15 s) | `88%` açıldı (hayro `708` çökme, Poppler `1` çökme). Yalnızca RuPDF'in açtıklarının `42%`'si uyarılarla boş çizildi |
+| **Redaksiyon ve İmzalar** (63 gizleme yeri / 18 imza) | **`0` sızıntı** (`54` temiz, `9` reddedildi), **`18/18`** imza | — | — | 45 eski ve 18 yeni yerde sıfır sızıntı. `beta.5`, `clean -S` CFF alt kümelemesini düzeltir (`V-17`) |
+| **Baskı renkleri** (500 CMYK örneği, CIE76) | ort. `4.0` (`beta.3` `2.8`) | ort. **`0.2`** | ort. `0.7` | `0%`-siyah iyileşti (`1.7`'den `1.5`'e), koyu `K` geriledi (`V-18`). `beta.5` kuşe BPC ve 500 örneklik harici CI denetimi ekler |
+| **PDF/A ve PDF/UA** (tam `veraPDF` derlemi) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` ~200&times; daha hızlı PDF yazımı (`V-03`), kalın/italik (`V-02`), ODS (`V-07`), geniş sayfalar (`V-08`), DjVu (`V-01`) ve PDF/UA yazma/etiketlemeyi (`V-04`–`V-06`, `V-11`) düzeltir |
 
 ---
 
@@ -121,11 +124,11 @@ Beta sürecinde crate'ler henüz crates.io üzerinde yayınlanmadığı için sa
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 # Minimal PDF-only build:
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
 # Lean Office-only crate (no JS, OCR, or barcode deps):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 ```
 
 ```rust
@@ -171,7 +174,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS ve WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM ve TS Başvurusu](../reference/wasm-typescript.md) |
 | **C11 ve C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C, C++ ve C# Başvurusu](../reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C, C++ ve C# Başvurusu](../reference/c-cpp-csharp.md) |
-| **Java, Android ve iOS** | `rupdf-java-0.1.0-beta.4.jar`, `rupdf-v0.1.0-beta.4-android.aar`, `RuPDF.xcframework` | [Java, Android ve iOS](../reference/java-android.md) |
+| **Java, Android ve iOS** | `rupdf-java-0.1.0-beta.5.jar`, `rupdf-v0.1.0-beta.5-android.aar`, `RuPDF.xcframework` | [Java, Android ve iOS](../reference/java-android.md) |
 | **Diğer Araçlardan Geçiş** | Yan yana CLI ve API tabloları | [MuPDF'ten Geçiş](../migration/from-mupdf.md) · [PDFium, Poppler ve qpdf'ten Geçiş](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---

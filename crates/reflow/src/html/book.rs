@@ -1189,7 +1189,9 @@ impl Error for ParseBookmarkError {}
 #[cfg(test)]
 mod tests {
     use rupdf_core::archive::MemoryArchive;
-    use rupdf_display::{Event, MetatextKind, StructureRole};
+    use rupdf_display::{
+        Event, ListNumbering, MetatextKind, StructureAttributes, StructureRole, TableScope,
+    };
 
     use super::super::testing::{book, options, page_text, text_of};
     use super::*;
@@ -1748,5 +1750,321 @@ mod tests {
         assert!(y_on(&p1, "BlockFootnote").is_none(), "{p1:?}");
         assert!(y_on(&p1, "UncitedFootnote").is_some(), "{p1:?}");
         assert!(y_on(&p1, "TrailingEndnote").is_some(), "{p1:?}");
+    }
+
+    #[test]
+    fn pdfua_lists_emit_lbl_lbody_list_numbering_and_dl_li() {
+        let html = "<html><body>\
+            <ul><li>Outer<ul><li>Inner</li></ul></li></ul>\
+            <ol type=\"I\"><li>First</li></ol>\
+            <dl><dt>Term</dt><dd>Definition</dd></dl>\
+            </body></html>";
+        let rendered = book(html, 300.0, 400.0);
+        let list = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("page 0 renders");
+
+        let mut structs: Vec<(Option<StructureRole>, Option<StructureAttributes>)> = Vec::new();
+        let mut dl_has_li = false;
+        let mut stack: Vec<Option<StructureRole>> = Vec::new();
+        for event in list.events() {
+            match event {
+                Event::BeginStructure { role, attrs, .. } => {
+                    if *role == Some(StructureRole::ListItem)
+                        && stack.last().copied().flatten() == Some(StructureRole::List)
+                    {
+                        dl_has_li = true;
+                    }
+                    stack.push(*role);
+                    structs.push((*role, attrs.as_deref().cloned()));
+                }
+                Event::EndStructure => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+        assert!(dl_has_li, "expected LI under L");
+        let list_numberings: Vec<Option<ListNumbering>> = structs
+            .iter()
+            .filter(|(role, _)| *role == Some(StructureRole::List))
+            .map(|(_, attrs)| attrs.as_ref().and_then(|a| a.list_numbering))
+            .collect();
+        assert_eq!(
+            list_numberings,
+            vec![
+                Some(ListNumbering::Disc),
+                Some(ListNumbering::Circle),
+                Some(ListNumbering::UpperRoman),
+                Some(ListNumbering::None),
+            ]
+        );
+        let lbl_count = structs
+            .iter()
+            .filter(|(r, _)| *r == Some(StructureRole::Label))
+            .count();
+        let lbody_count = structs
+            .iter()
+            .filter(|(r, _)| *r == Some(StructureRole::ListBody))
+            .count();
+        assert!(
+            lbl_count >= 4,
+            "expected Lbl for ul/ol/dl items: {structs:?}"
+        );
+        assert!(
+            lbody_count >= 4,
+            "expected LBody for ul/ol/dl items: {structs:?}"
+        );
+    }
+
+    #[test]
+    fn pdfua_tables_emit_scope_spans_headers_summary_and_artifact_borders() {
+        let html = "<html><body>\
+            <table summary=\"Quarterly sales\" style=\"border-collapse:collapse;border:1px solid #000\">\
+            <thead><tr><th id=\"c1\">Region</th><th colspan=\"2\">Totals</th></tr></thead>\
+            <tbody><tr><th>North</th><td headers=\"c1\" rowspan=\"2\">100</td><td>200</td></tr>\
+            <tr><th>South</th><td>300</td></tr></tbody></table>\
+            </body></html>";
+        let rendered = book(html, 360.0, 400.0);
+        let list = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("page 0 renders");
+
+        let mut table_summary = None;
+        let mut th_attrs: Vec<StructureAttributes> = Vec::new();
+        let mut td_attrs: Vec<StructureAttributes> = Vec::new();
+        let mut artifact_depth = 0usize;
+        let mut untagged_paths = 0usize;
+        let mut artifact_paths = 0usize;
+        let mut stack: Vec<bool> = Vec::new();
+        for event in list.events() {
+            match event {
+                Event::BeginStructure { role, attrs, .. } => {
+                    let is_art = *role == Some(StructureRole::Artifact)
+                        || attrs.as_ref().is_some_and(|a| a.is_artifact);
+                    stack.push(is_art);
+                    if is_art {
+                        artifact_depth += 1;
+                    }
+                    if *role == Some(StructureRole::Table) {
+                        table_summary = attrs.as_ref().and_then(|a| a.table_summary.clone());
+                    } else if *role == Some(StructureRole::TableHeader) {
+                        th_attrs.push(attrs.as_deref().cloned().unwrap_or_default());
+                    } else if *role == Some(StructureRole::TableData) {
+                        td_attrs.push(attrs.as_deref().cloned().unwrap_or_default());
+                    }
+                }
+                Event::EndStructure => {
+                    if stack.pop() == Some(true) {
+                        artifact_depth = artifact_depth.saturating_sub(1);
+                    }
+                }
+                Event::FillPath { .. } | Event::StrokePath { .. } => {
+                    if artifact_depth > 0 {
+                        artifact_paths += 1;
+                    } else {
+                        untagged_paths += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(table_summary.as_deref(), Some("Quarterly sales"));
+        assert_eq!(
+            untagged_paths, 0,
+            "table borders must be tagged as Artifact"
+        );
+        assert!(
+            artifact_paths > 0,
+            "expected table border paths in Artifact"
+        );
+        assert!(
+            th_attrs
+                .iter()
+                .any(|a| a.id.as_deref() == Some("c1") && a.table_scope == Some(TableScope::Column)),
+            "expected column-scoped TH#c1: {th_attrs:?}"
+        );
+        assert!(
+            th_attrs
+                .iter()
+                .any(|a| a.col_span == Some(2) && a.table_scope == Some(TableScope::Column)),
+            "expected colspan=2 column TH: {th_attrs:?}"
+        );
+        assert!(
+            th_attrs
+                .iter()
+                .any(|a| a.table_scope == Some(TableScope::Row)),
+            "expected row-scoped TH in tbody: {th_attrs:?}"
+        );
+        assert!(
+            td_attrs
+                .iter()
+                .any(|a| a.row_span == Some(2) && a.headers == vec!["c1".to_owned()]),
+            "expected rowspan=2 TD with headers=c1: {td_attrs:?}"
+        );
+    }
+
+    #[test]
+    fn pdfua_figures_svg_math_links_forms_abbr_footnotes_and_artifacts() {
+        let html = "<html><body>\
+            <div style=\"background:#eee;border:1px solid #333\">\
+            <hr>\
+            <p lang=\"fr\">Read <abbr title=\"Portable Document Format\">PDF</abbr> at \
+            <a href=\"https://example.com\">Example</a>.</p>\
+            <figure>\
+              <svg width=\"24\" height=\"24\"><title>Blue square</title>\
+              <rect width=\"24\" height=\"24\" fill=\"#00f\"/></svg>\
+              <figcaption>Diagram</figcaption>\
+            </figure>\
+            <svg width=\"10\" height=\"10\" aria-hidden=\"true\"><rect width=\"10\" height=\"10\"/></svg>\
+            <math><mi>E</mi><mo>=</mo><mi>m</mi><msup><mi>c</mi><mn>2</mn></msup></math>\
+            <form><fieldset><legend>Profile</legend><label>Name</label>\
+            <input type=\"text\" value=\"Ada\"><button>Save</button></fieldset></form>\
+            <aside role=\"doc-footnote\"><p>Footnote body</p></aside>\
+            </div></body></html>";
+        let rendered = book(html, 420.0, 600.0);
+        let list = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("page 0 renders");
+
+        let mut stack: Vec<(Option<StructureRole>, bool)> = Vec::new();
+        let mut untagged_text = 0usize;
+        let mut has_fr_p = false;
+        let mut has_abbr_expansion = false;
+        let mut has_link_alt = false;
+        let mut figures: Vec<Option<String>> = Vec::new();
+        let mut has_caption = false;
+        let mut formula_attrs: Option<StructureAttributes> = None;
+        let mut note_id: Option<String> = None;
+        let mut has_artifact = false;
+
+        for event in list.events() {
+            match event {
+                Event::BeginStructure { role, attrs, .. } => {
+                    let is_art = *role == Some(StructureRole::Artifact)
+                        || attrs.as_ref().is_some_and(|a| a.is_artifact);
+                    if is_art {
+                        has_artifact = true;
+                    }
+                    stack.push((*role, is_art));
+                    match role {
+                        Some(StructureRole::Paragraph)
+                            if attrs.as_ref().and_then(|a| a.language.as_deref()) == Some("fr") =>
+                        {
+                            has_fr_p = true;
+                        }
+                        Some(StructureRole::Span)
+                            if attrs.as_ref().and_then(|a| a.expansion.as_deref())
+                                == Some("Portable Document Format") =>
+                        {
+                            has_abbr_expansion = true;
+                        }
+                        Some(StructureRole::Link)
+                            if attrs.as_ref().and_then(|a| a.alt.as_deref()) == Some("Example") =>
+                        {
+                            has_link_alt = true;
+                        }
+                        Some(StructureRole::Figure) => {
+                            figures.push(attrs.as_ref().and_then(|a| a.alt.clone()));
+                        }
+                        Some(StructureRole::Caption) => {
+                            has_caption = true;
+                        }
+                        Some(StructureRole::Formula) => {
+                            formula_attrs = attrs.as_deref().cloned();
+                        }
+                        Some(StructureRole::Note) => {
+                            note_id = attrs.as_ref().and_then(|a| a.id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                Event::EndStructure => {
+                    stack.pop();
+                }
+                Event::FillText { .. } | Event::StrokeText { .. } => {
+                    if stack.is_empty() {
+                        untagged_text += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(untagged_text, 0, "all visible text must be tagged");
+        assert!(has_artifact, "box background/border/hr must emit Artifact");
+        assert!(has_fr_p, "expected <p lang=\"fr\"> language attribute");
+        assert!(has_abbr_expansion, "expected <abbr> expansion (/E)");
+        assert!(has_link_alt, "expected Link /Alt fallback from text");
+        assert_eq!(
+            figures,
+            vec![Some("Blue square".to_owned())],
+            "<figure> should map to Div, aria-hidden <svg> to Artifact, and titled <svg> to Figure"
+        );
+        assert!(has_caption, "expected Caption for figcaption/legend");
+        let formula = formula_attrs.expect("expected Formula attributes");
+        assert!(
+            formula.math_ml.as_deref().is_some_and(
+                |m| m.contains("<math") && m.contains("http://www.w3.org/1998/Math/MathML")
+            ),
+            "expected MathML XML: {formula:?}"
+        );
+        assert_eq!(formula.alt.as_deref(), Some("E = m c^2"));
+        assert!(
+            note_id.as_deref().is_some_and(|id| id.starts_with("note-")),
+            "expected synthesized unique Note /ID: {note_id:?}"
+        );
+        let links = rendered.links(0).expect("page 0 links");
+        assert_eq!(
+            links.first().and_then(|l| l.description.as_deref()),
+            Some("Example")
+        );
+    }
+
+    #[test]
+    fn pdfua_cross_page_table_keeps_stable_index_and_marks_repeated_thead_artifact() {
+        let mut rows = String::new();
+        for idx in 1..=20 {
+            rows.push_str(&format!("<tr><td>Row{idx}</td><td>Val{idx}</td></tr>"));
+        }
+        let html = format!(
+            "<html><body><table><thead><tr><th>Name</th><th>Value</th></tr></thead>\
+            <tbody>{rows}</tbody></table></body></html>"
+        );
+        let rendered = book(&html, 240.0, 140.0);
+        assert!(
+            rendered.page_count(&CancelToken::new()).unwrap_or(0) >= 2,
+            "expected multi-page table"
+        );
+        let p0 = rendered
+            .display_list(0, &PageOptions::default())
+            .expect("page 0");
+        let p1 = rendered
+            .display_list(1, &PageOptions::default())
+            .expect("page 1");
+        let table_idx = |list: &DisplayList| {
+            list.events().find_map(|event| match event {
+                Event::BeginStructure {
+                    role: Some(StructureRole::Table),
+                    index,
+                    ..
+                } => Some(*index),
+                _ => None,
+            })
+        };
+        let i0 = table_idx(&p0).expect("table on page 0");
+        let i1 = table_idx(&p1).expect("table on page 1");
+        assert!(i0 > 0, "table index must be non-zero");
+        assert_eq!(i0, i1, "cross-page table must carry identical source_index");
+
+        // Repeated thead on page 1 must be wrapped in an Artifact with `attrs.is_artifact == true`.
+        assert!(p1.events().any(|event| matches!(
+            event,
+            Event::BeginStructure {
+                role: Some(StructureRole::Artifact),
+                attrs: Some(attrs),
+                ..
+            } if attrs.is_artifact
+        )));
     }
 }

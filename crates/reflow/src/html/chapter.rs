@@ -992,7 +992,7 @@ impl ChapterLayout {
                 let href = dom.attribute(node, "href")?;
                 Some(PageLink {
                     address: resolve_reference(&self.document.base, href),
-                    title: dom.attribute(node, "title").map(str::to_owned),
+                    title: super::paint::link_description(dom, node),
                     areas,
                 })
             })

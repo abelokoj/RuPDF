@@ -1,6 +1,7 @@
 //! Office formats: `OOXML` (`DOCX`, `XLSX`, `PPTX`), `OpenDocument` (`ODT`, `ODS`, `ODP`), and
 //! `HWPX`.
 
+mod charts;
 pub mod docx;
 pub mod hwpx;
 pub mod legacy;
@@ -8,6 +9,7 @@ pub mod odp;
 pub mod ods;
 pub mod odt;
 pub mod pptx;
+mod sheet_layout;
 pub mod xlsx;
 
 use std::collections::HashMap;

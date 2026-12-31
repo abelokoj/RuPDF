@@ -12,7 +12,7 @@
 
 **RuPDF читает, рендерит, редактирует, подписывает и обезличивает PDF-файлы.** Он также конвертирует офисные пакеты, электронные книги, векторную графику и изображения более чем в 35 форматов вывода. Все работает офлайн в одном движке на чистом Rust без зависимостей от C и C++, объединяя CLI, настольный просмотрщик, браузерный WebViewer, сервер MCP и шесть языковых привязок.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.4-168349?style=flat-square&logo=github&logoColor=white" alt="Релиз v0.1.0-beta.4"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="Релиз v0.1.0-beta.5"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android и WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="Статус CI"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
@@ -23,38 +23,43 @@
 
 <a href="#download">Скачать</a> · <a href="#quickstart">Быстрый старт</a> · <a href="#features">Возможности</a> · <a href="#independent-benchmarks">Бенчмарки</a> · <a href="#cli-and-sdks">SDK</a> · <a href="#security-and-safety">Безопасность</a> · <a href="#build-it-yourself">Сборка</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.4-168349?style=for-the-badge&logo=github&logoColor=white" alt="Скачать v0.1.0-beta.4"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="Скачать v0.1.0-beta.5"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="Читать документацию"></a>
 
 </div>
 
 ---
 
-> **Статус бета-версии (`v0.1.0-beta.4`):** Готова для оценки, рендеринга, конвертации, извлечения текста и проверяемых конвейеров. Для юридически значимой архивной сертификации PDF/A запускайте внешний [`veraPDF`](https://verapdf.org/) вместе с RuPDF. Изучите [Известные ограничения](../reference/known-limits.md), [Устранение неполадок](../guides/troubleshooting.md) и [`CHANGELOG.md`](../../CHANGELOG.md). Документация размещена на **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (зеркало на [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
+> **Статус бета-версии (`v0.1.0-beta.5`):** Готова для оценки, рендеринга PDF, извлечения текста, проверяемого обезличивания и конвертации документов. Запись PDF/A и PDF/UA остается в активной бете, поэтому проверяйте важные архивные и доступные файлы внешним [`veraPDF`](https://verapdf.org/) (а для PDF/UA еще и экранным диктором или PAC). Изучите [Известные ограничения](../reference/known-limits.md), [Устранение неполадок](../guides/troubleshooting.md) и [`CHANGELOG.md`](../../CHANGELOG.md). Документация размещена на **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (зеркало на [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
+
+<p align="center">
+  <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="Предпросмотр нативного настольного GPU-просмотрщика RuPDF с научным PDF-документом и встроенной векторной диаграммой рассеяния" width="900"></a>
+</p>
+<p align="center"><em><strong>Нативный GPU-просмотрщик RuPDF (<code>rupdf-viewer</code>).</strong> Многовкладочный рендеринг, мгновенный поиск, управление цветом ICC, аннотации, AcroForms и обезличивание (<a href="../guides/viewer.md">Руководство просмотрщика</a>).</em></p>
 
 <a id="download"></a><a id="install"></a>
 
 ## 📥 Какой файл скачать?
 
-Проверенные сборки **`v0.1.0-beta.4`** и `SHA256SUMS.txt` доступны в **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4)** (реестры crates.io, PyPI, npm, NuGet и Maven Central пока не активны в бета-период):
+Проверенные сборки **`v0.1.0-beta.5`** и `SHA256SUMS.txt` доступны в **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)** (реестры crates.io, PyPI, npm, NuGet и Maven Central пока не активны в бета-период):
 
-| Ваша задача | Выберите файл (`v0.1.0-beta.4`) | Что сделать дальше |
+| Ваша задача | Выберите файл (`v0.1.0-beta.5`) | Что сделать дальше |
 |---|---|---|
-| **Настольный просмотрщик Windows** | `RuPDF-Viewer-v0.1.0-beta.4-windows-x64.msi` | Запустите установщик (также доступны `x86` и `arm64`) |
-| **Командная строка Windows** | `rupdf-v0.1.0-beta.4-windows-x64.msi` | Запустите установщик, откройте терминал и выполните `rupdf --version` |
-| **Настольный просмотрщик macOS** | `RuPDF-Viewer-v0.1.0-beta.4-macos-universal.dmg` | Откройте `.dmg` и перетащите `RuPDF Viewer` в Applications |
-| **Командная строка macOS** | `rupdf-v0.1.0-beta.4-macos-universal.tar.gz` | Распакуйте и добавьте `rupdf` в `PATH` |
-| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.4_amd64.deb` | Выполните `sudo apt install ./rupdf_0.1.0.beta.4_amd64.deb` (также `arm64`) |
-| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.4-1.x86_64.rpm` | Выполните `sudo dnf install ./rupdf-0.1.0.beta.4-1.x86_64.rpm` (также `aarch64`) |
-| **Старые Linux / Alpine / контейнеры** | `rupdf-v0.1.0-beta.4-linux-x86_64-musl.tar.gz` | Распакуйте и запускайте напрямую (без динамических библиотек) |
-| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b4-cp39-abi3-*.whl` для вашей ОС | Выполните `pip install --find-links . pyrupdf --pre` (**не** устанавливайте `rupdf`) |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.4.nupkg` | Выполните `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.4.jar` | Добавьте в classpath (автоматически распаковывает и кэширует JNI) |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.4-android.aar` | Поместите в `app/libs/` (включает все 4 ABI) |
-| **Apple iOS и macOS** | `rupdf-v0.1.0-beta.4-apple-xcframework.zip` | Распакуйте и подключите как локальную зависимость Swift Package |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.4.tar.gz` | Распакуйте и выполните `npm install` для вложенного архива |
+| **Настольный просмотрщик Windows** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | Запустите установщик (также доступны `x86` и `arm64`) |
+| **Командная строка Windows** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | Запустите установщик, откройте терминал и выполните `rupdf --version` |
+| **Настольный просмотрщик macOS** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | Откройте `.dmg` и перетащите `RuPDF Viewer` в Applications |
+| **Командная строка macOS** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | Распакуйте и добавьте `rupdf` в `PATH` |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.5_amd64.deb` | Выполните `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb` (также `arm64`) |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | Выполните `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm` (также `aarch64`) |
+| **Старые Linux / Alpine / контейнеры** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | Распакуйте и запускайте напрямую (без динамических библиотек) |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b5-cp39-abi3-*.whl` для вашей ОС | Выполните `pip install --find-links . pyrupdf --pre` (**не** устанавливайте `rupdf`) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | Выполните `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | Добавьте в classpath (автоматически распаковывает и кэширует JNI) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | Поместите в `app/libs/` (включает все 4 ABI) |
+| **Apple iOS и macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | Распакуйте и подключите как локальную зависимость Swift Package |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | Распакуйте и выполните `npm install` для вложенного архива |
 
-Для обновления Debian-пакета `.deb` с `v0.1.0-beta.2` один раз выполните `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.4_amd64.deb`. Метаданные пакета используют версию `0.1.0~beta.4`, чтобы финальный релиз `0.1.0` обновился без проблем. Полное [Руководство по установке](../getting-started/installation.md) описывает SDK для C/C++, фичи Cargo и шаблоны пакетных менеджеров.
+Для обновления Debian-пакета `.deb` с `v0.1.0-beta.2` один раз выполните `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb`. Метаданные пакета используют версию `0.1.0~beta.5`, чтобы финальный релиз `0.1.0` обновился без проблем. Полное [Руководство по установке](../getting-started/installation.md) описывает SDK для C/C++, фичи Cargo и шаблоны пакетных менеджеров.
 
 <a id="quickstart"></a>
 
@@ -64,7 +69,7 @@
 # Отрендерить страницы в PNG с разрешением 150 DPI
 rupdf draw -r 150 -o page-%d.png report.pdf
 
-# Извлечь обычный текст или Markdown в порядке чтения
+# Извлечь обычный текст в порядке чтения (передайте --keep-hyphens, чтобы сохранить переносы в конце строк)
 rupdf draw -F txt -o report.txt report.pdf
 
 # Необратимо удалить персональные данные и все вложения (проверяет вывод перед кодом 0)
@@ -77,14 +82,12 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ## ✨ Что входит в RuPDF
 
-<p align="center"><a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="Предпросмотр настольного GPU-просмотрщика RuPDF с научным PDF-документом и встроенной векторной диаграммой рассеяния" width="880"></a></p>
-
 | Область | Основные возможности |
 |---|---|
 | 🖼️ **Рендеринг и просмотр** | Программный растеризатор на чистом Rust, управление цветом ICC v2/v4, надпечатка CMYK, полосовая потоковая растеризация 600+ DPI (`rupdf raster`), нативный GPU-просмотрщик (`rupdf-viewer`) и браузерный WebViewer без фреймворков (`apps/webviewer/`). |
-| 🔄 **29+ входных и 35+ выходных форматов** | Открывает PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, старые DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu, OFD, комиксы и более 15 кодеков изображений. Экспортирует в PDF, EPS, SVG, изображения, потоки печати, Markdown, Office и EPUB с `--preset <archive\|print\|web\|rag\|editable>`. |
-| ✍️ **Редактирование, формы и подписи** | Редактирование неизменяемых снимков, AcroForms, `multifill` из CSV/JSON, XFDF/FDF, удаляемые штампы и нумерация Бейтса, PDF/A (`1b`–`4f`), PDF/UA, PDF/X, счета Factur-X/ZUGFeRD и подписи SHA-256 PAdES / Ed25519. |
-| 🔍 **Текст, таблицы, OCR и RAG** | Постраничное извлечение текста в порядке чтения (`--order <auto\|stream\|layout\|visual\|tags>`), 5 стратегий распознавания таблиц, чанки RAG с учетом заголовков (`rupdf chunks`), триграммный и нечеткий поиск, офлайн-OCR на Rust (`ocrs`/`rten`) и 21 символика штрихкодов. |
+| 🔄 **29+ входных и 35+ выходных форматов** | Открывает PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, старые DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu (`IW44`/`TXTz`/`DIRM`, `JB2` не поддерживается), OFD, комиксы и более 15 кодеков изображений. Экспортирует в PDF, EPS, SVG, изображения, потоки печати, Markdown, Office и EPUB с `--preset <archive\|print\|web\|rag\|editable>`. |
+| ✍️ **Редактирование, формы и подписи** | Редактирование неизменяемых снимков, AcroForms, `multifill` из CSV/JSON, XFDF/FDF, удаляемые штампы и нумерация Бейтса, валидация и бета-запись PDF/A (`1b`–`4f`) и PDF/UA (`1`/`2`), PDF/X, счета Factur-X/ZUGFeRD и подписи SHA-256 PAdES / Ed25519. |
+| 🔍 **Текст, таблицы, OCR и RAG** | Постраничное извлечение текста в порядке чтения (`--order <auto\|stream\|layout\|visual\|tags>`, `--keep-hyphens`), 5 стратегий распознавания таблиц, чанки RAG с учетом заголовков (`rupdf chunks`), триграммный и нечеткий поиск, офлайн-OCR на Rust (`ocrs`/`rten`) и 21 символика штрихкодов. |
 | 🔐 **Настоящее обезличивание и защита** | Очистка потоков содержимого, пикселей, целей ссылок, потоковых полей форм, слоев OCG, меток страниц, метаданных JPEG и всех вложений с обязательной проверкой после сохранения по строкам, нестандартным PDF-именам и потокам. Глобальный `#![forbid(unsafe_code)]`, `--timeout` и `--strict-warnings`. |
 | 🧩 **Модульные крейты, MCP и SDK** | Единый крейт `rupdf` (7 аддитивных фич Cargo), компактный офисный крейт `ruoffice`, CLI на 43 подкоманды, изолированный MCP-сервер с 11 инструментами (`rupdf-mcp`), а также C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift и `@rupdf/wasm`. |
 
@@ -92,22 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 Независимые бенчмарки (`v0.1.0-beta.3`, 30 декабря 2026 года)
+## 📊 Независимые бенчмарки (`v0.1.0-beta.4`, 31 декабря 2026 года)
 
-Независимый аудит протестировал опубликованные сборки **`v0.1.0-beta.3`** 30 декабря 2026 года (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI без сжатия, один поток, если не указано иное). Доверительные интервалы, полные таблицы и изменения производительности `v0.1.0-beta.4` описаны в разделе [Бенчмарки и проверка](../benchmarks/index.md), а оговорки приведены в [Известных ограничениях](../reference/known-limits.md).
+Независимый аудит протестировал опубликованные сборки **`v0.1.0-beta.4`** 31 декабря 2026 года (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, один поток для рендеринга, если не указано иное). Полные таблицы, конвертации и исправления `v0.1.0-beta.5` описаны в разделе [Бенчмарки и проверка](../benchmarks/index.md), а оговорки приведены в [Известных ограничениях](../reference/known-limits.md).
 
-| Тест | RuPDF `beta.3` | MuPDF `1.28.7` | PDFium `162.0` | Примечания и обновления `v0.1.0-beta.4` |
+| Тест | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | Примечания и обновления `v0.1.0-beta.5` |
 |---|---|---|---|---|
-| **Визуальная точность** (1 509 файлов, 2 252 проверки) | **`0 / 2 252` (`0,00%`)** | `24 / 2 303` | `3 / 2 294` | `0 / 355` на 226 новых файлах GovDocs1 (1-е место наравне с Xpdf, без потерь против `beta.2`) |
-| **Длинные книги** (12 известных / 10 новых, 1 запуск/файл) | **`19,1 с`** / **`14,5 с`** | `21,8 с` / `22,4 с` | `22,8 с` / `19,6 с` | Лучшее суммарное время (hayro `32,8 с` / `26,1 с`). Чистая работа `18,9 с` / `14,2 с` |
-| **Смешанные файлы** (40 известных / 40 новых, 1 запуск/файл) | **`9,8 с`** / **`9,4 с`** | `10,1 с` / `10,2 с` | `11,4 с` / `10,2 с` | В чистой работе PDFium `8,9 с` / `7,7 с`, RuPDF `9,3 с` / `8,5 с`, MuPDF `9,9 с` / `10,0 с`. `beta.4` ускоряет упакованные 1-битные сканы (`U-08`) и быстрые пути `1:1` и векторов |
-| **Многопоточность** (300 страниц, 8 потоков, CLI) | **`2,63 с`** | `8,89 с` | Один поток | В 1 потоке `7,15 с` против `10,2 с` у MuPDF. `beta.4` добавляет динамический work-stealing и полосовую многопоточность для одной страницы |
-| **Скорость текста** (40 известных / 40 новых файлов) | `2,39 с` / `2,86 с` | `2,19 с` / **`1,80 с`** | `4,06 с` / `3,73 с` | `beta.3` запрашивал системные шрифты в текстовых командах (`U-07`). `beta.4` включает `skip_system_fonts`, `skip_images_and_clips` и псевдонимы Base 35 |
-| **Полнота текста веб-файлов** (254 файла, слова / порядок) | **`97,98%`** / `93,58%` | `97,11%` / `97,93%` | `97,85%` / **`98,22%`** | `--order stream` набрал `95,86%` (`beta.4` уточняет порядок колонок и строк и склейку переносов, `U-10`) |
-| **Поврежденные PDF** (4 400 новых битых файлов) | **`0` сбоев / `0` зависаний** (`3 835` открыто) | `0` сбоев (`1` >15 с) | `0` сбоев (`2` >15 с) | hayro `805` сбоев, Poppler `10` >15 с. `39%` файлов, открытых только RuPDF, отрисовались пустыми с предупреждением |
-| **Цвета печати** (500 патчей CMYK, CIE76) | ср. `2,8` | ср. **`0,2`** | ср. `0,7` | Улучшение с `5,8` в `beta.2` (Poppler `5,0`). `beta.4` переходит на 4D LUT CMYK для мелованной бумаги с целью `< 1,0` |
-| **PDF/A и PDF/UA** (полный набор `veraPDF`) | `1 026/1 333` PDF/A (`77%`), `119/240` PDF/UA | — | — | `6%` ложных срабатываний PDF/A, **`10/10`** конвертированных и подписанных прошли `veraPDF`. `beta.4` добавляет 7 проверок конвертера и главные пропущенные правила (`U-03`, `U-09`) |
-| **Подписи, обезличивание и графики** | **`18/18`** подписей, `35/39` старых секретов | — | — | `beta.4` удаляет все вложения под `--scrub-attachments` (`U-04`), проверяет нестандартные PDF-имена (`U-06`) и чинит вложенные графики LaTeX/Typst (`U-01`) |
+| **Смешанные файлы** (40 новых / 40 известных, 1 запуск/файл) | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | #1 по общему времени во всех 8 колонках скорости. Чистая работа `8.4 s` / `10.5 s` (hayro `13.3 s` / `13.8 s`) |
+| **Длинные документы** (10 новых / 12 известных, 1 запуск/файл) | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | Чистая работа `21.9 s` / `24.9 s` (hayro `33.1 s` / `40.4 s`). Сканы ~2&times; быстрее `beta.3` |
+| **Многопоточность** (300 страниц, 8 потоков, CLI) | **`2.7 s`** | `12.8 s` | Один поток | В 1 потоке `8.3 s` против `13.5 s` у MuPDF. Пик RAM на 40 новых файлах снизился с `156 MB` до **`92 MB`** (`28 MB` типично) |
+| **Скорость текста** (40 новых / 40 известных файлов) | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | Многопоточно по умолчанию. В 1 потоке `-T 1` `1.50 s` против `1.51 s` у MuPDF (в `beta.3` было `2.16 s`) |
+| **Визуальная точность** (233 новых / 1,283 прежних) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | `0` выбросов на новых файлах GovDocs1. Единственное прежнее отличие точно отрисовало жирный `Arial Black` |
+| **Точность текста** (254 веб / 15 статей, слова и порядок) | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | Порядок в статьях вырос с `93.75%` до `96.51%`. `beta.5` добавляет `--keep-hyphens` (`V-19`) и веб-порядок по тегам (`U-10`) |
+| **Поврежденные PDF** (3,800 новых битых файлов) | **`0` сбоев / `0` зависаний** (`3,339` открыто) | `0` сбоев (`2` &gt;15 s) | `0` сбоев (`1` &gt;15 s) | Открыто `88%` (hayro `708` сбоев, Poppler `1` сбой). `42%` файлов, открытых только RuPDF, отрисовались пустыми с предупреждениями |
+| **Обезличивание и подписи** (63 тайника / 18 подписей) | **`0` утечек** (`54` чисто, `9` отказов), **`18/18`** подписей | — | — | Ноль утечек в 45 старых и 18 новых тайниках. `beta.5` чинит подмножества CFF в `clean -S` (`V-17`) |
+| **Цвета печати** (500 патчей CMYK, CIE76) | ср. `4.0` (`beta.3` `2.8`) | ср. **`0.2`** | ср. `0.7` | `0%`-черный улучшился (`1.7` до `1.5`), темный `K` ухудшился (`V-18`). `beta.5` добавляет BPC для мелованной бумаги и внешнюю CI-проверку 500 патчей |
+| **PDF/A и PDF/UA** (полный набор `veraPDF`) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` исправляет запись PDF в ~200&times; быстрее (`V-03`), жирный/курсив (`V-02`), ODS (`V-07`), широкие листы (`V-08`), DjVu (`V-01`) и запись/теги PDF/UA (`V-04`–`V-06`, `V-11`) |
 
 ---
 
@@ -121,11 +124,11 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 # Минимальная сборка только для PDF:
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
 # Компактный офисный крейт (без зависимостей JS, OCR и штрихкодов):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 ```
 
 ```rust
@@ -171,7 +174,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS и WebViewer** | `cd apps/webviewer && npm install && npm start` | [Справочник WASM и TS](../reference/wasm-typescript.md) |
 | **C11 и C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [Справочник C, C++ и C#](../reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [Справочник C, C++ и C#](../reference/c-cpp-csharp.md) |
-| **Java, Android и iOS** | `rupdf-java-0.1.0-beta.4.jar`, `rupdf-v0.1.0-beta.4-android.aar`, `RuPDF.xcframework` | [Java, Android и iOS](../reference/java-android.md) |
+| **Java, Android и iOS** | `rupdf-java-0.1.0-beta.5.jar`, `rupdf-v0.1.0-beta.5-android.aar`, `RuPDF.xcframework` | [Java, Android и iOS](../reference/java-android.md) |
 | **Миграция с других инструментов** | Сравнительные таблицы CLI и API | [Переход с MuPDF](../migration/from-mupdf.md) · [Переход с PDFium, Poppler и qpdf](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---

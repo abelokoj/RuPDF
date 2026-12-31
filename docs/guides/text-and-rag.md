@@ -20,9 +20,11 @@ Pass `--order <auto|stream|layout|visual|tags>` directly on `rupdf draw`, `rupdf
 | `ReadingOrder::Stream` | `reading-order=stream` / `--order stream` | Preserves plain content-stream paint order directly without geometric re-sorting (dot leaders and top/bottom page numbers are preserved by default unless `--strip-headers` is explicitly enabled). |
 
 ```bash
-# Extract text in plain PDF content-stream order
-rupdf draw -F txt --order stream -o raw-order.txt report.pdf
+# Extract text in plain PDF content-stream order while keeping line-end hyphens
+rupdf draw -F txt --order stream --keep-hyphens -o raw-order.txt report.pdf
 ```
+
+Pass `--keep-hyphens` on `rupdf draw`, `rupdf convert`, or `rupdf grep` to disable automatic line-end dehyphenation when preserving exact line breaks matters. By default, RuPDF joins broken words while preserving compounds that also appear hyphenated mid-line.
 
 Key extraction switches in `StextOptions` (and `-O` option strings):
 

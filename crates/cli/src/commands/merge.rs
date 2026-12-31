@@ -1,4 +1,4 @@
-//! `rupdf merge` -- combine pages from multiple PDF files using [`rupdf_pdf::syntax::Graft`].
+//! `rupdf merge` -- combine pages from multiple PDF files using [`rupdf_pdf::syntax::merge_files`].
 
 use std::fs;
 use std::path::Path;
@@ -11,13 +11,13 @@ use rupdf_pdf::protect::{
     collect_pages, deduplicate, resubset_fonts,
 };
 use rupdf_pdf::resource::Loader;
-use rupdf_pdf::syntax::write::{Garbage, StreamMode, save};
-use rupdf_pdf::syntax::{Edit, File, Graft, OpenOptions};
+use rupdf_pdf::syntax::write::{Garbage, StreamMode};
+use rupdf_pdf::syntax::{Edit, File, OpenOptions, merge_files};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
-use crate::output_fmt::{RunIo, build_loader_options};
+use crate::output_fmt::{RunIo, build_loader_options, save_pdf_atomic};
 use crate::pages::parse_page_range;
 use crate::pdf_fmt::parse_pdf_write_options;
 
@@ -116,7 +116,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         total_pages = collated.page_count();
         collated
     } else {
-        let mut edit = Edit::new(&File::empty());
+        let mut loaded_sources: Vec<(File, Vec<usize>)> = Vec::with_capacity(sources.len());
         let mut running_pages = 0_usize;
 
         for (path, range_opt) in &sources {
@@ -135,17 +135,20 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 Some(spec_str) => parse_page_range(spec_str, src_count)?,
                 None => (0..src_count).collect(),
             };
-            let mut graft = Graft::new(&src_file);
-            graft.merge_pages(&mut edit, &selected, running_pages)?;
             running_pages += selected.len();
             source_reports.push(json!({
                 "input": path,
                 "source_pages": src_count,
                 "merged_pages": selected.len(),
             }));
+            loaded_sources.push((src_file, selected));
         }
         total_pages = running_pages;
-        edit.commit()
+        let source_refs: Vec<(&File, &[usize])> = loaded_sources
+            .iter()
+            .map(|(src, pages)| (src, pages.as_slice()))
+            .collect();
+        merge_files(&source_refs)?
     };
     let cancel = CancelToken::new();
 
@@ -204,7 +207,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     if parsed.has_long("deterministic") {
         write_opts.deterministic = true;
     }
-    save(&file, output_path, &write_opts)?;
+    save_pdf_atomic(&file, output_path, &write_opts)?;
 
     if json_mode {
         io.write_json(&json!({

@@ -7,6 +7,7 @@ It opens every format RuPDF supports, including PDF, EPUB, MOBI, Office document
 <p align="center">
   <img src="../assets/viewer-preview.svg" alt="RuPDF GPU Desktop Viewer preview displaying a scientific PDF with an embedded vector scatter plot" width="960">
 </p>
+<p align="center"><em><strong>RuPDF Native GPU Desktop Viewer (<code>rupdf-viewer</code>).</strong> Multi-tab rendering, search, ICC color management, annotations, AcroForms, and redaction.</em></p>
 
 ---
 

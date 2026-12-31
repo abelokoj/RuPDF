@@ -54,7 +54,9 @@ pub use options::{
     Trapped, ViewerPreferences,
 };
 pub use pdfx::{ExtendedProfile, PdfXLevel, PdfXOptions, check_extended_conformance, prepare_pdfx};
-pub use structure::{StructureAttributes, StructureBuilder, StructureNodeId, TableScope};
+pub use structure::{
+    ListNumbering, StructureAttributes, StructureBuilder, StructureNodeId, TableScope,
+};
 pub use xmp::XmpPacket;
 pub(crate) use xmp::validate_xmp_for_pdfa;
 
@@ -80,6 +82,7 @@ const _: () = {
     assert_shared::<PdfWriteOptions>();
     assert_shared::<XmpPacket>();
     assert_shared::<TableScope>();
+    assert_shared::<ListNumbering>();
     assert_shared::<StructureAttributes>();
     assert_shared::<StructureNodeId>();
     assert_shared::<StructureBuilder>();
@@ -1226,6 +1229,7 @@ mod tests {
                 role: Some(StructureRole::H1),
                 name: Arc::from("H1"),
                 index: 0,
+                attrs: None,
             })
             .expect("h1");
             dev.event(&make_text_event(
@@ -1242,6 +1246,7 @@ mod tests {
                 role: Some(StructureRole::Figure),
                 name: Arc::from("Figure"),
                 index: 1,
+                attrs: None,
             })
             .expect("fig");
             dev.event(&Event::BeginMetatext {
@@ -1282,6 +1287,7 @@ mod tests {
                 role: Some(StructureRole::Paragraph),
                 name: Arc::from("P"),
                 index: 0,
+                attrs: None,
             })
             .expect("p");
             dev.event(&make_text_event(
@@ -2121,6 +2127,791 @@ mod tests {
         assert!(
             origins_x.iter().all(|&x| (70.0..=120.0).contains(&x)),
             "unbalanced CTM leaked into OCR positions: {origins_x:?}"
+        );
+    }
+
+    #[test]
+    fn v03_writing_40000_glyphs_across_50_pages_stays_fast() {
+        use std::time::{Duration, Instant};
+
+        let fonts = FontLibrary::bundled();
+        let font = fonts
+            .standard14_without_system("Helvetica")
+            .expect("bundled Helvetica");
+        let line_text = "The quick brown fox jumps over the lazy dog 0123456789. ";
+        let mut page_builder = DisplayList::builder(Rect::new(0.0, 0.0, 612.0, 792.0));
+        // 15 lines x 56 chars = 840 glyphs/page x 50 pages = 42,000 glyphs total.
+        for line_idx in 0..15_usize {
+            let y = 40.0 + (line_idx as f32) * 16.0;
+            page_builder.push(make_text_event(
+                &font,
+                line_text,
+                11.0,
+                Point::new(36.0, y),
+                Paint::gray(0.0),
+            ));
+        }
+        let page_list = page_builder.finish();
+
+        let started = Instant::now();
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("creates writer");
+        for _ in 0..50 {
+            writer.add_page(&page_list).expect("adds page");
+        }
+        let bytes = writer.finish().expect("finishes 50-page PDF");
+        let elapsed = started.elapsed();
+
+        let file = open_file(bytes);
+        assert_eq!(file.page_count(), 50);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "V-03 regression: 42,000 glyphs across 50 pages took {elapsed:?} (limit 2s)"
+        );
+    }
+
+    #[test]
+    fn v04_kerned_glyph_pairs_store_exact_unkerned_font_widths_in_w() {
+        let font = make_test_font("KernFace", "AVTo");
+        let gid_a = font.glyph_for_char('A').expect("A");
+        let gid_v = font.glyph_for_char('V').expect("V");
+        let gid_t = font.glyph_for_char('T').expect("T");
+        let gid_o = font.glyph_for_char('o').expect("o");
+
+        // Supply intentionally kerned advances (0.50 and 0.48 em) while font `hmtx` advance is
+        // 0.600 em (600 units). `/W` MUST store exact 600, with kerning deltas in `TJ`.
+        let mut span = TextSpan::new(
+            TextFont::Font(font),
+            Matrix::new(12.0, 0.0, 0.0, -12.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        span.push(Some(gid_a), Point::new(50.0, 100.0), 0.50, gid_a.0, "A");
+        span.push(Some(gid_v), Point::new(56.0, 100.0), 0.60, gid_v.0, "V");
+        span.push(Some(gid_t), Point::new(63.2, 100.0), 0.48, gid_t.0, "T");
+        span.push(Some(gid_o), Point::new(68.96, 100.0), 0.60, gid_o.0, "o");
+        let opts = PdfWriteOptions {
+            conformance: Some(Conformance::pdf_a(PdfALevel::A2b)),
+            metadata: DocumentMetadata {
+                title: Some("Kerning Widths".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            ..PdfWriteOptions::default()
+        };
+        let mut writer = PdfWriter::to_vec(opts).expect("writer");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 300.0, 200.0))
+                .expect("page");
+            dev.event(&Event::FillText {
+                text: Arc::new(Text { spans: vec![span] }),
+                transform: Matrix::IDENTITY,
+                paint: Paint::gray(0.0),
+            })
+            .expect("text");
+        }
+        let file = open_file(writer.finish().expect("pdfa2b"));
+        let report = check_conformance(&file, Conformance::pdf_a(PdfALevel::A2b));
+        assert!(
+            report.is_conformant(),
+            "V-04: kerned PDF/A-2b must pass 6.2.11.5: {report}"
+        );
+
+        // Verify every width recorded in the descendant CIDFont `/W` array is exact 600.
+        let mut checked_w = 0usize;
+        for id in file.object_ids() {
+            if let Some(d) = file.object(id).as_dict()
+                && file
+                    .get(d, "Subtype")
+                    .as_name()
+                    .is_some_and(|n| matches!(n.as_bytes(), b"CIDFontType2" | b"CIDFontType0"))
+                && let Object::Array(w_arr) = file.get(d, "W")
+            {
+                for item in w_arr.iter() {
+                    if let Object::Array(run) = file.resolve(item) {
+                        for w_obj in run.iter() {
+                            let w = file.resolve(w_obj).as_f64().expect("numeric width");
+                            assert!(
+                                (w - 600.0).abs() < 0.01,
+                                "expected exact unkerned width 600, got {w}"
+                            );
+                            checked_w += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked_w, 4, "expected 4 glyph widths in /W");
+
+        // Verify kerning delta was emitted in `TJ`.
+        let p0 = file.page(0).expect("p0");
+        let content_stream = file
+            .get(p0.dict(), "Contents")
+            .as_stream()
+            .cloned()
+            .expect("stream");
+        let ops_str =
+            String::from_utf8_lossy(&file.stream_bytes(&content_stream).data).into_owned();
+        assert!(
+            ops_str.contains("TJ"),
+            "expected TJ kerning adjustment in content stream: {ops_str}"
+        );
+    }
+
+    #[test]
+    fn v02_synthetic_bold_and_oblique_emit_tr2_and_shear_matrix() {
+        use rupdf_font::SyntheticStyle;
+
+        let base = make_test_font("SynthFace", "BoldItalic");
+        let bold_oblique = base.with_synthetic(SyntheticStyle {
+            embolden: SyntheticStyle::BOLD_STRENGTH,
+            slant: SyntheticStyle::ITALIC_SLANT,
+        });
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("writer");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 300.0, 200.0))
+                .expect("page");
+            dev.event(&make_text_event(
+                &bold_oblique,
+                "BoldItalic",
+                12.0,
+                Point::new(20.0, 60.0),
+                Paint::rgb(0.1, 0.2, 0.3),
+            ))
+            .expect("text");
+        }
+        let file = open_file(writer.finish().expect("finishes"));
+        let p0 = file.page(0).expect("p0");
+        let stream = file
+            .get(p0.dict(), "Contents")
+            .as_stream()
+            .cloned()
+            .expect("stream");
+        let ops = String::from_utf8_lossy(&file.stream_bytes(&stream).data).into_owned();
+
+        assert!(
+            ops.contains("2 Tr"),
+            "V-02: synthetic bold must emit `2 Tr` fill+stroke: {ops}"
+        );
+        assert!(
+            ops.contains("0 Tr"),
+            "V-02: synthetic bold must restore `0 Tr` afterward: {ops}"
+        );
+        assert!(
+            ops.contains("0.3 w"),
+            "V-02: 12pt synthetic bold should set 0.025*12 = 0.3 w stroke width: {ops}"
+        );
+        // 12 * tan(12 deg) = 2.55068 in Tm's `c` component (`12 0 2.55... 12 ... Tm`).
+        assert!(
+            ops.contains("12 0 2.55"),
+            "V-02: synthetic oblique must concatenate 12-deg shear into Tm: {ops}"
+        );
+    }
+
+    #[test]
+    fn v20_hyphenated_paragraphs_preserve_all_words_on_readback() {
+        let font = make_test_font(
+            "HyphenFace",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ- ",
+        );
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("writer");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 600.0, 800.0))
+                .expect("page");
+            for idx in 0..12_u32 {
+                let y = 40.0 + (idx as f32) * 50.0;
+                dev.event(&Event::BeginStructure {
+                    role: Some(StructureRole::Paragraph),
+                    name: Arc::from("P"),
+                    index: idx,
+                    attrs: None,
+                })
+                .expect("begin p");
+                dev.event(&make_text_event(
+                    &font,
+                    "Paragraph alpha ",
+                    12.0,
+                    Point::new(30.0, y),
+                    Paint::gray(0.0),
+                ))
+                .expect("prefix");
+                dev.event(&Event::BeginMetatext {
+                    kind: MetatextKind::ActualText,
+                    text: Arc::from("\u{00AD}"),
+                })
+                .expect("begin soft hyphen");
+                dev.event(&make_text_event(
+                    &font,
+                    "-",
+                    12.0,
+                    Point::new(160.0, y),
+                    Paint::gray(0.0),
+                ))
+                .expect("hyphen");
+                dev.event(&Event::EndMetatext).expect("end soft hyphen");
+                dev.event(&make_text_event(
+                    &font,
+                    "omega complete",
+                    12.0,
+                    Point::new(30.0, y + 16.0),
+                    Paint::gray(0.0),
+                ))
+                .expect("suffix");
+                dev.event(&Event::EndStructure).expect("end p");
+            }
+        }
+        let file = open_file(writer.finish().expect("finishes"));
+
+        // Ensure ZERO `<P>` StructElem dicts were stamped with `/ActualText`.
+        let mut p_count = 0usize;
+        for id in file.object_ids() {
+            if let Some(d) = file.object(id).as_dict()
+                && file.get(d, "S").as_name().is_some_and(|n| *n == "P")
+            {
+                p_count += 1;
+                assert!(
+                    !d.contains_key("ActualText"),
+                    "V-20: <P> StructElem must NOT carry inline soft-hyphen /ActualText: {d:?}"
+                );
+            }
+        }
+        assert_eq!(p_count, 12);
+
+        // Extract text back and assert every word across all 12 paragraphs survived.
+        let doc = open_doc(file);
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("replays");
+        let mut collected = String::new();
+        for ev in list.events() {
+            if let Event::FillText { text, .. } = ev {
+                for span in &text.spans {
+                    collected.push_str(span.text());
+                }
+            }
+        }
+        assert_eq!(
+            collected.matches("Paragraph").count(),
+            12,
+            "all 12 Paragraph words must survive: {collected}"
+        );
+        assert_eq!(
+            collected.matches("omega").count(),
+            12,
+            "all 12 omega words must survive: {collected}"
+        );
+        assert_eq!(
+            collected.matches("complete").count(),
+            12,
+            "all 12 complete words must survive: {collected}"
+        );
+    }
+
+    #[test]
+    fn v06_pdfua1_and_pdfua2_writer_emits_attributes_rolemap_artifacts_table_dl_links_mathml_ns_sd()
+    {
+        let font = make_test_font("UaFace", "HeadingStrongEmCellLinkFormulaItem123 ");
+
+        // 1. PDF/UA-1 with Strong/Em RoleMap, cross-page Table with TH/Scope/RowSpan/ColSpan,
+        //    bare Lbl/LBody definition list auto-wrapped in LI, Link without description,
+        //    attrs.is_artifact, and Formula with MathML /AF + /Alt fallback.
+        let opts_ua1 = PdfWriteOptions {
+            conformance: Some(Conformance::pdf_ua(PdfUaLevel::Ua1)),
+            metadata: DocumentMetadata {
+                title: Some("UA-1 Full Test".to_owned()),
+                language: Some("en-US".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            ..PdfWriteOptions::default()
+        };
+        let mut w1 = PdfWriter::to_vec(opts_ua1).expect("ua1 writer");
+
+        // Page 1
+        let mut p1_b = DisplayList::builder(Rect::new(0.0, 0.0, 400.0, 300.0));
+        // Artifact via attrs.is_artifact = true.
+        let mut art_attrs = StructureAttributes::default();
+        art_attrs.is_artifact = true;
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Figure),
+            name: Arc::from("Figure"),
+            index: 0,
+            attrs: Some(Box::new(art_attrs)),
+        });
+        let mut bg = Path::new();
+        bg.rect(Rect::new(0.0, 0.0, 400.0, 10.0));
+        p1_b.push(Event::FillPath {
+            path: Arc::new(bg),
+            rule: FillRule::NonZero,
+            transform: Matrix::IDENTITY,
+            paint: Paint::gray(0.9),
+        });
+        p1_b.push(Event::EndStructure);
+
+        // Strong & Em inside P.
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Paragraph),
+            name: Arc::from("P"),
+            index: 1,
+            attrs: None,
+        });
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Strong),
+            name: Arc::from("Strong"),
+            index: 2,
+            attrs: None,
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Strong",
+            12.0,
+            Point::new(20.0, 40.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Em),
+            name: Arc::from("Em"),
+            index: 3,
+            attrs: None,
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Em",
+            12.0,
+            Point::new(80.0, 40.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+        p1_b.push(Event::EndStructure);
+
+        // Definition list (`L` with direct `Lbl` and `LBody` -> auto-wrapped in `LI`).
+        let mut list_attrs = StructureAttributes::default();
+        list_attrs.list_numbering = Some(ListNumbering::None);
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::List),
+            name: Arc::from("L"),
+            index: 4,
+            attrs: Some(Box::new(list_attrs)),
+        });
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Label),
+            name: Arc::from("Lbl"),
+            index: 5,
+            attrs: None,
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Item1",
+            12.0,
+            Point::new(20.0, 70.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::ListBody),
+            name: Arc::from("LBody"),
+            index: 6,
+            attrs: None,
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Item2",
+            12.0,
+            Point::new(80.0, 70.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+        p1_b.push(Event::EndStructure);
+
+        // Formula with MathML (no explicit Alt -> auto-derived Alt + /AF).
+        let mut formula_attrs = StructureAttributes::default();
+        formula_attrs.math_ml = Some("<math><mi>x</mi><mo>+</mo><mn>1</mn></math>".to_owned());
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Formula),
+            name: Arc::from("Formula"),
+            index: 7,
+            attrs: Some(Box::new(formula_attrs)),
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Formula",
+            12.0,
+            Point::new(20.0, 100.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+
+        // Link element whose annotation has NO explicit description.
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Link),
+            name: Arc::from("Link"),
+            index: 8,
+            attrs: None,
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Link",
+            12.0,
+            Point::new(20.0, 130.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+
+        // Table part 1 (index = 99) with TH /Scope /Column + /ColSpan 2.
+        let mut th_attrs = StructureAttributes::default();
+        th_attrs.table_scope = Some(TableScope::Column);
+        th_attrs.col_span = Some(2);
+        th_attrs.id = Some("hdr-1".to_owned());
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Table),
+            name: Arc::from("Table"),
+            index: 99,
+            attrs: None,
+        });
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::TableRow),
+            name: Arc::from("TR"),
+            index: 100,
+            attrs: None,
+        });
+        p1_b.push(Event::BeginStructure {
+            role: Some(StructureRole::TableHeader),
+            name: Arc::from("TH"),
+            index: 101,
+            attrs: Some(Box::new(th_attrs)),
+        });
+        p1_b.push(make_text_event(
+            &font,
+            "Heading",
+            12.0,
+            Point::new(20.0, 160.0),
+            Paint::gray(0.0),
+        ));
+        p1_b.push(Event::EndStructure);
+        p1_b.push(Event::EndStructure);
+        p1_b.push(Event::EndStructure);
+
+        let link_no_desc = Link {
+            areas: vec![Quad::from_rect(Rect::new(18.0, 118.0, 60.0, 135.0))],
+            target: LinkTarget::Uri("https://example.org".to_owned()),
+            description: None,
+        };
+        w1.add_page_with(&p1_b.finish(), &[link_no_desc])
+            .expect("adds p1");
+
+        // Page 2: continuation of Table (same index = 99).
+        let mut p2_b = DisplayList::builder(Rect::new(0.0, 0.0, 400.0, 300.0));
+        p2_b.push(Event::BeginStructure {
+            role: Some(StructureRole::Table),
+            name: Arc::from("Table"),
+            index: 99,
+            attrs: None,
+        });
+        p2_b.push(Event::BeginStructure {
+            role: Some(StructureRole::TableRow),
+            name: Arc::from("TR"),
+            index: 102,
+            attrs: None,
+        });
+        p2_b.push(Event::BeginStructure {
+            role: Some(StructureRole::TableData),
+            name: Arc::from("TD"),
+            index: 103,
+            attrs: None,
+        });
+        p2_b.push(make_text_event(
+            &font,
+            "Cell",
+            12.0,
+            Point::new(20.0, 40.0),
+            Paint::gray(0.0),
+        ));
+        p2_b.push(Event::EndStructure);
+        p2_b.push(Event::EndStructure);
+        p2_b.push(Event::EndStructure);
+        w1.add_page(&p2_b.finish()).expect("adds p2");
+
+        let f1 = open_file(w1.finish().expect("strict PDF/UA-1 succeeds"));
+        let sr = f1
+            .get(&f1.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let rm = f1.get(&sr, "RoleMap").as_dict().cloned().expect("RoleMap");
+        assert_eq!(
+            rm.get("Strong")
+                .and_then(Object::as_name)
+                .map(Name::as_bytes),
+            Some(&b"Span"[..])
+        );
+        assert_eq!(
+            rm.get("Em").and_then(Object::as_name).map(Name::as_bytes),
+            Some(&b"Span"[..])
+        );
+        assert!(
+            sr.contains_key("IDTree"),
+            "IDTree must be emitted for /ID hdr-1"
+        );
+
+        let mut table_count = 0usize;
+        let mut li_count = 0usize;
+        let mut figure_count = 0usize;
+        let mut formula_has_alt_and_af = false;
+        let mut th_has_scope = false;
+        let mut link_annot_has_contents = false;
+        for id in f1.object_ids() {
+            if let Some(d) = f1.object(id).as_dict() {
+                if let Some(s) = f1.get(d, "S").as_name() {
+                    match s.as_bytes() {
+                        b"Table" => table_count += 1,
+                        b"LI" => li_count += 1,
+                        b"Figure" => figure_count += 1,
+                        b"Formula" => {
+                            formula_has_alt_and_af = d.contains_key("Alt") && d.contains_key("AF");
+                        }
+                        b"TH" => {
+                            if let Some(a) = f1.get(d, "A").as_dict() {
+                                th_has_scope = a
+                                    .get("Scope")
+                                    .and_then(Object::as_name)
+                                    .is_some_and(|n| *n == "Column")
+                                    && a.get("ColSpan").and_then(Object::as_int) == Some(2);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if f1.get(d, "Subtype").as_name().is_some_and(|n| *n == "Link")
+                    && d.contains_key("Contents")
+                {
+                    link_annot_has_contents = true;
+                }
+            }
+        }
+        assert_eq!(table_count, 1, "cross-page Table must remain ONE Table");
+        assert_eq!(li_count, 1, "bare Lbl/LBody in L must auto-wrap in LI");
+        assert_eq!(
+            figure_count, 0,
+            "is_artifact Figure must emit /Artifact, not StructElem"
+        );
+        assert!(
+            formula_has_alt_and_af,
+            "Formula must emit /Alt fallback and MathML /AF"
+        );
+        assert!(th_has_scope, "TH must emit /Scope /Column and /ColSpan 2");
+        assert!(
+            link_annot_has_contents,
+            "Link without description must get /Contents fallback"
+        );
+
+        // 2. PDF/UA-2 (PDF 2.0): `/NS` (`http://iso.org/pdf2/ssn`), `/SD` on Outlines & Links,
+        //    `/ListNumbering`, and `pdfuaid:part = 2`.
+        let opts_ua2 = PdfWriteOptions {
+            conformance: Some(Conformance::pdf_ua(PdfUaLevel::Ua2)),
+            metadata: DocumentMetadata {
+                title: Some("UA-2 Full Test".to_owned()),
+                language: Some("en-US".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            ..PdfWriteOptions::default()
+        };
+        let mut w2 = PdfWriter::to_vec(opts_ua2).expect("ua2 writer");
+        w2.set_outline(vec![OutlineItem {
+            title: "Chapter 1".to_owned(),
+            target: Some(LinkTarget::Internal(Destination {
+                page: 0,
+                view: DestinationView::Fit,
+            })),
+            open: true,
+            bold: false,
+            italic: false,
+            color: None,
+            children: Vec::new(),
+        }]);
+        let mut p_ua2 = DisplayList::builder(Rect::new(0.0, 0.0, 400.0, 300.0));
+        p_ua2.push(Event::BeginStructure {
+            role: Some(StructureRole::H1),
+            name: Arc::from("H1"),
+            index: 1,
+            attrs: None,
+        });
+        p_ua2.push(make_text_event(
+            &font,
+            "Heading",
+            16.0,
+            Point::new(20.0, 40.0),
+            Paint::gray(0.0),
+        ));
+        p_ua2.push(Event::EndStructure);
+        let mut ol_attrs = StructureAttributes::default();
+        ol_attrs.list_numbering = Some(ListNumbering::Decimal);
+        p_ua2.push(Event::BeginStructure {
+            role: Some(StructureRole::List),
+            name: Arc::from("L"),
+            index: 2,
+            attrs: Some(Box::new(ol_attrs)),
+        });
+        p_ua2.push(Event::BeginStructure {
+            role: Some(StructureRole::ListItem),
+            name: Arc::from("LI"),
+            index: 3,
+            attrs: None,
+        });
+        p_ua2.push(make_text_event(
+            &font,
+            "Item1",
+            12.0,
+            Point::new(20.0, 70.0),
+            Paint::gray(0.0),
+        ));
+        p_ua2.push(Event::EndStructure);
+        p_ua2.push(Event::EndStructure);
+        let internal_link = Link {
+            areas: vec![Quad::from_rect(Rect::new(20.0, 80.0, 80.0, 96.0))],
+            target: LinkTarget::Internal(Destination {
+                page: 0,
+                view: DestinationView::Fit,
+            }),
+            description: Some("Back to top".to_owned()),
+        };
+        w2.add_page_with(&p_ua2.finish(), &[internal_link])
+            .expect("adds ua2 page");
+        let f2 = open_file(w2.finish().expect("strict PDF/UA-2 succeeds"));
+        assert_eq!(f2.version(), PdfVersion::new(2, 0));
+
+        let sr2 = f2
+            .get(&f2.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        assert!(
+            sr2.contains_key("Namespaces"),
+            "PDF/UA-2 must emit /Namespaces"
+        );
+        let doc_elem = f2.get(&sr2, "K").as_dict().cloned().expect("Document elem");
+        let ns_dict = f2
+            .get(&doc_elem, "NS")
+            .as_dict()
+            .cloned()
+            .expect("Document /NS");
+        assert_eq!(
+            f2.get(&ns_dict, "NS").as_string(),
+            Some(&b"http://iso.org/pdf2/ssn"[..])
+        );
+
+        let mut sd_actions = 0usize;
+        let mut saw_list_numbering = false;
+        for id in f2.object_ids() {
+            if let Some(d) = f2.object(id).as_dict() {
+                if let Some(act) = f2.get(d, "A").as_dict()
+                    && f2.get(act, "S").as_name().is_some_and(|n| *n == "GoTo")
+                    && act.contains_key("SD")
+                {
+                    sd_actions += 1;
+                }
+                if f2.get(d, "S").as_name().is_some_and(|n| *n == "L")
+                    && let Some(a) = f2.get(d, "A").as_dict()
+                    && a.get("ListNumbering")
+                        .and_then(Object::as_name)
+                        .is_some_and(|n| *n == "Decimal")
+                {
+                    saw_list_numbering = true;
+                }
+            }
+        }
+        assert!(
+            sd_actions >= 2,
+            "expected /SD structure destinations on both Outline and Link GoTo actions, got {sd_actions}"
+        );
+        assert!(
+            saw_list_numbering,
+            "expected /O /List /ListNumbering /Decimal"
+        );
+        let xmp2 = XmpPacket::from_file(&f2).expect("UA-2 XMP");
+        assert_eq!(xmp2.pdfua_part, Some(2));
+    }
+
+    #[test]
+    fn v15_type1_font_embeds_as_type1_fontfile_not_type3() {
+        let raw_t1: Arc<[u8]> = Arc::from(
+            &b"%!PS-AdobeFont-1.0: TinyType1 001.000\n\
+               /FontName /TinyType1 def\n\
+               /FontType 1 def\n\
+               /FontMatrix [0.001 0 0 0.001 0 0] def\n\
+               /FontBBox [0 0 500 700] def\n\
+               /lenIV -1 def\n\
+               /CharStrings 3 dict dup begin\n\
+               /.notdef 1 RD \x0e ND\n\
+               /A 1 RD \x0e ND\n\
+               /B 1 RD \x0e ND\n\
+               end\n"[..],
+        );
+        let t1_font = Font::from_bytes(raw_t1, 0).expect("minimal Type 1 font loads");
+        assert_eq!(t1_font.format(), rupdf_font::FontFormat::Type1);
+        assert!(t1_font.has_bytes());
+
+        let gid_a = t1_font.glyph_for_name("A").expect("glyph A");
+        let gid_b = t1_font.glyph_for_name("B").expect("glyph B");
+        let mut span = TextSpan::new(
+            TextFont::Font(t1_font),
+            Matrix::new(14.0, 0.0, 0.0, -14.0, 0.0, 0.0),
+            WritingMode::Horizontal,
+        );
+        span.push(Some(gid_a), Point::new(24.0, 60.0), 0.5, gid_a.0, "A");
+        span.push(Some(gid_b), Point::new(31.0, 60.0), 0.5, gid_b.0, "B");
+
+        let mut writer = PdfWriter::to_vec(PdfWriteOptions::default()).expect("writer");
+        {
+            let dev = writer
+                .begin_page(Rect::new(0.0, 0.0, 300.0, 200.0))
+                .expect("page");
+            dev.event(&Event::FillText {
+                text: Arc::new(Text { spans: vec![span] }),
+                transform: Matrix::IDENTITY,
+                paint: Paint::gray(0.0),
+            })
+            .expect("type1 text");
+        }
+        let file = open_file(writer.finish().expect("finishes"));
+
+        let mut type1_fonts = 0usize;
+        let mut type3_fonts = 0usize;
+        let mut has_fontfile_with_lengths = false;
+        let mut has_tounicode = false;
+        for id in file.object_ids() {
+            if let Some(d) = file.object(id).as_dict()
+                && file.get(d, "Type").as_name().is_some_and(|n| *n == "Font")
+            {
+                match file.get(d, "Subtype").as_name().map(Name::as_bytes) {
+                    Some(b"Type1") => {
+                        type1_fonts += 1;
+                        has_tounicode |= d.contains_key("ToUnicode");
+                        if let Some(desc) = file.get(d, "FontDescriptor").as_dict()
+                            && let Some(ff) = file.get(desc, "FontFile").as_stream()
+                        {
+                            has_fontfile_with_lengths = ff.dict.contains_key("Length1");
+                        }
+                    }
+                    Some(b"Type3") => type3_fonts += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            type1_fonts, 1,
+            "V-15: Type 1 font must embed as /Subtype /Type1"
+        );
+        assert_eq!(
+            type3_fonts, 0,
+            "V-15: Type 1 font must NOT degrade to Type 3"
+        );
+        assert!(
+            has_fontfile_with_lengths,
+            "V-15: /FontFile stream must carry /Length1"
+        );
+        assert!(
+            has_tounicode,
+            "V-15: embedded Type 1 font must carry /ToUnicode"
         );
     }
 }

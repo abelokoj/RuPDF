@@ -4,6 +4,27 @@ All notable changes to **RuPDF** are documented in this file. RuPDF is currently
 
 ---
 
+## `v0.1.0-beta.5` (2026-12-31)
+
+This release resolves all 20 findings (`V-01`–`V-20`) and all 9 documentation items (`F-01`–`F-09`) from the fifth independent audit on 31 December 2026. It also adds external-judge CI gates so RuPDF is never its own sole judge.
+
+### Fixes & Improvements
+
+- **~200&times; faster PDF writing and exact glyph widths (`V-03`, `V-04`).** Moved the `cid_index` cache lookup to the top of `ensure_cid_font` and added `Font::has_bytes()`, eliminating per-glyph font copying that slowed book-to-PDF conversion to 58 s. Recorded unkerned font advance widths in `/W` while keeping kerning deltas in `TJ`, fixing PDF/A and PDF/UA width failures.
+- **Bold and italic preservation plus installed Office font priority (`V-02`, `V-09`).** Passed weight and italic style into standard font resolution (`Arial`, `Times New Roman`, `Courier New`, `Helvetica`, `Symbol`) and added `2 Tr` synthetic bold and oblique shear support in `PdfWriter`. Distinct Office families (`Calibri`, `Cambria`, `Verdana`, `Georgia`, `Segoe UI`) now check installed OS fonts first when drawing or exporting PDF while keeping fast bundled look-alikes for text extraction.
+- **Authentic DjVu v3 ZP-coder verified against `DjVuLibre` (`V-01`).** Replaced the wrong JPEG arithmetic table in `djvu.rs` with the authentic 251-entry DjVu v3 ZP-coder table. Fixed BZZ rank polarity, learning-speed bits, and `IW44` sign splits, and gated decoding in CI against real `DjVuLibre` files. Bi-level `JB2` DjVu scans remain cleanly refused.
+- **`clean -S` CFF glyph preservation and hyphenated paragraph text (`V-17`, `V-20`).** Stopped emitting empty strings into subsetted CFF String INDEX tables so MuPDF, PDFium, and Poppler never drop Turkish or custom-SID letters. Scoped soft-hyphen `ActualText` strictly to inline hyphen spans instead of parent paragraphs so hyphenated paragraphs extract 100% of words.
+- **PDF/UA-1 & PDF/UA-2 writing, honest `tag --auto`, and tag preservation (`V-05`, `V-06`, `V-11`, `V-12`, `V-13`).** Wired `StructureAttributes` through `Event::BeginStructure` (table scopes, spans, headers, lists, artifacts, link `/Contents`, PDF 2.0 `/NS`, and `/SD` structure destinations) and added atomic output writes so refused conversions leave no broken file. Removed invented `"Figure"` alt text from `tag --auto` so decorative lines become `/Artifact` and missing descriptions are flagged for human review. Preserved structure trees across `merge`, `split`, `assemble`, `stamp`, `redact`, `sign`, `encrypt`, and `pdfa`, and expanded PDF/A and PDF/UA validator rules.
+- **Office, e-book, and converter repairs (`V-07`, `V-08`, `V-10`, `V-14`, `V-15`, `V-16`).** Trimmed trailing styled empty `Default` cells in ODS before layout (fixing `> 60 s` hangs) and added print-settings, auto-landscape scaling, and wide-column pagination for XLSX, XLS, and ODS PDF export. Added slide charts, footers, dates, and slide numbers for PPTX, PPT, and ODP, fixed HWPX root and relative section paths, and preserved Type 1 fonts on rewrite where possible. Fixed Ghostscript `eps2write` EPS handling, HTML round-trip recovery, EPUB `<dc:description>` tag stripping, explicit AVIF refusal, and word-width caching plus parallel chapter layout.
+- **Coated-paper CMYK black point, `--keep-hyphens`, and external-judge CI (`V-18`, `V-19`, `U-10`, `U-12`).** Applied ISO 18619 Black Point Compensation to dark CMYK inks so rich black matches Acrobat, MuPDF, and PDFium. Added `--keep-hyphens` to `draw` and `convert` plus in-document compound preservation, and tightened crossing-line rasterizer abort budgets. Added external CI gates covering `veraPDF 1.30.4` (37 PDF/UA elements), `DjVuLibre`, `mutool`/`pdftoppm` `clean -S`, and 500-patch CMYK.
+
+### Documentation
+
+- Closed `F-01`–`F-09` across all docs, `README.md`, and all 17 localized READMEs. Updated all benchmarks to the 31 December `v0.1.0-beta.4` audit and corrected CMYK accuracy (`4.0` CIE76 in `beta.4`). Documented authentic DjVu support vs. `JB2` limits, marked PDF/A and PDF/UA writing as beta/evolving, and clarified `tag --auto` human-review steps.
+- Fixed redaction exit codes (`1` on surviving leaked text, `3` on zero matches or uninspected attachments) and documented `--keep-hyphens` on `draw`, `convert`, and `grep`. Promoted the `viewer-preview.svg` desktop viewer showcase near the top of `README.md` and bumped all download links and dot `.deb`/`.rpm` names to `v0.1.0-beta.5`.
+
+---
+
 ## `v0.1.0-beta.4` (2026-12-30)
 
 This release resolves all 15 findings (`U-01`–`U-15`) and all 10 documentation items (`E-01`–`E-10`) from the fourth independent audit on 30 December 2026 while delivering major rendering, text, and multi-threading speedups.

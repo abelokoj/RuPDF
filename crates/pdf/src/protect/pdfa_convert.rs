@@ -8,7 +8,7 @@
 //! - [`fix_metadata_sync`] repairs `/Info` to `XMP` discrepancies and normalizes malformed `XMP` dates.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
 use rupdf_codec::crypto::sha256;
@@ -27,7 +27,7 @@ use rupdf_font::{
 use super::ProtectError;
 use super::metadata::read_metadata;
 use super::read;
-use crate::content::{Operation, OperationParser, TextItem};
+use crate::content::{Operation, OperationParser, TextItem, write_operations};
 use crate::syntax::write::{
     EncryptionChange, Garbage, WriteMode, WriteOptions, write as write_pdf_bytes,
 };
@@ -386,6 +386,16 @@ pub enum ConversionAction {
         /// Number of `ExtGState` dictionaries whose `/OPM` was reset to `0`.
         count: usize,
     },
+    /// Removed (`PDF/A-2/3/4`) or rebuilt (`PDF/A-1`) `/CharSet` strings on `Type1`/`CFF` font descriptors.
+    RepairedCharSet {
+        /// Number of font descriptors whose `/CharSet` was rebuilt or removed.
+        count: usize,
+    },
+    /// Replaced forbidden Unicode scalar values (`U+0000`, `U+FEFF`, `U+FFFE`) in `/ToUnicode` `CMap`s.
+    SanitizedToUnicodeCmaps {
+        /// Number of `/ToUnicode` `CMap` streams sanitized.
+        count: usize,
+    },
 }
 
 /// One unresolved issue that prevented full `PDF/A` conformance.
@@ -553,13 +563,14 @@ pub fn convert_to_pdfa(
     disable_image_interpolation(&mut edit, &mut actions_taken);
 
     // 4d. Strip forbidden /TR, non-Default /TR2, halftone transfer functions, and repair invalid
-    // ExtGState /BM, /RI, /SMask /TR, and /HT entries.
+    // ExtGState /BM, /RI, /SMask /TR, /HT, image /Intent, and content-stream `ri` intents.
     strip_transfer_functions(&mut edit, target, &mut actions_taken);
+    sanitize_content_rendering_intents(&mut edit);
 
     // 4e. Repair annotation /F flags and missing /AP appearance streams.
     repair_annotations_for_pdfa(&mut edit, target, &mut actions_taken);
 
-    // 4f. Remove forbidden `/AcroForm /NeedAppearances` and repair `/OCProperties` for PDF/A-2+.
+    // 4f. Remove forbidden `/AcroForm /NeedAppearances` and strip/repair `/OCProperties`.
     repair_acroform_and_ocproperties(&mut edit, target);
 
     // 5. Try to embed unembedded fonts when a FontLibrary is provided.
@@ -578,8 +589,12 @@ pub fn convert_to_pdfa(
     // (ISO 19005-1 6.3.6, ISO 19005-2/3 6.2.11.5, ISO 19005-4 6.2.10.5).
     repair_font_widths_for_pdfa(&mut edit, &mut actions_taken);
 
-    // 5c. Remove (PDF/A-2/3/4) or rebuild (PDF/A-1) incomplete /CIDSet streams on CIDFonts.
+    // 5c. Remove (PDF/A-2/3/4) or rebuild (PDF/A-1) /CIDSet and /CharSet entries (6.3.5 / 6.2.11.4.2).
     repair_cid_sets(&mut edit, target, &mut actions_taken);
+    repair_char_sets(&mut edit, target, &mut actions_taken);
+
+    // 5d. Replace forbidden U+0000, U+FEFF, and U+FFFE mappings in /ToUnicode CMaps (6.2.11.6).
+    repair_tounicode_cmaps(&mut edit, &mut actions_taken);
 
     // 6. Ensure /AFRelationship, MIME /Subtype, and catalog /AF for PDF/A-3 / PDF/A-4e / PDF/A-4f.
     if target.allows_arbitrary_attachments() {
@@ -1216,6 +1231,11 @@ fn scan_page_device_colors(
     visited: &mut HashSet<ObjRef>,
     usage: &mut DeviceColorUsage,
 ) {
+    if let Some(group) = file.get(page, "Group").as_dict()
+        && let Some(cs) = group.get("CS")
+    {
+        note_device_colorspace(file, cs, false, false, false, usage);
+    }
     let contents = file.get(page, "Contents");
     let streams: Vec<_> = match contents {
         Object::Stream(s) => vec![s],
@@ -1516,6 +1536,13 @@ fn inject_default_device_colorspace(
     let cs_array: Object = vec![Object::name("ICCBased"), Object::Reference(icc_ref)].into();
 
     let snap = edit.file().clone();
+    let target_device_name = match space {
+        IccSpace::Cmyk => b"DeviceCMYK".as_slice(),
+        IccSpace::Gray => b"DeviceGray".as_slice(),
+        IccSpace::Rgb => b"DeviceRGB".as_slice(),
+    };
+    let mut ap_stream_ids: HashSet<u32> = HashSet::new();
+
     for page_idx in 0..snap.page_count() {
         let Ok(page) = snap.page(page_idx) else {
             continue;
@@ -1523,6 +1550,34 @@ fn inject_default_device_colorspace(
         let Some(page_id) = page.id() else {
             continue;
         };
+        if let Object::Array(annots) = snap.get(page.dict(), "Annots") {
+            for annot_item in annots.iter() {
+                let resolved = snap.resolve(annot_item);
+                let Some(adict) = resolved.as_dict() else {
+                    continue;
+                };
+                if let Some(ap) = snap.get(adict, "AP").as_dict() {
+                    for key in ["N", "R", "D"] {
+                        let Some(entry) = ap.get(key) else {
+                            continue;
+                        };
+                        if let Some(r) = entry.as_reference()
+                            && matches!(snap.object(r), Object::Stream(_))
+                        {
+                            ap_stream_ids.insert(r.number);
+                        } else if let Some(states) = snap.resolve(entry).as_dict() {
+                            for (_, sv) in states.iter() {
+                                if let Some(r) = sv.as_reference()
+                                    && matches!(snap.object(r), Object::Stream(_))
+                                {
+                                    ap_stream_ids.insert(r.number);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut res = page
             .attribute("Resources")
             .and_then(|o| snap.resolve(o).as_dict().cloned())
@@ -1532,45 +1587,99 @@ fn inject_default_device_colorspace(
             .as_dict()
             .cloned()
             .unwrap_or_default();
-        if cs_dict.contains_key(default_key) {
-            continue;
+        let mut page_needs_res = false;
+        if !cs_dict.contains_key(default_key) {
+            cs_dict.set(default_key, cs_array.clone());
+            res.set("ColorSpace", cs_dict);
+            page_needs_res = true;
         }
-        cs_dict.set(default_key, cs_array.clone());
-        res.set("ColorSpace", cs_dict);
-        let _ = edit.update_dict(page_id, |dict| {
-            dict.set("Resources", res);
-        });
+        let mut updated_group: Option<Dict> = None;
+        if let Some(group_dict) = snap.get(page.dict(), "Group").as_dict()
+            && snap
+                .get(group_dict, "CS")
+                .as_name()
+                .is_some_and(|n| n.as_bytes() == target_device_name)
+        {
+            let mut new_group = group_dict.clone();
+            new_group.set("CS", cs_array.clone());
+            updated_group = Some(new_group);
+        }
+        if page_needs_res || updated_group.is_some() {
+            let _ = edit.update_dict(page_id, |dict| {
+                if page_needs_res {
+                    dict.set("Resources", res);
+                }
+                if let Some(g) = updated_group {
+                    dict.set("Group", g);
+                }
+            });
+        }
     }
 
-    // Also update any Form XObject or Tiling Pattern stream that carries its own /Resources dict.
+    // Also update Form XObjects, Tiling Patterns, and annotation /AP streams (including those
+    // missing /Resources that directly paint in this device color space) plus mismatched /Group /CS.
     for id in snap.object_ids().into_iter().take(MAX_WALK) {
         let Object::Stream(stream) = snap.object(id) else {
             continue;
         };
-        let is_form_or_pattern = snap
+        let is_form_pattern_or_ap = snap
             .get(&stream.dict, "Subtype")
             .as_name()
             .is_some_and(|n| *n == "Form")
-            || snap.get(&stream.dict, "PatternType").as_int() == Some(1);
-        if !is_form_or_pattern || !stream.dict.contains_key("Resources") {
+            || snap.get(&stream.dict, "PatternType").as_int() == Some(1)
+            || ap_stream_ids.contains(&id.number);
+        if !is_form_pattern_or_ap {
             continue;
         }
-        let Some(mut res) = snap.get(&stream.dict, "Resources").as_dict().cloned() else {
-            continue;
-        };
-        let mut cs_dict = snap
-            .get(&res, "ColorSpace")
-            .as_dict()
-            .cloned()
-            .unwrap_or_default();
-        if cs_dict.contains_key(default_key) {
-            continue;
-        }
-        cs_dict.set(default_key, cs_array.clone());
-        res.set("ColorSpace", cs_dict);
         let mut updated = Stream::clone(&stream);
-        updated.dict.set("Resources", res);
-        edit.set(id, updated);
+        let mut changed = false;
+
+        if let Some(group_dict) = snap.get(&stream.dict, "Group").as_dict()
+            && snap
+                .get(group_dict, "CS")
+                .as_name()
+                .is_some_and(|n| n.as_bytes() == target_device_name)
+        {
+            let mut new_group = group_dict.clone();
+            new_group.set("CS", cs_array.clone());
+            updated.dict.set("Group", new_group);
+            changed = true;
+        }
+
+        let has_res = stream.dict.contains_key("Resources");
+        let stream_uses_space = if has_res {
+            true
+        } else {
+            let mut usage = DeviceColorUsage::default();
+            let data = snap.stream_bytes(&stream).data;
+            scan_content_device_colors(&snap, &data, None, &mut usage);
+            match space {
+                IccSpace::Cmyk => usage.cmyk,
+                IccSpace::Rgb => usage.rgb,
+                IccSpace::Gray => usage.gray,
+            }
+        };
+        if stream_uses_space {
+            let mut res = snap
+                .get(&stream.dict, "Resources")
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
+            let mut cs_dict = snap
+                .get(&res, "ColorSpace")
+                .as_dict()
+                .cloned()
+                .unwrap_or_default();
+            if !cs_dict.contains_key(default_key) {
+                cs_dict.set(default_key, cs_array.clone());
+                res.set("ColorSpace", cs_dict);
+                updated.dict.set("Resources", res);
+                changed = true;
+            }
+        }
+        if changed {
+            edit.set(id, updated);
+        }
     }
 }
 
@@ -1916,18 +2025,23 @@ fn strip_forbidden_in_dict(
     }
 
     // ISO 19005-2/3/4, 6.4.1: Widget annotations and Form fields must not include /A actions.
-    let is_widget_or_field = updated.contains_key("FT")
-        || snap
-            .get(&updated, "Subtype")
-            .as_name()
-            .is_some_and(|n| *n == "Widget");
+    // Never touch `/A` on a `StructElem` dictionary (where `/A` holds accessibility attributes
+    // such as `/Scope`, `/RowSpan`, `/ColSpan`, or `/ListNumbering`).
+    let is_struct_elem = updated.is_type("StructElem");
+    let is_widget_or_field = !is_struct_elem
+        && (updated.contains_key("FT")
+            || snap
+                .get(&updated, "Subtype")
+                .as_name()
+                .is_some_and(|n| *n == "Widget"));
     if target.part() >= 2 && is_widget_or_field && updated.remove("A").is_some() {
         modified = true;
         actions_taken.push(ConversionAction::StrippedForbiddenAction {
             action_type: "Widget/A".to_owned(),
             object: context_id,
         });
-    } else if let Some(a_obj) = updated.get("A").cloned()
+    } else if !is_struct_elem
+        && let Some(a_obj) = updated.get("A").cloned()
         && let Some(action_type) = forbidden_action_type_name(snap, &a_obj, target)
     {
         updated.remove("A");
@@ -3577,6 +3691,35 @@ fn sync_info_and_xmp_for_pdfa(
     xmp.pdfa_conformance = target.conformance_letter().map(str::to_owned);
     xmp.pdfa_rev = target.revision().map(str::to_owned);
 
+    // V-11: Preserve compatible PDF/UA identification (plus its pdfaExtension schema emitted by
+    // `XmpPacket::to_bytes`) when the input has a non-empty structure tree and compatible PDF version.
+    let has_struct_tree = snap
+        .get(&snap.root(), "StructTreeRoot")
+        .as_dict()
+        .is_some_and(|sr| sr.contains_key("K"));
+    if has_struct_tree
+        && let Some(prev) = &old_xmp
+        && let Some(ua_part) = prev.pdfua_part
+    {
+        let compatible = (ua_part == 1 && matches!(target.part(), 2 | 3))
+            || (ua_part == 2 && target.part() == 4);
+        if compatible {
+            xmp.pdfua_part = Some(ua_part);
+            xmp.pdfua_rev = if ua_part == 2 {
+                Some(
+                    prev.pdfua_rev
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("2024")
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+        }
+    }
+
     // Update or clean /Info depending on PDF/A part.
     if target.part() == 4 {
         let has_piece_info = has_any_piece_info(&snap);
@@ -3810,7 +3953,8 @@ fn strip_invalid_subobject_metadata(edit: &mut Edit, target: ExtendedPdfAProfile
     }
 }
 
-/// Removes forbidden `/AcroForm /NeedAppearances` and repairs `/OCProperties` entries for PDF/A-2+.
+/// Removes forbidden `/AcroForm /NeedAppearances`, strips forbidden `/OCProperties` in PDF/A-1,
+/// and repairs `/OCProperties` (`/D`, `/Configs`, `/BaseState`, `/AS`, `/Name`, `/Order`) in PDF/A-2+.
 fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile) {
     let snap = edit.file().clone();
     if let Some(af_obj) = snap.root().get("AcroForm").cloned() {
@@ -3826,6 +3970,12 @@ fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile
     }
 
     if target.part() < 2 {
+        // ISO 19005-1, 6.1.11: PDF/A-1 forbids optional content (/OCProperties) in the Catalog.
+        if edit.file().root().contains_key("OCProperties") {
+            edit.update_root(|r| {
+                r.remove("OCProperties");
+            });
+        }
         return;
     }
     let snap = edit.file().clone();
@@ -3838,26 +3988,49 @@ fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile
     };
     let mut oc_changed = false;
 
-    // Ensure every OCG has a non-empty `/Name`.
+    // Ensure every OCG in /OCGs has a non-empty `/Name`.
     let mut all_ocg_refs: Vec<ObjRef> = Vec::new();
-    if let Object::Array(ocgs) = snap.get(&oc, "OCGs") {
-        for (idx, item) in ocgs.iter().enumerate() {
-            if let Some(r) = item.as_reference() {
-                all_ocg_refs.push(r);
-                if let Some(ocg_dict) = snap.object(r).as_dict().cloned() {
+    if let Some(ocgs_entry) = oc.get("OCGs").cloned() {
+        let ocgs_ref = ocgs_entry.as_reference();
+        if let Object::Array(ocgs) = snap.resolve(&ocgs_entry) {
+            let mut updated_ocgs = Vec::clone(&ocgs);
+            let mut ocgs_changed = false;
+            for (idx, item) in updated_ocgs.iter_mut().enumerate() {
+                if let Some(r) = item.as_reference() {
+                    all_ocg_refs.push(r);
+                    if let Some(ocg_dict) = snap.object(r).as_dict().cloned() {
+                        let has_name = read::text(&snap, &ocg_dict, "Name")
+                            .is_some_and(|s| !s.trim().is_empty());
+                        if !has_name {
+                            let mut updated = ocg_dict;
+                            updated
+                                .set("Name", PdfString::from_text(&format!("Layer {}", idx + 1)));
+                            edit.set(r, updated);
+                        }
+                    }
+                } else if let Object::Dict(ocg_dict) = item {
                     let has_name =
-                        read::text(&snap, &ocg_dict, "Name").is_some_and(|s| !s.trim().is_empty());
+                        read::text(&snap, ocg_dict, "Name").is_some_and(|s| !s.trim().is_empty());
                     if !has_name {
-                        let mut updated = ocg_dict;
+                        let mut updated = Dict::clone(ocg_dict);
                         updated.set("Name", PdfString::from_text(&format!("Layer {}", idx + 1)));
-                        edit.set(r, updated);
+                        *item = Object::from(updated);
+                        ocgs_changed = true;
+                    }
+                }
+            }
+            if ocgs_changed {
+                match ocgs_ref {
+                    Some(id) => edit.set(id, updated_ocgs),
+                    None => {
+                        oc.set("OCGs", updated_ocgs);
+                        oc_changed = true;
                     }
                 }
             }
         }
     }
 
-    let has_configs = matches!(snap.get(&oc, "Configs"), Object::Array(arr) if !arr.is_empty());
     let mut seen_names: HashSet<String> = HashSet::new();
 
     if let Some(d_obj) = oc.get("D").cloned() {
@@ -3878,7 +4051,7 @@ fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile
             let d_name = read::text(&snap, &d_dict, "Name").filter(|s| !s.trim().is_empty());
             if let Some(name) = d_name {
                 seen_names.insert(name);
-            } else if has_configs {
+            } else {
                 d_dict.set("Name", PdfString::from_text("Default"));
                 seen_names.insert("Default".to_owned());
                 d_changed = true;
@@ -3909,48 +4082,96 @@ fn repair_acroform_and_ocproperties(edit: &mut Edit, target: ExtendedPdfAProfile
                 }
             }
         }
+    } else {
+        let mut d_dict = Dict::new();
+        d_dict.set("Name", PdfString::from_text("Default"));
+        d_dict.set("BaseState", Object::name("ON"));
+        if !all_ocg_refs.is_empty() {
+            d_dict.set(
+                "Order",
+                all_ocg_refs
+                    .iter()
+                    .copied()
+                    .map(Object::Reference)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        seen_names.insert("Default".to_owned());
+        oc.set("D", d_dict);
+        oc_changed = true;
     }
 
-    if let Some(configs_obj) = oc.get("Configs").cloned()
-        && let Object::Array(configs) = snap.resolve(&configs_obj)
-    {
-        let mut updated_configs = Vec::clone(&configs);
-        let mut configs_changed = false;
-        for (idx, cfg_item) in updated_configs.iter_mut().enumerate() {
-            let cfg_ref = cfg_item.as_reference();
-            let Some(mut cfg_dict) = snap.resolve(cfg_item).as_dict().cloned() else {
-                continue;
-            };
-            let mut changed = cfg_dict.remove("AS").is_some();
-            let cur_name = read::text(&snap, &cfg_dict, "Name").filter(|s| !s.trim().is_empty());
-            match cur_name {
-                Some(n) if !seen_names.contains(&n) => {
-                    seen_names.insert(n);
-                }
-                _ => {
-                    let mut n = format!("Configuration {}", idx + 1);
-                    let mut suffix = 2usize;
-                    while !seen_names.insert(n.clone()) {
-                        n = format!("Configuration {}-{suffix}", idx + 1);
-                        suffix += 1;
-                    }
-                    cfg_dict.set("Name", PdfString::from_text(&n));
+    if let Some(configs_obj) = oc.get("Configs").cloned() {
+        let configs_ref = configs_obj.as_reference();
+        if let Object::Array(configs) = snap.resolve(&configs_obj) {
+            let mut updated_configs = Vec::clone(&configs);
+            let mut configs_changed = false;
+            for (idx, cfg_item) in updated_configs.iter_mut().enumerate() {
+                let cfg_ref = cfg_item.as_reference();
+                let Some(mut cfg_dict) = snap.resolve(cfg_item).as_dict().cloned() else {
+                    continue;
+                };
+                let mut changed = cfg_dict.remove("AS").is_some();
+                if snap
+                    .get(&cfg_dict, "BaseState")
+                    .as_name()
+                    .is_some_and(|n| *n == "Unchanged")
+                {
+                    cfg_dict.set("BaseState", Object::name("ON"));
                     changed = true;
                 }
-            }
-            if changed {
-                match cfg_ref {
-                    Some(id) => edit.set(id, cfg_dict),
-                    None => {
-                        *cfg_item = Object::from(cfg_dict);
-                        configs_changed = true;
+                if let Object::Array(cfg_order) = snap.get(&cfg_dict, "Order") {
+                    let mut ordered_nums: HashSet<u32> = HashSet::new();
+                    collect_oc_order_nums(&snap, &cfg_order, &mut ordered_nums, 0);
+                    let mut updated_order = Vec::clone(&cfg_order);
+                    let mut order_changed = false;
+                    for ocg_ref in &all_ocg_refs {
+                        if !ordered_nums.contains(&ocg_ref.number) {
+                            updated_order.push(Object::Reference(*ocg_ref));
+                            order_changed = true;
+                        }
+                    }
+                    if order_changed {
+                        cfg_dict.set("Order", updated_order);
+                        changed = true;
+                    }
+                }
+                let cur_name =
+                    read::text(&snap, &cfg_dict, "Name").filter(|s| !s.trim().is_empty());
+                match cur_name {
+                    Some(n) if !seen_names.contains(&n) => {
+                        seen_names.insert(n);
+                    }
+                    _ => {
+                        let mut n = format!("Configuration {}", idx + 1);
+                        let mut suffix = 2usize;
+                        while !seen_names.insert(n.clone()) {
+                            n = format!("Configuration {}-{suffix}", idx + 1);
+                            suffix += 1;
+                        }
+                        cfg_dict.set("Name", PdfString::from_text(&n));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    match cfg_ref {
+                        Some(id) => edit.set(id, cfg_dict),
+                        None => {
+                            *cfg_item = Object::from(cfg_dict);
+                            configs_changed = true;
+                        }
                     }
                 }
             }
-        }
-        if configs_changed {
-            oc.set("Configs", updated_configs);
-            oc_changed = true;
+            if configs_changed {
+                match configs_ref {
+                    Some(id) => edit.set(id, updated_configs),
+                    None => {
+                        oc.set("Configs", updated_configs);
+                        oc_changed = true;
+                    }
+                }
+            }
         }
     }
 
@@ -4111,7 +4332,8 @@ fn disable_image_interpolation(edit: &mut Edit, actions_taken: &mut Vec<Conversi
 
 /// Strips forbidden `/TR`, non-Default `/TR2`, non-Default halftone `/TransferFunction` entries,
 /// resets `/OPM 1` to `0` for `ICCBased` `CMYK` compatibility (ISO 19005-2/4 6.2.4.2), and
-/// repairs invalid `ExtGState` `/BM`, `/RI`, `/SMask /TR`, and halftone keys.
+/// repairs invalid `ExtGState` `/BM`, `/RI`, `/SMask /TR`, `/HT`, and Image `/Intent` entries
+/// (including inline `ExtGState` dictionaries stored inside indirect `/Resources /ExtGState` maps).
 fn strip_transfer_functions(
     edit: &mut Edit,
     target: ExtendedPdfAProfile,
@@ -4121,12 +4343,51 @@ fn strip_transfer_functions(
     let mut count = 0usize;
     let mut opm_count = 0usize;
 
+    // Collect indirect `/ExtGState` resource map dictionaries so inline `ExtGState` entries stored
+    // inside them (e.g. `42 0 obj << /GS1 << /OPM 1 /BM /Bad /RI /Bad >> >>`) are also scrubbed.
+    let mut indirect_extgs_maps: HashSet<u32> = HashSet::new();
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let obj = snap.object(id);
+        let dict_ref = match &obj {
+            Object::Dict(d) => Some(d.as_ref()),
+            Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        };
+        if let Some(d) = dict_ref {
+            if let Some(ext_ref) = d.get("ExtGState").and_then(Object::as_reference) {
+                indirect_extgs_maps.insert(ext_ref.number);
+            }
+            if let Some(Object::Dict(res)) = d.get("Resources")
+                && let Some(ext_ref) = res.get("ExtGState").and_then(Object::as_reference)
+            {
+                indirect_extgs_maps.insert(ext_ref.number);
+            }
+        }
+    }
+
     for id in snap.object_ids().into_iter().take(MAX_WALK) {
         match snap.object(id) {
             Object::Dict(dict) => {
                 let mut updated = Dict::clone(&dict);
-                let (removed, sanitized_opm, repaired_gs) =
+                let (mut removed, mut sanitized_opm, mut repaired_gs) =
                     scrub_transfer_in_container(&snap, &mut updated, target);
+                if indirect_extgs_maps.contains(&id.number) {
+                    let keys: Vec<Name> = updated.iter().map(|(k, _)| k.clone()).collect();
+                    for key in keys {
+                        if let Some(Object::Dict(inline_gs)) =
+                            updated.get_bytes(key.as_bytes()).cloned()
+                        {
+                            let mut cleaned = Dict::clone(&inline_gs);
+                            let (r, o, g) = scrub_transfer_in_gs(&snap, &mut cleaned, target);
+                            if r > 0 || o > 0 || g {
+                                updated.insert(key, Object::from(cleaned));
+                                removed += r;
+                                sanitized_opm += o;
+                                repaired_gs |= g;
+                            }
+                        }
+                    }
+                }
                 if removed > 0 || sanitized_opm > 0 || repaired_gs {
                     edit.set(id, updated);
                     count += removed;
@@ -4157,6 +4418,114 @@ fn strip_transfer_functions(
     }
 }
 
+fn is_valid_rendering_intent(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        b"RelativeColorimetric" | b"AbsoluteColorimetric" | b"Perceptual" | b"Saturation"
+    )
+}
+
+/// Replaces invalid `/<name> ri` rendering intent operators in page, Form `XObject`, Tiling Pattern,
+/// and annotation `/AP` content streams with `/RelativeColorimetric ri` (ISO 19005-1 6.2.9 / 2 6.2.4).
+fn sanitize_content_rendering_intents(edit: &mut Edit) {
+    let snap = edit.file().clone();
+    let mut stream_ids: HashSet<ObjRef> = HashSet::new();
+
+    for page_idx in 0..snap.page_count() {
+        let Ok(page) = snap.page(page_idx) else {
+            continue;
+        };
+        if let Some(contents) = page.dict().get("Contents") {
+            match contents {
+                Object::Reference(r) => {
+                    stream_ids.insert(*r);
+                }
+                Object::Array(arr) => {
+                    for item in arr.iter() {
+                        if let Some(r) = item.as_reference() {
+                            stream_ids.insert(r);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Object::Array(annots) = snap.get(page.dict(), "Annots") {
+            for annot_item in annots.iter() {
+                let resolved = snap.resolve(annot_item);
+                let Some(adict) = resolved.as_dict() else {
+                    continue;
+                };
+                if let Some(ap) = snap.get(adict, "AP").as_dict() {
+                    for key in ["N", "R", "D"] {
+                        let Some(entry) = ap.get(key) else {
+                            continue;
+                        };
+                        if let Some(r) = entry.as_reference()
+                            && matches!(snap.object(r), Object::Stream(_))
+                        {
+                            stream_ids.insert(r);
+                        } else if let Some(states) = snap.resolve(entry).as_dict() {
+                            for (_, sv) in states.iter() {
+                                if let Some(r) = sv.as_reference()
+                                    && matches!(snap.object(r), Object::Stream(_))
+                                {
+                                    stream_ids.insert(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        if let Object::Stream(stream) = snap.object(id) {
+            let is_form_or_pattern = snap
+                .get(&stream.dict, "Subtype")
+                .as_name()
+                .is_some_and(|n| *n == "Form")
+                || snap.get(&stream.dict, "PatternType").as_int() == Some(1);
+            if is_form_or_pattern {
+                stream_ids.insert(id);
+            }
+        }
+    }
+
+    for id in stream_ids {
+        let Object::Stream(stream) = snap.object(id) else {
+            continue;
+        };
+        let bytes = snap.stream_bytes(&stream).data;
+        if bytes.is_empty() {
+            continue;
+        }
+        let mut ops: Vec<Operation> = OperationParser::new(&bytes, 64).collect();
+        let mut changed = false;
+        for op in &mut ops {
+            if let Operation::RenderingIntent(name) = op
+                && !is_valid_rendering_intent(name.as_bytes())
+            {
+                *name = Name::new("RelativeColorimetric");
+                changed = true;
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let rewritten = write_operations(&ops);
+        let mut updated_dict = stream.dict.clone();
+        updated_dict.remove("DecodeParms");
+        updated_dict.remove("Length");
+        updated_dict.set("Filter", Object::name("FlateDecode"));
+        edit.set(
+            id,
+            Stream::new(updated_dict, encode_flate(&rewritten, FLATE_LEVEL)),
+        );
+    }
+}
+
 fn scrub_transfer_in_container(
     snap: &File,
     dict: &mut Dict,
@@ -4175,6 +4544,23 @@ fn scrub_transfer_in_container(
         .get(dict, "Subtype")
         .as_name()
         .is_some_and(|n| *n == "Image");
+    let is_non_gs_type = is_image_dict
+        || dict.is_type("StructElem")
+        || dict.is_type("Page")
+        || dict.is_type("Pages")
+        || dict.is_type("Catalog")
+        || dict.is_type("Font");
+    if is_image_dict && let Some(intent) = dict.get("Intent") {
+        let resolved = snap.resolve(intent);
+        let intent_ok = resolved.is_null()
+            || resolved
+                .as_name()
+                .is_some_and(|n| is_valid_rendering_intent(n.as_bytes()));
+        if !intent_ok {
+            dict.set("Intent", Object::name("RelativeColorimetric"));
+            repaired = true;
+        }
+    }
     if is_soft_mask_dict {
         if let Some(tr) = dict.get("TR") {
             let resolved = snap.resolve(tr);
@@ -4183,7 +4569,7 @@ fn scrub_transfer_in_container(
                 repaired = true;
             }
         }
-    } else if !is_image_dict
+    } else if !is_non_gs_type
         && (dict.is_type("ExtGState")
             || dict.contains_key("TR")
             || dict.contains_key("TR2")
@@ -4282,10 +4668,9 @@ fn scrub_transfer_in_gs(
             removed += 1;
         }
     }
-    if target.part() >= 2
-        && gs
-            .get("OPM")
-            .is_some_and(|v| snap.resolve(v).as_int() == Some(1))
+    if gs
+        .get("OPM")
+        .is_some_and(|v| snap.resolve(v).as_int() == Some(1))
     {
         gs.set("OPM", 0);
         opm_fixed += 1;
@@ -4294,22 +4679,32 @@ fn scrub_transfer_in_gs(
         let resolved = snap.resolve(bm_raw);
         let bm_ok = match &resolved {
             Object::Null => true,
-            Object::Name(n) => VALID_BLEND_MODES.contains(&n.as_bytes()),
+            Object::Name(n) => {
+                if target.part() == 1 {
+                    matches!(n.as_bytes(), b"Normal" | b"Compatible")
+                } else {
+                    VALID_BLEND_MODES.contains(&n.as_bytes())
+                }
+            }
             _ => false,
         };
-        if !bm_ok && target.part() >= 2 {
+        if !bm_ok {
             // Normalize invalid or array `/BM` values to the first valid blend mode or `/Normal`.
-            let fallback = match &resolved {
-                Object::Array(items) => items
-                    .iter()
-                    .find_map(|it| {
-                        snap.resolve(it)
-                            .as_name()
-                            .filter(|n| VALID_BLEND_MODES.contains(&n.as_bytes()))
-                            .cloned()
-                    })
-                    .unwrap_or_else(|| Name::new("Normal")),
-                _ => Name::new("Normal"),
+            let fallback = if target.part() == 1 {
+                Name::new("Normal")
+            } else {
+                match &resolved {
+                    Object::Array(items) => items
+                        .iter()
+                        .find_map(|it| {
+                            snap.resolve(it)
+                                .as_name()
+                                .filter(|n| VALID_BLEND_MODES.contains(&n.as_bytes()))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| Name::new("Normal")),
+                    _ => Name::new("Normal"),
+                }
             };
             gs.set("BM", Object::Name(fallback));
             repaired = true;
@@ -4318,15 +4713,9 @@ fn scrub_transfer_in_gs(
     if let Some(ri) = gs.get("RI") {
         let resolved = snap.resolve(ri);
         let ri_ok = resolved.is_null()
-            || resolved.as_name().is_some_and(|n| {
-                matches!(
-                    n.as_bytes(),
-                    b"RelativeColorimetric"
-                        | b"AbsoluteColorimetric"
-                        | b"Perceptual"
-                        | b"Saturation"
-                )
-            });
+            || resolved
+                .as_name()
+                .is_some_and(|n| is_valid_rendering_intent(n.as_bytes()));
         if !ri_ok {
             gs.set("RI", Object::name("RelativeColorimetric"));
             repaired = true;
@@ -4646,9 +5035,14 @@ fn annot_rect_size(file: &File, annot: &Dict) -> (f32, f32) {
     ((vals[2] - vals[0]).abs(), (vals[3] - vals[1]).abs())
 }
 
-/// Repairs incomplete `/CIDSet` streams on `CIDFont` descriptors: removes the optional `/CIDSet`
-/// entry for PDF/A-2/3/4 (recommended by ISO 19005-2 6.2.11.4.2), or rebuilds a complete
-/// `/CIDSet` bitset from the embedded font program for PDF/A-1.
+fn is_subset_font_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(u8::is_ascii_uppercase)
+}
+
+/// Repairs `/CIDSet` streams on `CIDFont` descriptors: removes optional `/CIDSet` for PDF/A-2/3/4
+/// (ISO 19005-2 6.2.11.4.2), or builds/rebuilds a complete `/CIDSet` bitset from the embedded font
+/// program for PDF/A-1 subsets and descriptors carrying `/CIDSet` (ISO 19005-1 6.3.5).
 fn repair_cid_sets(
     edit: &mut Edit,
     target: ExtendedPdfAProfile,
@@ -4665,13 +5059,13 @@ fn repair_cid_sets(
         if !font_dict.is_type("Font") {
             continue;
         }
-        let is_cid = snap
-            .get(&font_dict, "Subtype")
+        let subtype_obj = snap.get(&font_dict, "Subtype");
+        let Some(subtype) = subtype_obj
             .as_name()
-            .is_some_and(|n| matches!(n.as_bytes(), b"CIDFontType0" | b"CIDFontType2"));
-        if !is_cid {
+            .filter(|n| matches!(n.as_bytes(), b"CIDFontType0" | b"CIDFontType2"))
+        else {
             continue;
-        }
+        };
         let Some(fd_entry) = font_dict.get("FontDescriptor").cloned() else {
             continue;
         };
@@ -4684,14 +5078,28 @@ fn repair_cid_sets(
         let Object::Dict(fd_orig) = snap.resolve(&fd_entry) else {
             continue;
         };
-        if !fd_orig.contains_key("CIDSet") {
+        let base_font = snap
+            .get(&font_dict, "BaseFont")
+            .as_name()
+            .map(|n| n.to_text().into_owned())
+            .unwrap_or_default();
+        let is_subset = is_subset_font_name(&base_font);
+        let has_cidset = fd_orig.contains_key("CIDSet");
+
+        if target.part() >= 2 {
+            if !has_cidset {
+                continue;
+            }
+        } else if !has_cidset && !is_subset {
             continue;
         }
 
         let mut fd = Dict::clone(&fd_orig);
         if target.part() >= 2 {
             fd.remove("CIDSet");
-        } else if let Some(cidset_bytes) = build_complete_cidset_bytes(&snap, &font_dict, &fd) {
+        } else if let Some(cidset_bytes) =
+            build_complete_cidset_bytes(&snap, &font_dict, subtype.as_bytes(), &fd)
+        {
             let mut cs_dict = Dict::new();
             cs_dict.set("Filter", Object::name("FlateDecode"));
             let cs_ref = edit.add(Stream::new(
@@ -4699,8 +5107,10 @@ fn repair_cid_sets(
                 encode_flate(&cidset_bytes, FLATE_LEVEL),
             ));
             fd.set("CIDSet", cs_ref);
-        } else {
+        } else if has_cidset {
             fd.remove("CIDSet");
+        } else {
+            continue;
         }
 
         match fd_ref {
@@ -4719,7 +5129,12 @@ fn repair_cid_sets(
     }
 }
 
-fn build_complete_cidset_bytes(file: &File, font_dict: &Dict, fd: &Dict) -> Option<Vec<u8>> {
+fn build_complete_cidset_bytes(
+    file: &File,
+    font_dict: &Dict,
+    subtype: &[u8],
+    fd: &Dict,
+) -> Option<Vec<u8>> {
     let font_stream = match file.get(fd, "FontFile2") {
         Object::Stream(s) => Some(s),
         _ => match file.get(fd, "FontFile3") {
@@ -4745,6 +5160,13 @@ fn build_complete_cidset_bytes(file: &File, font_dict: &Dict, fd: &Dict) -> Opti
                 }
             }
         }
+        _ if subtype == b"CIDFontType0" => {
+            for cid in 1..=u16::MAX {
+                if font.glyph_for_cid(cid).is_some() {
+                    present_cids.push(usize::from(cid));
+                }
+            }
+        }
         _ => {
             present_cids.extend(1..glyph_count.min(65_536));
         }
@@ -4755,6 +5177,565 @@ fn build_complete_cidset_bytes(file: &File, font_dict: &Dict, fd: &Dict) -> Opti
         bits[cid / 8] |= 0x80_u8 >> (cid % 8);
     }
     Some(bits)
+}
+
+/// Repairs `/CharSet` entries on `Type1`/`MMType1` font descriptors: removes optional `/CharSet`
+/// for PDF/A-2/3/4 (ISO 19005-2 6.2.11.4.2), or builds a complete `/CharSet` listing every glyph
+/// in the embedded Type 1 / CFF program for PDF/A-1 subsets (ISO 19005-1 6.3.5).
+fn repair_char_sets(
+    edit: &mut Edit,
+    target: ExtendedPdfAProfile,
+    actions_taken: &mut Vec<ConversionAction>,
+) {
+    let snap = edit.file().clone();
+    let mut repaired = 0usize;
+    let mut seen_fds: HashSet<u32> = HashSet::new();
+
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let Object::Dict(font_dict) = snap.object(id) else {
+            continue;
+        };
+        if !font_dict.is_type("Font") {
+            continue;
+        }
+        let is_t1 = snap
+            .get(&font_dict, "Subtype")
+            .as_name()
+            .is_some_and(|n| matches!(n.as_bytes(), b"Type1" | b"MMType1"));
+        if !is_t1 {
+            continue;
+        }
+        let Some(fd_entry) = font_dict.get("FontDescriptor").cloned() else {
+            continue;
+        };
+        let fd_ref = fd_entry.as_reference();
+        if let Some(fid) = fd_ref
+            && !seen_fds.insert(fid.number)
+        {
+            continue;
+        }
+        let Object::Dict(fd_orig) = snap.resolve(&fd_entry) else {
+            continue;
+        };
+        let base_font = snap
+            .get(&font_dict, "BaseFont")
+            .as_name()
+            .map(|n| n.to_text().into_owned())
+            .unwrap_or_default();
+        let is_subset = is_subset_font_name(&base_font);
+        let has_charset = fd_orig.contains_key("CharSet");
+
+        let mut fd = Dict::clone(&fd_orig);
+        if target.part() >= 2 {
+            if !has_charset {
+                continue;
+            }
+            fd.remove("CharSet");
+        } else if is_subset {
+            let Some(charset) = build_complete_charset_string(&snap, &fd) else {
+                continue;
+            };
+            fd.set("CharSet", PdfString::new(charset.as_bytes()));
+        } else if has_charset {
+            fd.remove("CharSet");
+        } else {
+            continue;
+        }
+
+        match fd_ref {
+            Some(fid) => edit.set(fid, fd),
+            None => {
+                let mut updated_font = Dict::clone(&font_dict);
+                updated_font.set("FontDescriptor", fd);
+                edit.set(id, updated_font);
+            }
+        }
+        repaired += 1;
+    }
+
+    if repaired > 0 {
+        actions_taken.push(ConversionAction::RepairedCharSet { count: repaired });
+    }
+}
+
+fn build_complete_charset_string(file: &File, fd: &Dict) -> Option<String> {
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    if let Object::Stream(t1_stream) = file.get(fd, "FontFile") {
+        let bytes = file.stream_bytes(&t1_stream).data;
+        let t1 = Type1Font::parse(&bytes).ok()?;
+        for gid in 0..t1.glyph_count().min(8_192) {
+            if let Some(name) = t1.glyph_name(gid)
+                && name != ".notdef"
+            {
+                names.insert(name.to_owned());
+            }
+        }
+    } else if let Object::Stream(cff_stream) = file.get(fd, "FontFile3") {
+        let bytes = file.stream_bytes(&cff_stream).data;
+        let font = Font::from_bytes(Arc::from(bytes), 0).ok()?;
+        for gid in 0..font.glyph_count().min(8_192) {
+            if let Some(name) = font.glyph_name(GlyphId(gid))
+                && name != ".notdef"
+            {
+                names.insert(name);
+            }
+        }
+    } else {
+        return None;
+    }
+    let mut out = String::new();
+    for name in names {
+        out.push('/');
+        out.push_str(&name);
+    }
+    Some(out)
+}
+
+/// Sanitizes `/ToUnicode` `CMap` streams by replacing forbidden `U+0000`, `U+FEFF`, and `U+FFFE`
+/// destinations in `bfchar` and `bfrange` sections with `U+FFFD` (ISO 19005-2, 6.2.11.6 / 6.2.11.7.2).
+fn repair_tounicode_cmaps(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+    let snap = edit.file().clone();
+    let mut cmap_ids: HashSet<ObjRef> = HashSet::new();
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let obj = snap.object(id);
+        let dict_ref = match &obj {
+            Object::Dict(d) => Some(d.as_ref()),
+            Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        };
+        if let Some(d) = dict_ref
+            && let Some(tu_ref) = d.get("ToUnicode").and_then(Object::as_reference)
+        {
+            cmap_ids.insert(tu_ref);
+        }
+    }
+
+    let mut sanitized = 0usize;
+    for id in cmap_ids {
+        let Object::Stream(stream) = snap.object(id) else {
+            continue;
+        };
+        let bytes = snap.stream_bytes(&stream).data;
+        let Some(rebuilt) = sanitize_tounicode_cmap_bytes(&bytes) else {
+            continue;
+        };
+        let mut updated_dict = stream.dict.clone();
+        updated_dict.remove("DecodeParms");
+        updated_dict.remove("Length");
+        updated_dict.set("Filter", Object::name("FlateDecode"));
+        edit.set(
+            id,
+            Stream::new(updated_dict, encode_flate(&rebuilt, FLATE_LEVEL)),
+        );
+        sanitized += 1;
+    }
+
+    if sanitized > 0 {
+        actions_taken.push(ConversionAction::SanitizedToUnicodeCmaps { count: sanitized });
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CmapTok {
+    Hex(Vec<u8>),
+    LBracket,
+    RBracket,
+    Word(String),
+}
+
+fn tokenize_cmap_with_spans(src: &str) -> Vec<(usize, usize, CmapTok)> {
+    let bytes = src.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'%' {
+            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) != Some(&b'<') {
+            let start = i;
+            i += 1;
+            let mut hex_digits: Vec<u8> = Vec::new();
+            while i < bytes.len() && bytes[i] != b'>' {
+                if bytes[i].is_ascii_hexdigit() {
+                    hex_digits.push(bytes[i]);
+                }
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'>' {
+                i += 1;
+            }
+            if !hex_digits.len().is_multiple_of(2) {
+                hex_digits.push(b'0');
+            }
+            let mut decoded = Vec::with_capacity(hex_digits.len() / 2);
+            for &[hi_b, lo_b] in hex_digits.as_chunks::<2>().0 {
+                let hi = hex_nibble(hi_b);
+                let lo = hex_nibble(lo_b);
+                decoded.push((hi << 4) | lo);
+            }
+            tokens.push((start, i, CmapTok::Hex(decoded)));
+            continue;
+        }
+        if b == b'[' {
+            tokens.push((i, i + 1, CmapTok::LBracket));
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            tokens.push((i, i + 1, CmapTok::RBracket));
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'<' | b'>' | b'[' | b']' | b'%')
+        {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        tokens.push((start, i, CmapTok::Word(src[start..i].to_owned())));
+    }
+    tokens
+}
+
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+fn format_cmap_hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2 + 2);
+    s.push('<');
+    for &b in bytes {
+        let _ = write!(s, "{b:02X}");
+    }
+    s.push('>');
+    s
+}
+
+fn code_to_fixed_bytes(code: u32, width: usize) -> Vec<u8> {
+    let width = width.clamp(1, 4);
+    let be = code.to_be_bytes();
+    be[4 - width..].to_vec()
+}
+
+fn bytes_to_u32_be(bytes: &[u8]) -> u32 {
+    bytes
+        .iter()
+        .take(4)
+        .fold(0_u32, |acc, &b| (acc << 8) | u32::from(b))
+}
+
+fn is_forbidden_tounicode_unit(u: u16) -> bool {
+    matches!(u, 0x0000 | 0xFEFF | 0xFFFE)
+}
+
+fn sanitize_utf16_dst_bytes(bytes: &[u8]) -> (Vec<u8>, bool) {
+    if bytes.is_empty() {
+        return (vec![0xFF, 0xFD], true);
+    }
+    if bytes.len() == 1 {
+        return if bytes[0] == 0x00 {
+            (vec![0xFF, 0xFD], true)
+        } else {
+            (bytes.to_vec(), false)
+        };
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut changed = false;
+    let (chunks, rem) = bytes.as_chunks::<2>();
+    for &[hi, lo] in chunks {
+        let unit = u16::from_be_bytes([hi, lo]);
+        if is_forbidden_tounicode_unit(unit) {
+            out.extend_from_slice(&[0xFF, 0xFD]);
+            changed = true;
+        } else {
+            out.push(hi);
+            out.push(lo);
+        }
+    }
+    if !rem.is_empty() {
+        out.extend_from_slice(rem);
+    }
+    (out, changed)
+}
+
+fn sanitize_tounicode_cmap_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    let Ok(src) = std::str::from_utf8(bytes) else {
+        return None;
+    };
+    let tokens = tokenize_cmap_with_spans(src);
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let CmapTok::Word(word) = &tokens[idx].2 else {
+            idx += 1;
+            continue;
+        };
+        if word == "beginbfchar" {
+            let block_start = if idx > 0
+                && matches!(&tokens[idx - 1].2, CmapTok::Word(w) if w.bytes().all(|b| b.is_ascii_digit()))
+            {
+                tokens[idx - 1].0
+            } else {
+                tokens[idx].0
+            };
+            let mut j = idx + 1;
+            let mut entries: Vec<String> = Vec::new();
+            let mut block_changed = false;
+            let mut block_end = None;
+            while j < tokens.len() {
+                if matches!(&tokens[j].2, CmapTok::Word(w) if w == "endbfchar") {
+                    block_end = Some(tokens[j].1);
+                    j += 1;
+                    break;
+                }
+                if j + 1 < tokens.len()
+                    && let (CmapTok::Hex(src_b), CmapTok::Hex(dst_b)) =
+                        (&tokens[j].2, &tokens[j + 1].2)
+                {
+                    let (clean_dst, changed) = sanitize_utf16_dst_bytes(dst_b);
+                    block_changed |= changed;
+                    entries.push(format!(
+                        "{} {}",
+                        format_cmap_hex(src_b),
+                        format_cmap_hex(&clean_dst)
+                    ));
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if block_changed && let Some(end_pos) = block_end {
+                let mut rebuilt = String::new();
+                for chunk in entries.chunks(100) {
+                    let _ = writeln!(rebuilt, "{} beginbfchar", chunk.len());
+                    for line in chunk {
+                        rebuilt.push_str(line);
+                        rebuilt.push('\n');
+                    }
+                    rebuilt.push_str("endbfchar\n");
+                }
+                replacements.push((block_start, end_pos, rebuilt));
+            }
+            idx = j;
+            continue;
+        }
+        if word == "beginbfrange" {
+            let block_start = if idx > 0
+                && matches!(&tokens[idx - 1].2, CmapTok::Word(w) if w.bytes().all(|b| b.is_ascii_digit()))
+            {
+                tokens[idx - 1].0
+            } else {
+                tokens[idx].0
+            };
+            let mut j = idx + 1;
+            let mut entries: Vec<String> = Vec::new();
+            let mut block_changed = false;
+            let mut block_end = None;
+            while j < tokens.len() {
+                if matches!(&tokens[j].2, CmapTok::Word(w) if w == "endbfrange") {
+                    block_end = Some(tokens[j].1);
+                    j += 1;
+                    break;
+                }
+                if j + 2 < tokens.len()
+                    && let (CmapTok::Hex(s_b), CmapTok::Hex(e_b)) = (&tokens[j].2, &tokens[j + 1].2)
+                {
+                    match &tokens[j + 2].2 {
+                        CmapTok::Hex(dst_b) => {
+                            let width = s_b.len().max(1);
+                            let s_code = bytes_to_u32_be(s_b);
+                            let e_code = bytes_to_u32_be(e_b);
+                            if e_code < s_code || dst_b.is_empty() {
+                                let (clean_dst, changed) = sanitize_utf16_dst_bytes(dst_b);
+                                block_changed |= changed;
+                                entries.push(format!(
+                                    "{} {} {}",
+                                    format_cmap_hex(s_b),
+                                    format_cmap_hex(e_b),
+                                    format_cmap_hex(&clean_dst)
+                                ));
+                            } else if dst_b.len() == 1 {
+                                let span = e_code - s_code;
+                                let base = u32::from(dst_b[0]);
+                                if base == 0 {
+                                    block_changed = true;
+                                    entries.push(format!(
+                                        "{} {} <FFFD>",
+                                        format_cmap_hex(&code_to_fixed_bytes(s_code, width)),
+                                        format_cmap_hex(&code_to_fixed_bytes(s_code, width)),
+                                    ));
+                                    if span > 0 {
+                                        entries.push(format!(
+                                            "{} {} <0001>",
+                                            format_cmap_hex(&code_to_fixed_bytes(
+                                                s_code + 1,
+                                                width
+                                            )),
+                                            format_cmap_hex(e_b),
+                                        ));
+                                    }
+                                } else {
+                                    entries.push(format!(
+                                        "{} {} {}",
+                                        format_cmap_hex(s_b),
+                                        format_cmap_hex(e_b),
+                                        format_cmap_hex(dst_b)
+                                    ));
+                                }
+                            } else {
+                                let span = e_code - s_code;
+                                let prefix_len = dst_b.len() - 2;
+                                let (clean_prefix, prefix_changed) = if prefix_len > 0 {
+                                    sanitize_utf16_dst_bytes(&dst_b[..prefix_len])
+                                } else {
+                                    (Vec::new(), false)
+                                };
+                                let last_unit =
+                                    u16::from_be_bytes([dst_b[prefix_len], dst_b[prefix_len + 1]]);
+                                let base = u32::from(last_unit);
+                                let mut bad_offs: Vec<u32> = Vec::new();
+                                for forbidden in [0x0000_u32, 0xFEFF_u32, 0xFFFE_u32] {
+                                    if forbidden >= base && forbidden - base <= span {
+                                        bad_offs.push(forbidden - base);
+                                    }
+                                }
+                                bad_offs.sort_unstable();
+                                if !prefix_changed && bad_offs.is_empty() {
+                                    entries.push(format!(
+                                        "{} {} {}",
+                                        format_cmap_hex(s_b),
+                                        format_cmap_hex(e_b),
+                                        format_cmap_hex(dst_b)
+                                    ));
+                                } else {
+                                    block_changed = true;
+                                    let make_dst = |unit: u16| {
+                                        let mut buf = clean_prefix.clone();
+                                        buf.extend_from_slice(&unit.to_be_bytes());
+                                        format_cmap_hex(&buf)
+                                    };
+                                    let mut cursor = 0_u32;
+                                    for bad in bad_offs {
+                                        if cursor < bad {
+                                            let seg_start = s_code + cursor;
+                                            let seg_end = s_code + bad - 1;
+                                            let seg_unit = (base + cursor) as u16;
+                                            entries.push(format!(
+                                                "{} {} {}",
+                                                format_cmap_hex(&code_to_fixed_bytes(
+                                                    seg_start, width
+                                                )),
+                                                format_cmap_hex(&code_to_fixed_bytes(
+                                                    seg_end, width
+                                                )),
+                                                make_dst(seg_unit)
+                                            ));
+                                        }
+                                        let bad_code = s_code + bad;
+                                        entries.push(format!(
+                                            "{} {} {}",
+                                            format_cmap_hex(&code_to_fixed_bytes(bad_code, width)),
+                                            format_cmap_hex(&code_to_fixed_bytes(bad_code, width)),
+                                            make_dst(0xFFFD)
+                                        ));
+                                        cursor = bad + 1;
+                                    }
+                                    if cursor <= span {
+                                        let seg_start = s_code + cursor;
+                                        let seg_end = s_code + span;
+                                        let seg_unit = (base + cursor) as u16;
+                                        entries.push(format!(
+                                            "{} {} {}",
+                                            format_cmap_hex(&code_to_fixed_bytes(seg_start, width)),
+                                            format_cmap_hex(&code_to_fixed_bytes(seg_end, width)),
+                                            make_dst(seg_unit)
+                                        ));
+                                    }
+                                }
+                            }
+                            j += 3;
+                        }
+                        CmapTok::LBracket => {
+                            let mut k = j + 3;
+                            let mut arr_items: Vec<String> = Vec::new();
+                            while k < tokens.len() && !matches!(tokens[k].2, CmapTok::RBracket) {
+                                if let CmapTok::Hex(dst_b) = &tokens[k].2 {
+                                    let (clean_dst, changed) = sanitize_utf16_dst_bytes(dst_b);
+                                    block_changed |= changed;
+                                    arr_items.push(format_cmap_hex(&clean_dst));
+                                }
+                                k += 1;
+                            }
+                            if k < tokens.len() {
+                                k += 1;
+                            }
+                            entries.push(format!(
+                                "{} {} [{}]",
+                                format_cmap_hex(s_b),
+                                format_cmap_hex(e_b),
+                                arr_items.join(" ")
+                            ));
+                            j = k;
+                        }
+                        _ => {
+                            j += 1;
+                        }
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if block_changed && let Some(end_pos) = block_end {
+                let mut rebuilt = String::new();
+                for chunk in entries.chunks(100) {
+                    let _ = writeln!(rebuilt, "{} beginbfrange", chunk.len());
+                    for line in chunk {
+                        rebuilt.push_str(line);
+                        rebuilt.push('\n');
+                    }
+                    rebuilt.push_str("endbfrange\n");
+                }
+                replacements.push((block_start, end_pos, rebuilt));
+            }
+            idx = j;
+            continue;
+        }
+        idx += 1;
+    }
+
+    if replacements.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(src.len() + 64);
+    let mut pos = 0usize;
+    for (start, end, repl) in replacements {
+        if start >= pos && end <= src.len() {
+            out.push_str(&src[pos..start]);
+            out.push_str(&repl);
+            pos = end;
+        }
+    }
+    out.push_str(&src[pos..]);
+    Some(out.into_bytes())
 }
 
 fn object_has_javascript(file: &File, obj: &Object, depth: usize) -> bool {
@@ -5551,5 +6532,343 @@ mod tests {
             .cloned()
             .expect("Info dict");
         assert!(!out_info.contains_key("Trapped"));
+    }
+
+    #[test]
+    fn v12_repairs_charset_cidset_ocg_indirect_extgstate_intents_and_tounicode() {
+        // 1. Verify /ToUnicode sanitizer replaces U+0000, U+FEFF, U+FFFE in bfchar & bfrange.
+        let dirty_cmap = b"/CIDInit /ProcSet findresource begin\n\
+            12 dict begin\n\
+            begincmap\n\
+            1 begincodespacerange\n\
+            <0000> <FFFF>\n\
+            endcodespacerange\n\
+            3 beginbfchar\n\
+            <0001> <0000>\n\
+            <0002> <FEFF>\n\
+            <0003> <0041>\n\
+            endbfchar\n\
+            1 beginbfrange\n\
+            <0010> <0013> <FEFE>\n\
+            endbfrange\n\
+            endcmap\n\
+            end\n\
+            end\n";
+        let clean_cmap = sanitize_tounicode_cmap_bytes(dirty_cmap).expect("must sanitize cmap");
+        let clean_text = std::str::from_utf8(&clean_cmap).expect("utf8");
+        assert!(
+            !clean_text.contains("<0001> <0000>")
+                && !clean_text.contains("<FEFF>")
+                && !clean_text.contains("<FFFE>"),
+            "forbidden destinations 0000/FEFF/FFFE must not remain: {clean_text}"
+        );
+        assert!(
+            clean_text.contains("<0001> <FFFD>") && clean_text.contains("<0002> <FFFD>"),
+            "FFFD replacement expected in bfchar: {clean_text}"
+        );
+        assert!(
+            clean_text.contains("<0010> <0010> <FEFE>")
+                && clean_text.contains("<0011> <0011> <FFFD>")
+                && clean_text.contains("<0012> <0013> <FF00>"),
+            "bfrange spanning FEFF must split cleanly: {clean_text}"
+        );
+
+        // 2. Build a PDF with ALL V-12 faults:
+        //    - Subset Type1 font missing /CharSet (6.3.5 in PDF/A-1),
+        //    - /OCProperties with missing /D /Name, /Configs /BaseState /Unchanged, /Configs /Order
+        //      missing an OCG, and /AS (6.9 in PDF/A-2; stripped in PDF/A-1),
+        //    - Indirect /ExtGState resource dict holding inline GS with /OPM 1, /BM /BogusMode,
+        //      and /RI /BadIntent (6.2.4.4 / 6.2.9),
+        //    - Image with invalid /Intent /CustomIntent + content stream `/BogusIntent ri` (6.2.9),
+        //    - Form XObject without /Resources painting DeviceCMYK on an RGB page (6.2.6),
+        //    - /ToUnicode CMap mapping to U+0000 and U+FEFF (6.2.11.6).
+        let base = page_file("", "", "");
+        let mut edit = Edit::new(&base);
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+
+        let raw_t1 = b"%!PS-AdobeFont-1.0: SubV12 001.000\n\
+            /FontName /SubV12 def\n\
+            /FontType 1 def\n\
+            /FontMatrix [0.001 0 0 0.001 0 0] def\n\
+            /FontBBox [0 0 500 700] def\n\
+            /lenIV -1 def\n\
+            /CharStrings 3 dict dup begin\n\
+            /.notdef 1 RD \x0e ND\n\
+            /A 1 RD \x0e ND\n\
+            /B 1 RD \x0e ND\n\
+            end\n"
+            .to_vec();
+        let mut t1_d = Dict::new();
+        t1_d.set("Length1", raw_t1.len() as i64);
+        t1_d.set("Length2", 0);
+        t1_d.set("Length3", 0);
+        let t1_file_ref = edit.add(Stream::new(t1_d, raw_t1));
+        let mut t1_fd = Dict::new();
+        t1_fd.set("Type", Object::name("FontDescriptor"));
+        t1_fd.set("FontName", Object::name("ABCDEF+SubV12"));
+        t1_fd.set("Flags", 32);
+        t1_fd.set("FontFile", t1_file_ref);
+        let t1_fd_ref = edit.add(t1_fd);
+        let tu_ref = edit.add(Stream::new(Dict::new(), dirty_cmap.to_vec()));
+        let mut t1_font = Dict::new();
+        t1_font.set("Type", Object::name("Font"));
+        t1_font.set("Subtype", Object::name("Type1"));
+        t1_font.set("BaseFont", Object::name("ABCDEF+SubV12"));
+        t1_font.set("Encoding", Object::name("WinAnsiEncoding"));
+        t1_font.set("FontDescriptor", t1_fd_ref);
+        t1_font.set("ToUnicode", tu_ref);
+        let t1_font_ref = edit.add(t1_font);
+
+        // Indirect /ExtGState map with inline GS dict.
+        let mut inline_gs = Dict::new();
+        inline_gs.set("Type", Object::name("ExtGState"));
+        inline_gs.set("OP", true);
+        inline_gs.set("op", true);
+        inline_gs.set("OPM", 1);
+        inline_gs.set("BM", Object::name("BogusMode"));
+        inline_gs.set("RI", Object::name("BadIntent"));
+        let mut extgs_map = Dict::new();
+        extgs_map.set("GS1", inline_gs);
+        let extgs_map_ref = edit.add(extgs_map);
+
+        // Image with invalid /Intent.
+        let mut img_d = Dict::new();
+        img_d.set("Type", Object::name("XObject"));
+        img_d.set("Subtype", Object::name("Image"));
+        img_d.set("Width", 1);
+        img_d.set("Height", 1);
+        img_d.set("BitsPerComponent", 8);
+        img_d.set("ColorSpace", Object::name("DeviceRGB"));
+        img_d.set("Intent", Object::name("CustomIntent"));
+        let img_ref = edit.add(Stream::new(img_d, vec![0x80, 0x40, 0x20]));
+
+        // Form XObject WITHOUT /Resources painting DeviceCMYK.
+        let mut fm_d = Dict::new();
+        fm_d.set("Type", Object::name("XObject"));
+        fm_d.set("Subtype", Object::name("Form"));
+        fm_d.set("FormType", 1);
+        fm_d.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(20),
+                Object::Int(20),
+            ],
+        );
+        let fm_ref = edit.add(Stream::new(
+            fm_d,
+            b"/BogusIntent ri 0 0 0 1 k 0 0 10 10 re f".to_vec(),
+        ));
+
+        let mut fonts = Dict::new();
+        fonts.set("F1", t1_font_ref);
+        let mut xobjs = Dict::new();
+        xobjs.set("Im1", img_ref);
+        xobjs.set("Fm1", fm_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        res.set("ExtGState", extgs_map_ref);
+        res.set("XObject", xobjs);
+
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"/GS1 gs /BogusIntent ri 1 0 0 rg 0 0 10 10 re f /Im1 Do /Fm1 Do".to_vec(),
+        ));
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+        })
+        .expect("page");
+
+        // OCG layers with /AS, /BaseState /Unchanged, and incomplete /Configs /Order.
+        let mut ocg1 = Dict::new();
+        ocg1.set("Type", Object::name("OCG"));
+        let ocg1_ref = edit.add(ocg1);
+        let mut ocg2 = Dict::new();
+        ocg2.set("Type", Object::name("OCG"));
+        ocg2.set("Name", PdfString::from_text("Layer Two"));
+        let ocg2_ref = edit.add(ocg2);
+
+        let mut d_cfg = Dict::new();
+        d_cfg.set("BaseState", Object::name("Unchanged"));
+        d_cfg.set("AS", Vec::<Object>::new());
+        d_cfg.set("Order", vec![Object::Reference(ocg1_ref)]);
+        let mut alt_cfg = Dict::new();
+        alt_cfg.set("BaseState", Object::name("Unchanged"));
+        alt_cfg.set("Order", vec![Object::Reference(ocg1_ref)]);
+        let mut oc_props = Dict::new();
+        oc_props.set(
+            "OCGs",
+            vec![Object::Reference(ocg1_ref), Object::Reference(ocg2_ref)],
+        );
+        oc_props.set("D", d_cfg);
+        oc_props.set("Configs", vec![Object::from(alt_cfg)]);
+        edit.update_root(|r| {
+            r.set("OCProperties", oc_props);
+        });
+        let dirty = edit.commit();
+
+        // Convert to PDF/A-2u -> ALL 6.2.4.4, 6.2.6, 6.2.9, 6.2.11.6, 6.9 faults repaired!
+        let (conv_2u, rep_2u) =
+            convert_to_pdfa(&dirty, &PdfAConvertOptions::new(ExtendedPdfAProfile::A2u))
+                .expect("convert A2u");
+        assert!(
+            rep_2u.converted,
+            "PDF/A-2u conversion must repair all V-12 faults: {:?}",
+            rep_2u.remaining_violations
+        );
+        assert!(
+            rep_2u
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::SanitizedToUnicodeCmaps { count: 1 })),
+            "expected SanitizedToUnicodeCmaps action: {:?}",
+            rep_2u.actions_taken
+        );
+        assert!(
+            check_conformance(&conv_2u, Conformance::pdf_a(PdfALevel::A2u)).is_conformant(),
+            "converted A2u file must pass check_conformance"
+        );
+
+        // Convert to PDF/A-1b -> /OCProperties stripped AND subset Type1 /CharSet built!
+        let (conv_1b, rep_1b) =
+            convert_to_pdfa(&dirty, &PdfAConvertOptions::new(ExtendedPdfAProfile::A1b))
+                .expect("convert A1b");
+        assert!(
+            rep_1b.converted,
+            "PDF/A-1b conversion must strip /OCProperties and build /CharSet: {:?}",
+            rep_1b.remaining_violations
+        );
+        assert!(
+            !conv_1b.root().contains_key("OCProperties"),
+            "PDF/A-1b must strip /OCProperties"
+        );
+        assert!(
+            rep_1b
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::RepairedCharSet { count: 1 })),
+            "expected RepairedCharSet action for PDF/A-1b subset Type1: {:?}",
+            rep_1b.actions_taken
+        );
+    }
+
+    #[test]
+    fn v11_pdfa_convert_preserves_pdfua1_claim_struct_tree_scope_note_id_and_display_title() {
+        use crate::writer::PdfUaLevel;
+
+        let mut edit = Edit::new(&File::empty());
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"/P << /MCID 0 >> BDC 0 g 0 0 10 10 re f EMC".to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+        let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
+
+        let mut th_attr = Dict::new();
+        th_attr.set("O", Object::name("Table"));
+        th_attr.set("Scope", Object::name("Column"));
+        let mut th = Dict::new();
+        th.set("Type", Object::name("StructElem"));
+        th.set("S", Object::name("TH"));
+        th.set("A", th_attr);
+        let th_ref = edit.add(th);
+        let mut tr = Dict::new();
+        tr.set("Type", Object::name("StructElem"));
+        tr.set("S", Object::name("TR"));
+        tr.set("K", th_ref);
+        let tr_ref = edit.add(tr);
+        let mut table = Dict::new();
+        table.set("Type", Object::name("StructElem"));
+        table.set("S", Object::name("Table"));
+        table.set("K", tr_ref);
+        let table_ref = edit.add(table);
+
+        let mut note = Dict::new();
+        note.set("Type", Object::name("StructElem"));
+        note.set("S", Object::name("Note"));
+        note.set("ID", PdfString::from_text("fn-1"));
+        let note_ref = edit.add(note);
+
+        let mut p_el = Dict::new();
+        p_el.set("Type", Object::name("StructElem"));
+        p_el.set("S", Object::name("CustomPara"));
+        p_el.set("Pg", page_id);
+        p_el.set("K", 0);
+        let p_ref = edit.add(p_el);
+
+        let mut doc_el = Dict::new();
+        doc_el.set("Type", Object::name("StructElem"));
+        doc_el.set("S", Object::name("Document"));
+        doc_el.set(
+            "K",
+            vec![
+                Object::Reference(p_ref),
+                Object::Reference(table_ref),
+                Object::Reference(note_ref),
+            ],
+        );
+        let doc_ref = edit.add(doc_el);
+
+        let mut role_map = Dict::new();
+        role_map.set("CustomPara", Object::name("P"));
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("RoleMap", role_map);
+        sr.set("K", doc_ref);
+        let sr_ref = edit.add(sr);
+
+        let mut mark_info = Dict::new();
+        mark_info.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+        edit.update_root(|root| {
+            root.set("MarkInfo", mark_info);
+            root.set("ViewerPreferences", vp);
+            root.set("Lang", PdfString::from_text("en-US"));
+            root.set("StructTreeRoot", sr_ref);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Accessible Archive Source".to_owned());
+        xmp.pdfua_part = Some(1);
+        xmp.write_to_edit(&mut edit);
+
+        let src = edit.commit();
+        let src_ua = check_conformance(&src, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            src_ua.is_conformant(),
+            "source PDF/UA-1 must start valid: {src_ua}"
+        );
+
+        let (converted, report) =
+            convert_to_pdfa(&src, &PdfAConvertOptions::new(ExtendedPdfAProfile::A2b))
+                .expect("convert A2b");
+        assert!(
+            report.converted,
+            "converted file must be valid PDF/A-2b: {:?}",
+            report.remaining_violations
+        );
+        let out_a2b = check_conformance(&converted, Conformance::pdf_a(PdfALevel::A2b));
+        assert!(out_a2b.is_conformant(), "must pass PDF/A-2b: {out_a2b}");
+        let out_ua1 = check_conformance(&converted, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            out_ua1.is_conformant(),
+            "converted file must preserve full PDF/UA-1 conformance (V-11): {out_ua1}"
+        );
+        let out_xmp = XmpPacket::from_file(&converted).expect("output XMP");
+        assert_eq!(out_xmp.pdfua_part, Some(1));
+        assert_eq!(out_xmp.pdfa_part, Some(2));
     }
 }

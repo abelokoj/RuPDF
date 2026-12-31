@@ -265,7 +265,7 @@ struct Traits {
 #[derive(Clone)]
 pub(crate) enum Face {
     Model(ModelFace),
-    Type1(Arc<Type1Font>),
+    Type1(Arc<Type1Font>, Arc<[u8]>),
 }
 
 /// A face that `read-fonts` reads.
@@ -381,7 +381,7 @@ impl Font {
             return Ok(Self::from_model(font, FontFile::Cff(cff), None));
         }
         if is_type1(&data) {
-            return Type1Font::parse(&data).map(Self::from_type1);
+            return Type1Font::parse(&data).map(|font| Self::from_type1(font, data));
         }
         Err(FontError::Unsupported("unknown font format"))
     }
@@ -399,7 +399,7 @@ impl Font {
         )
     }
 
-    fn from_type1(font: Type1Font) -> Self {
+    fn from_type1(font: Type1Font, data: Arc<[u8]>) -> Self {
         let name = font.name().to_owned();
         let family = name.split('-').next().unwrap_or_default().to_owned();
         let advance = |name| font.glyph_index(name).map(|glyph| font.advance(glyph));
@@ -416,7 +416,7 @@ impl Font {
             family,
         };
         Self::new(
-            Face::Type1(Arc::new(font)),
+            Face::Type1(Arc::new(font), data),
             traits,
             SyntheticStyle::default(),
         )
@@ -426,7 +426,7 @@ impl Font {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let glyph_count = match &face {
             Face::Model(face) => face.font.num_glyphs(),
-            Face::Type1(font) => font.glyph_count(),
+            Face::Type1(font, _) => font.glyph_count(),
         };
         Self {
             inner: Arc::new(Inner {
@@ -467,7 +467,7 @@ impl Font {
     #[must_use]
     pub fn format(&self) -> FontFormat {
         match &self.inner.face {
-            Face::Type1(_) => FontFormat::Type1,
+            Face::Type1(..) => FontFormat::Type1,
             Face::Model(face) => match &face.file {
                 FontFile::Cff(_) => FontFormat::Cff,
                 FontFile::Sfnt(sfnt)
@@ -480,14 +480,25 @@ impl Font {
         }
     }
 
+    /// Returns `true` when [`Self::to_bytes`] can produce the raw font file bytes.
+    ///
+    /// Runs in `O(1)` time without copying or allocating the font file.
+    #[must_use]
+    pub fn has_bytes(&self) -> bool {
+        match &self.inner.face {
+            Face::Model(_) => true,
+            Face::Type1(_, data) => !data.is_empty(),
+        }
+    }
+
     /// Returns the font as a file of its own, ready to embed or subset.
     ///
-    /// A font from a collection comes out alone, WOFF comes out unpacked, and damaged tables come
-    /// out repaired. A Type 1 font returns `None`, because its parser does not keep the file.
+    /// A font from a collection comes out alone, WOFF comes out unpacked, damaged tables come out
+    /// repaired, and Type 1 fonts return their retained original program bytes.
     #[must_use]
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         match &self.inner.face {
-            Face::Type1(_) => None,
+            Face::Type1(_, data) => (!data.is_empty()).then(|| data.as_ref().to_vec()),
             Face::Model(face) => Some(match &face.file {
                 FontFile::Sfnt(sfnt) => sfnt.to_bytes(),
                 FontFile::Cff(cff) => cff.as_ref().to_vec(),
@@ -610,7 +621,7 @@ impl Font {
     fn stated_bbox(&self) -> Option<Rect> {
         let units = self.units_per_em();
         let bbox = match &self.inner.face {
-            Face::Type1(font) => font.bbox(),
+            Face::Type1(font, _) => font.bbox(),
             Face::Model(face) => {
                 let bounds = &face.font.metrics().bounds;
                 Rect::new(
@@ -636,7 +647,7 @@ impl Font {
     pub fn glyph_count(&self) -> u32 {
         match &self.inner.face {
             Face::Model(face) => face.font.num_glyphs(),
-            Face::Type1(font) => font.glyph_count(),
+            Face::Type1(font, _) => font.glyph_count(),
         }
     }
 
@@ -737,7 +748,7 @@ impl Font {
                 .font
                 .glyph_by_name(name)
                 .map(|glyph| GlyphId(glyph.to_u32())),
-            Face::Type1(font) => font.glyph_index(name).map(GlyphId),
+            Face::Type1(font, _) => font.glyph_index(name).map(GlyphId),
         }
     }
 
@@ -763,7 +774,7 @@ impl Font {
                 .glyph_name(RawGlyphId::new(glyph.0))
                 .filter(|name| !name.is_synthesized())
                 .map(|name| name.as_str().to_owned()),
-            Face::Type1(font) => font.glyph_name(glyph.0).map(str::to_owned),
+            Face::Type1(font, _) => font.glyph_name(glyph.0).map(str::to_owned),
         }
     }
 
@@ -778,7 +789,7 @@ impl Font {
         }
         let raw = RawGlyphId::new(glyph.0);
         let units = match (&self.inner.face, mode) {
-            (Face::Type1(font), WritingMode::Horizontal) => font.advance(glyph.0),
+            (Face::Type1(font, _), WritingMode::Horizontal) => font.advance(glyph.0),
             (Face::Model(face), WritingMode::Horizontal) => {
                 let states_widths =
                     matches!(face.file, FontFile::Cff(_)) || face.has_table(b"hmtx");
@@ -847,7 +858,7 @@ impl Font {
     pub(crate) fn design_outline(&self, glyph: GlyphId) -> Option<Path> {
         let scale = self.units_per_em().recip();
         match &self.inner.face {
-            Face::Type1(font) => {
+            Face::Type1(font, _) => {
                 let path = font.outline(glyph.0)?;
                 Some(path.transformed(Matrix::scale(scale, scale)))
             }
@@ -1368,5 +1379,28 @@ mod tests {
         let loaded_subset1 =
             Font::from_bytes(subset1.into(), 0).expect("subset of TTC face 1 loads");
         assert_eq!(loaded_subset1.outline(GlyphId(3)), f1.outline(GlyphId(3)));
+        assert!(f0.has_bytes());
+        assert_eq!(f0.has_bytes(), f0.to_bytes().is_some());
+        assert!(loaded_subset1.has_bytes());
+    }
+
+    #[test]
+    fn type1_font_retains_original_bytes_for_reembedding() {
+        let raw: Arc<[u8]> = Arc::from(
+            &b"%!PS-AdobeFont-1.0: TinyType1 001.000\n\
+               /FontName /TinyType1 def\n\
+               /FontType 1 def\n\
+               /FontMatrix [0.001 0 0 0.001 0 0] def\n\
+               /FontBBox [0 0 500 700] def\n\
+               /lenIV -1 def\n\
+               /CharStrings 2 dict dup begin\n\
+               /.notdef 1 RD \x0e ND\n\
+               /A 1 RD \x0e ND\n\
+               end\n"[..],
+        );
+        let font = Font::from_bytes(Arc::clone(&raw), 0).expect("minimal Type 1 font loads");
+        assert_eq!(font.format(), FontFormat::Type1);
+        assert!(font.has_bytes());
+        assert_eq!(font.to_bytes().as_deref(), Some(raw.as_ref()));
     }
 }

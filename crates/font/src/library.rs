@@ -151,7 +151,25 @@ impl FontLibrary {
     }
 
     fn standard14_inner(&self, name: &str, allow_system: bool) -> Option<Font> {
-        let standard = Standard::from_name(name)?;
+        self.standard14_styled(name, None, allow_system)
+    }
+
+    fn standard14_styled(
+        &self,
+        name: &str,
+        query: Option<&FallbackQuery>,
+        allow_system: bool,
+    ) -> Option<Font> {
+        let mut standard = Standard::from_name(name)?;
+        if let Some(query) = query
+            && !matches!(
+                standard.family,
+                StandardFamily::Symbol | StandardFamily::ZapfDingbats
+            )
+        {
+            standard.is_bold |= query.weight >= 600;
+            standard.is_italic |= query.italic;
+        }
         self.added_font(|font| Standard::from_name(font.name()) == Some(standard))
             .or_else(|| self.asset(standard.asset()))
             .or_else(|| {
@@ -202,13 +220,14 @@ impl FontLibrary {
             })
             .min_by_key(|font| query.distance(font))
             .or_else(|| self.asset(name))
-            .or_else(|| self.standard14_inner(name, allow_system))
-            .or_else(|| bundled_alias_asset(name, &query).and_then(|asset| self.asset(asset)))
+            .or_else(|| self.standard14_styled(name, Some(&query), allow_system))
+            .or_else(|| bundled_tier1_alias_asset(name, &query).and_then(|asset| self.asset(asset)))
             .or_else(|| {
                 allow_system
                     .then(|| self.system_font(|system| system.by_family(&[name, family], &query)))
                     .flatten()
             })
+            .or_else(|| bundled_tier2_alias_asset(name, &query).and_then(|asset| self.asset(asset)))
     }
 
     /// Returns a font that has a glyph for `character` and suits the text around it.
@@ -446,25 +465,16 @@ impl Standard {
     }
 }
 
-/// Maps common office, desktop, and URW PDF font aliases directly to bundled Base 35 assets
-/// without initializing host system font scanning.
-///
-/// Official Standard-14 names keep strict semantics in [`standard_font_name`]; this helper covers
-/// metric-compatible and common document families (such as `Calibri`, `Cambria`, `Verdana`,
-/// `Georgia`, `Tahoma`, `TrebuchetMS`, `ArialNarrow`, `Liberation*`, `DejaVu*`, and `Nimbus*`)
-/// before falling back to `fontique`.
-fn bundled_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str> {
+/// Tier 1: true PDF/PostScript Base-14 aliases and exact metric-compatible URW/Liberation
+/// equivalents that always resolve instantly to bundled Base-35 assets without scanning host
+/// system fonts.
+fn bundled_tier1_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str> {
     /// Longer prefixes first so narrow/mono variants match before shorter family prefixes.
-    const ALIASES: [(&str, StandardFamily, bool); 55] = [
+    const TIER1_ALIASES: [(&str, StandardFamily, bool); 23] = [
         ("liberationsansnarrow", StandardFamily::Helvetica, false),
         ("liberationsans", StandardFamily::Helvetica, false),
         ("liberationserif", StandardFamily::Times, false),
         ("liberationmono", StandardFamily::Courier, false),
-        ("dejavusansmono", StandardFamily::Courier, false),
-        ("dejavusanscondensed", StandardFamily::Helvetica, false),
-        ("dejavusans", StandardFamily::Helvetica, false),
-        ("dejavuserifcondensed", StandardFamily::Times, false),
-        ("dejavuserif", StandardFamily::Times, false),
         ("nimbussansnarrow", StandardFamily::Helvetica, false),
         ("nimbussansl", StandardFamily::Helvetica, false),
         ("nimbussans", StandardFamily::Helvetica, false),
@@ -476,8 +486,30 @@ fn bundled_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str
         ("standardsymbolsps", StandardFamily::Symbol, false),
         ("standardsymbolsl", StandardFamily::Symbol, false),
         ("d050000l", StandardFamily::ZapfDingbats, false),
-        ("arialnarrow", StandardFamily::Helvetica, false),
         ("arialblack", StandardFamily::Helvetica, true),
+        ("timesnewroman", StandardFamily::Times, false),
+        ("timesroman", StandardFamily::Times, false),
+        ("couriernew", StandardFamily::Courier, false),
+        ("arial", StandardFamily::Helvetica, false),
+        ("helvetica", StandardFamily::Helvetica, false),
+        ("courier", StandardFamily::Courier, false),
+        ("symbol", StandardFamily::Symbol, false),
+    ];
+    match_alias_table(&TIER1_ALIASES, name, query)
+}
+
+/// Tier 2: distinct Office and desktop font families (such as `Calibri`, `Cambria`, `Verdana`,
+/// `Georgia`, and `Segoe UI`) that consult installed host system fonts first when system lookup
+/// is allowed, and fall back to bundled Base-35 look-alikes when the host lacks them or when
+/// `skip_system_fonts` is enabled for fast text extraction.
+fn bundled_tier2_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str> {
+    const TIER2_ALIASES: [(&str, StandardFamily, bool); 34] = [
+        ("dejavusansmono", StandardFamily::Courier, false),
+        ("dejavusanscondensed", StandardFamily::Helvetica, false),
+        ("dejavusans", StandardFamily::Helvetica, false),
+        ("dejavuserifcondensed", StandardFamily::Times, false),
+        ("dejavuserif", StandardFamily::Times, false),
+        ("arialnarrow", StandardFamily::Helvetica, false),
         ("arialroundedmt", StandardFamily::Helvetica, false),
         ("arialrounded", StandardFamily::Helvetica, false),
         ("calibri", StandardFamily::Helvetica, false),
@@ -506,12 +538,15 @@ fn bundled_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str
         ("notoserif", StandardFamily::Times, false),
         ("opensans", StandardFamily::Helvetica, false),
         ("roboto", StandardFamily::Helvetica, false),
-        ("timesnewroman", StandardFamily::Times, false),
-        ("couriernew", StandardFamily::Courier, false),
-        ("arial", StandardFamily::Helvetica, false),
-        ("helvetica", StandardFamily::Helvetica, false),
-        ("courier", StandardFamily::Courier, false),
     ];
+    match_alias_table(&TIER2_ALIASES, name, query)
+}
+
+fn match_alias_table(
+    aliases: &[(&str, StandardFamily, bool)],
+    name: &str,
+    query: &FallbackQuery,
+) -> Option<&'static str> {
     /// Longest suffixes first so compound modifiers strip cleanly.
     const MODIFIERS: [(&str, bool, bool); 37] = [
         ("bolditalic", true, true),
@@ -553,7 +588,7 @@ fn bundled_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str
         ("bd", true, false),
     ];
     let key = normalized(without_subset_tag(name));
-    let (mut rest, family, implied_bold) = ALIASES
+    let (mut rest, family, implied_bold) = aliases
         .iter()
         .find_map(|&(prefix, family, bold)| Some((key.strip_prefix(prefix)?, family, bold)))?;
     let mut name_bold = implied_bold;
@@ -1028,11 +1063,40 @@ mod tests {
     #[test]
     fn common_office_and_pdf_aliases_resolve_to_bundled_without_system_scan() {
         let library = FontLibrary::bundled().with_system_fonts();
-        let cases = [
+        // Tier 1: Base-14 PDF/PS aliases and exact URW/Liberation equivalents always resolve
+        // instantly from bundled Base-35 without initializing host system fonts.
+        let tier1_cases = [
             ("Arial", "Helvetica"),
             ("Arial-BoldMT", "Helvetica-Bold"),
             ("TimesNewRomanPSMT", "Times-Roman"),
             ("CourierNewPSMT", "Courier"),
+            ("Arial-Black", "Helvetica-Bold"),
+            ("LiberationSans", "Helvetica"),
+            ("LiberationSerif-Bold", "Times-Bold"),
+            ("LiberationMono", "Courier"),
+            ("NimbusSans-Regular", "Helvetica"),
+            ("NimbusRoman-Bold", "Times-Bold"),
+            ("NimbusMonoPS-Italic", "Courier-Oblique"),
+            ("Symbol", "Symbol"),
+            ("ZapfDingbats", "ZapfDingbats"),
+        ];
+        for (alias, expected_standard) in tier1_cases {
+            let found = library
+                .find(alias, &FallbackQuery::default())
+                .unwrap_or_else(|| panic!("expected bundled Tier 1 alias for {alias}"));
+            let expected = library
+                .standard14(expected_standard)
+                .unwrap_or_else(|| panic!("expected standard14 {expected_standard}"));
+            assert_eq!(
+                found.id(),
+                expected.id(),
+                "{alias} should map to bundled {expected_standard}"
+            );
+        }
+
+        // Tier 2: Distinct Office/system families resolve instantly to bundled look-alikes on
+        // `find_without_system` (text extraction) without initializing host system fonts.
+        let tier2_cases = [
             ("Calibri", "Helvetica"),
             ("Calibri-Bold", "Helvetica-Bold"),
             ("Calibri-Italic", "Helvetica-Oblique"),
@@ -1045,35 +1109,28 @@ mod tests {
             ("Georgia-Italic", "Times-Italic"),
             ("Tahoma", "Helvetica"),
             ("TrebuchetMS", "Helvetica"),
+            ("Segoe UI", "Helvetica"),
             ("ArialNarrow", "Helvetica"),
             ("ArialNarrow-Bold", "Helvetica-Bold"),
-            ("Arial-Black", "Helvetica-Bold"),
-            ("LiberationSans", "Helvetica"),
-            ("LiberationSerif-Bold", "Times-Bold"),
-            ("LiberationMono", "Courier"),
             ("DejaVuSans", "Helvetica"),
             ("DejaVuSansMono-Bold", "Courier-Bold"),
             ("DejaVuSerif-Italic", "Times-Italic"),
-            ("NimbusSans-Regular", "Helvetica"),
-            ("NimbusRoman-Bold", "Times-Bold"),
-            ("NimbusMonoPS-Italic", "Courier-Oblique"),
             ("Consolas", "Courier"),
-            ("Symbol", "Symbol"),
-            ("ZapfDingbats", "ZapfDingbats"),
         ];
-        for (alias, expected_standard) in cases {
+        for (alias, expected_standard) in tier2_cases {
             let found = library
-                .find(alias, &FallbackQuery::default())
-                .unwrap_or_else(|| panic!("expected bundled alias for {alias}"));
+                .find_without_system(alias, &FallbackQuery::default())
+                .unwrap_or_else(|| panic!("expected bundled Tier 2 alias for {alias}"));
             let expected = library
                 .standard14(expected_standard)
                 .unwrap_or_else(|| panic!("expected standard14 {expected_standard}"));
             assert_eq!(
                 found.id(),
                 expected.id(),
-                "{alias} should map to bundled {expected_standard}"
+                "{alias} should map to bundled {expected_standard} under find_without_system"
             );
         }
+
         // Fallback for common Latin and symbol glyphs should also resolve via bundled URW fonts
         // without initializing `fontique`.
         assert!(library.fallback('A', &FallbackQuery::default()).is_some());
@@ -1089,7 +1146,127 @@ mod tests {
                 .expect("system fonts configured")
                 .get()
                 .is_none(),
-            "common office/PDF aliases and bundled glyph fallbacks must not initialize system fonts"
+            "Tier 1 aliases, Tier 2 find_without_system, and bundled fallbacks must not scan OS fonts"
         );
+    }
+
+    #[test]
+    fn bold_and_italic_standard14_queries_resolve_to_real_styled_faces() {
+        let library = FontLibrary::bundled().with_system_fonts();
+        let families = [
+            (
+                "Arial",
+                [
+                    "Helvetica",
+                    "Helvetica-Bold",
+                    "Helvetica-Oblique",
+                    "Helvetica-BoldOblique",
+                ],
+            ),
+            (
+                "Helvetica",
+                [
+                    "Helvetica",
+                    "Helvetica-Bold",
+                    "Helvetica-Oblique",
+                    "Helvetica-BoldOblique",
+                ],
+            ),
+            (
+                "Times New Roman",
+                [
+                    "Times-Roman",
+                    "Times-Bold",
+                    "Times-Italic",
+                    "Times-BoldItalic",
+                ],
+            ),
+            (
+                "Courier New",
+                [
+                    "Courier",
+                    "Courier-Bold",
+                    "Courier-Oblique",
+                    "Courier-BoldOblique",
+                ],
+            ),
+        ];
+        let styles = [
+            (400_u16, false, 0_usize),
+            (700, false, 1),
+            (400, true, 2),
+            (700, true, 3),
+        ];
+        for (family, expected_names) in families {
+            for (weight, italic, idx) in styles {
+                let query = FallbackQuery {
+                    weight,
+                    italic,
+                    ..FallbackQuery::default()
+                };
+                let found = library
+                    .find(family, &query)
+                    .unwrap_or_else(|| panic!("expected {family} weight={weight} italic={italic}"));
+                let expected = library
+                    .standard14(expected_names[idx])
+                    .expect("bundled standard14");
+                assert_eq!(
+                    found.id(),
+                    expected.id(),
+                    "{family} (weight={weight}, italic={italic}) must resolve to real {}",
+                    expected_names[idx]
+                );
+                assert_eq!(
+                    found.synthetic(),
+                    crate::SyntheticStyle::default(),
+                    "{family} (weight={weight}, italic={italic}) must not require synthetic style"
+                );
+            }
+        }
+        assert!(
+            library
+                .system
+                .as_ref()
+                .expect("system fonts configured")
+                .get()
+                .is_none(),
+            "styled Standard-14 lookups must stay bundled without scanning host system fonts"
+        );
+    }
+
+    #[test]
+    fn tier2_office_fonts_check_system_fonts_before_bundled_fallback() {
+        // Without system fonts configured, Tier 2 Office families still fall back cleanly to
+        // bundled Base-35 look-alikes with weight/italic respected.
+        let bundled_only = FontLibrary::bundled();
+        let calibri_bold = bundled_only
+            .find(
+                "Calibri",
+                &FallbackQuery {
+                    weight: 700,
+                    ..FallbackQuery::default()
+                },
+            )
+            .expect("bundled fallback for Calibri bold");
+        assert_eq!(
+            calibri_bold.id(),
+            bundled_only
+                .standard14("Helvetica-Bold")
+                .expect("Helvetica-Bold")
+                .id()
+        );
+
+        // With system fonts enabled, `find` for a Tier 2 family (such as `Calibri` or `Georgia`)
+        // must consult host system fonts BEFORE falling back to bundled look-alikes.
+        let with_sys = FontLibrary::bundled().with_system_fonts();
+        assert!(with_sys.system.as_ref().expect("system").get().is_none());
+        let resolved = with_sys
+            .find("Calibri", &FallbackQuery::default())
+            .expect("Calibri resolves via installed system font or bundled fallback");
+        assert!(
+            with_sys.system.as_ref().expect("system").get().is_some(),
+            "Tier 2 family lookup with allow_system=true must consult installed system fonts first"
+        );
+        assert!(resolved.glyph_for_char('A').is_some());
     }
 }

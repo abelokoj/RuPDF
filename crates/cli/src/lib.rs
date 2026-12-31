@@ -435,7 +435,7 @@ fn detect_program_name(argv0: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde_json::Value;
@@ -3724,39 +3724,83 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
     }
 
     #[test]
-    fn draw_and_convert_warn_on_avif_and_enforce_strict_warnings() {
-        let tmp = TempDir::new("audit_f07_warnings");
+    fn draw_and_convert_refuse_avif_and_enforce_strict_warnings_on_blank_repaired_pages() {
+        let tmp = TempDir::new("audit_f07_v16_warnings");
         let avif_path = tmp.file("sample.avif");
-        let out_png = tmp.file("out.png");
-        let conv_png = tmp.file("conv.png");
+        let avif_out_png = tmp.file("avif_out.png");
+        let avif_conv_png = tmp.file("avif_conv.png");
         fs::write(&avif_path, build_minimal_avif_bytes()).expect("write avif");
 
-        let (code, out, err) = exec(&["draw", "--json", "-o", &out_png, &avif_path]);
-        assert_eq!(code, EXIT_OK, "default draw on AVIF stderr: {err}");
+        // V-16: AVIF is explicitly refused (non-zero exit, clear unsupported message, zero blank
+        // output written) rather than silently producing an empty page with exit code 0.
+        let (code, _, err) = exec(&["draw", "--json", "-o", &avif_out_png, &avif_path]);
+        assert_eq!(code, EXIT_RUNTIME, "AVIF draw must fail explicitly: {err}");
         assert!(
-            err.contains("warning:") && err.contains("AVIF"),
-            "expected AVIF warning on stderr, got: {err}"
+            err.contains("AVIF"),
+            "expected AVIF refusal message on stderr, got: {err}"
         );
-        let j: Value = serde_json::from_str(&out).expect("draw avif json");
         assert!(
-            !j["warnings"].as_array().expect("warnings").is_empty(),
-            "JSON warnings array must not be empty for AVIF"
+            !Path::new(&avif_out_png).exists(),
+            "refused AVIF draw must not write an output file"
+        );
+
+        let (conv_avif_code, _, conv_avif_err) =
+            exec(&["convert", "-o", &avif_conv_png, &avif_path]);
+        assert_eq!(
+            conv_avif_code, EXIT_RUNTIME,
+            "AVIF convert must fail explicitly: {conv_avif_err}"
+        );
+        assert!(conv_avif_err.contains("AVIF"));
+        assert!(
+            !Path::new(&avif_conv_png).exists(),
+            "refused AVIF convert must not write an output file"
+        );
+
+        // F-07: Repaired damaged PDF with an empty page emits blank-page warnings on stderr + JSON
+        // and exits 3 under `--strict-warnings` for both `draw` and `convert`.
+        let damaged_pdf = tmp.file("damaged_blank.pdf");
+        let raw_damaged = b"%PDF-1.4\n\
+            1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+            2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+            3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >> endobj\n\
+            startxref\n999999\n%%EOF\n";
+        fs::write(&damaged_pdf, raw_damaged).expect("write damaged pdf");
+
+        let out_png = tmp.file("damaged_out.png");
+        let conv_png = tmp.file("damaged_conv.png");
+        let (dcode, dout, derr) = exec(&["draw", "--json", "-o", &out_png, &damaged_pdf]);
+        assert_eq!(
+            dcode, EXIT_OK,
+            "default draw on repaired PDF stderr: {derr}"
+        );
+        assert!(
+            derr.contains("warning:"),
+            "expected blank/repaired warning on stderr, got: {derr}"
+        );
+        let dj: Value = serde_json::from_str(&dout).expect("draw damaged json");
+        assert!(
+            !dj["warnings"].as_array().expect("warnings").is_empty(),
+            "JSON warnings array must not be empty for repaired blank PDF"
         );
 
         let (strict_code, _, strict_err) =
-            exec(&["--strict-warnings", "draw", "-o", &out_png, &avif_path]);
+            exec(&["--strict-warnings", "draw", "-o", &out_png, &damaged_pdf]);
         assert_eq!(
             strict_code, EXIT_CHECK_FAILED,
-            "--strict-warnings must fail on AVIF warning: {strict_err}"
+            "--strict-warnings must fail on repaired blank PDF warning: {strict_err}"
         );
 
-        let (conv_code, _, conv_err) =
-            exec(&["--strict-warnings", "convert", "-o", &conv_png, &avif_path]);
+        let (conv_code, _, conv_err) = exec(&[
+            "--strict-warnings",
+            "convert",
+            "-o",
+            &conv_png,
+            &damaged_pdf,
+        ]);
         assert_eq!(
             conv_code, EXIT_CHECK_FAILED,
-            "--strict-warnings convert must fail on AVIF warning: {conv_err}"
+            "--strict-warnings convert must fail on repaired blank PDF warning: {conv_err}"
         );
-        assert!(conv_err.contains("AVIF"));
     }
 
     #[test]
@@ -4988,5 +5032,300 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert_eq!(sj["written"], true);
         assert_eq!(sj["uninspected_attachments"], serde_json::json!([]));
         assert!(sj["removed_attachments"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    #[test]
+    fn beta5_v19_v16_v05_f04_and_v11_cli_workflows_work() {
+        use rupdf_pdf::interactive::TagEditor;
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{
+            Dict, Edit, File as PdfFile, Object as PdfObj, OpenOptions as PdfOpenOptions,
+            Permissions, Stream,
+        };
+        use rupdf_pdf::writer::XmpPacket;
+
+        let tmp = TempDir::new("beta5_cli_workflows");
+
+        // 1. V-19 & F-08: `--keep-hyphens` on both `draw` and `convert` preserves trailing
+        //    line-break hyphens while default text extraction dehyphenates broken words.
+        let (dh_code, dh_out, _) = exec(&["draw", "--help"]);
+        assert_eq!(dh_code, EXIT_OK);
+        assert!(
+            dh_out.contains("--keep-hyphens"),
+            "draw --help must document --keep-hyphens"
+        );
+        let (ch_code, ch_out, _) = exec(&["convert", "--help"]);
+        assert_eq!(ch_code, EXIT_OK);
+        assert!(
+            ch_out.contains("--keep-hyphens"),
+            "convert --help must document --keep-hyphens"
+        );
+
+        let hyphen_pdf = tmp.file("hyphen_lines.pdf");
+        let mut hedit = Edit::new(&PdfFile::empty());
+        let mut hfont = Dict::new();
+        hfont.set("Type", PdfObj::name("Font"));
+        hfont.set("Subtype", PdfObj::name("Type1"));
+        hfont.set("BaseFont", PdfObj::name("Helvetica"));
+        let hfont_ref = hedit.add(hfont);
+        let mut hfonts = Dict::new();
+        hfonts.set("F1", PdfObj::Reference(hfont_ref));
+        let mut hres = Dict::new();
+        hres.set("Font", hfonts);
+        let hstream = hedit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 40 200 Td (Policy inter-) Tj 0 -16 Td (ventions and co-) Tj 0 -16 Td (operation matter.) Tj ET".to_vec(),
+        ));
+        let mut hpage = Dict::new();
+        hpage.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(300),
+                PdfObj::Int(260),
+            ],
+        );
+        hpage.set("Resources", hres);
+        hpage.set("Contents", hstream);
+        hedit.insert_page(0, hpage).expect("insert hyphen page");
+        save(&hedit.commit(), &hyphen_pdf, &WriteOptions::default()).expect("save hyphen pdf");
+
+        let (def_code, def_txt, def_err) = exec(&["draw", "-F", "txt", &hyphen_pdf]);
+        assert_eq!(def_code, EXIT_OK, "default draw txt stderr: {def_err}");
+        assert!(
+            def_txt.contains("interventions") && def_txt.contains("cooperation"),
+            "default draw -F txt must dehyphenate broken words: {def_txt:?}"
+        );
+
+        let (kh_code, kh_txt, kh_err) = exec(&["draw", "-F", "txt", "--keep-hyphens", &hyphen_pdf]);
+        assert_eq!(kh_code, EXIT_OK, "draw --keep-hyphens stderr: {kh_err}");
+        assert!(
+            kh_txt.contains("inter-") && kh_txt.contains("co-"),
+            "draw --keep-hyphens must preserve line-end hyphens: {kh_txt:?}"
+        );
+        assert!(
+            !kh_txt.contains("interventions"),
+            "draw --keep-hyphens must not join broken words: {kh_txt:?}"
+        );
+
+        let conv_kh_txt = tmp.file("converted_keep_hyphens.txt");
+        let (ckh_code, _, ckh_err) = exec(&[
+            "convert",
+            "-F",
+            "txt",
+            "--keep-hyphens",
+            "-o",
+            &conv_kh_txt,
+            &hyphen_pdf,
+        ]);
+        assert_eq!(
+            ckh_code, EXIT_OK,
+            "convert --keep-hyphens stderr: {ckh_err}"
+        );
+        let conv_kh_body = fs::read_to_string(&conv_kh_txt).expect("read converted txt");
+        assert!(
+            conv_kh_body.contains("inter-") && !conv_kh_body.contains("interventions"),
+            "convert --keep-hyphens must preserve trailing hyphens: {conv_kh_body:?}"
+        );
+
+        let (bad_kh_code, _, _) = exec(&[
+            "draw",
+            "-F",
+            "png",
+            "--keep-hyphens",
+            "-o",
+            &tmp.file("bad_kh.png"),
+            &hyphen_pdf,
+        ]);
+        assert_eq!(
+            bad_kh_code, EXIT_USAGE,
+            "--keep-hyphens on PNG must return EXIT_USAGE"
+        );
+
+        // 2. V-16 / Sec 9.3 Step 2 #9: Refused `--pdfua` conversion leaves ZERO file at `-o` and
+        //    ZERO leftover `.rupdf-tmp-*` sibling files.
+        let refused_conv = tmp.file("refused_pdfua.pdf");
+        let (ua_fail_code, _, ua_fail_err) =
+            exec(&["convert", "--pdfua", "1", "-o", &refused_conv, &hyphen_pdf]);
+        assert_ne!(
+            ua_fail_code, EXIT_OK,
+            "untagged PDF convert --pdfua 1 must refuse: {ua_fail_err}"
+        );
+        assert!(
+            !Path::new(&refused_conv).exists(),
+            "refused convert --pdfua must not leave any file at -o"
+        );
+
+        let refused_draw = tmp.file("refused_draw_pdfua.pdf");
+        let (dua_fail_code, _, dua_fail_err) = exec(&[
+            "draw",
+            "-F",
+            "pdf",
+            "-O",
+            "pdfua=1",
+            "-o",
+            &refused_draw,
+            &hyphen_pdf,
+        ]);
+        assert_ne!(
+            dua_fail_code, EXIT_OK,
+            "untagged PDF draw -F pdf -O pdfua=1 must refuse: {dua_fail_err}"
+        );
+        assert!(
+            !Path::new(&refused_draw).exists(),
+            "refused draw -F pdf -O pdfua=1 must not leave any file at -o"
+        );
+
+        let leftover_temps: Vec<String> = fs::read_dir(&tmp.path)
+            .expect("read tmp dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".rupdf-tmp-"))
+            .collect();
+        assert!(
+            leftover_temps.is_empty(),
+            "failed conversions must leave zero .rupdf-tmp-* sibling files: {leftover_temps:?}"
+        );
+
+        // 3. V-05 & Sec 9.3 Step 7: Honest `tag --auto` diagnostics (zero fake `"Figure"` alt),
+        //    `pdfua --report todo.json` withholding `pdfuaid` while open items remain, and
+        //    `tag --answers todo.json` applying human-authored `/Alt`, `/Lang`, and `/Title`.
+        let (puh_code, puh_out, _) = exec(&["pdfua", "--help"]);
+        assert_eq!(puh_code, EXIT_OK);
+        assert!(puh_out.contains("--report") && puh_out.contains("--answers"));
+
+        // Build a tagged PDF containing one Figure element lacking human-authored `/Alt`.
+        let base_file = PdfFile::open(
+            Arc::from(fs::read(&hyphen_pdf).expect("read hyphen pdf")),
+            &PdfOpenOptions::default(),
+        )
+        .expect("open hyphen pdf");
+        let mut teditor = TagEditor::load(&base_file);
+        let root_id = teditor.root();
+        let fig_id = teditor.add_child(root_id, "Figure").expect("add Figure");
+        let fig_file = teditor.commit(&base_file).expect("commit tag tree");
+        let fig_pdf = tmp.file("missing_alt_figure.pdf");
+        save(&fig_file, &fig_pdf, &WriteOptions::default()).expect("save fig pdf");
+
+        let todo_json_path = tmp.file("pdfua_todo.json");
+        let partial_ua_pdf = tmp.file("partial_ua.pdf");
+        let (pu_code, pu_out, pu_err) = exec(&[
+            "pdfua",
+            "--no-auto-tag",
+            "--report",
+            &todo_json_path,
+            "-o",
+            &partial_ua_pdf,
+            "--json",
+            &fig_pdf,
+        ]);
+        assert_eq!(
+            pu_code, EXIT_CHECK_FAILED,
+            "pdfua with missing /Alt/title/lang must exit 3: {pu_err}"
+        );
+        let puj: Value = serde_json::from_str(&pu_out).expect("pdfua json");
+        assert_eq!(puj["marked_pdfua"], false);
+        assert_eq!(puj["figures_missing_alt_count"], 1);
+
+        // Verify `pdfua` withheld the `pdfuaid` XMP marker on the incomplete output.
+        let partial_file = PdfFile::open(
+            Arc::from(fs::read(&partial_ua_pdf).expect("read partial ua")),
+            &PdfOpenOptions::default(),
+        )
+        .expect("open partial ua");
+        assert!(
+            XmpPacket::from_file(&partial_file)
+                .and_then(|x| x.claimed_pdf_ua())
+                .is_none(),
+            "incomplete pdfua output must not claim pdfuaid conformance"
+        );
+
+        // Fill human answers into `todo.json` and apply via `tag --answers`.
+        let mut todo_doc: Value =
+            serde_json::from_str(&fs::read_to_string(&todo_json_path).expect("read todo json"))
+                .expect("parse todo json");
+        assert_eq!(todo_doc["schema"], "rupdf-pdfua-todo-v1");
+        assert_eq!(todo_doc["figures_missing_alt"][0]["id"], fig_id.0);
+        todo_doc["document"]["title"] = Value::String("Policy Review 2026".to_owned());
+        todo_doc["document"]["language"] = Value::String("en-US".to_owned());
+        todo_doc["figures_missing_alt"][0]["alt"] =
+            Value::String("Diagram showing policy workflow stages".to_owned());
+        fs::write(
+            &todo_json_path,
+            serde_json::to_vec_pretty(&todo_doc).expect("encode answers"),
+        )
+        .expect("write answers");
+
+        let answered_pdf = tmp.file("answered_tagged.pdf");
+        let (ans_code, ans_out, ans_err) = exec(&[
+            "tag",
+            "--answers",
+            &todo_json_path,
+            "-o",
+            &answered_pdf,
+            "--json",
+            &fig_pdf,
+        ]);
+        assert_eq!(ans_code, EXIT_OK, "tag --answers stderr: {ans_err}");
+        let ans_json: Value = serde_json::from_str(&ans_out).expect("tag answers json");
+        assert_eq!(ans_json["figures_missing_alt_count"], 0);
+        assert_eq!(ans_json["title"], "Policy Review 2026");
+        assert_eq!(ans_json["language"], "en-US");
+
+        // 4. V-11: CLI `clean -E aes-256 -U secret -P print` keeps screen-reader `ACCESSIBILITY`
+        //    permission enabled (ISO 14289-1 §7.16), and `merge` + `split` succeed cleanly on
+        //    tagged PDFs.
+        let enc_print_pdf = tmp.file("enc_print_accessible.pdf");
+        let (ec_code, _, ec_err) = exec(&[
+            "clean",
+            "-E",
+            "aes-256",
+            "-U",
+            "readerpass",
+            "-P",
+            "print",
+            &answered_pdf,
+            &enc_print_pdf,
+        ]);
+        assert_eq!(ec_code, EXIT_OK, "clean -P print stderr: {ec_err}");
+        let unlocked = PdfFile::open(
+            Arc::from(fs::read(&enc_print_pdf).expect("read enc print")),
+            &PdfOpenOptions {
+                password: Some("readerpass".to_owned()),
+                ..PdfOpenOptions::default()
+            },
+        )
+        .expect("open encrypted pdf");
+        let perms = unlocked.permissions();
+        assert!(
+            perms.allows(Permissions::PRINT),
+            "-P print must permit printing"
+        );
+        assert!(
+            perms.allows(Permissions::ACCESSIBILITY),
+            "-P print must keep screen-reader ACCESSIBILITY enabled (V-11)"
+        );
+
+        let merged_pdf = tmp.file("merged_tagged.pdf");
+        let (mg_code, _, mg_err) = exec(&["merge", "-o", &merged_pdf, &answered_pdf]);
+        assert_eq!(mg_code, EXIT_OK, "merge tagged stderr: {mg_err}");
+
+        // 5. F-04 & CLI registry checks: `redact --help` distinguishes exit 1 vs exit 3, and
+        //    `version --json` / `completions bash` expose `pdfua` (44 commands).
+        let (rh_code, rh_out, _) = exec(&["redact", "--help"]);
+        assert_eq!(rh_code, EXIT_OK);
+        assert!(
+            rh_out.contains("code 1") && rh_out.contains("code 3"),
+            "redact --help must distinguish exit 1 vs exit 3 (F-04): {rh_out}"
+        );
+
+        let (vc_code, vc_out, _) = exec(&["version", "--json"]);
+        assert_eq!(vc_code, EXIT_OK);
+        let vj: Value = serde_json::from_str(&vc_out).expect("version json");
+        assert_eq!(vj["commands"], 44);
+        let (comp_code, comp_out, _) = exec(&["completions", "bash"]);
+        assert_eq!(comp_code, EXIT_OK);
+        assert!(comp_out.contains("pdfua"));
     }
 }

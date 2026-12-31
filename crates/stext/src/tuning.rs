@@ -201,7 +201,7 @@ impl Tuning {
         footnote_size: 0.93,
         footnote_rule_distance: 2.5,
         sidebar_width: 0.6,
-        tagged_share: 0.5,
+        tagged_share: 0.8,
         background_area: 0.5,
         heading_size: 1.15,
         heading_lines: 3,

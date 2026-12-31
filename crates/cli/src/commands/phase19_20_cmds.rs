@@ -3,27 +3,33 @@
 //! - `redact`: search, regex, `PII`, and rectangle redaction with `--preview` (`E-62`).
 //! - `pdfa-convert`: `PDF/A` (`1b`/`1a`/`2b`/`2u`/`2a`/`3b`/`3u`/`3a`/`4`/`4e`/`4f`) archival
 //!   conversion (`E-46`).
-//! - `tag`: structure tree inspection (`--dump`), heuristic auto-tagging (`--auto`), and tag
-//!   attribute editing (`--set-alt`, `--set-role`) (`E-50`, `E-51`).
+//! - `tag`: structure tree inspection (`--dump`), heuristic auto-tagging (`--auto`), human
+//!   accessibility todo export/import (`--report`, `--answers`), and attribute editing (`--set-alt`,
+//!   `--set-role`, `--title`) (`E-50`, `E-51`, `V-05`).
+//! - `pdfua`: end-to-end `PDF/UA` remediation workflow that tags untagged `PDF`s without inventing
+//!   fake `"Figure"` alt text, applies human answers, checks conformance, and stamps the `pdfuaid`
+//!   `XMP` marker only when zero open items remain.
 //! - [`export_separations`]: `CMYK` + spot-plate `PNG` separation export for `draw --separations`
 //!   (`E-65`).
 //! - [`compute_ink_report`]: per-page `CMYK` ink coverage report for `info --ink` (`E-66`).
 //! - [`run_recolor_profile`]: `ICC` output-profile recoloring for `recolor --profile <icc>`
 //!   (`E-68`).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rupdf_codec::encode_flate;
 use rupdf_codec::image::encode::png;
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, SeparationBehavior, Separations};
 use rupdf_core::{CancelToken, Matrix, Rect};
 use rupdf_display::{DisplayList, PageOptions, PagedDocument};
 use rupdf_pdf::PdfDocument;
-use rupdf_pdf::content::page_usage;
+use rupdf_pdf::content::{Operation, OperationParser, Properties, page_usage, write_operations};
 use rupdf_pdf::interactive::{
-    AutoTagOptions, TagEditor, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
+    AutoTagOptions, TagChild, TagEditor, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
 };
 use rupdf_pdf::protect::{
     ActionPolicy, AttachmentCheck, ExtendedPdfAProfile, IccRecolorOptions, PdfAConvertOptions,
@@ -32,14 +38,18 @@ use rupdf_pdf::protect::{
     recolor_to_icc_profile, redact, verify_redacted_bytes_with_options,
 };
 use rupdf_pdf::resource::Loader;
-use rupdf_pdf::syntax::write::{WriteOptions, save};
-use rupdf_pdf::syntax::{File, OpenOptions};
+use rupdf_pdf::syntax::write::{WriteOptions, save, write as write_pdf_bytes};
+use rupdf_pdf::syntax::{Dict, Edit, File, Name, Object, OpenOptions, PdfString, Stream};
+use rupdf_pdf::writer::{Conformance, ConformanceReport, PdfUaLevel, XmpPacket, check_conformance};
 use rupdf_render::{AlphaChannel, Background, Depth, RenderOptions, Renderer, Samples};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
-use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK};
-use crate::output_fmt::{RunIo, build_loader_options};
+use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK, EXIT_RUNTIME};
+use crate::output_fmt::{
+    AtomicOutputPath, RunIo, build_loader_options, is_null_output, save_pdf_atomic,
+    write_output_bytes,
+};
 
 const PROCESS_PLATES: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
 
@@ -118,8 +128,9 @@ fn collect_file_attachment_names(file: &File) -> Vec<String> {
 /// Runs the `redact` subcommand supporting literal text, regex, built-in `PII` patterns,
 /// explicit page rectangles, attachment scrubbing, dry-run `--preview`, and overlay labels.
 ///
-/// Returns [`EXIT_CHECK_FAILED`] (`3`) when `0` matches are found (unless `--allow-empty` is
-/// passed) or when uninspected embedded attachments remain in the output PDF.
+/// Returns [`EXIT_RUNTIME`] (`1`) when redaction fails or post-save verification detects surviving
+/// redacted text in the `PDF` itself, and [`EXIT_CHECK_FAILED`] (`3`) when `0` matches are found
+/// (unless `--allow-empty` is passed) or when uninspected embedded attachments remain.
 ///
 /// # Errors
 ///
@@ -152,9 +163,10 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             "Usage: {} redact [options] <input.pdf>\n\
              \n\
              Permanently redact text, regex matches, PII patterns, or rectangles from a PDF.\n\
-             Exits with code {EXIT_CHECK_FAILED} if 0 matches are found (without --allow-empty),\n\
-             if uninspected attachments remain, or if post-save verification detects surviving\n\
-             terms (including metadata, structure, attachments, or non-standard PDF names).\n\
+             Exits with code {EXIT_RUNTIME} if redaction fails or surviving redacted text is\n\
+             detected in the output PDF (including metadata, structure, or non-standard PDF names),\n\
+             and code {EXIT_CHECK_FAILED} if 0 matches are found (without --allow-empty) or\n\
+             uninspected attachments remain.\n\
              \n\
              Options:\n\
                --text <literal>           Case-insensitive text to redact (repeatable; normalizes\n\
@@ -319,7 +331,21 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     }
 
     let (redacted_file, report) = redact(&file, &loader, &all_areas, &redact_opts, &cancel)?;
-    save(&redacted_file, output_path, &WriteOptions::default())?;
+    let (staged_output, saved_bytes) = if is_null_output(output_path) {
+        (
+            None,
+            write_pdf_bytes(&redacted_file, &WriteOptions::default())?,
+        )
+    } else {
+        let staging = AtomicOutputPath::new(output_path)?;
+        save(
+            &redacted_file,
+            staging.temp_path(),
+            &WriteOptions::default(),
+        )?;
+        let bytes = fs::read(staging.temp_path())?;
+        (Some(staging), bytes)
+    };
 
     let mut warnings = report.warnings.clone();
     if !report.uninspected_attachments.is_empty() {
@@ -334,10 +360,10 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         ));
     }
 
-    // S-01: Mandatory post-save re-open verification over the serialized on-disk PDF bytes
+    // S-01 / V-16: Mandatory post-save re-open verification over the serialized staged PDF bytes
     // (scanning pages, metadata, structure, `/AF`, `/EmbeddedFiles`, `/FileAttachment`, and raw
-    // streams). If any redacted term survives anywhere, delete the unsafe output file immediately.
-    let saved_bytes = fs::read(output_path)?;
+    // streams). Commit to `output_path` ONLY after verification passes; dropping `staged_output`
+    // unlinks the temp file so an unsafe output never appears at `output_path`.
     if let Err(verify_err) = verify_redacted_bytes_with_options(
         &saved_bytes,
         &verify_terms,
@@ -345,11 +371,11 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         password,
         &cancel,
     ) {
-        let _ = fs::remove_file(output_path);
+        drop(staged_output);
         let hint = if scrub_attachments {
-            "output deleted because redacted text survived verification"
+            "output not written because redacted text survived verification"
         } else {
-            "output deleted because redacted text survived verification (pass --scrub-attachments to scrub embedded/associated files)"
+            "output not written because redacted text survived verification (pass --scrub-attachments to scrub embedded/associated files)"
         };
         let detail = format!("post-save redaction verification failed: {verify_err}; {hint}");
         warnings.push(detail.clone());
@@ -380,7 +406,17 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         } else {
             writeln!(io.stderr, "error: {detail}")?;
         }
-        return Ok(EXIT_CHECK_FAILED);
+        // F-04: exit code 3 when uninspected attachments remain; exit code 1 when redacted text
+        // survives in the PDF itself.
+        return Ok(if report.uninspected_attachments.is_empty() {
+            EXIT_RUNTIME
+        } else {
+            EXIT_CHECK_FAILED
+        });
+    }
+
+    if let Some(staging) = staged_output {
+        staging.commit()?;
     }
 
     for warning in &warnings {
@@ -679,7 +715,7 @@ pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult
     )?;
 
     let (converted, report) = convert_to_pdfa(&file, &opts)?;
-    save(&converted, output_path, &WriteOptions::default())?;
+    save_pdf_atomic(&converted, output_path, &WriteOptions::default())?;
 
     if json_mode {
         let actions: Vec<String> = report
@@ -744,7 +780,467 @@ pub(crate) fn run_pdfa_convert(args: &[String], io: &mut RunIo<'_>) -> CliResult
 // tag (E-50, E-51)
 // =========================================================================
 
-/// Runs the `tag` subcommand for heuristic auto-tagging, structure tree editing, and dumping.
+/// Structure element requiring human-authored `/Alt` (or `/ActualText`) before claiming `PDF/UA`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingAltItem {
+    id: usize,
+    role: String,
+    page: Option<usize>,
+}
+
+/// Summary of human-provided edits applied from a `--answers <todo.json>` file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TagAnswersApplied {
+    applied_alts: usize,
+    applied_roles: usize,
+    applied_artifacts: usize,
+    artifact_mcids: Vec<(usize, i64)>,
+    language: Option<String>,
+    title: Option<String>,
+    editor_modified: bool,
+}
+
+fn collect_subtree_mcids(
+    editor: &TagEditor,
+    id: TagNodeId,
+    out: &mut Vec<(usize, i64)>,
+    visited: &mut HashSet<TagNodeId>,
+) {
+    if !visited.insert(id) {
+        return;
+    }
+    let Some(node) = editor.node(id) else {
+        return;
+    };
+    if let Some(pg) = node.page_index {
+        for &mcid in &node.mcids {
+            out.push((pg, mcid));
+        }
+    }
+    for kid in &node.kids {
+        match *kid {
+            TagChild::Mcid { page, mcid } => out.push((page, i64::from(mcid))),
+            TagChild::Elem(child_id) => collect_subtree_mcids(editor, child_id, out, visited),
+            TagChild::Objr { .. } => {}
+        }
+    }
+    for &child_id in &node.children {
+        collect_subtree_mcids(editor, child_id, out, visited);
+    }
+}
+
+/// Rewrites marked-content sequences matching `artifact_mcids` (`(page_index, mcid)`) in page
+/// content streams to `/Artifact BMC` so removed structure elements remain properly marked as
+/// artifacts without leaving an invalid `/S /Artifact` `StructElem` inside `/StructTreeRoot`.
+fn convert_mcids_to_artifacts(file: &File, artifact_mcids: &[(usize, i64)]) -> CliResult<File> {
+    if artifact_mcids.is_empty() {
+        return Ok(file.clone());
+    }
+    let mut by_page: BTreeMap<usize, HashSet<i64>> = BTreeMap::new();
+    for &(page_idx, mcid) in artifact_mcids {
+        by_page.entry(page_idx).or_default().insert(mcid);
+    }
+
+    let mut edit = Edit::new(file);
+    let mut any_changed = false;
+
+    for (page_idx, target_mcids) in by_page {
+        let Ok(page) = file.page(page_idx) else {
+            continue;
+        };
+        let Some(page_id) = page.id() else {
+            continue;
+        };
+
+        // Resolve named `/Resources /Properties` entries carrying an `/MCID` value.
+        let mut named_mcids: HashMap<Name, i64> = HashMap::new();
+        if let Some(res_obj) = page.attribute("Resources")
+            && let Some(res_dict) = file.resolve(res_obj).as_dict()
+            && let Some(props_dict) = file.get(res_dict, "Properties").as_dict()
+        {
+            for (name, val) in props_dict.iter() {
+                if let Some(prop_dict) = file.resolve(val).as_dict()
+                    && let Some(mcid) = file.get(prop_dict, "MCID").as_int()
+                {
+                    named_mcids.insert(name.clone(), mcid);
+                }
+            }
+        }
+
+        // Read all content streams for this page.
+        let contents = file.get(page.dict(), "Contents");
+        let parts = match &contents {
+            Object::Array(arr) => arr.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let mut raw_content = Vec::new();
+        for part in parts {
+            if let Object::Stream(stream) = file.resolve(part) {
+                raw_content.extend_from_slice(&file.stream_bytes(&stream).data);
+                raw_content.push(b'\n');
+            }
+        }
+        if raw_content.is_empty() {
+            continue;
+        }
+
+        let mut ops: Vec<Operation> = OperationParser::new(&raw_content, 64).collect();
+        let mut page_changed = false;
+        for op in &mut ops {
+            if let Operation::BeginMarked { tag, properties } = op {
+                let matched_mcid = match properties {
+                    Some(Properties::Inline(dict)) => file.get(dict, "MCID").as_int(),
+                    Some(Properties::Named(name)) => named_mcids.get(name).copied(),
+                    None => None,
+                };
+                if matched_mcid.is_some_and(|mcid| target_mcids.contains(&mcid)) {
+                    *tag = Name::new("Artifact");
+                    *properties = None;
+                    page_changed = true;
+                }
+            }
+        }
+
+        if page_changed {
+            let encoded = write_operations(&ops);
+            let mut stm_dict = Dict::new();
+            let compressed = encode_flate(&encoded, 6);
+            let stream = if compressed.len() < encoded.len() {
+                stm_dict.set("Filter", Object::name("FlateDecode"));
+                Stream::new(stm_dict, compressed)
+            } else {
+                Stream::new(stm_dict, encoded)
+            };
+            let stm_ref = edit.add(stream);
+            edit.update_dict(page_id, |dict| {
+                dict.set("Contents", Object::Reference(stm_ref));
+            })?;
+            any_changed = true;
+        }
+    }
+
+    Ok(if any_changed {
+        edit.commit()
+    } else {
+        file.clone()
+    })
+}
+
+fn collect_missing_alt_figures(editor: &TagEditor) -> Vec<MissingAltItem> {
+    let mut missing = Vec::new();
+    for (_depth, node) in editor.preorder() {
+        if !matches!(node.role.as_str(), "Figure" | "Formula") {
+            continue;
+        }
+        let has_alt = node.alt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let has_actual = node
+            .actual_text
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_alt && !has_actual {
+            missing.push(MissingAltItem {
+                id: node.id.0,
+                role: node.role.clone(),
+                page: node.page_index.map(|p| p + 1),
+            });
+        }
+    }
+    missing
+}
+
+fn read_document_title(file: &File) -> Option<String> {
+    if let Some(info) = file.get(file.trailer(), "Info").as_dict()
+        && let Object::String(raw) = file.get(info, "Title")
+    {
+        let text = raw.to_text();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    XmpPacket::from_file(file)
+        .and_then(|xmp| xmp.title)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_document_lang(file: &File) -> Option<String> {
+    let root = file.root();
+    if let Object::String(raw) = file.get(&root, "Lang") {
+        let text = raw.to_text();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn apply_document_title_and_xmp(
+    file: &File,
+    title: Option<&str>,
+    claim_pdfua: Option<PdfUaLevel>,
+) -> File {
+    if title.is_none() && claim_pdfua.is_none() {
+        return file.clone();
+    }
+    let mut edit = Edit::new(file);
+    if let Some(title_text) = title {
+        let mut info = file
+            .get(file.trailer(), "Info")
+            .as_dict()
+            .cloned()
+            .unwrap_or_default();
+        info.set("Title", Object::String(PdfString::from_text(title_text)));
+        let info_ref = edit.add(info);
+        edit.set_trailer_entry("Info", Some(Object::Reference(info_ref)));
+    }
+    let mut vp = file
+        .get(&file.root(), "ViewerPreferences")
+        .as_dict()
+        .cloned()
+        .unwrap_or_default();
+    vp.set("DisplayDocTitle", Object::Bool(true));
+    edit.update_root(|root| {
+        root.set("ViewerPreferences", vp);
+    });
+
+    let mut xmp = XmpPacket::from_file(file).unwrap_or_default();
+    if let Some(title_text) = title {
+        xmp.title = Some(title_text.to_owned());
+    }
+    if let Some(level) = claim_pdfua {
+        xmp.set_conformance(Conformance::pdf_ua(level));
+    }
+    xmp.write_to_edit(&mut edit);
+    edit.commit()
+}
+
+fn parse_pdfua_level(raw: &str) -> CliResult<PdfUaLevel> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "ua1" | "ua-1" | "pdfua-1" | "pdf/ua-1" => Ok(PdfUaLevel::Ua1),
+        "2" | "ua2" | "ua-2" | "pdfua-2" | "pdf/ua-2" => Ok(PdfUaLevel::Ua2),
+        other => Err(CliError::usage(format!(
+            "unknown --level {other:?}; expected 1 or 2"
+        ))),
+    }
+}
+
+fn apply_tag_answers_value(editor: &mut TagEditor, root: &Value) -> CliResult<TagAnswersApplied> {
+    let obj = root
+        .as_object()
+        .ok_or_else(|| CliError::usage("--answers JSON root must be an object"))?;
+    let mut applied = TagAnswersApplied::default();
+
+    let doc_obj = obj.get("document").and_then(Value::as_object);
+    let lang_val = doc_obj
+        .and_then(|d| d.get("language").or_else(|| d.get("lang")))
+        .or_else(|| obj.get("language").or_else(|| obj.get("lang")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(language) = lang_val {
+        editor.set_document_lang(Some(language.to_owned()));
+        applied.language = Some(language.to_owned());
+        applied.editor_modified = true;
+    }
+
+    let title_val = doc_obj
+        .and_then(|d| d.get("title"))
+        .or_else(|| obj.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(title) = title_val {
+        applied.title = Some(title.to_owned());
+    }
+
+    let figure_items = obj
+        .get("figures_missing_alt")
+        .or_else(|| obj.get("figures"))
+        .or_else(|| obj.get("items"))
+        .and_then(Value::as_array);
+    if let Some(items) = figure_items {
+        for item in items {
+            let Some(entry) = item.as_object() else {
+                return Err(CliError::usage(
+                    "each entry in --answers figures_missing_alt must be an object",
+                ));
+            };
+            let id_u64 = entry
+                .get("id")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| CliError::usage("--answers figure entry is missing numeric 'id'"))?;
+            let id = TagNodeId(usize::try_from(id_u64).map_err(|_| {
+                CliError::usage(format!("--answers node id {id_u64} exceeds usize"))
+            })?);
+
+            if entry
+                .get("mark_artifact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                // Remove the element from `/StructTreeRoot` instead of setting `/S /Artifact`
+                // (invalid in PDF/UA-1 ISO 14289-1 §7.1), recording its `(page, mcid)` sequences
+                // so page content streams are rewritten to `/Artifact BMC`.
+                let mut visited = HashSet::new();
+                collect_subtree_mcids(editor, id, &mut applied.artifact_mcids, &mut visited);
+                editor.remove_node(id)?;
+                applied.applied_artifacts += 1;
+                applied.editor_modified = true;
+                continue;
+            }
+            if let Some(alt) = entry
+                .get("alt")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                editor.set_alt_text(id, Some(alt.to_owned()))?;
+                applied.applied_alts += 1;
+                applied.editor_modified = true;
+            }
+            if let Some(role) = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && editor.node(id).is_some_and(|n| n.role != role)
+            {
+                editor.set_role(id, role)?;
+                applied.applied_roles += 1;
+                applied.editor_modified = true;
+            }
+        }
+    }
+
+    if let Some(overrides) = obj.get("role_overrides").and_then(Value::as_array) {
+        for item in overrides {
+            let Some(entry) = item.as_object() else {
+                return Err(CliError::usage(
+                    "each entry in --answers role_overrides must be an object",
+                ));
+            };
+            let id_u64 = entry.get("id").and_then(Value::as_u64).ok_or_else(|| {
+                CliError::usage("--answers role_overrides entry is missing numeric 'id'")
+            })?;
+            let role = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CliError::usage("--answers role_overrides entry is missing 'role'")
+                })?;
+            let id = TagNodeId(usize::try_from(id_u64).map_err(|_| {
+                CliError::usage(format!("--answers node id {id_u64} exceeds usize"))
+            })?);
+            editor.set_role(id, role)?;
+            applied.applied_roles += 1;
+            applied.editor_modified = true;
+        }
+    }
+
+    Ok(applied)
+}
+
+fn apply_tag_answers_file(editor: &mut TagEditor, path: &str) -> CliResult<TagAnswersApplied> {
+    let text = fs::read_to_string(path)
+        .map_err(|err| CliError::runtime(format!("cannot read --answers file {path:?}: {err}")))?;
+    let value: Value = serde_json::from_str(&text)?;
+    apply_tag_answers_value(editor, &value)
+}
+
+fn answers_applied_json(applied: &TagAnswersApplied) -> Value {
+    json!({
+        "applied_alts": applied.applied_alts,
+        "applied_artifacts": applied.applied_artifacts,
+        "applied_roles": applied.applied_roles,
+        "language": applied.language,
+        "title": applied.title,
+    })
+}
+
+fn missing_alt_json_list(items: &[MissingAltItem]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            json!({
+                "id": item.id,
+                "role": item.role,
+                "page": item.page,
+                "alt": "",
+                "mark_artifact": false,
+            })
+        })
+        .collect()
+}
+
+fn build_pdfua_todo_report(
+    input_path: &str,
+    target_level: Option<PdfUaLevel>,
+    title: Option<&str>,
+    language: Option<&str>,
+    missing_alt: &[MissingAltItem],
+    conformance: Option<&ConformanceReport>,
+) -> Value {
+    let violations_json: Vec<Value> = conformance.map_or_else(Vec::new, |rep| {
+        rep.violations
+            .iter()
+            .map(|v| {
+                json!({
+                    "standard": v.standard,
+                    "clause": v.clause,
+                    "message": v.message,
+                    "object": v.object.map(|id| id.number),
+                })
+            })
+            .collect()
+    });
+    json!({
+        "schema": "rupdf-pdfua-todo-v1",
+        "input": input_path,
+        "target": target_level.map(PdfUaLevel::label),
+        "instructions": "Fill in document title/language and each non-decorative figure's 'alt' text (or set 'mark_artifact': true for decorative figures), then re-run with --answers <this-file>.",
+        "document": {
+            "title": title.unwrap_or(""),
+            "missing_title": title.is_none(),
+            "language": language.unwrap_or(""),
+            "missing_language": language.is_none(),
+        },
+        "figures_missing_alt": missing_alt_json_list(missing_alt),
+        "role_overrides": [],
+        "remaining_violations": violations_json,
+    })
+}
+
+fn write_missing_alt_summary(io: &mut RunIo<'_>, missing_alt: &[MissingAltItem]) -> CliResult<()> {
+    if missing_alt.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        io.stdout,
+        "Human review required: {} Figure/Formula element(s) still lack /Alt text (RuPDF never fabricates placeholder \"Figure\" descriptions):",
+        missing_alt.len()
+    )?;
+    for item in missing_alt.iter().take(20) {
+        match item.page {
+            Some(page) => writeln!(io.stdout, "  - #{} <{}> (page {page})", item.id, item.role)?,
+            None => writeln!(io.stdout, "  - #{} <{}>", item.id, item.role)?,
+        }
+    }
+    if missing_alt.len() > 20 {
+        writeln!(io.stdout, "  ... and {} more", missing_alt.len() - 20)?;
+    }
+    writeln!(
+        io.stdout,
+        "Tip: export --report todo.json, fill in descriptions (or mark_artifact), then apply with --answers todo.json (or --set-alt <id=text>)."
+    )?;
+    Ok(())
+}
+
+/// Runs the `tag` subcommand for heuristic auto-tagging, structure tree editing, human todo
+/// export/import, and tree dumping.
 ///
 /// # Errors
 ///
@@ -758,8 +1254,11 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             LongFlag::switch("auto"),
             LongFlag::switch("force"),
             LongFlag::value("lang"),
+            LongFlag::value("title"),
             LongFlag::value("set-alt"),
             LongFlag::value("set-role"),
+            LongFlag::value("report"),
+            LongFlag::value("answers"),
             LongFlag::switch("dump"),
         ],
         stop_at_first_positional: false,
@@ -772,16 +1271,22 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             io.stdout,
             "Usage: {} tag [options] <input.pdf>\n\
              \n\
-             Auto-tag untagged PDFs, edit logical structure attributes, or dump the tag tree.\n\
+             Auto-tag untagged PDFs, edit logical structure attributes, export/apply human\n\
+             accessibility todo lists, or dump the tag tree.\n\
+             Note: --auto never invents fake \"Figure\" alt text; figures without human-authored\n\
+             descriptions are reported so you can fill them in via --report / --answers or --set-alt.\n\
              \n\
              Options:\n\
                --auto                 Heuristically auto-tag an untagged PDF\n\
                --force                Replace existing tags when used with --auto\n\
                --lang <bcp47>         Set document language tag (/Catalog /Lang)\n\
+               --title <text>         Set document title (/Info /Title, XMP dc:title, DisplayDocTitle)\n\
                --set-alt <id=text>    Set /Alt text on structure node <id> (repeatable)\n\
                --set-role <id=role>   Set structure role /S on node <id> (repeatable)\n\
+               --report <todo.json>   Write human-actionable missing-/Alt and metadata todo JSON\n\
+               --answers <todo.json>  Apply filled-in alt text, artifact flags, roles, lang, and title\n\
                --dump                 Print the document logical structure tree\n\
-               -o, --output <out.pdf> Save modified PDF (required when modifying)\n\
+               -o, --output <out.pdf> Save modified PDF atomically (required when modifying)\n\
                -p, --password <pw>    Password for encrypted PDFs\n\
                --json                 Emit JSON structure summary",
             io.program
@@ -797,6 +1302,9 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let set_alts = parsed.long_values("set-alt");
     let set_roles = parsed.long_values("set-role");
     let lang = parsed.long_value("lang");
+    let cli_title = parsed.long_value("title");
+    let report_path = parsed.long_value("report");
+    let answers_path = parsed.long_value("answers");
 
     let raw: Arc<[u8]> = fs::read(input_path)?.into();
     let mut file = File::open(
@@ -827,33 +1335,86 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     }
 
     let mut editor = TagEditor::load(&file);
-    if !set_alts.is_empty() || !set_roles.is_empty() || (lang.is_some() && !do_auto) {
-        if let Some(language) = lang {
-            editor.set_document_lang(Some(language.to_owned()));
+    let mut editor_dirty = false;
+    let mut answers_title: Option<String> = None;
+    let mut answers_applied: Option<TagAnswersApplied> = None;
+
+    if let Some(ans_path) = answers_path {
+        let applied = apply_tag_answers_file(&mut editor, ans_path)?;
+        if applied.editor_modified {
+            editor_dirty = true;
         }
-        for spec_str in set_roles {
-            let (id, role) = parse_node_assignment(spec_str, "--set-role")?;
-            editor.set_role(id, role)?;
-        }
-        for spec_str in set_alts {
-            let (id, alt) = parse_node_assignment(spec_str, "--set-alt")?;
-            editor.set_alt_text(id, Some(alt.to_owned()))?;
-        }
+        answers_title = applied.title.clone();
+        answers_applied = Some(applied);
+    }
+
+    if let Some(language) = lang
+        && (!do_auto
+            || answers_path.is_some()
+            || read_document_lang(&file).as_deref() != Some(language))
+    {
+        editor.set_document_lang(Some(language.to_owned()));
+        editor_dirty = true;
+    }
+    for spec_str in set_roles {
+        let (id, role) = parse_node_assignment(spec_str, "--set-role")?;
+        editor.set_role(id, role)?;
+        editor_dirty = true;
+    }
+    for spec_str in set_alts {
+        let (id, alt) = parse_node_assignment(spec_str, "--set-alt")?;
+        editor.set_alt_text(id, Some(alt.to_owned()))?;
+        editor_dirty = true;
+    }
+    if editor_dirty {
         file = editor.commit(&file)?;
+        if let Some(ref applied) = answers_applied
+            && !applied.artifact_mcids.is_empty()
+        {
+            file = convert_mcids_to_artifacts(&file, &applied.artifact_mcids)?;
+        }
         modified = true;
+    }
+
+    let title_override = cli_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(answers_title);
+    if let Some(ref title_text) = title_override {
+        file = apply_document_title_and_xmp(&file, Some(title_text), None);
+        modified = true;
+    }
+
+    let missing_alt = collect_missing_alt_figures(&editor);
+    let current_title = read_document_title(&file);
+    let current_lang = read_document_lang(&file);
+
+    if let Some(rep_path) = report_path {
+        let todo_json = build_pdfua_todo_report(
+            input_path,
+            None,
+            current_title.as_deref(),
+            current_lang.as_deref(),
+            &missing_alt,
+            None,
+        );
+        let mut bytes = serde_json::to_vec_pretty(&todo_json)?;
+        bytes.push(b'\n');
+        write_output_bytes(io, Some(rep_path), &bytes)?;
     }
 
     let saved_output = if modified {
         let dest = output_path.ok_or_else(|| {
             CliError::usage("tag requires -o / --output <out.pdf> when modifying a PDF")
         })?;
-        save(&file, dest, &WriteOptions::default())?;
+        save_pdf_atomic(&file, dest, &WriteOptions::default())?;
         Some(dest)
     } else {
         None
     };
 
-    let show_dump = do_dump || !modified;
+    let show_dump = do_dump || (!modified && report_path.is_none());
     if json_mode {
         let nodes: Vec<Value> = editor
             .preorder()
@@ -887,25 +1448,50 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             "command": "tag",
             "input": input_path,
             "output": saved_output,
+            "report": report_path,
+            "title": current_title,
+            "language": current_lang,
             "node_count": nodes.len(),
+            "figures_missing_alt_count": missing_alt.len(),
+            "figures_missing_alt": missing_alt_json_list(&missing_alt),
+            "answers_applied": answers_applied.as_ref().map(answers_applied_json),
             "auto_tag": auto_json,
             "nodes": if show_dump { Value::Array(nodes) } else { Value::Null },
         }))?;
         return Ok(());
     }
 
-    if let Some(report) = auto_report {
+    if let Some(ref applied) = answers_applied {
         writeln!(
             io.stdout,
-            "Auto-tagged {} page(s): {} headings, {} paragraphs, {} lists ({} items), {} figures ({} MCIDs)",
-            report.pages_tagged,
-            report.headings,
-            report.paragraphs,
-            report.lists,
-            report.list_items,
-            report.figures,
-            report.total_mcids
+            "Applied --answers: {} alt(s), {} artifact(s), {} role override(s)",
+            applied.applied_alts, applied.applied_artifacts, applied.applied_roles
         )?;
+    }
+
+    if let Some(report) = auto_report {
+        if report.skipped_already_tagged {
+            writeln!(
+                io.stdout,
+                "Document already has structure tags (preserved; pass --force to re-tag)."
+            )?;
+        } else {
+            writeln!(
+                io.stdout,
+                "Auto-tagged {} page(s): {} headings, {} paragraphs, {} lists ({} items), {} figures ({} MCIDs)",
+                report.pages_tagged,
+                report.headings,
+                report.paragraphs,
+                report.lists,
+                report.list_items,
+                report.figures,
+                report.total_mcids
+            )?;
+        }
+    }
+    write_missing_alt_summary(io, &missing_alt)?;
+    if let Some(rep_path) = report_path {
+        writeln!(io.stdout, "Wrote accessibility todo report -> {rep_path}")?;
     }
     if let Some(dest) = saved_output {
         writeln!(io.stdout, "Saved tagged PDF -> {dest}")?;
@@ -914,6 +1500,297 @@ pub(crate) fn run_tag(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         write!(io.stdout, "{}", editor.dump_tree())?;
     }
     Ok(())
+}
+
+// =========================================================================
+// pdfua (V-05 / Audit Sec 9.3 Step 7)
+// =========================================================================
+
+/// Runs the `pdfua` guided `PDF/UA` remediation workflow: auto-tags untagged `PDF`s (without
+/// fabricating `"Figure"` alt text), applies human answers (`--answers`, `--lang`, `--title`),
+/// exports remaining human todo items (`--report`), checks built-in `PDF/UA` conformance, and
+/// stamps the `pdfuaid` `XMP` marker ONLY when zero open items and zero built-in violations remain.
+///
+/// Returns [`EXIT_OK`] (`0`) when ready (zero open items and zero built-in violations), or
+/// [`EXIT_CHECK_FAILED`] (`3`) when human answers or conformance violations remain.
+///
+/// # Errors
+///
+/// Returns [`CliError`] on invalid flags, unreadable input/answers files, or I/O failures.
+pub(crate) fn run_pdfua(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
+    let spec = FlagSpec {
+        short: "p:o:",
+        long: &[
+            LongFlag::value("password"),
+            LongFlag::value("output"),
+            LongFlag::value("level"),
+            LongFlag::value("report"),
+            LongFlag::value("answers"),
+            LongFlag::value("lang"),
+            LongFlag::value("title"),
+            LongFlag::switch("force"),
+            LongFlag::switch("no-auto-tag"),
+        ],
+        stop_at_first_positional: false,
+    };
+    let parsed = ParsedArgs::parse(args, &spec)?;
+    let json_mode = parsed.json || io.global_json;
+
+    if parsed.help || parsed.positionals().is_empty() {
+        writeln!(
+            io.stdout,
+            "Usage: {} pdfua [options] <input.pdf>\n\
+             \n\
+             Prepare a PDF toward PDF/UA accessibility, export remaining human-authored todo items\n\
+             (--report todo.json), apply answers (--answers todo.json), and validate.\n\
+             The pdfuaid XMP conformance marker is written ONLY when zero missing figure /Alt\n\
+             descriptions, zero missing metadata items, and zero built-in PDF/UA violations remain.\n\
+             Exit codes: 0 = no built-in issues detected (verify externally with veraPDF),\n\
+             3 = human review items or conformance violations remain.\n\
+             \n\
+             Options:\n\
+               --level <1|2>          Target PDF/UA level: 1 (PDF/UA-1, default) or 2 (PDF/UA-2)\n\
+               --report <todo.json>   Write human-actionable todo JSON (missing /Alt, title, lang, violations)\n\
+               --answers <todo.json>  Apply filled-in alt text, artifact flags, roles, lang, and title\n\
+               --lang <bcp47>         Set document language tag (/Catalog /Lang, e.g. en-US)\n\
+               --title <text>         Set document title (/Info /Title, XMP dc:title, DisplayDocTitle)\n\
+               --force                Replace existing structure tags during auto-tagging\n\
+               --no-auto-tag          Skip automatic tagging; only apply answers and check conformance\n\
+               -o, --output <out.pdf> Save remediated PDF atomically\n\
+               -p, --password <pw>    Password for encrypted input PDFs\n\
+               --json                 Emit JSON PDF/UA workflow summary",
+            io.program
+        )?;
+        return Ok(EXIT_OK);
+    }
+
+    let input_path = &parsed.positionals()[0];
+    let password = parsed.value('p').or_else(|| parsed.long_value("password"));
+    let output_path = parsed.value('o').or_else(|| parsed.long_value("output"));
+    let target_level = parsed
+        .long_value("level")
+        .map(parse_pdfua_level)
+        .transpose()?
+        .unwrap_or(PdfUaLevel::Ua1);
+    let report_path = parsed.long_value("report");
+    let answers_path = parsed.long_value("answers");
+    let cli_lang = parsed.long_value("lang");
+    let cli_title = parsed.long_value("title");
+    let no_auto_tag = parsed.has_long("no-auto-tag");
+
+    let raw: Arc<[u8]> = fs::read(input_path)?.into();
+    let mut file = File::open(
+        raw,
+        &OpenOptions {
+            password: password.map(str::to_owned),
+            ..OpenOptions::default()
+        },
+    )?;
+
+    let mut auto_report = None;
+    if !no_auto_tag {
+        let mut opts = AutoTagOptions::default();
+        opts.language = cli_lang.map(str::to_owned);
+        opts.overwrite = if parsed.has_long("force") {
+            TagOverwritePolicy::ReplaceExisting
+        } else {
+            TagOverwritePolicy::PreserveExisting
+        };
+        let (tagged, report) = auto_tag_pdf(&file, &opts)?;
+        if !report.skipped_already_tagged {
+            file = tagged;
+        }
+        auto_report = Some(report);
+    }
+
+    let mut editor = TagEditor::load(&file);
+    let mut editor_dirty = false;
+    let mut answers_title: Option<String> = None;
+    let mut answers_applied: Option<TagAnswersApplied> = None;
+    if let Some(ans_path) = answers_path {
+        let applied = apply_tag_answers_file(&mut editor, ans_path)?;
+        if applied.editor_modified {
+            editor_dirty = true;
+        }
+        answers_title = applied.title.clone();
+        answers_applied = Some(applied);
+    }
+    if let Some(language) = cli_lang
+        && (answers_path.is_some() || read_document_lang(&file).as_deref() != Some(language))
+    {
+        editor.set_document_lang(Some(language.to_owned()));
+        editor_dirty = true;
+    }
+    if editor_dirty {
+        file = editor.commit(&file)?;
+        if let Some(ref applied) = answers_applied
+            && !applied.artifact_mcids.is_empty()
+        {
+            file = convert_mcids_to_artifacts(&file, &applied.artifact_mcids)?;
+        }
+    }
+
+    let title_override = cli_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or(answers_title);
+    if let Some(ref title_text) = title_override {
+        file = apply_document_title_and_xmp(&file, Some(title_text), None);
+    }
+
+    let missing_alt = collect_missing_alt_figures(&editor);
+    let current_title = read_document_title(&file);
+    let current_lang = read_document_lang(&file);
+    let human_items_complete =
+        missing_alt.is_empty() && current_title.is_some() && current_lang.is_some();
+
+    // Test candidate with pdfuaid XMP marker and commit it ONLY when zero human items and zero
+    // built-in PDF/UA conformance violations remain (Audit Sec 9.3 Step 7).
+    let (marked_pdfua, conformance) = if human_items_complete {
+        let candidate =
+            apply_document_title_and_xmp(&file, current_title.as_deref(), Some(target_level));
+        let report = check_conformance(&candidate, Conformance::pdf_ua(target_level));
+        if report.is_conformant() {
+            file = candidate;
+            (true, report)
+        } else {
+            (
+                false,
+                check_conformance(&file, Conformance::pdf_ua(target_level)),
+            )
+        }
+    } else {
+        (
+            false,
+            check_conformance(&file, Conformance::pdf_ua(target_level)),
+        )
+    };
+
+    if let Some(rep_path) = report_path {
+        let todo_json = build_pdfua_todo_report(
+            input_path,
+            Some(target_level),
+            current_title.as_deref(),
+            current_lang.as_deref(),
+            &missing_alt,
+            Some(&conformance),
+        );
+        let mut bytes = serde_json::to_vec_pretty(&todo_json)?;
+        bytes.push(b'\n');
+        write_output_bytes(io, Some(rep_path), &bytes)?;
+    }
+
+    if let Some(dest) = output_path {
+        save_pdf_atomic(&file, dest, &WriteOptions::default())?;
+    }
+
+    let exit_code = if marked_pdfua {
+        EXIT_OK
+    } else {
+        EXIT_CHECK_FAILED
+    };
+
+    if json_mode {
+        let violations: Vec<Value> = conformance
+            .violations
+            .iter()
+            .map(|v| {
+                json!({
+                    "standard": v.standard,
+                    "clause": v.clause,
+                    "message": v.message,
+                    "object": v.object.map(|id| id.number),
+                })
+            })
+            .collect();
+        let auto_json = auto_report.as_ref().map(|r| {
+            json!({
+                "pages_tagged": r.pages_tagged,
+                "headings": r.headings,
+                "paragraphs": r.paragraphs,
+                "lists": r.lists,
+                "list_items": r.list_items,
+                "figures": r.figures,
+                "total_mcids": r.total_mcids,
+                "skipped_already_tagged": r.skipped_already_tagged,
+            })
+        });
+        io.write_json(&json!({
+            "command": "pdfua",
+            "input": input_path,
+            "output": output_path,
+            "report": report_path,
+            "target": target_level.label(),
+            "marked_pdfua": marked_pdfua,
+            "title": current_title,
+            "language": current_lang,
+            "figures_missing_alt_count": missing_alt.len(),
+            "figures_missing_alt": missing_alt_json_list(&missing_alt),
+            "remaining_violations": violations.len(),
+            "violations": violations,
+            "answers_applied": answers_applied.as_ref().map(answers_applied_json),
+            "auto_tag": auto_json,
+        }))?;
+        return Ok(exit_code);
+    }
+
+    if let Some(ref applied) = answers_applied {
+        writeln!(
+            io.stdout,
+            "Applied --answers: {} alt(s), {} artifact(s), {} role override(s)",
+            applied.applied_alts, applied.applied_artifacts, applied.applied_roles
+        )?;
+    }
+
+    writeln!(
+        io.stdout,
+        "PDF/UA Workflow ({}): {}",
+        target_level.label(),
+        if marked_pdfua {
+            "READY (pdfuaid marker written; verify externally with veraPDF)"
+        } else {
+            "INCOMPLETE (pdfuaid marker withheld until open items are resolved)"
+        }
+    )?;
+    if current_title.is_none() {
+        writeln!(
+            io.stdout,
+            "  - Missing document title (set --title <text> or document.title in --answers)"
+        )?;
+    }
+    if current_lang.is_none() {
+        writeln!(
+            io.stdout,
+            "  - Missing document language (set --lang <bcp47> or document.language in --answers)"
+        )?;
+    }
+    write_missing_alt_summary(io, &missing_alt)?;
+    if !conformance.violations.is_empty() {
+        writeln!(
+            io.stdout,
+            "Built-in {} violations remaining ({}):",
+            target_level.label(),
+            conformance.violations.len()
+        )?;
+        for violation in conformance.violations.iter().take(20) {
+            writeln!(io.stdout, "  - {violation}")?;
+        }
+        if conformance.violations.len() > 20 {
+            writeln!(
+                io.stdout,
+                "  ... and {} more",
+                conformance.violations.len() - 20
+            )?;
+        }
+    }
+    if let Some(rep_path) = report_path {
+        writeln!(io.stdout, "Wrote PDF/UA todo report -> {rep_path}")?;
+    }
+    if let Some(dest) = output_path {
+        writeln!(io.stdout, "Saved PDF -> {dest}")?;
+    }
+    Ok(exit_code)
 }
 
 fn parse_node_assignment<'a>(spec: &'a str, flag: &str) -> CliResult<(TagNodeId, &'a str)> {
@@ -1362,5 +2239,133 @@ mod tests {
         assert!(quote_pat.contains('\u{201C}'));
         assert!(quote_pat.contains('\u{201D}'));
         assert!(quote_pat.contains(r"\(v1\.0\)"));
+    }
+
+    #[test]
+    fn beta5_tag_missing_alt_and_answers_workflow_handles_alt_artifact_and_roles() {
+        assert_eq!(parse_pdfua_level("1").expect("ua1"), PdfUaLevel::Ua1);
+        assert_eq!(parse_pdfua_level("pdf/ua-2").expect("ua2"), PdfUaLevel::Ua2);
+        assert!(parse_pdfua_level("3").is_err());
+
+        let mut editor = TagEditor::new_empty();
+        let root = editor.root();
+        let fig_missing = editor
+            .add_child(root, "Figure")
+            .expect("add missing-alt figure");
+        let fig_decorative = editor
+            .add_child(root, "Figure")
+            .expect("add decorative figure");
+        let fig_described = editor
+            .add_child(root, "Figure")
+            .expect("add described figure");
+        editor
+            .set_alt_text(
+                fig_described,
+                Some("Quarterly revenue bar chart".to_owned()),
+            )
+            .expect("set alt");
+        let heading = editor.add_child(root, "P").expect("add heading candidate");
+
+        let before = collect_missing_alt_figures(&editor);
+        assert_eq!(before.len(), 2);
+        assert_eq!(before[0].id, fig_missing.0);
+        assert_eq!(before[1].id, fig_decorative.0);
+
+        let answers = json!({
+            "document": {
+                "title": "Accessible Annual Report",
+                "language": "en-US"
+            },
+            "figures_missing_alt": [
+                {
+                    "id": fig_missing.0,
+                    "role": "Figure",
+                    "alt": "System architecture diagram",
+                    "mark_artifact": false
+                },
+                {
+                    "id": fig_decorative.0,
+                    "role": "Figure",
+                    "alt": "",
+                    "mark_artifact": true
+                }
+            ],
+            "role_overrides": [
+                { "id": heading.0, "role": "H1" }
+            ]
+        });
+        let applied = apply_tag_answers_value(&mut editor, &answers).expect("apply answers");
+        assert_eq!(applied.applied_alts, 1);
+        assert_eq!(applied.applied_artifacts, 1);
+        assert_eq!(applied.applied_roles, 1);
+        assert_eq!(applied.language.as_deref(), Some("en-US"));
+        assert_eq!(applied.title.as_deref(), Some("Accessible Annual Report"));
+        assert!(applied.editor_modified);
+
+        assert!(
+            collect_missing_alt_figures(&editor).is_empty(),
+            "all figures must now have /Alt or be marked Artifact"
+        );
+        assert_eq!(
+            editor.node(fig_missing).expect("fig").alt.as_deref(),
+            Some("System architecture diagram")
+        );
+        assert!(
+            editor.node(fig_decorative).is_none(),
+            "mark_artifact must remove decorative Figure from StructTreeRoot (no invalid /S /Artifact)"
+        );
+        assert_eq!(editor.node(heading).expect("heading").role, "H1");
+
+        // Verify `convert_mcids_to_artifacts` rewrites matching `/Figure << /MCID 0 >> BDC`
+        // into `/Artifact BMC` while leaving untouched MCIDs intact.
+        let mut edit = Edit::new(&File::empty());
+        let content_ref = edit.add(Stream::new(
+            Dict::new(),
+            b"/Figure << /MCID 0 >> BDC 0 0 10 10 re f EMC /P << /MCID 1 >> BDC EMC".to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(100),
+            ],
+        );
+        page.set("Contents", Object::Reference(content_ref));
+        edit.insert_page(0, page).expect("insert page");
+        let rewritten =
+            convert_mcids_to_artifacts(&edit.commit(), &[(0, 0)]).expect("rewrite artifacts");
+        let page0 = rewritten.page(0).expect("page 0");
+        let Object::Stream(stream) = rewritten.get(page0.dict(), "Contents") else {
+            panic!("expected single rewritten content stream");
+        };
+        let bytes = rewritten.stream_bytes(&stream).data;
+        let ops: Vec<Operation> = OperationParser::new(&bytes, 64).collect();
+        assert!(
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Operation::BeginMarked {
+                        tag,
+                        properties: None
+                    } if *tag == "Artifact"
+                )
+            }),
+            "removed Figure MCID 0 must be rewritten to /Artifact BMC: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Operation::BeginMarked {
+                        tag,
+                        properties: Some(Properties::Inline(d))
+                    } if *tag == "P" && rewritten.get(d, "MCID").as_int() == Some(1)
+                )
+            }),
+            "untouched /P MCID 1 must stay intact: {ops:?}"
+        );
     }
 }

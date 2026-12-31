@@ -169,7 +169,11 @@ pub(super) fn decode_as(
         convert_ycc(&mut image.data, samples);
     }
     if samples == 4 && inks == Inks::AdobeInverted && markers.adobe.is_some() {
-        for sample in &mut image.data {
+        let (chunks, tail) = image.data.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = (!u64::from_ne_bytes(*chunk)).to_ne_bytes();
+        }
+        for sample in tail {
             *sample = !*sample;
         }
     }
@@ -293,7 +297,8 @@ impl<'a> Markers<'a> {
         }
         let scans = data.get(scan_at..).unwrap_or_default();
         if read_full {
-            markers.has_end = scans.windows(2).any(|pair| pair == [0xff, 0xd9]);
+            markers.has_end = scans.ends_with(&[0xff, 0xd9])
+                || scans.windows(2).rev().any(|pair| pair == [0xff, 0xd9]);
         }
         if markers.height == 0 && height_at > 0 {
             // DNL, the "define number of lines" marker.

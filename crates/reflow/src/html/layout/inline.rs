@@ -1,5 +1,6 @@
 //! Lines of text: shaping, breaking, and placing.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rupdf_core::text::{BaseDirection, BidiParagraph, line_breaks, visual_order};
@@ -20,6 +21,58 @@ use crate::html::css::{
 };
 use crate::html::dom::NodeId;
 use crate::html::resource::{ChosenFont, Fonts};
+
+/// Maximum unique shaped words retained per thread-local [`WordShapeCache`].
+const MAX_CACHED_WORDS: usize = 32_768;
+
+/// Maximum byte length of a single word inserted into [`WordShapeCache`].
+const MAX_CACHED_WORD_BYTES: usize = 64;
+
+/// Thread-local cache of shaped glyphs for repeated simple LTR words, keyed by font ID, language,
+/// and text.
+#[derive(Default)]
+pub(super) struct WordShapeCache {
+    buckets: Vec<((u64, Box<str>), HashMap<Box<str>, Arc<[ShapedGlyph]>>)>,
+    total: usize,
+}
+
+impl WordShapeCache {
+    fn shape_word(
+        &mut self,
+        font: &Font,
+        word: &str,
+        options: &ShapeOptions,
+    ) -> Arc<[ShapedGlyph]> {
+        let font_id = font.id();
+        let lang = options.language.as_deref().unwrap_or("");
+        if let Some((_, table)) = self
+            .buckets
+            .iter()
+            .find(|((id, l), _)| *id == font_id && &**l == lang)
+            && let Some(cached) = table.get(word)
+        {
+            return Arc::clone(cached);
+        }
+        let glyphs: Arc<[ShapedGlyph]> = shape(font, word, options).into();
+        if word.len() <= MAX_CACHED_WORD_BYTES && self.total < MAX_CACHED_WORDS {
+            let table = if let Some(pos) = self
+                .buckets
+                .iter()
+                .position(|((id, l), _)| *id == font_id && &**l == lang)
+            {
+                &mut self.buckets[pos].1
+            } else {
+                self.buckets
+                    .push(((font_id, Box::from(lang)), HashMap::new()));
+                &mut self.buckets.last_mut().expect("bucket just pushed").1
+            };
+            if table.insert(Box::from(word), Arc::clone(&glyphs)).is_none() {
+                self.total += 1;
+            }
+        }
+        glyphs
+    }
+}
 
 /// Longest word that is hyphenated, in bytes.
 const MAX_WORD: usize = 128;
@@ -68,6 +121,8 @@ pub(in crate::html) struct TextRun {
     pub(in crate::html) is_upright: bool,
     /// Whether this is a hyphen that is not in the text.
     pub(in crate::html) is_hyphen: bool,
+    /// Whether this run renders a list item's generated `::marker` label.
+    pub(in crate::html) is_marker: bool,
     pub(in crate::html) x: f32,
     pub(in crate::html) width: f32,
     pub(in crate::html) baseline: f32,
@@ -183,6 +238,7 @@ struct SpanInfo {
     parent: Option<usize>,
     is_start: bool,
     is_end: bool,
+    is_marker: bool,
     font: Option<Font>,
     ascent: f32,
     /// Depth below the baseline, as a positive number.
@@ -264,7 +320,12 @@ impl<'l> Layouter<'l> {
         }
         let paragraph = self.paragraph(id)?;
         let styles = paragraph.spans.iter().map(|span| Arc::clone(&span.style));
-        let shaped = Arc::new(Shaped::new(paragraph, styles.collect(), self.fonts));
+        let shaped = Arc::new(Shaped::new_cached(
+            paragraph,
+            styles.collect(),
+            self.fonts,
+            &mut self.word_cache,
+        ));
         self.shaped.insert(id, Arc::clone(&shaped));
         Some(shaped)
     }
@@ -364,7 +425,12 @@ impl<'l> Layouter<'l> {
                 .iter()
                 .map(|span| Arc::new(span.style.with_changes(&style, first_line)))
                 .collect();
-            let own = Arc::new(Shaped::new(paragraph, styles, self.fonts));
+            let own = Arc::new(Shaped::new_cached(
+                paragraph,
+                styles,
+                self.fonts,
+                &mut self.word_cache,
+            ));
             let mut first = LineRun {
                 widths: own.atoms.iter().map(|atom| atom.width).collect(),
                 objects: self.objects(&own, space),
@@ -852,6 +918,7 @@ impl LineRun {
                             level: piece.level,
                             is_upright: false,
                             is_hyphen: true,
+                            is_marker: info.is_marker,
                             x: x + info.shift.0,
                             width,
                             baseline,
@@ -1214,6 +1281,7 @@ impl LineRun {
             level: run.level,
             is_upright: run.is_upright,
             is_hyphen: false,
+            is_marker: info.is_marker,
             x,
             width: position,
             baseline: 0.0,
@@ -1553,8 +1621,13 @@ impl Shaped {
         hyphen.as_ref().map_or(0.0, |hyphen| hyphen.width)
     }
 
-    /// Shapes a paragraph whose elements have the given styles.
-    fn new(paragraph: &Paragraph, styles: Vec<Arc<Style>>, fonts: &Fonts) -> Self {
+    /// Shapes a paragraph whose elements have the given styles, reusing cached word shapes.
+    pub(super) fn new_cached(
+        paragraph: &Paragraph,
+        styles: Vec<Arc<Style>>,
+        fonts: &Fonts,
+        cache: &mut WordShapeCache,
+    ) -> Self {
         let text: Arc<str> = Arc::from(paragraph.text.as_str());
         let mut chosen: Vec<Arc<[ChosenFont]>> = Vec::with_capacity(styles.len());
         let mut spans: Vec<SpanInfo> = Vec::with_capacity(styles.len());
@@ -1567,6 +1640,7 @@ impl Shaped {
         let mut shaper = Shaper {
             text: &text,
             fonts,
+            cache,
             chosen,
             atoms: Vec::with_capacity(text.len() + paragraph.items.len()),
             glyphs: Vec::with_capacity(text.len()),
@@ -1715,11 +1789,13 @@ impl SpanInfo {
             }
         }
         let is_drawn = parent.is_some() && has_box(&style);
+        let is_marker = span.is_marker || parent.is_some_and(|parent| parent.is_marker);
         Self {
             node: span.node,
             parent: span.parent,
             is_start: span.is_start,
             is_end: span.is_end,
+            is_marker,
             font: font.cloned(),
             ascent,
             descent,
@@ -1831,6 +1907,7 @@ fn is_upright(c: char) -> bool {
 struct Shaper<'s> {
     text: &'s str,
     fonts: &'s Fonts,
+    cache: &'s mut WordShapeCache,
     /// The fonts of each element.
     chosen: Vec<Arc<[ChosenFont]>>,
     atoms: Vec<Atom>,
@@ -1959,6 +2036,57 @@ impl Shaper<'_> {
         );
         let query = Fonts::fallback_query(style);
         let size = style.font_size;
+        let can_cache = segment.font.is_some()
+            && !segment.is_upright
+            && !is_mirrored
+            && options.features.is_empty()
+            && options.caps == Caps::Normal
+            && options.script.is_none()
+            && font.glyph(' ').is_some()
+            && is_cacheable_ltr_latin(text);
+        if can_cache {
+            let run = self.runs.len() as u32;
+            self.runs.push(Run {
+                font: font.clone(),
+                level: segment.level,
+                is_upright: false,
+                source,
+            });
+            let first_glyph = self.glyphs.len();
+            let mut pos = 0;
+            while pos < text.len() {
+                let bytes = text.as_bytes();
+                let tok_end = if bytes[pos] == b' ' {
+                    pos + 1
+                } else {
+                    let mut p = pos;
+                    while p < bytes.len() && bytes[p] != b' ' {
+                        p += 1;
+                    }
+                    p
+                };
+                let token = &text[pos..tok_end];
+                let cached = self.cache.shape_word(&font, token, &options);
+                for glyph in cached.iter() {
+                    let mut shifted = *glyph;
+                    shifted.cluster += pos;
+                    self.glyphs.push(shifted);
+                }
+                pos = tok_end;
+            }
+            self.push_clusters(
+                start,
+                text,
+                text.len(),
+                first_glyph,
+                run,
+                segment,
+                span,
+                style,
+                size,
+            );
+            return;
+        }
         for shaped in shape_with_fallback(self.fonts.library(), &font, text, &options, &query) {
             let run = self.runs.len() as u32;
             self.runs.push(Run {
@@ -1968,55 +2096,90 @@ impl Shaper<'_> {
                 source,
             });
             let first_glyph = self.glyphs.len();
-            // Glyphs that belong together, in the order of the text.
-            let mut clusters: Vec<(usize, usize, usize)> = Vec::new();
-            for (index, glyph) in shaped.glyphs.iter().enumerate() {
-                match clusters.last_mut() {
-                    Some((cluster, _, count)) if *cluster == glyph.cluster => *count += 1,
-                    _ => clusters.push((glyph.cluster, first_glyph + index, 1)),
-                }
-            }
-            clusters.sort_by_key(|(cluster, ..)| *cluster);
             self.glyphs.extend(shaped.glyphs);
-            for (index, &(cluster, first, count)) in clusters.iter().enumerate() {
-                let next = clusters
-                    .get(index + 1)
-                    .map_or(shaped.range.end, |(next, ..)| *next);
-                let own = self.glyphs.get(first..first + count).unwrap_or_default();
-                let mut width: f32 = own
-                    .iter()
-                    .map(|glyph| {
-                        if segment.is_upright {
-                            -glyph.y_advance
-                        } else {
-                            glyph.x_advance
-                        }
-                    })
-                    .sum::<f32>()
-                    * size;
-                let c = text.get(cluster..).and_then(|text| text.chars().next());
-                let c = c.unwrap_or(' ');
-                width += style.letter_spacing;
-                if is_word_space(c) {
-                    width += style.word_spacing;
-                }
-                let can_hang = !matches!(style.white_space, WhiteSpace::Pre);
-                self.atoms.push(Atom {
-                    start: (start + cluster) as u32,
-                    end: (start + next.max(cluster)) as u32,
-                    span: span as u32,
-                    width,
-                    level: segment.level,
-                    kind: AtomKind::Glyphs {
-                        run,
-                        first: first as u32,
-                        count: count as u32,
-                        is_space: c == ' ' && can_hang,
-                    },
-                });
-            }
+            self.push_clusters(
+                start,
+                text,
+                shaped.range.end,
+                first_glyph,
+                run,
+                segment,
+                span,
+                style,
+                size,
+            );
         }
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared cluster emission helper for cached and fallback shaping runs"
+    )]
+    fn push_clusters(
+        &mut self,
+        start: usize,
+        text: &str,
+        range_end: usize,
+        first_glyph: usize,
+        run: u32,
+        segment: Segment,
+        span: usize,
+        style: &Style,
+        size: f32,
+    ) {
+        let mut clusters: Vec<(usize, usize, usize)> = Vec::new();
+        for (index, glyph) in self.glyphs[first_glyph..].iter().enumerate() {
+            match clusters.last_mut() {
+                Some((cluster, _, count)) if *cluster == glyph.cluster => *count += 1,
+                _ => clusters.push((glyph.cluster, first_glyph + index, 1)),
+            }
+        }
+        clusters.sort_by_key(|(cluster, ..)| *cluster);
+        for (index, &(cluster, first, count)) in clusters.iter().enumerate() {
+            let next = clusters
+                .get(index + 1)
+                .map_or(range_end, |(next, ..)| *next);
+            let own = self.glyphs.get(first..first + count).unwrap_or_default();
+            let mut width: f32 = own
+                .iter()
+                .map(|glyph| {
+                    if segment.is_upright {
+                        -glyph.y_advance
+                    } else {
+                        glyph.x_advance
+                    }
+                })
+                .sum::<f32>()
+                * size;
+            let c = text.get(cluster..).and_then(|text| text.chars().next());
+            let c = c.unwrap_or(' ');
+            width += style.letter_spacing;
+            if is_word_space(c) {
+                width += style.word_spacing;
+            }
+            let can_hang = !matches!(style.white_space, WhiteSpace::Pre);
+            self.atoms.push(Atom {
+                start: (start + cluster) as u32,
+                end: (start + next.max(cluster)) as u32,
+                span: span as u32,
+                width,
+                level: segment.level,
+                kind: AtomKind::Glyphs {
+                    run,
+                    first: first as u32,
+                    count: count as u32,
+                    is_space: c == ' ' && can_hang,
+                },
+            });
+        }
+    }
+}
+
+fn is_cacheable_ltr_latin(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| matches!(c, ' '..='~' | '\u{00C0}'..='\u{00FF}'))
 }
 
 fn shape_options(style: &Style, direction: ShapeDirection) -> ShapeOptions {

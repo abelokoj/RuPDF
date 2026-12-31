@@ -309,7 +309,7 @@ jobs:
           mkdir -p target/jar-stage/META-INF/native/linux-x86_64 /tmp/java-smoke/tmpdir
           cp -R target/java-classes/org target/jar-stage/
           cp target/debug/librupdf_java.so target/jar-stage/META-INF/native/linux-x86_64/librupdf_java.so
-          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.4\n' > /tmp/java-smoke/MANIFEST.MF
+          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.5\n' > /tmp/java-smoke/MANIFEST.MF
           jar cfm /tmp/java-smoke/rupdf-java.jar /tmp/java-smoke/MANIFEST.MF -C target/jar-stage .
           cat << 'EOF' > /tmp/java-smoke/SmokeExample.java
           import java.nio.charset.StandardCharsets;
@@ -512,11 +512,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Install qpdf, poppler-utils, and Noto fallback fonts
+      - name: Install qpdf, poppler-utils, djvulibre-bin, and Noto fallback fonts
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qpdf poppler-utils fonts-noto-cjk fonts-noto-core
+            qpdf poppler-utils djvulibre-bin fonts-noto-cjk fonts-noto-core
       - name: Prepare oracle install directories
         run: |
           sudo mkdir -p /opt/mupdf-1.28.7 /opt/pdfium
@@ -816,12 +816,12 @@ jobs:
           target/release/rupdf-parity verapdf-accuracy \
             --dir /tmp/verapdf-full-corpus/staged \
             --out-dir target/parity/verapdf-full \
-            --min-tp 1100 \
+            --min-tp 1250 \
             --max-fp 45 \
-            --min-recall 0.725 \
+            --min-recall 0.825 \
             --max-fp-rate 0.048 | tee target/parity/verapdf-full/summary.txt
           {
-            echo "### Full veraPDF Corpus Validator Score (S-04, T-10, U-09)"
+            echo "### Full veraPDF Corpus Validator Score (S-04, T-10, U-09, V-13)"
             echo '```text'
             grep -E '^(profile|PDF/|TOTAL)' target/parity/verapdf-full/summary.txt || true
             echo '```'
@@ -928,6 +928,168 @@ jobs:
           target/release/rupdf validate --pdfa 2b target/parity/sample_pdfa2b_signed.pdf
           /tmp/verapdf/verapdf --flavour 2b --format text target/parity/sample_pdfa2b_signed.pdf
           rm -f /tmp/ci-sign.key /tmp/ci-sign.crt /tmp/ci-sign.p12
+      - name: Run external veraPDF 37-element PDF/UA-1 and PDF/UA-2 writer gate (V-06)
+        env:
+          RUPDF_BIN: target/release/rupdf
+          VERAPDF_BIN: /tmp/verapdf/verapdf
+        run: |
+          set -euo pipefail
+          target/release/rupdf-parity pdfua-writer-matrix \
+            --out-dir target/parity \
+            --rupdf target/release/rupdf \
+            --verapdf /tmp/verapdf/verapdf \
+            --min-ua1 30 \
+            --min-ua2 30 \
+            --summary-md target/parity/pdfua-writer-matrix.md
+          if [ -f target/parity/pdfua-writer-matrix.md ]; then
+            cat target/parity/pdfua-writer-matrix.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Verify real DjVuLibre IW44 photo, TXTz text, and multi-page DIRM decoding (V-01)
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/djvu-ci
+          mkdir -p /tmp/djvu-ci
+          python3 - << 'PYEOF'
+          import pathlib
+
+          def write_ppm(path: pathlib.Path, w: int, h: int, fn) -> None:
+              buf = bytearray()
+              for y in range(h):
+                  for x in range(w):
+                      buf.extend(fn(x, y, w, h))
+              path.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + bytes(buf))
+
+          write_ppm(
+              pathlib.Path("/tmp/djvu-ci/page1.ppm"),
+              128,
+              128,
+              lambda x, y, w, h: (
+                  (220, 40, 40) if x < w // 2 and y < h // 2 else
+                  (40, 180, 60) if x >= w // 2 and y < h // 2 else
+                  (40, 80, 220) if x < w // 2 else
+                  (235, 220, 180)
+              ),
+          )
+          write_ppm(
+              pathlib.Path("/tmp/djvu-ci/page2.ppm"),
+              128,
+              128,
+              lambda x, y, w, h: (
+                  (230, 190, 40) if y < h // 2 else
+                  (150, 50, 190)
+              ),
+          )
+          PYEOF
+
+          c44 -dpi 72 -slice 74+13+10 /tmp/djvu-ci/page1.ppm /tmp/djvu-ci/page1.djvu
+          c44 -dpi 72 -slice 74+13+10 /tmp/djvu-ci/page2.ppm /tmp/djvu-ci/page2.djvu
+
+          cat << 'EOF' > /tmp/djvu-ci/txt1.dsed
+          select 1
+          set-txt
+          (page 0 0 128 128
+            (line 8 100 120 120
+              (word 8 100 50 120 "Hidden")
+              (word 54 100 84 120 "text")
+              (word 88 100 120 120 "layer")))
+          .
+          EOF
+          cat << 'EOF' > /tmp/djvu-ci/txt2.dsed
+          select 1
+          set-txt
+          (page 0 0 128 128
+            (line 8 100 120 120
+              (word 8 100 50 120 "Second")
+              (word 54 100 84 120 "DjVu")
+              (word 88 100 120 120 "page")))
+          .
+          EOF
+          djvused /tmp/djvu-ci/page1.djvu -f /tmp/djvu-ci/txt1.dsed -s
+          djvused /tmp/djvu-ci/page2.djvu -f /tmp/djvu-ci/txt2.dsed -s
+          djvm -c /tmp/djvu-ci/multi.djvu /tmp/djvu-ci/page1.djvu /tmp/djvu-ci/page2.djvu
+
+          INFO_JSON=$(target/release/rupdf --strict-warnings info --json /tmp/djvu-ci/multi.djvu)
+          echo "$INFO_JSON"
+          printf '%s' "$INFO_JSON" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d["pages"] == 2, d'
+
+          TXT_OUT=$(target/release/rupdf --strict-warnings draw -F txt /tmp/djvu-ci/multi.djvu)
+          echo "Extracted DjVu TXTz text: ${TXT_OUT}"
+          for expected in Hidden text layer Second DjVu page; do
+            echo "$TXT_OUT" | grep -Fq "${expected}"
+          done
+
+          ddjvu -format=ppm -page=1 -size=128x128 /tmp/djvu-ci/multi.djvu /tmp/djvu-ci/ref-1.ppm
+          ddjvu -format=ppm -page=2 -size=128x128 /tmp/djvu-ci/multi.djvu /tmp/djvu-ci/ref-2.ppm
+          target/release/rupdf --strict-warnings draw -r 72 -F ppm -o /tmp/djvu-ci/rupdf-%d.ppm /tmp/djvu-ci/multi.djvu
+
+          python3 - << 'PYEOF'
+          import pathlib, sys
+
+          def read_ppm(path: pathlib.Path):
+              data = path.read_bytes()
+              idx = 0
+              tokens = []
+              while len(tokens) < 4:
+                  while idx < len(data) and data[idx] in b" \t\r\n":
+                      idx += 1
+                  if idx < len(data) and data[idx:idx + 1] == b"#":
+                      while idx < len(data) and data[idx:idx + 1] != b"\n":
+                          idx += 1
+                      continue
+                  start = idx
+                  while idx < len(data) and data[idx] not in b" \t\r\n":
+                      idx += 1
+                  tokens.append(data[start:idx].decode("ascii"))
+              magic, w_s, h_s, maxv_s = tokens
+              if magic != "P6" or int(maxv_s) != 255:
+                  sys.exit(f"Unexpected PPM header in {path}: {tokens}")
+              w, h = int(w_s), int(h_s)
+              idx += 1
+              rgb = data[idx:idx + w * h * 3]
+              if len(rgb) != w * h * 3:
+                  sys.exit(f"Truncated PPM data in {path}: {len(rgb)} != {w * h * 3}")
+              return w, h, rgb
+
+          for page in (1, 2):
+              rw, rh, ref = read_ppm(pathlib.Path(f"/tmp/djvu-ci/ref-{page}.ppm"))
+              aw, ah, got = read_ppm(pathlib.Path(f"/tmp/djvu-ci/rupdf-{page}.ppm"))
+              if (rw, rh) != (aw, ah):
+                  sys.exit(f"DjVu page {page} dimension mismatch: ref={rw}x{rh} vs rupdf={aw}x{ah}")
+              mae = sum(abs(a - b) for a, b in zip(ref, got)) / len(ref)
+              print(f"DjVu page {page} vs ddjvu ({rw}x{rh}): MAE = {mae:.2f} / 255")
+              if mae > 12.0:
+                  sys.exit(f"DjVu page {page} MAE {mae:.2f} exceeds 12.0 (IW44 decode mismatch)")
+          PYEOF
+          rm -rf /tmp/djvu-ci
+      - name: Verify clean -S CFF font subsetting against external MuPDF and Poppler (V-17)
+        env:
+          RUPDF_BIN: target/release/rupdf
+          PDFTOPPM_BIN: pdftoppm
+        run: |
+          set -euo pipefail
+          target/release/rupdf-parity cff-subset-check \
+            --out-dir target/parity \
+            --rupdf target/release/rupdf \
+            --mutool "$MUTOOL_BIN" \
+            --pdftoppm pdftoppm \
+            --dpi 150 \
+            --max-diff-pct 0.1
+      - name: Verify 500-patch DeviceCMYK CIE76 accuracy against external MuPDF and PDFium (V-18)
+        env:
+          RUPDF_BIN: target/release/rupdf
+        run: |
+          set -euo pipefail
+          target/release/rupdf-parity cmyk-500-check \
+            --out-dir target/parity \
+            --rupdf target/release/rupdf \
+            --mutool "$MUTOOL_BIN" \
+            --pdfium "$PDFIUM_BIN" \
+            --max-mean-de 2.0 \
+            --max-k100-de 3.0 \
+            --summary-md target/parity/cmyk-500.md
+          if [ -f target/parity/cmyk-500.md ]; then
+            cat target/parity/cmyk-500.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Publish differential parity summary
         if: always()
         run: |
@@ -943,4 +1105,6 @@ jobs:
             target/parity/*.tsv
             target/parity/verapdf-full/*.tsv
             target/parity/ci-bench-summary.txt
+            target/parity/pdfua-writer-matrix.md
+            target/parity/cmyk-500.md
             target/parity/ci-summary.md

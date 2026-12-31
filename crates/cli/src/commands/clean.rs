@@ -828,11 +828,13 @@ fn parse_permissions(spec: &str) -> CliResult<Permissions> {
     if let Ok(raw) = spec.trim().parse::<i32>() {
         return Ok(Permissions::from_entry(raw));
     }
-    let mut perms = Permissions::NONE;
+    // Keep screen-reader accessibility text extraction permitted on all named permission specs
+    // (ISO 14289-1 §7.16 / ISO 32000-2 §7.6.4.2; V-11).
+    let mut perms = Permissions::NONE.with(Permissions::ACCESSIBILITY);
     for token in spec.split(',') {
         match token.trim().to_ascii_lowercase().as_str() {
             "all" => perms = Permissions::ALL,
-            "none" => perms = Permissions::NONE,
+            "none" => perms = Permissions::NONE.with(Permissions::ACCESSIBILITY),
             "print" => perms = perms.with(Permissions::PRINT),
             "print-hq" | "hqprint" => {
                 perms = perms
@@ -896,7 +898,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
                           viewers cannot open it yet); use aes-256 for maximum compatibility.\n\
            -U <password>  User password when encrypting (aliases: -u, --user-password; defaults -E to aes-256)\n\
            -O <password>  Owner password when encrypting (also -o when -E is set; defaults -E to aes-256)\n\
-           -P <perms>     Permission bitmask or names (print,copy,modify,annotate,forms,assemble)\n\
+           -P <perms>     Permission bitmask or names (print,copy,modify,annotate,forms,assemble;\n\
+                          named lists always keep screen-reader accessibility enabled per ISO 14289-1)\n\
            -t             Compact object formatting\n\
            --object-streams  Compress objects into PDF 1.5 object streams (alias: --objstms)\n\
            --deduplicate     Deduplicate identical objects and streams\n\

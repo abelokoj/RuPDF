@@ -47,7 +47,7 @@ Most Rust users depend on the top-level **`rupdf`** umbrella crate, which expose
 | `rupdf-js` | Foundation | Metered, sandboxed JavaScript runtime (`Runtime`, `Scope`, `ScriptHost`) for PDF AcroForm scripts and `rupdf run` |
 | `rupdf-display` | Abstraction | Format-agnostic `Device` protocol, `DisplayList` recording/replay, `PagedDocument`, `Layout`, `OutlineItem`, `Link`, `MetadataKey` |
 | `rupdf-pdf` | Format Engine | Independent PDF 1.0–2.0 syntax parser, repairer, immutable `Edit`/`History`, content interpreter & editor, AcroForms/annotations, signing, redaction, PDF/A, PDF/UA, PDF/X, `PdfWriter` |
-| `rupdf-reflow` | Format Engine | HTML5/CSS/Taffy `Story` & `Book` pagination engine, e-books (EPUB/MOBI/FB2/CHM/RTF/MD/TXT), Office (DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX/DOC/XLS/PPT), fixed formats (XPS/SVG/EPS/DjVu/OFD/CBZ/Image), templates, XFA |
+| `rupdf-reflow` | Format Engine | HTML5/CSS/Taffy `Story` & `Book` pagination engine, e-books (EPUB/MOBI/FB2/CHM/RTF/MD/TXT), Office (DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX/DOC/XLS/PPT), fixed formats (XPS/SVG/EPS/DjVu `IW44`+`TXTz`+`DIRM`/OFD/CBZ/Image), templates, XFA |
 | `rupdf-render` | Execution | Exact-area-coverage software rasterizer, `Pixmap`, banded rendering, dense glyph/outline caching, tile splitting, transitions |
 | `rupdf-stext` | Execution | Structured text extraction (`TextPage`), reading order, 5-strategy scored table detection, exact/regex/fuzzy search, trigram `SearchIndex`, MathML, autolink |
 | `rupdf-output` | Execution | 34 non-PDF writers (PNG, JPEG, JP2, TIFF, PSD, PNM/PAM/PBM/PKM, PWG, URF, PCL, PCLm, PS, EPS, CBZ, SVG, TXT/Flat, HTML/XHTML, JSON/XML, Markdown, CSV, Trace, DOCX/ODT/XLSX/ODS/PPTX/EPUB) + RAG chunking, hOCR, ALTO v4, TSV |

@@ -376,7 +376,7 @@ impl XmpPacket {
         // PDF/A-1/2/3/4 require an explicit PDF/A Extension Schema declaration for pdfuaid
         // whenever PDF/A and PDF/UA are combined in one document.
         if matches!(self.pdfa_part, Some(1..=4)) && self.pdfua_part.is_some() {
-            write_pdfua_extension_schema(&mut out, self.pdfua_rev.is_some());
+            write_pdfua_extension_schema(&mut out, self.pdfua_rev.as_deref());
         }
 
         out.push_str(" </rdf:RDF>\n");
@@ -663,6 +663,182 @@ fn decode_utf32(bytes: &[u8], big_endian: bool) -> Result<String, &'static str> 
         out.push(ch);
     }
     Ok(out)
+}
+
+/// Validates a raw `XMP` packet stream against `PDF/UA` identification schema rules
+/// (`ISO 14289-1`, Clause 5; `ISO 14289-2`, Clause 5): canonical `pdfuaid` prefix, valid
+/// `pdfuaid:part` (`1` or `2`), valid `pdfuaid:rev` (`2024` for `PDF/UA-2`), and scalar value
+/// types.
+#[must_use]
+pub(super) fn validate_xmp_for_pdfua(
+    raw_bytes: &[u8],
+    pdf_ua: PdfUaLevel,
+) -> Vec<XmpValidationIssue> {
+    let mut issues = Vec::new();
+    let clause_id = match pdf_ua {
+        PdfUaLevel::Ua1 => "ISO 14289-1, 5",
+        PdfUaLevel::Ua2 => "ISO 14289-2, 5",
+    };
+    let expected_part = match pdf_ua {
+        PdfUaLevel::Ua1 => "1",
+        PdfUaLevel::Ua2 => "2",
+    };
+
+    let decoded_utf8 = match decode_xmp_bytes(raw_bytes) {
+        Ok(text) => text,
+        Err(msg) => {
+            issues.push(XmpValidationIssue {
+                clause: clause_id,
+                message: msg.to_owned(),
+            });
+            return issues;
+        }
+    };
+    let stripped = strip_xpacket_wrapper(decoded_utf8.as_bytes());
+    let Ok(xml) = XmlDocument::parse(stripped) else {
+        issues.push(XmpValidationIssue {
+            clause: clause_id,
+            message: "XMP metadata packet is not well-formed XML".to_owned(),
+        });
+        return issues;
+    };
+    let Some(root) = xml.root() else {
+        issues.push(XmpValidationIssue {
+            clause: clause_id,
+            message: "XMP metadata packet has no XML root element".to_owned(),
+        });
+        return issues;
+    };
+
+    let descriptions: Vec<Node<'_>> = root
+        .descendants()
+        .filter(|n| {
+            n.is_element() && n.local_name() == "Description" && n.namespace() == Some(NS_RDF)
+        })
+        .collect();
+    if descriptions.is_empty() {
+        issues.push(XmpValidationIssue {
+            clause: clause_id,
+            message: "XMP packet contains no rdf:Description element with pdfuaid identification"
+                .to_owned(),
+        });
+        return issues;
+    }
+
+    let mut found_part: Option<String> = None;
+    let mut found_rev: Option<String> = None;
+    let mut reported_bad_prefix = false;
+    let mut reported_bad_prop = false;
+    let mut reported_bad_part = false;
+    let mut reported_bad_rev = false;
+
+    let mut check_prop = |prefix: &str, local: &str, val: Option<&str>| {
+        if prefix != "pdfuaid" && !reported_bad_prefix {
+            issues.push(XmpValidationIssue {
+                clause: clause_id,
+                message: format!(
+                    "PDF/UA identification property '{local}' must use canonical prefix 'pdfuaid', found '{prefix}'"
+                ),
+            });
+            reported_bad_prefix = true;
+        }
+        let Some(raw_val) = val else {
+            if !reported_bad_prop {
+                issues.push(XmpValidationIssue {
+                    clause: clause_id,
+                    message: format!("pdfuaid:{local} must be a simple scalar XMP property"),
+                });
+                reported_bad_prop = true;
+            }
+            return;
+        };
+        let trimmed = raw_val.trim();
+        match (pdf_ua, local) {
+            (_, "part") => {
+                found_part = Some(trimmed.to_owned());
+                if trimmed != expected_part && !reported_bad_part {
+                    issues.push(XmpValidationIssue {
+                        clause: clause_id,
+                        message: format!(
+                            "XMP pdfuaid:part must be {expected_part} for {}, found '{trimmed}'",
+                            pdf_ua.label()
+                        ),
+                    });
+                    reported_bad_part = true;
+                }
+            }
+            (PdfUaLevel::Ua1, "amd" | "corr") => {}
+            (PdfUaLevel::Ua2, "rev") => {
+                found_rev = Some(trimmed.to_owned());
+                if trimmed != "2024" && !reported_bad_rev {
+                    issues.push(XmpValidationIssue {
+                        clause: clause_id,
+                        message: format!(
+                            "XMP pdfuaid:rev must be 2024 for PDF/UA-2, found '{trimmed}'"
+                        ),
+                    });
+                    reported_bad_rev = true;
+                }
+            }
+            _ => {
+                if !reported_bad_prop {
+                    issues.push(XmpValidationIssue {
+                        clause: clause_id,
+                        message: format!(
+                            "unexpected pdfuaid property '{local}' for {}",
+                            pdf_ua.label()
+                        ),
+                    });
+                    reported_bad_prop = true;
+                }
+            }
+        }
+    };
+
+    for &desc in &descriptions {
+        for attr in desc.attributes() {
+            let name = attr.name();
+            if name == "xmlns" || name.starts_with("xmlns:") || name.starts_with("xml:") {
+                continue;
+            }
+            if attr.namespace() != Some(NS_PDFUA_ID) {
+                continue;
+            }
+            let prefix = name.split_once(':').map_or("", |(p, _)| p);
+            check_prop(prefix, attr.local_name(), Some(attr.value()));
+        }
+
+        for child in desc.elements() {
+            if child.namespace() != Some(NS_PDFUA_ID) {
+                continue;
+            }
+            let prefix = child.prefix().unwrap_or("");
+            let simple_val = if has_rdf_container_child(child) || is_structured_xmp_node(child) {
+                None
+            } else {
+                extract_simple_element_value(child, false)
+            };
+            check_prop(prefix, child.local_name(), simple_val.as_deref());
+        }
+    }
+
+    if found_part.is_none() {
+        issues.push(XmpValidationIssue {
+            clause: clause_id,
+            message: format!(
+                "XMP pdfuaid:part must be {expected_part} for {}",
+                pdf_ua.label()
+            ),
+        });
+    }
+    if pdf_ua == PdfUaLevel::Ua2 && found_rev.is_none() {
+        issues.push(XmpValidationIssue {
+            clause: clause_id,
+            message: "XMP pdfuaid:rev must be 2024 for PDF/UA-2".to_owned(),
+        });
+    }
+
+    issues
 }
 
 /// Validates a raw XMP packet stream against PDF/A schema, extension-declaration, packet-wrapper,
@@ -3046,7 +3222,7 @@ fn write_simple(out: &mut String, tag: &str, value: &str) {
     out.push_str(&format!("   <{tag}>{}</{tag}>\n", escape_text(value)));
 }
 
-fn write_pdfua_extension_schema(out: &mut String, include_rev: bool) {
+fn write_pdfua_extension_schema(out: &mut String, rev: Option<&str>) {
     out.push_str(&format!(
         "  <rdf:Description rdf:about=\"\"\n\
          \x20   xmlns:pdfaExtension=\"{NS_PDFA_EXTENSION}\"\n\
@@ -3067,15 +3243,20 @@ fn write_pdfua_extension_schema(out: &mut String, include_rev: bool) {
          \x20        <pdfaProperty:description>Part of ISO 14289 standard</pdfaProperty:description>\n\
          \x20       </rdf:li>\n"
     ));
-    if include_rev {
-        out.push_str(
+    if let Some(rev_val) = rev {
+        let rev_type = if !rev_val.is_empty() && rev_val.bytes().all(|b| b.is_ascii_digit()) {
+            "Integer"
+        } else {
+            "Text"
+        };
+        out.push_str(&format!(
             "       <rdf:li rdf:parseType=\"Resource\">\n\
              \x20       <pdfaProperty:name>rev</pdfaProperty:name>\n\
-             \x20       <pdfaProperty:valueType>Text</pdfaProperty:valueType>\n\
+             \x20       <pdfaProperty:valueType>{rev_type}</pdfaProperty:valueType>\n\
              \x20       <pdfaProperty:category>internal</pdfaProperty:category>\n\
              \x20       <pdfaProperty:description>Revision year of ISO 14289</pdfaProperty:description>\n\
-             \x20      </rdf:li>\n",
-        );
+             \x20      </rdf:li>\n"
+        ));
     }
     out.push_str(
         "      </rdf:Seq>\n\
@@ -3850,6 +4031,86 @@ mod tests {
         assert!(
             inherited_issues.is_empty(),
             "sub_xmp inheriting main catalog extension schema must pass: {inherited_issues:?}"
+        );
+    }
+
+    #[test]
+    fn validate_xmp_for_pdfua_checks_clause_5_prefix_part_and_rev() {
+        let mut ua1_pkt = XmpPacket::new();
+        ua1_pkt.title = Some("Accessible Report".to_owned());
+        ua1_pkt.pdfua_part = Some(1);
+        assert!(
+            validate_xmp_for_pdfua(&ua1_pkt.to_bytes(), PdfUaLevel::Ua1).is_empty(),
+            "canonical PDF/UA-1 packet must pass Clause 5"
+        );
+
+        let mut ua2_pkt = XmpPacket::new();
+        ua2_pkt.title = Some("Accessible Report 2".to_owned());
+        ua2_pkt.pdfa_part = Some(4);
+        ua2_pkt.pdfa_rev = Some("2020".to_owned());
+        ua2_pkt.pdfua_part = Some(2);
+        ua2_pkt.pdfua_rev = Some("2024".to_owned());
+        let ua2_bytes = ua2_pkt.to_bytes();
+        assert!(
+            validate_xmp_for_pdfua(&ua2_bytes, PdfUaLevel::Ua2).is_empty(),
+            "canonical PDF/A-4 + PDF/UA-2 packet must pass Clause 5"
+        );
+        assert!(
+            validate_xmp_for_pdfa(&ua2_bytes, PdfALevel::A4).is_empty(),
+            "canonical PDF/A-4 + PDF/UA-2 packet must pass PDF/A-4 XMP extension validation"
+        );
+
+        let wrong_prefix_ua1 = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:ua="http://www.aiim.org/pdfua/ns/id/"
+    ua:part="1"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let prefix_issues = validate_xmp_for_pdfua(wrong_prefix_ua1, PdfUaLevel::Ua1);
+        assert!(
+            prefix_issues
+                .iter()
+                .any(|i| i.clause == "ISO 14289-1, 5" && i.message.contains("prefix")),
+            "wrong pdfuaid prefix must fail ISO 14289-1, 5: {prefix_issues:?}"
+        );
+
+        let wrong_prefix_ua2 = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:pdfua="http://www.aiim.org/pdfua/ns/id/">
+   <pdfua:part>2</pdfua:part>
+   <pdfua:rev>2024</pdfua:rev>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let ua2_prefix_issues = validate_xmp_for_pdfua(wrong_prefix_ua2, PdfUaLevel::Ua2);
+        assert!(
+            ua2_prefix_issues
+                .iter()
+                .any(|i| i.clause == "ISO 14289-2, 5" && i.message.contains("prefix")),
+            "wrong pdfuaid prefix must fail ISO 14289-2, 5: {ua2_prefix_issues:?}"
+        );
+
+        let missing_rev_ua2 = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:pdfuaid="http://www.aiim.org/pdfua/ns/id/"
+    pdfuaid:part="2"/>
+ </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+        let rev_issues = validate_xmp_for_pdfua(missing_rev_ua2, PdfUaLevel::Ua2);
+        assert!(
+            rev_issues
+                .iter()
+                .any(|i| i.clause == "ISO 14289-2, 5" && i.message.contains("rev")),
+            "missing pdfuaid:rev must fail ISO 14289-2, 5: {rev_issues:?}"
         );
     }
 }

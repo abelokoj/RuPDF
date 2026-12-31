@@ -490,7 +490,12 @@ fn read_metadata(root: Node<'_>, nodes: &[Node<'_>]) -> Vec<(MetadataKey, String
             MetadataKey::Author,
             (!creators.is_empty()).then(|| creators.join(", ")),
         ),
-        (MetadataKey::Subject, first("description")),
+        (
+            MetadataKey::Subject,
+            first("description")
+                .map(|raw| strip_html_description(&raw))
+                .filter(|text| !text.is_empty()),
+        ),
         (
             MetadataKey::Keywords,
             Some(all("subject").join(", ")).filter(|text| !text.is_empty()),
@@ -519,6 +524,137 @@ fn read_metadata(root: Node<'_>, nodes: &[Node<'_>]) -> Vec<(MetadataKey, String
         .into_iter()
         .filter_map(|(key, value)| Some((key, value?)))
         .collect()
+}
+
+/// Strips inline/block HTML tags and decodes common HTML entities from EPUB `<dc:description>`
+/// values while preserving mathematical comparisons like `x < 5`.
+fn strip_html_description(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?'))
+        {
+            // Skip HTML comments (`<!-- ... -->`).
+            if raw[i..].starts_with("<!--") {
+                if let Some(end) = raw[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            // Extract tag name for block-break and script/style detection.
+            let name_start = i + 1 + usize::from(next == b'/');
+            let mut name_end = name_start;
+            while name_end < bytes.len()
+                && (bytes[name_end].is_ascii_alphanumeric()
+                    || matches!(bytes[name_end], b'-' | b':'))
+            {
+                name_end += 1;
+            }
+            let tag_name = raw[name_start..name_end].to_ascii_lowercase();
+            // Advance to closing `>`, respecting quoted attribute values.
+            let mut pos = name_end;
+            let mut quote: Option<u8> = None;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                pos += 1;
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    break;
+                }
+            }
+            i = pos;
+            if next != b'/' && matches!(tag_name.as_str(), "script" | "style") {
+                let close = format!("</{tag_name}");
+                let close_bytes = close.as_bytes();
+                if let Some(rel) = bytes[i..]
+                    .windows(close_bytes.len())
+                    .position(|w| w.eq_ignore_ascii_case(close_bytes))
+                {
+                    i += rel + close_bytes.len();
+                    while i < bytes.len() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if matches!(
+                tag_name.as_str(),
+                "br" | "p"
+                    | "div"
+                    | "li"
+                    | "tr"
+                    | "dt"
+                    | "dd"
+                    | "hr"
+                    | "blockquote"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+            ) && !out.ends_with(' ')
+            {
+                out.push(' ');
+            }
+            continue;
+        }
+        if bytes[i] == b'&'
+            && let Some(semi) = raw[i + 1..].find(';')
+            && semi > 0
+            && semi <= 12
+        {
+            let entity = &raw[i + 1..i + 1 + semi];
+            if let Some(decoded) = decode_html_entity(entity) {
+                out.push_str(&decoded);
+                i += semi + 2;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    squeeze(&out)
+}
+
+fn decode_html_entity(entity: &str) -> Option<String> {
+    if let Some(num) = entity.strip_prefix('#') {
+        let code = if let Some(hex) = num.strip_prefix(['x', 'X']) {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num.parse::<u32>().ok()?
+        };
+        return char::from_u32(code).map(|c| c.to_string());
+    }
+    let text = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => " ",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "hellip" => "\u{2026}",
+        _ => return None,
+    };
+    Some(text.to_owned())
 }
 
 fn read_identifiers(root: Node<'_>, nodes: &[Node<'_>]) -> Vec<String> {
@@ -996,5 +1132,27 @@ mod tests {
         // fingerprinted global `LayoutCache`.
         let second = open(file, &opts).expect("reopens epub");
         assert_eq!(second.page_count(&CancelToken::new()).ok(), Some(3));
+    }
+
+    #[test]
+    fn epub_description_strips_html_tags_and_decodes_entities() {
+        let meta = r#"<dc:title>Tagged Summary</dc:title>
+            <dc:description>&lt;p&gt;&lt;b&gt;Bold&lt;/b&gt; intro.&lt;/p&gt;&lt;p&gt;Next &amp;amp; last (x &lt; 5) &lt;a title="a &gt; b"&gt;link&lt;/a&gt;.&lt;/p&gt;</dc:description>"#;
+        let manifest = r#"<item id="c1" href="text/c1.xhtml" media-type="application/xhtml+xml"/>"#;
+        let spine = r#"<spine><itemref idref="c1"/></spine>"#;
+        let file = zip(&[
+            ("mimetype", b"application/epub+zip"),
+            ("META-INF/container.xml", CONTAINER),
+            ("OPS/book.opf", opf(meta, manifest, spine).as_bytes()),
+            (
+                "OPS/text/c1.xhtml",
+                b"<html><body><p>Body</p></body></html>",
+            ),
+        ]);
+        let book = open(file, &OpenOptions::default()).expect("opens epub");
+        assert_eq!(
+            book.metadata(MetadataKey::Subject).as_deref(),
+            Some("Bold intro. Next & last (x < 5) link.")
+        );
     }
 }

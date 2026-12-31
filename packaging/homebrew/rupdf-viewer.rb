@@ -1,9 +1,9 @@
-# Homebrew Cask template for RuPDF Viewer (macOS, Release date: 2026-12-30)
+# Homebrew Cask template for RuPDF Viewer (macOS, Release date: 2026-12-31)
 # Update `version` and `sha256` values from the release SHA256SUMS.txt before publishing to a tap.
 cask "rupdf-viewer" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.1.0-beta.4"
+  version "0.1.0-beta.5"
   sha256 arm:   "REPLACE_WITH_MACOS_ARM64_DMG_SHA256",
          intel: "REPLACE_WITH_MACOS_X86_64_DMG_SHA256"
 

@@ -7,20 +7,23 @@
 mod decor;
 mod gradient;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rupdf_core::{CancelToken, Matrix, Path, Point, Quad, Rect};
 use rupdf_display::{
     BlendMode, DisplayList, DisplayListBuilder, Event, FillRule, Group, Interpolation, LineJoin,
-    MetatextKind, Paint, StrokeStyle, StructureRole, Text, TextFont, TextSpan,
+    ListNumbering, MetatextKind, Paint, StrokeStyle, StructureAttributes, StructureRole,
+    TableScope, Text, TextFont, TextSpan,
 };
 use rupdf_font::Font;
 
+use super::counters::CounterStyle;
 use super::css::{
-    DecorationLines, DecorationStyle, EmptyCells, Float, ImageRendering, ObjectFit, Overflow,
-    Position, Rgba, Sides, Style, TransformStep, WritingMode,
+    DecorationLines, DecorationStyle, EmptyCells, Float, ImageRendering, ListStyle, ObjectFit,
+    Overflow, Position, Rgba, Sides, Style, TransformStep, WritingMode,
 };
-use super::dom::{Dom, NodeId};
+use super::dom::{Dom, Namespace, NodeId};
 use super::layout::{Columns, Fragment, FragmentKind, InlineBox, LineContent, Placed, TextRun};
 use super::math::{MathItem, MathLayout};
 use super::pages::{Slice, Window};
@@ -31,6 +34,12 @@ const FAR: f32 = 100_000.0;
 
 /// Most ancestors of a text that are looked at for its meaning.
 const MAX_ANCESTORS: usize = 512;
+
+/// Upper bound on DOM nodes walked while serializing `MathML` for PDF/UA-2 `/AF`.
+const MAX_MATHML_NODES: usize = 4_096;
+
+/// Upper bound on serialized `MathML` XML size in bytes.
+const MAX_MATHML_BYTES: usize = 256 * 1024;
 
 /// What is on a page.
 #[derive(Debug)]
@@ -92,12 +101,35 @@ impl View {
     }
 }
 
+/// Distinguishes a DOM element from synthetic structure wrappers anchored to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum StructKind {
+    /// The DOM element itself.
+    Element,
+    /// Synthetic `Lbl` wrapping a list item's generated `::marker`.
+    ListLabel,
+    /// Synthetic `LBody` wrapping a list item's content (and nested lists).
+    ListBody,
+    /// Synthetic `LI` grouping `<dt>`/`<dd>` siblings directly under `<dl>`.
+    DefItem,
+    /// Synthetic `P` wrapping bare inline/text content directly under `<body>`.
+    SyntheticParagraph,
+}
+
+/// Identifies an open structure element on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StructKey {
+    node: NodeId,
+    kind: StructKind,
+}
+
 /// What an element means for readers.
 #[derive(Debug, Default)]
 struct Meaning {
     /// Elements around it that have a role, from the outside in.
-    path: Vec<(NodeId, StructureRole)>,
+    path: Vec<(StructKey, StructureRole)>,
     link: Option<NodeId>,
+    is_artifact: bool,
 }
 
 /// A box that is drawn above or below the content around it.
@@ -127,8 +159,10 @@ pub(super) struct Painter<'p> {
     steps: usize,
     links: Vec<(NodeId, Vec<Quad>)>,
     /// Structure elements that are open.
-    open: Vec<NodeId>,
-    known: (Option<NodeId>, Arc<Meaning>),
+    open: Vec<StructKey>,
+    known: (Option<(NodeId, bool)>, Arc<Meaning>),
+    /// Element `/ID` values already emitted on this page so `/IDTree` stays unique.
+    used_ids: HashSet<String>,
     /// Whether what is drawn has no meaning, such as a header that was shown before.
     is_artifact: bool,
     /// Whether text is drawn as the shape for a background.
@@ -153,6 +187,7 @@ impl<'p> Painter<'p> {
             links: Vec::new(),
             open: Vec::new(),
             known: (None, Arc::default()),
+            used_ids: HashSet::new(),
             is_artifact: false,
             is_mask: false,
         }
@@ -170,7 +205,10 @@ impl<'p> Painter<'p> {
     pub(super) fn canvas(&mut self, style: &Arc<Style>, node: Option<NodeId>) {
         self.canvas = node;
         let none = Sides::default();
-        self.backgrounds(style, self.bounds, &none, &none, Matrix::IDENTITY);
+        let bounds = self.bounds;
+        self.with_artifact(|this| {
+            this.backgrounds(style, bounds, &none, &none, Matrix::IDENTITY);
+        });
     }
 
     /// Draws a box that is not in the strip. It is an artifact if it is not part of the text, such
@@ -200,7 +238,9 @@ impl<'p> Painter<'p> {
         border: &Sides<f32>,
         padding: &Sides<f32>,
     ) {
-        self.decorate(style, area, border, padding, Matrix::IDENTITY);
+        self.with_artifact(|this| {
+            this.decorate(style, area, border, padding, Matrix::IDENTITY);
+        });
     }
 
     /// Draws the thin separator rule above bottom-of-page footnotes.
@@ -225,11 +265,31 @@ impl<'p> Painter<'p> {
             role: Some(StructureRole::Artifact),
             name: Arc::from(StructureRole::Artifact.name()),
             index: 0,
+            attrs: artifact_attrs(),
         });
         self.is_artifact = true;
     }
 
     fn end_artifact(&mut self) {
+        self.is_artifact = false;
+        self.out.push(Event::EndStructure);
+    }
+
+    /// Draws decorative content inside an `/Artifact` scope without closing enclosing logical
+    /// structure elements (such as a `Table` or `List` spanning multiple boxes).
+    fn with_artifact(&mut self, draw: impl FnOnce(&mut Self)) {
+        if self.is_artifact || self.is_mask {
+            draw(self);
+            return;
+        }
+        self.out.push(Event::BeginStructure {
+            role: Some(StructureRole::Artifact),
+            name: Arc::from(StructureRole::Artifact.name()),
+            index: 0,
+            attrs: artifact_attrs(),
+        });
+        self.is_artifact = true;
+        draw(self);
         self.is_artifact = false;
         self.out.push(Event::EndStructure);
     }
@@ -391,10 +451,14 @@ impl<'p> Painter<'p> {
             self.is_mask = false;
             self.close_structure();
             self.out.push(Event::EndMask);
-            self.backgrounds(&style, area, &border, &padding, view.page);
+            self.with_artifact(|this| {
+                this.backgrounds(&style, area, &border, &padding, view.page);
+            });
             self.out.push(Event::PopClip);
         }
-        self.decorate(&style, area, &border, &padding, view.page);
+        self.with_artifact(|this| {
+            this.decorate(&style, area, &border, &padding, view.page);
+        });
         if is_cut {
             self.unclip();
         }
@@ -434,18 +498,20 @@ impl<'p> Painter<'p> {
                 if is_cut {
                     self.clip_window(&view, widest / 2.0);
                 }
-                for line in &parts.borders {
-                    let half = line.width / 2.0;
-                    let area = Rect::new(
-                        x + line.from.0.min(line.to.0) - half,
-                        y + line.from.1.min(line.to.1) - half,
-                        x + line.from.0.max(line.to.0) + half,
-                        y + line.from.1.max(line.to.1) + half,
-                    );
-                    if view.window.touches(area.y0, area.y1) {
-                        self.rule(view.turned(area), line.style, line.color, view.page);
+                self.with_artifact(|this| {
+                    for line in &parts.borders {
+                        let half = line.width / 2.0;
+                        let area = Rect::new(
+                            x + line.from.0.min(line.to.0) - half,
+                            y + line.from.1.min(line.to.1) - half,
+                            x + line.from.0.max(line.to.0) + half,
+                            y + line.from.1.max(line.to.1) + half,
+                        );
+                        if view.window.touches(area.y0, area.y1) {
+                            this.rule(view.turned(area), line.style, line.color, view.page);
+                        }
                     }
-                }
+                });
                 if is_cut {
                     self.unclip();
                 }
@@ -538,8 +604,14 @@ impl<'p> Painter<'p> {
             }
             FragmentKind::Math(math) => {
                 let matrix = view.line(inner.y0, inner.y1).concat(view.page);
-                self.enter(fragment.node);
-                self.math(math, inner.x0, inner.y0 + math.ascent, matrix);
+                if fragment.node.is_some_and(|n| is_aria_hidden(self.dom, n)) {
+                    self.with_artifact(|this| {
+                        this.math(math, inner.x0, inner.y0 + math.ascent, matrix);
+                    });
+                } else {
+                    self.enter(fragment.node, Some(&fragment.style));
+                    self.math(math, inner.x0, inner.y0 + math.ascent, matrix);
+                }
             }
             FragmentKind::Columns(columns) => {
                 self.columns(fragment, columns, inner, inner_view);
@@ -566,12 +638,14 @@ impl<'p> Painter<'p> {
         let mut starts: Vec<f32> = columns.slices.iter().map(|(x, _)| *x).collect();
         starts.sort_by(f32::total_cmp);
         let color = style.column_rule_color.or_current(style.color);
-        for &start in starts.iter().skip(1) {
-            let middle = area.x0 + start - columns.gap / 2.0;
-            let half = style.column_rule_width / 2.0;
-            let rule = Rect::new(middle - half, area.y0, middle + half, area.y1);
-            self.rule(view.turned(rule), style.column_rule_style, color, view.page);
-        }
+        self.with_artifact(|this| {
+            for &start in starts.iter().skip(1) {
+                let middle = area.x0 + start - columns.gap / 2.0;
+                let half = style.column_rule_width / 2.0;
+                let rule = Rect::new(middle - half, area.y0, middle + half, area.y1);
+                this.rule(view.turned(rule), style.column_rule_style, color, view.page);
+            }
+        });
     }
 
     fn image(
@@ -582,9 +656,29 @@ impl<'p> Painter<'p> {
         area: Rect,
         view: View,
     ) {
-        let style = &fragment.style;
-        self.enter(fragment.node);
+        let is_decorative = fragment
+            .node
+            .is_none_or(|n| is_decorative_graphic(self.dom, n));
+        if is_decorative {
+            self.with_artifact(|this| {
+                this.paint_image_body(fragment, graphic, None, area, view);
+            });
+            return;
+        }
+        self.enter(fragment.node, Some(&fragment.style));
         self.link(area, view.page);
+        self.paint_image_body(fragment, graphic, alternate, area, view);
+    }
+
+    fn paint_image_body(
+        &mut self,
+        fragment: &Fragment,
+        graphic: Option<&Graphic>,
+        alternate: Option<&Arc<str>>,
+        area: Rect,
+        view: View,
+    ) {
+        let style = &fragment.style;
         let Some(graphic) = graphic else {
             return;
         };
@@ -614,7 +708,7 @@ impl<'p> Painter<'p> {
         if is_cut {
             self.clip(rect_path(area), view.page);
         }
-        let alternate = alternate.filter(|text| !text.is_empty() && !is_cut);
+        let alternate = alternate.filter(|text| !text.is_empty() && !is_cut && !self.is_artifact);
         if let Some(text) = alternate {
             self.out.push(Event::BeginMetatext {
                 kind: MetatextKind::Alternate,
@@ -664,7 +758,9 @@ impl<'p> Painter<'p> {
         let (x, y) = (x + own.x, y + own.y);
         let area = turn.transform_rect(Rect::new(x, y, x + own.width, y + own.height));
         let style = physical(&own.style, view.mode);
-        self.decorate(&style, area, &border, &padding, view.page);
+        self.with_artifact(|this| {
+            this.decorate(&style, area, &border, &padding, view.page);
+        });
     }
 
     fn run(&mut self, run: &TextRun, line: &LineContent, x: f32, y: f32, turn: Matrix, view: View) {
@@ -672,10 +768,33 @@ impl<'p> Painter<'p> {
         if !style.is_visible() || run.glyphs.is_empty() {
             return;
         }
+        let hide_as_artifact = run.node.map_or(
+            !self.is_artifact && !self.is_mask && self.open.is_empty(),
+            |n| is_aria_hidden(self.dom, n),
+        );
+        if hide_as_artifact {
+            self.with_artifact(|this| {
+                this.paint_run_body(run, line, x, y, turn, view);
+            });
+            return;
+        }
+        self.enter_with(run.node, run.is_marker, Some(style));
+        self.paint_run_body(run, line, x, y, turn, view);
+    }
+
+    fn paint_run_body(
+        &mut self,
+        run: &TextRun,
+        line: &LineContent,
+        x: f32,
+        y: f32,
+        turn: Matrix,
+        view: View,
+    ) {
+        let style = &run.style;
         let (x, baseline) = (x + run.x, y + run.baseline);
         let size = style.font_size;
         let matrix = turn.concat(view.page);
-        self.enter(run.node);
         let area = Rect::new(
             x,
             baseline - run.font.ascent() * size,
@@ -1013,58 +1132,251 @@ impl<'p> Painter<'p> {
     }
 
     /// Opens the structure elements around a node, and closes others.
-    fn enter(&mut self, node: Option<NodeId>) {
-        if self.known.0 != node {
-            self.known = (node, Arc::new(self.meaning(node)));
+    fn enter(&mut self, node: Option<NodeId>, leaf_style: Option<&Style>) {
+        self.enter_with(node, false, leaf_style);
+    }
+
+    fn enter_with(&mut self, node: Option<NodeId>, is_marker: bool, leaf_style: Option<&Style>) {
+        let cache_key = node.map(|n| (n, is_marker));
+        if self.known.0 != cache_key {
+            self.known = (cache_key, Arc::new(self.meaning(node, is_marker)));
         }
         if self.is_artifact || self.is_mask {
             return;
         }
         let meaning = Arc::clone(&self.known.1);
+        if meaning.is_artifact {
+            return;
+        }
         let same = self
             .open
             .iter()
             .zip(&meaning.path)
-            .take_while(|(open, (node, _))| *open == node)
+            .take_while(|(open, (key, _))| *open == key)
             .count();
         while self.open.len() > same {
             self.open.pop();
             self.out.push(Event::EndStructure);
         }
-        for (node, role) in meaning.path.iter().skip(same) {
-            self.open.push(*node);
+        let nearest_list = meaning
+            .path
+            .iter()
+            .rev()
+            .find(|(_, role)| *role == StructureRole::List)
+            .map(|(key, _)| key.node);
+        for &(key, role) in meaning.path.iter().skip(same) {
+            self.open.push(key);
+            let list_style = if role == StructureRole::List && nearest_list == Some(key.node) {
+                leaf_style
+            } else {
+                None
+            };
+            let attrs = self.build_structure_attrs(key, role, list_style);
+            let index = if key.kind == StructKind::Element {
+                key.node.0
+            } else {
+                0
+            };
             self.out.push(Event::BeginStructure {
-                role: Some(*role),
+                role: Some(role),
                 name: Arc::from(role.name()),
-                index: node.0,
+                index,
+                attrs,
             });
         }
     }
 
     /// Closes all structure elements. Clips and groups must not overlap them.
     fn close_structure(&mut self) {
+        if self.is_artifact {
+            return;
+        }
         for _ in self.open.drain(..) {
             self.out.push(Event::EndStructure);
         }
     }
 
-    fn meaning(&self, node: Option<NodeId>) -> Meaning {
+    fn meaning(&self, node: Option<NodeId>, is_marker: bool) -> Meaning {
         let mut meaning = Meaning::default();
-        let mut next = node;
+        let Some(start) = node else {
+            return meaning;
+        };
+        if is_aria_hidden(self.dom, start) {
+            meaning.is_artifact = true;
+            return meaning;
+        }
+        let mut chain: Vec<(NodeId, StructureRole)> = Vec::new();
+        let mut next = Some(start);
         for _ in 0..MAX_ANCESTORS {
-            let Some(node) = next else {
+            let Some(cur) = next else {
                 break;
             };
-            if self.dom.is_html(node, "a") && self.dom.attribute(node, "href").is_some() {
-                meaning.link.get_or_insert(node);
+            if self.dom.is_html(cur, "a") && self.dom.attribute(cur, "href").is_some() {
+                meaning.link.get_or_insert(cur);
             }
-            if let Some(role) = role(self.dom, node) {
-                meaning.path.push((node, role));
+            if let Some(r) = role(self.dom, cur) {
+                chain.push((cur, r));
             }
-            next = self.dom.parent_element(node);
+            next = self.dom.parent_element(cur);
         }
-        meaning.path.reverse();
+        chain.reverse();
+
+        let innermost_li = chain
+            .iter()
+            .rev()
+            .find(|(_, r)| *r == StructureRole::ListItem)
+            .map(|(n, _)| *n);
+
+        for (cur, r) in chain {
+            // `<dt>` / `<dd>` directly inside `<dl>` need a synthetic `LI` wrapper so
+            // `L -> LI -> (Lbl, LBody)` satisfies PDF/UA-1 (7.2 tests 18-19) and PDF/UA-2.
+            if matches!(r, StructureRole::Label | StructureRole::ListBody)
+                && self
+                    .dom
+                    .parent_element(cur)
+                    .is_some_and(|p| self.dom.is_html(p, "dl"))
+            {
+                let def_node = def_item_lead(self.dom, cur);
+                meaning.path.push((
+                    StructKey {
+                        node: def_node,
+                        kind: StructKind::DefItem,
+                    },
+                    StructureRole::ListItem,
+                ));
+            }
+            meaning.path.push((
+                StructKey {
+                    node: cur,
+                    kind: StructKind::Element,
+                },
+                r,
+            ));
+            if r == StructureRole::ListItem && self.dom.is_html(cur, "li") {
+                if is_marker && innermost_li == Some(cur) {
+                    meaning.path.push((
+                        StructKey {
+                            node: cur,
+                            kind: StructKind::ListLabel,
+                        },
+                        StructureRole::Label,
+                    ));
+                } else {
+                    meaning.path.push((
+                        StructKey {
+                            node: cur,
+                            kind: StructKind::ListBody,
+                        },
+                        StructureRole::ListBody,
+                    ));
+                }
+            }
+        }
+
+        let needs_block_wrapper = meaning.path.is_empty()
+            || meaning
+                .path
+                .first()
+                .is_some_and(|(_, r)| is_inline_only_role(*r));
+        if needs_block_wrapper {
+            let anchor = self
+                .dom
+                .find(self.dom.root(), "body", None)
+                .unwrap_or(start);
+            meaning.path.insert(
+                0,
+                (
+                    StructKey {
+                        node: anchor,
+                        kind: StructKind::SyntheticParagraph,
+                    },
+                    StructureRole::Paragraph,
+                ),
+            );
+        }
+
         meaning
+    }
+
+    fn build_structure_attrs(
+        &mut self,
+        key: StructKey,
+        role: StructureRole,
+        leaf_style: Option<&Style>,
+    ) -> Option<Box<StructureAttributes>> {
+        if key.kind != StructKind::Element {
+            return None;
+        }
+        let node = key.node;
+        let dom = self.dom;
+        let mut attrs = StructureAttributes::default();
+
+        if let Some(raw_id) = non_empty_attr(dom, node, "id")
+            && self.used_ids.insert(raw_id.clone())
+        {
+            attrs.id = Some(raw_id);
+        } else if matches!(role, StructureRole::Note | StructureRole::FeNote) {
+            let synthetic = format!("note-{}", node.0);
+            if self.used_ids.insert(synthetic.clone()) {
+                attrs.id = Some(synthetic);
+            }
+        }
+
+        attrs.language =
+            non_empty_attr(dom, node, "lang").or_else(|| non_empty_attr(dom, node, "xml:lang"));
+
+        let is_abbr = dom.is_html(node, "abbr") || dom.is_html(node, "acronym");
+        if is_abbr {
+            attrs.expansion = non_empty_attr(dom, node, "title");
+        } else {
+            attrs.title = non_empty_attr(dom, node, "title");
+        }
+
+        match role {
+            StructureRole::Figure => {
+                attrs.alt = figure_alt_text(dom, node);
+            }
+            StructureRole::Formula => {
+                let mml = serialize_mathml(dom, node);
+                if !mml.is_empty() {
+                    attrs.math_ml = Some(mml);
+                }
+                attrs.alt = non_empty_attr(dom, node, "alttext")
+                    .or_else(|| non_empty_attr(dom, node, "aria-label"))
+                    .or_else(|| non_empty_attr(dom, node, "alt"))
+                    .or_else(|| non_empty_attr(dom, node, "title"))
+                    .or_else(|| math_alt_text(dom, node));
+            }
+            StructureRole::Link => {
+                attrs.alt = link_description(dom, node);
+            }
+            StructureRole::Table => {
+                attrs.table_summary = non_empty_attr(dom, node, "summary")
+                    .or_else(|| non_empty_attr(dom, node, "aria-description"));
+            }
+            StructureRole::TableHeader => {
+                attrs.table_scope = Some(resolve_th_scope(dom, node));
+                attrs.row_span = parse_span_attr(dom, node, "rowspan");
+                attrs.col_span = parse_span_attr(dom, node, "colspan");
+                attrs.headers = parse_headers_attr(dom, node);
+            }
+            StructureRole::TableData => {
+                attrs.row_span = parse_span_attr(dom, node, "rowspan");
+                attrs.col_span = parse_span_attr(dom, node, "colspan");
+                attrs.headers = parse_headers_attr(dom, node);
+            }
+            StructureRole::List => {
+                attrs.list_numbering = list_numbering_for(dom, node, leaf_style);
+            }
+            StructureRole::Span => {
+                if attrs.title.is_none() {
+                    attrs.title = non_empty_attr(dom, node, "aria-label");
+                }
+            }
+            _ => {}
+        }
+
+        (attrs != StructureAttributes::default()).then(|| Box::new(attrs))
     }
 
     fn clip(&mut self, path: Path, transform: Matrix) {
@@ -1272,14 +1584,561 @@ fn is_joined(last: &Quad, next: &Quad) -> bool {
     is_close(last.ur, next.ul, 1.0) && is_close(last.lr, next.ll, 1.0)
 }
 
+fn artifact_attrs() -> Option<Box<StructureAttributes>> {
+    let mut attrs = StructureAttributes::default();
+    attrs.is_artifact = true;
+    Some(Box::new(attrs))
+}
+
+const fn is_inline_only_role(role: StructureRole) -> bool {
+    matches!(
+        role,
+        StructureRole::Span
+            | StructureRole::Em
+            | StructureRole::Strong
+            | StructureRole::Link
+            | StructureRole::Code
+            | StructureRole::Quote
+            | StructureRole::Ruby
+            | StructureRole::RubyBase
+            | StructureRole::RubyText
+            | StructureRole::RubyPunctuation
+            | StructureRole::Label
+            | StructureRole::Reference
+    )
+}
+
+fn non_empty_attr(dom: &Dom, node: NodeId, name: &str) -> Option<String> {
+    let value = dom.attribute(node, name)?.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+fn normalize_ws(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn has_role_token(dom: &Dom, node: NodeId, target: &str) -> bool {
+    dom.attribute(node, "role").is_some_and(|val| {
+        val.split_ascii_whitespace()
+            .any(|tok| tok.eq_ignore_ascii_case(target))
+    })
+}
+
+fn has_presentation_role(dom: &Dom, node: NodeId) -> bool {
+    has_role_token(dom, node, "presentation") || has_role_token(dom, node, "none")
+}
+
+fn is_aria_hidden(dom: &Dom, node: NodeId) -> bool {
+    let mut cur = Some(node);
+    for _ in 0..MAX_ANCESTORS {
+        let Some(id) = cur else {
+            break;
+        };
+        if dom
+            .attribute(id, "aria-hidden")
+            .is_some_and(|val| val.trim().eq_ignore_ascii_case("true"))
+        {
+            return true;
+        }
+        cur = dom.parent_element(id);
+    }
+    false
+}
+
+fn is_footnote_role(dom: &Dom, node: NodeId) -> bool {
+    if dom.attribute(node, "class").is_some_and(|val| {
+        val.split_ascii_whitespace()
+            .any(|tok| tok == "rupdf-footnote-body")
+    }) {
+        return true;
+    }
+    if has_role_token(dom, node, "doc-footnote") || has_role_token(dom, node, "doc-endnote") {
+        return true;
+    }
+    dom.element(node).is_some_and(|element| {
+        element.attributes.iter().any(|(key, val)| {
+            (key.eq_ignore_ascii_case("epub:type") || key.ends_with(":type"))
+                && val
+                    .split_ascii_whitespace()
+                    .any(|tok| tok == "footnote" || tok == "endnote")
+        })
+    })
+}
+
+fn in_presentation_table(dom: &Dom, node: NodeId) -> bool {
+    let mut cur = dom.parent_element(node);
+    for _ in 0..8 {
+        let Some(id) = cur else {
+            break;
+        };
+        if dom.is_html(id, "table") {
+            return has_presentation_role(dom, id);
+        }
+        if !matches!(
+            dom.name(id),
+            Some("thead" | "tbody" | "tfoot" | "tr" | "colgroup" | "col")
+        ) {
+            break;
+        }
+        cur = dom.parent_element(id);
+    }
+    false
+}
+
+fn figure_has_inner_media(dom: &Dom, node: NodeId) -> bool {
+    dom.descendants(node).any(|child| {
+        dom.element(child).is_some_and(|el| {
+            matches!(
+                (el.namespace, &*el.name),
+                (Namespace::Html, "img" | "image" | "table")
+                    | (Namespace::Svg, "svg")
+                    | (Namespace::MathMl, "math")
+            )
+        })
+    })
+}
+
+fn sibling_figcaption_text(dom: &Dom, node: NodeId) -> Option<String> {
+    let mut cur = dom.parent_element(node);
+    for _ in 0..4 {
+        let Some(parent) = cur else {
+            break;
+        };
+        if dom.is_html(parent, "figure") {
+            let cap = dom
+                .child_elements(parent)
+                .find(|&child| dom.is_html(child, "figcaption"))?;
+            return normalize_ws(&dom.text(cap));
+        }
+        cur = dom.parent_element(parent);
+    }
+    None
+}
+
+fn figure_alt_text(dom: &Dom, node: NodeId) -> Option<String> {
+    let Some(el) = dom.element(node) else {
+        return None;
+    };
+    if el.namespace == Namespace::Svg {
+        if let Some(label) = non_empty_attr(dom, node, "aria-label")
+            .or_else(|| non_empty_attr(dom, node, "alt"))
+            .or_else(|| non_empty_attr(dom, node, "title"))
+        {
+            return Some(label);
+        }
+        for tag in ["title", "desc"] {
+            if let Some(child) = dom
+                .child_elements(node)
+                .find(|&c| dom.name(c).is_some_and(|n| n.eq_ignore_ascii_case(tag)))
+                && let Some(text) = normalize_ws(&dom.text(child))
+            {
+                return Some(text);
+            }
+        }
+        let mut svg_texts = String::new();
+        for desc in dom.descendants(node) {
+            if dom
+                .name(desc)
+                .is_some_and(|n| n.eq_ignore_ascii_case("text"))
+                && let Some(piece) = normalize_ws(&dom.text(desc))
+            {
+                if !svg_texts.is_empty() {
+                    svg_texts.push(' ');
+                }
+                svg_texts.push_str(&piece);
+            }
+        }
+        if !svg_texts.is_empty() {
+            return Some(svg_texts);
+        }
+        return sibling_figcaption_text(dom, node);
+    }
+    non_empty_attr(dom, node, "alt")
+        .or_else(|| non_empty_attr(dom, node, "aria-label"))
+        .or_else(|| non_empty_attr(dom, node, "title"))
+}
+
+fn is_decorative_graphic(dom: &Dom, node: NodeId) -> bool {
+    if is_aria_hidden(dom, node) || has_presentation_role(dom, node) {
+        return true;
+    }
+    let Some(el) = dom.element(node) else {
+        return false;
+    };
+    match (el.namespace, &*el.name) {
+        (Namespace::Html, "img" | "image") => {
+            let has_empty_alt = dom
+                .attribute(node, "alt")
+                .is_some_and(|v| v.trim().is_empty());
+            let has_other_label = non_empty_attr(dom, node, "aria-label").is_some()
+                || non_empty_attr(dom, node, "title").is_some();
+            has_empty_alt && !has_other_label
+        }
+        (Namespace::Svg, "svg") => {
+            !has_role_token(dom, node, "img") && figure_alt_text(dom, node).is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Derives a human-readable accessibility description for an HTML `<a href="...">` element:
+/// explicit `title` -> `aria-label` -> visible link text -> inner image `alt` -> `href`.
+pub(super) fn link_description(dom: &Dom, node: NodeId) -> Option<String> {
+    non_empty_attr(dom, node, "title")
+        .or_else(|| non_empty_attr(dom, node, "aria-label"))
+        .or_else(|| normalize_ws(&dom.text(node)))
+        .or_else(|| {
+            dom.descendants(node).find_map(|child| {
+                dom.element(child)
+                    .filter(|el| {
+                        matches!(
+                            (el.namespace, &*el.name),
+                            (Namespace::Html, "img" | "image") | (Namespace::Svg, "svg")
+                        )
+                    })
+                    .and_then(|_| figure_alt_text(dom, child))
+            })
+        })
+        .or_else(|| non_empty_attr(dom, node, "href"))
+}
+
+/// Finds the leading `<dt>` (or first `<dd>`) anchoring a synthetic `LI` inside `<dl>`.
+fn def_item_lead(dom: &Dom, node: NodeId) -> NodeId {
+    let mut cur = node;
+    let mut seen_dt = dom.is_html(cur, "dt");
+    while let Some(prev) = prev_element_sibling(dom, cur) {
+        if dom.is_html(prev, "dt") {
+            seen_dt = true;
+            cur = prev;
+        } else if dom.is_html(prev, "dd") && !seen_dt {
+            cur = prev;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn prev_element_sibling(dom: &Dom, node: NodeId) -> Option<NodeId> {
+    let mut cur = dom.previous_sibling(node);
+    while let Some(sib) = cur {
+        if dom.element(sib).is_some() {
+            return Some(sib);
+        }
+        cur = dom.previous_sibling(sib);
+    }
+    None
+}
+
+fn resolve_th_scope(dom: &Dom, node: NodeId) -> TableScope {
+    if let Some(scope) = dom.attribute(node, "scope").map(str::trim) {
+        match scope.to_ascii_lowercase().as_str() {
+            "row" | "rowgroup" => return TableScope::Row,
+            "col" | "colgroup" => return TableScope::Column,
+            "both" => return TableScope::Both,
+            _ => {}
+        }
+    }
+    if let Some(row) = dom.parent_element(node) {
+        if let Some(section) = dom.parent_element(row)
+            && (dom.is_html(section, "thead") || dom.is_html(section, "tfoot"))
+        {
+            return TableScope::Column;
+        }
+        let has_td_sibling = dom.child_elements(row).any(|c| dom.is_html(c, "td"));
+        if has_td_sibling {
+            return TableScope::Row;
+        }
+    }
+    TableScope::Column
+}
+
+fn parse_span_attr(dom: &Dom, node: NodeId, name: &str) -> Option<u32> {
+    dom.attribute(node, name)?
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&span| span > 1)
+}
+
+fn parse_headers_attr(dom: &Dom, node: NodeId) -> Vec<String> {
+    dom.attribute(node, "headers").map_or_else(Vec::new, |val| {
+        val.split_ascii_whitespace().map(str::to_owned).collect()
+    })
+}
+
+fn counter_to_list_numbering(counter: CounterStyle) -> Option<ListNumbering> {
+    Some(match counter {
+        CounterStyle::None => ListNumbering::None,
+        CounterStyle::Disc | CounterStyle::DisclosureOpen | CounterStyle::DisclosureClosed => {
+            ListNumbering::Disc
+        }
+        CounterStyle::Circle => ListNumbering::Circle,
+        CounterStyle::Square => ListNumbering::Square,
+        CounterStyle::Decimal | CounterStyle::DecimalLeadingZero => ListNumbering::Decimal,
+        CounterStyle::UpperRoman => ListNumbering::UpperRoman,
+        CounterStyle::LowerRoman => ListNumbering::LowerRoman,
+        CounterStyle::Alphabetic(chars) if chars.starts_with('A') => ListNumbering::UpperAlpha,
+        CounterStyle::Alphabetic(chars) if chars.starts_with('a') => ListNumbering::LowerAlpha,
+        _ => return None,
+    })
+}
+
+fn parse_inline_list_style(inline_css: &str) -> Option<ListNumbering> {
+    let mut result = None;
+    for decl in inline_css.split(';') {
+        let Some((prop, val)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop.trim();
+        if !prop.eq_ignore_ascii_case("list-style-type") && !prop.eq_ignore_ascii_case("list-style")
+        {
+            continue;
+        }
+        for tok in val.split_ascii_whitespace() {
+            let tok = tok.trim_end_matches("!important").trim();
+            if let Some(counter) = CounterStyle::from_name(tok)
+                && let Some(num) = counter_to_list_numbering(counter)
+            {
+                result = Some(num);
+            }
+        }
+    }
+    result
+}
+
+fn list_numbering_for(
+    dom: &Dom,
+    node: NodeId,
+    leaf_style: Option<&Style>,
+) -> Option<ListNumbering> {
+    if dom.is_html(node, "dl") {
+        return Some(ListNumbering::None);
+    }
+    if let Some(kind) = dom.attribute(node, "type").map(str::trim) {
+        match kind {
+            "1" => return Some(ListNumbering::Decimal),
+            "A" => return Some(ListNumbering::UpperAlpha),
+            "a" => return Some(ListNumbering::LowerAlpha),
+            "I" => return Some(ListNumbering::UpperRoman),
+            "i" => return Some(ListNumbering::LowerRoman),
+            _ => match kind.to_ascii_lowercase().as_str() {
+                "disc" => return Some(ListNumbering::Disc),
+                "circle" => return Some(ListNumbering::Circle),
+                "square" => return Some(ListNumbering::Square),
+                "none" => return Some(ListNumbering::None),
+                _ => {}
+            },
+        }
+    }
+    if let Some(style) = leaf_style {
+        match &style.list_style {
+            ListStyle::None => return Some(ListNumbering::None),
+            ListStyle::Counter(counter) => {
+                if let Some(num) = counter_to_list_numbering(*counter) {
+                    return Some(num);
+                }
+            }
+            ListStyle::Text(_) => return Some(ListNumbering::None),
+        }
+    }
+    if let Some(inline_css) = dom.attribute(node, "style")
+        && let Some(num) = parse_inline_list_style(inline_css)
+    {
+        return Some(num);
+    }
+    if dom.is_html(node, "ol") {
+        Some(ListNumbering::Decimal)
+    } else {
+        let mut depth = 0usize;
+        let mut cur = dom.parent_element(node);
+        for _ in 0..MAX_ANCESTORS {
+            let Some(parent) = cur else {
+                break;
+            };
+            if dom.is_html(parent, "ul") || dom.is_html(parent, "menu") {
+                depth += 1;
+            }
+            cur = dom.parent_element(parent);
+        }
+        Some(match depth {
+            0 => ListNumbering::Disc,
+            1 => ListNumbering::Circle,
+            _ => ListNumbering::Square,
+        })
+    }
+}
+
+fn push_xml_escaped(out: &mut String, text: &str, is_attr: bool) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if is_attr => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn serialize_mathml(dom: &Dom, root: NodeId) -> String {
+    let mut out = String::new();
+    let mut visited = 0usize;
+    serialize_mathml_node(dom, root, true, &mut out, &mut visited);
+    out
+}
+
+fn serialize_mathml_node(
+    dom: &Dom,
+    node: NodeId,
+    is_root: bool,
+    out: &mut String,
+    visited: &mut usize,
+) {
+    if *visited >= MAX_MATHML_NODES || out.len() >= MAX_MATHML_BYTES {
+        return;
+    }
+    *visited += 1;
+    if let Some(text) = dom.own_text(node) {
+        push_xml_escaped(out, text, false);
+        return;
+    }
+    let Some(el) = dom.element(node) else {
+        return;
+    };
+    out.push('<');
+    out.push_str(&el.name);
+    let mut has_xmlns = false;
+    for (key, value) in &el.attributes {
+        if &**key == "xmlns" {
+            has_xmlns = true;
+        }
+        out.push(' ');
+        out.push_str(key);
+        out.push_str("=\"");
+        push_xml_escaped(out, value, true);
+        out.push('"');
+    }
+    if is_root && !has_xmlns {
+        out.push_str(" xmlns=\"http://www.w3.org/1998/Math/MathML\"");
+    }
+    if dom.first_child(node).is_none() {
+        out.push_str("/>");
+        return;
+    }
+    out.push('>');
+    for child in dom.children(node) {
+        serialize_mathml_node(dom, child, false, out, visited);
+        if *visited >= MAX_MATHML_NODES || out.len() >= MAX_MATHML_BYTES {
+            break;
+        }
+    }
+    out.push_str("</");
+    out.push_str(&el.name);
+    out.push('>');
+}
+
+fn math_alt_text(dom: &Dom, root: NodeId) -> Option<String> {
+    let mut visited = 0usize;
+    let raw = math_alt_node(dom, root, &mut visited);
+    normalize_ws(&raw)
+}
+
+fn math_alt_node(dom: &Dom, node: NodeId, visited: &mut usize) -> String {
+    if *visited >= MAX_MATHML_NODES {
+        return String::new();
+    }
+    *visited += 1;
+    if let Some(text) = dom.own_text(node) {
+        return text.trim().to_owned();
+    }
+    let Some(el) = dom.element(node) else {
+        return String::new();
+    };
+    let child_elems: Vec<NodeId> = dom.child_elements(node).collect();
+    match &*el.name {
+        "mphantom" | "annotation" | "annotation-xml" => String::new(),
+        "mfrac" if child_elems.len() >= 2 => {
+            let num = math_alt_node(dom, child_elems[0], visited);
+            let den = math_alt_node(dom, child_elems[1], visited);
+            format!("{num} / {den}")
+        }
+        "msup" if child_elems.len() >= 2 => {
+            let base = math_alt_node(dom, child_elems[0], visited);
+            let sup = math_alt_node(dom, child_elems[1], visited);
+            format!("{base}^{sup}")
+        }
+        "msub" if child_elems.len() >= 2 => {
+            let base = math_alt_node(dom, child_elems[0], visited);
+            let sub = math_alt_node(dom, child_elems[1], visited);
+            format!("{base}_{sub}")
+        }
+        "msubsup" if child_elems.len() >= 3 => {
+            let base = math_alt_node(dom, child_elems[0], visited);
+            let sub = math_alt_node(dom, child_elems[1], visited);
+            let sup = math_alt_node(dom, child_elems[2], visited);
+            format!("{base}_{sub}^{sup}")
+        }
+        "msqrt" => {
+            let inner = math_alt_children(dom, node, visited);
+            format!("sqrt({inner})")
+        }
+        "mroot" if child_elems.len() >= 2 => {
+            let base = math_alt_node(dom, child_elems[0], visited);
+            let idx = math_alt_node(dom, child_elems[1], visited);
+            format!("root({idx}, {base})")
+        }
+        _ => math_alt_children(dom, node, visited),
+    }
+}
+
+fn math_alt_children(dom: &Dom, node: NodeId, visited: &mut usize) -> String {
+    let mut out = String::new();
+    for child in dom.children(node) {
+        let piece = math_alt_node(dom, child, visited);
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(piece);
+    }
+    out
+}
+
+fn has_semantic_span_attr(dom: &Dom, node: NodeId) -> bool {
+    non_empty_attr(dom, node, "lang").is_some()
+        || non_empty_attr(dom, node, "xml:lang").is_some()
+        || non_empty_attr(dom, node, "title").is_some()
+        || non_empty_attr(dom, node, "id").is_some()
+        || non_empty_attr(dom, node, "aria-label").is_some()
+}
+
 /// Returns what an element means for readers.
 fn role(dom: &Dom, node: NodeId) -> Option<StructureRole> {
     let element = dom.element(node)?;
+    if is_footnote_role(dom, node) {
+        return Some(StructureRole::Note);
+    }
     Some(match (&element.namespace, &*element.name) {
-        (super::dom::Namespace::MathMl, "math") => StructureRole::Formula,
-        (super::dom::Namespace::Svg, "svg") => StructureRole::Figure,
-        (super::dom::Namespace::Html, name) => match name {
-            "p" => StructureRole::Paragraph,
+        (Namespace::MathMl, "math") => StructureRole::Formula,
+        (Namespace::Svg, "svg") => {
+            if is_decorative_graphic(dom, node) {
+                return None;
+            }
+            StructureRole::Figure
+        }
+        (Namespace::Html, name) => match name {
+            "p" | "pre" => StructureRole::Paragraph,
             "h1" => StructureRole::H1,
             "h2" => StructureRole::H2,
             "h3" => StructureRole::H3,
@@ -1290,21 +2149,73 @@ fn role(dom: &Dom, node: NodeId) -> Option<StructureRole> {
             "li" => StructureRole::ListItem,
             "dt" => StructureRole::Label,
             "dd" => StructureRole::ListBody,
-            "table" => StructureRole::Table,
-            "tr" => StructureRole::TableRow,
-            "th" => StructureRole::TableHeader,
-            "td" => StructureRole::TableData,
-            "thead" => StructureRole::TableHead,
-            "tbody" => StructureRole::TableBody,
-            "tfoot" => StructureRole::TableFoot,
-            "caption" | "figcaption" => StructureRole::Caption,
+            "table" => {
+                if has_presentation_role(dom, node) {
+                    StructureRole::Div
+                } else {
+                    StructureRole::Table
+                }
+            }
+            "tr" => {
+                if in_presentation_table(dom, node) {
+                    return None;
+                }
+                StructureRole::TableRow
+            }
+            "th" => {
+                if in_presentation_table(dom, node) {
+                    return None;
+                }
+                StructureRole::TableHeader
+            }
+            "td" => {
+                if in_presentation_table(dom, node) {
+                    return None;
+                }
+                StructureRole::TableData
+            }
+            "thead" => {
+                if in_presentation_table(dom, node) {
+                    return None;
+                }
+                StructureRole::TableHead
+            }
+            "tbody" => {
+                if in_presentation_table(dom, node) {
+                    return None;
+                }
+                StructureRole::TableBody
+            }
+            "tfoot" => {
+                if in_presentation_table(dom, node) {
+                    return None;
+                }
+                StructureRole::TableFoot
+            }
+            "caption" | "figcaption" | "legend" => StructureRole::Caption,
             "blockquote" => StructureRole::BlockQuote,
             "q" => StructureRole::Quote,
-            "code" | "pre" | "kbd" | "samp" => StructureRole::Code,
+            "code" | "kbd" | "samp" => StructureRole::Code,
             "a" if dom.attribute(node, "href").is_some() => StructureRole::Link,
             "em" | "i" => StructureRole::Em,
             "strong" | "b" => StructureRole::Strong,
-            "figure" | "img" => StructureRole::Figure,
+            "img" | "image" => {
+                if is_decorative_graphic(dom, node) {
+                    return None;
+                }
+                StructureRole::Figure
+            }
+            "figure" => {
+                if figure_has_inner_media(dom, node)
+                    || (non_empty_attr(dom, node, "alt").is_none()
+                        && non_empty_attr(dom, node, "aria-label").is_none()
+                        && non_empty_attr(dom, node, "title").is_none())
+                {
+                    StructureRole::Div
+                } else {
+                    StructureRole::Figure
+                }
+            }
             "ruby" => StructureRole::Ruby,
             "rb" => StructureRole::RubyBase,
             "rt" => StructureRole::RubyText,
@@ -1312,7 +2223,25 @@ fn role(dom: &Dom, node: NodeId) -> Option<StructureRole> {
             "article" => StructureRole::Art,
             "section" | "nav" => StructureRole::Sect,
             "aside" => StructureRole::Aside,
-            "div" | "main" | "header" | "footer" => StructureRole::Div,
+            "div" => {
+                if dom
+                    .parent_element(node)
+                    .is_some_and(|p| dom.is_html(p, "dl"))
+                {
+                    StructureRole::ListItem
+                } else {
+                    StructureRole::Div
+                }
+            }
+            "main" | "header" | "footer" | "form" | "fieldset" => StructureRole::Div,
+            "abbr" | "acronym" | "label" | "input" | "select" | "textarea" | "button"
+            | "output" | "meter" | "progress" => StructureRole::Span,
+            "span" | "sub" | "sup" | "mark" | "small" | "cite" | "dfn" | "var" | "time" | "u"
+            | "del" | "s" | "ins"
+                if has_semantic_span_attr(dom, node) =>
+            {
+                StructureRole::Span
+            }
             _ => return None,
         },
         _ => return None,

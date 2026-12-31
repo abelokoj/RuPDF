@@ -66,7 +66,7 @@ hide:
 
     ---
 
-    One thread-safe (`Send + Sync`) `Document` API and the lean standalone `ruoffice` crate open 29+ formats behind one interface. Supported inputs include PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, legacy DOC/XLS/PPT, and HWPX. They also cover EPUB, MOBI/KF8, FB2, CHM, RTF, EML, HTML/XHTML, Markdown, XPS, SVG, DjVu, OFD, comic archives, and 15+ image codecs.
+    One thread-safe (`Send + Sync`) `Document` API and the lean standalone `ruoffice` crate open 29+ formats behind one interface. Supported inputs include PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, legacy DOC/XLS/PPT, and HWPX. They also cover EPUB, MOBI/KF8, FB2, CHM, RTF, EML, HTML/XHTML, Markdown, XPS, SVG, DjVu (`IW44`/`TXTz`/`DIRM`), OFD, comic archives, and 15+ image codecs.
 
     [:octicons-arrow-right-24: Supported Formats](getting-started/supported-formats.md)
 
@@ -82,7 +82,7 @@ hide:
 
     ---
 
-    Validate and convert PDF/A (1b–4f), PDF/UA (1/2), and PDF/X (1a/3/4). Sign and verify PAdES/PKCS#7 SHA-256 and Ed25519 with LTV, and encrypt with AES-256, AES-256-GCM, or X.509 `/PubSec`. Permanently scrub content streams with true redaction.
+    Validate PDF/A (1b–4f), PDF/UA (1/2), and PDF/X (1a/3/4), with beta PDF/A and PDF/UA writing verified against external `veraPDF`. Sign and verify PAdES/PKCS#7 SHA-256 and Ed25519 with LTV, and encrypt with AES-256, AES-256-GCM, or X.509 `/PubSec`. Permanently scrub content streams with verified true redaction.
 
     [:octicons-arrow-right-24: PDF Standards & Security](guides/pdf-standards.md)
 
@@ -98,7 +98,7 @@ hide:
 
     ---
 
-    In the 30 December 2026 audit (`v0.1.0-beta.3`), RuPDF achieved `0 / 2,252` standalone visual outliers across 1,509 files, including `0 / 355` unseen GovDocs1 pages. It reached `19.1 s` / `14.5 s` on books, `2.63 s` on 8 threads, and `0` crashes across 4,400 newly damaged PDFs. Version `v0.1.0-beta.4` adds packed 1-bit scans, zero-scan text speed, nested paper plot support, and complete attachment redaction.
+    In the 31 December 2026 audit (`v0.1.0-beta.4`), RuPDF ranked first in every speed chart (`8.6 s` mixed, `22.0 s` books, `0.89 s` text, `2.7 s` 8-thread). It achieved `0 / 404` unseen visual outliers, `0` crashes on 3,800 damaged PDFs, and `0` redaction leaks across 63 tests. Version `v0.1.0-beta.5` repairs PDF writing speed, bold/italic styles, DjVu, ODS, wide spreadsheets, CFF subsetting, and PDF/UA writing.
 
     [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md) · [:octicons-arrow-right-24: Known Limits](reference/known-limits.md)
 

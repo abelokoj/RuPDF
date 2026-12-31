@@ -621,7 +621,8 @@ impl Prepared {
 fn reduction(image: &Image, (width, height): (u32, u32)) -> u8 {
     (0..MAX_REDUCE)
         .take_while(|shift| {
-            image.width() >> (shift + 1) >= width && image.height() >> (shift + 1) >= height
+            let factor = 1_u32 << (shift + 1);
+            image.width().div_ceil(factor) >= width && image.height().div_ceil(factor) >= height
         })
         .count() as u8
 }

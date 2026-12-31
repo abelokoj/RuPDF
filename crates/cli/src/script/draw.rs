@@ -2580,6 +2580,7 @@ fn register_device(runtime: &mut Runtime) -> Result<(), ScriptError> {
                     role: None,
                     name: Arc::from(name),
                     index,
+                    attrs: None,
                 },
             )?;
             Ok(Value::Undefined)
@@ -2747,6 +2748,7 @@ fn register_draw_device(runtime: &mut Runtime) -> Result<(), ScriptError> {
                 role: None,
                 name: Arc::from(name),
                 index,
+                attrs: None,
             })?;
             Ok(Value::Undefined)
         })
@@ -2896,6 +2898,7 @@ fn register_display_list_device(runtime: &mut Runtime) -> Result<(), ScriptError
                 role: None,
                 name: Arc::from(name),
                 index,
+                attrs: None,
             });
             Ok(Value::Undefined)
         })

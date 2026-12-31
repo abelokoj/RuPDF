@@ -411,6 +411,7 @@ impl PdfBuilder {
                     page_ref,
                     to_pdf,
                     sp,
+                    None,
                     &mut self.resources.conformance,
                 )? {
                     annots.push(Object::Reference(aref));
@@ -472,7 +473,7 @@ impl PdfBuilder {
         let mut locator = EditLocator {
             edit: &mut self.edit,
         };
-        let root = write_outlines(&mut locator, items, &mut self.resources.conformance)?;
+        let root = write_outlines(&mut locator, items, None, &mut self.resources.conformance)?;
         self.edit.update_root(|catalog| match root {
             Some(id) => catalog.set("Outlines", id),
             None => {
@@ -590,6 +591,7 @@ impl PdfBuilder {
                 }
             } else {
                 let mut default_cfg = Dict::new();
+                default_cfg.set("Name", PdfString::from_text("Default"));
                 default_cfg.set("BaseState", Object::name("ON"));
                 default_cfg.set("Order", new_ocgs.clone());
                 let mut oc_props = Dict::new();
@@ -1034,6 +1036,7 @@ impl PageBuilder<'_> {
             role: Some(StructureRole::Artifact),
             name: Arc::from("Artifact"),
             index: 0,
+            attrs: None,
         }));
         self
     }
@@ -1046,10 +1049,8 @@ impl PageBuilder<'_> {
 
     /// Begins a tagged `Table` structure element with an optional accessible summary.
     pub fn begin_table(&mut self, summary: Option<&str>) -> &mut Self {
-        let attrs = StructureAttributes {
-            table_summary: summary.map(str::to_owned),
-            ..StructureAttributes::default()
-        };
+        let mut attrs = StructureAttributes::default();
+        attrs.table_summary = summary.map(str::to_owned);
         self.begin_tag(Some(StructureRole::Table), "Table", attrs)
     }
 
@@ -1082,20 +1083,16 @@ impl PageBuilder<'_> {
 
     /// Begins a tagged table header cell (`TH`) with an explicit [`TableScope`] and optional ID.
     pub fn begin_table_header(&mut self, scope: TableScope, id: Option<&str>) -> &mut Self {
-        let attrs = StructureAttributes {
-            table_scope: Some(scope),
-            id: id.map(str::to_owned),
-            ..StructureAttributes::default()
-        };
+        let mut attrs = StructureAttributes::default();
+        attrs.table_scope = Some(scope);
+        attrs.id = id.map(str::to_owned);
         self.begin_tag(Some(StructureRole::TableHeader), "TH", attrs)
     }
 
     /// Begins a tagged table data cell (`TD`) optionally referencing header cell IDs.
     pub fn begin_table_cell(&mut self, headers: &[&str]) -> &mut Self {
-        let attrs = StructureAttributes {
-            headers: headers.iter().map(|&h| h.to_owned()).collect(),
-            ..StructureAttributes::default()
-        };
+        let mut attrs = StructureAttributes::default();
+        attrs.headers = headers.iter().map(|&h| h.to_owned()).collect();
         self.begin_tag(Some(StructureRole::TableData), "TD", attrs)
     }
 

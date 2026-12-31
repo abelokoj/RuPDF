@@ -20,11 +20,12 @@
 //!   [`split_by_max_bytes`], [`collate_interleave`], [`image_as_page`], [`cut_free_lines`],
 //!   [`ndown`], [`flatten_rotation`], [`copy_page`], and [`collect_pages`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use rupdf_codec::crypto::sha256;
 use rupdf_codec::encode_flate;
 use rupdf_codec::image::{
     AlphaMode, DecodeOptions, ImageData, ImageFormat, SampleModel, decode_image, detect,
@@ -34,8 +35,12 @@ use rupdf_core::number::format_real_f32;
 use rupdf_core::page_space::PageGeometry;
 use rupdf_core::{CancelToken, Matrix, Point, Quad, Rect};
 use rupdf_display::{LinkTarget, OutlineItem, PagedDocument};
-use rupdf_font::FontLibrary;
-use rupdf_font::cmap::NoCMaps;
+use rupdf_font::cmap::{NoCMaps, write_to_unicode};
+use rupdf_font::encoding::{BaseEncoding, Encoding};
+use rupdf_font::subset::{
+    CffContainer, CffKeying, CmapPolicy, EmbedOptions, FontFileKind, font_file,
+};
+use rupdf_font::{Font, FontLibrary, GlyphId, WritingMode};
 
 use super::ProtectError;
 use super::bake::{BakeOptions, bake};
@@ -49,6 +54,11 @@ use crate::syntax::write::{Garbage, StreamMode, WriteOptions, write as write_pdf
 use crate::syntax::{
     Dict, Edit, File, Graft, Name, ObjRef, Object, Page, PdfString, Stream, SyntaxError,
 };
+use crate::writer::XmpPacket;
+
+/// Bundled font library used to embed standard sans-serif fonts for stamps, headers, footers, and
+/// Bates numbers so `PDF/A` and `PDF/UA` font-embedding rules (`7.21.4.1`) remain satisfied.
+static BUNDLED_STAMP_FONTS: LazyLock<FontLibrary> = LazyLock::new(FontLibrary::bundled);
 
 /// Default Flate compression level for generated content and image streams.
 const FLATE_LEVEL: u8 = 6;
@@ -2783,7 +2793,10 @@ fn build_stamp_content_form(
                 n(b.clamp(0.0, 1.0)),
                 n(*font_size),
             );
+            let mut used_codes: BTreeSet<u8> = BTreeSet::new();
             for (idx, line) in lines.iter().enumerate() {
+                let encoded = encode_win_ansi_bytes(line);
+                used_codes.extend(encoded.iter().copied());
                 let line_w = helvetica_text_width(line, *font_size);
                 let x = pad_x + (max_w - line_w) * 0.5;
                 let y = form_h - pad_y - *font_size * 0.88 - (idx as f32) * leading;
@@ -2792,12 +2805,13 @@ fn build_stamp_content_form(
                     "1 0 0 1 {} {} Tm\n({}) Tj",
                     n(x),
                     n(y),
-                    pdf_literal_win_ansi(line),
+                    format_pdf_literal_bytes(&encoded),
                 );
             }
             ops.push_str("ET\nQ\n");
 
-            let form_ref = build_helvetica_form(edit, form_w, form_h, ops.as_bytes());
+            let font_ref = embed_bundled_helvetica(edit, &used_codes);
+            let form_ref = build_font_form(edit, form_w, form_h, ops.as_bytes(), font_ref);
             let label = Some(truncate_label(text, 64));
             Ok((form_ref, form_w, form_h, *rotation_deg, label))
         }
@@ -3042,6 +3056,30 @@ pub fn apply_header_footer(
     let mut edit = Edit::new(file);
     let gs_ref = (options.opacity < 1.0).then(|| add_opacity_gstate(&mut edit, options.opacity));
 
+    // Pre-collect all WinAnsi character codes used across all selected pages so the bundled font
+    // is subsetted and embedded once and shared cleanly across every header/footer/Bates form.
+    let mut all_used_codes: BTreeSet<u8> = BTreeSet::new();
+    for seq_idx in 0..selected.len() {
+        let page_num = options.start_number.saturating_add(seq_idx as u64);
+        let bates_str = options.bates.format_number(seq_idx as u64);
+        let expand = |tmpl: &str| -> String {
+            tmpl.replace("{page}", &page_num.to_string())
+                .replace("{pages}", &total_pages.to_string())
+                .replace("{bates}", &bates_str)
+                .replace("{title}", &doc_title)
+                .replace("{date}", &doc_date)
+        };
+        for band in [&options.header, &options.footer] {
+            for slot in [&band.left, &band.center, &band.right] {
+                if let Some(tmpl) = slot.as_deref().filter(|s| !s.is_empty()) {
+                    let expanded = expand(tmpl);
+                    all_used_codes.extend(encode_win_ansi_bytes(&expanded));
+                }
+            }
+        }
+    }
+    let shared_font_ref = embed_bundled_helvetica(&mut edit, &all_used_codes);
+
     for (seq_idx, &page_index) in selected.iter().enumerate() {
         let snapshot = edit.file().clone();
         let page = snapshot.page(page_index)?;
@@ -3121,7 +3159,7 @@ pub fn apply_header_footer(
         }
         ops.push_str("ET\nQ\n");
 
-        let form_ref = build_helvetica_form(&mut edit, page_w, page_h, ops.as_bytes());
+        let form_ref = build_font_form(&mut edit, page_w, page_h, ops.as_bytes(), shared_font_ref);
         if options.opacity < 1.0 {
             ensure_form_transparency_group(&mut edit, form_ref)?;
         }
@@ -3195,12 +3233,14 @@ impl Default for ResizeOptions {
     }
 }
 
-/// Resizes selected pages of `file` to a target paper size while preserving text and transformed
-/// link annotation rectangles.
+/// Resizes selected pages of `file` in place to a target paper size while preserving text,
+/// transformed annotations, `/StructTreeRoot`, `/ParentTree`, `/RoleMap`, `/IDTree`, `/MarkInfo`,
+/// and per-page `/StructParents`.
 ///
 /// # Errors
 ///
-/// Returns [`ProtectError::InvalidInput`] if paper dimensions or margins are invalid, or
+/// Returns [`ProtectError::InvalidInput`] if paper dimensions or margins are invalid,
+/// [`ProtectError::Unsupported`] if a selected page is stored inline in the page tree, or
 /// [`ProtectError::Syntax`] if any page index is out of range.
 pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, ProtectError> {
     let (base_w, base_h) = options.paper.validated_dimensions()?;
@@ -3210,36 +3250,31 @@ pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, Protec
         ));
     }
     let selected_vec = read::page_list(file, options.pages.as_deref())?;
-    let selected: HashSet<usize> = selected_vec.iter().copied().collect();
     let total = file.page_count();
-    if total == 0 || selected.is_empty() {
+    if total == 0 || selected_vec.is_empty() {
         return Ok(file.clone());
     }
 
-    let prepared = flatten_visible_annots_for_imposition(file, &selected_vec);
-    let mut dst = Edit::new(&File::empty());
-    let mut graft = Graft::new(&prepared);
-    let out_refs: Vec<ObjRef> = (0..total).map(|_| dst.allocate()).collect();
-    let target_page_map: HashMap<usize, ObjRef> = out_refs.iter().copied().enumerate().collect();
+    let mut edit = Edit::new(file);
+    let n = format_real_f32;
 
-    let mut pages_to_insert: Vec<(ObjRef, Dict)> = Vec::with_capacity(total);
-    for (page_idx, &out_ref) in out_refs.iter().enumerate() {
-        if !selected.contains(&page_idx) {
-            let page = prepared.page(page_idx)?;
-            let mut standalone = page.to_standalone_dict();
-            for key in ["Parent", "StructParents", "Tabs", "B"] {
-                standalone.remove(key);
-            }
-            let grafted = graft.object(&mut dst, &Object::from(standalone));
-            let dict = grafted.as_dict().cloned().unwrap_or_default();
-            pages_to_insert.push((out_ref, dict));
-            continue;
-        }
+    for page_idx in selected_vec {
+        let snapshot = edit.file().clone();
+        let page = snapshot.page(page_idx)?;
+        let Some(page_id) = page.id() else {
+            return Err(ProtectError::Unsupported(
+                "resizing a page stored inline in the page tree",
+            ));
+        };
 
-        let form = page_as_form(&prepared, page_idx, &mut dst, &mut graft)?;
+        let geom = page.geometry(&snapshot);
+        let (vis_w, vis_h) = geom.size();
+        let crop = geom.crop_box();
+        let rot = geom.rotation();
+
         let orient = match options.orientation {
             SheetOrientation::Auto => {
-                if form.width > form.height {
+                if vis_w > vis_h {
                     SheetOrientation::Landscape
                 } else {
                     SheetOrientation::Portrait
@@ -3260,9 +3295,10 @@ pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, Protec
             ));
         }
 
+        let upright_m = upright_matrix_for_geometry(&geom);
         let placement = place_in_rect(
-            form.width,
-            form.height,
+            vis_w,
+            vis_h,
             inner,
             options.scale,
             1.0,
@@ -3270,33 +3306,96 @@ pub fn resize_pages(file: &File, options: &ResizeOptions) -> Result<File, Protec
             0.0,
             0.0,
         );
-        let mut xobjects = Dict::new();
-        let fm_name = Name::new("Fm1");
-        xobjects.insert(fm_name.clone(), form.object_ref.into());
-        let mut ops = String::new();
-        emit_do_form(&mut ops, &fm_name, placement, None);
+        let total_m = upright_m.concat(placement);
 
-        let mut annots: Vec<Object> = Vec::with_capacity(form.links.len());
-        for link in &form.links {
-            let adict = link.to_annotation_dict(placement, Some(out_ref), Some(&target_page_map));
-            annots.push(dst.add(adict).into());
+        let rot_linear = if rot != 0 {
+            let media = page.media_box(&snapshot);
+            let plain_geom = PageGeometry::new(media, crop, rot, 1.0);
+            let rm = upright_matrix_for_geometry(&plain_geom);
+            Matrix::new(rm.a, rm.b, rm.c, rm.d, 0.0, 0.0)
+        } else {
+            Matrix::IDENTITY
+        };
+
+        // Wrap existing page content in non-painting graphics-state/clipping operators so every
+        // existing `/MCID` sequence remains directly on the page and matches `/StructTreeRoot`.
+        let existing_content = read::page_content(&snapshot, &page)?;
+        let prefix = format!(
+            "q\n{} {} {} {} re W n\n{} {} {} {} {} {} cm\n{} {} {} {} re W n\n",
+            n(inner.x0),
+            n(inner.y0),
+            n(inner.width()),
+            n(inner.height()),
+            n(total_m.a),
+            n(total_m.b),
+            n(total_m.c),
+            n(total_m.d),
+            n(total_m.e),
+            n(total_m.f),
+            n(crop.x0),
+            n(crop.y0),
+            n(crop.width()),
+            n(crop.height()),
+        );
+        let mut combined = Vec::with_capacity(prefix.len() + existing_content.len() + 4);
+        combined.extend_from_slice(prefix.as_bytes());
+        combined.extend_from_slice(&existing_content);
+        combined.extend_from_slice(b"\nQ\n");
+        let new_contents = add_flate_stream(&mut edit, &combined);
+
+        // Transform all annotations in place under their original ObjRefs so /OBJR, /StructParent,
+        // /AcroForm, and link destinations stay valid.
+        let orig_annots = read::array(&snapshot, page.dict(), "Annots");
+        let mut new_annots: Vec<Object> = Vec::with_capacity(orig_annots.len());
+        let mut annots_changed_inline = false;
+        for item in orig_annots {
+            let resolved = snapshot.resolve(&item);
+            let Some(adict) = resolved.as_dict() else {
+                new_annots.push(item);
+                continue;
+            };
+            let transformed =
+                transform_annotation_dict(&snapshot, &mut edit, adict, total_m, rot_linear, rot);
+            match item.as_reference() {
+                Some(orig_id) => {
+                    edit.set(orig_id, transformed);
+                    new_annots.push(item);
+                }
+                None => {
+                    annots_changed_inline = true;
+                    new_annots.push(transformed.into());
+                }
+            }
         }
 
-        let page_dict = build_sheet_page(
-            &mut dst,
-            target_w,
-            target_h,
-            ops,
-            xobjects,
-            Dict::new(),
-            annots,
-        );
-        pages_to_insert.push((out_ref, page_dict));
+        let updated_resources = transform_page_patterns(&snapshot, &mut edit, &page, total_m);
+        let mut extra_boxes: Vec<(&'static str, Object)> = Vec::new();
+        for key in ["BleedBox", "TrimBox", "ArtBox"] {
+            if let Some(r) = read::rect(&snapshot, page.dict(), key) {
+                extra_boxes.push((key, read::rect_object(total_m.transform_rect(r))));
+            }
+        }
+
+        let box_obj = read::rect_object(Rect::new(0.0, 0.0, target_w, target_h));
+        edit.update_dict(page_id, |dict| {
+            dict.set("Rotate", 0);
+            dict.remove("UserUnit");
+            dict.set("MediaBox", box_obj.clone());
+            dict.set("CropBox", box_obj);
+            for (key, val) in extra_boxes {
+                dict.set(key, val);
+            }
+            dict.set("Contents", new_contents);
+            if let Some(res) = updated_resources {
+                dict.set("Resources", res);
+            }
+            if annots_changed_inline && !new_annots.is_empty() {
+                dict.set("Annots", new_annots);
+            }
+        })?;
     }
 
-    copy_oc_properties(&prepared, &mut dst, &mut graft);
-    dst.insert_pages_as(0, pages_to_insert)?;
-    Ok(dst.commit())
+    Ok(edit.commit())
 }
 
 // =========================================================================
@@ -4336,7 +4435,7 @@ fn transform_annotation_dict(
 
     let mut out = adict.clone();
     if let Some(r) = read::rect(file, adict, "Rect") {
-        let new_rect = if no_rotate {
+        let new_rect = if no_rotate && page_rot != 0 {
             // Preserve unrotated `(width, height)` anchored at the transformed upper-left corner.
             let anchor = rot_matrix.transform_point(Point::new(r.x0, r.y1));
             let w = r.width();
@@ -4382,7 +4481,7 @@ fn transform_annotation_dict(
         }
     }
 
-    if !no_rotate {
+    if !no_rotate && page_rot != 0 {
         if let Object::Dict(ap_dict) = file.get(adict, "AP") {
             let mut new_ap = Dict::clone(&ap_dict);
             for key in ["N", "R", "D"] {
@@ -4461,7 +4560,7 @@ pub fn copy_page(file: &File, source_page: usize, insert_at: usize) -> Result<Fi
 
     let page = file.page(source_page)?;
     let mut standalone = page.to_standalone_dict();
-    for key in ["Parent", "StructParents", "Tabs", "B"] {
+    for key in ["Parent", "StructParents", "B"] {
         standalone.remove(key);
     }
 
@@ -4773,15 +4872,15 @@ fn ensure_form_transparency_group(edit: &mut Edit, form_ref: ObjRef) -> Result<(
     Ok(())
 }
 
-fn build_helvetica_form(edit: &mut Edit, width: f32, height: f32, content: &[u8]) -> ObjRef {
-    let mut font = Dict::new();
-    font.set("Type", Object::name("Font"));
-    font.set("Subtype", Object::name("Type1"));
-    font.set("BaseFont", Object::name("Helvetica"));
-    font.set("Encoding", Object::name("WinAnsiEncoding"));
-
+fn build_font_form(
+    edit: &mut Edit,
+    width: f32,
+    height: f32,
+    content: &[u8],
+    font_ref: ObjRef,
+) -> ObjRef {
     let mut fonts = Dict::new();
-    fonts.set("F1", font);
+    fonts.set("F1", font_ref);
 
     let mut resources = Dict::new();
     resources.set("Font", fonts);
@@ -4797,6 +4896,201 @@ fn build_helvetica_form(edit: &mut Edit, width: f32, height: f32, content: &[u8]
     form_dict.set("Resources", resources);
     form_dict.set("Filter", Object::name("FlateDecode"));
     edit.add(Stream::new(form_dict, encode_flate(content, FLATE_LEVEL)))
+}
+
+/// Embeds the bundled Helvetica-compatible font program (`NimbusSans-Regular`) with exact
+/// `/Widths`, `/FontDescriptor`, `/FontFile3` (or `/FontFile2`), and `/ToUnicode` so stamps,
+/// headers, footers, and Bates numbers satisfy `PDF/A` and `PDF/UA` font-embedding requirements.
+fn embed_bundled_helvetica(edit: &mut Edit, used_codes: &BTreeSet<u8>) -> ObjRef {
+    let fallback = |edit: &mut Edit| -> ObjRef {
+        let mut dict = Dict::new();
+        dict.set("Type", Object::name("Font"));
+        dict.set("Subtype", Object::name("Type1"));
+        dict.set("BaseFont", Object::name("Helvetica"));
+        dict.set("Encoding", Object::name("WinAnsiEncoding"));
+        edit.add(dict)
+    };
+
+    let Some(font) = BUNDLED_STAMP_FONTS.standard14_without_system("Helvetica") else {
+        return fallback(edit);
+    };
+    let Some(raw_bytes) = font.to_bytes() else {
+        return fallback(edit);
+    };
+
+    let is_pdfa_1 = XmpPacket::from_file(edit.file()).is_some_and(|xmp| xmp.pdfa_part == Some(1));
+    let enc = Encoding::new(Some(BaseEncoding::WinAnsi));
+    let effective_codes: BTreeSet<u8> = if used_codes.is_empty() {
+        BTreeSet::from([b' '])
+    } else {
+        used_codes.clone()
+    };
+
+    let mut used_glyphs: BTreeSet<u32> = BTreeSet::new();
+    used_glyphs.insert(0);
+    for &code in &effective_codes {
+        if let Some(gid) = winansi_stamp_glyph(&font, &enc, code) {
+            used_glyphs.insert(gid.0);
+        }
+    }
+
+    let embed_opts = EmbedOptions {
+        cmap: CmapPolicy::Drop,
+        keying: CffKeying::Preserve,
+        container: CffContainer::Bare,
+    };
+    let glyphs_to_keep: BTreeSet<u32> = if is_pdfa_1 {
+        (0..font.glyph_count()).collect()
+    } else {
+        used_glyphs.clone()
+    };
+    let built = font_file(&raw_bytes, 0, &glyphs_to_keep, &embed_opts).or_else(|_| {
+        let all: BTreeSet<u32> = (0..font.glyph_count()).collect();
+        font_file(&raw_bytes, 0, &all, &embed_opts)
+    });
+    let Ok(built) = built else {
+        return fallback(edit);
+    };
+
+    let clean_name = sanitize_stamp_ps_name(font.name());
+    let base_font = if is_pdfa_1 {
+        clean_name
+    } else {
+        let tag = stamp_subset_tag(&clean_name, &used_glyphs);
+        format!("{tag}+{clean_name}")
+    };
+
+    let mut fstream_dict = Dict::new();
+    if built.kind == FontFileKind::TrueType {
+        fstream_dict.set("Length1", read::count(built.data.len()));
+    }
+    if let Some(sub) = built.kind.stream_subtype() {
+        fstream_dict.set("Subtype", Object::name(sub));
+    }
+    fstream_dict.set("Filter", Object::name("FlateDecode"));
+    let fstream_ref = edit.add(Stream::new(
+        fstream_dict,
+        encode_flate(&built.data, FLATE_LEVEL),
+    ));
+
+    let metrics = font.metrics();
+    let bbox = font.bbox();
+    let notdef_w = font.advance(GlyphId::NOTDEF, WritingMode::Horizontal) * 1000.0;
+    let missing_width = if notdef_w > 0.0 && notdef_w.is_finite() {
+        notdef_w
+    } else {
+        500.0
+    };
+    let cap_height = metrics.cap_height.unwrap_or(metrics.ascent * 0.72) * 1000.0;
+
+    let mut fd = Dict::new();
+    fd.set("Type", Object::name("FontDescriptor"));
+    fd.set("FontName", Object::name(&base_font));
+    fd.set("Flags", 32);
+    fd.set(
+        "FontBBox",
+        read::rect_object(Rect::new(
+            (bbox.x0 * 1000.0).round(),
+            (bbox.y0 * 1000.0).round(),
+            (bbox.x1 * 1000.0).round(),
+            (bbox.y1 * 1000.0).round(),
+        )),
+    );
+    fd.set("ItalicAngle", read::number(metrics.italic_angle));
+    fd.set("Ascent", read::number((metrics.ascent * 1000.0).round()));
+    fd.set("Descent", read::number((metrics.descent * 1000.0).round()));
+    fd.set("CapHeight", read::number(cap_height.round()));
+    fd.set("StemV", 80);
+    fd.set("MissingWidth", read::number(missing_width.round()));
+    fd.set(built.kind.descriptor_key(), fstream_ref);
+    let fd_ref = edit.add(fd);
+
+    let first_char = effective_codes.first().copied().unwrap_or(32);
+    let last_char = effective_codes.last().copied().unwrap_or(first_char);
+    let mut widths: Vec<Object> = Vec::with_capacity(usize::from(last_char - first_char) + 1);
+    for code in first_char..=last_char {
+        let w = winansi_stamp_glyph(&font, &enc, code)
+            .map(|gid| font.advance(gid, WritingMode::Horizontal) * 1000.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(missing_width);
+        widths.push(read::number(w.round()));
+    }
+
+    let mut to_unicode: BTreeMap<u32, String> = BTreeMap::new();
+    for &code in &effective_codes {
+        if let Some(ch) = enc
+            .unicode(code)
+            .and_then(|s| s.chars().next())
+            .filter(|&c| c != '\0' && c != '\u{FEFF}' && c != '\u{FFFE}')
+        {
+            to_unicode.insert(u32::from(code), ch.to_string());
+        }
+    }
+    let tu_bytes = write_to_unicode(&to_unicode, 1);
+    let mut tu_dict = Dict::new();
+    tu_dict.set("Filter", Object::name("FlateDecode"));
+    let tu_ref = edit.add(Stream::new(tu_dict, encode_flate(&tu_bytes, FLATE_LEVEL)));
+
+    let font_subtype = match built.kind {
+        FontFileKind::TrueType => "TrueType",
+        _ => "Type1",
+    };
+    let mut font_dict = Dict::new();
+    font_dict.set("Type", Object::name("Font"));
+    font_dict.set("Subtype", Object::name(font_subtype));
+    font_dict.set("BaseFont", Object::name(&base_font));
+    font_dict.set("FirstChar", i64::from(first_char));
+    font_dict.set("LastChar", i64::from(last_char));
+    font_dict.set("Widths", widths);
+    font_dict.set("Encoding", Object::name("WinAnsiEncoding"));
+    font_dict.set("FontDescriptor", fd_ref);
+    font_dict.set("ToUnicode", tu_ref);
+    edit.add(font_dict)
+}
+
+fn winansi_stamp_glyph(font: &Font, enc: &Encoding, code: u8) -> Option<GlyphId> {
+    enc.name(code)
+        .and_then(|gname| font.glyph_for_name(gname))
+        .or_else(|| {
+            enc.unicode(code)
+                .and_then(|s| s.chars().next())
+                .and_then(|ch| font.glyph_for_char(ch))
+        })
+        .or_else(|| {
+            (0x20..=0x7E)
+                .contains(&code)
+                .then(|| font.glyph_for_char(char::from(code)))
+                .flatten()
+        })
+}
+
+fn sanitize_stamp_ps_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            c.is_ascii_graphic()
+                && !matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%')
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "NimbusSans".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn stamp_subset_tag(font_name: &str, glyphs: &BTreeSet<u32>) -> String {
+    let mut input = Vec::with_capacity(font_name.len() + glyphs.len() * 4);
+    input.extend_from_slice(font_name.as_bytes());
+    for &gid in glyphs {
+        input.extend_from_slice(&gid.to_le_bytes());
+    }
+    let hash = sha256(&input);
+    let mut tag = String::with_capacity(6);
+    for &byte in &hash[..6] {
+        tag.push(char::from(b'A' + (byte % 26)));
+    }
+    tag
 }
 
 fn fresh_name(dict: &Dict, prefix: &str, counter: &mut usize) -> Name {
@@ -4824,8 +5118,8 @@ fn helvetica_text_width(text: &str, font_size: f32) -> f32 {
     (units as f32 / 1000.0) * font_size
 }
 
-fn pdf_literal_win_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn encode_win_ansi_bytes(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
         let byte = match ch {
             ' '..='~' => ch as u8,
@@ -4859,6 +5153,14 @@ fn pdf_literal_win_ansi(text: &str) -> String {
             '\u{0178}' => 0x9F,
             _ => b'?',
         };
+        out.push(byte);
+    }
+    out
+}
+
+fn format_pdf_literal_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
         match byte {
             b'(' | b')' | b'\\' => {
                 out.push('\\');
@@ -4871,6 +5173,10 @@ fn pdf_literal_win_ansi(text: &str) -> String {
         }
     }
     out
+}
+
+fn pdf_literal_win_ansi(text: &str) -> String {
+    format_pdf_literal_bytes(&encode_win_ansi_bytes(text))
 }
 
 fn pdf_text_string_token(text: &str) -> String {
@@ -5803,6 +6109,246 @@ mod tests {
             ov_annots.len(),
             1,
             "internal link must be skipped, external kept"
+        );
+    }
+
+    fn build_valid_tagged_pdfua1_file(page_count: usize, header_id: &str) -> File {
+        use crate::syntax::{write_name_tree, write_number_tree};
+
+        let mut edit = Edit::new(&File::empty());
+        let codes: BTreeSet<u8> = encode_win_ansi_bytes("Hello Page 0123456789")
+            .into_iter()
+            .collect();
+        let font_ref = embed_bundled_helvetica(&mut edit, &codes);
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut resources = Dict::new();
+        resources.set("Font", fonts);
+
+        let mut page_refs = Vec::with_capacity(page_count);
+        for i in 0..page_count {
+            let content = format!(
+                "/P <</MCID 0>> BDC BT /F1 12 Tf 72 720 Td (Hello Page {}) Tj ET EMC",
+                i + 1
+            );
+            let stm_ref = add_flate_stream(&mut edit, content.as_bytes());
+            let mut p = Dict::new();
+            p.set(
+                "MediaBox",
+                read::rect_object(Rect::new(0.0, 0.0, 612.0, 792.0)),
+            );
+            p.set("Resources", resources.clone());
+            p.set("Contents", stm_ref);
+            p.set("Tabs", Object::name("S"));
+            p.set("StructParents", i as i64);
+            page_refs.push(edit.insert_page(i, p).expect("inserts page"));
+        }
+
+        let sr_ref = edit.allocate();
+        let doc_ref = edit.allocate();
+        let mut doc_kids = Vec::new();
+        let mut pt_entries = Vec::new();
+        let mut id_entries = Vec::new();
+        for (i, &pg_ref) in page_refs.iter().enumerate() {
+            let p_ref = edit.allocate();
+            let elem_id = format!("{header_id}_{i}");
+            let mut p_elem = Dict::new();
+            p_elem.set("Type", Object::name("StructElem"));
+            p_elem.set("S", Object::name("P"));
+            p_elem.set("P", doc_ref);
+            p_elem.set("Pg", pg_ref);
+            p_elem.set("ID", PdfString::from_text(&elem_id));
+            p_elem.set("K", 0_i64);
+            edit.set(p_ref, p_elem);
+
+            doc_kids.push(Object::Reference(p_ref));
+            let arr_ref = edit.add(vec![Object::Reference(p_ref)]);
+            pt_entries.push((i as i64, Object::Reference(arr_ref)));
+            id_entries.push((PdfString::from_text(&elem_id), Object::Reference(p_ref)));
+        }
+
+        let mut doc_elem = Dict::new();
+        doc_elem.set("Type", Object::name("StructElem"));
+        doc_elem.set("S", Object::name("Document"));
+        doc_elem.set("P", sr_ref);
+        doc_elem.set("K", doc_kids);
+        edit.set(doc_ref, doc_elem);
+
+        let pt_obj = write_number_tree(&mut edit, pt_entries);
+        let pt_ref = edit.add(pt_obj);
+        let id_obj = write_name_tree(&mut edit, id_entries);
+        let id_ref = edit.add(id_obj);
+
+        let mut rm = Dict::new();
+        rm.set("LeadPara", Object::name("P"));
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        sr.set("ParentTree", pt_ref);
+        sr.set("ParentTreeNextKey", page_count as i64);
+        sr.set("RoleMap", rm);
+        sr.set("IDTree", id_ref);
+        edit.set(sr_ref, sr);
+
+        let mut mark = Dict::new();
+        mark.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+        edit.update_root(|r| {
+            r.set("StructTreeRoot", sr_ref);
+            r.set("MarkInfo", mark);
+            r.set("Lang", PdfString::from_text("en-US"));
+            r.set("ViewerPreferences", vp);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Accessible Test".to_owned());
+        xmp.pdfua_part = Some(1);
+        xmp.write_to_edit(&mut edit);
+        reopen(&edit.commit())
+    }
+
+    #[test]
+    fn tagged_pdfua1_survives_merge_split_resize_collect_stamp_bates_and_encrypt() {
+        use crate::syntax::{
+            EncryptionChange, EncryptionMethod, EncryptionSettings, Permissions, merge_files,
+            read_name_tree,
+        };
+        use crate::writer::{Conformance, PdfUaLevel, check_conformance};
+
+        let base = build_valid_tagged_pdfua1_file(2, "para");
+        let base_check = check_conformance(&base, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            base_check.violations.is_empty(),
+            "base tagged PDF/UA-1 must pass conformance: {:?}",
+            base_check.violations
+        );
+
+        // 0. merge_files (single & two files with colliding /IDs) stays valid PDF/UA-1.
+        let single_merged = reopen(&merge_files(&[(&base, &[0, 1])]).expect("single merge"));
+        let single_rep = check_conformance(&single_merged, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            single_rep.violations.is_empty(),
+            "single merged PDF/UA-1 must stay valid: {:?}",
+            single_rep.violations
+        );
+
+        let second = build_valid_tagged_pdfua1_file(1, "para");
+        let two_merged =
+            reopen(&merge_files(&[(&base, &[0, 1]), (&second, &[0])]).expect("two-file merge"));
+        let two_rep = check_conformance(&two_merged, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            two_rep.violations.is_empty(),
+            "two-file merged PDF/UA-1 must stay valid: {:?}",
+            two_rep.violations
+        );
+        let merged_sr = two_merged
+            .get(&two_merged.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("merged StructTreeRoot");
+        let merged_ids: Vec<String> =
+            read_name_tree(&two_merged, merged_sr.get("IDTree").expect("IDTree"))
+                .into_iter()
+                .map(|(k, _)| k.to_text())
+                .collect();
+        assert!(merged_ids.contains(&"para_0".to_owned()));
+        assert!(merged_ids.contains(&"doc2_para_0".to_owned()));
+
+        // 1. split_every_n keeps StructTreeRoot, ParentTree, RoleMap, IDTree, MarkInfo, pdfuaid.
+        let parts = split_every_n(&base, 1).expect("splits tagged PDF");
+        assert_eq!(parts.len(), 2);
+        for (idx, part) in parts.iter().enumerate() {
+            let part = reopen(part);
+            let rep = check_conformance(&part, Conformance::pdf_ua(PdfUaLevel::Ua1));
+            assert!(
+                rep.violations.is_empty(),
+                "split part {idx} must stay valid PDF/UA-1: {:?}",
+                rep.violations
+            );
+        }
+
+        // 2. resize_pages preserves StructTreeRoot, ParentTree, RoleMap, IDTree, MarkInfo, pdfuaid.
+        let resized =
+            reopen(&resize_pages(&base, &ResizeOptions::new(PaperSize::A4)).expect("resizes"));
+        let resize_rep = check_conformance(&resized, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            resize_rep.violations.is_empty(),
+            "resized tagged PDF/UA-1 must stay valid: {:?}",
+            resize_rep.violations
+        );
+
+        // 3. collect_pages reordering keeps tags intact.
+        let reordered = reopen(&collect_pages(&base, &[1, 0]).expect("reorders"));
+        let reorder_rep = check_conformance(&reordered, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            reorder_rep.violations.is_empty(),
+            "reordered tagged PDF/UA-1 must stay valid: {:?}",
+            reorder_rep.violations
+        );
+
+        // 4. apply_stamp embeds its font program and wraps in /Artifact so PDF/UA-1 stays valid.
+        let (stamped, _) = apply_stamp(
+            &base,
+            &StampOptions::new(StampContent::text("APPROVED", 24.0, [0.2, 0.2, 0.2], 0.0)),
+        )
+        .expect("stamps tagged PDF");
+        let stamped = reopen(&stamped);
+        let stamp_rep = check_conformance(&stamped, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            stamp_rep.violations.is_empty(),
+            "stamped tagged PDF/UA-1 must stay valid: {:?}",
+            stamp_rep.violations
+        );
+
+        // 5. apply_header_footer / Bates embeds its font program and stays valid PDF/UA-1.
+        let bates_opts = HeaderFooterOptions::bates_only(
+            BatesOptions {
+                prefix: "DOC-".to_owned(),
+                digits: 4,
+                start: 1,
+                ..BatesOptions::default()
+            },
+            Anchor::BottomRight,
+        );
+        let (bates_file, _) = apply_header_footer(&base, &bates_opts).expect("bates stamps");
+        let bates_file = reopen(&bates_file);
+        let bates_rep = check_conformance(&bates_file, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            bates_rep.violations.is_empty(),
+            "Bates-stamped tagged PDF/UA-1 must stay valid: {:?}",
+            bates_rep.violations
+        );
+
+        // 6. Encrypting with restricted Permissions::PRINT always keeps ACCESSIBILITY bit 10 set.
+        let enc_bytes = write_pdf(
+            &base,
+            &WriteOptions {
+                encryption: EncryptionChange::Set(EncryptionSettings {
+                    method: EncryptionMethod::Aes256,
+                    user_password: "user".to_owned(),
+                    owner_password: "owner".to_owned(),
+                    permissions: Permissions::PRINT,
+                    plain_metadata: false,
+                }),
+                ..WriteOptions::default()
+            },
+        )
+        .expect("encrypts tagged PDF");
+        let enc_file = File::open(
+            Arc::from(enc_bytes),
+            &OpenOptions {
+                password: Some("user".to_owned()),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("opens encrypted tagged PDF");
+        assert!(enc_file.permissions().allows(Permissions::ACCESSIBILITY));
+        let enc_rep = check_conformance(&enc_file, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            enc_rep.violations.is_empty(),
+            "encrypted tagged PDF/UA-1 must stay valid: {:?}",
+            enc_rep.violations
         );
     }
 }

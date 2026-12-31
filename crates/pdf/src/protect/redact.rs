@@ -3,16 +3,22 @@
 //! annotations, links, structure text (`ActualText`/`Alt`), metadata, and attachments, followed
 //! by a full rewrite without earlier revisions and a post-redaction verification pass.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
+use rupdf_codec::crypto::sha256;
 use rupdf_codec::encode_flate;
 use rupdf_color::{ColorSpace, ColorSpaceKind, Converter, ExtraChannels};
 use rupdf_core::number::format_real_f32;
 use rupdf_core::text::fold_for_search;
 use rupdf_core::{CancelToken, Matrix, Path, Point, Quad, Rect};
 use rupdf_display::{FillRule, Image, ImageKind, ImageRequest, RasterSamples};
-use rupdf_font::WritingMode;
+use rupdf_font::cmap::write_to_unicode;
+use rupdf_font::encoding::{BaseEncoding, Encoding};
+use rupdf_font::subset::{
+    CffContainer, CffKeying, CmapPolicy, EmbedOptions, FontFileKind, font_file,
+};
+use rupdf_font::{FontLibrary, GlyphId, WritingMode};
 
 use super::ProtectError;
 use super::fields::read_fields;
@@ -21,17 +27,21 @@ use super::read;
 use crate::content::{
     ContentError, ContentFilter, FilterContext, GlyphPainting, Operation, OperationParser,
     PaintTarget, PathPainting, Properties, ResourceKind, Step, StreamKind, TextItem, TextState,
-    rewrite_pages_tracking,
+    rewrite_pages_tracking, write_operations,
 };
 use crate::resource::{Loader, LoaderOptions, PdfFont};
 use crate::syntax::write::{Garbage, WriteMode, WriteOptions, write};
 use crate::syntax::{
     Dict, Edit, File, FileSpec, Lexer, Name, ObjRef, Object, OpenOptions, Page, PdfString, Stream,
-    SyntaxError, Token, decode_pdf_doc, read_name_tree,
+    SyntaxError, Token, decode_pdf_doc, read_name_tree, read_number_tree, write_name_tree,
+    write_number_tree,
 };
+use crate::writer::XmpPacket;
 
 const FLATE_LEVEL: u8 = 6;
 const MAX_STRUCT_DEPTH: usize = 256;
+
+static BUNDLED_REDACT_FONTS: LazyLock<FontLibrary> = LazyLock::new(FontLibrary::bundled);
 
 /// How redaction handles text inside a redacted area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -324,6 +334,7 @@ pub fn redact(
     let mut replaced_prop_refs: HashSet<ObjRef> = HashSet::new();
     let mut replaced_other_refs: HashSet<ObjRef> = HashSet::new();
     let mut redacted_mcids_by_page: HashMap<u32, HashSet<i64>> = HashMap::new();
+    let mut empty_mcids_by_page: HashMap<u32, HashSet<i64>> = HashMap::new();
     for (&page_index, page_areas) in &by_page {
         cancel.check()?;
         let quads: Vec<Quad> = page_areas
@@ -360,6 +371,14 @@ pub fn redact(
                 .entry(pg_num)
                 .or_default()
                 .extend(filter.redacted_mcids.iter().copied());
+            let emptied =
+                strip_empty_redacted_mcids_on_page(&mut edit, page_index, &filter.redacted_mcids)?;
+            if !emptied.is_empty() {
+                empty_mcids_by_page
+                    .entry(pg_num)
+                    .or_default()
+                    .extend(emptied);
+            }
         }
         filter.merge_into(&mut report, &mut unredacted_page_text);
     }
@@ -367,6 +386,7 @@ pub fn redact(
     // 2. Delete page thumbnails & `/PieceInfo`, remove overlapping annotations/links, & append
     // overlay rectangles in PDF user space.
     let mut removed_annot_terms: Vec<String> = Vec::new();
+    let mut removed_annot_ids: HashSet<u32> = HashSet::new();
     for (&page_index, page_areas) in &by_page {
         cancel.check()?;
         let quads: Vec<Quad> = page_areas
@@ -381,6 +401,7 @@ pub fn redact(
                 page_index,
                 &quads,
                 &mut removed_annot_terms,
+                &mut removed_annot_ids,
             )?;
         }
         draw_overlays(&mut edit, page_index, page_areas, options)?;
@@ -475,10 +496,15 @@ pub fn redact(
         }
     }
 
-    // 3. Scrub structure tree ActualText / Alt / E / T (by term AND by redacted MCIDs).
+    // 3. Scrub structure tree ActualText / Alt / E / T (by term AND by redacted MCIDs) and prune
+    // any structure elements whose MCIDs or annotations were completely removed.
     if options.scrub_structure && (!scrub_terms.is_empty() || !redacted_mcids_by_page.is_empty()) {
         report.scrubbed_structure_entries +=
             scrub_structure_tree(&mut edit, &scrub_terms, &redacted_mcids_by_page);
+    }
+    if options.scrub_structure && (!empty_mcids_by_page.is_empty() || !removed_annot_ids.is_empty())
+    {
+        prune_empty_struct_elements(&mut edit, &empty_mcids_by_page, &removed_annot_ids);
     }
 
     // 4. Scrub metadata (/Info, XMP, page/image /Metadata), JPEG image metadata markers,
@@ -4395,6 +4421,7 @@ fn remove_overlapping_annotations(
     page_index: usize,
     quads: &[Quad],
     removed_terms: &mut Vec<String>,
+    out_removed_ids: &mut HashSet<u32>,
 ) -> Result<usize, ProtectError> {
     let file = edit.file().clone();
     let page = file.page(page_index)?;
@@ -4529,6 +4556,7 @@ fn remove_overlapping_annotations(
                 }
             }
         }
+        out_removed_ids.extend(removed_ids);
     }
     Ok(removed)
 }
@@ -4548,6 +4576,7 @@ fn draw_overlays(
     let num = format_real_f32;
     let mut overlay_stream = String::new();
     let mut needs_font = false;
+    let mut used_overlay_codes: BTreeSet<u8> = BTreeSet::new();
 
     for area in areas {
         let Some(overlay) = area.overlay.as_ref().or(options.default_overlay.as_ref()) else {
@@ -4592,6 +4621,9 @@ fn draw_overlays(
             }
             if let Some(text) = overlay.text.as_deref().filter(|t| !t.is_empty()) {
                 needs_font = true;
+                for ch in text.chars() {
+                    used_overlay_codes.insert(redact_winansi_byte(ch));
+                }
                 let bounds = pdf_quad.bounds();
                 if !bounds.is_empty() {
                     let unit_em_w = estimate_winansi_em_width(text).max(0.3);
@@ -4617,6 +4649,7 @@ fn draw_overlays(
                         num(size),
                     ));
                     if overlay.repeat {
+                        used_overlay_codes.insert(b' ');
                         let unit_with_space = format!("{text} ");
                         let unit_pts =
                             (estimate_winansi_em_width(&unit_with_space) * size).max(1.0);
@@ -4662,15 +4695,18 @@ fn draw_overlays(
         return Ok(());
     }
 
-    // Wrap original page content in q ... Q and append the overlay stream.
+    // Wrap original page content in q ... Q and append drawn redaction overlays inside
+    // `/Artifact BMC ... EMC` so redaction boxes never create untagged content (`ISO 14289-1, 7.1`).
     let existing = read::page_content(&file, &page)?;
-    let mut combined = Vec::with_capacity(existing.len() + overlay_stream.len() + 8);
+    let mut combined = Vec::with_capacity(existing.len() + overlay_stream.len() + 32);
     if !existing.is_empty() {
         combined.extend_from_slice(b"q\n");
         combined.extend_from_slice(&existing);
         combined.extend_from_slice(b"\nQ\n");
     }
+    combined.extend_from_slice(b"/Artifact BMC\n");
     combined.extend_from_slice(overlay_stream.as_bytes());
+    combined.extend_from_slice(b"EMC\n");
 
     let mut stream_dict = Dict::new();
     stream_dict.set("Filter", Object::name("FlateDecode"));
@@ -4682,12 +4718,20 @@ fn draw_overlays(
     let mut resources = Dict::clone(&read::page_resources(&file, &page));
     if needs_font {
         let mut fonts = read::dict(&file, &resources, "Font");
-        let mut helv = Dict::new();
-        helv.set("Type", Object::name("Font"));
-        helv.set("Subtype", Object::name("Type1"));
-        helv.set("BaseFont", Object::name("Helvetica"));
-        helv.set("Encoding", Object::name("WinAnsiEncoding"));
-        fonts.set("RuRedactF", helv);
+        let needs_embedded = file.root().contains_key("StructTreeRoot")
+            || XmpPacket::from_file(&file)
+                .is_some_and(|xmp| xmp.pdfua_part.is_some() || xmp.pdfa_part.is_some());
+        if needs_embedded {
+            let font_ref = embed_redact_overlay_font(edit, &used_overlay_codes);
+            fonts.set("RuRedactF", font_ref);
+        } else {
+            let mut helv = Dict::new();
+            helv.set("Type", Object::name("Font"));
+            helv.set("Subtype", Object::name("Type1"));
+            helv.set("BaseFont", Object::name("Helvetica"));
+            helv.set("Encoding", Object::name("WinAnsiEncoding"));
+            fonts.set("RuRedactF", helv);
+        }
         resources.set("Font", fonts);
     }
 
@@ -4698,6 +4742,633 @@ fn draw_overlays(
         }
     })?;
     Ok(())
+}
+
+fn redact_winansi_byte(ch: char) -> u8 {
+    match ch {
+        ' '..='~' => ch as u8,
+        '\u{00A0}'..='\u{00FF}' => ch as u8,
+        '\u{20AC}' => 0x80,
+        '\u{2013}' => 0x96,
+        '\u{2014}' => 0x97,
+        '\u{2018}' => 0x91,
+        '\u{2019}' => 0x92,
+        '\u{201C}' => 0x93,
+        '\u{201D}' => 0x94,
+        '\u{2022}' => 0x95,
+        _ => b'?',
+    }
+}
+
+fn embed_redact_overlay_font(edit: &mut Edit, used_codes: &BTreeSet<u8>) -> ObjRef {
+    let fallback = |edit: &mut Edit| -> ObjRef {
+        let mut helv = Dict::new();
+        helv.set("Type", Object::name("Font"));
+        helv.set("Subtype", Object::name("Type1"));
+        helv.set("BaseFont", Object::name("Helvetica"));
+        helv.set("Encoding", Object::name("WinAnsiEncoding"));
+        edit.add(helv)
+    };
+    let Some(font) = BUNDLED_REDACT_FONTS.standard14_without_system("Helvetica") else {
+        return fallback(edit);
+    };
+    let Some(raw_bytes) = font.to_bytes() else {
+        return fallback(edit);
+    };
+    let is_pdfa_1 = XmpPacket::from_file(edit.file()).is_some_and(|xmp| xmp.pdfa_part == Some(1));
+    let enc = Encoding::new(Some(BaseEncoding::WinAnsi));
+    let effective_codes: BTreeSet<u8> = if used_codes.is_empty() {
+        BTreeSet::from([b' '])
+    } else {
+        used_codes.clone()
+    };
+    let lookup_glyph = |code: u8| -> Option<GlyphId> {
+        enc.name(code)
+            .and_then(|gname| font.glyph_for_name(gname))
+            .or_else(|| {
+                enc.unicode(code)
+                    .and_then(|s| s.chars().next())
+                    .and_then(|ch| font.glyph_for_char(ch))
+            })
+            .or_else(|| {
+                (0x20..=0x7E)
+                    .contains(&code)
+                    .then(|| font.glyph_for_char(char::from(code)))
+                    .flatten()
+            })
+    };
+    let mut used_glyphs: BTreeSet<u32> = BTreeSet::from([0]);
+    for &code in &effective_codes {
+        if let Some(gid) = lookup_glyph(code) {
+            used_glyphs.insert(gid.0);
+        }
+    }
+    let embed_opts = EmbedOptions {
+        cmap: CmapPolicy::Drop,
+        keying: CffKeying::Preserve,
+        container: CffContainer::Bare,
+    };
+    let glyphs_to_keep: BTreeSet<u32> = if is_pdfa_1 {
+        (0..font.glyph_count()).collect()
+    } else {
+        used_glyphs.clone()
+    };
+    let built = font_file(&raw_bytes, 0, &glyphs_to_keep, &embed_opts).or_else(|_| {
+        let all: BTreeSet<u32> = (0..font.glyph_count()).collect();
+        font_file(&raw_bytes, 0, &all, &embed_opts)
+    });
+    let Ok(built) = built else {
+        return fallback(edit);
+    };
+    let clean_name: String = font
+        .name()
+        .chars()
+        .filter(|c| {
+            c.is_ascii_graphic()
+                && !matches!(c, '(' | ')' | '<' | '>' | '[' | ']' | '{' | '}' | '/' | '%')
+        })
+        .collect();
+    let clean_name = if clean_name.is_empty() {
+        "NimbusSans".to_owned()
+    } else {
+        clean_name
+    };
+    let base_font = if is_pdfa_1 {
+        clean_name
+    } else {
+        let mut input = clean_name.as_bytes().to_vec();
+        for &gid in &used_glyphs {
+            input.extend_from_slice(&gid.to_le_bytes());
+        }
+        let hash = sha256(&input);
+        let tag: String = hash[..6]
+            .iter()
+            .map(|&b| char::from(b'A' + (b % 26)))
+            .collect();
+        format!("{tag}+{clean_name}")
+    };
+
+    let mut fstream_dict = Dict::new();
+    if built.kind == FontFileKind::TrueType {
+        fstream_dict.set("Length1", read::count(built.data.len()));
+    }
+    if let Some(sub) = built.kind.stream_subtype() {
+        fstream_dict.set("Subtype", Object::name(sub));
+    }
+    fstream_dict.set("Filter", Object::name("FlateDecode"));
+    let fstream_ref = edit.add(Stream::new(
+        fstream_dict,
+        encode_flate(&built.data, FLATE_LEVEL),
+    ));
+
+    let metrics = font.metrics();
+    let bbox = font.bbox();
+    let notdef_w = font.advance(GlyphId::NOTDEF, WritingMode::Horizontal) * 1000.0;
+    let missing_width = if notdef_w > 0.0 && notdef_w.is_finite() {
+        notdef_w
+    } else {
+        500.0
+    };
+    let cap_height = metrics.cap_height.unwrap_or(metrics.ascent * 0.72) * 1000.0;
+    let mut fd = Dict::new();
+    fd.set("Type", Object::name("FontDescriptor"));
+    fd.set("FontName", Object::name(&base_font));
+    fd.set("Flags", 32);
+    fd.set(
+        "FontBBox",
+        read::rect_object(Rect::new(
+            (bbox.x0 * 1000.0).round(),
+            (bbox.y0 * 1000.0).round(),
+            (bbox.x1 * 1000.0).round(),
+            (bbox.y1 * 1000.0).round(),
+        )),
+    );
+    fd.set("ItalicAngle", read::number(metrics.italic_angle));
+    fd.set("Ascent", read::number((metrics.ascent * 1000.0).round()));
+    fd.set("Descent", read::number((metrics.descent * 1000.0).round()));
+    fd.set("CapHeight", read::number(cap_height.round()));
+    fd.set("StemV", 80);
+    fd.set("MissingWidth", read::number(missing_width.round()));
+    fd.set(built.kind.descriptor_key(), fstream_ref);
+    let fd_ref = edit.add(fd);
+
+    let first_char = effective_codes.first().copied().unwrap_or(32);
+    let last_char = effective_codes.last().copied().unwrap_or(first_char);
+    let mut widths: Vec<Object> = Vec::with_capacity(usize::from(last_char - first_char) + 1);
+    for code in first_char..=last_char {
+        let w = lookup_glyph(code)
+            .map(|gid| font.advance(gid, WritingMode::Horizontal) * 1000.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(missing_width);
+        widths.push(read::number(w.round()));
+    }
+    let mut to_unicode: BTreeMap<u32, String> = BTreeMap::new();
+    for &code in &effective_codes {
+        if let Some(ch) = enc
+            .unicode(code)
+            .and_then(|s| s.chars().next())
+            .filter(|&c| c != '\0' && c != '\u{FEFF}' && c != '\u{FFFE}')
+        {
+            to_unicode.insert(u32::from(code), ch.to_string());
+        }
+    }
+    let tu_bytes = write_to_unicode(&to_unicode, 1);
+    let mut tu_dict = Dict::new();
+    tu_dict.set("Filter", Object::name("FlateDecode"));
+    let tu_ref = edit.add(Stream::new(tu_dict, encode_flate(&tu_bytes, FLATE_LEVEL)));
+
+    let font_subtype = match built.kind {
+        FontFileKind::TrueType => "TrueType",
+        _ => "Type1",
+    };
+    let mut font_dict = Dict::new();
+    font_dict.set("Type", Object::name("Font"));
+    font_dict.set("Subtype", Object::name(font_subtype));
+    font_dict.set("BaseFont", Object::name(&base_font));
+    font_dict.set("FirstChar", i64::from(first_char));
+    font_dict.set("LastChar", i64::from(last_char));
+    font_dict.set("Widths", widths);
+    font_dict.set("Encoding", Object::name("WinAnsiEncoding"));
+    font_dict.set("FontDescriptor", fd_ref);
+    font_dict.set("ToUnicode", tu_ref);
+    edit.add(font_dict)
+}
+
+fn resolve_mcid_from_properties(
+    file: &File,
+    resources: &Dict,
+    properties: Option<&Properties>,
+) -> Option<i64> {
+    match properties? {
+        Properties::Inline(dict) => read::int(file, dict, "MCID"),
+        Properties::Named(prop_name) => {
+            let props = read::dict(file, resources, "Properties");
+            let entry = props.get_bytes(prop_name.as_bytes())?;
+            let resolved = file.resolve(entry);
+            let dict = resolved.as_dict()?;
+            read::int(file, dict, "MCID")
+        }
+    }
+}
+
+/// Identifies redacted `/MCID` sequences on `page_index` that no longer contain any painted
+/// content after redaction, strips their empty `BDC ... EMC` wrappers from the page content
+/// stream (preserving graphics state ops), and returns the set of completely-removed MCIDs.
+fn strip_empty_redacted_mcids_on_page(
+    edit: &mut Edit,
+    page_index: usize,
+    redacted_mcids: &HashSet<i64>,
+) -> Result<HashSet<i64>, ProtectError> {
+    let file = edit.file().clone();
+    let page = file.page(page_index)?;
+    let Some(page_id) = page.id() else {
+        return Ok(HashSet::new());
+    };
+    let content = read::page_content(&file, &page)?;
+    if content.is_empty() {
+        return Ok(redacted_mcids.clone());
+    }
+    let resources = read::page_resources(&file, &page);
+    let ops: Vec<Operation> = OperationParser::new(&content, 64).collect();
+
+    let mut stack: Vec<Option<i64>> = Vec::new();
+    let mut painted_mcids: HashSet<i64> = HashSet::new();
+    for op in &ops {
+        match op {
+            Operation::BeginMarked { properties, .. } => {
+                let mcid = resolve_mcid_from_properties(&file, &resources, properties.as_ref());
+                stack.push(mcid);
+            }
+            Operation::EndMarked => {
+                stack.pop();
+            }
+            op if is_painted_op(op) => {
+                for mcid in stack.iter().flatten() {
+                    painted_mcids.insert(*mcid);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let empty_mcids: HashSet<i64> = redacted_mcids
+        .iter()
+        .copied()
+        .filter(|m| !painted_mcids.contains(m))
+        .collect();
+    if empty_mcids.is_empty() {
+        return Ok(empty_mcids);
+    }
+
+    // Strip only the BeginMarked/EndMarked wrappers for completely-empty redacted MCIDs.
+    let mut stripped_stack: Vec<bool> = Vec::new();
+    let mut out_ops: Vec<Operation> = Vec::with_capacity(ops.len());
+    let mut stripped_any = false;
+    for op in ops {
+        match &op {
+            Operation::BeginMarked { properties, .. } => {
+                let is_empty_mcid =
+                    resolve_mcid_from_properties(&file, &resources, properties.as_ref())
+                        .is_some_and(|m| empty_mcids.contains(&m));
+                stripped_stack.push(is_empty_mcid);
+                if is_empty_mcid {
+                    stripped_any = true;
+                } else {
+                    out_ops.push(op);
+                }
+            }
+            Operation::EndMarked => {
+                if let Some(was_stripped) = stripped_stack.pop() {
+                    if !was_stripped {
+                        out_ops.push(op);
+                    }
+                } else {
+                    out_ops.push(op);
+                }
+            }
+            _ => out_ops.push(op),
+        }
+    }
+
+    if stripped_any {
+        let encoded = write_operations(&out_ops);
+        let mut stm_dict = Dict::new();
+        stm_dict.set("Filter", Object::name("FlateDecode"));
+        let new_stm = edit.add(Stream::new(stm_dict, encode_flate(&encoded, FLATE_LEVEL)));
+        edit.update_dict(page_id, |dict| dict.set("Contents", new_stm))?;
+    }
+
+    Ok(empty_mcids)
+}
+
+fn is_painted_op(op: &Operation) -> bool {
+    match op {
+        Operation::ShowText(s)
+        | Operation::NextLineShow(s)
+        | Operation::NextLineShowSpaced { text: s, .. } => !s.as_bytes().is_empty(),
+        Operation::ShowAdjusted(items) => items.iter().any(|item| match item {
+            TextItem::Text(s) => !s.as_bytes().is_empty(),
+            TextItem::Adjust(_) => false,
+        }),
+        Operation::XObject(_) | Operation::InlineImage(_) | Operation::Shading(_) => true,
+        Operation::PaintPath(p) => *p != PathPainting::Discard,
+        _ => false,
+    }
+}
+
+struct StructPruneCtx<'a> {
+    empty_mcids_by_page: &'a HashMap<u32, HashSet<i64>>,
+    removed_annots: &'a HashSet<u32>,
+    visited: HashSet<u32>,
+    pruned_elems: HashSet<u32>,
+    updates: HashMap<ObjRef, Dict>,
+}
+
+/// Removes references to completely-redacted MCIDs and removed annotations from `/StructTreeRoot`,
+/// prunes structure elements that become empty as a result, and clears their `/ParentTree` and
+/// `/IDTree` entries so zero dangling MCID references remain.
+fn prune_empty_struct_elements(
+    edit: &mut Edit,
+    empty_mcids_by_page: &HashMap<u32, HashSet<i64>>,
+    removed_annots: &HashSet<u32>,
+) {
+    let file = edit.file().clone();
+    let root = file.root();
+    let sr_ref = root.get("StructTreeRoot").and_then(Object::as_reference);
+    let Some(mut sr_dict) = file.get(&root, "StructTreeRoot").as_dict().cloned() else {
+        return;
+    };
+
+    let mut ctx = StructPruneCtx {
+        empty_mcids_by_page,
+        removed_annots,
+        visited: HashSet::new(),
+        pruned_elems: HashSet::new(),
+        updates: HashMap::new(),
+    };
+
+    let mut sr_changed = false;
+    if let Some(k_obj) = sr_dict.get("K").cloned() {
+        let (kept_k, changed) =
+            prune_struct_k_for_redaction(&file, &k_obj, None, true, 0, &mut ctx);
+        if changed {
+            sr_changed = true;
+            match kept_k.len() {
+                0 => {
+                    sr_dict.remove("K");
+                }
+                1 => {
+                    sr_dict.set("K", kept_k[0].clone());
+                }
+                _ => {
+                    sr_dict.set("K", kept_k);
+                }
+            }
+        }
+    }
+
+    for (elem_ref, elem_dict) in ctx.updates {
+        edit.set(elem_ref, elem_dict);
+    }
+
+    // Update /ParentTree: clear completely-removed MCID slots and drop entries for pruned elems.
+    let mut page_sp_to_num: HashMap<i64, u32> = HashMap::new();
+    for idx in 0..file.page_count() {
+        if let Ok(pg) = file.page(idx)
+            && let Some(pg_id) = pg.id()
+            && let Some(sp) = read::int(&file, pg.dict(), "StructParents")
+        {
+            page_sp_to_num.insert(sp, pg_id.number);
+        }
+    }
+    if let Some(pt_obj) = sr_dict.get("ParentTree").cloned() {
+        let entries = read_number_tree(&file, &pt_obj);
+        let mut pt_changed = false;
+        let mut new_entries: Vec<(i64, Object)> = Vec::with_capacity(entries.len());
+        for (key, val) in entries {
+            if let Some(r) = val.as_reference() {
+                if ctx.pruned_elems.contains(&r.number) {
+                    pt_changed = true;
+                    continue;
+                }
+                if let Object::Array(arr) = file.object(r) {
+                    let removed_set = page_sp_to_num
+                        .get(&key)
+                        .and_then(|pg| empty_mcids_by_page.get(pg));
+                    let mut arr_changed = false;
+                    let mapped: Vec<Object> = arr
+                        .iter()
+                        .enumerate()
+                        .map(|(slot_idx, item)| {
+                            let drop_slot = removed_set
+                                .is_some_and(|s| s.contains(&(slot_idx as i64)))
+                                || item
+                                    .as_reference()
+                                    .is_some_and(|er| ctx.pruned_elems.contains(&er.number));
+                            if drop_slot && !item.is_null() {
+                                arr_changed = true;
+                                Object::Null
+                            } else {
+                                item.clone()
+                            }
+                        })
+                        .collect();
+                    if arr_changed {
+                        pt_changed = true;
+                        let arr_ref = edit.add(mapped);
+                        new_entries.push((key, Object::Reference(arr_ref)));
+                    } else {
+                        new_entries.push((key, val));
+                    }
+                } else {
+                    new_entries.push((key, val));
+                }
+            } else if let Object::Array(arr) = &val {
+                let removed_set = page_sp_to_num
+                    .get(&key)
+                    .and_then(|pg| empty_mcids_by_page.get(pg));
+                let mut arr_changed = false;
+                let mapped: Vec<Object> = arr
+                    .iter()
+                    .enumerate()
+                    .map(|(slot_idx, item)| {
+                        let drop_slot = removed_set.is_some_and(|s| s.contains(&(slot_idx as i64)))
+                            || item
+                                .as_reference()
+                                .is_some_and(|er| ctx.pruned_elems.contains(&er.number));
+                        if drop_slot && !item.is_null() {
+                            arr_changed = true;
+                            Object::Null
+                        } else {
+                            item.clone()
+                        }
+                    })
+                    .collect();
+                if arr_changed {
+                    pt_changed = true;
+                    new_entries.push((key, mapped.into()));
+                } else {
+                    new_entries.push((key, val));
+                }
+            } else {
+                new_entries.push((key, val));
+            }
+        }
+        if pt_changed {
+            sr_changed = true;
+            let new_pt = write_number_tree(edit, new_entries);
+            let new_pt_ref = match new_pt {
+                Object::Reference(r) => r,
+                other => edit.add(other),
+            };
+            sr_dict.set("ParentTree", new_pt_ref);
+        }
+    }
+
+    // Remove /IDTree entries pointing to pruned structure elements.
+    if !ctx.pruned_elems.is_empty()
+        && let Some(id_tree_obj) = sr_dict.get("IDTree").cloned()
+    {
+        let entries = read_name_tree(&file, &id_tree_obj);
+        let orig_len = entries.len();
+        let kept: Vec<_> = entries
+            .into_iter()
+            .filter(|(_, v)| {
+                v.as_reference()
+                    .is_none_or(|r| !ctx.pruned_elems.contains(&r.number))
+            })
+            .collect();
+        if kept.len() != orig_len {
+            sr_changed = true;
+            if kept.is_empty() {
+                sr_dict.remove("IDTree");
+            } else {
+                let new_id = write_name_tree(edit, kept);
+                let new_id_ref = match new_id {
+                    Object::Reference(r) => r,
+                    other => edit.add(other),
+                };
+                sr_dict.set("IDTree", new_id_ref);
+            }
+        }
+    }
+
+    if sr_changed {
+        match sr_ref {
+            Some(id) => edit.set(id, sr_dict),
+            None => edit.update_root(|r| r.set("StructTreeRoot", sr_dict)),
+        }
+    }
+}
+
+fn prune_struct_k_for_redaction(
+    file: &File,
+    item: &Object,
+    inherited_pg: Option<u32>,
+    is_top_level: bool,
+    depth: usize,
+    ctx: &mut StructPruneCtx<'_>,
+) -> (Vec<Object>, bool) {
+    if depth >= MAX_STRUCT_DEPTH {
+        return (vec![item.clone()], false);
+    }
+    let item_ref = item.as_reference();
+    if let Some(r) = item_ref
+        && !ctx.visited.insert(r.number)
+    {
+        return if ctx.pruned_elems.contains(&r.number) {
+            (Vec::new(), true)
+        } else {
+            (vec![item.clone()], false)
+        };
+    }
+
+    let empty_mcids_by_page = ctx.empty_mcids_by_page;
+    let is_removed_mcid = |pg: Option<u32>, mcid: i64| -> bool {
+        match pg {
+            Some(pg_num) => empty_mcids_by_page
+                .get(&pg_num)
+                .is_some_and(|set| set.contains(&mcid)),
+            None => empty_mcids_by_page.values().any(|set| set.contains(&mcid)),
+        }
+    };
+
+    match file.resolve(item) {
+        Object::Int(mcid) => {
+            if is_removed_mcid(inherited_pg, mcid) {
+                (Vec::new(), true)
+            } else {
+                (vec![Object::Int(mcid)], false)
+            }
+        }
+        Object::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            let mut changed = false;
+            for child in items.iter() {
+                let (kept, child_changed) = prune_struct_k_for_redaction(
+                    file,
+                    child,
+                    inherited_pg,
+                    is_top_level,
+                    depth + 1,
+                    ctx,
+                );
+                changed |= child_changed;
+                out.extend(kept);
+            }
+            (out, changed)
+        }
+        Object::Dict(dict) => {
+            let obj_type = read::name(file, &dict, "Type");
+            if obj_type.as_deref() == Some("MCR") {
+                let mcr_pg = dict
+                    .get("Pg")
+                    .and_then(Object::as_reference)
+                    .map(|r| r.number)
+                    .or(inherited_pg);
+                if let Some(mcid) = read::int(file, &dict, "MCID")
+                    && is_removed_mcid(mcr_pg, mcid)
+                {
+                    return (Vec::new(), true);
+                }
+                return (vec![item.clone()], false);
+            }
+            if obj_type.as_deref() == Some("OBJR") {
+                if let Some(obj_ref) = dict.get("Obj").and_then(Object::as_reference)
+                    && ctx.removed_annots.contains(&obj_ref.number)
+                {
+                    return (Vec::new(), true);
+                }
+                return (vec![item.clone()], false);
+            }
+            if !dict.contains_key("S") {
+                return (vec![item.clone()], false);
+            }
+
+            let elem_pg = dict
+                .get("Pg")
+                .and_then(Object::as_reference)
+                .map(|r| r.number)
+                .or(inherited_pg);
+            let Some(k_entry) = dict.get("K") else {
+                return (vec![item.clone()], false);
+            };
+            let (kept_kids, k_changed) =
+                prune_struct_k_for_redaction(file, k_entry, elem_pg, false, depth + 1, ctx);
+            if !k_changed {
+                return (vec![item.clone()], false);
+            }
+
+            let is_doc_root =
+                is_top_level && read::name(file, &dict, "S").as_deref() == Some("Document");
+            if kept_kids.is_empty() && !is_doc_root {
+                if let Some(r) = item_ref {
+                    ctx.pruned_elems.insert(r.number);
+                }
+                return (Vec::new(), true);
+            }
+
+            let mut updated = Dict::clone(&dict);
+            match kept_kids.len() {
+                0 => {
+                    updated.remove("K");
+                }
+                1 => {
+                    updated.set("K", kept_kids[0].clone());
+                }
+                _ => {
+                    updated.set("K", kept_kids);
+                }
+            }
+            if let Some(r) = item_ref {
+                ctx.updates.insert(r, updated);
+                (vec![Object::Reference(r)], false)
+            } else {
+                (vec![Object::from(updated)], true)
+            }
+        }
+        _ => (vec![item.clone()], false),
+    }
 }
 
 struct StructScrubCtx<'a> {
@@ -11208,6 +11879,166 @@ mod tests {
                 .windows(secret.len())
                 .any(|w| w.eq_ignore_ascii_case(secret.as_bytes())),
             "zero secret bytes may survive in rewritten PDF"
+        );
+    }
+
+    #[test]
+    fn redacting_tagged_pdfua1_wraps_box_in_artifact_and_prunes_empty_struct_elems() {
+        use crate::writer::{Conformance, PdfUaLevel, check_conformance};
+
+        let mut edit = Edit::new(&File::empty());
+        let codes: BTreeSet<u8> = b"Keep Visible Confidential Token "
+            .iter()
+            .copied()
+            .collect();
+        let font_ref = embed_redact_overlay_font(&mut edit, &codes);
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut resources = Dict::new();
+        resources.set("Font", fonts);
+
+        // Two paragraphs in separate MCIDs: MCID 0 at y=700 (kept), MCID 1 at y=600 (fully redacted).
+        let content = "/P <</MCID 0>> BDC BT /F1 12 Tf 72 700 Td (Keep Visible) Tj ET EMC\n\
+                       /P <</MCID 1>> BDC BT /F1 12 Tf 72 600 Td (Confidential Token) Tj ET EMC";
+        let mut stm_dict = Dict::new();
+        stm_dict.set("Filter", Object::name("FlateDecode"));
+        let stm_ref = edit.add(Stream::new(
+            stm_dict,
+            encode_flate(content.as_bytes(), FLATE_LEVEL),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            read::rect_object(Rect::new(0.0, 0.0, 612.0, 792.0)),
+        );
+        page.set("Resources", resources);
+        page.set("Contents", stm_ref);
+        page.set("Tabs", Object::name("S"));
+        page.set("StructParents", 0_i64);
+        let pg_ref = edit.insert_page(0, page).expect("page 0");
+
+        let sr_ref = edit.allocate();
+        let doc_ref = edit.allocate();
+        let p0_ref = edit.allocate();
+        let p1_ref = edit.allocate();
+
+        let mut p0 = Dict::new();
+        p0.set("Type", Object::name("StructElem"));
+        p0.set("S", Object::name("P"));
+        p0.set("P", doc_ref);
+        p0.set("Pg", pg_ref);
+        p0.set("ID", PdfString::from_text("kept_p"));
+        p0.set("K", 0_i64);
+        edit.set(p0_ref, p0);
+
+        let mut p1 = Dict::new();
+        p1.set("Type", Object::name("StructElem"));
+        p1.set("S", Object::name("P"));
+        p1.set("P", doc_ref);
+        p1.set("Pg", pg_ref);
+        p1.set("ID", PdfString::from_text("redacted_p"));
+        p1.set("K", 1_i64);
+        edit.set(p1_ref, p1);
+
+        let mut doc = Dict::new();
+        doc.set("Type", Object::name("StructElem"));
+        doc.set("S", Object::name("Document"));
+        doc.set("P", sr_ref);
+        doc.set(
+            "K",
+            vec![Object::Reference(p0_ref), Object::Reference(p1_ref)],
+        );
+        edit.set(doc_ref, doc);
+
+        let arr_ref = edit.add(vec![Object::Reference(p0_ref), Object::Reference(p1_ref)]);
+        let pt_obj = write_number_tree(&mut edit, vec![(0, Object::Reference(arr_ref))]);
+        let pt_ref = edit.add(pt_obj);
+        let id_obj = write_name_tree(
+            &mut edit,
+            vec![
+                (PdfString::from_text("kept_p"), Object::Reference(p0_ref)),
+                (
+                    PdfString::from_text("redacted_p"),
+                    Object::Reference(p1_ref),
+                ),
+            ],
+        );
+        let id_ref = edit.add(id_obj);
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        sr.set("ParentTree", pt_ref);
+        sr.set("ParentTreeNextKey", 1_i64);
+        sr.set("IDTree", id_ref);
+        edit.set(sr_ref, sr);
+
+        let mut mark = Dict::new();
+        mark.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+        edit.update_root(|r| {
+            r.set("StructTreeRoot", sr_ref);
+            r.set("MarkInfo", mark);
+            r.set("Lang", PdfString::from_text("en-US"));
+            r.set("ViewerPreferences", vp);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Tagged Document Report".to_owned());
+        xmp.pdfua_part = Some(1);
+        xmp.write_to_edit(&mut edit);
+
+        let raw = write(&edit.commit(), &WriteOptions::default()).expect("writes base");
+        let base = File::open(Arc::from(raw), &OpenOptions::default()).expect("opens base");
+        let base_rep = check_conformance(&base, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            base_rep.violations.is_empty(),
+            "base PDF/UA-1 must be valid: {:?}",
+            base_rep.violations
+        );
+
+        // Redact MCID 1 (PDF y=600 -> page-space y=792-600=192, height ~12 -> y in 175..210).
+        let loader = test_loader(base.clone());
+        let area = RedactionArea::rect(0, Rect::new(60.0, 170.0, 260.0, 215.0));
+        let (clean, _) = redact(
+            &base,
+            &loader,
+            &[area],
+            &RedactOptions::default(),
+            &CancelToken::default(),
+        )
+        .expect("redacts tagged PDF");
+
+        // 1. Redaction overlay box is wrapped in `/Artifact BMC ... EMC`.
+        let page0 = clean.page(0).expect("page 0");
+        let page_bytes = read::page_content(&clean, &page0).expect("reads content");
+        let ops: Vec<Operation> = OperationParser::new(&page_bytes, 64).collect();
+        assert!(
+            ops.iter().any(|op| matches!(
+                op,
+                Operation::BeginMarked { tag, .. } if *tag == "Artifact"
+            )),
+            "redaction box must be wrapped in /Artifact BMC ... EMC"
+        );
+
+        // 2. Empty redacted StructElem ("redacted_p") was pruned while "kept_p" survived.
+        let clean_sr = clean
+            .get(&clean.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let ids: Vec<String> = read_name_tree(&clean, clean_sr.get("IDTree").expect("IDTree"))
+            .into_iter()
+            .map(|(k, _)| k.to_text())
+            .collect();
+        assert_eq!(ids, vec!["kept_p"]);
+
+        // 3. Redacted file remains valid PDF/UA-1 with 0 violations!
+        let clean_rep = check_conformance(&clean, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            clean_rep.violations.is_empty(),
+            "redacted tagged PDF/UA-1 must have 0 violations: {:?}",
+            clean_rep.violations
         );
     }
 }

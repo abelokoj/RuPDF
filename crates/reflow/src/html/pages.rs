@@ -419,6 +419,7 @@ impl Slicer {
         let (orphans, widows) = (style.orphans as usize, style.widows as usize);
         let mut before = 0;
         let mut end: Option<f32> = None;
+        let mut positioned_spans: Vec<(f32, f32)> = Vec::new();
         for child in &fragment.children {
             let own = &child.fragment.style;
             let is_in_flow = own.float == Float::None && !own.position.is_out_of_flow();
@@ -465,8 +466,27 @@ impl Slicer {
                 }
             } else {
                 inner.is_beside = true;
+                if own.position.is_out_of_flow() && child.fragment.height > 0.0 {
+                    positioned_spans.push((child_top, child_top + child.fragment.height));
+                }
             }
             self.collect(&child.fragment, child_top, inner);
+        }
+        // When a container holds only absolutely positioned boxes (such as fixed-layout placed
+        // HTML), emit break candidates at clean vertical gaps between non-overlapping boxes.
+        if end.is_none() && !positioned_spans.is_empty() {
+            positioned_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut span_end = f32::NEG_INFINITY;
+            for (from, to) in positioned_spans {
+                if from + SLACK >= span_end && span_end.is_finite() {
+                    self.candidates.push(Candidate {
+                        end: span_end,
+                        penalty: around.penalty,
+                        forced: None,
+                    });
+                }
+                span_end = span_end.max(to);
+            }
         }
         end
     }

@@ -1,7 +1,6 @@
 //! `rupdf convert` -- batch multi-format document conversion with task presets.
 
-use std::fs::File as FsFile;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -26,10 +25,11 @@ use crate::commands::draw::{
 };
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    OpenOptionFlags, RunIo, TargetFormat, build_open_options, extract_pdf_text_page_direct,
-    is_avif_file, is_null_output, is_stext_backed_format, merged_resource_dirs,
-    page_options_for_stext_format, page_options_for_text, page_options_with_form_limit,
-    parse_reading_order_arg, resolve_max_form_expansions, write_output_bytes,
+    AtomicOutputPath, OpenOptionFlags, RunIo, TargetFormat, build_open_options,
+    extract_pdf_text_page_direct, is_avif_file, is_null_output, is_single_file_output_format,
+    is_stext_backed_format, merged_resource_dirs, page_options_for_stext_format,
+    page_options_for_text, page_options_with_form_limit, parse_reading_order_arg,
+    resolve_max_form_expansions, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -45,6 +45,7 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("pdfua"),
     LongFlag::value("preset"),
     LongFlag::value("order"),
+    LongFlag::switch("keep-hyphens"),
     LongFlag::value("max-form-expansions"),
     LongFlag::switch("strict-warnings"),
     LongFlag::value("font-dir"),
@@ -148,6 +149,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .long_value("order")
         .map(parse_reading_order_arg)
         .transpose()?;
+    let keep_hyphens = parsed.has_long("keep-hyphens");
     let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
 
     let rag_chunk_fmt = detect_rag_chunk_format(preset, parsed.value('F'), output_path);
@@ -169,6 +171,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         let fmt_name = target.map_or("unknown", TargetFormat::name);
         return Err(CliError::usage(format!(
             "--order is only supported for text, office, or RAG chunk outputs, not {fmt_name}"
+        )));
+    }
+    if keep_hyphens
+        && rag_chunk_fmt.is_none()
+        && !matches!(target, Some(TargetFormat::Standard(fmt)) if is_stext_backed_format(fmt))
+    {
+        let fmt_name = target.map_or("unknown", TargetFormat::name);
+        return Err(CliError::usage(format!(
+            "--keep-hyphens is only supported for text, office, or RAG chunk outputs, not {fmt_name}"
         )));
     }
 
@@ -222,6 +233,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         let mut stext_opts = StextOptions::semantic();
         if let Some((_, order)) = reading_order {
             stext_opts.reading_order = order;
+        }
+        if keep_hyphens {
+            stext_opts.dehyphenate = false;
         }
         let cancel = doc.cancel_token().clone();
         let page_opts = page_options_for_text(cancel.clone(), max_form_expansions);
@@ -364,9 +378,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         }
                     }
                     Some(path) => {
-                        let mut out = BufWriter::new(FsFile::create(path)?);
-                        out.write_all(&bytes)?;
-                        out.flush()?;
+                        write_output_bytes(io, Some(path), &bytes)?;
                     }
                 }
             }
@@ -392,6 +404,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 }
                 if let Some((order_tok, _)) = reading_order {
                     opt_parts.push(format!("reading-order={order_tok}"));
+                }
+                if keep_hyphens {
+                    opt_parts.push("dehyphenate=no".to_owned());
                 }
                 let joined = opt_parts.join(",");
                 let mut writer_opts = if joined.is_empty() {
@@ -459,13 +474,26 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         write_output_bytes(io, output_path, &final_pdf)?;
                     }
                 } else {
-                    let (sink, mem_buf) = match output_path {
-                        Some(p) if is_null_output(p) => (Sink::stream(std::io::sink()), None),
-                        Some("-") | None => {
+                    let staged_output = match output_path {
+                        Some(path)
+                            if is_single_file_output_format(fmt)
+                                && !is_null_output(path)
+                                && path != "-" =>
+                        {
+                            Some(AtomicOutputPath::new(path)?)
+                        }
+                        _ => None,
+                    };
+                    let (sink, mem_buf) = match (&staged_output, output_path) {
+                        (Some(staging), _) => (Sink::path(staging.temp_path().to_path_buf()), None),
+                        (None, Some(p)) if is_null_output(p) => {
+                            (Sink::stream(std::io::sink()), None)
+                        }
+                        (None, Some("-") | None) => {
                             let (s, b) = Sink::memory();
                             (s, Some(b))
                         }
-                        Some(path) => (Sink::path(PathBuf::from(path)), None),
+                        (None, Some(path)) => (Sink::path(PathBuf::from(path)), None),
                     };
                     convert_document_with_form_limit(
                         &doc,
@@ -476,6 +504,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         &selected,
                         max_form_expansions,
                     )?;
+                    if let Some(staging) = staged_output {
+                        staging.commit()?;
+                    }
                     if let Some(buf) = mem_buf
                         && !json_mode
                     {
@@ -579,6 +610,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
                           web (linearized compressed PDF / HTML), rag (Markdown / JSONL chunks),\n\
                           editable (DOCX / XLSX / PPTX / ODT / ODS)\n\
            --order <mode> Text reading order for text/office/RAG outputs: auto, stream, layout, visual, tags\n\
+           --keep-hyphens Preserve trailing line-break hyphens without dehyphenating\n\
            -O <options>   Format options (comma, ?query, or JSON; overrides preset defaults)\n\
            -p <password>  Password for encrypted PDFs\n\
            -W <pt>        Reflowable page width in points\n\

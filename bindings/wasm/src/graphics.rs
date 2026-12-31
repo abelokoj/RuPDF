@@ -2122,6 +2122,7 @@ impl Device {
             role,
             name: Arc::from(tag_name),
             index,
+            attrs: None,
         };
         self.inner
             .lock()

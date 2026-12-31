@@ -11,6 +11,7 @@ use rupdf_display::{MetadataKey, PagedDocument};
 
 use super::super::markup::{self, Css, Pt, address, identifier, length, push_text, squeeze};
 use super::super::package::Package;
+use super::charts;
 use super::odt::{
     OdfPageLayout, OdfStyles, StylePart, TextPos, apply_odf_draw_transform, odf_shape_style_names,
     render_odf_vector_svg,
@@ -78,19 +79,16 @@ pub fn open_with(
         .ok_or(ReflowError::Corrupt("empty content.xml"))?;
     let styles_doc = package.xml("styles.xml");
 
+    let styles_root = styles_doc.as_ref().and_then(|d| d.root());
     let mut styles = OdfStyles::default();
-    if let Some(sroot) = styles_doc.as_ref().and_then(|d| d.root()) {
+    if let Some(sroot) = styles_root {
         styles.load_root(sroot);
     }
     styles.load_root(content_root);
 
-    // Map master page names -> (page layout, optional background color, master node).
+    // Map master page names -> (page layout, drawing-page properties, master node).
     let mut masters: HashMap<String, MasterPage<'_>> = HashMap::new();
-    if let Some(ms) = styles_doc
-        .as_ref()
-        .and_then(|d| d.root())
-        .and_then(|r| r.child("master-styles"))
-    {
+    if let Some(ms) = styles_root.and_then(|r| r.child("master-styles")) {
         for mp in ms.elements().filter(|n| n.matches("master-page")) {
             let Some(name) = attr_local(mp, "name") else {
                 continue;
@@ -98,13 +96,14 @@ pub fn open_with(
             let layout = attr_local(mp, "page-layout-name")
                 .and_then(|ln| styles.page_layouts.get(ln))
                 .cloned();
-            let bg = attr_local(mp, "style-name")
-                .and_then(|sn| drawing_page_bg(styles_doc.as_ref().and_then(|d| d.root()), sn));
+            let dp = attr_local(mp, "style-name")
+                .map(|sn| drawing_page_props(styles_root, sn))
+                .unwrap_or_default();
             masters.insert(
                 name.to_owned(),
                 MasterPage {
                     layout,
-                    bg,
+                    dp,
                     node: mp,
                 },
             );
@@ -142,21 +141,35 @@ pub fn open_with(
         .iter()
         .find(|(k, _)| *k == MetadataKey::Language)
         .map(|(_, v)| v.as_str());
+    let doc_date = metadata
+        .iter()
+        .find(|(k, _)| *k == MetadataKey::ModificationDate)
+        .or_else(|| {
+            metadata
+                .iter()
+                .find(|(k, _)| *k == MetadataKey::CreationDate)
+        })
+        .map(|(_, v)| v.split('T').next().unwrap_or(v).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let decls = read_odp_decls(pres, styles_root, doc_date.as_deref());
+
+    let visible_pages: Vec<Node<'_>> = pres
+        .elements()
+        .filter(|n| n.matches("page"))
+        .take(MAX_SLIDES)
+        .filter(|page| {
+            options.office.include_hidden || attr_local(*page, "visibility") != Some("hidden")
+        })
+        .collect();
+    let total_slides = visible_pages.len();
 
     let mut chapters = Vec::new();
     let mut toc = Vec::new();
     let mut collected_notes: Vec<(usize, String, String)> = Vec::new();
-    let mut slide_num = 0_usize;
 
-    for page in pres
-        .elements()
-        .filter(|n| n.matches("page"))
-        .take(MAX_SLIDES)
-    {
-        if !options.office.include_hidden && attr_local(page, "visibility") == Some("hidden") {
-            continue;
-        }
-        slide_num += 1;
+    for (idx, page) in visible_pages.into_iter().enumerate() {
+        let slide_num = idx + 1;
         let master = attr_local(page, "master-page-name").and_then(|n| masters.get(n));
         let layout = master
             .and_then(|m| m.layout.as_ref())
@@ -166,9 +179,48 @@ pub fn open_with(
             layout.height.clamp(72.0, 14_400.0),
         );
 
-        let page_bg = attr_local(page, "style-name")
-            .and_then(|sn| drawing_page_bg(Some(content_root), sn))
-            .or_else(|| master.and_then(|m| m.bg.clone()));
+        let page_dp = attr_local(page, "style-name")
+            .map(|sn| drawing_page_props(Some(content_root), sn))
+            .unwrap_or_default();
+        let master_dp = master.map(|m| &m.dp);
+
+        let page_bg = page_dp
+            .bg
+            .clone()
+            .or_else(|| master_dp.and_then(|d| d.bg.clone()));
+
+        let header_text = resolve_decl_ref(
+            attr_local(page, "use-header-name"),
+            &decls.headers,
+            decls.default_header.as_deref(),
+        );
+        let footer_text = resolve_decl_ref(
+            attr_local(page, "use-footer-name"),
+            &decls.footers,
+            decls.default_footer.as_deref(),
+        );
+        let date_time_text = resolve_decl_ref(
+            attr_local(page, "use-date-time-name"),
+            &decls.date_times,
+            decls.default_date_time.as_deref(),
+        );
+
+        let display_header = page_dp
+            .display_header
+            .or_else(|| master_dp.and_then(|d| d.display_header))
+            .unwrap_or(header_text.is_some());
+        let display_footer = page_dp
+            .display_footer
+            .or_else(|| master_dp.and_then(|d| d.display_footer))
+            .unwrap_or(footer_text.is_some());
+        let display_date_time = page_dp
+            .display_date_time
+            .or_else(|| master_dp.and_then(|d| d.display_date_time))
+            .unwrap_or(date_time_text.is_some());
+        let explicit_page_num_flag = page_dp
+            .display_page_number
+            .or_else(|| master_dp.and_then(|d| d.display_page_number));
+        let display_page_number = explicit_page_num_flag.unwrap_or(true);
 
         let mut slide_css = Css::default();
         slide_css.set("width", Pt(slide_w));
@@ -177,14 +229,29 @@ pub fn open_with(
             slide_css.set("background-color", bg);
         }
 
+        let slide_ctx = OdpSlideCtx {
+            package: &package,
+            styles: &styles,
+            slide_num,
+            total_slides,
+            header_text,
+            footer_text,
+            date_time_text,
+            display_header,
+            display_footer,
+            display_date_time,
+            display_page_number,
+        };
+        let mut emitted_hf = OdpEmittedHf::default();
+
         let mut inner = String::new();
         let mut shapes_left = MAX_SHAPES;
         if let Some(mp) = master {
             render_page_children(
                 mp.node,
-                &package,
-                &styles,
+                &slide_ctx,
                 true,
+                &mut emitted_hf,
                 &mut inner,
                 0,
                 &mut shapes_left,
@@ -192,12 +259,23 @@ pub fn open_with(
         }
         render_page_children(
             page,
-            &package,
-            &styles,
+            &slide_ctx,
             false,
+            &mut emitted_hf,
             &mut inner,
             0,
             &mut shapes_left,
+        );
+
+        // Emit any active slide header/footer/date/page-number declaration that no master or
+        // slide placeholder frame rendered yet.
+        emit_fallback_hf_bars(
+            &slide_ctx,
+            explicit_page_num_flag == Some(true),
+            &emitted_hf,
+            slide_w,
+            slide_h,
+            &mut inner,
         );
 
         let label = extract_slide_title(page)
@@ -304,14 +382,141 @@ pub fn open_with(
     Ok(Arc::new(builder.build(options)))
 }
 
+#[derive(Debug, Default)]
+struct DrawingPageProps {
+    bg: Option<String>,
+    display_header: Option<bool>,
+    display_footer: Option<bool>,
+    display_date_time: Option<bool>,
+    display_page_number: Option<bool>,
+}
+
 struct MasterPage<'doc> {
     layout: Option<OdfPageLayout>,
-    bg: Option<String>,
+    dp: DrawingPageProps,
     node: Node<'doc>,
 }
 
-fn drawing_page_bg(root: Option<Node<'_>>, style_name: &str) -> Option<String> {
-    let root = root?;
+#[derive(Debug, Default)]
+struct OdpDecls {
+    headers: HashMap<String, String>,
+    footers: HashMap<String, String>,
+    date_times: HashMap<String, String>,
+    default_header: Option<String>,
+    default_footer: Option<String>,
+    default_date_time: Option<String>,
+}
+
+struct OdpSlideCtx<'a> {
+    package: &'a Package,
+    styles: &'a OdfStyles,
+    slide_num: usize,
+    total_slides: usize,
+    header_text: Option<&'a str>,
+    footer_text: Option<&'a str>,
+    date_time_text: Option<&'a str>,
+    display_header: bool,
+    display_footer: bool,
+    display_date_time: bool,
+    display_page_number: bool,
+}
+
+#[derive(Debug, Default)]
+struct OdpEmittedHf {
+    header: bool,
+    footer: bool,
+    date_time: bool,
+    page_number: bool,
+}
+
+fn read_odp_decls(
+    pres: Node<'_>,
+    styles_root: Option<Node<'_>>,
+    doc_date: Option<&str>,
+) -> OdpDecls {
+    let mut out = OdpDecls::default();
+    let mut collect_from = |container: Node<'_>| {
+        for child in container.elements() {
+            match child.local_name() {
+                "header-decl" => {
+                    let text = squeeze(&text_without_annotations(child));
+                    if !text.is_empty() {
+                        if out.default_header.is_none() {
+                            out.default_header = Some(text.clone());
+                        }
+                        if let Some(name) = attr_local(child, "name") {
+                            out.headers.insert(name.to_owned(), text);
+                        }
+                    }
+                }
+                "footer-decl" => {
+                    let text = squeeze(&text_without_annotations(child));
+                    if !text.is_empty() {
+                        if out.default_footer.is_none() {
+                            out.default_footer = Some(text.clone());
+                        }
+                        if let Some(name) = attr_local(child, "name") {
+                            out.footers.insert(name.to_owned(), text);
+                        }
+                    }
+                }
+                "date-time-decl" => {
+                    let raw = squeeze(&text_without_annotations(child));
+                    let text = if !raw.is_empty() {
+                        raw
+                    } else if let Some(d) = doc_date {
+                        d.to_owned()
+                    } else {
+                        String::new()
+                    };
+                    if !text.is_empty() {
+                        if out.default_date_time.is_none() {
+                            out.default_date_time = Some(text.clone());
+                        }
+                        if let Some(name) = attr_local(child, "name") {
+                            out.date_times.insert(name.to_owned(), text);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    collect_from(pres);
+    if let Some(sr) = styles_root {
+        if let Some(st) = sr.child("styles") {
+            collect_from(st);
+        }
+        collect_from(sr);
+    }
+    out
+}
+
+fn resolve_decl_ref<'a>(
+    name: Option<&str>,
+    map: &'a HashMap<String, String>,
+    default_val: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(n) = name {
+        map.get(n).map(String::as_str).or(default_val)
+    } else {
+        None
+    }
+}
+
+fn parse_odf_bool(val: Option<&str>) -> Option<bool> {
+    match val {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => None,
+    }
+}
+
+fn drawing_page_props(root: Option<Node<'_>>, style_name: &str) -> DrawingPageProps {
+    let mut out = DrawingPageProps::default();
+    let Some(root) = root else {
+        return out;
+    };
     for container in ["automatic-styles", "styles"] {
         let Some(c) = root.child(container) else {
             continue;
@@ -319,14 +524,94 @@ fn drawing_page_bg(root: Option<Node<'_>>, style_name: &str) -> Option<String> {
         for st in c.elements().filter(|n| n.matches("style")) {
             if attr_local(st, "name") == Some(style_name)
                 && let Some(dp) = st.child("drawing-page-properties")
-                && attr_local(dp, "fill") != Some("none")
-                && let Some(color) = attr_local(dp, "fill-color")
             {
-                return Some(color.to_owned());
+                if attr_local(dp, "fill") != Some("none")
+                    && let Some(color) = attr_local(dp, "fill-color")
+                {
+                    out.bg = Some(color.to_owned());
+                }
+                if let Some(b) = parse_odf_bool(attr_local(dp, "display-header")) {
+                    out.display_header = Some(b);
+                }
+                if let Some(b) = parse_odf_bool(attr_local(dp, "display-footer")) {
+                    out.display_footer = Some(b);
+                }
+                if let Some(b) = parse_odf_bool(attr_local(dp, "display-date-time")) {
+                    out.display_date_time = Some(b);
+                }
+                if let Some(b) = parse_odf_bool(attr_local(dp, "display-page-number")) {
+                    out.display_page_number = Some(b);
+                }
+                return out;
             }
         }
     }
-    None
+    out
+}
+
+fn emit_fallback_hf_bars(
+    ctx: &OdpSlideCtx<'_>,
+    explicit_page_num: bool,
+    emitted: &OdpEmittedHf,
+    slide_w: f32,
+    slide_h: f32,
+    out: &mut String,
+) {
+    let bar_h = 22.0_f32;
+    let bottom_y = (slide_h - bar_h - 6.0).max(0.0);
+    if ctx.display_header
+        && !emitted.header
+        && let Some(hdr) = ctx.header_text
+    {
+        let _ = write!(
+            out,
+            "<div class=\"shape\" style=\"left:24pt;top:6pt;width:{};height:{};font-size:9pt;color:#555555;\"><p>",
+            Pt((slide_w - 48.0).max(60.0)),
+            Pt(bar_h)
+        );
+        push_text(out, hdr);
+        out.push_str("</p></div>");
+    }
+    if ctx.display_date_time
+        && !emitted.date_time
+        && let Some(dt) = ctx.date_time_text
+    {
+        let _ = write!(
+            out,
+            "<div class=\"shape\" style=\"left:24pt;top:{};width:{};height:{};font-size:9pt;color:#555555;\"><p>",
+            Pt(bottom_y),
+            Pt((slide_w * 0.28).max(60.0)),
+            Pt(bar_h)
+        );
+        push_text(out, dt);
+        out.push_str("</p></div>");
+    }
+    if ctx.display_footer
+        && !emitted.footer
+        && let Some(ftr) = ctx.footer_text
+    {
+        let _ = write!(
+            out,
+            "<div class=\"shape\" style=\"left:{};top:{};width:{};height:{};font-size:9pt;color:#555555;text-align:center;\"><p>",
+            Pt(slide_w * 0.30),
+            Pt(bottom_y),
+            Pt((slide_w * 0.40).max(60.0)),
+            Pt(bar_h)
+        );
+        push_text(out, ftr);
+        out.push_str("</p></div>");
+    }
+    if explicit_page_num && ctx.display_page_number && !emitted.page_number {
+        let _ = write!(
+            out,
+            "<div class=\"shape\" style=\"left:{};top:{};width:{};height:{};font-size:9pt;color:#555555;text-align:right;\"><p>{}</p></div>",
+            Pt((slide_w * 0.72).max(24.0)),
+            Pt(bottom_y),
+            Pt((slide_w * 0.24).max(40.0)),
+            Pt(bar_h),
+            ctx.slide_num
+        );
+    }
 }
 
 fn extract_slide_title(page: Node<'_>) -> Option<String> {
@@ -384,9 +669,9 @@ fn text_without_annotations(node: Node<'_>) -> String {
 
 fn render_page_children(
     parent: Node<'_>,
-    package: &Package,
-    styles: &OdfStyles,
-    skip_placeholders: bool,
+    ctx: &OdpSlideCtx<'_>,
+    is_master: bool,
+    emitted: &mut OdpEmittedHf,
     out: &mut String,
     depth: usize,
     shapes_left: &mut usize,
@@ -398,34 +683,35 @@ fn render_page_children(
         if *shapes_left == 0 {
             break;
         }
-        if skip_placeholders && attr_local(child, "placeholder") == Some("true") {
-            continue;
+        if is_master && attr_local(child, "placeholder") == Some("true") {
+            let allowed = match attr_local(child, "class") {
+                Some("footer") => ctx.display_footer,
+                Some("header") => ctx.display_header,
+                Some("date-time") => ctx.display_date_time,
+                Some("page-number") => ctx.display_page_number,
+                _ => false,
+            };
+            if !allowed {
+                continue;
+            }
         }
         match child.local_name() {
             "frame" => {
                 *shapes_left -= 1;
-                render_frame(child, package, styles, out, depth + 1);
+                render_frame(child, ctx, emitted, out, depth + 1);
             }
             "custom-shape" | "rect" | "ellipse" | "circle" | "path" | "polygon" | "polyline"
             | "connector" | "regular-polygon" => {
                 *shapes_left -= 1;
-                render_shape(child, styles, out);
+                render_shape(child, ctx, emitted, out);
             }
             "line" => {
                 *shapes_left -= 1;
-                render_line(child, styles, out);
+                render_line(child, ctx.styles, out);
             }
             "g" => {
                 *shapes_left -= 1;
-                render_page_children(
-                    child,
-                    package,
-                    styles,
-                    skip_placeholders,
-                    out,
-                    depth + 1,
-                    shapes_left,
-                );
+                render_page_children(child, ctx, is_master, emitted, out, depth + 1, shapes_left);
             }
             _ => {}
         }
@@ -499,19 +785,64 @@ fn inherited_frame_para_css(node: Node<'_>, styles: &OdfStyles) -> Css {
 
 fn render_frame(
     frame: Node<'_>,
-    package: &Package,
-    styles: &OdfStyles,
+    ctx: &OdpSlideCtx<'_>,
+    emitted: &mut OdpEmittedHf,
     out: &mut String,
     depth: usize,
 ) {
-    let css = position_css(frame, styles);
-    let base_para = inherited_frame_para_css(frame, styles);
+    let css = position_css(frame, ctx.styles);
+    let base_para = inherited_frame_para_css(frame, ctx.styles);
+    let pres_class = attr_local(frame, "class");
 
+    // Check embedded `<draw:object>` (MathML or ODF `<chart:chart>`) BEFORE `<draw:image>`,
+    // because LibreOffice often writes a sibling `<draw:image xlink:href="ObjectReplacements/..."/>`.
+    if let Some(obj) = frame.child("object")
+        && let Some(href) = attr_local(obj, "href")
+    {
+        let clean = href
+            .trim()
+            .trim_start_matches('/')
+            .trim_start_matches("./")
+            .trim_end_matches('/');
+        let obj_path = normalize_name(&format!("{clean}/content.xml"));
+        if let Some(obj_doc) = ctx.package.xml(&obj_path)
+            && let Some(root) = obj_doc.root()
+        {
+            if root.matches("math") {
+                let _ = write!(
+                    out,
+                    "<div class=\"shape\"{}>{}</div>",
+                    css.attribute(),
+                    root.to_xml()
+                );
+                return;
+            }
+            if let Some(model) = charts::parse_odf_chart(root) {
+                let w = attr_local(frame, "width")
+                    .and_then(length)
+                    .unwrap_or(360.0)
+                    .clamp(140.0, 1_440.0);
+                let h = attr_local(frame, "height")
+                    .and_then(length)
+                    .unwrap_or(240.0)
+                    .clamp(90.0, 1_080.0);
+                let svg = charts::render_chart_svg(&model, w, h);
+                let mut chart_css = css;
+                chart_css.set("padding", "0");
+                let _ = write!(
+                    out,
+                    "<div class=\"shape\"{}>{svg}</div>",
+                    chart_css.attribute()
+                );
+                return;
+            }
+        }
+    }
     if let Some(img) = frame.child("image")
         && let Some(href) = attr_local(img, "href")
     {
         let path = normalize_name(href);
-        if package.archive.contains(&path) {
+        if ctx.package.archive.contains(&path) {
             let _ = write!(
                 out,
                 "<div class=\"shape\"{}><img src=\"{}\" alt=\"\" style=\"width:100%;height:100%;display:block;\"/></div>",
@@ -521,41 +852,101 @@ fn render_frame(
             return;
         }
     }
-    if let Some(obj) = frame.child("object")
-        && let Some(href) = attr_local(obj, "href")
-    {
-        let math_path = normalize_name(&format!("{}/content.xml", href.trim_end_matches('/')));
-        if let Some(math_doc) = package.xml(&math_path)
-            && let Some(root) = math_doc.root()
-            && root.matches("math")
-        {
-            let _ = write!(
-                out,
-                "<div class=\"shape\"{}>{}</div>",
-                css.attribute(),
-                root.to_xml()
-            );
-            return;
-        }
-    }
     if let Some(tbl) = frame.child("table") {
         let _ = write!(out, "<div class=\"shape\"{}>", css.attribute());
-        render_slide_table(tbl, styles, &base_para, out);
+        render_slide_table(tbl, ctx, &base_para, emitted, out);
         out.push_str("</div>");
         return;
     }
+
+    let mut box_html = String::new();
     if let Some(tb) = frame.child("text-box") {
-        let _ = write!(out, "<div class=\"shape\"{}>", css.attribute());
-        render_text_nodes(tb, styles, &base_para, out, depth + 1, 1, None);
-        out.push_str("</div>");
+        render_text_nodes(
+            tb,
+            ctx,
+            &base_para,
+            emitted,
+            &mut box_html,
+            depth + 1,
+            1,
+            None,
+        );
+    }
+
+    // Master-page footer/header/date-time/page-number placeholder frames frequently have an empty
+    // `<draw:text-box/>` or omit `<draw:text-box>` altogether, relying on slide declarations.
+    let synthetic_text: Option<String> = if html_text_is_empty(&box_html) {
+        match pres_class {
+            Some("footer") if ctx.display_footer => {
+                emitted.footer = true;
+                ctx.footer_text.map(str::to_owned)
+            }
+            Some("header") if ctx.display_header => {
+                emitted.header = true;
+                ctx.header_text.map(str::to_owned)
+            }
+            Some("date-time") if ctx.display_date_time => {
+                emitted.date_time = true;
+                ctx.date_time_text.map(str::to_owned)
+            }
+            Some("page-number") if ctx.display_page_number => {
+                emitted.page_number = true;
+                Some(ctx.slide_num.to_string())
+            }
+            _ => None,
+        }
+    } else {
+        match pres_class {
+            Some("footer") => emitted.footer = true,
+            Some("header") => emitted.header = true,
+            Some("date-time") => emitted.date_time = true,
+            Some("page-number") => emitted.page_number = true,
+            _ => {}
+        }
+        None
+    };
+
+    if let Some(text) = synthetic_text {
+        let _ = write!(
+            out,
+            "<div class=\"shape\"{}><p{}>",
+            css.attribute(),
+            base_para.attribute()
+        );
+        push_text(out, &text);
+        out.push_str("</p></div>");
+    } else if !box_html.is_empty() {
+        let _ = write!(
+            out,
+            "<div class=\"shape\"{}>{box_html}</div>",
+            css.attribute()
+        );
     }
 }
 
-fn render_shape(shape: Node<'_>, styles: &OdfStyles, out: &mut String) {
-    let mut css = position_css(shape, styles);
-    let base_para = inherited_frame_para_css(shape, styles);
+fn html_text_is_empty(html: &str) -> bool {
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            c if !in_tag && !c.is_whitespace() => return false,
+            _ => {}
+        }
+    }
+    true
+}
 
-    let vector_svg = render_odf_vector_svg(shape, styles);
+fn render_shape(
+    shape: Node<'_>,
+    ctx: &OdpSlideCtx<'_>,
+    emitted: &mut OdpEmittedHf,
+    out: &mut String,
+) {
+    let mut css = position_css(shape, ctx.styles);
+    let base_para = inherited_frame_para_css(shape, ctx.styles);
+
+    let vector_svg = render_odf_vector_svg(shape, ctx.styles);
     if vector_svg.is_some() {
         css.set("background-color", "transparent");
         css.set("border", "none");
@@ -569,7 +960,7 @@ fn render_shape(shape: Node<'_>, styles: &OdfStyles, out: &mut String) {
     }
 
     let mut text_html = String::new();
-    render_text_nodes(shape, styles, &base_para, &mut text_html, 0, 1, None);
+    render_text_nodes(shape, ctx, &base_para, emitted, &mut text_html, 0, 1, None);
 
     let _ = write!(out, "<div class=\"shape\"{}>", css.attribute());
     if let Some(svg) = vector_svg {
@@ -620,7 +1011,13 @@ fn render_line(line: Node<'_>, styles: &OdfStyles, out: &mut String) {
     );
 }
 
-fn render_slide_table(table: Node<'_>, styles: &OdfStyles, base_para: &Css, out: &mut String) {
+fn render_slide_table(
+    table: Node<'_>,
+    ctx: &OdpSlideCtx<'_>,
+    base_para: &Css,
+    emitted: &mut OdpEmittedHf,
+    out: &mut String,
+) {
     out.push_str("<table class=\"odp-table\"><tbody>");
     for row in table
         .elements()
@@ -635,7 +1032,7 @@ fn render_slide_table(table: Node<'_>, styles: &OdfStyles, base_para: &Css, out:
             if !cell.matches("table-cell") {
                 continue;
             }
-            let css = styles.resolve_css(
+            let css = ctx.styles.resolve_css(
                 "table-cell",
                 attr_local(cell, "style-name"),
                 StylePart::Cell,
@@ -657,7 +1054,7 @@ fn render_slide_table(table: Node<'_>, styles: &OdfStyles, base_para: &Css, out:
             }
             out.push_str(&css.attribute());
             out.push('>');
-            render_text_nodes(cell, styles, base_para, out, 0, 1, None);
+            render_text_nodes(cell, ctx, base_para, emitted, out, 0, 1, None);
             out.push_str("</td>");
         }
         out.push_str("</tr>");
@@ -665,10 +1062,15 @@ fn render_slide_table(table: Node<'_>, styles: &OdfStyles, base_para: &Css, out:
     out.push_str("</tbody></table>");
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive ODP text and list rendering state"
+)]
 fn render_text_nodes(
     parent: Node<'_>,
-    styles: &OdfStyles,
+    ctx: &OdpSlideCtx<'_>,
     base_para: &Css,
+    emitted: &mut OdpEmittedHf,
     out: &mut String,
     depth: usize,
     list_level: usize,
@@ -681,19 +1083,20 @@ fn render_text_nodes(
         match child.local_name() {
             "p" | "h" => {
                 let mut css = base_para.clone();
-                styles.apply_chain_into(
+                ctx.styles.apply_chain_into(
                     attr_local(child, "style-name"),
                     StylePart::Paragraph,
                     &mut css,
                 );
                 let _ = write!(out, "<p{}>", css.attribute());
-                render_inlines(child, styles, out, depth + 1);
+                render_inlines(child, ctx, emitted, out, depth + 1);
                 out.push_str("</p>");
             }
             "list" => render_list_element(
                 child,
-                styles,
+                ctx,
                 base_para,
+                emitted,
                 out,
                 depth + 1,
                 list_level,
@@ -704,10 +1107,15 @@ fn render_text_nodes(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive ODP nested list rendering state"
+)]
 fn render_list_element(
     list_node: Node<'_>,
-    styles: &OdfStyles,
+    ctx: &OdpSlideCtx<'_>,
     base_para: &Css,
+    emitted: &mut OdpEmittedHf,
     out: &mut String,
     depth: usize,
     list_level: usize,
@@ -717,8 +1125,8 @@ fn render_list_element(
         return;
     }
     let list_style = attr_local(list_node, "style-name").or(inherited_list_style);
-    let is_ordered = styles.is_ordered_list(list_style, list_level);
-    let lvl_spec = styles.list_level(list_style, list_level);
+    let is_ordered = ctx.styles.is_ordered_list(list_style, list_level);
+    let lvl_spec = ctx.styles.list_level(list_style, list_level);
     let tag = if is_ordered { "ol" } else { "ul" };
 
     let mut list_css = Css::default();
@@ -747,8 +1155,9 @@ fn render_list_element(
         }
         render_text_nodes(
             item,
-            styles,
+            ctx,
             base_para,
+            emitted,
             out,
             depth + 1,
             list_level + 1,
@@ -759,7 +1168,13 @@ fn render_list_element(
     let _ = write!(out, "</{tag}>");
 }
 
-fn render_inlines(node: Node<'_>, styles: &OdfStyles, out: &mut String, depth: usize) {
+fn render_inlines(
+    node: Node<'_>,
+    ctx: &OdpSlideCtx<'_>,
+    emitted: &mut OdpEmittedHf,
+    out: &mut String,
+    depth: usize,
+) {
     if depth > MAX_DEPTH {
         push_text(out, &text_without_annotations(node));
         return;
@@ -771,14 +1186,16 @@ fn render_inlines(node: Node<'_>, styles: &OdfStyles, out: &mut String, depth: u
             }
             NodeKind::Element => match child.local_name() {
                 "span" => {
-                    let (mut css, pos) = styles.resolve_text_span(attr_local(child, "style-name"));
+                    let (mut css, pos) = ctx
+                        .styles
+                        .resolve_text_span(attr_local(child, "style-name"));
                     match pos {
                         TextPos::Super(scale) => {
                             if (scale - 0.75).abs() > 0.01 || !css.as_str().contains("font-size:") {
                                 css.set("font-size", format!("{scale:.2}em"));
                             }
                             let _ = write!(out, "<sup{}>", css.attribute());
-                            render_inlines(child, styles, out, depth + 1);
+                            render_inlines(child, ctx, emitted, out, depth + 1);
                             out.push_str("</sup>");
                         }
                         TextPos::Sub(scale) => {
@@ -786,12 +1203,12 @@ fn render_inlines(node: Node<'_>, styles: &OdfStyles, out: &mut String, depth: u
                                 css.set("font-size", format!("{scale:.2}em"));
                             }
                             let _ = write!(out, "<sub{}>", css.attribute());
-                            render_inlines(child, styles, out, depth + 1);
+                            render_inlines(child, ctx, emitted, out, depth + 1);
                             out.push_str("</sub>");
                         }
                         TextPos::Normal => {
                             let _ = write!(out, "<span{}>", css.attribute());
-                            render_inlines(child, styles, out, depth + 1);
+                            render_inlines(child, ctx, emitted, out, depth + 1);
                             out.push_str("</span>");
                         }
                     }
@@ -806,8 +1223,57 @@ fn render_inlines(node: Node<'_>, styles: &OdfStyles, out: &mut String, depth: u
                         raw_href
                     };
                     let _ = write!(out, "<a href=\"{}\">", escape_attribute(href));
-                    render_inlines(child, styles, out, depth + 1);
+                    render_inlines(child, ctx, emitted, out, depth + 1);
                     out.push_str("</a>");
+                }
+                "page-number" => {
+                    if ctx.display_page_number {
+                        emitted.page_number = true;
+                        let _ = write!(out, "{}", ctx.slide_num);
+                    }
+                }
+                "page-count" => {
+                    let _ = write!(out, "{}", ctx.total_slides);
+                }
+                "footer" => {
+                    if ctx.display_footer
+                        && let Some(ftr) = ctx.footer_text
+                    {
+                        emitted.footer = true;
+                        push_text(out, ftr);
+                    }
+                }
+                "header" => {
+                    if ctx.display_header
+                        && let Some(hdr) = ctx.header_text
+                    {
+                        emitted.header = true;
+                        push_text(out, hdr);
+                    }
+                }
+                "date-time" => {
+                    if ctx.display_date_time
+                        && let Some(dt) = ctx.date_time_text
+                    {
+                        emitted.date_time = true;
+                        push_text(out, dt);
+                    }
+                }
+                "date" => {
+                    let txt = squeeze(&text_without_annotations(child));
+                    if !txt.is_empty() {
+                        push_text(out, &txt);
+                    } else if let Some(val) = attr_local(child, "date-value") {
+                        push_text(out, val);
+                    }
+                }
+                "time" => {
+                    let txt = squeeze(&text_without_annotations(child));
+                    if !txt.is_empty() {
+                        push_text(out, &txt);
+                    } else if let Some(val) = attr_local(child, "time-value") {
+                        push_text(out, val);
+                    }
                 }
                 "bookmark" | "bookmark-start" => {
                     if let Some(name) = attr_local(child, "name") {
@@ -827,7 +1293,7 @@ fn render_inlines(node: Node<'_>, styles: &OdfStyles, out: &mut String, depth: u
                         out.push_str("&#160;");
                     }
                 }
-                _ => render_inlines(child, styles, out, depth + 1),
+                _ => render_inlines(child, ctx, emitted, out, depth + 1),
             },
             _ => {}
         }
@@ -1021,6 +1487,166 @@ mod tests {
                 .page_count(&CancelToken::new())
                 .expect("page count"),
             2
+        );
+    }
+
+    #[test]
+    fn odp_renders_master_footers_dates_slide_numbers_and_embedded_charts() {
+        let styles = br#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+            xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+            xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0">
+            <office:automatic-styles>
+              <style:page-layout style:name="PM1">
+                <style:page-layout-properties fo:page-width="640pt" fo:page-height="480pt"/>
+              </style:page-layout>
+            </office:automatic-styles>
+            <office:master-styles>
+              <style:master-page style:name="Default" style:page-layout-name="PM1">
+                <draw:frame presentation:class="date-time" presentation:placeholder="true" svg:x="20pt" svg:y="440pt" svg:width="150pt" svg:height="32pt">
+                  <draw:text-box><text:p><presentation:date-time/></text:p></draw:text-box>
+                </draw:frame>
+                <draw:frame presentation:class="footer" presentation:placeholder="true" svg:x="200pt" svg:y="440pt" svg:width="240pt" svg:height="32pt">
+                  <draw:text-box/>
+                </draw:frame>
+                <draw:frame presentation:class="page-number" presentation:placeholder="true" svg:x="500pt" svg:y="440pt" svg:width="120pt" svg:height="32pt">
+                  <draw:text-box><text:p><text:page-number>&lt;number&gt;</text:page-number></text:p></draw:text-box>
+                </draw:frame>
+              </style:master-page>
+            </office:master-styles>
+        </office:document-styles>"#;
+        let content = br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
+            xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
+            xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+            xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+            xmlns:xlink="http://www.w3.org/1999/xlink">
+            <office:automatic-styles>
+              <style:style style:name="dp1" style:family="drawing-page">
+                <style:drawing-page-properties presentation:display-footer="true" presentation:display-date-time="true" presentation:display-page-number="true"/>
+              </style:style>
+            </office:automatic-styles>
+            <office:body><office:presentation>
+              <presentation:footer-decl presentation:name="ftr1">Acme Confidential</presentation:footer-decl>
+              <presentation:date-time-decl presentation:name="dtd1" presentation:source="fixed">2026-12-31</presentation:date-time-decl>
+              <draw:page draw:name="Slide 1" draw:style-name="dp1" draw:master-page-name="Default"
+                  presentation:use-footer-name="ftr1" presentation:use-date-time-name="dtd1">
+                <draw:frame presentation:class="title" svg:x="24pt" svg:y="16pt" svg:width="580pt" svg:height="48pt">
+                  <draw:text-box><text:p>Annual Growth</text:p></draw:text-box>
+                </draw:frame>
+                <draw:frame svg:x="40pt" svg:y="80pt" svg:width="540pt" svg:height="320pt">
+                  <draw:object xlink:href="./Object 1"/>
+                  <draw:image xlink:href="ObjectReplacements/Object 1"/>
+                </draw:frame>
+              </draw:page>
+              <draw:page draw:name="Slide 2" draw:style-name="dp1" draw:master-page-name="Default"
+                  presentation:use-footer-name="ftr1" presentation:use-date-time-name="dtd1">
+                <draw:frame presentation:class="title" svg:x="24pt" svg:y="16pt" svg:width="580pt" svg:height="48pt">
+                  <draw:text-box><text:p>Summary Slide</text:p></draw:text-box>
+                </draw:frame>
+              </draw:page>
+            </office:presentation></office:body>
+        </office:document-content>"#;
+        let chart_xml = br#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+            xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0"
+            xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+            xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+            <office:body><office:chart>
+              <chart:chart chart:class="chart:bar">
+                <chart:title><text:p>Regional Revenue</text:p></chart:title>
+                <chart:legend/>
+                <chart:plot-area>
+                  <chart:axis chart:dimension="x"><chart:title><text:p>Region</text:p></chart:title></chart:axis>
+                  <chart:axis chart:dimension="y"><chart:title><text:p>Millions</text:p></chart:title></chart:axis>
+                  <chart:series/>
+                </chart:plot-area>
+                <table:table table:name="local-table">
+                  <table:table-header-rows>
+                    <table:table-row>
+                      <table:table-cell/>
+                      <table:table-cell office:value-type="string"><text:p>FY26</text:p></table:table-cell>
+                    </table:table-row>
+                  </table:table-header-rows>
+                  <table:table-rows>
+                    <table:table-row>
+                      <table:table-cell office:value-type="string"><text:p>EMEA</text:p></table:table-cell>
+                      <table:table-cell office:value-type="float" office:value="310"><text:p>310</text:p></table:table-cell>
+                    </table:table-row>
+                    <table:table-row>
+                      <table:table-cell office:value-type="string"><text:p>APAC</text:p></table:table-cell>
+                      <table:table-cell office:value-type="float" office:value="490"><text:p>490</text:p></table:table-cell>
+                    </table:table-row>
+                  </table:table-rows>
+                </table:table>
+              </chart:chart>
+            </office:chart></office:body>
+        </office:document-content>"#;
+
+        let file = zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.presentation",
+            ),
+            ("styles.xml", styles),
+            ("content.xml", content),
+            ("Object 1/content.xml", chart_xml),
+            ("ObjectReplacements/Object 1", b"not-an-image"),
+        ]);
+
+        let doc = open(file, &test_options()).expect("opens ODP");
+        assert_eq!(doc.page_count(&CancelToken::new()).expect("pages"), 2);
+
+        let extract_page = |p: usize| {
+            let list = doc
+                .display_list(p, &PageOptions::default())
+                .expect("renders slide");
+            let mut text = String::new();
+            let mut paths = 0_usize;
+            for event in list.events() {
+                match event {
+                    Event::FillText { text: run, .. } => {
+                        for span in &run.spans {
+                            text.push_str(span.text());
+                        }
+                        text.push(' ');
+                    }
+                    Event::FillPath { .. } => paths += 1,
+                    _ => {}
+                }
+            }
+            (text, paths)
+        };
+
+        let (p0, paths0) = extract_page(0);
+        assert!(paths0 > 0, "expected SVG chart vector paths on slide 1");
+        assert!(p0.contains("Regional Revenue"), "chart title: {p0}");
+        assert!(p0.contains("FY26"), "chart series legend: {p0}");
+        assert!(
+            p0.contains("EMEA") && p0.contains("APAC"),
+            "categories: {p0}"
+        );
+        assert!(p0.contains("310") && p0.contains("490"), "values: {p0}");
+        assert!(
+            p0.contains("Region") && p0.contains("Millions"),
+            "axis titles: {p0}"
+        );
+        assert!(p0.contains("Acme Confidential"), "footer: {p0}");
+        assert!(p0.contains("2026-12-31"), "date: {p0}");
+        assert!(
+            p0.contains(" 1 ") || p0.ends_with("1 "),
+            "slide 1 number: {p0}"
+        );
+
+        let (p1, _) = extract_page(1);
+        assert!(p1.contains("Acme Confidential"), "slide 2 footer: {p1}");
+        assert!(p1.contains("2026-12-31"), "slide 2 date: {p1}");
+        assert!(
+            p1.contains(" 2 ") || p1.ends_with("2 "),
+            "slide 2 number: {p1}"
         );
     }
 }

@@ -15,7 +15,7 @@ use rupdf_display::{
 };
 use rupdf_font::{
     BitmapPixels, ColorGlyph, CompositeMode, GlyphColor, GlyphId, GradientExtend, GradientStop,
-    PaintBrush, PaintNode, WritingMode,
+    PaintBrush, PaintNode, SyntheticStyle, WritingMode,
 };
 
 use super::error::WritePdfError;
@@ -270,6 +270,10 @@ impl StreamFrame {
     }
 
     fn close_mcid(&mut self) {
+        while self.metatext_depth > 0 {
+            self.content.extend_from_slice(b"EMC\n");
+            self.metatext_depth -= 1;
+        }
         if self.open_mcid.take().is_some() {
             self.content.extend_from_slice(b"EMC\n");
         }
@@ -784,23 +788,34 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 self.frame_mut().content.extend_from_slice(b"EMC\n");
                 Ok(())
             }
-            Event::BeginStructure { role, name, .. } => {
+            Event::BeginStructure {
+                role,
+                name,
+                index,
+                attrs,
+            } => {
                 if !self.can_tag() {
                     return Ok(());
                 }
                 self.frame_mut().close_mcid();
-                if *role == Some(StructureRole::Artifact) || name.as_ref() == "Artifact" {
+                let attrs = attrs.as_deref().cloned().unwrap_or_default();
+                if attrs.is_artifact
+                    || *role == Some(StructureRole::Artifact)
+                    || name.as_ref() == "Artifact"
+                {
                     self.frame_mut().artifact_depth += 1;
                     self.frame_mut().had_inner_marks = true;
                     self.frame_mut()
                         .content
                         .extend_from_slice(b"/Artifact BMC\n");
                 } else {
-                    self.structure.begin_element(
+                    let clean_name = name.split(';').next().unwrap_or(name);
+                    self.structure.begin_element_with_index(
                         *role,
-                        name,
+                        clean_name,
                         Some(self.page_ref),
-                        StructureAttributes::default(),
+                        *index,
+                        attrs,
                     );
                 }
                 Ok(())
@@ -823,6 +838,10 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                     return Ok(());
                 }
                 self.structure.set_metatext(*kind, text);
+                // Ensure the parent structure element's MCID is open BEFORE emitting the inline
+                // `/Span << /ActualText ... >> BDC` so inline soft-hyphen replacement text sits
+                // inside the parent MCID and never overwrites the enclosing paragraph (V-20).
+                self.ensure_marked_for_draw();
                 let key = match kind {
                     MetatextKind::ActualText => "ActualText",
                     MetatextKind::Alternate => "Alt",
@@ -844,7 +863,6 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                     return Ok(());
                 }
                 if self.frame().metatext_depth > 0 {
-                    self.frame_mut().close_mcid();
                     self.frame_mut().content.extend_from_slice(b"EMC\n");
                     self.frame_mut().metatext_depth -= 1;
                 }
@@ -1210,7 +1228,11 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                 if span.glyphs.is_empty() {
                     continue;
                 }
-                self.emit_span_text(span, span_to_stream, 7, true, None)?;
+                let synth_slant = match &span.font {
+                    TextFont::Font(font) => font.synthetic().slant,
+                    TextFont::Program(_) => 0.0,
+                };
+                self.emit_span_text(span, span_to_stream, 7, true, None, synth_slant)?;
             }
             self.frame_mut().content.extend_from_slice(b"ET\n");
             return Ok(());
@@ -1223,6 +1245,10 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
             if let Some(lang) = &span.language {
                 self.structure.set_language(lang);
             }
+            let synth = match &span.font {
+                TextFont::Font(font) => font.synthetic(),
+                TextFont::Program(_) => SyntheticStyle::default(),
+            };
 
             // First emit any color glyphs (COLR vector paint or color bitmaps) for FillText.
             if let (TextDrawMode::Fill(paint), TextFont::Font(font)) = (mode, &span.font) {
@@ -1241,19 +1267,61 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
                         if let Some(gid) = glyph.id
                             && let Some(cg) = font.color_glyph(gid)
                         {
-                            let gm = span.glyph_matrix(glyph).concat(page_to_stream);
+                            let base_m = if synth.slant.abs() > 1e-6 {
+                                Matrix::shear(synth.slant, 0.0).concat(span.glyph_matrix(glyph))
+                            } else {
+                                span.glyph_matrix(glyph)
+                            };
+                            let gm = base_m.concat(page_to_stream);
                             color_painted[idx] = self.emit_color_glyph(&cg, gm, paint)?;
                         }
                     }
                     // Ensure foreground fill paint is active for any plain/fallback glyphs (`0 Tr`)
                     // while glyphs already painted in color are emitted as `3 Tr` searchable text.
                     self.apply_paint(paint, false)?;
-                    self.emit_span_text(span, span_to_stream, 0, false, Some(&color_painted))?;
+                    self.emit_span_text(
+                        span,
+                        span_to_stream,
+                        0,
+                        false,
+                        Some(&color_painted),
+                        synth.slant,
+                    )?;
                     continue;
                 }
             }
 
-            self.emit_span_text(span, span_to_stream, tr_code, false, None)?;
+            // V-02: Emit synthetic bold via fill-and-stroke (`2 Tr`) with stroke width
+            // `0.025 * font_size` using the current fill paint, then restore `0 Tr`.
+            if synth.embolden > 0.0
+                && let TextDrawMode::Fill(paint) = mode
+            {
+                let combined = span.matrix.concat(span_to_stream);
+                let font_size = combined
+                    .a
+                    .hypot(combined.b)
+                    .max(combined.c.hypot(combined.d))
+                    .max(1.0);
+                let scale = (synth.embolden / SyntheticStyle::BOLD_STRENGTH).clamp(0.5, 2.0);
+                let bold_style = StrokeStyle {
+                    width: 0.025 * font_size * scale,
+                    start_cap: LineCap::Round,
+                    end_cap: LineCap::Round,
+                    dash_cap: LineCap::Round,
+                    join: LineJoin::Round,
+                    ..StrokeStyle::default()
+                };
+                self.apply_paint(paint, true)?;
+                self.apply_stroke_style(&bold_style);
+                self.emit_span_text(span, span_to_stream, 2, false, None, synth.slant)?;
+                if self.frame().state().text_mode != 0 {
+                    self.frame_mut().content.extend_from_slice(b"0 Tr\n");
+                    self.frame_mut().state_mut().text_mode = 0;
+                }
+                continue;
+            }
+
+            self.emit_span_text(span, span_to_stream, tr_code, false, None, synth.slant)?;
         }
         if need_stroke_cm {
             self.frame_mut().pop_q();
@@ -1268,6 +1336,7 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
         tr_code: u8,
         shared_bt: bool,
         color_painted: Option<&[bool]>,
+        synth_slant: f32,
     ) -> Result<(), WritePdfError> {
         let mut active_font_ref: Option<ObjRef> = None;
         let mut in_bt = shared_bt;
@@ -1414,7 +1483,12 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
 
             if need_new_tm {
                 flush_tj(&mut self.frame_mut().content, &mut pending_tj);
-                let tm = span.glyph_matrix(glyph).concat(page_to_stream);
+                let glyph_m = if synth_slant.abs() > 1e-6 {
+                    Matrix::shear(synth_slant, 0.0).concat(span.glyph_matrix(glyph))
+                } else {
+                    span.glyph_matrix(glyph)
+                };
+                let tm = glyph_m.concat(page_to_stream);
                 emit_tm(&mut self.frame_mut().content, tm);
                 current_tm_origin = Some(glyph.origin);
                 expected_em_pos = 0.0;

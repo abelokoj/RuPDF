@@ -437,6 +437,7 @@ fn marked_content_structure_roles_artifacts_and_metatext() {
                 role: Some(StructureRole::Paragraph),
                 name,
                 index: 0,
+                ..
             } if &**name == "Custom"
         )
     });

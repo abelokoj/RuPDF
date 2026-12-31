@@ -69,6 +69,7 @@ Extended document commands:
 \tstamp     -- apply, list, or cleanly remove stamps, watermarks, headers, footers, and Bates numbers
 \tredact    -- preview or apply true redaction by text, regex, PII pattern, or coordinates
 \tpdfa      -- convert an existing PDF to PDF/A with a detailed conformance report
+\tpdfua     -- prepare, report human todo items for, and validate PDF/UA accessibility
 \ttag       -- inspect, edit, or auto-tag PDF structure trees and alt text
 \tjson      -- lossless PDF/JSON conversion, QDF export/repair, linearization check, inline images
 \tmultifill -- batch-fill AcroForm PDFs from CSV or JSON records
@@ -132,6 +133,7 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
         "stamp" => assemble_cmds::run_stamp(args, io).map(|()| EXIT_OK),
         "redact" => phase19_20_cmds::run_redact(args, io),
         "pdfa-convert" | "pdfa" => phase19_20_cmds::run_pdfa_convert(args, io),
+        "pdfua" => phase19_20_cmds::run_pdfua(args, io),
         "tag" => phase19_20_cmds::run_tag(args, io).map(|()| EXIT_OK),
         "json" => automation::run_json_cmd(args, io),
         "multifill" => automation::run_multifill_cmd(args, io),
@@ -150,7 +152,7 @@ pub(crate) fn dispatch(command: &str, args: &[String], io: &mut RunIo<'_>) -> Cl
                     "program": io.program,
                     "version": VERSION,
                     "release_date": rupdf_core::RELEASE_DATE,
-                    "commands": 43,
+                    "commands": 44,
                 }))?;
             } else {
                 writeln!(io.stdout, "{}", rupdf_core::version_banner(&io.program))?;

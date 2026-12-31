@@ -47,7 +47,9 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
     let hpf_path = find_hpf_path(&package).unwrap_or_else(|| "Contents/content.hpf".to_owned());
     let (metadata, manifest, section_paths, header_path) = read_hpf(&package, &hpf_path);
 
-    let header_path = header_path.unwrap_or_else(|| "Contents/header.xml".to_owned());
+    let header_path = header_path
+        .filter(|p| package.archive.contains(p))
+        .unwrap_or_else(|| "Contents/header.xml".to_owned());
     let header_styles = HeaderStyles::read(&package, &header_path);
 
     let sections = if section_paths.is_empty() {
@@ -173,7 +175,50 @@ fn find_hpf_path(package: &Package) -> Option<String> {
     let container = package.xml("META-INF/container.xml")?;
     let rf = container.document_node().find("rootfile")?;
     let path = attr_local(rf, "full-path")?;
-    Some(normalize_name(path))
+    let stripped = strip_leading_path_prefixes(path);
+    Some(normalize_name(stripped))
+}
+
+fn strip_leading_path_prefixes(mut path: &str) -> &str {
+    path = path.trim();
+    loop {
+        if let Some(rest) = path.strip_prefix('/') {
+            path = rest;
+        } else if let Some(rest) = path.strip_prefix("./") {
+            path = rest;
+        } else {
+            break;
+        }
+    }
+    path
+}
+
+/// Resolves an `HWPX` manifest `href` against both the manifest directory (`section0.xml`)
+/// and the ZIP package root (`Contents/section0.xml`), checking which path exists in the archive.
+fn resolve_hpf_href(package: &Package, hpf_path: &str, href: &str) -> Option<String> {
+    let trimmed = href.trim();
+    let (file_part, _) = uri::split_fragment(trimmed);
+    let file_part = file_part.split('?').next().unwrap_or_default().trim();
+    if file_part.is_empty() || uri::has_scheme(file_part) || file_part.starts_with("//") {
+        return None;
+    }
+
+    let rel_cand = uri::resolve(hpf_path, file_part);
+    let decoded = uri::percent_decode(file_part);
+    let root_raw = strip_leading_path_prefixes(&decoded);
+    let root_cand = (!root_raw.is_empty()).then(|| normalize_name(root_raw));
+
+    if let Some(cand) = &rel_cand
+        && package.archive.contains(cand)
+    {
+        return Some(cand.clone());
+    }
+    if let Some(cand) = &root_cand
+        && package.archive.contains(cand)
+    {
+        return Some(cand.clone());
+    }
+    rel_cand.or(root_cand)
 }
 
 type HpfInfo = (
@@ -234,7 +279,7 @@ fn read_hpf(package: &Package, hpf_path: &str) -> HpfInfo {
             let (Some(id), Some(href)) = (attr_local(item, "id"), attr_local(item, "href")) else {
                 continue;
             };
-            if let Some(resolved) = uri::resolve(hpf_path, href) {
+            if let Some(resolved) = resolve_hpf_href(package, hpf_path, href) {
                 if id == "header" || resolved.to_ascii_lowercase().ends_with("header.xml") {
                     header_path = Some(resolved.clone());
                 }
@@ -1853,5 +1898,114 @@ mod tests {
             warnings.iter().any(|d| d.contains("equation")),
             "expected equation warning, got {warnings:?}"
         );
+    }
+
+    #[test]
+    fn hwpx_resolves_both_package_root_and_manifest_relative_paths() {
+        const TINY_PNG: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let count_images = |doc: &Arc<dyn PagedDocument>| -> usize {
+            doc.display_list(0, &PageOptions::default())
+                .expect("display list")
+                .events()
+                .iter()
+                .filter(|e| matches!(e, Event::FillImage { .. }))
+                .count()
+        };
+
+        let header = br##"<hh:head xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head">
+            <hh:refList>
+              <hh:charProperties><hh:charPr id="0" height="1000" textColor="#000000"/></hh:charProperties>
+              <hh:paraProperties><hh:paraPr id="0"><hh:align horizontal="LEFT"/></hh:paraPr></hh:paraProperties>
+              <hh:styles><hh:style id="1" engName="Outline 1" paraPrIDRef="0" charPrIDRef="0"/></hh:styles>
+            </hh:refList>
+        </hh:head>"##;
+        let sec0 = br#"<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+            xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"
+            xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core">
+            <hp:p paraPrIDRef="0" styleIDRef="1"><hp:run charPrIDRef="0"><hp:t>RootPathHeading</hp:t></hp:run></hp:p>
+            <hp:p paraPrIDRef="0"><hp:run charPrIDRef="0">
+              <hp:t>PackageRootBodyText</hp:t>
+              <hp:pic><hp:curSz width="2400" height="2400"/><hc:img binaryItemIDRef="img1"/></hp:pic>
+            </hp:run></hp:p>
+        </hs:sec>"#;
+        let sec1 = br#"<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+            xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+            <hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t>DotSlashSectionText</hp:t></hp:run></hp:p>
+        </hs:sec>"#;
+        let sec2 = br#"<hs:sec xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section"
+            xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph">
+            <hp:p paraPrIDRef="0"><hp:run charPrIDRef="0"><hp:t>LeadingSlashSectionText</hp:t></hp:run></hp:p>
+        </hs:sec>"#;
+
+        // 1. Package-root manifest paths inside `Contents/content.hpf` (including `./` and `/`).
+        let hpf_root = br#"<opf:package xmlns:opf="http://www.idpf.org/2007/opf/">
+            <opf:metadata><opf:title>Hancom Root Paths</opf:title></opf:metadata>
+            <opf:manifest>
+              <opf:item id="header" href="Contents/header.xml" media-type="application/xml"/>
+              <opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/>
+              <opf:item id="section1" href="./Contents/section1.xml" media-type="application/xml"/>
+              <opf:item id="section2" href="/Contents/section2.xml" media-type="application/xml"/>
+              <opf:item id="img1" href="BinData/pic.png" media-type="image/png"/>
+            </opf:manifest>
+            <opf:spine>
+              <opf:itemref idref="header"/>
+              <opf:itemref idref="section0"/>
+              <opf:itemref idref="section1"/>
+              <opf:itemref idref="section2"/>
+            </opf:spine>
+        </opf:package>"#;
+        let root_file = zip(&[
+            ("mimetype", b"application/hwp+zip"),
+            ("Contents/content.hpf", hpf_root),
+            ("Contents/header.xml", header),
+            ("Contents/section0.xml", sec0),
+            ("Contents/section1.xml", sec1),
+            ("Contents/section2.xml", sec2),
+            ("BinData/pic.png", TINY_PNG),
+        ]);
+        let root_doc = open(root_file, &test_options()).expect("opens package-root HWPX");
+        assert_eq!(root_doc.outline()[0].title, "RootPathHeading");
+        assert_eq!(count_images(&root_doc), 1, "package-root BinData image");
+        let p0 = page_strings(&root_doc, 0);
+        let p1 = page_strings(&root_doc, 1);
+        let p2 = page_strings(&root_doc, 2);
+        assert!(p0.contains("PackageRootBodyText"), "page 0: {p0}");
+        assert!(p1.contains("DotSlashSectionText"), "page 1: {p1}");
+        assert!(p2.contains("LeadingSlashSectionText"), "page 2: {p2}");
+
+        // 2. Manifest-directory-relative paths inside `Contents/content.hpf`.
+        let hpf_rel = br#"<opf:package xmlns:opf="http://www.idpf.org/2007/opf/">
+            <opf:metadata><opf:title>Relative Paths</opf:title></opf:metadata>
+            <opf:manifest>
+              <opf:item id="header" href="header.xml" media-type="application/xml"/>
+              <opf:item id="section0" href="section0.xml" media-type="application/xml"/>
+              <opf:item id="section1" href="./section1.xml" media-type="application/xml"/>
+              <opf:item id="img1" href="../BinData/pic.png" media-type="image/png"/>
+            </opf:manifest>
+            <opf:spine>
+              <opf:itemref idref="header"/>
+              <opf:itemref idref="section0"/>
+              <opf:itemref idref="section1"/>
+            </opf:spine>
+        </opf:package>"#;
+        let rel_file = zip(&[
+            ("mimetype", b"application/hwp+zip"),
+            ("Contents/content.hpf", hpf_rel),
+            ("Contents/header.xml", header),
+            ("Contents/section0.xml", sec0),
+            ("Contents/section1.xml", sec1),
+            ("BinData/pic.png", TINY_PNG),
+        ]);
+        let rel_doc = open(rel_file, &test_options()).expect("opens manifest-relative HWPX");
+        assert_eq!(rel_doc.outline()[0].title, "RootPathHeading");
+        assert_eq!(count_images(&rel_doc), 1, "manifest-relative BinData image");
+        assert!(page_strings(&rel_doc, 0).contains("PackageRootBodyText"));
+        assert!(page_strings(&rel_doc, 1).contains("DotSlashSectionText"));
     }
 }

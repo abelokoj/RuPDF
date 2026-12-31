@@ -18,7 +18,9 @@ use rupdf_font::type1::Type1Font;
 use rupdf_font::{CmapTable, Font, FontFormat, GlyphId, WritingMode};
 
 use super::options::{Conformance, PdfALevel, PdfUaLevel, Trapped};
-use super::xmp::{XmpPacket, parse_xmp_date, validate_xmp_for_pdfa_with_main};
+use super::xmp::{
+    XmpPacket, parse_xmp_date, validate_xmp_for_pdfa_with_main, validate_xmp_for_pdfua,
+};
 use crate::content::{
     Operation, OperationParser, PaintTarget, PathPainting, Properties, TextItem, TextMode,
 };
@@ -375,7 +377,11 @@ impl WriterConformanceState {
             if !self.has_structure {
                 report.push(
                     std_name,
-                    base_clause,
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.2.1"
+                    } else {
+                        base_clause
+                    },
                     "document must be a tagged PDF with a non-empty structure tree (/StructTreeRoot)",
                     None,
                 );
@@ -383,7 +389,11 @@ impl WriterConformanceState {
             if self.has_untagged_content {
                 report.push(
                     std_name,
-                    base_clause,
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.2.2"
+                    } else {
+                        base_clause
+                    },
                     "all real page content must be enclosed in structure tags or marked as /Artifact",
                     None,
                 );
@@ -391,7 +401,11 @@ impl WriterConformanceState {
             if title.is_none_or(|t| t.trim().is_empty()) {
                 report.push(
                     std_name,
-                    base_clause,
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.11.1"
+                    } else {
+                        base_clause
+                    },
                     "document must have a non-empty title in XMP (dc:title)",
                     None,
                 );
@@ -399,7 +413,11 @@ impl WriterConformanceState {
             if !display_doc_title {
                 report.push(
                     std_name,
-                    base_clause,
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.11.2"
+                    } else {
+                        base_clause
+                    },
                     "ViewerPreferences must set /DisplayDocTitle true",
                     None,
                 );
@@ -408,7 +426,7 @@ impl WriterConformanceState {
                 report.push(
                     std_name,
                     if pdf_ua == PdfUaLevel::Ua2 {
-                        "ISO 14289-2, 8.2.1"
+                        "ISO 14289-2, 8.4.4"
                     } else {
                         "ISO 14289-1, 7.2"
                     },
@@ -419,7 +437,11 @@ impl WriterConformanceState {
             for font_name in &self.unembedded_fonts {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.21.4.1",
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.4.5.5"
+                    } else {
+                        "ISO 14289-1, 7.21.4.1"
+                    },
                     format!("font '{font_name}' must be embedded for PDF/UA"),
                     None,
                 );
@@ -427,7 +449,11 @@ impl WriterConformanceState {
             if self.has_text && self.missing_unicode_glyphs > 0 {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.21.7",
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.4.5.8"
+                    } else {
+                        "ISO 14289-1, 7.21.7"
+                    },
                     format!(
                         "{} glyph(s) cannot be mapped to Unicode",
                         self.missing_unicode_glyphs
@@ -438,7 +464,11 @@ impl WriterConformanceState {
             if self.figures_missing_alt > 0 {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.3",
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.2.5.28"
+                    } else {
+                        "ISO 14289-1, 7.3"
+                    },
                     format!(
                         "{} Figure element(s) lack alternate text (/Alt) or /ActualText",
                         self.figures_missing_alt
@@ -449,7 +479,11 @@ impl WriterConformanceState {
             if self.links_missing_alt > 0 {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.18.5",
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.9.2"
+                    } else {
+                        "ISO 14289-1, 7.18.5"
+                    },
                     format!(
                         "{} Link annotation(s) lack a /Contents description",
                         self.links_missing_alt
@@ -460,7 +494,11 @@ impl WriterConformanceState {
             for &(from, to) in &self.heading_skips {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.4.2",
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.2.5.12"
+                    } else {
+                        "ISO 14289-1, 7.4.2"
+                    },
                     format!("heading level skipped from H{from} directly to H{to}"),
                     None,
                 );
@@ -468,7 +506,11 @@ impl WriterConformanceState {
             if self.tables_without_headers > 0 {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.5",
+                    if pdf_ua == PdfUaLevel::Ua2 {
+                        "ISO 14289-2, 8.2.5.26"
+                    } else {
+                        "ISO 14289-1, 7.5"
+                    },
                     format!(
                         "{} Table element(s) have no table header cells (TH)",
                         self.tables_without_headers
@@ -1167,6 +1209,32 @@ fn check_pdf_a_file(
                         "image /Interpolate true is forbidden in PDF/A",
                         Some(id),
                     );
+                }
+                if let Some(intent) = dict.get("Intent") {
+                    let resolved_intent = file.resolve(intent);
+                    if !resolved_intent.is_null() {
+                        let valid_intent = resolved_intent.as_name().is_some_and(|n| {
+                            matches!(
+                                n.as_bytes(),
+                                b"RelativeColorimetric"
+                                    | b"AbsoluteColorimetric"
+                                    | b"Perceptual"
+                                    | b"Saturation"
+                            )
+                        });
+                        if !valid_intent {
+                            report.push(
+                                std_name,
+                                match part {
+                                    1 => "ISO 19005-1, 6.2.9",
+                                    4 => "ISO 19005-4, 6.2.4",
+                                    _ => "ISO 19005-2, 6.2.4",
+                                },
+                                "image /Intent rendering intent must be one of the 4 standard PDF intents",
+                                Some(id),
+                            );
+                        }
+                    }
                 }
                 if let Some(smid) = file.get(dict, "SMaskInData").as_int()
                     && smid != 0
@@ -2970,6 +3038,36 @@ fn check_optional_content_pdfa(
                     cfg.as_reference(),
                 );
             }
+            if file
+                .get(cfg_dict, "BaseState")
+                .as_name()
+                .is_some_and(|n| *n == "Unchanged")
+            {
+                report.push(
+                    std_name,
+                    clause,
+                    "/OCProperties /Configs /BaseState must not be /Unchanged",
+                    cfg.as_reference(),
+                );
+            }
+            if let Object::Array(cfg_order) = file.get(cfg_dict, "Order")
+                && let Object::Array(ocgs) = file.get(oc, "OCGs")
+            {
+                let mut ordered_refs: HashSet<u32> = HashSet::new();
+                collect_order_refs(file, &cfg_order, &mut ordered_refs, 0);
+                for ocg in ocgs.iter() {
+                    if let Some(ocg_ref) = ocg.as_reference()
+                        && !ordered_refs.contains(&ocg_ref.number)
+                    {
+                        report.push(
+                            std_name,
+                            clause,
+                            "every OCG in /OCProperties /OCGs must appear in /Configs /Order",
+                            Some(ocg_ref),
+                        );
+                    }
+                }
+            }
             let name = file
                 .get(cfg_dict, "Name")
                 .as_string()
@@ -4174,17 +4272,329 @@ fn resolve_simple_font_glyph(
     }
 }
 
+fn is_subset_font_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(u8::is_ascii_uppercase)
+}
+
+fn is_predefined_pdf_cmap_name(name: &str) -> bool {
+    matches!(name, "Identity-H" | "Identity-V") || CMap::predefined(name, &BundledCMaps).is_ok()
+}
+
+fn cmap_stream_uses_usecmap(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    text.split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '[' | ']'))
+        .any(|tok| tok == "usecmap")
+}
+
+fn check_type0_cmap_rules(
+    file: &File,
+    id: Option<ObjRef>,
+    dict: &Dict,
+    std_name: &'static str,
+    csi_clause: &'static str,
+    cmap_clause: &'static str,
+    report: &mut ConformanceReport,
+) {
+    check_type0_cmap_cidsysteminfo(file, id, dict, std_name, csi_clause, report);
+    match file.get(dict, "Encoding") {
+        Object::Name(name) => {
+            let text = name.to_text();
+            if !is_predefined_pdf_cmap_name(text.as_ref()) {
+                report.push(
+                    std_name,
+                    cmap_clause,
+                    format!(
+                        "Type0 font references non-predefined CMap /{text} without embedding it"
+                    ),
+                    id,
+                );
+            }
+        }
+        Object::Stream(cmap_stream) => {
+            let bytes = file.stream_bytes(&cmap_stream).data;
+            let dict_wmode = file.get(&cmap_stream.dict, "WMode").as_int().unwrap_or(0);
+            if let Ok(parsed) = CMap::parse(&bytes, &BundledCMaps) {
+                let stream_wmode = if parsed.writing_mode() == WritingMode::Vertical {
+                    1
+                } else {
+                    0
+                };
+                if dict_wmode != stream_wmode {
+                    report.push(
+                        std_name,
+                        cmap_clause,
+                        format!(
+                            "embedded CMap dictionary /WMode ({dict_wmode}) disagrees with stream WMode ({stream_wmode})"
+                        ),
+                        id,
+                    );
+                }
+                let dict_csi_obj = file.get(&cmap_stream.dict, "CIDSystemInfo");
+                if let (Some(dict_csi), Some(stream_csi)) =
+                    (dict_csi_obj.as_dict(), parsed.system_info())
+                {
+                    let dict_reg = file
+                        .get(dict_csi, "Registry")
+                        .as_string()
+                        .map(PdfString::to_text);
+                    let dict_ord = file
+                        .get(dict_csi, "Ordering")
+                        .as_string()
+                        .map(PdfString::to_text);
+                    let dict_sup = file.get(dict_csi, "Supplement").as_int();
+                    if dict_reg
+                        .as_deref()
+                        .is_some_and(|r| r != stream_csi.registry)
+                        || dict_ord
+                            .as_deref()
+                            .is_some_and(|o| o != stream_csi.ordering)
+                        || dict_sup.is_some_and(|s| s != i64::from(stream_csi.supplement))
+                    {
+                        report.push(
+                            std_name,
+                            cmap_clause,
+                            "embedded CMap dictionary /CIDSystemInfo disagrees with CMap stream CIDSystemInfo",
+                            id,
+                        );
+                    }
+                }
+            }
+            match file.get(&cmap_stream.dict, "UseCMap") {
+                Object::Name(use_name) => {
+                    let text = use_name.to_text();
+                    if !is_predefined_pdf_cmap_name(text.as_ref()) {
+                        report.push(
+                            std_name,
+                            cmap_clause,
+                            format!(
+                                "embedded CMap /UseCMap references non-predefined CMap /{text} without embedding it"
+                            ),
+                            id,
+                        );
+                    }
+                }
+                Object::Stream(_) => {}
+                Object::Null => {
+                    if cmap_stream_uses_usecmap(&bytes) {
+                        report.push(
+                            std_name,
+                            cmap_clause,
+                            "embedded CMap invokes usecmap without a /UseCMap dictionary entry",
+                            id,
+                        );
+                    }
+                }
+                _ => {
+                    report.push(
+                        std_name,
+                        cmap_clause,
+                        "embedded CMap /UseCMap entry must be a predefined CMap name or stream",
+                        id,
+                    );
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_charset_completeness(
+    file: &File,
+    font_id: Option<ObjRef>,
+    fd: &Dict,
+    clause: &'static str,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let cs_obj = file.get(fd, "CharSet");
+    let Some(cs_str) = cs_obj.as_string() else {
+        report.push(
+            std_name,
+            clause,
+            "/CharSet in FontDescriptor must be a string",
+            font_id,
+        );
+        return;
+    };
+    let raw_text = cs_str.to_text();
+    let listed: HashSet<String> = raw_text
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let Some(prog) = load_embedded_program(file, fd) else {
+        return;
+    };
+    let mut font_names: HashSet<String> = HashSet::new();
+    match prog.font.format() {
+        FontFormat::Type1 => {
+            let Some(t1) = &prog.type1 else {
+                return;
+            };
+            for gid in 0..t1.glyph_count().min(8_192) {
+                if let Some(name) = t1.glyph_name(gid)
+                    && name != ".notdef"
+                {
+                    if !listed.contains(name) {
+                        report.push(
+                            std_name,
+                            clause,
+                            format!("font /CharSet is incomplete (missing glyph '/{name}')"),
+                            font_id,
+                        );
+                        return;
+                    }
+                    font_names.insert(name.to_owned());
+                }
+            }
+        }
+        FontFormat::Cff | FontFormat::OpenTypeCff => {
+            for gid in 0..prog.font.glyph_count().min(8_192) {
+                if let Some(name) = prog.font.glyph_name(GlyphId(gid))
+                    && name != ".notdef"
+                {
+                    if !listed.contains(&name) {
+                        report.push(
+                            std_name,
+                            clause,
+                            format!("font /CharSet is incomplete (missing glyph '/{name}')"),
+                            font_id,
+                        );
+                        return;
+                    }
+                    font_names.insert(name);
+                }
+            }
+        }
+        _ => return,
+    }
+    if !font_names.is_empty() {
+        for name in &listed {
+            if name != ".notdef" && !name.contains('#') && !font_names.contains(name) {
+                report.push(
+                    std_name,
+                    clause,
+                    format!("font /CharSet lists glyph '/{name}' not present in embedded font"),
+                    font_id,
+                );
+                return;
+            }
+        }
+    }
+}
+
+fn check_truetype_encoding_rules(
+    file: &File,
+    id: Option<ObjRef>,
+    dict: &Dict,
+    fd: &Dict,
+    clause: &'static str,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let flags = file.get(fd, "Flags").as_int().unwrap_or(0);
+    let is_symbolic = (flags & 4 != 0) && (flags & 32 == 0);
+    let is_nonsymbolic = (flags & 32 != 0) && (flags & 4 == 0);
+    let enc = file.get(dict, "Encoding");
+
+    if is_symbolic {
+        if !enc.is_null() {
+            report.push(
+                std_name,
+                clause,
+                "symbolic TrueType font must not specify an /Encoding entry",
+                id,
+            );
+        }
+        return;
+    }
+
+    if is_nonsymbolic {
+        match enc {
+            Object::Null => {
+                report.push(
+                    std_name,
+                    clause,
+                    "non-symbolic TrueType font must specify /WinAnsiEncoding or /MacRomanEncoding",
+                    id,
+                );
+            }
+            Object::Name(n) => {
+                if !matches!(n.as_bytes(), b"WinAnsiEncoding" | b"MacRomanEncoding") {
+                    report.push(
+                        std_name,
+                        clause,
+                        format!(
+                            "non-symbolic TrueType font /Encoding /{} must be /WinAnsiEncoding or /MacRomanEncoding",
+                            n.to_text()
+                        ),
+                        id,
+                    );
+                }
+            }
+            Object::Dict(enc_dict) => {
+                let base_obj = file.get(&enc_dict, "BaseEncoding");
+                if !base_obj.is_null() {
+                    let base_ok = base_obj.as_name().is_some_and(|n| {
+                        matches!(n.as_bytes(), b"WinAnsiEncoding" | b"MacRomanEncoding")
+                    });
+                    if !base_ok {
+                        report.push(
+                            std_name,
+                            clause,
+                            "non-symbolic TrueType /Encoding /BaseEncoding must be /WinAnsiEncoding or /MacRomanEncoding",
+                            id,
+                        );
+                    }
+                }
+                if let Object::Array(diffs) = file.get(&enc_dict, "Differences") {
+                    for item in diffs.iter() {
+                        let resolved_item = file.resolve(item);
+                        if let Some(name) = resolved_item.as_name() {
+                            let text = name.to_text();
+                            if text.as_ref() != ".notdef"
+                                && glyph_name_to_unicode(text.as_ref()).is_none()
+                            {
+                                report.push(
+                                    std_name,
+                                    clause,
+                                    format!(
+                                        "non-symbolic TrueType /Differences glyph name '/{text}' is not in the Adobe Glyph List"
+                                    ),
+                                    id,
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                report.push(
+                    std_name,
+                    clause,
+                    "non-symbolic TrueType font has an invalid /Encoding entry",
+                    id,
+                );
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "simple font width and .notdef check needs file, id, font dict, descriptor, used strings, profile, and report"
+    reason = "simple font width and .notdef check needs file, id, font dict, descriptor, used strings, clauses, standard name, and report"
 )]
-fn check_simple_font_widths_and_notdef(
+fn check_simple_font_widths_and_notdef_with_clauses(
     file: &File,
     id: Option<ObjRef>,
     dict: &Dict,
     fd: &Dict,
     used_texts: &[Vec<u8>],
-    pdf_a: PdfALevel,
+    width_clause: &'static str,
+    notdef_clause: Option<&'static str>,
     std_name: &'static str,
     report: &mut ConformanceReport,
 ) {
@@ -4193,17 +4603,6 @@ fn check_simple_font_widths_and_notdef(
     }
     let Some(prog) = load_embedded_program(file, fd) else {
         return;
-    };
-    let part = pdf_a.part();
-    let width_clause = match part {
-        1 => "ISO 19005-1, 6.3.6",
-        4 => "ISO 19005-4, 6.2.10.5",
-        _ => "ISO 19005-2, 6.2.11.5",
-    };
-    let notdef_clause = if part == 4 {
-        "ISO 19005-4, 6.2.10.8"
-    } else {
-        "ISO 19005-2, 6.2.11.8"
     };
 
     let (encoding, has_encoding) = parse_pdf_simple_encoding(file, dict);
@@ -4242,10 +4641,12 @@ fn check_simple_font_widths_and_notdef(
             continue;
         };
         if gid == GlyphId::NOTDEF {
-            if part >= 2 && !reported_notdef {
+            if let Some(clause) = notdef_clause
+                && !reported_notdef
+            {
                 report.push(
                     std_name,
-                    notdef_clause,
+                    clause,
                     format!("rendered text references .notdef glyph (character code 0x{code:02X})"),
                     id,
                 );
@@ -4277,6 +4678,46 @@ fn check_simple_font_widths_and_notdef(
             }
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PDF/A simple font wrapper threads file, id, font dict, descriptor, used strings, level, standard name, and report"
+)]
+fn check_simple_font_widths_and_notdef(
+    file: &File,
+    id: Option<ObjRef>,
+    dict: &Dict,
+    fd: &Dict,
+    used_texts: &[Vec<u8>],
+    pdf_a: PdfALevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let part = pdf_a.part();
+    let width_clause = match part {
+        1 => "ISO 19005-1, 6.3.6",
+        4 => "ISO 19005-4, 6.2.10.5",
+        _ => "ISO 19005-2, 6.2.11.5",
+    };
+    let notdef_clause = if part == 4 {
+        Some("ISO 19005-4, 6.2.10.8")
+    } else if part >= 2 {
+        Some("ISO 19005-2, 6.2.11.8")
+    } else {
+        None
+    };
+    check_simple_font_widths_and_notdef_with_clauses(
+        file,
+        id,
+        dict,
+        fd,
+        used_texts,
+        width_clause,
+        notdef_clause,
+        std_name,
+        report,
+    );
 }
 
 fn load_type0_cmap(file: &File, dict: &Dict) -> Option<CMap> {
@@ -4364,12 +4805,18 @@ fn parse_cid_widths(file: &File, cid_dict: &Dict) -> HashMap<u32, f64> {
     map
 }
 
-fn check_type0_widths_notdef_and_cidset(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Type0 width, .notdef, and CIDSet check needs file, id, font dict, used strings, clauses, standard name, and report"
+)]
+fn check_type0_widths_notdef_and_cidset_with_clauses(
     file: &File,
     id: Option<ObjRef>,
     dict: &Dict,
     used_texts: &[Vec<u8>],
-    pdf_a: PdfALevel,
+    width_clause: &'static str,
+    notdef_clause: Option<&'static str>,
+    cidset_clause: &'static str,
     std_name: &'static str,
     report: &mut ConformanceReport,
 ) {
@@ -4416,18 +4863,12 @@ fn check_type0_widths_notdef_and_cidset(
         return;
     }
 
-    let part = pdf_a.part();
     // Verify that all used CIDs are present in /CIDSet when /CIDSet is supplied.
     if fd.contains_key("CIDSet")
         && let Object::Stream(cidset_stream) = file.get(fd, "CIDSet")
     {
         let cidset_bytes = file.stream_bytes(&cidset_stream).data;
         if !cidset_bytes.is_empty() {
-            let cidset_clause = match part {
-                1 => "ISO 19005-1, 6.3.5",
-                4 => "ISO 19005-4, 6.2.10.4",
-                _ => "ISO 19005-2, 6.2.11.4.2",
-            };
             for &cid in &used_cids {
                 let c = cid as usize;
                 let has_bit = cidset_bytes
@@ -4459,23 +4900,13 @@ fn check_type0_widths_notdef_and_cidset(
         .as_name()
         .is_some_and(|n| *n == "Identity");
     if is_cid_type2 && cid_to_gid_bytes.is_none() && !has_identity_map {
-        // Missing CIDToGIDMap is already flagged under 6.2.11.3.2.
+        // Missing CIDToGIDMap is already flagged under the CIDToGIDMap rule.
         return;
     }
 
     let dw = file.get(cid_dict, "DW").as_f64().unwrap_or(1000.0);
     let w_map = parse_cid_widths(file, cid_dict);
     let is_horizontal = cmap.writing_mode() == WritingMode::Horizontal;
-    let width_clause = match part {
-        1 => "ISO 19005-1, 6.3.6",
-        4 => "ISO 19005-4, 6.2.10.5",
-        _ => "ISO 19005-2, 6.2.11.5",
-    };
-    let notdef_clause = if part == 4 {
-        "ISO 19005-4, 6.2.10.8"
-    } else {
-        "ISO 19005-2, 6.2.11.8"
-    };
 
     let glyph_count = prog.font.glyph_count();
     let mut reported_width = false;
@@ -4507,10 +4938,12 @@ fn check_type0_widths_notdef_and_cidset(
             continue;
         };
         if gid == GlyphId::NOTDEF {
-            if part >= 2 && !reported_notdef {
+            if let Some(clause) = notdef_clause
+                && !reported_notdef
+            {
                 report.push(
                     std_name,
-                    notdef_clause,
+                    clause,
                     format!("rendered composite text references .notdef glyph (CID {cid})"),
                     desc_ref,
                 );
@@ -4535,6 +4968,46 @@ fn check_type0_widths_notdef_and_cidset(
             }
         }
     }
+}
+
+fn check_type0_widths_notdef_and_cidset(
+    file: &File,
+    id: Option<ObjRef>,
+    dict: &Dict,
+    used_texts: &[Vec<u8>],
+    pdf_a: PdfALevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let part = pdf_a.part();
+    let width_clause = match part {
+        1 => "ISO 19005-1, 6.3.6",
+        4 => "ISO 19005-4, 6.2.10.5",
+        _ => "ISO 19005-2, 6.2.11.5",
+    };
+    let notdef_clause = if part == 4 {
+        Some("ISO 19005-4, 6.2.10.8")
+    } else if part >= 2 {
+        Some("ISO 19005-2, 6.2.11.8")
+    } else {
+        None
+    };
+    let cidset_clause = match part {
+        1 => "ISO 19005-1, 6.3.5",
+        4 => "ISO 19005-4, 6.2.10.4",
+        _ => "ISO 19005-2, 6.2.11.4.2",
+    };
+    check_type0_widths_notdef_and_cidset_with_clauses(
+        file,
+        id,
+        dict,
+        used_texts,
+        width_clause,
+        notdef_clause,
+        cidset_clause,
+        std_name,
+        report,
+    );
 }
 
 fn check_font_dict(
@@ -4640,20 +5113,62 @@ fn check_font_dict(
             );
         }
     }
+    if part <= 3
+        && matches!(subtype.as_bytes(), b"Type1" | b"MMType1")
+        && let Some(fd) = descriptor.as_dict()
+    {
+        if fd.contains_key("CharSet") {
+            let cs_clause = if part == 1 {
+                "ISO 19005-1, 6.3.5"
+            } else {
+                "ISO 19005-2, 6.2.11.4.2"
+            };
+            check_charset_completeness(file, id, fd, cs_clause, std_name, report);
+        } else if part == 1 && embedded {
+            let base_font = file
+                .get(dict, "BaseFont")
+                .as_name()
+                .map(|n| n.to_text().into_owned())
+                .unwrap_or_default();
+            if is_subset_font_name(&base_font) {
+                report.push(
+                    std_name,
+                    "ISO 19005-1, 6.3.5",
+                    format!("subset Type1/CFF font '{base_font}' in PDF/A-1 must specify /CharSet"),
+                    id,
+                );
+            }
+        }
+    }
     if matches!(subtype.as_bytes(), b"CIDFontType0" | b"CIDFontType2")
         && let Some(fd) = descriptor.as_dict()
-        && fd.contains_key("CIDSet")
     {
-        check_cid_set_completeness(
-            file,
-            id,
-            dict,
-            subtype.as_bytes(),
-            fd,
-            pdf_a,
-            std_name,
-            report,
-        );
+        if fd.contains_key("CIDSet") {
+            check_cid_set_completeness(
+                file,
+                id,
+                dict,
+                subtype.as_bytes(),
+                fd,
+                pdf_a,
+                std_name,
+                report,
+            );
+        } else if part == 1 && embedded {
+            let base_font = file
+                .get(dict, "BaseFont")
+                .as_name()
+                .map(|n| n.to_text().into_owned())
+                .unwrap_or_default();
+            if is_subset_font_name(&base_font) {
+                report.push(
+                    std_name,
+                    "ISO 19005-1, 6.3.5",
+                    format!("subset CIDFont '{base_font}' in PDF/A-1 must specify /CIDSet"),
+                    id,
+                );
+            }
+        }
     }
     if pdf_a.requires_unicode() && matches!(subtype.as_bytes(), b"Type1" | b"TrueType" | b"MMType1")
     {
@@ -4746,23 +5261,18 @@ fn check_device_colors_dedup(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "CIDSet completeness check needs file, font id/dict/subtype, descriptor, target level, and report"
+    reason = "CIDSet completeness check needs file, font id/dict/subtype, descriptor, clause, standard name, and report"
 )]
-fn check_cid_set_completeness(
+fn check_cid_set_completeness_with_clause(
     file: &File,
     font_id: Option<ObjRef>,
     font_dict: &Dict,
     subtype: &[u8],
     fd: &Dict,
-    pdf_a: PdfALevel,
+    clause: &'static str,
     std_name: &'static str,
     report: &mut ConformanceReport,
 ) {
-    let clause = match pdf_a.part() {
-        1 => "ISO 19005-1, 6.3.5",
-        4 => "ISO 19005-4, 6.2.10.4",
-        _ => "ISO 19005-2, 6.2.11.4.2",
-    };
     let Object::Stream(cidset_stream) = file.get(fd, "CIDSet") else {
         report.push(
             std_name,
@@ -4850,8 +5360,46 @@ fn check_cid_set_completeness(
                 }
             }
         }
+        _ if subtype == b"CIDFontType0" => {
+            // CID-keyed CFF font: every present CID in the embedded font must be set in /CIDSet.
+            for cid in 1..=u16::MAX {
+                if font.glyph_for_cid(cid).is_some() && !has_cid_bit(usize::from(cid)) {
+                    report.push(
+                        std_name,
+                        clause,
+                        format!("CIDFont /CIDSet is incomplete (missing CID {cid})"),
+                        font_id,
+                    );
+                    return;
+                }
+            }
+        }
         _ => {}
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CIDSet completeness check needs file, font id/dict/subtype, descriptor, target level, and report"
+)]
+fn check_cid_set_completeness(
+    file: &File,
+    font_id: Option<ObjRef>,
+    font_dict: &Dict,
+    subtype: &[u8],
+    fd: &Dict,
+    pdf_a: PdfALevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let clause = match pdf_a.part() {
+        1 => "ISO 19005-1, 6.3.5",
+        4 => "ISO 19005-4, 6.2.10.4",
+        _ => "ISO 19005-2, 6.2.11.4.2",
+    };
+    check_cid_set_completeness_with_clause(
+        file, font_id, font_dict, subtype, fd, clause, std_name, report,
+    );
 }
 
 fn check_info_xmp_sync(
@@ -5012,6 +5560,10 @@ fn check_info_xmp_sync(
     }
 }
 
+const NS_PDF17_SSN: &str = "http://iso.org/pdf/ssn";
+const NS_PDF20_SSN: &str = "http://iso.org/pdf2/ssn";
+const NS_MATHML: &str = "http://www.w3.org/1998/Math/MathML";
+
 fn check_pdf_ua_file(
     file: &File,
     root: &Dict,
@@ -5023,7 +5575,17 @@ fn check_pdf_ua_file(
 ) {
     let std_name = pdf_ua.label();
     let clause_main = if pdf_ua == PdfUaLevel::Ua2 {
-        "ISO 14289-2, 8.2"
+        "ISO 14289-2, 8.2.1"
+    } else {
+        "ISO 14289-1, 7.1"
+    };
+    let clause_id = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 5"
+    } else {
+        "ISO 14289-1, 5"
+    };
+    let clause_title = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.11.1"
     } else {
         "ISO 14289-1, 7.1"
     };
@@ -5054,41 +5616,38 @@ fn check_pdf_ua_file(
         );
     }
 
-    // XMP metadata stream dictionary, pdfuaid claim, and dc:title.
-    if let Some(stream) = xmp_stream
-        && (!stream.dict.is_type("Metadata")
-            || file
-                .get(&stream.dict, "Subtype")
-                .as_name()
-                .is_none_or(|n| *n != "XML"))
-    {
-        report.push(
-            std_name,
-            clause_main,
-            "catalog /Metadata stream must specify /Type /Metadata and /Subtype /XML",
-            None,
-        );
-    }
-    match xmp {
+    // XMP metadata stream dictionary, Clause 5 pdfuaid prefix/part/rev check, and dc:title.
+    match xmp_stream {
         None => report.push(
             std_name,
-            clause_main,
+            clause_id,
             "catalog must contain a valid XMP /Metadata stream with pdfuaid identification",
             None,
         ),
-        Some(packet) => {
-            if packet.pdfua_part != Some(pdf_ua.part()) {
+        Some(stream) => {
+            if !stream.dict.is_type("Metadata")
+                || file
+                    .get(&stream.dict, "Subtype")
+                    .as_name()
+                    .is_none_or(|n| *n != "XML")
+            {
                 report.push(
                     std_name,
-                    clause_main,
-                    format!("XMP pdfuaid:part must be {} for {std_name}", pdf_ua.part()),
+                    clause_title,
+                    "catalog /Metadata stream must specify /Type /Metadata and /Subtype /XML",
                     None,
                 );
             }
-            if packet.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            let raw_xmp = file.stream_bytes(stream).data;
+            for issue in validate_xmp_for_pdfua(&raw_xmp, pdf_ua) {
+                report.push(std_name, issue.clause, issue.message, None);
+            }
+            if let Some(packet) = xmp
+                && packet.title.as_deref().is_none_or(|t| t.trim().is_empty())
+            {
                 report.push(
                     std_name,
-                    clause_main,
+                    clause_title,
                     "XMP metadata must specify a non-empty dc:title",
                     None,
                 );
@@ -5117,23 +5676,35 @@ fn check_pdf_ua_file(
         );
     }
 
-    // /ViewerPreferences << /DisplayDocTitle true >> is mandatory in PDF/UA-1 (ISO 14289-1, 7.1)
-    // and optional in PDF/UA-2 (ISO 14289-2).
-    if pdf_ua == PdfUaLevel::Ua1 {
-        let display_title = file
-            .get(root, "ViewerPreferences")
-            .as_dict()
-            .and_then(|d| file.get(d, "DisplayDocTitle").as_bool())
-            == Some(true);
-        if !display_title {
-            report.push(
-                std_name,
-                clause_main,
-                "catalog /ViewerPreferences must set /DisplayDocTitle true",
-                None,
-            );
-        }
+    // /ViewerPreferences << /DisplayDocTitle true >> is mandatory in both PDF/UA-1
+    // (ISO 14289-1, 7.1) and PDF/UA-2 (ISO 14289-2, 8.11.2).
+    let display_title = file
+        .get(root, "ViewerPreferences")
+        .as_dict()
+        .and_then(|d| file.get(d, "DisplayDocTitle").as_bool())
+        == Some(true);
+    if !display_title {
+        report.push(
+            std_name,
+            if pdf_ua == PdfUaLevel::Ua2 {
+                "ISO 14289-2, 8.11.2"
+            } else {
+                "ISO 14289-1, 7.1"
+            },
+            "catalog /ViewerPreferences must set /DisplayDocTitle true",
+            None,
+        );
     }
+
+    // Dynamic XFA (ISO 14289-1, 7.15) / any XFA (ISO 14289-2, 8.10.1), checked before fonts so
+    // XFA violations are reported under their exact clause rather than fallback font errors.
+    check_xfa_pdfua(file, root, pdf_ua, std_name, report);
+
+    // Optional content configurations (ISO 14289-1, 7.10; ISO 14289-2, 8.7).
+    check_optional_content_pdfua(file, root, pdf_ua, std_name, report);
+
+    // Embedded file specifications (ISO 14289-1, 7.11; ISO 14289-2, 8.14.1).
+    check_embedded_files_pdfua(file, root, pdf_ua, std_name, report);
 
     // /Lang required on Catalog (PDF/UA-2 ISO 14289-2 8.4.4, or PDF/UA-1 ISO 14289-1 7.2 when
     // outlines exist or no structure element specifies /Lang) and must be a valid BCP 47 tag.
@@ -5160,7 +5731,8 @@ fn check_pdf_ua_file(
     }
 
     // /StructTreeRoot inspection (also records structure-level /Lang inheritance, per-MCID /Lang,
-    // enclosing annotation tag roles, <Link>/<Form>/<Annot> /Alt targets, and OBJR annotations).
+    // enclosing annotation tag roles, <Link>/<Form>/<Annot> /Alt targets, OBJR annotations,
+    // artifact MCIDs, and deferred Figure/Formula alt checks).
     let struct_root = file.get(root, "StructTreeRoot");
     let has_struct_tree = struct_root.as_dict().is_some();
     let struct_info = match struct_root.as_dict() {
@@ -5189,6 +5761,7 @@ fn check_pdf_ua_file(
                 None,
             );
         }
+        check_destinations_pdfua2(file, root, std_name, report);
     } else if !has_catalog_lang && (!struct_info.has_lang || has_outline_items) {
         report.push(
             std_name,
@@ -5198,14 +5771,15 @@ fn check_pdf_ua_file(
         );
     }
 
-    // Check every page for untagged real content outside `/Artifact` or `/MCID` (ISO 14289-1, 7.1),
-    // nested `/Artifact`/`/MCID`, orphan MCIDs, invalid marked-content `/Lang`, and text painted
-    // without a determinable natural language (`ISO 14289-1, 7.2`).
+    // Check every page for untagged real content outside `/Artifact` or `/MCID`, nested
+    // `/Artifact`/`/MCID`, orphan MCIDs, invalid marked-content `/Lang`, text painted without a
+    // determinable natural language, marked-content `/Alt`/`/ActualText`, and Form XObject reuse.
     let mut reported_untagged_content = false;
     let mut reported_bad_mc_lang = false;
     let mut reported_nested_mc = false;
     let mut reported_orphan_mcid = false;
     let mut reported_text_missing_lang = false;
+    let mut page_scan = UaPageScanState::default();
     for page_idx in 0..file.page_count() {
         let Ok(page) = file.page(page_idx) else {
             continue;
@@ -5220,7 +5794,9 @@ fn check_pdf_ua_file(
             page_res.as_ref(),
             has_struct_tree,
             has_catalog_lang,
+            pdf_ua,
             &struct_info,
+            &mut page_scan,
         );
         if !reported_untagged_content && issues.untagged_real_content {
             report.push(
@@ -5293,27 +5869,131 @@ fn check_pdf_ua_file(
         }
     }
 
-    // Scope font embedding & Unicode checks to fonts actually referenced in rendered content
-    // (pages, Form XObjects, Tiling Patterns, Type 3 resources, and annotation /AP streams),
-    // covering both indirect and direct inline font dictionaries while excluding unused
-    // /AcroForm /DR default resource fonts (ISO 14289-1, 7.21.4.1).
-    let rendered_fonts = collect_rendered_fonts(file);
-    for (owner, inline_dict) in &rendered_fonts.inline_dicts {
-        check_font_dict_pdfua(file, *owner, inline_dict, std_name, report);
+    // Resolve deferred Figure / Formula description checks using marked-content `/Alt`/`/ActualText`.
+    for pending in &struct_info.pending_alt_checks {
+        let covered_by_mc = !pending.mcids.is_empty()
+            && pending.mcids.iter().all(|&(pg, mcid)| {
+                page_scan.mcids_with_alt.contains(&(pg, mcid))
+                    || page_scan.mcids_with_alt.contains(&(None, mcid))
+            });
+        if covered_by_mc {
+            continue;
+        }
+        if pending.is_formula {
+            report.push(
+                std_name,
+                if pdf_ua == PdfUaLevel::Ua2 {
+                    "ISO 14289-2, 8.2.5.29"
+                } else {
+                    "ISO 14289-1, 7.7"
+                },
+                if pdf_ua == PdfUaLevel::Ua2 {
+                    "Formula structure element must provide /Alt, /ActualText, MathML structure, or associated /AF"
+                } else {
+                    "Formula structure element must provide /Alt or /ActualText"
+                },
+                pending.id,
+            );
+        } else {
+            report.push(
+                std_name,
+                if pdf_ua == PdfUaLevel::Ua2 {
+                    "ISO 14289-2, 8.2.5.28"
+                } else {
+                    "ISO 14289-1, 7.3"
+                },
+                "Figure structure element must provide /Alt or /ActualText",
+                pending.id,
+            );
+        }
     }
+
+    // ISO 14289-1, 7.20 / ISO 14289-2, 8.2.2: Form XObjects with tagged content must be invoked
+    // at most once across the document.
+    let xobj_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.2.2"
+    } else {
+        "ISO 14289-1, 7.20"
+    };
+    for (&form_num, &count) in &page_scan.form_invocations {
+        if count > 1 && page_scan.tagged_forms.contains(&form_num) {
+            report.push(
+                std_name,
+                xobj_clause,
+                format!(
+                    "Form XObject containing tagged content (/MCID or /StructParents) is invoked {count} times (must be invoked at most once)"
+                ),
+                Some(ObjRef::new(form_num, 0)),
+            );
+            break;
+        }
+    }
+
+    // Scope font embedding, widths, encoding, CMap, CIDSet/CharSet, .notdef, and Unicode checks to
+    // fonts actually referenced in rendered content (excluding unused /AcroForm /DR fonts).
+    let rendered_fonts = collect_rendered_fonts(file);
+    for (idx, (owner, inline_dict)) in rendered_fonts.inline_dicts.iter().enumerate() {
+        check_font_dict_pdfua(
+            file,
+            *owner,
+            inline_dict,
+            rendered_fonts.used_text.get(&FontKey::Inline(idx)),
+            pdf_ua,
+            std_name,
+            report,
+        );
+    }
+    let mut checked_media_clips: HashSet<u32> = HashSet::new();
     for id in file.object_ids().into_iter().take(MAX_WALK) {
         let obj = file.object(id);
+        if let Object::Stream(stream) = &obj
+            && file
+                .get(&stream.dict, "Subtype")
+                .as_name()
+                .is_some_and(|n| *n == "Form")
+            && !file.get(&stream.dict, "Ref").is_null()
+        {
+            report.push(
+                std_name,
+                xobj_clause,
+                "reference Form XObject (/Ref) is forbidden in PDF/UA",
+                Some(id),
+            );
+        }
         let Some(dict) = obj.as_dict() else {
             continue;
         };
         if (dict.is_type("Font") || dict.contains_key("Subtype"))
             && rendered_fonts.indirect_ids.contains(&id.number)
         {
-            check_font_dict_pdfua(file, Some(id), dict, std_name, report);
+            check_font_dict_pdfua(
+                file,
+                Some(id),
+                dict,
+                rendered_fonts.used_text.get(&FontKey::Indirect(id.number)),
+                pdf_ua,
+                std_name,
+                report,
+            );
         }
-        // Check pages with annotations have /Tabs /S (PDF/UA-1), visible annotations are tagged
-        // via OBJR inside their required structure element, and visible annotations carry required
-        // descriptions and determinable natural language.
+        // Media clip data checks (ISO 14289-1, 7.18.6.2; ISO 14289-2, 8.9.2.4.7).
+        if file.get(dict, "S").as_name().is_some_and(|n| *n == "MCD")
+            && checked_media_clips.insert(id.number)
+        {
+            check_media_clip_pdfua(file, Some(id), dict, pdf_ua, std_name, report);
+        } else if file.get(dict, "S").as_name().is_some_and(|n| *n == "MR")
+            && let Some(c_obj) = dict.get("C")
+            && c_obj.as_reference().is_none()
+        {
+            let c_resolved = file.resolve(c_obj);
+            if let Some(c_dict) = c_resolved.as_dict()
+                && file.get(c_dict, "S").as_name().is_some_and(|n| *n == "MCD")
+            {
+                check_media_clip_pdfua(file, Some(id), c_dict, pdf_ua, std_name, report);
+            }
+        }
+        // Check pages with annotations have /Tabs /S (PDF/UA-1), TrapNet prohibition, PrinterMark
+        // & artifact annotation rules, OBJR nesting under Link/Form/Annot, descriptions, and /Lang.
         if dict.is_type("Page")
             && let Object::Array(annots) = file.get(dict, "Annots")
             && !annots.is_empty()
@@ -5341,42 +6021,118 @@ fn check_pdf_ua_file(
                     .map(|n| n.to_text().into_owned())
                     .unwrap_or_default();
                 let flags = file.get(ad, "F").as_int().unwrap_or(0);
-                let is_hidden = flags & (1 | 2 | 32) != 0 || is_zero_area_rect(file, ad);
-                let exempt_from_tagging = is_hidden
-                    || matches!(
-                        subtype.as_str(),
-                        "Popup" | "PrinterMark" | "TrapNet" | "Watermark"
-                    );
                 let annot_ctx = annot_ref.and_then(|r| struct_info.annot_context.get(&r.number));
-                if !exempt_from_tagging && let Some(r) = annot_ref {
-                    if !struct_info.referenced_annots.contains(&r.number) {
+
+                if subtype == "TrapNet" {
+                    report.push(
+                        std_name,
+                        if pdf_ua == PdfUaLevel::Ua2 {
+                            "ISO 14289-2, 8.9.2.1"
+                        } else {
+                            "ISO 14289-1, 7.18.2"
+                        },
+                        "TrapNet annotations are forbidden in PDF/UA",
+                        annot_ref,
+                    );
+                    continue;
+                }
+                if subtype == "PrinterMark" {
+                    if annot_ctx.is_some_and(|c| c.in_non_artifact) {
                         report.push(
                             std_name,
                             if pdf_ua == PdfUaLevel::Ua2 {
-                                "ISO 14289-2, 8.9"
+                                "ISO 14289-2, 8.9.2.2"
                             } else {
-                                "ISO 14289-1, 7.18.1"
+                                "ISO 14289-1, 7.18.8"
                             },
-                            format!("visible /{subtype} annotation must be tagged via an /OBJR in /StructTreeRoot"),
+                            "PrinterMark annotation must not be tagged as real content in /StructTreeRoot",
                             annot_ref,
                         );
-                    } else if pdf_ua == PdfUaLevel::Ua1
-                        && let Some(ctx) = annot_ctx
-                    {
-                        match subtype.as_str() {
-                            "Link" if !ctx.in_link => report.push(
+                    }
+                    continue;
+                }
+                if pdf_ua == PdfUaLevel::Ua2 {
+                    let is_hidden_artifact = (flags & 2 != 0)
+                        || ((flags & 32 != 0) && (flags & 256 == 0))
+                        || subtype == "Watermark";
+                    if is_hidden_artifact && annot_ctx.is_some_and(|c| c.in_non_artifact) {
+                        report.push(
+                            std_name,
+                            "ISO 14289-2, 8.9.2.2",
+                            format!(
+                                "hidden, NoView, or Watermark /{subtype} annotation must be treated as an artifact, not tagged as real content"
+                            ),
+                            annot_ref,
+                        );
+                    }
+                    if subtype == "FileAttachment" {
+                        let has_af_rel = file
+                            .get(ad, "FS")
+                            .as_dict()
+                            .is_some_and(|fs| !file.get(fs, "AFRelationship").is_null());
+                        if !has_af_rel {
+                            report.push(
                                 std_name,
-                                "ISO 14289-1, 7.18.1",
+                                "ISO 14289-2, 8.9.2.4.10",
+                                "FileAttachment annotation /FS must specify /AFRelationship in PDF/UA-2",
+                                annot_ref,
+                            );
+                        }
+                    }
+                }
+
+                let is_hidden = flags & (1 | 2 | 32) != 0 || is_zero_area_rect(file, ad);
+                let exempt_from_tagging =
+                    is_hidden || matches!(subtype.as_str(), "Popup" | "Watermark");
+                if !exempt_from_tagging && let Some(r) = annot_ref {
+                    if !struct_info.referenced_annots.contains(&r.number) {
+                        let untagged_clause = match (pdf_ua, subtype.as_str()) {
+                            (PdfUaLevel::Ua1, "Link") => "ISO 14289-1, 7.18.5",
+                            (PdfUaLevel::Ua1, "Widget") => "ISO 14289-1, 7.18.4",
+                            (PdfUaLevel::Ua1, _) => "ISO 14289-1, 7.18.1",
+                            (PdfUaLevel::Ua2, "Link") => "ISO 14289-2, 8.2.5.20",
+                            (PdfUaLevel::Ua2, "Widget") => "ISO 14289-2, 8.10.1",
+                            (PdfUaLevel::Ua2, _) => "ISO 14289-2, 8.9.2.1",
+                        };
+                        report.push(
+                            std_name,
+                            untagged_clause,
+                            format!(
+                                "visible /{subtype} annotation must be tagged via an /OBJR in /StructTreeRoot"
+                            ),
+                            annot_ref,
+                        );
+                    } else if let Some(ctx) = annot_ctx {
+                        match (pdf_ua, subtype.as_str()) {
+                            (PdfUaLevel::Ua1, "Link") if !ctx.in_link => report.push(
+                                std_name,
+                                "ISO 14289-1, 7.18.5",
                                 "Link annotation must be nested inside a <Link> structure element",
                                 annot_ref,
                             ),
-                            "Widget" if !ctx.in_form => report.push(
+                            (PdfUaLevel::Ua2, "Link") if !ctx.in_link && !ctx.in_reference => {
+                                report.push(
+                                    std_name,
+                                    "ISO 14289-2, 8.2.5.20",
+                                    "Link annotation must be nested inside a <Link> or <Reference> structure element",
+                                    annot_ref,
+                                );
+                            }
+                            (PdfUaLevel::Ua1, "Widget") if !ctx.in_form => report.push(
                                 std_name,
-                                "ISO 14289-1, 7.18.1",
+                                "ISO 14289-1, 7.18.4",
                                 "Widget annotation must be nested inside a <Form> structure element",
                                 annot_ref,
                             ),
-                            other if other != "Link" && other != "Widget" && !ctx.in_annot => {
+                            (PdfUaLevel::Ua2, "Widget") if !ctx.in_form => report.push(
+                                std_name,
+                                "ISO 14289-2, 8.10.1",
+                                "Widget annotation must be nested inside a <Form> structure element",
+                                annot_ref,
+                            ),
+                            (PdfUaLevel::Ua1, other)
+                                if other != "Link" && other != "Widget" && !ctx.in_annot =>
+                            {
                                 report.push(
                                     std_name,
                                     "ISO 14289-1, 7.18.1",
@@ -5451,13 +6207,443 @@ fn check_pdf_ua_file(
     }
 }
 
+fn xfa_bytes_require_dynamic_render(bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes);
+    let mut rest = text.as_ref();
+    while let Some(pos) = rest.find("dynamicRender") {
+        let after = &rest[pos + "dynamicRender".len()..];
+        if let Some(gt) = after.find('>') {
+            let body = &after[gt + 1..];
+            if let Some(lt) = body.find('<')
+                && body[..lt].trim().eq_ignore_ascii_case("required")
+            {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+fn check_xfa_pdfua(
+    file: &File,
+    root: &Dict,
+    pdf_ua: PdfUaLevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.10.1"
+    } else {
+        "ISO 14289-1, 7.15"
+    };
+    if file.get(root, "NeedsRendering").as_bool() == Some(true) {
+        report.push(
+            std_name,
+            clause,
+            "dynamic XFA rendering (/NeedsRendering true) is forbidden in PDF/UA",
+            None,
+        );
+        return;
+    }
+    let acro_obj = file.get(root, "AcroForm");
+    let Some(acro) = acro_obj.as_dict() else {
+        return;
+    };
+    let xfa = file.get(acro, "XFA");
+    if xfa.is_null() {
+        return;
+    }
+    if pdf_ua == PdfUaLevel::Ua2 {
+        report.push(
+            std_name,
+            clause,
+            "/AcroForm /XFA forms are forbidden in PDF/UA-2",
+            None,
+        );
+        return;
+    }
+    let is_dynamic = match xfa {
+        Object::Stream(stream) => {
+            xfa_bytes_require_dynamic_render(&file.stream_bytes(&stream).data)
+        }
+        Object::Array(items) => items.iter().any(|item| {
+            matches!(file.resolve(item), Object::Stream(stream)
+                if xfa_bytes_require_dynamic_render(&file.stream_bytes(&stream).data))
+        }),
+        _ => false,
+    };
+    if is_dynamic {
+        report.push(
+            std_name,
+            clause,
+            "dynamic XFA forms (<dynamicRender>required</dynamicRender>) are forbidden in PDF/UA-1",
+            None,
+        );
+    }
+}
+
+fn check_optional_content_pdfua(
+    file: &File,
+    root: &Dict,
+    pdf_ua: PdfUaLevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let oc_obj = file.get(root, "OCProperties");
+    if oc_obj.is_null() {
+        return;
+    }
+    let Some(oc) = oc_obj.as_dict() else {
+        return;
+    };
+    let clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.7"
+    } else {
+        "ISO 14289-1, 7.10"
+    };
+    let has_configs = matches!(file.get(oc, "Configs"), Object::Array(arr) if !arr.is_empty());
+
+    if let Some(d_dict) = file.get(oc, "D").as_dict() {
+        if !file.get(d_dict, "AS").is_null() {
+            report.push(
+                std_name,
+                clause,
+                "/OCProperties /D configuration must not contain an /AS entry in PDF/UA",
+                oc.get("D").and_then(Object::as_reference),
+            );
+        }
+        let has_d_name = file
+            .get(d_dict, "Name")
+            .as_string()
+            .is_some_and(|s| !s.to_text().trim().is_empty());
+        if !has_d_name && (pdf_ua == PdfUaLevel::Ua1 || has_configs) {
+            report.push(
+                std_name,
+                clause,
+                "/OCProperties /D configuration must specify a non-empty /Name in PDF/UA",
+                oc.get("D").and_then(Object::as_reference),
+            );
+        }
+    }
+
+    if let Object::Array(configs) = file.get(oc, "Configs") {
+        for cfg in configs.iter() {
+            let cfg_resolved = file.resolve(cfg);
+            let Some(cfg_dict) = cfg_resolved.as_dict() else {
+                continue;
+            };
+            if !file.get(cfg_dict, "AS").is_null() {
+                report.push(
+                    std_name,
+                    clause,
+                    "/OCProperties /Configs entry must not contain an /AS entry in PDF/UA",
+                    cfg.as_reference(),
+                );
+            }
+            let has_name = file
+                .get(cfg_dict, "Name")
+                .as_string()
+                .is_some_and(|s| !s.to_text().trim().is_empty());
+            if !has_name {
+                report.push(
+                    std_name,
+                    clause,
+                    "every /OCProperties /Configs entry must specify a non-empty /Name in PDF/UA",
+                    cfg.as_reference(),
+                );
+            }
+        }
+    }
+}
+
+fn check_embedded_files_pdfua(
+    file: &File,
+    root: &Dict,
+    pdf_ua: PdfUaLevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let mut seen_fs: HashSet<u32> = HashSet::new();
+    let check_fs = |fs_dict: &Dict,
+                    fs_ref: Option<ObjRef>,
+                    from_embedded_tree: bool,
+                    report: &mut ConformanceReport| {
+        if pdf_ua == PdfUaLevel::Ua1 {
+            let has_f = file
+                .get(fs_dict, "F")
+                .as_string()
+                .is_some_and(|s| !s.to_text().trim().is_empty());
+            let has_uf = file
+                .get(fs_dict, "UF")
+                .as_string()
+                .is_some_and(|s| !s.to_text().trim().is_empty());
+            if !has_f || !has_uf {
+                report.push(
+                    std_name,
+                    "ISO 14289-1, 7.11",
+                    "embedded file specification dictionary must contain both /F and /UF entries",
+                    fs_ref,
+                );
+            }
+        } else if from_embedded_tree {
+            let has_desc = file
+                .get(fs_dict, "Desc")
+                .as_string()
+                .is_some_and(|s| !s.to_text().trim().is_empty());
+            if !has_desc {
+                report.push(
+                    std_name,
+                    "ISO 14289-2, 8.14.1",
+                    "embedded file specification in /EmbeddedFiles must contain a non-empty /Desc entry",
+                    fs_ref,
+                );
+            }
+        }
+    };
+
+    if let Some(names) = file.get(root, "Names").as_dict() {
+        for (_, val) in read_name_tree(file, &file.get(names, "EmbeddedFiles")) {
+            let fs_ref = val.as_reference();
+            if let Some(r) = fs_ref {
+                seen_fs.insert(r.number);
+            }
+            if let Some(fs_dict) = file.resolve(&val).as_dict() {
+                check_fs(fs_dict, fs_ref, true, report);
+            }
+        }
+    }
+
+    if pdf_ua == PdfUaLevel::Ua1 {
+        for id in file.object_ids().into_iter().take(MAX_WALK) {
+            if !seen_fs.insert(id.number) {
+                continue;
+            }
+            let obj = file.object(id);
+            let Some(dict) = obj.as_dict() else {
+                continue;
+            };
+            if dict.contains_key("EF")
+                && (dict.is_type("Filespec") || dict.contains_key("F") || dict.contains_key("UF"))
+            {
+                check_fs(dict, Some(id), false, report);
+            }
+        }
+    }
+}
+
+fn check_media_clip_pdfua(
+    file: &File,
+    id: Option<ObjRef>,
+    dict: &Dict,
+    pdf_ua: PdfUaLevel,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.9.2.4.7"
+    } else {
+        "ISO 14289-1, 7.18.6.2"
+    };
+    let has_ct = file
+        .get(dict, "CT")
+        .as_string()
+        .is_some_and(|s| !s.to_text().trim().is_empty());
+    if !has_ct {
+        report.push(
+            std_name,
+            clause,
+            "media clip data dictionary must specify a non-empty /CT MIME content type",
+            id,
+        );
+    }
+    let has_alt = if let Object::Array(arr) = file.get(dict, "Alt") {
+        arr.len() >= 2
+            && arr.iter().skip(1).step_by(2).any(|item| {
+                file.resolve(item)
+                    .as_string()
+                    .is_some_and(|s| !s.to_text().trim().is_empty())
+            })
+    } else {
+        false
+    };
+    if !has_alt {
+        report.push(
+            std_name,
+            clause,
+            "media clip data dictionary must specify a non-empty /Alt multi-language text array",
+            id,
+        );
+    }
+}
+
+fn is_structure_dest_array(file: &File, obj: &Object) -> bool {
+    let Object::Array(arr) = file.resolve(obj) else {
+        return false;
+    };
+    let Some(first) = arr.first() else {
+        return false;
+    };
+    file.resolve(first)
+        .as_dict()
+        .is_some_and(|d| !d.is_type("Page") && (d.is_type("StructElem") || d.contains_key("S")))
+}
+
+fn named_dest_has_sd(file: &File, root: &Dict, dest_key: &Object) -> bool {
+    let key_bytes: Vec<u8> = match file.resolve(dest_key) {
+        Object::String(s) => s.as_bytes().to_vec(),
+        Object::Name(n) => n.as_bytes().to_vec(),
+        _ => return false,
+    };
+    let target = file
+        .get(root, "Dests")
+        .as_dict()
+        .and_then(|d| d.get_bytes(&key_bytes).cloned())
+        .or_else(|| {
+            file.get(root, "Names").as_dict().and_then(|names| {
+                read_name_tree(file, &file.get(names, "Dests"))
+                    .into_iter()
+                    .find_map(|(k, v)| (k.as_bytes() == key_bytes.as_slice()).then_some(v))
+            })
+        });
+    let Some(val) = target else {
+        return false;
+    };
+    match file.resolve(&val) {
+        Object::Dict(d) => {
+            !file.get(&d, "SD").is_null() || is_structure_dest_array(file, &file.get(&d, "D"))
+        }
+        Object::Array(_) => is_structure_dest_array(file, &val),
+        _ => false,
+    }
+}
+
+fn dest_or_goto_has_structure_dest(file: &File, root: &Dict, owner: &Dict) -> Option<bool> {
+    if !file.get(owner, "SE").is_null() || !file.get(owner, "SD").is_null() {
+        return Some(true);
+    }
+    let dest = file.get(owner, "Dest");
+    if !dest.is_null() {
+        return Some(match &dest {
+            Object::Array(_) => is_structure_dest_array(file, &dest),
+            Object::String(_) | Object::Name(_) => named_dest_has_sd(file, root, &dest),
+            _ => false,
+        });
+    }
+    if let Some(act) = file.get(owner, "A").as_dict()
+        && file.get(act, "S").as_name().is_some_and(|n| *n == "GoTo")
+    {
+        if !file.get(act, "SD").is_null() {
+            return Some(true);
+        }
+        let d = file.get(act, "D");
+        return Some(match &d {
+            Object::Array(_) => is_structure_dest_array(file, &d),
+            Object::String(_) | Object::Name(_) => named_dest_has_sd(file, root, &d),
+            _ => false,
+        });
+    }
+    None
+}
+
+fn check_destinations_pdfua2(
+    file: &File,
+    root: &Dict,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    // 1. Bookmarks (/Outlines) must carry /SD or /SE structure destinations (ISO 14289-2, 8.8).
+    if let Some(outlines) = file.get(root, "Outlines").as_dict() {
+        let mut stack: Vec<Object> = Vec::new();
+        if let Some(first) = outlines.get("First") {
+            stack.push(first.clone());
+        }
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut reported_outline = false;
+        while let Some(item_obj) = stack.pop() {
+            if let Some(r) = item_obj.as_reference()
+                && !visited.insert(r.number)
+            {
+                continue;
+            }
+            let item_ref = item_obj.as_reference();
+            let item_resolved = file.resolve(&item_obj);
+            let Some(item_dict) = item_resolved.as_dict() else {
+                continue;
+            };
+            if !reported_outline
+                && dest_or_goto_has_structure_dest(file, root, item_dict) == Some(false)
+            {
+                report.push(
+                    std_name,
+                    "ISO 14289-2, 8.8",
+                    "outline item targeting an internal destination must specify a structure destination (/SD or /SE)",
+                    item_ref,
+                );
+                reported_outline = true;
+            }
+            if let Some(next) = item_dict.get("Next") {
+                stack.push(next.clone());
+            }
+            if let Some(child) = item_dict.get("First") {
+                stack.push(child.clone());
+            }
+        }
+    }
+
+    // 2. Internal Link annotations (/Dest or /A /GoTo) must carry /SD structure destinations.
+    let mut reported_link = false;
+    for page_idx in 0..file.page_count() {
+        let Ok(page) = file.page(page_idx) else {
+            continue;
+        };
+        let Object::Array(annots) = file.get(page.dict(), "Annots") else {
+            continue;
+        };
+        for annot in annots.iter() {
+            if reported_link {
+                return;
+            }
+            let annot_ref = annot.as_reference();
+            let annot_resolved = file.resolve(annot);
+            let Some(ad) = annot_resolved.as_dict() else {
+                continue;
+            };
+            if !file
+                .get(ad, "Subtype")
+                .as_name()
+                .is_some_and(|n| *n == "Link")
+            {
+                continue;
+            }
+            if dest_or_goto_has_structure_dest(file, root, ad) == Some(false) {
+                report.push(
+                    std_name,
+                    "ISO 14289-2, 8.8",
+                    "internal Link annotation destination must specify a structure destination (/SD)",
+                    annot_ref,
+                );
+                reported_link = true;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct AnnotStructContext {
     in_link: bool,
+    in_reference: bool,
     in_form: bool,
     in_annot: bool,
+    in_non_artifact: bool,
     has_alt: bool,
     has_lang: bool,
+}
+
+struct PendingAltCheck {
+    is_formula: bool,
+    id: Option<ObjRef>,
+    mcids: Vec<(Option<u32>, i64)>,
 }
 
 #[derive(Default)]
@@ -5467,8 +6653,17 @@ struct StructTreeFindings {
     referenced_annots: HashSet<u32>,
     annot_context: HashMap<u32, AnnotStructContext>,
     referenced_mcids: HashSet<(Option<u32>, i64)>,
+    artifact_mcids: HashSet<(Option<u32>, i64)>,
     mcids_without_lang: HashSet<(Option<u32>, i64)>,
     has_unpaged_mcids: bool,
+    pending_alt_checks: Vec<PendingAltCheck>,
+}
+
+#[derive(Default)]
+struct UaPageScanState {
+    mcids_with_alt: HashSet<(Option<u32>, i64)>,
+    form_invocations: HashMap<u32, usize>,
+    tagged_forms: HashSet<u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -5478,8 +6673,11 @@ struct StructWalkState {
     inherited_pg: Option<u32>,
     in_link: bool,
     in_link_alt: bool,
+    in_reference: bool,
     in_form: bool,
     in_annot: bool,
+    in_artifact: bool,
+    parent_node_id: usize,
 }
 
 const PDF17_STANDARD_ROLES: [&str; 44] = [
@@ -5560,6 +6758,717 @@ fn is_standard_pdf20_role(name: &str) -> bool {
     false
 }
 
+enum Ua2RoleResolution {
+    Standard { role: String, ns: String },
+    Cycle,
+    Unmapped,
+}
+
+fn resolve_role_ua2(
+    file: &File,
+    role_map: Option<&Dict>,
+    elem_dict: &Dict,
+    raw_name: &str,
+) -> Ua2RoleResolution {
+    let mut cur_name = raw_name.to_owned();
+    let mut cur_ns_dict: Option<Dict> = file.get(elem_dict, "NS").as_dict().cloned();
+    let mut cur_ns_uri: Option<String> = cur_ns_dict
+        .as_ref()
+        .and_then(|d| file.get(d, "NS").as_string().map(PdfString::to_text));
+    let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
+
+    for _ in 0..16 {
+        match cur_ns_uri.as_deref() {
+            None | Some(NS_PDF17_SSN) => {
+                if is_standard_pdf17_role(&cur_name) {
+                    return Ua2RoleResolution::Standard {
+                        role: cur_name,
+                        ns: NS_PDF17_SSN.to_owned(),
+                    };
+                }
+            }
+            Some(NS_PDF20_SSN) => {
+                if is_standard_pdf20_role(&cur_name) {
+                    return Ua2RoleResolution::Standard {
+                        role: cur_name,
+                        ns: NS_PDF20_SSN.to_owned(),
+                    };
+                }
+            }
+            Some(NS_MATHML) => {
+                return Ua2RoleResolution::Standard {
+                    role: cur_name,
+                    ns: NS_MATHML.to_owned(),
+                };
+            }
+            Some(_) => {}
+        }
+
+        if !seen.insert((cur_ns_uri.clone(), cur_name.clone())) {
+            return Ua2RoleResolution::Cycle;
+        }
+
+        // Follow `/RoleMapNS` on the current namespace dictionary first (ISO 32000-2, 14.7.4.3).
+        let mapped_ns_entry = cur_ns_dict.as_ref().and_then(|ns_d| {
+            let rm_obj = file.get(ns_d, "RoleMapNS");
+            rm_obj.as_dict()?.get(&cur_name).cloned()
+        });
+        if let Some(mapped) = mapped_ns_entry {
+            match file.resolve(&mapped) {
+                Object::Array(arr) => {
+                    let Some(target_name) = arr
+                        .first()
+                        .and_then(|o| file.resolve(o).as_name().map(|n| n.to_text().into_owned()))
+                    else {
+                        return Ua2RoleResolution::Unmapped;
+                    };
+                    let target_ns = arr.get(1).and_then(|o| file.resolve(o).as_dict().cloned());
+                    let target_uri = target_ns
+                        .as_ref()
+                        .and_then(|d| file.get(d, "NS").as_string().map(PdfString::to_text));
+                    cur_name = target_name;
+                    cur_ns_dict = target_ns;
+                    cur_ns_uri = target_uri;
+                    continue;
+                }
+                Object::Name(target_name) => {
+                    cur_name = target_name.to_text().into_owned();
+                    cur_ns_dict = None;
+                    cur_ns_uri = None;
+                    continue;
+                }
+                _ => return Ua2RoleResolution::Unmapped,
+            }
+        }
+
+        // Fall back to `/StructTreeRoot /RoleMap` when in the default PDF 1.7 namespace.
+        if cur_ns_uri.as_deref().is_none_or(|u| u == NS_PDF17_SSN)
+            && let Some(next) = role_map.and_then(|rm| {
+                file.get(rm, &cur_name)
+                    .as_name()
+                    .map(|n| n.to_text().into_owned())
+            })
+        {
+            cur_name = next;
+            continue;
+        }
+
+        return Ua2RoleResolution::Unmapped;
+    }
+    Ua2RoleResolution::Cycle
+}
+
+fn find_struct_attribute(
+    file: &File,
+    struct_root: &Dict,
+    elem_dict: &Dict,
+    owner: &str,
+    key: &str,
+) -> Option<Object> {
+    let check_attr_obj = |obj: &Object| -> Option<Object> {
+        match file.resolve(obj) {
+            Object::Dict(d) => {
+                if file.get(&d, "O").as_name().is_some_and(|n| *n == owner) && d.contains_key(key) {
+                    return Some(file.get(&d, key));
+                }
+                None
+            }
+            Object::Array(items) => {
+                for item in items.iter() {
+                    if let Some(d) = file.resolve(item).as_dict()
+                        && file.get(d, "O").as_name().is_some_and(|n| *n == owner)
+                        && d.contains_key(key)
+                    {
+                        return Some(file.get(d, key));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(a_obj) = elem_dict.get("A")
+        && let Some(val) = check_attr_obj(a_obj)
+    {
+        return Some(val);
+    }
+
+    if let Some(c_obj) = elem_dict.get("C")
+        && let Some(class_map) = file.get(struct_root, "ClassMap").as_dict()
+    {
+        match file.resolve(c_obj) {
+            Object::Name(cname) => {
+                if let Some(entry) = class_map.get_bytes(cname.as_bytes())
+                    && let Some(val) = check_attr_obj(entry)
+                {
+                    return Some(val);
+                }
+            }
+            Object::Array(classes) => {
+                for item in classes.iter() {
+                    if let Some(cname) = file.resolve(item).as_name()
+                        && let Some(entry) = class_map.get_bytes(cname.as_bytes())
+                        && let Some(val) = check_attr_obj(entry)
+                    {
+                        return Some(val);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_semantic_child_elems(
+    file: &File,
+    role_map: Option<&Dict>,
+    parent_dict: &Dict,
+    pdf_ua: PdfUaLevel,
+    out: &mut Vec<(Option<ObjRef>, Dict, String)>,
+    depth: usize,
+) {
+    if depth > 16 || out.len() > 8_192 {
+        return;
+    }
+    let Some(k_obj) = parent_dict.get("K") else {
+        return;
+    };
+    let mut items: Vec<Object> = Vec::new();
+    match file.resolve(k_obj) {
+        Object::Array(arr) => items.extend(arr.iter().cloned()),
+        _ => items.push(k_obj.clone()),
+    }
+    for item in items {
+        let child_ref = item.as_reference();
+        let Some(child_dict) = file.resolve(&item).as_dict().cloned() else {
+            continue;
+        };
+        let s_obj = file.get(&child_dict, "S");
+        let Some(s_name) = s_obj.as_name() else {
+            continue;
+        };
+        let std_name =
+            resolve_effective_role_name(file, role_map, &child_dict, &s_name.to_text(), pdf_ua);
+        let Some(role) = std_name else {
+            continue;
+        };
+        if matches!(role.as_str(), "NonStruct" | "Private") {
+            collect_semantic_child_elems(file, role_map, &child_dict, pdf_ua, out, depth + 1);
+        } else {
+            out.push((child_ref, child_dict, role));
+        }
+    }
+}
+
+fn resolve_effective_role_name(
+    file: &File,
+    role_map: Option<&Dict>,
+    elem_dict: &Dict,
+    raw_name: &str,
+    pdf_ua: PdfUaLevel,
+) -> Option<String> {
+    match pdf_ua {
+        PdfUaLevel::Ua1 => resolve_role_name(file, role_map, raw_name, PdfUaLevel::Ua1),
+        PdfUaLevel::Ua2 => match resolve_role_ua2(file, role_map, elem_dict, raw_name) {
+            Ua2RoleResolution::Standard { role, .. } => Some(role),
+            Ua2RoleResolution::Cycle | Ua2RoleResolution::Unmapped => None,
+        },
+    }
+}
+
+struct UaTreeCtx<'a> {
+    file: &'a File,
+    struct_root: &'a Dict,
+    role_map: Option<&'a Dict>,
+    pdf_ua: PdfUaLevel,
+    std_name: &'static str,
+}
+
+fn validate_table_element(
+    ctx: &UaTreeCtx<'_>,
+    table_dict: &Dict,
+    table_id: Option<ObjRef>,
+    report: &mut ConformanceReport,
+) {
+    let clause_grid = if ctx.pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.2.5.26"
+    } else {
+        "ISO 14289-1, 7.2"
+    };
+    let clause_headers = if ctx.pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.2.5.26"
+    } else {
+        "ISO 14289-1, 7.5"
+    };
+
+    let mut top_kids = Vec::new();
+    collect_semantic_child_elems(
+        ctx.file,
+        ctx.role_map,
+        table_dict,
+        ctx.pdf_ua,
+        &mut top_kids,
+        0,
+    );
+
+    let mut thead_count = 0usize;
+    let mut tfoot_count = 0usize;
+    let mut tbody_count = 0usize;
+    let mut row_groups: Vec<Vec<(Option<ObjRef>, Dict)>> = Vec::new();
+    let mut direct_rows: Vec<(Option<ObjRef>, Dict)> = Vec::new();
+
+    for (kid_ref, kid_dict, role) in top_kids {
+        match role.as_str() {
+            "THead" | "TBody" | "TFoot" => {
+                if !direct_rows.is_empty() {
+                    row_groups.push(std::mem::take(&mut direct_rows));
+                }
+                match role.as_str() {
+                    "THead" => thead_count += 1,
+                    "TBody" => tbody_count += 1,
+                    _ => tfoot_count += 1,
+                }
+                let mut group_kids = Vec::new();
+                collect_semantic_child_elems(
+                    ctx.file,
+                    ctx.role_map,
+                    &kid_dict,
+                    ctx.pdf_ua,
+                    &mut group_kids,
+                    0,
+                );
+                let mut group_rows = Vec::new();
+                for (r_ref, r_dict, r_role) in group_kids {
+                    if r_role == "TR" {
+                        group_rows.push((r_ref, r_dict));
+                    }
+                }
+                if !group_rows.is_empty() {
+                    row_groups.push(group_rows);
+                }
+            }
+            "TR" => direct_rows.push((kid_ref, kid_dict)),
+            _ => {}
+        }
+    }
+    if !direct_rows.is_empty() {
+        row_groups.push(direct_rows);
+    }
+
+    if thead_count > 1 {
+        report.push(
+            ctx.std_name,
+            clause_grid,
+            "Table element must contain at most one THead section",
+            table_id,
+        );
+    }
+    if tfoot_count > 1 {
+        report.push(
+            ctx.std_name,
+            clause_grid,
+            "Table element must contain at most one TFoot section",
+            table_id,
+        );
+    }
+    if (thead_count > 0 || tfoot_count > 0) && tbody_count == 0 {
+        report.push(
+            ctx.std_name,
+            clause_grid,
+            "Table element with THead or TFoot must also contain at least one TBody section",
+            table_id,
+        );
+    }
+
+    // 2D occupancy grid per row group + consistent column count across the entire table.
+    let mut expected_cols: Option<usize> = None;
+    let mut irregular = false;
+    let mut th_cells: Vec<(Option<ObjRef>, Dict)> = Vec::new();
+    let mut th_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut referenced_header_ids: HashSet<Vec<u8>> = HashSet::new();
+
+    for group in &row_groups {
+        let mut occupied: HashSet<(usize, usize)> = HashSet::new();
+        let num_rows = group.len();
+        for (row_idx, (_, tr_dict)) in group.iter().enumerate() {
+            let mut cells = Vec::new();
+            collect_semantic_child_elems(
+                ctx.file,
+                ctx.role_map,
+                tr_dict,
+                ctx.pdf_ua,
+                &mut cells,
+                0,
+            );
+            let mut col = 0usize;
+            for (cell_ref, cell_dict, cell_role) in cells {
+                if !matches!(cell_role.as_str(), "TH" | "TD") {
+                    continue;
+                }
+                while occupied.contains(&(row_idx, col)) {
+                    col += 1;
+                }
+                let col_span = find_struct_attribute(
+                    ctx.file,
+                    ctx.struct_root,
+                    &cell_dict,
+                    "Table",
+                    "ColSpan",
+                )
+                .and_then(|o| o.as_int())
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v >= 1)
+                .unwrap_or(1)
+                .min(1_000);
+                let row_span = find_struct_attribute(
+                    ctx.file,
+                    ctx.struct_root,
+                    &cell_dict,
+                    "Table",
+                    "RowSpan",
+                )
+                .and_then(|o| o.as_int())
+                .and_then(|v| usize::try_from(v).ok())
+                .filter(|&v| v >= 1)
+                .unwrap_or(1)
+                .min(1_000);
+
+                if row_idx + row_span > num_rows {
+                    irregular = true;
+                } else {
+                    for dr in 0..row_span {
+                        for dc in 0..col_span {
+                            if !occupied.insert((row_idx + dr, col + dc)) {
+                                irregular = true;
+                            }
+                        }
+                    }
+                }
+                col += col_span;
+
+                if let Some(Object::Array(headers)) =
+                    find_struct_attribute(ctx.file, ctx.struct_root, &cell_dict, "Table", "Headers")
+                {
+                    for h in headers.iter() {
+                        if let Some(s) = ctx.file.resolve(h).as_string()
+                            && !s.as_bytes().is_empty()
+                        {
+                            referenced_header_ids.insert(s.as_bytes().to_vec());
+                        }
+                    }
+                }
+                if cell_role == "TH" {
+                    if let Some(id_str) = ctx.file.get(&cell_dict, "ID").as_string()
+                        && !id_str.as_bytes().is_empty()
+                    {
+                        th_ids.insert(id_str.as_bytes().to_vec());
+                    }
+                    th_cells.push((cell_ref, cell_dict));
+                }
+            }
+            while occupied.contains(&(row_idx, col)) {
+                col += 1;
+            }
+            match expected_cols {
+                None => expected_cols = Some(col),
+                Some(prev) if prev != col => irregular = true,
+                Some(_) => {}
+            }
+        }
+    }
+
+    if irregular {
+        report.push(
+            ctx.std_name,
+            clause_grid,
+            "Table grid is irregular (rows have mismatched column counts or overlapping/out-of-bounds RowSpan/ColSpan)",
+            table_id,
+        );
+    }
+
+    let invalid_header_ref = referenced_header_ids
+        .iter()
+        .any(|hdr_id| !th_ids.contains(hdr_id));
+    if invalid_header_ref {
+        report.push(
+            ctx.std_name,
+            clause_headers,
+            "Table cell /Headers attribute references an /ID that does not match any TH cell in the table",
+            table_id,
+        );
+    }
+
+    // Every TH cell must specify /Scope (Row, Column, or Both) or be referenced via /ID in /Headers.
+    for (th_ref, th_dict) in &th_cells {
+        let scope_obj = find_struct_attribute(ctx.file, ctx.struct_root, th_dict, "Table", "Scope");
+        let valid_scope = matches!(
+            &scope_obj,
+            Some(Object::Name(n)) if matches!(n.as_bytes(), b"Row" | b"Column" | b"Both")
+        );
+        if valid_scope {
+            continue;
+        }
+        if scope_obj.is_some() {
+            report.push(
+                ctx.std_name,
+                clause_headers,
+                "TH cell /Scope attribute must be /Row, /Column, or /Both",
+                *th_ref,
+            );
+            break;
+        }
+        let linked_by_headers = ctx.file.get(th_dict, "ID").as_string().is_some_and(|s| {
+            !s.as_bytes().is_empty() && referenced_header_ids.contains(s.as_bytes())
+        });
+        if !linked_by_headers {
+            report.push(
+                ctx.std_name,
+                clause_headers,
+                "TH table header cell must specify a /Scope attribute (/Row, /Column, or /Both) or be referenced via /Headers",
+                *th_ref,
+            );
+            break;
+        }
+    }
+}
+
+fn validate_list_numbering_ua2(
+    ctx: &UaTreeCtx<'_>,
+    list_dict: &Dict,
+    list_id: Option<ObjRef>,
+    report: &mut ConformanceReport,
+) {
+    let mut kids = Vec::new();
+    collect_semantic_child_elems(ctx.file, ctx.role_map, list_dict, ctx.pdf_ua, &mut kids, 0);
+    let mut has_lbl = false;
+    for (_, kid_dict, role) in &kids {
+        if role != "LI" {
+            continue;
+        }
+        let mut li_kids = Vec::new();
+        collect_semantic_child_elems(
+            ctx.file,
+            ctx.role_map,
+            kid_dict,
+            ctx.pdf_ua,
+            &mut li_kids,
+            0,
+        );
+        if li_kids.iter().any(|(_, _, r)| r == "Lbl") {
+            has_lbl = true;
+            break;
+        }
+    }
+    if !has_lbl {
+        return;
+    }
+    let list_num = find_struct_attribute(
+        ctx.file,
+        ctx.struct_root,
+        list_dict,
+        "List",
+        "ListNumbering",
+    );
+    let valid = matches!(list_num, Some(Object::Name(n)) if *n != "None");
+    if !valid {
+        report.push(
+            ctx.std_name,
+            "ISO 14289-2, 8.2.5.25",
+            "labeled List (<L> containing <Lbl>) must specify a non-None /O /List /ListNumbering attribute in PDF/UA-2",
+            list_id,
+        );
+    }
+}
+
+fn link_annot_target_signature(file: &File, annot: &Dict) -> Option<String> {
+    let dest = file.get(annot, "Dest");
+    if !dest.is_null() {
+        return Some(format!("Dest:{dest:?}"));
+    }
+    if let Some(act) = file.get(annot, "A").as_dict() {
+        let s = file
+            .get(act, "S")
+            .as_name()
+            .map(|n| n.to_text().into_owned())
+            .unwrap_or_default();
+        if s == "URI" {
+            return file
+                .get(act, "URI")
+                .as_string()
+                .map(|u| format!("URI:{}", u.to_text()));
+        }
+        if s == "GoTo" {
+            let sd = file.get(act, "SD");
+            let d = file.get(act, "D");
+            return Some(format!("GoTo:{sd:?}:{d:?}"));
+        }
+        if !s.is_empty() {
+            return Some(format!("Action:{s}:{act:?}"));
+        }
+    }
+    None
+}
+
+fn validate_link_group_targets_ua2(
+    file: &File,
+    link_dict: &Dict,
+    link_id: Option<ObjRef>,
+    std_name: &'static str,
+    report: &mut ConformanceReport,
+) {
+    let mut stack: Vec<Object> = Vec::new();
+    if let Some(k) = link_dict.get("K") {
+        stack.push(k.clone());
+    }
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut first_target: Option<String> = None;
+    let mut steps = 0usize;
+    while let Some(item) = stack.pop() {
+        steps += 1;
+        if steps > 256 {
+            break;
+        }
+        if let Some(r) = item.as_reference()
+            && !visited.insert(r.number)
+        {
+            continue;
+        }
+        match file.resolve(&item) {
+            Object::Array(arr) => {
+                for el in arr.iter() {
+                    stack.push(el.clone());
+                }
+            }
+            Object::Dict(d) => {
+                if d.is_type("OBJR") || (!d.contains_key("S") && d.contains_key("Obj")) {
+                    if let Some(obj_val) = d.get("Obj")
+                        && let Some(ad) = file.resolve(obj_val).as_dict()
+                        && file
+                            .get(ad, "Subtype")
+                            .as_name()
+                            .is_some_and(|n| *n == "Link")
+                        && let Some(sig) = link_annot_target_signature(file, ad)
+                    {
+                        if let Some(prev) = &first_target {
+                            if *prev != sig {
+                                report.push(
+                                    std_name,
+                                    "ISO 14289-2, 8.2.5.20",
+                                    "multiple Link annotations inside one <Link>/<Reference> element must target the same destination",
+                                    link_id,
+                                );
+                                return;
+                            }
+                        } else {
+                            first_target = Some(sig);
+                        }
+                    }
+                } else if let Some(k) = d.get("K") {
+                    stack.push(k.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct SubtreeAltInfo {
+    has_descendant_alt: bool,
+    has_mathml_or_af: bool,
+    mcids: Vec<(Option<u32>, i64)>,
+}
+
+fn collect_subtree_alt_and_mcids(
+    file: &File,
+    elem_dict: &Dict,
+    inherited_pg: Option<u32>,
+) -> SubtreeAltInfo {
+    let is_mathml_ns = |d: &Dict| {
+        file.get(d, "NS").as_dict().is_some_and(|ns| {
+            file.get(ns, "NS")
+                .as_string()
+                .is_some_and(|s| s.to_text() == NS_MATHML)
+        })
+    };
+    let mut info = SubtreeAltInfo {
+        has_descendant_alt: false,
+        has_mathml_or_af: !file.get(elem_dict, "AF").is_null() || is_mathml_ns(elem_dict),
+        mcids: Vec::new(),
+    };
+    let elem_pg = elem_dict
+        .get("Pg")
+        .and_then(Object::as_reference)
+        .map(|r| r.number)
+        .or(inherited_pg);
+    let Some(k) = elem_dict.get("K") else {
+        return info;
+    };
+    let mut stack: Vec<(Object, Option<u32>)> = vec![(k.clone(), elem_pg)];
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut steps = 0usize;
+    while let Some((item, pg)) = stack.pop() {
+        steps += 1;
+        if steps > 512 {
+            break;
+        }
+        if let Some(r) = item.as_reference()
+            && !visited.insert(r.number)
+        {
+            continue;
+        }
+        match file.resolve(&item) {
+            Object::Int(mcid) => info.mcids.push((pg, mcid)),
+            Object::Array(arr) => {
+                for child in arr.iter().rev() {
+                    stack.push((child.clone(), pg));
+                }
+            }
+            Object::Dict(d) => {
+                if d.is_type("MCR") || (!d.contains_key("S") && d.contains_key("MCID")) {
+                    if let Some(mcid) = file.get(&d, "MCID").as_int() {
+                        let mcr_pg = d
+                            .get("Pg")
+                            .and_then(Object::as_reference)
+                            .map(|r| r.number)
+                            .or(pg);
+                        info.mcids.push((mcr_pg, mcid));
+                    }
+                    continue;
+                }
+                if d.is_type("OBJR") || (!d.contains_key("S") && d.contains_key("Obj")) {
+                    continue;
+                }
+                if !file.get(&d, "AF").is_null() || is_mathml_ns(&d) {
+                    info.has_mathml_or_af = true;
+                }
+                if file
+                    .get(&d, "Alt")
+                    .as_string()
+                    .is_some_and(|s| !s.to_text().is_empty())
+                    || file
+                        .get(&d, "ActualText")
+                        .as_string()
+                        .is_some_and(|s| !s.to_text().is_empty())
+                {
+                    info.has_descendant_alt = true;
+                }
+                let child_pg = d
+                    .get("Pg")
+                    .and_then(Object::as_reference)
+                    .map(|r| r.number)
+                    .or(pg);
+                if let Some(ck) = d.get("K") {
+                    stack.push((ck.clone(), child_pg));
+                }
+            }
+            _ => {}
+        }
+    }
+    info
+}
+
 fn inspect_structure_tree(
     file: &File,
     struct_root: &Dict,
@@ -5571,8 +7480,13 @@ fn inspect_structure_tree(
     let mut findings = StructTreeFindings::default();
     let role_map_obj = file.get(struct_root, "RoleMap");
     let role_map = role_map_obj.as_dict();
+    let rolemap_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.2.4"
+    } else {
+        "ISO 14289-1, 7.1"
+    };
 
-    // Validate /RoleMap for circular mappings and (in PDF/UA-1) remapping standard PDF 1.7 types.
+    // Validate /RoleMap for circular mappings and remapping standard PDF 1.7 structure types.
     if let Some(map) = role_map {
         let mut reported_cycle = false;
         let mut reported_std_remap = false;
@@ -5582,14 +7496,13 @@ fn inspect_structure_tree(
                 .resolve(val)
                 .as_name()
                 .map(|n| n.to_text().into_owned());
-            if pdf_ua == PdfUaLevel::Ua1
-                && !reported_std_remap
+            if !reported_std_remap
                 && is_standard_pdf17_role(&start)
                 && target.as_deref().is_some_and(|t| t != start)
             {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.1",
+                    rolemap_clause,
                     format!(
                         "/RoleMap must not remap standard PDF 1.7 structure type /{start} to /{}",
                         target.as_deref().unwrap_or("")
@@ -5612,11 +7525,7 @@ fn inspect_structure_tree(
                     if !seen_chain.insert(next.clone()) {
                         report.push(
                             std_name,
-                            if pdf_ua == PdfUaLevel::Ua2 {
-                                "ISO 14289-2, 8.2.5.7"
-                            } else {
-                                "ISO 14289-1, 7.1"
-                            },
+                            rolemap_clause,
                             format!("/RoleMap contains a circular mapping involving /{start}"),
                             None,
                         );
@@ -5629,18 +7538,127 @@ fn inspect_structure_tree(
         }
     }
 
+    // In PDF/UA-2, also validate `/Namespaces` `/RoleMapNS` entries (ISO 14289-2, 8.2.4).
+    if pdf_ua == PdfUaLevel::Ua2
+        && let Object::Array(namespaces) = file.get(struct_root, "Namespaces")
+    {
+        let mut reported_ns_remap = false;
+        for ns_item in namespaces.iter() {
+            let ns_ref = ns_item.as_reference();
+            let ns_resolved = file.resolve(ns_item);
+            let Some(ns_dict) = ns_resolved.as_dict() else {
+                continue;
+            };
+            let ns_uri = file.get(ns_dict, "NS").as_string().map(PdfString::to_text);
+            let rm_ns_obj = file.get(ns_dict, "RoleMapNS");
+            let Some(rm_ns) = rm_ns_obj.as_dict() else {
+                continue;
+            };
+            let is_std_ns = matches!(ns_uri.as_deref(), Some(NS_PDF17_SSN | NS_PDF20_SSN));
+            for (k, v) in rm_ns.iter() {
+                let key_name = k.to_text();
+                let maps_to_same = match file.resolve(v) {
+                    Object::Name(tn) => tn.to_text().as_ref() == key_name.as_ref(),
+                    Object::Array(arr) => {
+                        let same_name = arr.first().is_some_and(|o| {
+                            file.resolve(o)
+                                .as_name()
+                                .is_some_and(|tn| tn.to_text().as_ref() == key_name.as_ref())
+                        });
+                        let same_ns = arr.get(1).is_some_and(|o| {
+                            file.resolve(o)
+                                .as_dict()
+                                .and_then(|d| file.get(d, "NS").as_string().map(PdfString::to_text))
+                                == ns_uri
+                        });
+                        same_name && same_ns
+                    }
+                    _ => false,
+                };
+                if is_std_ns && !maps_to_same && !reported_ns_remap {
+                    let is_std_key = if ns_uri.as_deref() == Some(NS_PDF20_SSN) {
+                        is_standard_pdf20_role(key_name.as_ref())
+                    } else {
+                        is_standard_pdf17_role(key_name.as_ref())
+                    };
+                    if is_std_key {
+                        report.push(
+                            std_name,
+                            "ISO 14289-2, 8.2.4",
+                            format!(
+                                "/RoleMapNS in standard namespace must not remap standard type /{key_name}"
+                            ),
+                            ns_ref,
+                        );
+                        reported_ns_remap = true;
+                    }
+                }
+            }
+        }
+    }
+
     let Some(k) = struct_root.get("K") else {
         report.push(
             std_name,
-            "ISO 14289-1, 7.1",
+            if pdf_ua == PdfUaLevel::Ua2 {
+                "ISO 14289-2, 8.2.1"
+            } else {
+                "ISO 14289-1, 7.1"
+            },
             "/StructTreeRoot has no child elements (/K)",
             None,
         );
         return findings;
     };
 
+    // ISO 14289-2, 8.2.5.2 (test 2): root `Document` element under `/StructTreeRoot /K` must
+    // belong to the PDF 2.0 standard structure namespace (`http://iso.org/pdf2/ssn`).
+    if pdf_ua == PdfUaLevel::Ua2 {
+        let top_items: Vec<Object> = match file.resolve(k) {
+            Object::Array(arr) => arr.iter().cloned().collect(),
+            _ => vec![k.clone()],
+        };
+        let mut reported_root_ns = false;
+        for top in &top_items {
+            let top_ref = top.as_reference();
+            let top_resolved = file.resolve(top);
+            let Some(top_dict) = top_resolved.as_dict() else {
+                continue;
+            };
+            let s_obj = file.get(top_dict, "S");
+            let Some(s_name) = s_obj.as_name() else {
+                continue;
+            };
+            if let Ua2RoleResolution::Standard { role, ns } =
+                resolve_role_ua2(file, role_map, top_dict, &s_name.to_text())
+                && role == "Document"
+                && ns != NS_PDF20_SSN
+                && !reported_root_ns
+            {
+                report.push(
+                    std_name,
+                    "ISO 14289-2, 8.2.5.2",
+                    format!(
+                        "PDF/UA-2 root Document structure element must belong to PDF 2.0 namespace ({NS_PDF20_SSN}), found '{ns}'"
+                    ),
+                    top_ref,
+                );
+                reported_root_ns = true;
+            }
+        }
+    }
+
+    let ctx = UaTreeCtx {
+        file,
+        struct_root,
+        role_map,
+        pdf_ua,
+        std_name,
+    };
+
     let init_state = StructWalkState {
         inherited_lang: has_catalog_lang,
+        parent_node_id: 0,
         ..StructWalkState::default()
     };
     let mut stack: Vec<(Object, StructWalkState, Option<String>)> =
@@ -5649,11 +7667,17 @@ fn inspect_structure_tree(
     let mut last_heading: Option<u8> = None;
     let mut saw_unnumbered_h = false;
     let mut saw_numbered_h = false;
+    let mut h_count_by_parent: HashMap<usize, usize> = HashMap::new();
+    let mut seen_note_ids: HashSet<Vec<u8>> = HashSet::new();
     let mut reported_mixed_headings = false;
+    let mut reported_multiple_h = false;
+    let mut reported_ua2_unnumbered_h = false;
     let mut reported_unmapped_role = false;
+    let mut reported_role_cycle = false;
     let mut reported_bad_lang = false;
     let mut reported_bad_containment = false;
     let mut reported_missing_attr_lang = false;
+    let mut next_node_id = 1usize;
     let mut steps = 0usize;
 
     while let Some((item, state, parent_role)) = stack.pop() {
@@ -5671,6 +7695,9 @@ fn inspect_structure_tree(
         match resolved {
             Object::Int(mcid) => {
                 findings.referenced_mcids.insert((state.inherited_pg, mcid));
+                if state.in_artifact {
+                    findings.artifact_mcids.insert((state.inherited_pg, mcid));
+                }
                 if state.inherited_pg.is_none() {
                     findings.has_unpaged_mcids = true;
                 }
@@ -5686,8 +7713,8 @@ fn inspect_structure_tree(
                 }
             }
             Object::Dict(dict) => {
-                // Marked-content reference dictionary (/Type /MCR).
-                if dict.is_type("MCR") {
+                // Marked-content reference dictionary (/Type /MCR; /Type is optional per ISO 32000).
+                if dict.is_type("MCR") || (!dict.contains_key("S") && dict.contains_key("MCID")) {
                     if let Some(mcid) = file.get(&dict, "MCID").as_int() {
                         let mcr_pg = dict
                             .get("Pg")
@@ -5695,6 +7722,9 @@ fn inspect_structure_tree(
                             .map(|r| r.number)
                             .or(state.inherited_pg);
                         findings.referenced_mcids.insert((mcr_pg, mcid));
+                        if state.in_artifact {
+                            findings.artifact_mcids.insert((mcr_pg, mcid));
+                        }
                         if mcr_pg.is_none() {
                             findings.has_unpaged_mcids = true;
                         }
@@ -5704,8 +7734,8 @@ fn inspect_structure_tree(
                     }
                     continue;
                 }
-                // OBJR referencing an annotation in the structure tree.
-                if dict.is_type("OBJR") {
+                // OBJR referencing an annotation in the structure tree (/Type is optional).
+                if dict.is_type("OBJR") || (!dict.contains_key("S") && dict.contains_key("Obj")) {
                     if let Some(obj_ref) = dict.get("Obj").and_then(Object::as_reference) {
                         findings.referenced_annots.insert(obj_ref.number);
                         if state.in_link_alt {
@@ -5713,13 +7743,18 @@ fn inspect_structure_tree(
                         }
                         let entry = findings.annot_context.entry(obj_ref.number).or_default();
                         entry.in_link |= state.in_link;
+                        entry.in_reference |= state.in_reference;
                         entry.in_form |= state.in_form;
                         entry.in_annot |= state.in_annot;
+                        entry.in_non_artifact |= !state.in_artifact;
                         entry.has_alt |= state.ancestor_alt;
                         entry.has_lang |= state.inherited_lang;
                     }
                     continue;
                 }
+
+                let this_node_id = next_node_id;
+                next_node_id += 1;
 
                 let mut own_lang = false;
                 if let Some(lang_s) = file.get(&dict, "Lang").as_string() {
@@ -5756,11 +7791,11 @@ fn inspect_structure_tree(
                 let has_own_alt = file
                     .get(&dict, "Alt")
                     .as_string()
-                    .is_some_and(|s| !s.to_text().trim().is_empty());
+                    .is_some_and(|s| !s.to_text().is_empty());
                 let has_own_actual = file
                     .get(&dict, "ActualText")
                     .as_string()
-                    .is_some_and(|s| !s.to_text().trim().is_empty());
+                    .is_some_and(|s| !s.to_text().is_empty());
                 let has_own_expansion = file
                     .get(&dict, "E")
                     .as_string()
@@ -5786,42 +7821,73 @@ fn inspect_structure_tree(
                     ancestor_alt: effective_alt,
                     inherited_lang: effective_lang,
                     inherited_pg: elem_pg,
+                    parent_node_id: this_node_id,
                     ..state
                 };
                 let mut next_parent_role = parent_role.clone();
 
                 if let Some(s_name) = file.get(&dict, "S").as_name() {
                     let raw_name = s_name.to_text();
-                    let role = resolve_role(file, role_map, raw_name.as_ref());
-                    let resolved_name =
-                        resolve_role_name(file, role_map, raw_name.as_ref(), pdf_ua);
-                    let resolved_is_standard = match pdf_ua {
+                    let resolved_name = match pdf_ua {
                         PdfUaLevel::Ua1 => {
-                            resolved_name.as_deref().is_some_and(is_standard_pdf17_role)
+                            let rn = resolve_role_name(file, role_map, raw_name.as_ref(), pdf_ua);
+                            if rn.as_deref().is_none_or(|n| !is_standard_pdf17_role(n))
+                                && !reported_unmapped_role
+                            {
+                                report.push(
+                                    std_name,
+                                    "ISO 14289-1, 7.1",
+                                    format!(
+                                        "custom structure element type /{raw_name} is not mapped to a standard structure type in /RoleMap"
+                                    ),
+                                    id,
+                                );
+                                reported_unmapped_role = true;
+                            }
+                            rn
                         }
                         PdfUaLevel::Ua2 => {
-                            dict.contains_key("NS")
-                                || resolved_name.as_deref().is_some_and(is_standard_pdf20_role)
+                            match resolve_role_ua2(file, role_map, &dict, raw_name.as_ref()) {
+                                Ua2RoleResolution::Standard { role, .. } => Some(role),
+                                Ua2RoleResolution::Cycle => {
+                                    if !reported_role_cycle {
+                                        report.push(
+                                            std_name,
+                                            "ISO 14289-2, 8.2.4",
+                                            format!(
+                                                "structure element type /{raw_name} has a circular role mapping"
+                                            ),
+                                            id,
+                                        );
+                                        reported_role_cycle = true;
+                                    }
+                                    None
+                                }
+                                Ua2RoleResolution::Unmapped => {
+                                    if !reported_unmapped_role {
+                                        report.push(
+                                            std_name,
+                                            "ISO 14289-2, 8.2.4",
+                                            format!(
+                                                "custom structure element type /{raw_name} is not mapped to a standard structure type in /RoleMap or /RoleMapNS"
+                                            ),
+                                            id,
+                                        );
+                                        reported_unmapped_role = true;
+                                    }
+                                    None
+                                }
+                            }
                         }
                     };
-                    if !resolved_is_standard && !reported_unmapped_role {
-                        report.push(
-                            std_name,
-                            if pdf_ua == PdfUaLevel::Ua2 {
-                                "ISO 14289-2, 8.2.5.7"
-                            } else {
-                                "ISO 14289-1, 7.1"
-                            },
-                            format!(
-                                "custom structure element type /{raw_name} is not mapped to a standard structure type in /RoleMap"
-                            ),
-                            id,
-                        );
-                        reported_unmapped_role = true;
-                    }
-                    // Validate strict Table, List, TOC, Ruby, Warichu, and Document containment
-                    // hierarchy (ISO 14289-1, 7.2 / 7.5 / 7.6), skipping transparent `NonStruct`
-                    // and `Private` wrappers.
+                    let role = resolved_name
+                        .as_deref()
+                        .and_then(StructureRole::from_name)
+                        .or_else(|| resolve_role(file, role_map, raw_name.as_ref()));
+
+                    // Validate strict Table, List, TOC, Ruby, Warichu containment hierarchy,
+                    // skipping transparent `NonStruct` and `Private` wrappers.
+                    // Note: nested `L` directly inside `L` IS valid under PDF/UA-1 (7.2-t17-pass-g).
                     if !reported_bad_containment
                         && let Some(std_role) = resolved_name.as_deref()
                         && !matches!(std_role, "NonStruct" | "Private")
@@ -5854,7 +7920,7 @@ fn inspect_structure_tree(
                                 ),
                                 Some("THead" | "TBody" | "TFoot") => std_role != "TR",
                                 Some("TR") => !matches!(std_role, "TH" | "TD"),
-                                Some("L") => !matches!(std_role, "LI" | "Caption"),
+                                Some("L") => !matches!(std_role, "L" | "LI" | "Caption"),
                                 Some("LI") => !matches!(std_role, "Lbl" | "LBody"),
                                 Some("TOC") => !matches!(std_role, "TOCI" | "TOC" | "Caption"),
                                 Some("Ruby") => !matches!(std_role, "RB" | "RT" | "RP"),
@@ -5881,48 +7947,133 @@ fn inspect_structure_tree(
                             reported_bad_containment = true;
                         }
                     }
+
                     if let Some(std_role) = resolved_name.as_deref() {
                         if !matches!(std_role, "NonStruct" | "Private") {
                             next_parent_role = Some(std_role.to_owned());
+                        } else {
+                            next_state.parent_node_id = state.parent_node_id;
                         }
-                        if std_role == "Link" {
-                            next_state.in_link = true;
-                            if effective_alt {
-                                next_state.in_link_alt = true;
+                        match std_role {
+                            "Link" => {
+                                next_state.in_link = true;
+                                if effective_alt {
+                                    next_state.in_link_alt = true;
+                                }
+                                if pdf_ua == PdfUaLevel::Ua2 {
+                                    validate_link_group_targets_ua2(
+                                        file, &dict, id, std_name, report,
+                                    );
+                                }
                             }
-                        } else if std_role == "Form" {
-                            next_state.in_form = true;
-                        } else if std_role == "Annot" {
-                            next_state.in_annot = true;
+                            "Reference" => {
+                                next_state.in_reference = true;
+                                if pdf_ua == PdfUaLevel::Ua2 {
+                                    validate_link_group_targets_ua2(
+                                        file, &dict, id, std_name, report,
+                                    );
+                                }
+                            }
+                            "Form" => next_state.in_form = true,
+                            "Annot" => next_state.in_annot = true,
+                            "Artifact" => next_state.in_artifact = true,
+                            "Table" => validate_table_element(&ctx, &dict, id, report),
+                            "L" if pdf_ua == PdfUaLevel::Ua2 => {
+                                validate_list_numbering_ua2(&ctx, &dict, id, report);
+                            }
+                            "Note" if pdf_ua == PdfUaLevel::Ua1 => {
+                                match file.get(&dict, "ID").as_string() {
+                                    Some(id_s) if !id_s.as_bytes().is_empty() => {
+                                        if !seen_note_ids.insert(id_s.as_bytes().to_vec()) {
+                                            report.push(
+                                                std_name,
+                                                "ISO 14289-1, 7.9",
+                                                "Note structure element /ID must be unique across the document",
+                                                id,
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        report.push(
+                                            std_name,
+                                            "ISO 14289-1, 7.9",
+                                            "Note structure element must specify a non-empty /ID",
+                                            id,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
+
                     if role == Some(StructureRole::Link) {
                         next_state.in_link = true;
                         if effective_alt {
                             next_state.in_link_alt = true;
                         }
                     }
-                    if role == Some(StructureRole::Figure) && !effective_alt {
-                        report.push(
-                            std_name,
-                            "ISO 14289-1, 7.3",
-                            "Figure structure element must provide /Alt or /ActualText",
-                            id,
-                        );
-                    }
-                    if pdf_ua == PdfUaLevel::Ua1
-                        && role == Some(StructureRole::Formula)
+
+                    // Figure (ISO 14289-1, 7.3; ISO 14289-2, 8.2.5.28) and Formula (ISO 14289-1,
+                    // 7.7; ISO 14289-2, 8.2.5.29) description checks, deferring marked-content
+                    // /Alt or /ActualText verification until after page content scanning.
+                    if role == Some(StructureRole::Figure)
                         && !effective_alt
+                        && !(pdf_ua == PdfUaLevel::Ua2 && next_state.in_artifact)
                     {
-                        report.push(
-                            std_name,
-                            "ISO 14289-1, 7.7",
-                            "Formula structure element must provide /Alt or /ActualText",
-                            id,
-                        );
+                        let sub = collect_subtree_alt_and_mcids(file, &dict, elem_pg);
+                        if !sub.has_descendant_alt {
+                            findings.pending_alt_checks.push(PendingAltCheck {
+                                is_formula: false,
+                                id,
+                                mcids: sub.mcids,
+                            });
+                        }
                     }
+                    if role == Some(StructureRole::Formula)
+                        && !effective_alt
+                        && !(pdf_ua == PdfUaLevel::Ua2 && next_state.in_artifact)
+                    {
+                        let sub = collect_subtree_alt_and_mcids(file, &dict, elem_pg);
+                        let satisfied = sub.has_descendant_alt
+                            || (pdf_ua == PdfUaLevel::Ua2 && sub.has_mathml_or_af);
+                        if !satisfied {
+                            findings.pending_alt_checks.push(PendingAltCheck {
+                                is_formula: true,
+                                id,
+                                mcids: sub.mcids,
+                            });
+                        }
+                    }
+
+                    // Headings: UA-1 7.4.2 (numbered skips), UA-1 7.4.4 (H multiplicity and no
+                    // mixing H with H1..H6), and UA-2 8.2.5.12 (no unnumbered H).
                     if role == Some(StructureRole::Heading) {
                         saw_unnumbered_h = true;
+                        if pdf_ua == PdfUaLevel::Ua2 {
+                            if !reported_ua2_unnumbered_h {
+                                report.push(
+                                    std_name,
+                                    "ISO 14289-2, 8.2.5.12",
+                                    "unnumbered <H> heading is forbidden in PDF/UA-2; use numbered <H1>..<Hn>",
+                                    id,
+                                );
+                                reported_ua2_unnumbered_h = true;
+                            }
+                        } else {
+                            let h_count =
+                                h_count_by_parent.entry(state.parent_node_id).or_insert(0);
+                            *h_count += 1;
+                            if *h_count > 1 && !reported_multiple_h {
+                                report.push(
+                                    std_name,
+                                    "ISO 14289-1, 7.4.4",
+                                    "parent structure element must contain at most one unnumbered <H> heading",
+                                    id,
+                                );
+                                reported_multiple_h = true;
+                            }
+                        }
                     }
                     if let Some(level) = heading_level(role) {
                         saw_numbered_h = true;
@@ -5958,7 +8109,7 @@ fn inspect_structure_tree(
                     {
                         report.push(
                             std_name,
-                            "ISO 14289-1, 7.4.2",
+                            "ISO 14289-1, 7.4.4",
                             "PDF/UA-1 forbids mixing unnumbered <H> with numbered <H1>..<H6> headings",
                             id,
                         );
@@ -6043,9 +8194,14 @@ struct UaMarkFrame {
 }
 
 /// Scans a page's content streams (and Form `XObject`s invoked outside an active tag/artifact) for
-/// PDF/UA marked-content issues: untagged real content, nested `/Artifact` and `/MCID`, orphan
-/// `/MCID` values not referenced by `/StructTreeRoot`, malformed BCP 47 `/Lang` properties, and
-/// text painted without a determinable natural language.
+/// `PDF/UA` marked-content issues: untagged real content, nested `/Artifact` and `/MCID`, orphan
+/// `/MCID` values not referenced by `/StructTreeRoot`, malformed BCP 47 `/Lang` properties, text
+/// painted without a determinable natural language, marked-content `/Alt`/`/ActualText`, and
+/// tagged Form `XObject` reuse.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "page PDF/UA scan threads file, page dict/id/resources, structure flags, level, findings, and shared scan state"
+)]
 fn inspect_page_ua_content(
     file: &File,
     page: &Dict,
@@ -6053,7 +8209,9 @@ fn inspect_page_ua_content(
     page_res: Option<&Dict>,
     has_struct_tree: bool,
     has_catalog_lang: bool,
+    pdf_ua: PdfUaLevel,
     struct_info: &StructTreeFindings,
+    page_scan: &mut UaPageScanState,
 ) -> PageUaIssues {
     let mut issues = PageUaIssues::default();
     let contents = file.get(page, "Contents");
@@ -6079,6 +8237,7 @@ fn inspect_page_ua_content(
         combined.extend_from_slice(&file.stream_bytes(stream).data);
     }
     let mut visited_forms = HashSet::new();
+    let mut stream_has_mcid = false;
     inspect_stream_ua_content(
         file,
         &combined,
@@ -6086,12 +8245,15 @@ fn inspect_page_ua_content(
         page_res,
         has_struct_tree,
         has_catalog_lang,
+        pdf_ua,
         struct_info,
+        page_scan,
         &mut visited_forms,
         0,
         0,
         0,
         None,
+        &mut stream_has_mcid,
         &mut issues,
         0,
     );
@@ -6100,7 +8262,7 @@ fn inspect_page_ua_content(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "recursive PDF/UA content scan threads file, stream bytes, page/resources, structure info, inherited mark state, issues, and depth"
+    reason = "recursive PDF/UA content scan threads file, stream bytes, page/resources, level, structure info, shared scan state, inherited mark state, issues, and depth"
 )]
 fn inspect_stream_ua_content(
     file: &File,
@@ -6109,12 +8271,15 @@ fn inspect_stream_ua_content(
     res: Option<&Dict>,
     has_struct_tree: bool,
     has_catalog_lang: bool,
+    pdf_ua: PdfUaLevel,
     struct_info: &StructTreeFindings,
+    page_scan: &mut UaPageScanState,
     visited_forms: &mut HashSet<u32>,
     init_artifact_depth: usize,
     init_mcid_depth: usize,
     init_lang_depth: usize,
     init_active_mcid: Option<i64>,
+    stream_has_mcid: &mut bool,
     issues: &mut PageUaIssues,
     depth: usize,
 ) {
@@ -6170,7 +8335,7 @@ fn inspect_stream_ua_content(
     for op in OperationParser::new(bytes, 64) {
         match op {
             Operation::BeginMarked { tag, properties } => {
-                let is_artifact = tag.as_bytes() == b"Artifact";
+                let is_artifact_tag = tag.as_bytes() == b"Artifact";
                 let resolved_prop = match properties {
                     Some(Properties::Inline(d)) => Some(Dict::clone(&d)),
                     Some(Properties::Named(name)) => props_dict
@@ -6181,6 +8346,22 @@ fn inspect_stream_ua_content(
                 let mcid = resolved_prop
                     .as_ref()
                     .and_then(|d| file.get(d, "MCID").as_int());
+                if mcid.is_some() {
+                    *stream_has_mcid = true;
+                }
+                // Record marked-content `/Alt` or `/ActualText` for Figure/Formula validation.
+                let has_mc_alt = resolved_prop.as_ref().is_some_and(|d| {
+                    file.get(d, "Alt")
+                        .as_string()
+                        .is_some_and(|s| !s.to_text().is_empty())
+                        || file
+                            .get(d, "ActualText")
+                            .as_string()
+                            .is_some_and(|s| !s.to_text().is_empty())
+                });
+                if has_mc_alt && let Some(m) = mcid.or(active_mcid) {
+                    page_scan.mcids_with_alt.insert((page_num, m));
+                }
                 let mut has_lang = false;
                 if let Some(d) = resolved_prop.as_ref()
                     && let Some(lang) = file.get(d, "Lang").as_string()
@@ -6194,6 +8375,14 @@ fn inspect_stream_ua_content(
                         }
                     }
                 }
+                // In PDF 2.0 / PDF/UA-2, `<Artifact>` can be a structure element with an `/MCID`.
+                let is_ua2_struct_artifact = pdf_ua == PdfUaLevel::Ua2
+                    && is_artifact_tag
+                    && mcid.is_some_and(|m| {
+                        struct_info.artifact_mcids.contains(&(page_num, m))
+                            || struct_info.artifact_mcids.contains(&(None, m))
+                    });
+                let is_artifact = is_artifact_tag && !is_ua2_struct_artifact;
                 if (is_artifact && mcid_depth > 0)
                     || (mcid.is_some() && artifact_depth > 0)
                     || (is_artifact && mcid.is_some())
@@ -6300,6 +8489,12 @@ fn inspect_stream_ua_content(
                             );
                         }
                         Some(sub) if *sub == "Form" => {
+                            if let Some(fid) = xval.as_reference() {
+                                *page_scan.form_invocations.entry(fid.number).or_insert(0) += 1;
+                                if stream.dict.contains_key("StructParents") {
+                                    page_scan.tagged_forms.insert(fid.number);
+                                }
+                            }
                             let proceed = xval
                                 .as_reference()
                                 .is_none_or(|id| visited_forms.insert(id.number));
@@ -6308,6 +8503,7 @@ fn inspect_stream_ua_content(
                                     file.get(&stream.dict, "Resources").as_dict().cloned();
                                 let active_res = form_res.as_ref().or(res);
                                 let form_bytes = file.stream_bytes(&stream).data;
+                                let mut child_has_mcid = false;
                                 inspect_stream_ua_content(
                                     file,
                                     &form_bytes,
@@ -6315,15 +8511,24 @@ fn inspect_stream_ua_content(
                                     active_res,
                                     has_struct_tree,
                                     has_catalog_lang,
+                                    pdf_ua,
                                     struct_info,
+                                    page_scan,
                                     visited_forms,
                                     artifact_depth,
                                     mcid_depth,
                                     lang_depth,
                                     active_mcid,
+                                    &mut child_has_mcid,
                                     issues,
                                     depth + 1,
                                 );
+                                if child_has_mcid {
+                                    *stream_has_mcid = true;
+                                    if let Some(fid) = xval.as_reference() {
+                                        page_scan.tagged_forms.insert(fid.number);
+                                    }
+                                }
                             }
                         }
                         _ => {}
@@ -6398,26 +8603,87 @@ fn check_font_dict_pdfua(
     file: &File,
     id: Option<ObjRef>,
     dict: &Dict,
+    used_texts: Option<&Vec<Vec<u8>>>,
+    pdf_ua: PdfUaLevel,
     std_name: &'static str,
     report: &mut ConformanceReport,
 ) {
+    let csi_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.3"
+    } else {
+        "ISO 14289-1, 7.21.3.1"
+    };
+    let cidtogid_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.3"
+    } else {
+        "ISO 14289-1, 7.21.3.2"
+    };
+    let cmap_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.4"
+    } else {
+        "ISO 14289-1, 7.21.3.3"
+    };
+    let embed_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.5"
+    } else {
+        "ISO 14289-1, 7.21.4.1"
+    };
+    let subset_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.5"
+    } else {
+        "ISO 14289-1, 7.21.4.2"
+    };
+    let width_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.6"
+    } else {
+        "ISO 14289-1, 7.21.5"
+    };
+    let tt_enc_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.7"
+    } else {
+        "ISO 14289-1, 7.21.6"
+    };
+    let unicode_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.8"
+    } else {
+        "ISO 14289-1, 7.21.7"
+    };
+    let notdef_clause = if pdf_ua == PdfUaLevel::Ua2 {
+        "ISO 14289-2, 8.4.5.9"
+    } else {
+        "ISO 14289-1, 7.21.8"
+    };
+
     let subtype = file.get(dict, "Subtype");
     let Some(subtype) = subtype.as_name() else {
         return;
     };
     if *subtype == "Type0" {
-        check_type0_cmap_cidsysteminfo(file, id, dict, std_name, "ISO 14289-1, 7.21.3.1", report);
+        check_type0_cmap_rules(file, id, dict, std_name, csi_clause, cmap_clause, report);
+        if let Some(texts) = used_texts {
+            check_type0_widths_notdef_and_cidset_with_clauses(
+                file,
+                id,
+                dict,
+                texts,
+                width_clause,
+                Some(notdef_clause),
+                subset_clause,
+                std_name,
+                report,
+            );
+        }
         if !dict.contains_key("ToUnicode") && !type0_has_predefined_unicode_mapping(file, dict) {
             report.push(
                 std_name,
-                "ISO 14289-1, 7.21.7",
+                unicode_clause,
                 "Type0 font must provide a /ToUnicode CMap for PDF/UA",
                 id,
             );
         } else if tounicode_has_forbidden_codepoints(file, dict) {
             report.push(
                 std_name,
-                "ISO 14289-1, 7.21.7",
+                unicode_clause,
                 "Type0 /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
                 id,
             );
@@ -6426,21 +8692,44 @@ fn check_font_dict_pdfua(
         subtype.as_bytes(),
         b"Type1" | b"TrueType" | b"MMType1" | b"CIDFontType0" | b"CIDFontType2"
     ) {
-        let embedded = file
-            .get(dict, "FontDescriptor")
-            .as_dict()
-            .is_some_and(|fd| {
-                fd.contains_key("FontFile")
-                    || fd.contains_key("FontFile2")
-                    || fd.contains_key("FontFile3")
-            });
+        let descriptor = file.get(dict, "FontDescriptor");
+        let fd = descriptor.as_dict();
+        let embedded = fd.is_some_and(|d| {
+            d.contains_key("FontFile") || d.contains_key("FontFile2") || d.contains_key("FontFile3")
+        });
         if !embedded {
             report.push(
                 std_name,
-                "ISO 14289-1, 7.21.4.1",
+                embed_clause,
                 "all fonts must be embedded in PDF/UA",
                 id,
             );
+        } else if matches!(subtype.as_bytes(), b"Type1" | b"TrueType" | b"MMType1")
+            && let (Some(fd_dict), Some(texts)) = (fd, used_texts)
+        {
+            check_simple_font_widths_and_notdef_with_clauses(
+                file,
+                id,
+                dict,
+                fd_dict,
+                texts,
+                width_clause,
+                Some(notdef_clause),
+                std_name,
+                report,
+            );
+        }
+        if *subtype == "TrueType"
+            && let Some(fd_dict) = fd
+        {
+            check_truetype_encoding_rules(file, id, dict, fd_dict, tt_enc_clause, std_name, report);
+        }
+        if pdf_ua == PdfUaLevel::Ua1
+            && matches!(subtype.as_bytes(), b"Type1" | b"MMType1")
+            && let Some(fd_dict) = fd
+            && fd_dict.contains_key("CharSet")
+        {
+            check_charset_completeness(file, id, fd_dict, subset_clause, std_name, report);
         }
         if *subtype == "CIDFontType2" {
             let cid_map = file.get(dict, "CIDToGIDMap");
@@ -6449,18 +8738,33 @@ fn check_font_dict_pdfua(
             if !valid_cid_map {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.21.3.2",
+                    cidtogid_clause,
                     "CIDFontType2 font must specify /CIDToGIDMap as /Identity or a stream",
                     id,
                 );
             }
+        }
+        if matches!(subtype.as_bytes(), b"CIDFontType0" | b"CIDFontType2")
+            && let Some(fd_dict) = fd
+            && fd_dict.contains_key("CIDSet")
+        {
+            check_cid_set_completeness_with_clause(
+                file,
+                id,
+                dict,
+                subtype.as_bytes(),
+                fd_dict,
+                subset_clause,
+                std_name,
+                report,
+            );
         }
         if matches!(subtype.as_bytes(), b"Type1" | b"TrueType" | b"MMType1") {
             if dict.contains_key("ToUnicode") {
                 if tounicode_has_forbidden_codepoints(file, dict) {
                     report.push(
                         std_name,
-                        "ISO 14289-1, 7.21.7",
+                        unicode_clause,
                         "font /ToUnicode CMap must not map glyphs to U+0000, U+FEFF, or U+FFFE",
                         id,
                     );
@@ -6468,7 +8772,7 @@ fn check_font_dict_pdfua(
             } else if !has_standard_unicode_encoding(file, dict, subtype.as_bytes()) {
                 report.push(
                     std_name,
-                    "ISO 14289-1, 7.21.7",
+                    unicode_clause,
                     "simple font without a standard Unicode-mappable encoding must include /ToUnicode",
                     id,
                 );
@@ -10386,14 +12690,616 @@ mod tests {
         assert!(
             rep.violations
                 .iter()
-                .any(|v| v.clause == "ISO 14289-1, 7.18.1" && v.message.contains("<Form>")),
-            "expected Widget inside <Form> 7.18.1 violation: {rep}"
+                .any(|v| v.clause == "ISO 14289-1, 7.18.4" && v.message.contains("<Form>")),
+            "expected Widget inside <Form> 7.18.4 violation: {rep}"
         );
         assert!(
             rep.violations
                 .iter()
                 .any(|v| v.clause == "ISO 14289-1, 7.18.1" && v.message.contains("/TU")),
             "expected Widget missing /TU 7.18.1 violation: {rep}"
+        );
+    }
+
+    #[test]
+    fn pdfua1_accepts_nested_list_and_marked_content_alt_for_figure_and_formula() {
+        let mut edit = Edit::new(&File::empty());
+
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"/Figure << /MCID 0 /Alt (Bar chart) >> BDC 0 g 0 0 10 10 re f EMC\n\
+              /Formula << /MCID 1 /ActualText (E = mc^2) >> BDC 0 g 15 0 10 10 re f EMC"
+                .to_vec(),
+        ));
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+        let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
+
+        // 7.3-t01-pass-c / 7.7-t01-pass-c: Figure & Formula with marked-content /Alt & /ActualText.
+        let mut fig = Dict::new();
+        fig.set("Type", Object::name("StructElem"));
+        fig.set("S", Object::name("Figure"));
+        fig.set("Pg", page_id);
+        fig.set("K", 0);
+        let fig_ref = edit.add(fig);
+
+        let mut formula = Dict::new();
+        formula.set("Type", Object::name("StructElem"));
+        formula.set("S", Object::name("Formula"));
+        formula.set("Pg", page_id);
+        formula.set("K", 1);
+        let formula_ref = edit.add(formula);
+
+        // 7.2-t17-pass-g: nested <L> directly inside <L>.
+        let mut inner_lbody = Dict::new();
+        inner_lbody.set("Type", Object::name("StructElem"));
+        inner_lbody.set("S", Object::name("LBody"));
+        let inner_lbody_ref = edit.add(inner_lbody);
+        let mut inner_li = Dict::new();
+        inner_li.set("Type", Object::name("StructElem"));
+        inner_li.set("S", Object::name("LI"));
+        inner_li.set("K", inner_lbody_ref);
+        let inner_li_ref = edit.add(inner_li);
+        let mut inner_l = Dict::new();
+        inner_l.set("Type", Object::name("StructElem"));
+        inner_l.set("S", Object::name("L"));
+        inner_l.set("K", inner_li_ref);
+        let inner_l_ref = edit.add(inner_l);
+        let mut outer_l = Dict::new();
+        outer_l.set("Type", Object::name("StructElem"));
+        outer_l.set("S", Object::name("L"));
+        outer_l.set("K", inner_l_ref);
+        let outer_l_ref = edit.add(outer_l);
+
+        let mut doc_se = Dict::new();
+        doc_se.set("Type", Object::name("StructElem"));
+        doc_se.set("S", Object::name("Document"));
+        doc_se.set(
+            "K",
+            vec![
+                Object::Reference(fig_ref),
+                Object::Reference(formula_ref),
+                Object::Reference(outer_l_ref),
+            ],
+        );
+        let doc_ref = edit.add(doc_se);
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        let sr_ref = edit.add(sr);
+
+        let mut mark_info = Dict::new();
+        mark_info.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+        edit.update_root(|root| {
+            root.set("MarkInfo", mark_info);
+            root.set("ViewerPreferences", vp);
+            root.set("Lang", PdfString::from_text("en-US"));
+            root.set("StructTreeRoot", sr_ref);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Valid Nested List & Descriptions".to_owned());
+        xmp.pdfua_part = Some(1);
+        xmp.write_to_edit(&mut edit);
+
+        let rep = check_conformance(&edit.commit(), Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            rep.is_conformant(),
+            "nested L inside L and Figure/Formula with BDC Alt/ActualText must pass PDF/UA-1: {rep}"
+        );
+    }
+
+    #[test]
+    fn pdfua1_catches_new_clauses_table_grid_note_ocg_filespec_annots_xfa_and_xobject() {
+        let mut edit = Edit::new(&File::empty());
+
+        // Form XObject with MCID invoked twice (7.20) + a second Reference Form XObject with /Ref.
+        let mut tagged_form_d = Dict::new();
+        tagged_form_d.set("Type", Object::name("XObject"));
+        tagged_form_d.set("Subtype", Object::name("Form"));
+        tagged_form_d.set("FormType", 1);
+        tagged_form_d.set("StructParents", 1);
+        tagged_form_d.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(20),
+                Object::Int(20),
+            ],
+        );
+        let tagged_form_ref = edit.add(Stream::new(
+            tagged_form_d,
+            b"/P << /MCID 0 >> BDC 0 g 0 0 5 5 re f EMC".to_vec(),
+        ));
+
+        let mut ref_form_d = Dict::new();
+        ref_form_d.set("Type", Object::name("XObject"));
+        ref_form_d.set("Subtype", Object::name("Form"));
+        ref_form_d.set("FormType", 1);
+        ref_form_d.set("Ref", Dict::new());
+        let _ref_form_ref = edit.add(Stream::new(ref_form_d, Vec::new()));
+
+        // TrapNet annotation (7.18.2) and PrinterMark annotation tagged via OBJR (7.18.8).
+        let mut trapnet = Dict::new();
+        trapnet.set("Type", Object::name("Annot"));
+        trapnet.set("Subtype", Object::name("TrapNet"));
+        trapnet.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(10),
+            ],
+        );
+        let trapnet_ref = edit.add(trapnet);
+
+        let mut pmark = Dict::new();
+        pmark.set("Type", Object::name("Annot"));
+        pmark.set("Subtype", Object::name("PrinterMark"));
+        pmark.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(10),
+            ],
+        );
+        let pmark_ref = edit.add(pmark);
+
+        // MediaClipData missing /CT and /Alt (7.18.6.2).
+        let mut mcd = Dict::new();
+        mcd.set("Type", Object::name("MediaClip"));
+        mcd.set("S", Object::name("MCD"));
+        let _mcd_ref = edit.add(mcd);
+
+        let mut xobjs = Dict::new();
+        xobjs.set("Fm1", tagged_form_ref);
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let content = edit.add(Stream::new(Dict::new(), b"/Fm1 Do /Fm1 Do".to_vec()));
+
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Tabs", Object::name("S"));
+        page.set("Resources", res);
+        page.set("Contents", content);
+        page.set(
+            "Annots",
+            vec![Object::Reference(trapnet_ref), Object::Reference(pmark_ref)],
+        );
+        edit.insert_page(0, page).expect("page");
+        let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
+
+        // Irregular table (row 0 has 1 TH without /Scope, row 1 has 2 TDs) + THead without TBody.
+        let mut th = Dict::new();
+        th.set("Type", Object::name("StructElem"));
+        th.set("S", Object::name("TH"));
+        let th_ref = edit.add(th);
+        let mut tr1 = Dict::new();
+        tr1.set("Type", Object::name("StructElem"));
+        tr1.set("S", Object::name("TR"));
+        tr1.set("K", th_ref);
+        let tr1_ref = edit.add(tr1);
+        let mut thead = Dict::new();
+        thead.set("Type", Object::name("StructElem"));
+        thead.set("S", Object::name("THead"));
+        thead.set("K", tr1_ref);
+        let thead_ref = edit.add(thead);
+
+        let mut td1 = Dict::new();
+        td1.set("Type", Object::name("StructElem"));
+        td1.set("S", Object::name("TD"));
+        let td1_ref = edit.add(td1);
+        let mut td2 = Dict::new();
+        td2.set("Type", Object::name("StructElem"));
+        td2.set("S", Object::name("TD"));
+        let td2_ref = edit.add(td2);
+        let mut tr2 = Dict::new();
+        tr2.set("Type", Object::name("StructElem"));
+        tr2.set("S", Object::name("TR"));
+        tr2.set(
+            "K",
+            vec![Object::Reference(td1_ref), Object::Reference(td2_ref)],
+        );
+        let tr2_ref = edit.add(tr2);
+
+        let mut table = Dict::new();
+        table.set("Type", Object::name("StructElem"));
+        table.set("S", Object::name("Table"));
+        table.set(
+            "K",
+            vec![Object::Reference(thead_ref), Object::Reference(tr2_ref)],
+        );
+        let table_ref = edit.add(table);
+
+        // Two unnumbered <H> siblings under <Document> (7.4.4).
+        let mut h_a = Dict::new();
+        h_a.set("Type", Object::name("StructElem"));
+        h_a.set("S", Object::name("H"));
+        let h_a_ref = edit.add(h_a);
+        let mut h_b = Dict::new();
+        h_b.set("Type", Object::name("StructElem"));
+        h_b.set("S", Object::name("H"));
+        let h_b_ref = edit.add(h_b);
+
+        // Two <Note> elements: one missing /ID, two sharing duplicate /ID (7.9).
+        let mut note_no_id = Dict::new();
+        note_no_id.set("Type", Object::name("StructElem"));
+        note_no_id.set("S", Object::name("Note"));
+        let note_no_id_ref = edit.add(note_no_id);
+
+        let mut objr_pm = Dict::new();
+        objr_pm.set("Type", Object::name("OBJR"));
+        objr_pm.set("Obj", pmark_ref);
+        let mut p_pm = Dict::new();
+        p_pm.set("Type", Object::name("StructElem"));
+        p_pm.set("S", Object::name("P"));
+        p_pm.set("Pg", page_id);
+        p_pm.set("K", vec![Object::Int(0), Object::from(objr_pm)]);
+        let p_pm_ref = edit.add(p_pm);
+
+        let mut doc_se = Dict::new();
+        doc_se.set("Type", Object::name("StructElem"));
+        doc_se.set("S", Object::name("Document"));
+        doc_se.set(
+            "K",
+            vec![
+                Object::Reference(table_ref),
+                Object::Reference(h_a_ref),
+                Object::Reference(h_b_ref),
+                Object::Reference(note_no_id_ref),
+                Object::Reference(p_pm_ref),
+            ],
+        );
+        let doc_ref = edit.add(doc_se);
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        let sr_ref = edit.add(sr);
+
+        // Dynamic XFA (7.15).
+        let xfa_stream = edit.add(Stream::new(
+            Dict::new(),
+            b"<xdp><config><acrobat><acrobat7><dynamicRender>required</dynamicRender></acrobat7></acrobat></config></xdp>".to_vec(),
+        ));
+        let mut acro = Dict::new();
+        acro.set("XFA", xfa_stream);
+
+        // OCG /OCProperties /D missing /Name and carrying /AS (7.10).
+        let mut oc_d = Dict::new();
+        oc_d.set("AS", Vec::<Object>::new());
+        let mut oc_props = Dict::new();
+        oc_props.set("D", oc_d);
+
+        // Embedded Filespec missing /UF (7.11).
+        let ef_stream = edit.add(Stream::new(Dict::new(), b"hi".to_vec()));
+        let mut ef = Dict::new();
+        ef.set("F", ef_stream);
+        let mut fs_dict = Dict::new();
+        fs_dict.set("Type", Object::name("Filespec"));
+        fs_dict.set("F", PdfString::from_text("note.txt"));
+        fs_dict.set("EF", ef);
+        let fs_ref = edit.add(fs_dict);
+        let mut ef_tree = Dict::new();
+        ef_tree.set(
+            "Names",
+            vec![
+                Object::from(PdfString::from_text("note.txt")),
+                Object::Reference(fs_ref),
+            ],
+        );
+        let mut names_dict = Dict::new();
+        names_dict.set("EmbeddedFiles", ef_tree);
+
+        let mut mark_info = Dict::new();
+        mark_info.set("Marked", true);
+        let mut vp = Dict::new();
+        vp.set("DisplayDocTitle", true);
+        edit.update_root(|root| {
+            root.set("MarkInfo", mark_info);
+            root.set("ViewerPreferences", vp);
+            root.set("Lang", PdfString::from_text("en-US"));
+            root.set("StructTreeRoot", sr_ref);
+            root.set("AcroForm", acro);
+            root.set("OCProperties", oc_props);
+            root.set("Names", names_dict);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("Clause Coverage Test".to_owned());
+        xmp.pdfua_part = Some(1);
+        xmp.write_to_edit(&mut edit);
+
+        let rep = check_conformance(&edit.commit(), Conformance::pdf_ua(PdfUaLevel::Ua1));
+        for expected_clause in [
+            "ISO 14289-1, 7.2",
+            "ISO 14289-1, 7.4.4",
+            "ISO 14289-1, 7.5",
+            "ISO 14289-1, 7.9",
+            "ISO 14289-1, 7.10",
+            "ISO 14289-1, 7.11",
+            "ISO 14289-1, 7.15",
+            "ISO 14289-1, 7.18.2",
+            "ISO 14289-1, 7.18.6.2",
+            "ISO 14289-1, 7.18.8",
+            "ISO 14289-1, 7.20",
+        ] {
+            assert!(
+                rep.violations.iter().any(|v| v.clause == expected_clause),
+                "expected {expected_clause} violation in report: {rep}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdfua2_uses_only_iso_14289_2_clauses_and_catches_namespace_h_list_formula_and_sd_rules() {
+        let base = make_pdfa4_file(true, false, &[]);
+        let mut edit = Edit::new(&base);
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+
+        // Internal GoTo link missing /SD (8.8) + bookmark missing /SD (8.8) + FileAttachment missing /AFRelationship (8.9.2.4.10).
+        let mut goto_act = Dict::new();
+        goto_act.set("S", Object::name("GoTo"));
+        goto_act.set("D", vec![Object::Reference(page_id), Object::name("Fit")]);
+        let mut link_annot = Dict::new();
+        link_annot.set("Type", Object::name("Annot"));
+        link_annot.set("Subtype", Object::name("Link"));
+        link_annot.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(50),
+                Object::Int(15),
+            ],
+        );
+        link_annot.set("A", goto_act.clone());
+        let link_ref = edit.add(link_annot);
+
+        let mut fa_fs = Dict::new();
+        fa_fs.set("Type", Object::name("Filespec"));
+        fa_fs.set("UF", PdfString::from_text("a.txt"));
+        let mut fa_annot = Dict::new();
+        fa_annot.set("Type", Object::name("Annot"));
+        fa_annot.set("Subtype", Object::name("FileAttachment"));
+        fa_annot.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(20),
+                Object::Int(20),
+                Object::Int(40),
+            ],
+        );
+        fa_annot.set("FS", fa_fs);
+        let fa_ref = edit.add(fa_annot);
+
+        edit.update_dict(page_id, |d| {
+            d.set(
+                "Annots",
+                vec![Object::Reference(link_ref), Object::Reference(fa_ref)],
+            );
+        })
+        .expect("page annots");
+
+        let mut outline_item = Dict::new();
+        outline_item.set("Title", PdfString::from_text("Intro"));
+        outline_item.set("A", goto_act);
+        let outline_item_ref = edit.add(outline_item);
+        let mut outlines = Dict::new();
+        outlines.set("First", outline_item_ref);
+        outlines.set("Last", outline_item_ref);
+        let outlines_ref = edit.add(outlines);
+
+        // Unnumbered <H> (8.2.5.12), labeled <L> without /ListNumbering (8.2.5.25),
+        // <Formula> without /Alt or MathML /AF (8.2.5.29), and <Document> missing PDF 2.0 /NS (8.2.5.2).
+        let mut h_el = Dict::new();
+        h_el.set("Type", Object::name("StructElem"));
+        h_el.set("S", Object::name("H"));
+        let h_ref = edit.add(h_el);
+
+        let mut lbl_el = Dict::new();
+        lbl_el.set("Type", Object::name("StructElem"));
+        lbl_el.set("S", Object::name("Lbl"));
+        let lbl_ref = edit.add(lbl_el);
+        let mut li_el = Dict::new();
+        li_el.set("Type", Object::name("StructElem"));
+        li_el.set("S", Object::name("LI"));
+        li_el.set("K", lbl_ref);
+        let li_ref = edit.add(li_el);
+        let mut l_el = Dict::new();
+        l_el.set("Type", Object::name("StructElem"));
+        l_el.set("S", Object::name("L"));
+        l_el.set("K", li_ref);
+        let l_ref = edit.add(l_el);
+
+        let mut formula_el = Dict::new();
+        formula_el.set("Type", Object::name("StructElem"));
+        formula_el.set("S", Object::name("Formula"));
+        let formula_ref = edit.add(formula_el);
+
+        let mut doc_el = Dict::new();
+        doc_el.set("Type", Object::name("StructElem"));
+        doc_el.set("S", Object::name("Document"));
+        doc_el.set(
+            "K",
+            vec![
+                Object::Reference(h_ref),
+                Object::Reference(l_ref),
+                Object::Reference(formula_ref),
+            ],
+        );
+        let doc_ref = edit.add(doc_el);
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        let sr_ref = edit.add(sr);
+
+        let mut mark_info = Dict::new();
+        mark_info.set("Marked", true);
+        edit.update_root(|root| {
+            root.set("MarkInfo", mark_info);
+            root.set("Lang", PdfString::from_text("en-US"));
+            root.set("StructTreeRoot", sr_ref);
+            root.set("Outlines", outlines_ref);
+        });
+        let mut xmp = XmpPacket::new();
+        xmp.title = Some("UA-2 Checks".to_owned());
+        xmp.pdfua_part = Some(2);
+        xmp.pdfua_rev = Some("2024".to_owned());
+        xmp.write_to_edit(&mut edit);
+
+        let rep = check_conformance(&edit.commit(), Conformance::pdf_ua(PdfUaLevel::Ua2));
+        assert!(
+            rep.violations
+                .iter()
+                .all(|v| v.clause.starts_with("ISO 14289-2,")),
+            "PDF/UA-2 mode must NEVER emit ISO 14289-1 clauses: {rep}"
+        );
+        for expected_clause in [
+            "ISO 14289-2, 8.2.5.2",
+            "ISO 14289-2, 8.2.5.12",
+            "ISO 14289-2, 8.2.5.25",
+            "ISO 14289-2, 8.2.5.29",
+            "ISO 14289-2, 8.8",
+            "ISO 14289-2, 8.9.2.4.10",
+            "ISO 14289-2, 8.11.2",
+        ] {
+            assert!(
+                rep.violations.iter().any(|v| v.clause == expected_clause),
+                "expected {expected_clause} violation in PDF/UA-2 report: {rep}"
+            );
+        }
+    }
+
+    #[test]
+    fn pdfa1_and_pdfua_validate_charset_cidset_cmap_and_truetype_encoding() {
+        let mut edit = Edit::new(&File::empty());
+
+        // 1. Minimal embedded Type 1 subset font with incomplete /CharSet (missing /B).
+        let raw_t1 = b"%!PS-AdobeFont-1.0: SubT1 001.000\n\
+            /FontName /SubT1 def\n\
+            /FontType 1 def\n\
+            /FontMatrix [0.001 0 0 0.001 0 0] def\n\
+            /FontBBox [0 0 500 700] def\n\
+            /lenIV -1 def\n\
+            /CharStrings 3 dict dup begin\n\
+            /.notdef 1 RD \x0e ND\n\
+            /A 1 RD \x0e ND\n\
+            /B 1 RD \x0e ND\n\
+            end\n"
+            .to_vec();
+        let mut t1_stream_dict = Dict::new();
+        t1_stream_dict.set("Length1", raw_t1.len() as i64);
+        t1_stream_dict.set("Length2", 0);
+        t1_stream_dict.set("Length3", 0);
+        let t1_file_ref = edit.add(Stream::new(t1_stream_dict, raw_t1));
+        let mut t1_fd = Dict::new();
+        t1_fd.set("Type", Object::name("FontDescriptor"));
+        t1_fd.set("FontName", Object::name("ABCDEF+SubT1"));
+        t1_fd.set("Flags", 32);
+        t1_fd.set("FontFile", t1_file_ref);
+        t1_fd.set("CharSet", PdfString::from_text("/A"));
+        let t1_fd_ref = edit.add(t1_fd);
+        let mut t1_font = Dict::new();
+        t1_font.set("Type", Object::name("Font"));
+        t1_font.set("Subtype", Object::name("Type1"));
+        t1_font.set("BaseFont", Object::name("ABCDEF+SubT1"));
+        t1_font.set("Encoding", Object::name("WinAnsiEncoding"));
+        t1_font.set("FontDescriptor", t1_fd_ref);
+        let t1_font_ref = edit.add(t1_font);
+
+        // 2. Non-symbolic TrueType font with forbidden /Encoding /StandardEncoding (7.21.6 / 8.4.5.7).
+        let dummy_ttf_ref = edit.add(Stream::new(Dict::new(), b"not-a-ttf".to_vec()));
+        let mut tt_fd = Dict::new();
+        tt_fd.set("Type", Object::name("FontDescriptor"));
+        tt_fd.set("FontName", Object::name("BadTT"));
+        tt_fd.set("Flags", 32);
+        tt_fd.set("FontFile2", dummy_ttf_ref);
+        let tt_fd_ref = edit.add(tt_fd);
+        let mut tt_font = Dict::new();
+        tt_font.set("Type", Object::name("Font"));
+        tt_font.set("Subtype", Object::name("TrueType"));
+        tt_font.set("BaseFont", Object::name("BadTT"));
+        tt_font.set("Encoding", Object::name("StandardEncoding"));
+        tt_font.set("FontDescriptor", tt_fd_ref);
+        let tt_font_ref = edit.add(tt_font);
+
+        // 3. Type0 font referencing non-predefined CMap /CustomCMap without embedding it (7.21.3.3).
+        let mut t0_font = Dict::new();
+        t0_font.set("Type", Object::name("Font"));
+        t0_font.set("Subtype", Object::name("Type0"));
+        t0_font.set("BaseFont", Object::name("BadT0"));
+        t0_font.set("Encoding", Object::name("CustomCMap"));
+        let t0_font_ref = edit.add(t0_font);
+
+        let mut fonts = Dict::new();
+        fonts.set("F1", t1_font_ref);
+        fonts.set("F2", tt_font_ref);
+        fonts.set("F3", t0_font_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"/P << /MCID 0 >> BDC BT /F1 12 Tf (A) Tj /F2 12 Tf (A) Tj /F3 12 Tf <0041> Tj ET EMC"
+                .to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+
+        let doc = edit.commit();
+        let ua1 = check_conformance(&doc, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        for clause in [
+            "ISO 14289-1, 7.21.3.3",
+            "ISO 14289-1, 7.21.4.2",
+            "ISO 14289-1, 7.21.6",
+        ] {
+            assert!(
+                ua1.violations.iter().any(|v| v.clause == clause),
+                "expected {clause} violation in PDF/UA-1 report: {ua1}"
+            );
+        }
+        let pdfa1 = check_conformance(&doc, Conformance::pdf_a(PdfALevel::A1b));
+        assert!(
+            pdfa1
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-1, 6.3.5" && v.message.contains("/CharSet")),
+            "expected incomplete /CharSet to fail ISO 19005-1, 6.3.5: {pdfa1}"
         );
     }
 }

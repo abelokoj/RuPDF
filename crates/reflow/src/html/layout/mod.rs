@@ -12,6 +12,7 @@ mod table;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use rayon::prelude::*;
 use rupdf_core::{CancelToken, Cancelled};
 
 use super::boxes::{BoxId, BoxKind, BoxTree, LayoutBox, Replaced};
@@ -24,8 +25,8 @@ use super::math::MathLayout;
 use super::pages::{Cursor, Slice, Slicer};
 use super::resource::{Fonts, Graphic};
 use floats::Floats;
-use inline::Shaped;
 pub(super) use inline::{InlineBox, LineContent, RunGlyph, TextRun};
+use inline::{Shaped, WordShapeCache};
 pub(super) use table::TableParts;
 
 /// Most boxes that one chapter may lay out, counting those that are measured more than once.
@@ -253,6 +254,9 @@ pub(super) struct Strip {
     pub(super) is_cut: bool,
 }
 
+/// Minimum number of paragraph boxes in one chapter before shaping runs in parallel.
+const PARALLEL_SHAPE_MIN_PARAGRAPHS: usize = 32;
+
 /// Lays out a tree of boxes as one strip.
 pub(super) fn lay_out(
     tree: &BoxTree,
@@ -260,6 +264,31 @@ pub(super) fn lay_out(
     room: &Room,
     cancel: &CancelToken,
 ) -> Result<Strip, Cancelled> {
+    let paragraphs = tree.line_paragraphs();
+    let shaped = if paragraphs.len() >= PARALLEL_SHAPE_MIN_PARAGRAPHS {
+        let map: HashMap<BoxId, Arc<Shaped>> = paragraphs
+            .par_iter()
+            .map_init(WordShapeCache::default, |cache, &(id, paragraph)| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                let styles: Vec<Arc<Style>> = paragraph
+                    .spans
+                    .iter()
+                    .map(|span| Arc::clone(&span.style))
+                    .collect();
+                Some((
+                    id,
+                    Arc::new(Shaped::new_cached(paragraph, styles, fonts, cache)),
+                ))
+            })
+            .flatten()
+            .collect();
+        cancel.check()?;
+        map
+    } else {
+        HashMap::new()
+    };
     let mut layouter = Layouter {
         tree,
         fonts,
@@ -268,7 +297,8 @@ pub(super) fn lay_out(
         layouts: 0,
         is_cancelled: false,
         in_columns: false,
-        shaped: HashMap::new(),
+        shaped,
+        word_cache: WordShapeCache::default(),
         intrinsic: HashMap::new(),
         known: HashMap::new(),
         cell_borders: HashMap::new(),
@@ -292,6 +322,8 @@ struct Layouter<'l> {
     in_columns: bool,
     /// Shaped paragraphs that were measured but not laid out yet.
     shaped: HashMap<BoxId, Arc<Shaped>>,
+    /// Per-layout word-shaping cache for sequential shaping paths.
+    word_cache: WordShapeCache,
     /// Smallest and largest useful width of boxes.
     intrinsic: HashMap<BoxId, (f32, f32)>,
     known: HashMap<SizeKey, Arc<Fragment>>,

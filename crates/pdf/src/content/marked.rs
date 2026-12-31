@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use rupdf_display::{Event, MetatextKind, StructureRole};
+use rupdf_display::{
+    Event, ListNumbering, MetatextKind, StructureAttributes, StructureRole, TableScope,
+};
 
 use super::interpret::Interpreter;
 use super::operation::Properties;
@@ -28,6 +30,7 @@ struct Element {
     /// Descriptions that hold for the whole element.
     texts: Vec<(MetatextKind, Arc<str>)>,
     language: Option<Arc<str>>,
+    attrs: Option<Box<StructureAttributes>>,
 }
 
 /// The elements from the root of the structure tree to one element.
@@ -218,13 +221,137 @@ impl Tags {
                 clean_name.push_str(&format!(";RowSpan={row_span};ColSpan={col_span}"));
             }
         }
+        let language = read::text(file, dict, "Lang");
+        let texts = descriptions(file, dict);
+        let attrs = self.read_structure_attributes(file, dict, &texts, language.as_deref());
         Element {
             role,
             name: shared(&clean_name),
             index,
-            texts: descriptions(file, dict),
-            language: read::text(file, dict, "Lang").map(Arc::from),
+            texts,
+            language: language.map(Arc::from),
+            attrs,
         }
+    }
+
+    fn read_structure_attributes(
+        &self,
+        file: &File,
+        dict: &Dict,
+        texts: &[(MetatextKind, Arc<str>)],
+        language: Option<&str>,
+    ) -> Option<Box<StructureAttributes>> {
+        let mut attrs = StructureAttributes::default();
+        for (kind, text) in texts {
+            match kind {
+                MetatextKind::Alternate => attrs.alt = Some(text.to_string()),
+                MetatextKind::ActualText => attrs.actual_text = Some(text.to_string()),
+                MetatextKind::Expansion => attrs.expansion = Some(text.to_string()),
+                MetatextKind::Title => attrs.title = Some(text.to_string()),
+            }
+        }
+        if let Some(lang) = language {
+            attrs.language = Some(lang.to_owned());
+        }
+        if let Some(id_bytes) = file.get(dict, "ID").as_string() {
+            let id_str = String::from_utf8_lossy(id_bytes).into_owned();
+            if !id_str.is_empty() {
+                attrs.id = Some(id_str);
+            }
+        }
+        let apply_attr_dict = |attr: &Dict, attrs: &mut StructureAttributes| {
+            let owner = read::name(file, attr, "O");
+            match owner.as_ref().map(Name::as_bytes) {
+                Some(b"Table") => {
+                    if let Some(scope) = read::name(file, attr, "Scope") {
+                        attrs.table_scope = match scope.as_bytes() {
+                            b"Row" => Some(TableScope::Row),
+                            b"Column" => Some(TableScope::Column),
+                            b"Both" => Some(TableScope::Both),
+                            _ => attrs.table_scope,
+                        };
+                    }
+                    if let Some(r) = file.get(attr, "RowSpan").as_int()
+                        && r > 1
+                    {
+                        attrs.row_span = u32::try_from(r).ok().map(|v| v.min(256));
+                    }
+                    if let Some(c) = file.get(attr, "ColSpan").as_int()
+                        && c > 1
+                    {
+                        attrs.col_span = u32::try_from(c).ok().map(|v| v.min(256));
+                    }
+                    if let Object::Array(hdrs) = file.get(attr, "Headers") {
+                        for item in hdrs.iter() {
+                            if let Some(bytes) = file.resolve(item).as_string() {
+                                let s = String::from_utf8_lossy(bytes).into_owned();
+                                if !s.is_empty() {
+                                    attrs.headers.push(s);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(summary) = read::text(file, attr, "Summary") {
+                        attrs.table_summary = Some(summary);
+                    }
+                }
+                Some(b"List") => {
+                    if let Some(num) = read::name(file, attr, "ListNumbering") {
+                        attrs.list_numbering = match num.as_bytes() {
+                            b"None" => Some(ListNumbering::None),
+                            b"Disc" => Some(ListNumbering::Disc),
+                            b"Circle" => Some(ListNumbering::Circle),
+                            b"Square" => Some(ListNumbering::Square),
+                            b"Decimal" => Some(ListNumbering::Decimal),
+                            b"UpperRoman" => Some(ListNumbering::UpperRoman),
+                            b"LowerRoman" => Some(ListNumbering::LowerRoman),
+                            b"UpperAlpha" => Some(ListNumbering::UpperAlpha),
+                            b"LowerAlpha" => Some(ListNumbering::LowerAlpha),
+                            _ => attrs.list_numbering,
+                        };
+                    }
+                }
+                _ => {}
+            }
+        };
+        let apply_attr_obj = |obj: &Object, attrs: &mut StructureAttributes| match file.resolve(obj)
+        {
+            Object::Dict(d) => apply_attr_dict(&d, attrs),
+            Object::Array(items) => {
+                for item in items.iter() {
+                    if let Object::Dict(d) = file.resolve(item) {
+                        apply_attr_dict(&d, attrs);
+                    }
+                }
+            }
+            _ => {}
+        };
+        if let Some(root) = self.root.as_dict()
+            && let Object::Dict(class_map) = file.get(root, "ClassMap")
+            && let Some(c_obj) = dict.get("C")
+        {
+            match file.resolve(c_obj) {
+                Object::Name(class_name) => {
+                    if let Some(mapped) = class_map.get_bytes(class_name.as_bytes()) {
+                        apply_attr_obj(mapped, &mut attrs);
+                    }
+                }
+                Object::Array(items) => {
+                    for item in items.iter() {
+                        if let Object::Name(class_name) = file.resolve(item)
+                            && let Some(mapped) = class_map.get_bytes(class_name.as_bytes())
+                        {
+                            apply_attr_obj(mapped, &mut attrs);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(a_obj) = dict.get("A") {
+            apply_attr_obj(a_obj, &mut attrs);
+        }
+        (attrs != StructureAttributes::default()).then(|| Box::new(attrs))
     }
 
     /// Reads `/O /Table` `/RowSpan` and `/ColSpan` attributes from `/ClassMap` (`/C`) and direct
@@ -372,6 +499,7 @@ impl Interpreter<'_, '_> {
                     index: 0,
                     texts: Vec::new(),
                     language: None,
+                    attrs: None,
                 })]);
             } else if let (Some(key), Some(mcid)) = (
                 self.frame.struct_parents,
@@ -481,6 +609,7 @@ impl Interpreter<'_, '_> {
                 role: element.role,
                 name: Arc::clone(&element.name),
                 index: element.index,
+                attrs: element.attrs.clone(),
             });
             for (kind, text) in &element.texts {
                 self.emit(Event::BeginMetatext {

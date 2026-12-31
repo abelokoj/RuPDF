@@ -121,5 +121,5 @@ Key improvements in `@rupdf/wasm`:
 | `clean -U` / `-O` without `-E` | Silently writes unencrypted file | Automatically defaults to **`aes-256`** encryption |
 | `draw` `%d` numbering &amp; upper page range | Actual 1-based page number, clamping `1-9999` | Matches `mutool`. `%d` uses actual 1-based page numbers, and upper bounds clamp to page count |
 | Memory safety & concurrency | C library, per-thread `fz_context` | `#![forbid(unsafe_code)]`, `Send + Sync` immutable snapshots, Rayon parallelism |
-| Office, EPS &amp; extended formats | `.ods`/`.eps` limited | Native `.eps` read/write (`DocumentFormat::Eps`/`OutputFormat::Eps`), lean `ruoffice` crate, plus `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.hwpx`, `.doc`, `.xls`, `.ppt`, `.djvu`, `.ofd`, `.chm`, `.rtf`, `.eml` |
+| Office, EPS &amp; extended formats | `.ods`/`.eps` limited | Native `.eps` read/write (`DocumentFormat::Eps`/`OutputFormat::Eps`), lean `ruoffice` crate, plus `.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`, `.hwpx`, `.doc`, `.xls`, `.ppt`, `.djvu` (`IW44`/`TXTz`/`DIRM`, `JB2` unsupported), `.ofd`, `.chm`, `.rtf`, `.eml` |
 | Built-in RAG, MCP & Validation | Requires external tools | Native `rupdf chunks`, `rupdf validate`, `rupdf pdfa`, `rupdf pdfx`, `rupdf intel`, and `rupdf-mcp` |

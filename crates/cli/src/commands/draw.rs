@@ -48,12 +48,12 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options,
+    AtomicOutputPath, OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options,
     extract_pdf_text_page_direct, format_page_error_with_hint, hex_lower, is_avif_file,
-    is_null_output, is_pixmap_blank, is_stext_backed_format, merged_resource_dirs,
-    page_options_for_stext_format, page_options_with_form_limit, parse_byte_size, parse_colorspace,
-    parse_hex_rgb, parse_reading_order_arg, pixmap_image_header, pixmap_into_image_data,
-    resolve_max_form_expansions,
+    is_null_output, is_pixmap_blank, is_single_file_output_format, is_stext_backed_format,
+    merged_resource_dirs, page_options_for_stext_format, page_options_with_form_limit,
+    parse_byte_size, parse_colorspace, parse_hex_rgb, parse_reading_order_arg, pixmap_image_header,
+    pixmap_into_image_data, resolve_max_form_expansions,
 };
 use crate::pages::parse_page_ranges;
 
@@ -83,6 +83,7 @@ const DRAW_LONG: &[LongFlag] = &[
     LongFlag::value("separations"),
     LongFlag::value("clip"),
     LongFlag::value("order"),
+    LongFlag::switch("keep-hyphens"),
     LongFlag::value("max-form-expansions"),
     LongFlag::switch("strict-warnings"),
 ];
@@ -167,6 +168,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         .long_value("order")
         .map(parse_reading_order_arg)
         .transpose()?;
+    let keep_hyphens = parsed.has_long("keep-hyphens");
 
     let memory_limit = parsed.value('m').map(parse_byte_size).transpose()?;
     let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
@@ -229,6 +231,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     {
         return Err(CliError::usage(format!(
             "--order is only supported for text and office output formats, not {}",
+            target.name()
+        )));
+    }
+    if keep_hyphens && !matches!(target, TargetFormat::Standard(fmt) if is_stext_backed_format(fmt))
+    {
+        return Err(CliError::usage(format!(
+            "--keep-hyphens is only supported for text and office output formats, not {}",
             target.name()
         )));
     }
@@ -1478,6 +1487,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if let Some((order_tok, _)) = reading_order {
                 opt_parts.push(format!("reading-order={order_tok}"));
             }
+            if keep_hyphens {
+                opt_parts.push("dehyphenate=no".to_owned());
+            }
             let merged_opts = opt_parts.join(",");
             let mut writer_opts = if merged_opts.is_empty() {
                 WriterOptions::default()
@@ -1534,22 +1546,17 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             if !has_extra_writer_opts
                 && per_page_pattern.is_none()
                 && let Some((stext_fmt, stext_opts)) =
-                    direct_text_format_config(fmt, reading_order, doc.limits())
+                    direct_text_format_config(fmt, reading_order, keep_hyphens, doc.limits())
             {
+                let mut staged_text_output: Option<AtomicOutputPath> = None;
                 let sink = match output_path {
                     Some(p) if is_null_output(p) => TextOutputSink::Discard,
                     Some("-") | None => TextOutputSink::Memory(Vec::new()),
                     Some(path) => {
-                        let dest = PathBuf::from(path);
-                        if let Some(parent) = dest.parent()
-                            && !parent.as_os_str().is_empty()
-                        {
-                            fs::create_dir_all(parent)?;
-                        }
-                        TextOutputSink::File(BufWriter::with_capacity(
-                            64 * 1024,
-                            FsFile::create(&dest)?,
-                        ))
+                        let staging = AtomicOutputPath::new(path)?;
+                        let file = FsFile::create(staging.temp_path())?;
+                        staged_text_output = Some(staging);
+                        TextOutputSink::File(BufWriter::with_capacity(64 * 1024, file))
                     }
                 };
                 let output_opts = StextOutputOptions {
@@ -1732,7 +1739,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     }
                 }
                 match finished_sink {
-                    TextOutputSink::File(mut file) => file.flush()?,
+                    TextOutputSink::File(mut file) => {
+                        file.flush()?;
+                        drop(file);
+                        if let Some(staging) = staged_text_output {
+                            staging.commit()?;
+                        }
+                    }
                     TextOutputSink::Memory(data) if !json_mode => {
                         io.stdout.write_all(&data)?;
                         io.stdout.flush()?;
@@ -1745,6 +1758,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     Output(rupdf_output::SharedBuffer),
                 }
 
+                // Declare staging guard before `shared_writer` so any early error drops the writer
+                // and closes its file handle before `AtomicOutputPath::drop` unlinks the temp file.
+                let mut staged_output: Option<AtomicOutputPath> = None;
                 let (mut shared_writer, mem_buf) = if per_page_pattern.is_some() {
                     (None, None)
                 } else if fmt == OutputFormat::Pdf {
@@ -1756,7 +1772,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             let (s, b) = rupdf::Sink::memory();
                             (s, Some(CollectedBuf::Facade(b)))
                         }
-                        Some(path) => (rupdf::Sink::path(PathBuf::from(path)), None),
+                        Some(path) => {
+                            let staging = AtomicOutputPath::new(path)?;
+                            let sink = rupdf::Sink::path(staging.temp_path().to_path_buf());
+                            staged_output = Some(staging);
+                            (sink, None)
+                        }
                     };
                     (
                         Some(rupdf::create_writer(fmt, writer_opts.clone(), sink)?),
@@ -1769,6 +1790,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         Some("-") | None => {
                             let (s, b) = Sink::memory();
                             (s, Some(CollectedBuf::Output(b)))
+                        }
+                        Some(path) if is_single_file_output_format(fmt) => {
+                            let staging = AtomicOutputPath::new(path)?;
+                            let sink = Sink::path(staging.temp_path().to_path_buf());
+                            staged_output = Some(staging);
+                            (sink, None)
                         }
                         Some(path) => (Sink::path(PathBuf::from(path)), None),
                     };
@@ -1949,6 +1976,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 if let Some(writer) = shared_writer {
                     writer.finish()?;
                 }
+                if let Some(staging) = staged_output {
+                    staging.commit()?;
+                }
                 for warning in writer_diagnostics.take() {
                     record_draw_warning(io, &mut warnings, quiet, warning)?;
                 }
@@ -2072,6 +2102,7 @@ impl Write for TextOutputSink {
 fn direct_text_format_config(
     fmt: OutputFormat,
     reading_order: Option<(&str, ReadingOrder)>,
+    keep_hyphens: bool,
     limits: Limits,
 ) -> Option<(StextFormat, StextOptions)> {
     let (stext_fmt, mut stext_opts) = match fmt {
@@ -2103,6 +2134,9 @@ fn direct_text_format_config(
     };
     if let Some((_, order)) = reading_order {
         stext_opts.reading_order = order;
+    }
+    if keep_hyphens {
+        stext_opts.dehyphenate = false;
     }
     stext_opts.limits = limits;
     Some((stext_fmt, stext_opts))
@@ -4240,6 +4274,7 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            -k <mode>      OCR deskew mode (auto, 0=off)\n\
            --order <mode> Text reading order for text/office outputs: auto, stream, layout, visual, tags\n\
+           --keep-hyphens Preserve trailing line-break hyphens without dehyphenating\n\
            --max-form-expansions <N> Override per-page Form XObject expansion limit (default: 1000000)\n\
            --strict-warnings Exit non-zero (3) when any warning is emitted\n\
            -i             Ignore per-page errors and continue\n\

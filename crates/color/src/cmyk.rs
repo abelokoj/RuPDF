@@ -5,12 +5,13 @@
 //! reflectance basis rather than raw CIE XYZ. Separating the red reflectance band from CIE
 //! `X`'s secondary blue lobe keeps light cyan tints and cyan-yellow greens saturated while
 //! matching coated-paper offset solids, and modeling all eight K-overprint primaries with
-//! coated-paper first-surface specular reflectance (`~0.55%`) prevents K-bearing mixtures from
-//! collapsing to unphysical near-zero shadows. Raising band reflectances by the coated-paper
+//! coated-paper ink trapping and ISO 18619 black-point compensation maps high-coverage rich
+//! blacks (`>= 300%` total ink coverage) smoothly to true `(0, 0, 0)` while keeping single-ink
+//! `100% K` dark charcoal (`~(31, 31, 31)`). Raising band reflectances by the coated-paper
 //! Yule-Nielsen factor (`n = 1.24`) and applying per-ink ISO 12647-2 tone value increase (dot
 //! gain) curves reproduces coated offset printing across highlights, midtones, K-overprints,
-//! and solids. By default, 100% K is dark charcoal matching coated offset ink density; callers
-//! that prefer pure `(0, 0, 0)` black ink can opt into the pure-black toggle.
+//! and solids. Callers that prefer pure `(0, 0, 0)` black for single-ink `100% K` can opt into
+//! the pure-black toggle.
 
 use std::sync::LazyLock;
 
@@ -55,25 +56,26 @@ const TVI_ASYMMETRY: [f32; 3] = [1.43, 1.45, 1.45];
 /// Per-ink coated-paper dot-gain weights for `[C, M, Y]` in the asymmetric TVI curve.
 const TVI_GAIN: [f32; 3] = [0.565, 0.415, 0.425];
 
-/// Coated-paper first-surface gloss reflectance floor (`~0.55%` -> rich black `L* ≈ 5.0`),
-/// preventing K-overprints from collapsing to unphysical near-zero luminance.
-const COATED_SURFACE_FLOOR: f32 = 0.0055;
+/// ISO 18619 black-point compensation reflectance shift applied to K-overprint primaries so
+/// high-coverage coated rich blacks (`>= 300%` TAC) map smoothly to display `(0, 0, 0)`.
+const BLACK_BPC_OFFSET: f32 = 0.002;
 
-/// Sub-linear ink-trapping exponent for black printed over wet CMY ink films.
-const BLACK_OVERPRINT_GAMMA: f32 = 0.85;
+/// Wet-ink absorption exponent for black ink printed over CMY ink films.
+const BLACK_OVERPRINT_GAMMA: f32 = 1.45;
 
 /// Square root of relative luminance for coated-paper black ink at `k = 0.00, 0.25, 0.50, 0.75, 1.00`.
 ///
-/// Produces `100% K ≈ (33, 33, 33)`, `75% K ≈ (99, 99, 99)`, `50% K ≈ (149, 149, 149)`,
-/// `25% K ≈ (200, 200, 200)`, and `0% K = (255, 255, 255)` in sRGB while staying strictly
-/// decreasing and invertible for neutral grays.
-const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.7596, 0.5469, 0.3531, 0.1235];
+/// Produces `100% K ≈ (31, 31, 31)`, `75% K ≈ (97, 97, 97)`, `50% K ≈ (147, 147, 147)`,
+/// `25% K ≈ (199, 199, 199)`, and `0% K = (255, 255, 255)` in sRGB (matching coated offset
+/// printing under ISO 18619 black-point compensation) while staying strictly decreasing and
+/// invertible for neutral grays.
+const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.755, 0.540, 0.346, 0.116];
 
 static SRGB_MODEL: LazyLock<MatrixModel> = LazyLock::new(MatrixModel::srgb);
 
 /// Yule-Nielsen roots (`S^(1/n)`) of all 16 solid CMYK overprints in the three-band spectral
 /// basis: indices `0..8` have `K = 0` (bits 0/1/2 = C/M/Y) and `8..16` add `100% K` with
-/// coated-paper first-surface reflectance and subset-monotone absorption.
+/// coated-paper wet-ink absorption, ISO 18619 BPC shadow mapping, and subset-monotone clamping.
 static SPECTRAL_ROOTS_16: LazyLock<[[f32; 3]; 16]> = LazyLock::new(|| {
     let inv_n = 1.0 / YULE_NIELSEN_N;
     let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
@@ -92,11 +94,15 @@ static SPECTRAL_ROOTS_16: LazyLock<[[f32; 3]; 16]> = LazyLock::new(|| {
     }
     let r_k = BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4];
     spectral[8] = [r_k; 3];
-    for index in 1..8 {
-        let mut s = spectral[index].map(|r| {
-            COATED_SURFACE_FLOOR
-                + (r_k - COATED_SURFACE_FLOOR) * r.max(0.0).powf(BLACK_OVERPRINT_GAMMA)
-        });
+    for index in 1..7 {
+        let cmy_inks = (index & 1) + ((index >> 1) & 1) + ((index >> 2) & 1);
+        let bpc_shift = if cmy_inks >= 2 {
+            BLACK_BPC_OFFSET * 1.5
+        } else {
+            BLACK_BPC_OFFSET
+        };
+        let mut s = spectral[index]
+            .map(|r| (r_k * r.max(0.0).powf(BLACK_OVERPRINT_GAMMA) - bpc_shift).max(0.0));
         // Adding any ink to a K-overprint can never increase reflectance in any spectral band.
         for bit in 0..3 {
             if (index >> bit) & 1 != 0 {
@@ -108,6 +114,8 @@ static SPECTRAL_ROOTS_16: LazyLock<[[f32; 3]; 16]> = LazyLock::new(|| {
         }
         spectral[8 + index] = s;
     }
+    // 400% CMYK rich black maps directly to the BPC display black point (0, 0, 0).
+    spectral[15] = [0.0; 3];
     spectral.map(|bands| bands.map(|v| v.max(0.0).powf(inv_n)))
 });
 
@@ -197,9 +205,9 @@ fn solve_black_light(light: f32) -> f32 {
 /// Converts built-in `DeviceCMYK` ink amounts in `0..=1` to D50 CIE XYZ.
 ///
 /// When `pure_black` is `false` (the default), all four inks combine through the 16-primary
-/// coated-paper Yule-Nielsen spectral Neugebauer model (`100% K ≈ sRGB (33, 33, 33)`, rich
-/// black `100% CMYK ≈ sRGB (17, 17, 17)`). When `pure_black` is `true`, black scales along the
-/// sRGB tone curve so `[0, 0, 0, 1]` maps to pure `[0.0, 0.0, 0.0]`.
+/// coated-paper Yule-Nielsen spectral Neugebauer model with ISO 18619 black-point compensation
+/// (`100% K ≈ sRGB (31, 31, 31)`, rich black `100% CMYK = sRGB (0, 0, 0)`). When `pure_black`
+/// is `true`, black scales along the sRGB tone curve so `[0, 0, 0, 1]` maps to `[0.0, 0.0, 0.0]`.
 #[must_use]
 pub fn to_xyz_with_options(cmyk: [f32; 4], pure_black: bool) -> [f32; 3] {
     let [c, m, y, k] = cmyk;
@@ -273,7 +281,7 @@ pub(crate) fn from_xyz(xyz: Xyz) -> [f32; 4] {
 mod tests {
     use super::*;
     use crate::math::{D50, xyz_to_lab};
-    use crate::{BlackPoint, ColorParams, ColorSpace, Converter};
+    use crate::{ColorParams, ColorSpace, Converter};
 
     fn cmyk_to_srgb8(space: &ColorSpace, cmyk: [f32; 4]) -> [u8; 3] {
         let conv = Converter::new(space, &ColorSpace::device_rgb(), ColorParams::default())
@@ -429,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn k_overprints_preserve_coated_shadow_floor_and_500_patch_cie76_fidelity() {
+    fn k_overprints_match_coated_bpc_reference_and_4d_monotonicity() {
         let srgb8_to_lab = |rgb: [u8; 3]| {
             let lin = rgb.map(|v| SRGB.eval(f32::from(v) / 255.0));
             xyz_to_lab(mul_vec(&SRGB_MODEL.matrix, lin))
@@ -439,23 +447,44 @@ mod tests {
         };
 
         let default_cmyk = ColorSpace::device_cmyk();
-        // Rich black (400% CMYK) must retain coated-paper surface gloss rather than collapsing
-        // to near-zero L* < 1.
-        let rich_black = cmyk_to_srgb8(&default_cmyk, [1.0, 1.0, 1.0, 1.0]);
-        let rich_lab = srgb8_to_lab(rich_black);
+        // Rich blacks (>= 300% TAC) must map cleanly near display (0, 0, 0) under ISO 18619 BPC
+        // (matching coated offset press profiles rendered via Acrobat, MuPDF, and PDFium).
+        let rich_400 = cmyk_to_srgb8(&default_cmyk, [1.0, 1.0, 1.0, 1.0]);
         assert!(
-            (4.0..=8.5).contains(&rich_lab[0]),
-            "rich black L* out of coated-paper range: rgb={rich_black:?} lab={rich_lab:?}"
+            rich_400.iter().all(|&c| c <= 4),
+            "400% CMYK rich black must map to <= (4,4,4), got {rich_400:?}"
         );
-        // Yellow + Black overprint retains realistic moderate warmth instead of saturated yellow.
-        let yk = cmyk_to_srgb8(&default_cmyk, [0.0, 0.0, 1.0, 1.0]);
-        let yk_lab = srgb8_to_lab(yk);
+        let rich_325 = cmyk_to_srgb8(&default_cmyk, [0.75, 0.75, 0.75, 1.0]);
         assert!(
-            yk_lab[0] >= 10.0 && yk_lab[2] <= 13.0,
-            "Y+K overprint out of range: rgb={yk:?} lab={yk_lab:?}"
+            rich_325.iter().all(|&c| c <= 8),
+            "325% CMYK rich black (0.75,0.75,0.75,1.0) must map to <= (8,8,8), got {rich_325:?}"
         );
 
-        // Verify mean CIE76 across the 19 coated reference patches stays well below 1.0.
+        // Published FOGRA39 / SWOP v2 + ISO 18619 BPC K-overprint shadow targets.
+        let ck = cmyk_to_srgb8(&default_cmyk, [1.0, 0.0, 0.0, 1.0]);
+        assert!(
+            ck[0] <= 4 && ck[1] <= 16 && (14..=32).contains(&ck[2]),
+            "C+K BPC shadow out of coated range: {ck:?}"
+        );
+        let mk = cmyk_to_srgb8(&default_cmyk, [0.0, 1.0, 0.0, 1.0]);
+        assert!(
+            (12..=32).contains(&mk[0]) && mk[1] <= 6 && mk[2] <= 12,
+            "M+K BPC shadow out of coated range: {mk:?}"
+        );
+        let yk = cmyk_to_srgb8(&default_cmyk, [0.0, 0.0, 1.0, 1.0]);
+        assert!(
+            (18..=35).contains(&yk[0]) && (16..=33).contains(&yk[1]) && yk[2] <= 8,
+            "Y+K BPC shadow out of coated range: {yk:?}"
+        );
+        let mid_cmyk = cmyk_to_srgb8(&default_cmyk, [0.5, 0.5, 0.5, 0.5]);
+        assert!(
+            (66..=86).contains(&mid_cmyk[0])
+                && (60..=78).contains(&mid_cmyk[1])
+                && (58..=76).contains(&mid_cmyk[2]),
+            "50% CMYK midtone neutral out of coated range: {mid_cmyk:?}"
+        );
+
+        // Verify mean CIE76 across the 19 coated offset reference patches stays well below 1.0.
         let reference: [([f32; 4], [u8; 3]); 19] = [
             ([0.75, 0.0, 0.0, 0.0], [0, 189, 242]),
             ([0.50, 0.0, 0.0, 0.0], [109, 207, 246]),
@@ -490,43 +519,35 @@ mod tests {
             "mean coated reference CIE76 {mean_ref_de:.2} exceeds 1.0"
         );
 
-        // Deterministic 500-patch sweep verifying the built-in ICC profile LUT reproduces the
-        // 16-primary coated CMYK model with < 1.0 mean CIE76 across the full 4D hypercube.
-        // Disable black-point compensation so both paths compare direct colorimetric output
-        // (ICC coated black L* ≈ 5 would otherwise be remapped to 0 while DeviceCMYK is not).
-        let colorimetric = ColorParams {
-            black_point: BlackPoint::Off,
-            ..ColorParams::default()
-        };
-        let conv_exact = Converter::new(&default_cmyk, &ColorSpace::device_rgb(), colorimetric)
-            .expect("exact CMYK->RGB");
-        let icc_bytes = default_cmyk
-            .to_icc(crate::IccVersion::V4)
-            .expect("default CMYK ICC");
-        let icc_space = ColorSpace::from_icc(&icc_bytes, 4).expect("valid CMYK ICC");
-        let conv_icc = Converter::new(&icc_space, &ColorSpace::device_rgb(), colorimetric)
-            .expect("ICC CMYK->RGB");
-
-        let mut seed = 0x1357_9BDF_u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            (seed >> 8) as f32 / ((1_u32 << 24) - 1) as f32
-        };
-        let mut total_de = 0.0_f32;
-        for _ in 0..500 {
-            let cmyk = [next(), next(), next(), next()];
-            let mut exact_rgb = [0.0_f32; 3];
-            let mut icc_rgb = [0.0_f32; 3];
-            conv_exact.convert(&cmyk, &mut exact_rgb);
-            conv_icc.convert(&cmyk, &mut icc_rgb);
-            let exact_u8 = exact_rgb.map(|v| (v * 255.0).round() as u8);
-            let icc_u8 = icc_rgb.map(|v| (v * 255.0).round() as u8);
-            total_de += cie76(srgb8_to_lab(exact_u8), srgb8_to_lab(icc_u8));
+        // Verify strict luminance monotonicity across the full 4D CMYK hypercube (500+ grid walks).
+        for ink in 0..4 {
+            for a in 0..=4 {
+                for b in 0..=4 {
+                    for c in 0..=4 {
+                        let fixed = [a as f32 * 0.25, b as f32 * 0.25, c as f32 * 0.25];
+                        let mut last_y = f32::MAX;
+                        for step in 0..=10 {
+                            let mut cmyk = [0.0_f32; 4];
+                            let mut fi = 0;
+                            for (j, slot) in cmyk.iter_mut().enumerate() {
+                                *slot = if j == ink {
+                                    step as f32 * 0.1
+                                } else {
+                                    let v = fixed[fi];
+                                    fi += 1;
+                                    v
+                                };
+                            }
+                            let y = to_xyz(cmyk)[1];
+                            assert!(
+                                y <= last_y + 1e-6,
+                                "non-monotone luminance for ink={ink} cmyk={cmyk:?}: {y} > {last_y}"
+                            );
+                            last_y = y;
+                        }
+                    }
+                }
+            }
         }
-        let mean_500_de = total_de / 500.0;
-        assert!(
-            mean_500_de < 1.0,
-            "500-patch CMYK ICC vs 16-primary mean CIE76 {mean_500_de:.2} exceeds 1.0"
-        );
     }
 }

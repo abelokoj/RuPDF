@@ -1,15 +1,20 @@
 //! Inserting, deleting, and rearranging pages.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::edit::Edit;
 use super::error::SyntaxError;
+use super::file::File;
 use super::object::{Dict, ObjRef, Object, int};
 use super::pages::{DEFAULT_MEDIA_BOX, INHERITABLE, PageIndex, TreeNode};
+use super::trees::{read_name_tree, read_number_tree, write_name_tree, write_number_tree};
 
 /// Children of one node in a tree this crate builds.
 const FANOUT: usize = 64;
+
+/// Maximum nesting depth when pruning `/StructTreeRoot`.
+const MAX_STRUCT_PRUNE_DEPTH: usize = 256;
 
 impl Edit {
     /// Inserts a new page before page `at`, or after the last page when `at` is the page count.
@@ -112,6 +117,9 @@ impl Edit {
 
     /// Deletes page `at`. Links to the page then lead nowhere.
     ///
+    /// When the document has a `/StructTreeRoot`, structure elements and `/ParentTree` entries
+    /// pointing solely to the removed page are pruned so remaining pages stay structurally valid.
+    ///
     /// # Errors
     ///
     /// Returns [`SyntaxError::PageOutOfRange`] past the last page, and
@@ -129,7 +137,12 @@ impl Edit {
             if !pages.contains(&removed) {
                 self.delete(removed);
             }
-            return self.rebuild_page_tree(&pages);
+            self.rebuild_page_tree(&pages)?;
+            if self.file().root().contains_key("StructTreeRoot") {
+                let live: HashSet<u32> = pages.iter().map(|id| id.number).collect();
+                prune_struct_tree_to_live_pages(self, &live);
+            }
+            return Ok(());
         };
         self.change_kids(ancestors[0], |kids| {
             if entry.position < kids.len() {
@@ -149,6 +162,7 @@ impl Edit {
                 self.set_count(*ancestor, left)?;
             }
         }
+        let mut deleted_page_ref = None;
         if let Some(id) = entry.kid.as_reference() {
             let others = index.entries.iter().filter(|other| {
                 other
@@ -158,14 +172,27 @@ impl Edit {
             });
             if others.count() == 1 {
                 self.delete(id);
+                deleted_page_ref = Some(id.number);
             }
+        }
+        if deleted_page_ref.is_some() && self.file().root().contains_key("StructTreeRoot") {
+            let live: HashSet<u32> = self
+                .file()
+                .page_index()?
+                .entries
+                .iter()
+                .filter_map(|e| e.kid.as_reference().map(|id| id.number))
+                .collect();
+            prune_struct_tree_to_live_pages(self, &live);
         }
         Ok(())
     }
 
     /// Keeps the pages listed in `order`, in that order, and deletes the others.
     ///
-    /// A page listed more than once is copied.
+    /// A page listed more than once is copied (stripping colliding `/StructParents` on duplicate
+    /// copies). When pages are removed from a tagged document, `/StructTreeRoot`, `/ParentTree`,
+    /// and `/IDTree` are pruned to the surviving pages while preserving `/RoleMap` and `/MarkInfo`.
     ///
     /// # Errors
     ///
@@ -180,21 +207,31 @@ impl Edit {
         let pages = self.detached_pages(&index)?;
         let mut used = HashSet::new();
         let mut arranged = Vec::with_capacity(order.len());
+        let mut any_deleted = false;
         for &at in order {
             let id = pages[at];
             if used.insert(id) {
                 arranged.push(id);
             } else {
-                let copy = self.file().object(id);
+                let mut copy = self.file().object(id);
+                if let Object::Dict(ref mut dict) = copy {
+                    Arc::make_mut(dict).remove("StructParents");
+                }
                 arranged.push(self.add(copy));
             }
         }
         for id in pages {
             if used.insert(id) {
+                any_deleted = true;
                 self.delete(id);
             }
         }
-        self.rebuild_page_tree(&arranged)
+        self.rebuild_page_tree(&arranged)?;
+        if any_deleted && self.file().root().contains_key("StructTreeRoot") {
+            let live: HashSet<u32> = arranged.iter().map(|id| id.number).collect();
+            prune_struct_tree_to_live_pages(self, &live);
+        }
+        Ok(())
     }
 
     /// Makes every page an object of its own that inherits nothing, and returns them in order.
@@ -320,6 +357,267 @@ fn count_under(index: &PageIndex, node: ObjRef) -> usize {
         .count()
 }
 
+struct StructPruneState {
+    live_pages: HashSet<u32>,
+    live_annots: HashSet<u32>,
+    visited: HashSet<u32>,
+    kept_elems: HashSet<u32>,
+}
+
+/// Prunes `/StructTreeRoot`, `/ParentTree`, and `/IDTree` after pages are deleted so surviving
+/// pages retain valid structure references without dangling pointers to removed pages.
+fn prune_struct_tree_to_live_pages(edit: &mut Edit, live_pages: &HashSet<u32>) {
+    let snap = edit.file().clone();
+    let root = snap.root();
+    let sr_ref = root.get("StructTreeRoot").and_then(Object::as_reference);
+    let Some(mut sr_dict) = snap.get(&root, "StructTreeRoot").as_dict().cloned() else {
+        return;
+    };
+
+    let mut live_annots = HashSet::new();
+    let mut live_page_sps = HashSet::new();
+    for &pg_num in live_pages {
+        if let Some(pg_dict) = snap.object(ObjRef::new(pg_num, 0)).as_dict() {
+            if let Some(sp) = snap.get(pg_dict, "StructParents").as_int() {
+                live_page_sps.insert(sp);
+            }
+            if let Some(annots) = snap.get(pg_dict, "Annots").as_array() {
+                for item in annots {
+                    if let Some(r) = item.as_reference() {
+                        live_annots.insert(r.number);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut state = StructPruneState {
+        live_pages: live_pages.clone(),
+        live_annots,
+        visited: HashSet::new(),
+        kept_elems: HashSet::new(),
+    };
+
+    let mut updated_elems: HashMap<ObjRef, Dict> = HashMap::new();
+    if let Some(k_obj) = sr_dict.get("K").cloned() {
+        let kept_k = prune_k_entry(&snap, &k_obj, None, &mut state, &mut updated_elems, 0);
+        match kept_k.len() {
+            0 => {
+                sr_dict.remove("K");
+            }
+            1 => {
+                sr_dict.set("K", kept_k[0].clone());
+            }
+            _ => {
+                sr_dict.set("K", kept_k);
+            }
+        }
+    }
+
+    for (elem_ref, elem_dict) in updated_elems {
+        edit.set(elem_ref, elem_dict);
+    }
+
+    if let Some(pt_obj) = sr_dict.get("ParentTree").cloned() {
+        let mut kept_pt = Vec::new();
+        for (key, val) in read_number_tree(&snap, &pt_obj) {
+            if let Some(r) = val.as_reference() {
+                if state.kept_elems.contains(&r.number) {
+                    kept_pt.push((key, val));
+                    continue;
+                }
+                if let Object::Array(arr) = snap.object(r) {
+                    let mapped: Vec<Object> = arr
+                        .iter()
+                        .map(|item| match item.as_reference() {
+                            Some(er) if state.kept_elems.contains(&er.number) => item.clone(),
+                            _ => Object::Null,
+                        })
+                        .collect();
+                    if live_page_sps.contains(&key) || mapped.iter().any(|o| !o.is_null()) {
+                        let arr_ref = edit.add(mapped);
+                        kept_pt.push((key, Object::Reference(arr_ref)));
+                    }
+                }
+            } else if let Object::Array(arr) = val {
+                let mapped: Vec<Object> = arr
+                    .iter()
+                    .map(|item| match item.as_reference() {
+                        Some(er) if state.kept_elems.contains(&er.number) => item.clone(),
+                        _ => Object::Null,
+                    })
+                    .collect();
+                if live_page_sps.contains(&key) || mapped.iter().any(|o| !o.is_null()) {
+                    kept_pt.push((key, mapped.into()));
+                }
+            }
+        }
+        let new_pt = write_number_tree(edit, kept_pt);
+        let new_pt_ref = match new_pt {
+            Object::Reference(r) => r,
+            other => edit.add(other),
+        };
+        sr_dict.set("ParentTree", new_pt_ref);
+    }
+
+    if let Some(id_tree_obj) = sr_dict.get("IDTree").cloned() {
+        let kept_ids: Vec<_> = read_name_tree(&snap, &id_tree_obj)
+            .into_iter()
+            .filter(|(_, v)| {
+                v.as_reference()
+                    .is_some_and(|r| state.kept_elems.contains(&r.number))
+            })
+            .collect();
+        if kept_ids.is_empty() {
+            sr_dict.remove("IDTree");
+        } else {
+            let new_id_tree = write_name_tree(edit, kept_ids);
+            let new_id_ref = match new_id_tree {
+                Object::Reference(r) => r,
+                other => edit.add(other),
+            };
+            sr_dict.set("IDTree", new_id_ref);
+        }
+    }
+
+    match sr_ref {
+        Some(id) => edit.set(id, sr_dict),
+        None => edit.update_root(|r| r.set("StructTreeRoot", sr_dict)),
+    }
+}
+
+fn prune_k_entry(
+    file: &File,
+    item: &Object,
+    inherited_pg: Option<u32>,
+    state: &mut StructPruneState,
+    updates: &mut HashMap<ObjRef, Dict>,
+    depth: usize,
+) -> Vec<Object> {
+    if depth >= MAX_STRUCT_PRUNE_DEPTH {
+        return Vec::new();
+    }
+    let item_ref = item.as_reference();
+    if let Some(r) = item_ref
+        && !state.visited.insert(r.number)
+    {
+        return if state.kept_elems.contains(&r.number) {
+            vec![Object::Reference(r)]
+        } else {
+            Vec::new()
+        };
+    }
+
+    match file.resolve(item) {
+        Object::Int(mcid) => {
+            if inherited_pg.is_some_and(|pg| state.live_pages.contains(&pg)) {
+                vec![Object::Int(mcid)]
+            } else {
+                Vec::new()
+            }
+        }
+        Object::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for child in items.iter() {
+                out.extend(prune_k_entry(
+                    file,
+                    child,
+                    inherited_pg,
+                    state,
+                    updates,
+                    depth + 1,
+                ));
+            }
+            out
+        }
+        Object::Dict(dict) => {
+            let obj_type = file.get(&dict, "Type");
+            let type_name = obj_type.as_name();
+            if type_name.is_some_and(|n| *n == "MCR") {
+                let pg = dict
+                    .get("Pg")
+                    .and_then(Object::as_reference)
+                    .map(|r| r.number)
+                    .or(inherited_pg);
+                return if pg.is_some_and(|n| state.live_pages.contains(&n)) {
+                    vec![item.clone()]
+                } else {
+                    Vec::new()
+                };
+            }
+            if type_name.is_some_and(|n| *n == "OBJR") {
+                let pg = dict
+                    .get("Pg")
+                    .and_then(Object::as_reference)
+                    .map(|r| r.number);
+                let obj_ok = dict
+                    .get("Obj")
+                    .and_then(Object::as_reference)
+                    .is_some_and(|r| {
+                        state.live_annots.contains(&r.number) || !file.object(r).is_null()
+                    });
+                let pg_ok = pg
+                    .or(inherited_pg)
+                    .is_none_or(|n| state.live_pages.contains(&n));
+                return if obj_ok && pg_ok {
+                    vec![item.clone()]
+                } else {
+                    Vec::new()
+                };
+            }
+            if !dict.contains_key("S") {
+                return Vec::new();
+            }
+
+            let elem_pg = dict
+                .get("Pg")
+                .and_then(Object::as_reference)
+                .map(|r| r.number);
+            let pg_is_live = elem_pg.is_some_and(|n| state.live_pages.contains(&n));
+            let child_pg = elem_pg.or(inherited_pg);
+            let had_k = dict.contains_key("K");
+            let kept_kids = match dict.get("K") {
+                Some(k) => prune_k_entry(file, k, child_pg, state, updates, depth + 1),
+                None => Vec::new(),
+            };
+
+            let keep_empty_leaf = !had_k && pg_is_live;
+            if kept_kids.is_empty() && !keep_empty_leaf {
+                return Vec::new();
+            }
+
+            let mut updated = Dict::clone(&dict);
+            if elem_pg.is_some() && !pg_is_live {
+                updated.remove("Pg");
+            }
+            if had_k {
+                match kept_kids.len() {
+                    0 => {
+                        updated.remove("K");
+                    }
+                    1 => {
+                        updated.set("K", kept_kids[0].clone());
+                    }
+                    _ => {
+                        updated.set("K", kept_kids);
+                    }
+                }
+            }
+
+            if let Some(r) = item_ref {
+                state.kept_elems.insert(r.number);
+                if updated != *dict {
+                    updates.insert(r, updated);
+                }
+                vec![Object::Reference(r)]
+            } else {
+                vec![Object::from(updated)]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,5 +714,116 @@ mod tests {
         };
         assert_eq!(rotate(0), Some(Object::Int(90)));
         assert_eq!(rotate(1), Some(Object::Int(0)));
+    }
+
+    #[test]
+    fn rearrange_and_delete_pages_preserve_struct_tree_and_prune_deleted_pages() {
+        use super::super::PdfString;
+
+        let mut edit = Edit::new(&File::empty());
+        let mut p0_dict = page(0);
+        p0_dict.set("StructParents", 0_i64);
+        let mut p1_dict = page(1);
+        p1_dict.set("StructParents", 1_i64);
+        let p0 = edit.insert_page(0, p0_dict).expect("p0");
+        let p1 = edit.insert_page(1, p1_dict).expect("p1");
+
+        let sr_ref = edit.allocate();
+        let doc_ref = edit.allocate();
+        let e0_ref = edit.allocate();
+        let e1_ref = edit.allocate();
+
+        let mut e0 = Dict::new();
+        e0.set("Type", Object::name("StructElem"));
+        e0.set("S", Object::name("P"));
+        e0.set("P", doc_ref);
+        e0.set("Pg", p0);
+        e0.set("ID", PdfString::from_text("id_p0"));
+        e0.set("K", 0_i64);
+        edit.set(e0_ref, e0);
+
+        let mut e1 = Dict::new();
+        e1.set("Type", Object::name("StructElem"));
+        e1.set("S", Object::name("P"));
+        e1.set("P", doc_ref);
+        e1.set("Pg", p1);
+        e1.set("ID", PdfString::from_text("id_p1"));
+        e1.set("K", 0_i64);
+        edit.set(e1_ref, e1);
+
+        let mut doc = Dict::new();
+        doc.set("Type", Object::name("StructElem"));
+        doc.set("S", Object::name("Document"));
+        doc.set("P", sr_ref);
+        doc.set(
+            "K",
+            vec![Object::Reference(e0_ref), Object::Reference(e1_ref)],
+        );
+        edit.set(doc_ref, doc);
+
+        let arr0 = edit.add(vec![Object::Reference(e0_ref)]);
+        let arr1 = edit.add(vec![Object::Reference(e1_ref)]);
+        let pt = write_number_tree(
+            &mut edit,
+            vec![(0, Object::Reference(arr0)), (1, Object::Reference(arr1))],
+        );
+        let pt_ref = edit.add(pt);
+        let id_tree = write_name_tree(
+            &mut edit,
+            vec![
+                (PdfString::from_text("id_p0"), Object::Reference(e0_ref)),
+                (PdfString::from_text("id_p1"), Object::Reference(e1_ref)),
+            ],
+        );
+        let id_ref = edit.add(id_tree);
+
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        sr.set("ParentTree", pt_ref);
+        sr.set("IDTree", id_ref);
+        edit.set(sr_ref, sr);
+
+        let mut mark = Dict::new();
+        mark.set("Marked", true);
+        edit.update_root(|r| {
+            r.set("StructTreeRoot", sr_ref);
+            r.set("MarkInfo", mark);
+        });
+        let base = edit.commit();
+
+        // 1. Reorder [1, 0]: keeps both pages' tags intact.
+        let mut reorder_edit = Edit::new(&base);
+        reorder_edit.rearrange_pages(&[1, 0]).expect("reorders");
+        let reordered = reorder_edit.commit();
+        let r_sr = reordered
+            .get(&reordered.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let r_ids: Vec<String> = read_name_tree(&reordered, r_sr.get("IDTree").expect("IDTree"))
+            .into_iter()
+            .map(|(k, _)| k.to_text())
+            .collect();
+        assert_eq!(r_ids, vec!["id_p0", "id_p1"]);
+
+        // 2. Delete page 0: prunes id_p0 and ParentTree key 0 while keeping id_p1 and key 1.
+        let mut del_edit = Edit::new(&base);
+        del_edit.delete_page(0).expect("deletes page 0");
+        let after_del = del_edit.commit();
+        assert_eq!(after_del.page_count(), 1);
+        let d_sr = after_del
+            .get(&after_del.root(), "StructTreeRoot")
+            .as_dict()
+            .cloned()
+            .expect("StructTreeRoot");
+        let d_ids: Vec<String> = read_name_tree(&after_del, d_sr.get("IDTree").expect("IDTree"))
+            .into_iter()
+            .map(|(k, _)| k.to_text())
+            .collect();
+        assert_eq!(d_ids, vec!["id_p1"]);
+        let d_pt = read_number_tree(&after_del, d_sr.get("ParentTree").expect("ParentTree"));
+        assert_eq!(d_pt.len(), 1);
+        assert_eq!(d_pt[0].0, 1);
     }
 }

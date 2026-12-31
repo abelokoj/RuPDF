@@ -834,7 +834,7 @@ fn probe_page_info(
         for ch in &chunks {
             if matches!(&ch.id, b"PM44" | b"BM44" | b"BG44") {
                 let slice = &bytes[ch.payload_start..ch.payload_end];
-                if slice.len() >= 9 && slice[0] == 0 {
+                if slice.len() >= 8 && slice[0] == 0 {
                     let width = u16::from_be_bytes([slice[4], slice[5]]).max(1);
                     let height = u16::from_be_bytes([slice[6], slice[7]]).max(1);
                     return Ok(DjVuPageInfo {
@@ -869,165 +869,280 @@ const fn default_page_info() -> DjVuPageInfo {
 // Pure-Rust `ZP`-Coder & `BZZ` Decoder (with `BZZ` Encoder for tests)
 // ===========================================================================
 
-/// Authentic `DjVu` v3 `ZP`-coder 4-tier adaptation state table (`126` base probability levels =
-/// `252` polarity-paired states covering `0..=251`, with 251-state `DjVu` v3 progression).
+/// Authentic `DjVu` v3 `ZP`-coder 251-state probability adaptation table (`default_ztable` in
+/// `DjVu` compatibility mode, covering states `0..=250`).
 ///
-/// Each tuple is `(p, m, up_state, dn_state, flip_mps)`:
-/// - `p`: sub-interval step size (`0x0001..=0x5a7f`).
-/// - `m`: MPS adaptation threshold compared against post-renormalization `a` (`0..=0x6d3e`):
-///   adaptation fires when `a < m` (`0x8000` = always adapt on renorm; `0x0000` = terminal state
-///   never advances; intermediate values throttle MPS adaptation in slow tiers).
-/// - `up_state`: next base state on throttled MPS renormalization (terminal states `13`, `47`,
-///   `89`, `125` self-loop instead of resetting to 50/50).
-/// - `dn_state`: next base state on LPS across the 4-tier jump table (Tier 0 -> Tier 1 ->
-///   Tier 2 -> Tier 3).
-/// - `flip_mps`: whether LPS inverts the MPS polarity (`true` at the 50/50 top of each tier:
-///   states `0`, `14`, `48`, `90`).
-const ZP_BASE: [(u16, u16, u8, u8, bool); 126] = [
-    // Tier 0 (states 0..=13): fast initial adaptation; LPS jumps into Tier 1.
-    (0x5a1d, 0x8000, 1, 0, true),
-    (0x2586, 0x8000, 2, 14, false),
-    (0x1114, 0x8000, 3, 16, false),
-    (0x080b, 0x8000, 4, 18, false),
-    (0x03d8, 0x8000, 5, 20, false),
-    (0x01da, 0x8000, 6, 22, false),
-    (0x00e5, 0x8000, 7, 24, false),
-    (0x006f, 0x8000, 8, 26, false),
-    (0x0036, 0x8000, 9, 28, false),
-    (0x001a, 0x8000, 10, 30, false),
-    (0x000d, 0x8000, 11, 32, false),
-    (0x0006, 0x8000, 12, 34, false),
-    (0x0003, 0x8000, 13, 36, false),
-    (0x0001, 0x0000, 13, 38, false),
-    // Tier 1 (states 14..=47): medium-fast adaptation; LPS jumps into Tier 2.
-    (0x5a7f, 0x5600, 15, 48, true),
-    (0x3f25, 0x4b00, 16, 48, false),
-    (0x2cf2, 0x4100, 17, 49, false),
-    (0x207c, 0x3500, 18, 50, false),
-    (0x17b9, 0x2900, 19, 51, false),
-    (0x1182, 0x2000, 20, 52, false),
-    (0x0cef, 0x1800, 21, 53, false),
-    (0x09a1, 0x1200, 22, 54, false),
-    (0x072f, 0x0e00, 23, 55, false),
-    (0x055c, 0x0a80, 24, 56, false),
-    (0x0406, 0x0800, 25, 57, false),
-    (0x0303, 0x0600, 26, 58, false),
-    (0x0240, 0x0480, 27, 59, false),
-    (0x01b1, 0x0360, 28, 60, false),
-    (0x0144, 0x0280, 29, 61, false),
-    (0x00f5, 0x01ea, 30, 62, false),
-    (0x00b7, 0x016e, 31, 63, false),
-    (0x008a, 0x0114, 32, 64, false),
-    (0x0068, 0x00d0, 33, 65, false),
-    (0x004e, 0x009c, 34, 66, false),
-    (0x003b, 0x8000, 35, 67, false),
-    (0x002c, 0x8000, 36, 68, false),
-    (0x0021, 0x8000, 37, 69, false),
-    (0x0019, 0x8000, 38, 70, false),
-    (0x0013, 0x8000, 39, 71, false),
-    (0x000e, 0x8000, 40, 72, false),
-    (0x000b, 0x8000, 41, 73, false),
-    (0x0008, 0x8000, 42, 74, false),
-    (0x0006, 0x8000, 43, 75, false),
-    (0x0005, 0x8000, 44, 76, false),
-    (0x0004, 0x8000, 45, 77, false),
-    (0x0003, 0x8000, 46, 78, false),
-    (0x0002, 0x8000, 47, 79, false),
-    (0x0001, 0x0000, 47, 80, false),
-    // Tier 2 (states 48..=89): medium-slow adaptation; LPS jumps into Tier 3.
-    (0x5601, 0x3c00, 49, 90, true),
-    (0x475e, 0x3500, 50, 90, false),
-    (0x3a64, 0x2d00, 51, 91, false),
-    (0x2f43, 0x2600, 52, 92, false),
-    (0x261f, 0x1f00, 53, 93, false),
-    (0x1e8f, 0x1900, 54, 94, false),
-    (0x186b, 0x1400, 55, 95, false),
-    (0x1370, 0x1000, 56, 96, false),
-    (0x0f75, 0x0cc0, 57, 97, false),
-    (0x0c4e, 0x0a20, 58, 98, false),
-    (0x09c7, 0x0810, 59, 99, false),
-    (0x07c5, 0x0660, 60, 100, false),
-    (0x062d, 0x0510, 61, 101, false),
-    (0x04e8, 0x0408, 62, 102, false),
-    (0x03e6, 0x0330, 63, 103, false),
-    (0x0318, 0x0288, 64, 104, false),
-    (0x0274, 0x0204, 65, 105, false),
-    (0x01f3, 0x0198, 66, 106, false),
-    (0x018c, 0x0144, 67, 107, false),
-    (0x013b, 0x0102, 68, 108, false),
-    (0x00fa, 0x00ce, 69, 109, false),
-    (0x00c7, 0x00a4, 70, 110, false),
-    (0x009e, 0x0082, 71, 111, false),
-    (0x007e, 0x0068, 72, 112, false),
-    (0x0064, 0x0052, 73, 113, false),
-    (0x0050, 0x0042, 74, 114, false),
-    (0x003f, 0x0034, 75, 115, false),
-    (0x0032, 0x0029, 76, 116, false),
-    (0x0028, 0x0021, 77, 117, false),
-    (0x0020, 0x001a, 78, 118, false),
-    (0x0019, 0x8000, 79, 119, false),
-    (0x0014, 0x8000, 80, 120, false),
-    (0x0010, 0x8000, 81, 121, false),
-    (0x000d, 0x8000, 82, 122, false),
-    (0x000a, 0x8000, 83, 123, false),
-    (0x0008, 0x8000, 84, 124, false),
-    (0x0006, 0x8000, 85, 125, false),
-    (0x0005, 0x8000, 86, 125, false),
-    (0x0004, 0x8000, 87, 125, false),
-    (0x0003, 0x8000, 88, 125, false),
-    (0x0002, 0x8000, 89, 125, false),
-    (0x0001, 0x0000, 89, 125, false),
-    // Tier 3 (states 90..=125): steady-state fine adaptation.
-    (0x52c4, 0x2c00, 91, 90, true),
-    (0x4679, 0x2600, 92, 90, false),
-    (0x3bd0, 0x2100, 93, 91, false),
-    (0x32b5, 0x1c00, 94, 92, false),
-    (0x2afd, 0x1780, 95, 93, false),
-    (0x246b, 0x1400, 96, 94, false),
-    (0x1ed8, 0x10e0, 97, 95, false),
-    (0x1a1e, 0x0e40, 98, 96, false),
-    (0x161f, 0x0c10, 99, 97, false),
-    (0x12c1, 0x0a30, 100, 98, false),
-    (0x0fec, 0x08a0, 101, 99, false),
-    (0x0d7c, 0x0750, 102, 100, false),
-    (0x0b6c, 0x0630, 103, 101, false),
-    (0x09ad, 0x0540, 104, 102, false),
-    (0x0834, 0x0470, 105, 103, false),
-    (0x06f5, 0x03c0, 106, 104, false),
-    (0x05e5, 0x0330, 107, 105, false),
-    (0x04fe, 0x02b0, 108, 106, false),
-    (0x043a, 0x0248, 109, 107, false),
-    (0x0394, 0x01f0, 110, 108, false),
-    (0x0308, 0x01a4, 111, 109, false),
-    (0x0292, 0x0164, 112, 110, false),
-    (0x022e, 0x012e, 113, 111, false),
-    (0x01d9, 0x0100, 114, 112, false),
-    (0x0191, 0x00d9, 115, 113, false),
-    (0x0154, 0x00b8, 116, 114, false),
-    (0x0120, 0x009c, 117, 115, false),
-    (0x00f4, 0x0084, 118, 116, false),
-    (0x00cf, 0x0070, 119, 117, false),
-    (0x00af, 0x005f, 120, 118, false),
-    (0x0094, 0x0050, 121, 119, false),
-    (0x007e, 0x0044, 122, 120, false),
-    (0x006b, 0x003a, 123, 121, false),
-    (0x005b, 0x0031, 124, 122, false),
-    (0x004d, 0x0029, 125, 123, false),
-    (0x0041, 0x0000, 125, 124, false),
+/// Each tuple is `(p, m, up, dn)`:
+/// - `p`: sub-interval step size (`0x0001..=0x8000`).
+/// - `m`: pre-renormalization MPS adaptation threshold (`a >= m` advances the context to `up`).
+/// - `up`: next context state on MPS renormalization when `a >= m`.
+/// - `dn`: next context state on LPS.
+/// - The least-significant bit of the state index (`ctx & 1`) is the MPS bit value.
+const ZP_TABLE: [(u16, u16, u8, u8); 251] = [
+    (0x8000, 0x0000, 84, 145),  // 0
+    (0x8000, 0x0000, 3, 4),     // 1
+    (0x8000, 0x0000, 4, 3),     // 2
+    (0x6bbd, 0x10a5, 5, 1),     // 3
+    (0x6bbd, 0x10a5, 6, 2),     // 4
+    (0x5d45, 0x1f28, 7, 3),     // 5
+    (0x5d45, 0x1f28, 8, 4),     // 6
+    (0x51b9, 0x2bd3, 9, 5),     // 7
+    (0x51b9, 0x2bd3, 10, 6),    // 8
+    (0x4813, 0x36e3, 11, 7),    // 9
+    (0x4813, 0x36e3, 12, 8),    // 10
+    (0x3fd5, 0x408c, 13, 9),    // 11
+    (0x3fd5, 0x408c, 14, 10),   // 12
+    (0x38b1, 0x48fd, 15, 11),   // 13
+    (0x38b1, 0x48fd, 16, 12),   // 14
+    (0x3275, 0x505d, 17, 13),   // 15
+    (0x3275, 0x505d, 18, 14),   // 16
+    (0x2cfd, 0x56d0, 19, 15),   // 17
+    (0x2cfd, 0x56d0, 20, 16),   // 18
+    (0x2825, 0x5c71, 21, 17),   // 19
+    (0x2825, 0x5c71, 22, 18),   // 20
+    (0x23ab, 0x615b, 23, 19),   // 21
+    (0x23ab, 0x615b, 24, 20),   // 22
+    (0x1f87, 0x65a5, 25, 21),   // 23
+    (0x1f87, 0x65a5, 26, 22),   // 24
+    (0x1bbb, 0x6962, 27, 23),   // 25
+    (0x1bbb, 0x6962, 28, 24),   // 26
+    (0x1845, 0x6ca2, 29, 25),   // 27
+    (0x1845, 0x6ca2, 30, 26),   // 28
+    (0x1523, 0x6f74, 31, 27),   // 29
+    (0x1523, 0x6f74, 32, 28),   // 30
+    (0x1253, 0x71e6, 33, 29),   // 31
+    (0x1253, 0x71e6, 34, 30),   // 32
+    (0x0fcf, 0x7404, 35, 31),   // 33
+    (0x0fcf, 0x7404, 36, 32),   // 34
+    (0x0d95, 0x75d6, 37, 33),   // 35
+    (0x0d95, 0x75d6, 38, 34),   // 36
+    (0x0b9d, 0x7768, 39, 35),   // 37
+    (0x0b9d, 0x7768, 40, 36),   // 38
+    (0x09e3, 0x78c2, 41, 37),   // 39
+    (0x09e3, 0x78c2, 42, 38),   // 40
+    (0x0861, 0x79ea, 43, 39),   // 41
+    (0x0861, 0x79ea, 44, 40),   // 42
+    (0x0711, 0x7ae7, 45, 41),   // 43
+    (0x0711, 0x7ae7, 46, 42),   // 44
+    (0x05f1, 0x7bbe, 47, 43),   // 45
+    (0x05f1, 0x7bbe, 48, 44),   // 46
+    (0x04f9, 0x7c75, 49, 45),   // 47
+    (0x04f9, 0x7c75, 50, 46),   // 48
+    (0x0425, 0x7d0f, 51, 47),   // 49
+    (0x0425, 0x7d0f, 52, 48),   // 50
+    (0x0371, 0x7d91, 53, 49),   // 51
+    (0x0371, 0x7d91, 54, 50),   // 52
+    (0x02d9, 0x7dfe, 55, 51),   // 53
+    (0x02d9, 0x7dfe, 56, 52),   // 54
+    (0x0259, 0x7e5a, 57, 53),   // 55
+    (0x0259, 0x7e5a, 58, 54),   // 56
+    (0x01ed, 0x7ea6, 59, 55),   // 57
+    (0x01ed, 0x7ea6, 60, 56),   // 58
+    (0x0193, 0x7ee6, 61, 57),   // 59
+    (0x0193, 0x7ee6, 62, 58),   // 60
+    (0x0149, 0x7f1a, 63, 59),   // 61
+    (0x0149, 0x7f1a, 64, 60),   // 62
+    (0x010b, 0x7f45, 65, 61),   // 63
+    (0x010b, 0x7f45, 66, 62),   // 64
+    (0x00d5, 0x7f6b, 67, 63),   // 65
+    (0x00d5, 0x7f6b, 68, 64),   // 66
+    (0x00a5, 0x7f8d, 69, 65),   // 67
+    (0x00a5, 0x7f8d, 70, 66),   // 68
+    (0x007b, 0x7faa, 71, 67),   // 69
+    (0x007b, 0x7faa, 72, 68),   // 70
+    (0x0057, 0x7fc3, 73, 69),   // 71
+    (0x0057, 0x7fc3, 74, 70),   // 72
+    (0x003b, 0x7fd7, 75, 71),   // 73
+    (0x003b, 0x7fd7, 76, 72),   // 74
+    (0x0023, 0x7fe7, 77, 73),   // 75
+    (0x0023, 0x7fe7, 78, 74),   // 76
+    (0x0013, 0x7ff2, 79, 75),   // 77
+    (0x0013, 0x7ff2, 80, 76),   // 78
+    (0x0007, 0x7ffa, 81, 77),   // 79
+    (0x0007, 0x7ffa, 82, 78),   // 80
+    (0x0001, 0x7fff, 81, 79),   // 81
+    (0x0001, 0x7fff, 82, 80),   // 82
+    (0x5695, 0x0000, 9, 85),    // 83
+    (0x24ee, 0x0000, 86, 226),  // 84
+    (0x8000, 0x0000, 5, 6),     // 85
+    (0x0d30, 0x0000, 88, 176),  // 86
+    (0x481a, 0x0000, 89, 143),  // 87
+    (0x0481, 0x0000, 90, 138),  // 88
+    (0x3579, 0x0000, 91, 141),  // 89
+    (0x017a, 0x0000, 92, 112),  // 90
+    (0x24ef, 0x0000, 93, 135),  // 91
+    (0x007b, 0x0000, 94, 104),  // 92
+    (0x1978, 0x0000, 95, 133),  // 93
+    (0x0028, 0x0000, 96, 100),  // 94
+    (0x10ca, 0x0000, 97, 129),  // 95
+    (0x000d, 0x0000, 82, 98),   // 96
+    (0x0b5d, 0x0000, 99, 127),  // 97
+    (0x0034, 0x0000, 76, 72),   // 98
+    (0x078a, 0x0000, 101, 125), // 99
+    (0x00a0, 0x0000, 70, 102),  // 100
+    (0x050f, 0x0000, 103, 123), // 101
+    (0x0117, 0x0000, 66, 60),   // 102
+    (0x0358, 0x0000, 105, 121), // 103
+    (0x01ea, 0x0000, 106, 110), // 104
+    (0x0234, 0x0000, 107, 119), // 105
+    (0x0144, 0x0000, 66, 108),  // 106
+    (0x0173, 0x0000, 109, 117), // 107
+    (0x0234, 0x0000, 60, 54),   // 108
+    (0x00f5, 0x0000, 111, 115), // 109
+    (0x0353, 0x0000, 56, 48),   // 110
+    (0x00a1, 0x0000, 69, 113),  // 111
+    (0x05c5, 0x0000, 114, 134), // 112
+    (0x011a, 0x0000, 65, 59),   // 113
+    (0x03cf, 0x0000, 116, 132), // 114
+    (0x01aa, 0x0000, 61, 55),   // 115
+    (0x0285, 0x0000, 118, 130), // 116
+    (0x0286, 0x0000, 57, 51),   // 117
+    (0x01ab, 0x0000, 120, 128), // 118
+    (0x03d3, 0x0000, 53, 47),   // 119
+    (0x011a, 0x0000, 122, 126), // 120
+    (0x05c5, 0x0000, 49, 41),   // 121
+    (0x00ba, 0x0000, 124, 62),  // 122
+    (0x08ad, 0x0000, 43, 37),   // 123
+    (0x007a, 0x0000, 72, 66),   // 124
+    (0x0ccc, 0x0000, 39, 31),   // 125
+    (0x01eb, 0x0000, 60, 54),   // 126
+    (0x1302, 0x0000, 33, 25),   // 127
+    (0x02e6, 0x0000, 56, 50),   // 128
+    (0x1b81, 0x0000, 29, 131),  // 129
+    (0x045e, 0x0000, 52, 46),   // 130
+    (0x24ef, 0x0000, 23, 17),   // 131
+    (0x0690, 0x0000, 48, 40),   // 132
+    (0x2865, 0x0000, 23, 15),   // 133
+    (0x09de, 0x0000, 42, 136),  // 134
+    (0x3987, 0x0000, 137, 7),   // 135
+    (0x0dc8, 0x0000, 38, 32),   // 136
+    (0x2c99, 0x0000, 21, 139),  // 137
+    (0x10ca, 0x0000, 140, 172), // 138
+    (0x3b5f, 0x0000, 15, 9),    // 139
+    (0x0b5d, 0x0000, 142, 170), // 140
+    (0x5695, 0x0000, 9, 85),    // 141
+    (0x078a, 0x0000, 144, 168), // 142
+    (0x8000, 0x0000, 141, 248), // 143
+    (0x050f, 0x0000, 146, 166), // 144
+    (0x24ee, 0x0000, 147, 247), // 145
+    (0x0358, 0x0000, 148, 164), // 146
+    (0x0d30, 0x0000, 149, 197), // 147
+    (0x0234, 0x0000, 150, 162), // 148
+    (0x0481, 0x0000, 151, 95),  // 149
+    (0x0173, 0x0000, 152, 160), // 150
+    (0x017a, 0x0000, 153, 173), // 151
+    (0x00f5, 0x0000, 154, 158), // 152
+    (0x007b, 0x0000, 155, 165), // 153
+    (0x00a1, 0x0000, 70, 156),  // 154
+    (0x0028, 0x0000, 157, 161), // 155
+    (0x011a, 0x0000, 66, 60),   // 156
+    (0x000d, 0x0000, 81, 159),  // 157
+    (0x01aa, 0x0000, 62, 56),   // 158
+    (0x0034, 0x0000, 75, 71),   // 159
+    (0x0286, 0x0000, 58, 52),   // 160
+    (0x00a0, 0x0000, 69, 163),  // 161
+    (0x03d3, 0x0000, 54, 48),   // 162
+    (0x0117, 0x0000, 65, 59),   // 163
+    (0x05c5, 0x0000, 50, 42),   // 164
+    (0x01ea, 0x0000, 167, 171), // 165
+    (0x08ad, 0x0000, 44, 38),   // 166
+    (0x0144, 0x0000, 65, 169),  // 167
+    (0x0ccc, 0x0000, 40, 32),   // 168
+    (0x0234, 0x0000, 59, 53),   // 169
+    (0x1302, 0x0000, 34, 26),   // 170
+    (0x0353, 0x0000, 55, 47),   // 171
+    (0x1b81, 0x0000, 30, 174),  // 172
+    (0x05c5, 0x0000, 175, 193), // 173
+    (0x24ef, 0x0000, 24, 18),   // 174
+    (0x03cf, 0x0000, 177, 191), // 175
+    (0x2b74, 0x0000, 178, 222), // 176
+    (0x0285, 0x0000, 179, 189), // 177
+    (0x201d, 0x0000, 180, 218), // 178
+    (0x01ab, 0x0000, 181, 187), // 179
+    (0x1715, 0x0000, 182, 216), // 180
+    (0x011a, 0x0000, 183, 185), // 181
+    (0x0fb7, 0x0000, 184, 214), // 182
+    (0x00ba, 0x0000, 69, 61),   // 183
+    (0x0a67, 0x0000, 186, 212), // 184
+    (0x01eb, 0x0000, 59, 53),   // 185
+    (0x06e7, 0x0000, 188, 210), // 186
+    (0x02e6, 0x0000, 55, 49),   // 187
+    (0x0496, 0x0000, 190, 208), // 188
+    (0x045e, 0x0000, 51, 45),   // 189
+    (0x030d, 0x0000, 192, 206), // 190
+    (0x0690, 0x0000, 47, 39),   // 191
+    (0x0206, 0x0000, 194, 204), // 192
+    (0x09de, 0x0000, 41, 195),  // 193
+    (0x0155, 0x0000, 196, 202), // 194
+    (0x0dc8, 0x0000, 37, 31),   // 195
+    (0x00e1, 0x0000, 198, 200), // 196
+    (0x2b74, 0x0000, 199, 243), // 197
+    (0x0094, 0x0000, 72, 64),   // 198
+    (0x201d, 0x0000, 201, 239), // 199
+    (0x0188, 0x0000, 62, 56),   // 200
+    (0x1715, 0x0000, 203, 237), // 201
+    (0x0252, 0x0000, 58, 52),   // 202
+    (0x0fb7, 0x0000, 205, 235), // 203
+    (0x0383, 0x0000, 54, 48),   // 204
+    (0x0a67, 0x0000, 207, 233), // 205
+    (0x0547, 0x0000, 50, 44),   // 206
+    (0x06e7, 0x0000, 209, 231), // 207
+    (0x07e2, 0x0000, 46, 38),   // 208
+    (0x0496, 0x0000, 211, 229), // 209
+    (0x0bc0, 0x0000, 40, 34),   // 210
+    (0x030d, 0x0000, 213, 227), // 211
+    (0x1178, 0x0000, 36, 28),   // 212
+    (0x0206, 0x0000, 215, 225), // 213
+    (0x19da, 0x0000, 30, 22),   // 214
+    (0x0155, 0x0000, 217, 223), // 215
+    (0x24ef, 0x0000, 26, 16),   // 216
+    (0x00e1, 0x0000, 219, 221), // 217
+    (0x320e, 0x0000, 20, 220),  // 218
+    (0x0094, 0x0000, 71, 63),   // 219
+    (0x432a, 0x0000, 14, 8),    // 220
+    (0x0188, 0x0000, 61, 55),   // 221
+    (0x447d, 0x0000, 14, 224),  // 222
+    (0x0252, 0x0000, 57, 51),   // 223
+    (0x5ece, 0x0000, 8, 2),     // 224
+    (0x0383, 0x0000, 53, 47),   // 225
+    (0x8000, 0x0000, 228, 87),  // 226
+    (0x0547, 0x0000, 49, 43),   // 227
+    (0x481a, 0x0000, 230, 246), // 228
+    (0x07e2, 0x0000, 45, 37),   // 229
+    (0x3579, 0x0000, 232, 244), // 230
+    (0x0bc0, 0x0000, 39, 33),   // 231
+    (0x24ef, 0x0000, 234, 238), // 232
+    (0x1178, 0x0000, 35, 27),   // 233
+    (0x1978, 0x0000, 138, 236), // 234
+    (0x19da, 0x0000, 29, 21),   // 235
+    (0x2865, 0x0000, 24, 16),   // 236
+    (0x24ef, 0x0000, 25, 15),   // 237
+    (0x3987, 0x0000, 240, 8),   // 238
+    (0x320e, 0x0000, 19, 241),  // 239
+    (0x2c99, 0x0000, 22, 242),  // 240
+    (0x432a, 0x0000, 13, 7),    // 241
+    (0x3b5f, 0x0000, 16, 10),   // 242
+    (0x447d, 0x0000, 13, 245),  // 243
+    (0x5695, 0x0000, 10, 2),    // 244
+    (0x5ece, 0x0000, 7, 1),     // 245
+    (0x8000, 0x0000, 244, 83),  // 246
+    (0x8000, 0x0000, 249, 250), // 247
+    (0x5695, 0x0000, 10, 2),    // 248
+    (0x481a, 0x0000, 89, 143),  // 249
+    (0x481a, 0x0000, 230, 246), // 250
 ];
 
 #[inline]
 fn zp_params(ctx: u8) -> (u32, u32, u8, u8) {
-    let mps = ctx & 1;
-    let state = usize::from(ctx >> 1).min(ZP_BASE.len() - 1);
-    let (p, m, up_s, dn_s, flip_mps) = ZP_BASE[state];
-    let up = (up_s << 1) | mps;
-    let dn = (dn_s << 1) | if flip_mps { mps ^ 1 } else { mps };
+    let (p, m, up, dn) = ZP_TABLE
+        .get(usize::from(ctx))
+        .copied()
+        .unwrap_or((0, 0, 0, 0));
     (u32::from(p), u32::from(m), up, dn)
 }
 
-/// Maximum arithmetic-coder flush-tail bits permitted past `data.len() * 8`.
-const ZP_EOF_FLUSH_BITS: usize = 48;
+/// Maximum arithmetic-coder flush-tail bits permitted past `data.len() * 8` (25 `0xFF` fill bytes).
+const ZP_EOF_FLUSH_BITS: usize = 200;
 
 /// Pure-Rust adaptive binary `ZP` arithmetic decoder with EOF overrun tracking.
 struct ZpDecoder<'a> {
@@ -1036,19 +1151,22 @@ struct ZpDecoder<'a> {
     eof_bits: usize,
     a: u32,
     code: u32,
+    fence: u32,
 }
 
 impl<'a> ZpDecoder<'a> {
     fn new(data: &'a [u8]) -> Self {
-        let b0 = u32::from(data.first().copied().unwrap_or(0));
-        let b1 = u32::from(data.get(1).copied().unwrap_or(0));
+        let b0 = u32::from(data.first().copied().unwrap_or(0xFF));
+        let b1 = u32::from(data.get(1).copied().unwrap_or(0xFF));
         let eof_bits = 16_usize.saturating_sub(data.len().saturating_mul(8));
+        let code = (b0 << 8) | b1;
         Self {
             data,
             bit_pos: 16,
             eof_bits,
             a: 0,
-            code: (b0 << 8) | b1,
+            code,
+            fence: code.min(0x7FFF),
         }
     }
 
@@ -1066,58 +1184,71 @@ impl<'a> ZpDecoder<'a> {
             u32::from((byte >> bit_idx) & 1)
         } else {
             self.eof_bits = self.eof_bits.saturating_add(1);
-            0
+            1
         }
     }
 
     #[inline]
     fn renorm(&mut self) {
         while self.a >= 0x8000 {
-            self.a = (self.a - 0x8000) << 1;
-            self.code = ((self.code - 0x8000) << 1) | self.next_bit();
+            self.a = (self.a << 1) & 0xFFFF;
+            self.code = ((self.code << 1) & 0xFFFF) | self.next_bit();
         }
+        self.fence = self.code.min(0x7FFF);
     }
 
     fn decode(&mut self, ctx: &mut u8) -> u8 {
         let (p, m, up, dn) = zp_params(*ctx);
         let mut z = self.a + p;
+        let bit = (*ctx) & 1;
+        if z <= self.fence {
+            self.a = z;
+            return bit;
+        }
         let d = 0x6000 + ((z + self.a) >> 2);
         if z > d {
             z = d;
         }
-        let mps = (*ctx) & 1;
-        if self.code >= z {
-            self.a = z;
-            if self.a >= 0x8000 {
-                self.renorm();
-                if self.a < m {
-                    *ctx = up;
-                }
-            }
-            mps
-        } else {
-            *ctx = dn;
+        if z > self.code {
             let shift = 0x10000 - z;
             self.a += shift;
             self.code += shift;
+            *ctx = dn;
             self.renorm();
-            mps ^ 1
+            bit ^ 1
+        } else {
+            if self.a >= m {
+                *ctx = up;
+            }
+            self.a = (z << 1) & 0xFFFF;
+            self.code = ((self.code << 1) & 0xFFFF) | self.next_bit();
+            self.fence = self.code.min(0x7FFF);
+            bit
         }
     }
 
-    fn decode_raw(&mut self) -> u8 {
-        let z = 0x8000 + (self.a >> 1);
-        if self.code >= z {
-            self.a = z;
-            self.renorm();
-            0
-        } else {
+    #[inline]
+    fn decode_simple(&mut self, z: u32) -> u8 {
+        if z > self.code {
             let shift = 0x10000 - z;
             self.a += shift;
             self.code += shift;
             self.renorm();
             1
+        } else {
+            self.a = (z << 1) & 0xFFFF;
+            self.code = ((self.code << 1) & 0xFFFF) | self.next_bit();
+            self.fence = self.code.min(0x7FFF);
+            0
         }
+    }
+
+    fn decode_raw(&mut self) -> u8 {
+        self.decode_simple(0x8000 + (self.a >> 1))
+    }
+
+    fn decode_iw(&mut self) -> u8 {
+        self.decode_simple(0x8000 + ((self.a * 3) >> 3))
     }
 
     fn decode_raw_bits(&mut self, count: u32) -> u32 {
@@ -1154,6 +1285,7 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
     }
     let mut zp = ZpDecoder::new(data);
     let mut out = Vec::new();
+    // Context array persists across blocks within a single BZZ stream.
     let mut ctx = [0_u8; 300];
     let mut block_count = 0_usize;
 
@@ -1181,13 +1313,20 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
         if size > MAX_BZZ_BLOCK || combined_mem > limit {
             return Err(ReflowError::LimitExceeded("DjVu BZZ decoded stream"));
         }
-        ctx.fill(0);
 
+        // Decode unary learning speed `fshift` (`0` = `0`, `1` = `10`, `2` = `11`).
         let mut fshift = 0_u32;
+        if zp.decode_raw() != 0 {
+            fshift += 1;
+            if zp.decode_raw() != 0 {
+                fshift += 1;
+            }
+        }
+
         let mut fadd = 4_u32;
         let mut freq = [0_u32; FREQMAX];
         let mut mtf: [u8; 256] = core::array::from_fn(|i| i as u8);
-        let mut ctxid = CTXIDS - 1;
+        let mut mtfno = 3_usize;
         let mut markerpos: Option<usize> = None;
         let mut block = vec![0_u8; size];
 
@@ -1195,30 +1334,30 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
             if zp.is_past_eof() {
                 return Err(ReflowError::Corrupt("DjVu BZZ stream truncated mid-block"));
             }
-            // Decode MTF rank using DjVu BZZ cascading binary tree.
-            let mtfno = if zp.decode(&mut ctx[ctxid]) == 0 {
+            let ctxid = mtfno.min(CTXIDS - 1);
+            // Decode MTF rank using DjVu BZZ cascading binary tree (`1` = found, `0` = continue).
+            mtfno = if zp.decode(&mut ctx[ctxid]) != 0 {
                 0
-            } else if zp.decode(&mut ctx[CTXIDS + ctxid]) == 0 {
+            } else if zp.decode(&mut ctx[CTXIDS + ctxid]) != 0 {
                 1
-            } else if zp.decode(&mut ctx[2 * CTXIDS]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS]) != 0 {
                 2 + zp.decode_binary(&mut ctx[2 * CTXIDS + 1..], 1)
-            } else if zp.decode(&mut ctx[2 * CTXIDS + 2]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS + 2]) != 0 {
                 4 + zp.decode_binary(&mut ctx[2 * CTXIDS + 3..], 2)
-            } else if zp.decode(&mut ctx[2 * CTXIDS + 6]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS + 6]) != 0 {
                 8 + zp.decode_binary(&mut ctx[2 * CTXIDS + 7..], 3)
-            } else if zp.decode(&mut ctx[2 * CTXIDS + 14]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS + 14]) != 0 {
                 16 + zp.decode_binary(&mut ctx[2 * CTXIDS + 15..], 4)
-            } else if zp.decode(&mut ctx[2 * CTXIDS + 30]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS + 30]) != 0 {
                 32 + zp.decode_binary(&mut ctx[2 * CTXIDS + 31..], 5)
-            } else if zp.decode(&mut ctx[2 * CTXIDS + 62]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS + 62]) != 0 {
                 64 + zp.decode_binary(&mut ctx[2 * CTXIDS + 63..], 6)
-            } else if zp.decode(&mut ctx[2 * CTXIDS + 126]) == 0 {
+            } else if zp.decode(&mut ctx[2 * CTXIDS + 126]) != 0 {
                 128 + zp.decode_binary(&mut ctx[2 * CTXIDS + 127..], 7)
             } else {
                 256
             };
 
-            ctxid = mtfno.min(CTXIDS - 1);
             if mtfno == 256 {
                 markerpos = Some(i);
                 *slot = 0;
@@ -1231,9 +1370,6 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
                 for f in &mut freq {
                     *f >>= 24;
                 }
-                if fshift < 2 {
-                    fshift += 1;
-                }
             }
             let new_freq = if mtfno < FREQMAX {
                 freq[mtfno].saturating_add(fadd)
@@ -1242,21 +1378,23 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
             };
             let sym = mtf[mtfno];
             let mut k = mtfno;
-            while k > 0 && (k >= FREQMAX || freq[k - 1] <= new_freq) {
+            while k >= FREQMAX {
                 mtf[k] = mtf[k - 1];
-                if k < FREQMAX {
-                    freq[k] = freq[k - 1];
-                }
+                k -= 1;
+            }
+            while k > 0 && new_freq >= freq[k - 1] {
+                mtf[k] = mtf[k - 1];
+                freq[k] = freq[k - 1];
                 k -= 1;
             }
             mtf[k] = sym;
-            if k < FREQMAX {
-                freq[k] = new_freq;
-            }
+            freq[k] = new_freq;
             *slot = sym;
         }
 
-        let marker = markerpos.ok_or(ReflowError::Corrupt("BZZ block missing BWT marker"))?;
+        let marker = markerpos
+            .filter(|m| (1..size).contains(m))
+            .ok_or(ReflowError::Corrupt("BZZ block missing BWT marker"))?;
         // Inverse Burrows-Wheeler Transform (`marker` is the unique smallest sentinel).
         let mut counts = [0_u32; 256];
         for (i, &b) in block.iter().enumerate() {
@@ -1291,6 +1429,11 @@ pub fn bzz_decode(data: &[u8], limit: usize) -> Result<Vec<u8>, ReflowError> {
             }
             out[start_out + rev_idx] = block[row];
             row = lf[row] as usize;
+        }
+        if row != marker {
+            return Err(ReflowError::Corrupt(
+                "BZZ BWT cycle did not terminate at marker",
+            ));
         }
     }
 
@@ -1807,8 +1950,8 @@ const IW44_QUANT_LO_INIT: [i32; 16] = [
 /// Initial `DjVu` v3 `IW44` per-band quantization steps for bands 1..9 (`quant_hi`, 10 entries;
 /// index 0 is unused because band 0 uses `quant_lo`).
 const IW44_QUANT_HI_INIT: [i32; 10] = [
-    0x000000, 0x020000, 0x020000, 0x040000, 0x040000, 0x040000, 0x080000, 0x080000, 0x080000,
-    0x100000,
+    0x000000, 0x020000, 0x020000, 0x040000, 0x040000, 0x040000, 0x080000, 0x040000, 0x040000,
+    0x080000,
 ];
 
 /// `IW44` coefficient/bucket significance bitflags (`DjVu` v3).
@@ -1817,20 +1960,49 @@ const IW44_ACTIVE: u8 = 2;
 const IW44_NEW: u8 = 4;
 const IW44_UNK: u8 = 8;
 
+/// One 32x32 `IW44` wavelet block split into 64 lazily allocated 16-coefficient buckets.
+#[derive(Clone, Copy)]
+struct Iw44Block {
+    buckets: [Option<[i32; 16]>; 64],
+}
+
+impl Default for Iw44Block {
+    fn default() -> Self {
+        Self {
+            buckets: [None; 64],
+        }
+    }
+}
+
 /// Decodes one or more progressive `IW44` (`BG44`/`FG44`/`PM44`/`BM44`) chunks into a [`Raster`].
 fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowError> {
     let first = chunks
         .first()
         .copied()
         .ok_or(ReflowError::Corrupt("empty IW44 chunk list"))?;
-    if first.len() < 9 || first[0] != 0 {
+    if first.len() < 8 || first[0] != 0 {
         return Err(ReflowError::Corrupt("invalid initial IW44 chunk header"));
     }
     let major = first[2];
+    let minor = first[3];
+    if (major & 0x7F) != 1 || minor > 2 {
+        return Err(ReflowError::unsupported("unsupported IW44 codec version"));
+    }
     let is_gray = (major & 0x80) != 0;
     let width = usize::from(u16::from_be_bytes([first[4], first[5]]));
     let height = usize::from(u16::from_be_bytes([first[6], first[7]]));
-    let crcb_delay = usize::from(first[8] & 0x7F);
+    let (hdr0_len, crcb_delay, crcb_half) = if minor >= 2 {
+        if first.len() < 9 {
+            return Err(ReflowError::Corrupt("truncated IW44 v1.2 header"));
+        }
+        (
+            9_usize,
+            usize::from(first[8] & 0x7F),
+            (first[8] & 0x80) == 0,
+        )
+    } else {
+        (8_usize, 0_usize, false)
+    };
     if width == 0 || height == 0 {
         return Err(ReflowError::Corrupt("IW44 zero dimensions"));
     }
@@ -1845,16 +2017,16 @@ fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowEr
     }
 
     let n_blocks = (bw / 32) * (bh / 32);
-    let mut y_blocks = vec![vec![0_i32; 1024]; n_blocks];
+    let mut y_blocks = vec![Iw44Block::default(); n_blocks];
     let mut cb_blocks = if is_gray {
         Vec::new()
     } else {
-        vec![vec![0_i32; 1024]; n_blocks]
+        vec![Iw44Block::default(); n_blocks]
     };
     let mut cr_blocks = if is_gray {
         Vec::new()
     } else {
-        vec![vec![0_i32; 1024]; n_blocks]
+        vec![Iw44Block::default(); n_blocks]
     };
 
     let mut state_y = Iw44ChannelState::new();
@@ -1863,32 +2035,36 @@ fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowEr
     let mut cur_slice = 0_usize;
 
     for (chunk_idx, &chunk) in chunks.iter().enumerate() {
-        let hdr_len = if chunk_idx == 0 { 9 } else { 2 };
+        let hdr_len = if chunk_idx == 0 { hdr0_len } else { 2 };
         if chunk.len() < hdr_len {
             break;
         }
-        let slices = usize::from(chunk[1]);
+        if usize::from(chunk[0]) != chunk_idx {
+            return Err(ReflowError::Corrupt("IW44 chunk serial mismatch"));
+        }
+        let nslices = cur_slice.saturating_add(usize::from(chunk[1]));
         let mut zp = ZpDecoder::new(&chunk[hdr_len..]);
-        for _ in 0..slices {
-            state_y.decode_slice(&mut zp, &mut y_blocks);
+        let mut active = true;
+        while active && cur_slice < nslices {
+            active = state_y.decode_slice(&mut zp, &mut y_blocks);
             if !is_gray && cur_slice >= crcb_delay {
-                state_cb.decode_slice(&mut zp, &mut cb_blocks);
-                state_cr.decode_slice(&mut zp, &mut cr_blocks);
+                active |= state_cb.decode_slice(&mut zp, &mut cb_blocks);
+                active |= state_cr.decode_slice(&mut zp, &mut cr_blocks);
             }
             cur_slice += 1;
         }
     }
 
-    let mut y_plane = unpack_iw44_blocks(&y_blocks, bw, bh);
-    iw44_inverse_wavelet_2d(&mut y_plane, bw, bh);
+    let y_plane = reconstruct_iw44_plane(&y_blocks, width, height, bw, bh, false);
 
     if is_gray {
         let mut samples = vec![0_u8; width * height];
         for row in 0..height {
-            let src_row = (height - 1 - row) * bw;
+            // `IW44` stores rows bottom-up; grayscale ink polarity maps signed `y` via `127 - y`.
+            let src_row = (height - 1 - row) * width;
             for col in 0..width {
-                let v = ((y_plane[src_row + col] + 32) >> 6) + 128;
-                samples[row * width + col] = v.clamp(0, 255) as u8;
+                let v = (127 - i32::from(y_plane[src_row + col])).clamp(0, 255) as u8;
+                samples[row * width + col] = v;
             }
         }
         return Ok(Raster {
@@ -1900,28 +2076,27 @@ fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowEr
         });
     }
 
-    let mut cb_plane = unpack_iw44_blocks(&cb_blocks, bw, bh);
-    let mut cr_plane = unpack_iw44_blocks(&cr_blocks, bw, bh);
-    iw44_inverse_wavelet_2d(&mut cb_plane, bw, bh);
-    iw44_inverse_wavelet_2d(&mut cr_plane, bw, bh);
+    let cb_plane = reconstruct_iw44_plane(&cb_blocks, width, height, bw, bh, crcb_half);
+    let cr_plane = reconstruct_iw44_plane(&cr_blocks, width, height, bw, bh, crcb_half);
 
     let mut samples = vec![0_u8; width * height * 3];
     for row in 0..height {
-        // IW44 stores rows bottom-up.
-        let src_row = (height - 1 - row) * bw;
+        // `IW44` stores rows bottom-up and converts `YCbCr` via the exact `DjVu` Pigeon transform.
+        let src_row = (height - 1 - row) * width;
         for col in 0..width {
-            let y = f32::from(((y_plane[src_row + col] + 32) >> 6).clamp(-128, 127) as i16) + 128.0;
-            let cb = f32::from(((cb_plane[src_row + col] + 32) >> 6).clamp(-128, 127) as i16);
-            let cr = f32::from(((cr_plane[src_row + col] + 32) >> 6).clamp(-128, 127) as i16);
-            let r = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-            let g = (y - 0.344_136 * cb - 0.714_136 * cr)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let b = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+            let y = i32::from(y_plane[src_row + col]);
+            let b = i32::from(cb_plane[src_row + col]);
+            let r = i32::from(cr_plane[src_row + col]);
+            let t1 = b >> 2;
+            let t2 = r + (r >> 1);
+            let t3 = y + 128 - t1;
+            let tr = y + 128 + t2;
+            let tg = t3 - (t2 >> 1);
+            let tb = t3 + (b << 1);
             let dst = (row * width + col) * 3;
-            samples[dst] = r;
-            samples[dst + 1] = g;
-            samples[dst + 2] = b;
+            samples[dst] = tr.clamp(0, 255) as u8;
+            samples[dst + 1] = tg.clamp(0, 255) as u8;
+            samples[dst + 2] = tb.clamp(0, 255) as u8;
         }
     }
 
@@ -1936,407 +2111,485 @@ fn decode_iw44_chunks(chunks: &[&[u8]], limit: usize) -> Result<Raster, ReflowEr
 
 struct Iw44ChannelState {
     band: usize,
+    curbit: i32,
     quant_lo: [i32; 16],
     quant_hi: [i32; 10],
     ctx_root: u8,
     ctx_bucket: [[u8; 8]; 10],
-    ctx_start: [u8; 32],
+    ctx_start: [u8; 16],
     ctx_mant: u8,
+    bucket_state: [u8; 16],
+    coeff_state: [u8; 256],
 }
 
 impl Iw44ChannelState {
     fn new() -> Self {
         Self {
             band: 0,
+            curbit: 1,
             quant_lo: IW44_QUANT_LO_INIT,
             quant_hi: IW44_QUANT_HI_INIT,
             ctx_root: 0,
             ctx_bucket: [[0; 8]; 10],
-            ctx_start: [0; 32],
+            ctx_start: [0; 16],
             ctx_mant: 0,
+            bucket_state: [0; 16],
+            coeff_state: [0; 256],
         }
     }
 
-    fn is_null_slice(&self) -> bool {
+    fn is_null_slice(&mut self) -> bool {
         if self.band == 0 {
-            self.quant_lo.iter().all(|&q| q <= 0 || q >= 0x8000)
+            let mut is_null = true;
+            for (cs, &threshold) in self.coeff_state[..16].iter_mut().zip(self.quant_lo.iter()) {
+                *cs = IW44_ZERO;
+                if (1..0x8000).contains(&threshold) {
+                    *cs = IW44_UNK;
+                    is_null = false;
+                }
+            }
+            is_null
         } else {
-            let q = self.quant_hi[self.band];
-            q <= 0 || q >= 0x8000
+            let threshold = self.quant_hi[self.band];
+            !(1..0x8000).contains(&threshold)
         }
     }
 
-    fn finish_slice(&mut self) {
+    fn finish_slice(&mut self) -> bool {
+        self.quant_hi[self.band] >>= 1;
         if self.band == 0 {
             for q in &mut self.quant_lo {
                 *q >>= 1;
             }
-        } else {
-            self.quant_hi[self.band] >>= 1;
         }
-        self.band = (self.band + 1) % 10;
+        self.band += 1;
+        if self.band >= IW44_BAND_BUCKETS.len() {
+            self.band = 0;
+            self.curbit += 1;
+            if self.quant_hi[IW44_BAND_BUCKETS.len() - 1] == 0 {
+                self.curbit = -1;
+                return false;
+            }
+        }
+        true
     }
 
-    fn decode_slice(&mut self, zp: &mut ZpDecoder<'_>, blocks: &mut [Vec<i32>]) {
-        if self.is_null_slice() {
-            self.finish_slice();
-            return;
+    fn decode_slice(&mut self, zp: &mut ZpDecoder<'_>, blocks: &mut [Iw44Block]) -> bool {
+        if self.curbit < 0 {
+            return false;
         }
-        let band = self.band;
-        let (b_start, b_end) = IW44_BAND_BUCKETS[band];
-        let nbuckets = b_end - b_start;
-        let mut bucket_state = [0_u8; 16];
-        let mut coeff_state = [0_u8; 256];
-
-        for coeffs in blocks.iter_mut() {
-            // 1. Classify every coefficient and bucket in this band as ZERO/ACTIVE/UNK.
-            let mut bbstate = 0_u8;
-            for b_idx in 0..nbuckets {
-                let bucket = b_start + b_idx;
-                let mut bstate = 0_u8;
-                for k in 0..16 {
-                    let step = if band == 0 {
-                        self.quant_lo[k]
-                    } else {
-                        self.quant_hi[band]
-                    };
-                    let val = coeffs[bucket * 16 + k];
-                    let cs = if val != 0 {
-                        IW44_ACTIVE
-                    } else if step > 0 && step < 0x8000 {
-                        IW44_ZERO
-                    } else {
-                        IW44_UNK
-                    };
-                    coeff_state[b_idx * 16 + k] = cs;
-                    bstate |= cs;
-                }
-                bucket_state[b_idx] = bstate;
-                bbstate |= bstate;
+        if !self.is_null_slice() {
+            let band = self.band;
+            let (fbucket, b_end) = IW44_BAND_BUCKETS[band];
+            let nbucket = b_end - fbucket;
+            for blk in blocks.iter_mut() {
+                self.decode_buckets(zp, band, blk, fbucket, nbucket);
             }
+        }
+        self.finish_slice()
+    }
 
-            // 2. Test root/band significance (`ctx_root`) and per-bucket significance (`ctx_bucket`).
-            if (bbstate & IW44_ZERO) != 0 {
-                let mut decode_new_buckets = true;
-                if (bbstate & IW44_ACTIVE) == 0 {
-                    if zp.decode(&mut self.ctx_root) == 0 {
-                        decode_new_buckets = false;
-                    } else if nbuckets == 1 {
-                        bucket_state[0] |= IW44_NEW;
-                        decode_new_buckets = false;
+    fn decode_buckets(
+        &mut self,
+        zp: &mut ZpDecoder<'_>,
+        band: usize,
+        blk: &mut Iw44Block,
+        fbucket: usize,
+        nbucket: usize,
+    ) {
+        // 1. Prepare bucket and coefficient states (`UNK` / `ACTIVE` / `ZERO`).
+        let mut bbstate = 0_u8;
+        if fbucket != 0 {
+            for buckno in 0..nbucket {
+                let bstatetmp = if let Some(pcoeff) = blk.buckets[fbucket + buckno] {
+                    let mut st = 0_u8;
+                    let base = buckno * 16;
+                    for (cs_slot, &val) in self.coeff_state[base..base + 16]
+                        .iter_mut()
+                        .zip(pcoeff.iter())
+                    {
+                        let cs = if val != 0 { IW44_ACTIVE } else { IW44_UNK };
+                        *cs_slot = cs;
+                        st |= cs;
                     }
-                }
-                if decode_new_buckets {
-                    let active_buckets = bucket_state[..nbuckets]
-                        .iter()
-                        .filter(|&&s| (s & IW44_ACTIVE) != 0)
-                        .count();
-                    let active_ctx = active_buckets.min(3);
-                    for (b_idx, bstate) in bucket_state[..nbuckets].iter_mut().enumerate() {
-                        if (*bstate & IW44_ZERO) == 0 {
-                            continue;
-                        }
-                        let parent_active = match band {
-                            0 => false,
-                            1..=3 => {
-                                // Band 1..3 parent lives in band 0 (bucket 0).
-                                coeffs[band] != 0
-                            }
-                            4..=6 => {
-                                let parent_bucket = band - 3;
-                                coeffs[parent_bucket * 16 + b_idx] != 0
-                            }
-                            _ => {
-                                let parent_band = band - 3;
-                                let parent_bucket = IW44_BAND_BUCKETS[parent_band].0 + (b_idx >> 2);
-                                coeffs[parent_bucket * 16 + ((b_idx & 3) * 4)] != 0
-                            }
-                        };
-                        let ctx_idx = (usize::from(parent_active) << 2) | active_ctx;
-                        if zp.decode(&mut self.ctx_bucket[band][ctx_idx]) != 0 {
-                            *bstate |= IW44_NEW;
-                        }
-                    }
-                }
+                    st
+                } else {
+                    IW44_UNK
+                };
+                self.bucket_state[buckno] = bstatetmp;
+                bbstate |= bstatetmp;
             }
+        } else {
+            if let Some(pcoeff) = blk.buckets[0] {
+                for (cs_slot, &val) in self.coeff_state[..16].iter_mut().zip(pcoeff.iter()) {
+                    let mut cs = *cs_slot;
+                    if cs != IW44_ZERO {
+                        cs = if val != 0 { IW44_ACTIVE } else { IW44_UNK };
+                    }
+                    *cs_slot = cs;
+                    bbstate |= cs;
+                }
+            } else {
+                bbstate = IW44_UNK;
+            }
+            self.bucket_state[0] = bbstate;
+        }
 
-            // 3. Decode newly significant coefficients in `NEW` buckets.
-            for (b_idx, &bstate) in bucket_state[..nbuckets].iter().enumerate() {
-                if (bstate & IW44_NEW) == 0 {
+        // 2. Decode root bit (only for 16-bucket high bands with no active coefficients yet).
+        if nbucket < 16 || (bbstate & IW44_ACTIVE) != 0 {
+            bbstate |= IW44_NEW;
+        } else if (bbstate & IW44_UNK) != 0 && zp.decode(&mut self.ctx_root) != 0 {
+            bbstate |= IW44_NEW;
+        }
+
+        // 3. Decode per-bucket significance bits (`ctxBucket[band][ctx]`).
+        if (bbstate & IW44_NEW) != 0 {
+            for buckno in 0..nbucket {
+                if (self.bucket_state[buckno] & IW44_UNK) == 0 {
                     continue;
                 }
-                let bucket = b_start + b_idx;
-                let active_in_bucket = coeff_state[b_idx * 16..(b_idx + 1) * 16]
-                    .iter()
-                    .filter(|&&cs| cs == IW44_ACTIVE)
-                    .count();
-                let mut shift = active_in_bucket.min(3);
-                if (bstate & IW44_ACTIVE) != 0 {
-                    shift = shift.max(1);
+                let mut ctx = 0_usize;
+                if band > 0 {
+                    let k = (fbucket + buckno) << 2;
+                    if let Some(pb) = blk.buckets[k >> 4] {
+                        let off = k & 0xF;
+                        if pb[off] != 0 {
+                            ctx += 1;
+                        }
+                        if pb[off + 1] != 0 {
+                            ctx += 1;
+                        }
+                        if pb[off + 2] != 0 {
+                            ctx += 1;
+                        }
+                        if ctx < 3 && pb[off + 3] != 0 {
+                            ctx += 1;
+                        }
+                    }
                 }
-                let band_group = match band {
-                    0 => 0,
-                    1..=3 => 1,
-                    4..=6 => 2,
-                    _ => 3,
-                };
-                let ctx_idx = (band_group * 8 + shift).min(self.ctx_start.len() - 1);
-                for k in 0..16 {
-                    if coeff_state[b_idx * 16 + k] != IW44_ZERO {
-                        continue;
-                    }
-                    let step = if band == 0 {
-                        self.quant_lo[k]
-                    } else {
-                        self.quant_hi[band]
-                    };
-                    if step <= 0 || step >= 0x8000 {
-                        continue;
-                    }
-                    if zp.decode(&mut self.ctx_start[ctx_idx]) != 0 {
-                        let sign = zp.decode_raw();
-                        let mag = step + (step >> 1);
-                        coeffs[bucket * 16 + k] = if sign != 0 { -mag } else { mag };
-                        coeff_state[b_idx * 16 + k] = IW44_NEW;
-                    }
+                if (bbstate & IW44_ACTIVE) != 0 {
+                    ctx |= 4;
+                }
+                if zp.decode(&mut self.ctx_bucket[band][ctx]) != 0 {
+                    self.bucket_state[buckno] |= IW44_NEW;
                 }
             }
+        }
 
-            // 4. Symmetric mantissa refinement for previously `ACTIVE` coefficients (zero drift!).
-            if (bbstate & IW44_ACTIVE) != 0 {
-                for b_idx in 0..nbuckets {
-                    if (bucket_state[b_idx] & IW44_ACTIVE) == 0 {
-                        continue;
+        // 4. Decode newly significant coefficients and their signs (`ctxStart` + `IWdecoder`).
+        if (bbstate & IW44_NEW) != 0 {
+            let mut thres = self.quant_hi[band];
+            for buckno in 0..nbucket {
+                if (self.bucket_state[buckno] & IW44_NEW) == 0 {
+                    continue;
+                }
+                let base = buckno * 16;
+                if blk.buckets[fbucket + buckno].is_none() {
+                    blk.buckets[fbucket + buckno] = Some([0; 16]);
+                    if fbucket == 0 {
+                        for cs in &mut self.coeff_state[..16] {
+                            if *cs != IW44_ZERO {
+                                *cs = IW44_UNK;
+                            }
+                        }
+                    } else {
+                        self.coeff_state[base..base + 16].fill(IW44_UNK);
                     }
-                    let bucket = b_start + b_idx;
-                    for k in 0..16 {
-                        if coeff_state[b_idx * 16 + k] != IW44_ACTIVE {
+                }
+                let mut gotcha = self.coeff_state[base..base + 16]
+                    .iter()
+                    .filter(|&&c| (c & IW44_UNK) != 0)
+                    .count();
+                let active_flag = if (self.bucket_state[buckno] & IW44_ACTIVE) != 0 {
+                    8
+                } else {
+                    0
+                };
+                if let Some(pcoeff) = blk.buckets[fbucket + buckno].as_mut() {
+                    for (i, slot) in pcoeff.iter_mut().enumerate() {
+                        if (self.coeff_state[base + i] & IW44_UNK) == 0 {
                             continue;
                         }
-                        let step = if band == 0 {
-                            self.quant_lo[k]
-                        } else {
-                            self.quant_hi[band]
-                        };
-                        if step <= 0 || step >= 0x8000 {
-                            continue;
+                        if band == 0 {
+                            thres = self.quant_lo[i];
                         }
-                        let slot = &mut coeffs[bucket * 16 + k];
-                        let neg = *slot < 0;
-                        let mut abs_val = slot.abs();
-                        let mant = if abs_val >= 3 * step {
-                            zp.decode_raw()
-                        } else {
-                            zp.decode(&mut self.ctx_mant)
-                        };
-                        let up_half = step >> 1;
-                        let dn_half = step - up_half;
-                        if mant != 0 {
-                            abs_val = abs_val.saturating_add(up_half);
-                        } else {
-                            abs_val = abs_val.saturating_sub(dn_half).max(1);
+                        let ctx = gotcha.min(7) | active_flag;
+                        if zp.decode(&mut self.ctx_start[ctx]) != 0 {
+                            self.coeff_state[base + i] |= IW44_NEW;
+                            let half = thres >> 1;
+                            let coeff = thres + half - (half >> 2);
+                            *slot = if zp.decode_iw() != 0 { -coeff } else { coeff };
                         }
-                        *slot = if neg { -abs_val } else { abs_val };
+                        if (self.coeff_state[base + i] & IW44_NEW) != 0 {
+                            gotcha = 0;
+                        } else if gotcha > 0 {
+                            gotcha -= 1;
+                        }
                     }
                 }
             }
         }
 
-        self.finish_slice();
+        // 5. Refine mantissa bits for previously active coefficients (`ctxMant` / `IWdecoder`).
+        if (bbstate & IW44_ACTIVE) != 0 {
+            let mut thres = self.quant_hi[band];
+            for buckno in 0..nbucket {
+                if (self.bucket_state[buckno] & IW44_ACTIVE) == 0 {
+                    continue;
+                }
+                let base = buckno * 16;
+                if let Some(pcoeff) = blk.buckets[fbucket + buckno].as_mut() {
+                    for (i, slot) in pcoeff.iter_mut().enumerate() {
+                        if (self.coeff_state[base + i] & IW44_ACTIVE) == 0 {
+                            continue;
+                        }
+                        if band == 0 {
+                            thres = self.quant_lo[i];
+                        }
+                        let orig = *slot;
+                        let mut coeff = orig.abs();
+                        let bit = if coeff <= 3 * thres {
+                            coeff = coeff.saturating_add(thres >> 2);
+                            zp.decode(&mut self.ctx_mant)
+                        } else {
+                            zp.decode_iw()
+                        };
+                        if bit != 0 {
+                            coeff = coeff.saturating_add(thres >> 1);
+                        } else {
+                            coeff = coeff.saturating_sub(thres).saturating_add(thres >> 1);
+                        }
+                        *slot = if orig > 0 { coeff } else { -coeff };
+                    }
+                }
+            }
+        }
     }
 }
 
-/// `DjVu` v3 exact 32x32 hierarchical zigzag mapping across the 10 `IW44` bands (64 buckets x 16).
+/// `DjVu` v3 exact 32x32 bit-reversed Morton zigzag mapping (`zigzagloc` in `IW44`).
 ///
-/// Maps each linear coefficient index `0..1024` (grouped by band `0..10` and 4x4 spatial bucket)
-/// to its `(x, y)` coordinate inside the 32x32 wavelet block:
-/// - Band 0 (bucket 0): coarsest levels 5 & 4 (`x % 8 == 0`, `y % 8 == 0`), starting with DC `(0, 0)`.
-/// - Bands 1..3 (buckets 1..3): level 3 HL/LH/HH (`step = 8`, 1 bucket of 4x4 coefficients each).
-/// - Bands 4..6 (buckets 4..15): level 2 HL/LH/HH (`step = 4`, 2x2 grid of 4x4 buckets each).
-/// - Bands 7..9 (buckets 16..63): level 1 HL/LH/HH (`step = 2`, 4x4 grid of 4x4 buckets each).
+/// Maps each linear coefficient index `n` in `0..1024` (64 buckets x 16) to its `(x, y)`
+/// coordinate inside the 32x32 lifting block by de-interleaving even/odd bits of `n` in reverse.
 const IW44_ZIGZAG_XY: [(u8, u8); 1024] = build_iw44_zigzag_xy();
 
 const fn build_iw44_zigzag_xy() -> [(u8, u8); 1024] {
     let mut table = [(0_u8, 0_u8); 1024];
-    // Band 0 (bucket 0, 16 coefficients): LL5, HL5, LH5, HH5, then HL4, LH4, HH4.
-    let band0: [(u8, u8); 16] = [
-        (0, 0),
-        (16, 0),
-        (0, 16),
-        (16, 16),
-        (8, 0),
-        (24, 0),
-        (8, 16),
-        (24, 16),
-        (0, 8),
-        (16, 8),
-        (0, 24),
-        (16, 24),
-        (8, 8),
-        (24, 8),
-        (8, 24),
-        (24, 24),
-    ];
-    let mut idx = 0_usize;
-    while idx < 16 {
-        table[idx] = band0[idx];
-        idx += 1;
-    }
-
-    // Bands 1..3 (level 3, 1 bucket each, step 8): HL3 (4,0), LH3 (0,4), HH3 (4,4).
-    let offsets_l3: [(u8, u8); 3] = [(4, 0), (0, 4), (4, 4)];
-    let mut sub = 0_usize;
-    while sub < 3 {
-        let (ox, oy) = offsets_l3[sub];
-        let mut dy = 0_u8;
-        while dy < 4 {
-            let mut dx = 0_u8;
-            while dx < 4 {
-                table[idx] = (ox + dx * 8, oy + dy * 8);
-                idx += 1;
-                dx += 1;
-            }
-            dy += 1;
+    let mut n = 0_usize;
+    while n < 1024 {
+        let mut x = 0_u8;
+        let mut y = 0_u8;
+        let mut t = n;
+        let mut bit = 0_usize;
+        while bit < 5 {
+            x = (x << 1) | ((t & 1) as u8);
+            t >>= 1;
+            y = (y << 1) | ((t & 1) as u8);
+            t >>= 1;
+            bit += 1;
         }
-        sub += 1;
+        table[n] = (x, y);
+        n += 1;
     }
-
-    // Bands 4..6 (level 2, 4 spatial buckets in 2x2 quadrants each, step 4): HL2, LH2, HH2.
-    let offsets_l2: [(u8, u8); 3] = [(2, 0), (0, 2), (2, 2)];
-    sub = 0;
-    while sub < 3 {
-        let (ox, oy) = offsets_l2[sub];
-        let mut by = 0_u8;
-        while by < 2 {
-            let mut bx = 0_u8;
-            while bx < 2 {
-                let qx = bx * 16;
-                let qy = by * 16;
-                let mut dy = 0_u8;
-                while dy < 4 {
-                    let mut dx = 0_u8;
-                    while dx < 4 {
-                        table[idx] = (qx + ox + dx * 4, qy + oy + dy * 4);
-                        idx += 1;
-                        dx += 1;
-                    }
-                    dy += 1;
-                }
-                bx += 1;
-            }
-            by += 1;
-        }
-        sub += 1;
-    }
-
-    // Bands 7..9 (level 1, 16 spatial buckets in 4x4 sub-blocks each, step 2): HL1, LH1, HH1.
-    let offsets_l1: [(u8, u8); 3] = [(1, 0), (0, 1), (1, 1)];
-    sub = 0;
-    while sub < 3 {
-        let (ox, oy) = offsets_l1[sub];
-        let mut by = 0_u8;
-        while by < 4 {
-            let mut bx = 0_u8;
-            while bx < 4 {
-                let qx = bx * 8;
-                let qy = by * 8;
-                let mut dy = 0_u8;
-                while dy < 4 {
-                    let mut dx = 0_u8;
-                    while dx < 4 {
-                        table[idx] = (qx + ox + dx * 2, qy + oy + dy * 2);
-                        idx += 1;
-                        dx += 1;
-                    }
-                    dy += 1;
-                }
-                bx += 1;
-            }
-            by += 1;
-        }
-        sub += 1;
-    }
-
     table
 }
 
-fn unpack_iw44_blocks(blocks: &[Vec<i32>], bw: usize, bh: usize) -> Vec<i32> {
+fn unpack_iw44_blocks(blocks: &[Iw44Block], bw: usize, bh: usize) -> Vec<i32> {
     let mut plane = vec![0_i32; bw * bh];
     let blocks_x = bw / 32;
-    for (blk_idx, coeffs) in blocks.iter().enumerate() {
+    for (blk_idx, blk) in blocks.iter().enumerate() {
         let bx = (blk_idx % blocks_x) * 32;
         let by = (blk_idx / blocks_x) * 32;
-        for (&val, &(lx, ly)) in coeffs.iter().zip(&IW44_ZIGZAG_XY) {
-            plane[(by + usize::from(ly)) * bw + (bx + usize::from(lx))] = val;
+        for (buckno, bucket) in blk.buckets.iter().enumerate() {
+            let Some(coeffs) = bucket else {
+                continue;
+            };
+            let base_n = buckno * 16;
+            for (k, &val) in coeffs.iter().enumerate() {
+                let (lx, ly) = IW44_ZIGZAG_XY[base_n + k];
+                plane[(by + usize::from(ly)) * bw + (bx + usize::from(lx))] = val;
+            }
         }
     }
     plane
 }
 
-/// 5-level 2D Deslauriers-Dubuc `(4, 4)` lifting inverse wavelet transform (`IW44`).
-fn iw44_inverse_wavelet_2d(plane: &mut [i32], width: usize, height: usize) {
+/// Reconstructs one signed 8-bit `IW44` channel (`-128..=127`) at exact `width x height`.
+fn reconstruct_iw44_plane(
+    blocks: &[Iw44Block],
+    width: usize,
+    height: usize,
+    bw: usize,
+    bh: usize,
+    fast_half: bool,
+) -> Vec<i8> {
+    let mut plane = unpack_iw44_blocks(blocks, bw, bh);
+    let end_scale = if fast_half { 2 } else { 1 };
     let mut scale = 16_usize;
-    let mut col_buf = vec![0_i32; height];
-    while scale >= 1 {
-        // Horizontal inverse lifting across every active row.
-        for row in (0..height).step_by(scale) {
-            let base = row * width;
-            iw44_backward_1d_strided(&mut plane[base..base + width], width, scale);
-        }
-        // Vertical inverse lifting across every active column.
-        for col in (0..width).step_by(scale) {
-            let count = height.div_ceil(scale);
-            for (k, slot) in col_buf[..count].iter_mut().enumerate() {
-                *slot = plane[k * scale * width + col];
-            }
-            iw44_backward_1d(&mut col_buf[..count]);
-            for (k, &val) in col_buf[..count].iter().enumerate() {
-                plane[k * scale * width + col] = val;
-            }
-        }
+    while scale >= end_scale {
+        iw44_filter_bv(&mut plane, width, height, bw, scale);
+        iw44_filter_bh(&mut plane, width, height, bw, scale);
         scale >>= 1;
     }
+    if fast_half {
+        for y in (0..bh).step_by(2) {
+            let row0 = y * bw;
+            let row1 = (y + 1) * bw;
+            for x in (0..bw).step_by(2) {
+                let v = plane[row0 + x];
+                plane[row0 + x + 1] = v;
+                plane[row1 + x] = v;
+                plane[row1 + x + 1] = v;
+            }
+        }
+    }
+    let mut out = vec![0_i8; width * height];
+    for row in 0..height {
+        let src = row * bw;
+        let dst = row * width;
+        for col in 0..width {
+            let v = ((plane[src + col] + 32) >> 6).clamp(-128, 127) as i8;
+            out[dst + col] = v;
+        }
+    }
+    out
 }
 
-fn iw44_backward_1d_strided(row: &mut [i32], width: usize, scale: usize) {
-    if scale == 1 {
-        iw44_backward_1d(row);
-        return;
-    }
-    let count = width.div_ceil(scale);
-    let mut tmp = vec![0_i32; count];
-    for (k, slot) in tmp.iter_mut().enumerate() {
-        *slot = row[k * scale];
-    }
-    iw44_backward_1d(&mut tmp);
-    for (k, &val) in tmp.iter().enumerate() {
-        row[k * scale] = val;
+/// Vertical `IW44` Deslauriers-Dubuc `(4, 4)` inverse lifting pass (`filter_bv`).
+fn iw44_filter_bv(plane: &mut [i32], width: usize, height: usize, rowsize: usize, scale: usize) {
+    let s = scale * rowsize;
+    let s3 = s * 3;
+    let nh = (height - 1) / scale + 1;
+    let mut y = 0_usize;
+    let mut row_base = 0_usize;
+    while y < nh + 3 {
+        // 1. Update even rows.
+        if y < nh {
+            for x in (0..width).step_by(scale) {
+                let idx = row_base + x;
+                let q_m1 = if y >= 1 { plane[idx - s] } else { 0 };
+                let q_p1 = if y + 1 < nh { plane[idx + s] } else { 0 };
+                let q_m3 = if y >= 3 { plane[idx - s3] } else { 0 };
+                let q_p3 = if y + 3 < nh { plane[idx + s3] } else { 0 };
+                let a = q_m1 + q_p1;
+                let b = q_m3 + q_p3;
+                plane[idx] -= (a * 9 - b + 16) >> 5;
+            }
+        }
+        // 2. Interpolate odd rows (`iy = y - 3`).
+        if y >= 3 {
+            let ibase = row_base - s3;
+            if (6..nh).contains(&y) {
+                for x in (0..width).step_by(scale) {
+                    let idx = ibase + x;
+                    let a = plane[idx - s] + plane[idx + s];
+                    let b = plane[idx - s3] + plane[idx + s3];
+                    plane[idx] += (a * 9 - b + 8) >> 4;
+                }
+            } else {
+                for x in (0..width).step_by(scale) {
+                    let idx = ibase + x;
+                    let q1 = if y - 2 < nh {
+                        plane[idx + s]
+                    } else {
+                        plane[idx - s]
+                    };
+                    plane[idx] += (plane[idx - s] + q1 + 1) >> 1;
+                }
+            }
+        }
+        y += 2;
+        row_base += s + s;
     }
 }
 
-/// 1D Deslauriers-Dubuc `(4, 4)` lifting inverse step (update then predict).
-fn iw44_backward_1d(line: &mut [i32]) {
-    let n = line.len();
-    if n < 2 {
-        return;
-    }
-    // Step 1 (Update even samples from neighboring odd samples):
-    // even[2k] -= (a - 9b - 9c + d + 16) >> 5, with edge clamping.
-    for i in (0..n).step_by(2) {
-        let a = if i >= 3 { line[i - 3] } else { 0 };
-        let b = if i >= 1 { line[i - 1] } else { 0 };
-        let c = if i + 1 < n { line[i + 1] } else { 0 };
-        let d = if i + 3 < n { line[i + 3] } else { 0 };
-        line[i] -= (9 * (b + c) - (a + d) + 16) >> 5;
-    }
-    // Step 2 (Predict odd samples from neighboring even samples):
-    // odd[2k+1] += (9*(b + c) - (a + d) + 8) >> 4.
-    for i in (1..n).step_by(2) {
-        let a = if i >= 3 { line[i - 3] } else { line[0] };
-        let b = line[i - 1];
-        let c = if i + 1 < n { line[i + 1] } else { b };
-        let d = if i + 3 < n { line[i + 3] } else { c };
-        line[i] += (9 * (b + c) - (a + d) + 8) >> 4;
+/// Horizontal `IW44` Deslauriers-Dubuc `(4, 4)` inverse lifting pass (`filter_bh`).
+fn iw44_filter_bh(plane: &mut [i32], width: usize, height: usize, rowsize: usize, scale: usize) {
+    let s = scale;
+    let s3 = s * 3;
+    for y in (0..height).step_by(scale) {
+        let base = y * rowsize;
+        let end = base + width;
+        let mut q = base;
+        let mut a0 = 0_i32;
+        let mut a1 = 0_i32;
+        let mut a2 = 0_i32;
+        let mut a3 = 0_i32;
+        let mut b0;
+        let mut b1 = 0_i32;
+        let mut b2 = 0_i32;
+        let mut b3 = 0_i32;
+        if q < end {
+            if q + s < end {
+                a2 = plane[q + s];
+            }
+            if q + s3 < end {
+                a3 = plane[q + s3];
+            }
+            b3 = plane[q] - (((a1 + a2) * 9 - a0 - a3 + 16) >> 5);
+            b2 = b3;
+            plane[q] = b3;
+            q += s + s;
+        }
+        if q < end {
+            a0 = a1;
+            a1 = a2;
+            a2 = a3;
+            if q + s3 < end {
+                a3 = plane[q + s3];
+            }
+            b3 = plane[q] - (((a1 + a2) * 9 - a0 - a3 + 16) >> 5);
+            plane[q] = b3;
+            q += s + s;
+        }
+        if q < end {
+            b1 = b2;
+            b2 = b3;
+            a0 = a1;
+            a1 = a2;
+            a2 = a3;
+            if q + s3 < end {
+                a3 = plane[q + s3];
+            }
+            b3 = plane[q] - (((a1 + a2) * 9 - a0 - a3 + 16) >> 5);
+            plane[q] = b3;
+            plane[q - s3] += (b1 + b2 + 1) >> 1;
+            q += s + s;
+        }
+        while q + s3 < end {
+            a0 = a1;
+            a1 = a2;
+            a2 = a3;
+            a3 = plane[q + s3];
+            b0 = b1;
+            b1 = b2;
+            b2 = b3;
+            b3 = plane[q] - (((a1 + a2) * 9 - a0 - a3 + 16) >> 5);
+            plane[q] = b3;
+            plane[q - s3] += ((b1 + b2) * 9 - b0 - b3 + 8) >> 4;
+            q += s + s;
+        }
+        while q < end {
+            a0 = a1;
+            a1 = a2;
+            a2 = a3;
+            a3 = 0;
+            b0 = b1;
+            b1 = b2;
+            b2 = b3;
+            b3 = plane[q] - (((a1 + a2) * 9 - a0 - a3 + 16) >> 5);
+            plane[q] = b3;
+            plane[q - s3] += ((b1 + b2) * 9 - b0 - b3 + 8) >> 4;
+            q += s + s;
+        }
+        while q < end + s3 {
+            b1 = b2;
+            b2 = b3;
+            if q >= base + s3 {
+                plane[q - s3] += (b1 + b2 + 1) >> 1;
+            }
+            q += s + s;
+        }
     }
 }
 
@@ -2449,11 +2702,16 @@ mod tests {
 
     use super::*;
 
-    /// Exact pure-Rust `ZP` encoder matching [`ZpDecoder`] bit-for-bit for round-trip tests.
+    /// Exact pure-Rust `DjVu` v3 `ZP` encoder matching `ZPCodec` and [`ZpDecoder`] bit-for-bit.
     struct ZpEncoder {
         a: u32,
-        subend: i32,
-        bits: Vec<u8>,
+        subend: u32,
+        buffer: u32,
+        nrun: u32,
+        delay: u8,
+        byte: u8,
+        scount: u8,
+        out: Vec<u8>,
     }
 
     impl ZpEncoder {
@@ -2461,73 +2719,110 @@ mod tests {
             Self {
                 a: 0,
                 subend: 0,
-                bits: Vec::new(),
+                buffer: 0x00FF_FFFF,
+                nrun: 0,
+                delay: 25,
+                byte: 0,
+                scount: 0,
+                out: Vec::new(),
             }
         }
 
-        fn add_carry(&mut self, delta: i32) {
-            let mut carry = delta;
-            let mut idx = self.bits.len();
-            while carry != 0 && idx > 0 {
-                idx -= 1;
-                let sum = i32::from(self.bits[idx]) + carry;
-                self.bits[idx] = sum.rem_euclid(2) as u8;
-                carry = sum.div_euclid(2);
-            }
-        }
-
-        fn renorm(&mut self) {
-            while self.a >= 0x8000 {
-                let v = self.subend + 0x8000;
-                let emit = v.div_euclid(0x8000);
-                let rem = v.rem_euclid(0x8000);
-                let bit = emit.rem_euclid(2) as u8;
-                let carry = emit.div_euclid(2);
-                if carry != 0 {
-                    self.add_carry(carry);
+        fn outbit(&mut self, bit: u8) {
+            if self.delay > 0 {
+                self.delay -= 1;
+            } else {
+                self.byte = (self.byte << 1) | (bit & 1);
+                self.scount += 1;
+                if self.scount == 8 {
+                    self.out.push(self.byte);
+                    self.scount = 0;
+                    self.byte = 0;
                 }
-                self.bits.push(bit);
-                self.subend = rem << 1;
-                self.a = (self.a - 0x8000) << 1;
+            }
+        }
+
+        fn zemit(&mut self, b: i32) {
+            self.buffer = (self.buffer << 1).wrapping_add(b as u32);
+            let hi = (self.buffer >> 24) & 0xFF;
+            self.buffer &= 0x00FF_FFFF;
+            match hi {
+                1 => {
+                    self.outbit(1);
+                    for _ in 0..self.nrun {
+                        self.outbit(0);
+                    }
+                    self.nrun = 0;
+                }
+                0xFF => {
+                    self.outbit(0);
+                    for _ in 0..self.nrun {
+                        self.outbit(1);
+                    }
+                    self.nrun = 0;
+                }
+                0 => {
+                    self.nrun += 1;
+                }
+                other => panic!("unexpected ZP carry byte: 0x{other:02X}"),
+            }
+        }
+
+        fn export_bits(&mut self) {
+            while self.a >= 0x8000 {
+                let b = 1_i32 - (self.subend >> 15) as i32;
+                self.zemit(b);
+                self.subend = (self.subend << 1) & 0xFFFF;
+                self.a = (self.a << 1) & 0xFFFF;
             }
         }
 
         fn encode(&mut self, bit: u8, ctx: &mut u8) {
             let (p, m, up, dn) = zp_params(*ctx);
             let mut z = self.a + p;
-            let d = 0x6000 + ((z + self.a) >> 2);
-            if z > d {
-                z = d;
-            }
             let mps = (*ctx) & 1;
-            if bit == mps {
-                self.a = z;
-                if self.a >= 0x8000 {
-                    self.renorm();
-                    if self.a < m {
-                        *ctx = up;
-                    }
+            if bit != mps {
+                let d = 0x6000 + ((z + self.a) >> 2);
+                if z > d {
+                    z = d;
                 }
-            } else {
                 *ctx = dn;
-                let shift = (0x10000 - z) as i32;
-                self.a += shift as u32;
-                self.subend -= shift;
-                self.renorm();
+                let shift = 0x10000 - z;
+                self.subend += shift;
+                self.a += shift;
+                self.export_bits();
+            } else if z >= 0x8000 {
+                let d = 0x6000 + ((z + self.a) >> 2);
+                if z > d {
+                    z = d;
+                }
+                if self.a >= m {
+                    *ctx = up;
+                }
+                self.a = z;
+                self.export_bits();
+            } else {
+                self.a = z;
             }
         }
 
-        fn encode_raw(&mut self, bit: u8) {
-            let z = 0x8000 + (self.a >> 1);
-            if bit == 0 {
-                self.a = z;
-                self.renorm();
+        fn encode_simple(&mut self, bit: u8, z: u32) {
+            if bit != 0 {
+                let shift = 0x10000 - z;
+                self.subend += shift;
+                self.a += shift;
             } else {
-                let shift = (0x10000 - z) as i32;
-                self.a += shift as u32;
-                self.subend -= shift;
-                self.renorm();
+                self.a = z;
             }
+            self.export_bits();
+        }
+
+        fn encode_raw(&mut self, bit: u8) {
+            self.encode_simple(bit, 0x8000 + (self.a >> 1));
+        }
+
+        fn encode_iw(&mut self, bit: u8) {
+            self.encode_simple(bit, 0x8000 + ((self.a * 3) >> 3));
         }
 
         fn encode_raw_bits(&mut self, value: u32, count: u32) {
@@ -2546,28 +2841,29 @@ mod tests {
         }
 
         fn finish(mut self) -> Vec<u8> {
-            let target = self.subend + self.a as i32 + ((0x10000 - self.a as i32) >> 1);
-            let carry = target.div_euclid(0x10000);
-            let rem = target.rem_euclid(0x10000) as u32;
-            if carry != 0 {
-                self.add_carry(carry);
+            if self.subend > 0x8000 {
+                self.subend = 0x10000;
+            } else if self.subend > 0 {
+                self.subend = 0x8000;
             }
-            for shift in (0..16).rev() {
-                self.bits.push(((rem >> shift) & 1) as u8);
+            while self.buffer != 0x00FF_FFFF || self.subend != 0 {
+                let b = 1_i32 - (self.subend >> 15) as i32;
+                self.zemit(b);
+                self.subend = (self.subend << 1) & 0xFFFF;
             }
-            let mut bytes = Vec::with_capacity(self.bits.len().div_ceil(8));
-            for chunk in self.bits.chunks(8) {
-                let mut byte = 0_u8;
-                for (i, &b) in chunk.iter().enumerate() {
-                    byte |= b << (7 - i);
-                }
-                bytes.push(byte);
+            self.outbit(1);
+            for _ in 0..self.nrun {
+                self.outbit(0);
             }
-            bytes
+            self.nrun = 0;
+            while self.scount > 0 {
+                self.outbit(1);
+            }
+            self.out
         }
     }
 
-    /// Pure-Rust `BZZ` encoder (`BWT` + `MTF` + `ZpEncoder`) for round-trip unit tests.
+    /// Pure-Rust `DjVu` v3 `BZZ` encoder (`BWT` + `MTF` + `ZpEncoder`) for round-trip unit tests.
     fn bzz_encode(input: &[u8]) -> Vec<u8> {
         const CTXIDS: usize = 3;
         const FREQMAX: usize = 4;
@@ -2608,14 +2904,18 @@ mod tests {
             }
 
             zp.encode_raw_bits(n as u32, 24);
+            // Encode unary learning speed `fshift = 0` (`0` bit).
+            let fshift = 0_u32;
+            zp.encode_raw(0);
+
             let mut ctx = [0_u8; 300];
-            let mut fshift = 0_u32;
             let mut fadd = 4_u32;
             let mut freq = [0_u32; FREQMAX];
             let mut mtf: [u8; 256] = core::array::from_fn(|i| i as u8);
-            let mut ctxid = CTXIDS - 1;
+            let mut prev_mtfno = 3_usize;
 
             for (i, &byte) in bwt.iter().enumerate() {
+                let ctxid = prev_mtfno.min(CTXIDS - 1);
                 let mtfno = if i == markerpos {
                     256
                 } else {
@@ -2623,26 +2923,26 @@ mod tests {
                         .position(|&v| v == byte)
                         .expect("byte in 0..=255")
                 };
-                // Encode MTF rank via identical cascading binary tree.
+                // Encode MTF rank via authentic DjVu BZZ tree (`1` = found, `0` = continue).
                 if mtfno == 0 {
-                    zp.encode(0, &mut ctx[ctxid]);
-                } else {
                     zp.encode(1, &mut ctx[ctxid]);
+                } else {
+                    zp.encode(0, &mut ctx[ctxid]);
                     if mtfno == 1 {
-                        zp.encode(0, &mut ctx[CTXIDS + ctxid]);
-                    } else {
                         zp.encode(1, &mut ctx[CTXIDS + ctxid]);
+                    } else {
+                        zp.encode(0, &mut ctx[CTXIDS + ctxid]);
                         let mut threshold = 4_usize;
                         let mut base = 2_usize;
                         let mut bits = 1_u32;
                         let mut idx = 2 * CTXIDS;
                         while bits <= 7 {
                             if mtfno < threshold {
-                                zp.encode(0, &mut ctx[idx]);
+                                zp.encode(1, &mut ctx[idx]);
                                 zp.encode_binary(mtfno - base, &mut ctx[idx + 1..], bits);
                                 break;
                             }
-                            zp.encode(1, &mut ctx[idx]);
+                            zp.encode(0, &mut ctx[idx]);
                             idx += 1 << bits;
                             base = threshold;
                             threshold <<= 1;
@@ -2651,7 +2951,7 @@ mod tests {
                     }
                 }
 
-                ctxid = mtfno.min(CTXIDS - 1);
+                prev_mtfno = mtfno;
                 if mtfno == 256 {
                     continue;
                 }
@@ -2661,9 +2961,6 @@ mod tests {
                     for f in &mut freq {
                         *f >>= 24;
                     }
-                    if fshift < 2 {
-                        fshift += 1;
-                    }
                 }
                 let new_freq = if mtfno < FREQMAX {
                     freq[mtfno].saturating_add(fadd)
@@ -2671,21 +2968,291 @@ mod tests {
                     fadd
                 };
                 let mut k = mtfno;
-                while k > 0 && (k >= FREQMAX || freq[k - 1] <= new_freq) {
+                while k >= FREQMAX {
                     mtf[k] = mtf[k - 1];
-                    if k < FREQMAX {
-                        freq[k] = freq[k - 1];
-                    }
+                    k -= 1;
+                }
+                while k > 0 && new_freq >= freq[k - 1] {
+                    mtf[k] = mtf[k - 1];
+                    freq[k] = freq[k - 1];
                     k -= 1;
                 }
                 mtf[k] = byte;
-                if k < FREQMAX {
-                    freq[k] = new_freq;
-                }
+                freq[k] = new_freq;
             }
         }
         zp.encode_raw_bits(0, 24);
         zp.finish()
+    }
+
+    /// 64-bit FNV-1a checksum helper for bit-for-bit pixel regression checks against `ddjvu`.
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut h = 0xCBF2_9CE4_8422_2325_u64;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        h
+    }
+
+    // Independent `DjVuLibre` `c44` / `djvused` / `djvm` ground-truth fixtures verified
+    // pixel-for-pixel against `ddjvu` (0-byte diff across every sample).
+    const REF_COLOR_DJVU: &[u8] = &[
+        0x41, 0x54, 0x26, 0x54, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00, 0x01, 0x07, 0x44, 0x4A, 0x56,
+        0x55, 0x49, 0x4E, 0x46, 0x4F, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x20, 0x00, 0x20, 0x18, 0x00,
+        0x64, 0x00, 0x16, 0x01, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x4B, 0x00, 0x4A, 0x01,
+        0x02, 0x00, 0x20, 0x00, 0x20, 0x8A, 0xE7, 0x76, 0xA9, 0x14, 0xB2, 0x3D, 0x35, 0xC8, 0xDD,
+        0xBD, 0x4E, 0x82, 0x63, 0x71, 0x80, 0x7A, 0x79, 0xE7, 0xFD, 0x2F, 0xF5, 0x0D, 0x2A, 0xF4,
+        0x00, 0x68, 0x80, 0xA3, 0xBD, 0xDF, 0xBD, 0xBE, 0x64, 0xBE, 0xB3, 0x52, 0x74, 0xF4, 0x19,
+        0x0B, 0xE5, 0xA9, 0x4D, 0x29, 0xA6, 0x81, 0xF2, 0xDE, 0x98, 0x9B, 0x7D, 0xEC, 0xE3, 0xEC,
+        0x4E, 0xDD, 0xD7, 0x7B, 0x4C, 0xC2, 0xC8, 0xF2, 0x44, 0x14, 0x1E, 0x2F, 0x00, 0x42, 0x47,
+        0x34, 0x34, 0x00, 0x00, 0x00, 0x43, 0x01, 0x0D, 0x91, 0xA9, 0xB6, 0xCD, 0x89, 0x09, 0xCD,
+        0xE3, 0x31, 0x9D, 0x8A, 0xCC, 0xBF, 0xB7, 0x63, 0x40, 0x63, 0x86, 0x90, 0xC6, 0xA1, 0x41,
+        0x81, 0x25, 0x45, 0x44, 0xC7, 0xD6, 0xDF, 0x57, 0x20, 0xE7, 0x78, 0x99, 0x04, 0xAF, 0x8E,
+        0x80, 0x63, 0x7F, 0xCE, 0xDC, 0x41, 0x80, 0xA3, 0xDB, 0x8E, 0x0D, 0x66, 0xC1, 0x1A, 0x0A,
+        0xBB, 0xB7, 0xE0, 0xC1, 0x82, 0xE3, 0x31, 0xBE, 0xE2, 0xE1, 0x3D, 0x7A, 0xD7, 0x00, 0x42,
+        0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x49, 0x02, 0x0A, 0x26, 0x19, 0x9A, 0x98, 0xD3, 0x1A,
+        0x39, 0x34, 0x6D, 0x0E, 0x95, 0x7C, 0xAF, 0x96, 0x4A, 0x6E, 0xDD, 0x38, 0x60, 0x4B, 0x2F,
+        0xC0, 0x46, 0x88, 0x8E, 0xF1, 0x97, 0xE7, 0x69, 0x55, 0xA3, 0xC0, 0x7D, 0x92, 0xC2, 0x19,
+        0xC4, 0x94, 0x9F, 0xE4, 0x83, 0x32, 0x69, 0x5C, 0x8C, 0xA8, 0xAD, 0xBE, 0xED, 0x3F, 0xE0,
+        0xF4, 0x30, 0x51, 0x3C, 0x69, 0xD8, 0x52, 0xC6, 0x87, 0xB7, 0x34, 0x7D, 0x61, 0x95, 0x33,
+        0x51, 0x56, 0x46, 0xE4, 0x25,
+    ];
+
+    const REF_COLOR_HALF_DJVU: &[u8] = &[
+        0x41, 0x54, 0x26, 0x54, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00, 0x00, 0xE8, 0x44, 0x4A, 0x56,
+        0x55, 0x49, 0x4E, 0x46, 0x4F, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x20, 0x00, 0x20, 0x18, 0x00,
+        0x64, 0x00, 0x16, 0x01, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x4B, 0x00, 0x4A, 0x01,
+        0x02, 0x00, 0x20, 0x00, 0x20, 0x0A, 0xE7, 0x76, 0xA9, 0x14, 0xB2, 0x3D, 0x35, 0xC8, 0xDD,
+        0xBD, 0x4E, 0x82, 0x63, 0x71, 0x80, 0x7A, 0x79, 0xE7, 0xFD, 0x2F, 0xF5, 0x0D, 0x2A, 0xF4,
+        0x00, 0x68, 0x80, 0xA3, 0xBD, 0xDF, 0xBD, 0xBE, 0x64, 0xBE, 0xB3, 0x52, 0x74, 0xF4, 0x19,
+        0x0B, 0xE5, 0xA9, 0x4D, 0x29, 0xA6, 0x81, 0xF2, 0xDE, 0x98, 0x9B, 0x7D, 0xEC, 0xE3, 0xEC,
+        0x4E, 0xDD, 0xD7, 0x7B, 0x4C, 0xC2, 0xC8, 0xF2, 0x44, 0x14, 0x1E, 0x2F, 0x00, 0x42, 0x47,
+        0x34, 0x34, 0x00, 0x00, 0x00, 0x3D, 0x01, 0x0D, 0x91, 0xA9, 0xB6, 0xCD, 0x89, 0x09, 0xCD,
+        0xE3, 0x31, 0x9D, 0x8A, 0xCC, 0xC0, 0x1E, 0xBA, 0x83, 0x02, 0x4A, 0x8A, 0x82, 0x48, 0x76,
+        0x56, 0xAE, 0x41, 0xCE, 0xF1, 0x32, 0x09, 0x5F, 0x1D, 0x00, 0xC6, 0xFF, 0x9D, 0xB8, 0x83,
+        0x01, 0x47, 0xB9, 0x2C, 0x8D, 0x66, 0xC1, 0x1A, 0x0A, 0xBB, 0xB7, 0xE0, 0xC1, 0x82, 0xE3,
+        0x31, 0xBE, 0xE2, 0xE1, 0x3D, 0x7A, 0xD7, 0x00, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00,
+        0x30, 0x02, 0x0A, 0x26, 0x19, 0x9A, 0x98, 0xD3, 0x1A, 0x39, 0x58, 0xC2, 0x83, 0x9F, 0x19,
+        0x4F, 0x17, 0x32, 0x0C, 0xBF, 0x87, 0x32, 0x92, 0xFF, 0xF9, 0x4E, 0x9B, 0x85, 0x67, 0xB6,
+        0x31, 0x91, 0x2F, 0xD5, 0xB7, 0xAA, 0xDD, 0x0F, 0x71, 0x2A, 0x29, 0xBE, 0x5E, 0x06, 0xFE,
+        0x32, 0x37, 0x5F, 0x9F,
+    ];
+
+    const REF_GRAY_DJVU: &[u8] = &[
+        0x41, 0x54, 0x26, 0x54, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00, 0x00, 0x67, 0x44, 0x4A, 0x56,
+        0x55, 0x49, 0x4E, 0x46, 0x4F, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x20, 0x00, 0x20, 0x18, 0x00,
+        0x64, 0x00, 0x16, 0x01, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x27, 0x00, 0x4A, 0x81,
+        0x02, 0x00, 0x20, 0x00, 0x20, 0x00, 0x94, 0xA3, 0x59, 0x73, 0x4A, 0xBA, 0x5B, 0xC1, 0x5E,
+        0x9D, 0xB5, 0x93, 0x13, 0x79, 0x34, 0x51, 0x12, 0x19, 0x3E, 0xD1, 0x6B, 0x0A, 0xC7, 0x45,
+        0xA3, 0xDE, 0x15, 0x2C, 0x26, 0x91, 0x00, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x0A,
+        0x01, 0x0D, 0xD1, 0xC5, 0x01, 0xE9, 0xE7, 0xAD, 0x33, 0x73, 0x42, 0x47, 0x34, 0x34, 0x00,
+        0x00, 0x00, 0x07, 0x02, 0x0A, 0xFF, 0xFF, 0xCC, 0x1B, 0x5E,
+    ];
+
+    const REF_ODD_DJVU: &[u8] = &[
+        0x41, 0x54, 0x26, 0x54, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00, 0x00, 0xB9, 0x44, 0x4A, 0x56,
+        0x55, 0x49, 0x4E, 0x46, 0x4F, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x14, 0x00, 0x12, 0x18, 0x00,
+        0x64, 0x00, 0x16, 0x01, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x4A, 0x01,
+        0x02, 0x00, 0x14, 0x00, 0x12, 0x8A, 0xF3, 0x4E, 0x8D, 0x63, 0xC7, 0xE7, 0x18, 0x40, 0xA5,
+        0xF1, 0x3E, 0xD6, 0xFF, 0xFC, 0x3D, 0xD9, 0xFC, 0xD9, 0x39, 0x1C, 0x32, 0x2C, 0x83, 0x78,
+        0xB4, 0x08, 0xC0, 0xBA, 0xD6, 0x90, 0xE6, 0x9C, 0x32, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00,
+        0x00, 0x2E, 0x01, 0x0D, 0xF6, 0x0B, 0x1C, 0x2B, 0xE2, 0xA4, 0x1A, 0xF4, 0xA9, 0x2A, 0xB6,
+        0xD6, 0x3E, 0x63, 0x3D, 0x1A, 0x8B, 0x40, 0xA0, 0xB6, 0x33, 0xAB, 0x06, 0xA0, 0x5E, 0x42,
+        0x6D, 0x6B, 0x43, 0x56, 0x33, 0x7B, 0xFC, 0x89, 0x11, 0xD5, 0x20, 0x04, 0x67, 0x40, 0x7E,
+        0x5B, 0x27, 0x3F, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x33, 0x02, 0x0A, 0x06, 0xE0,
+        0x3F, 0xDB, 0x81, 0x00, 0x50, 0xEA, 0x1B, 0xB8, 0xE2, 0x08, 0x73, 0x6C, 0xD1, 0x61, 0x21,
+        0xF8, 0xF0, 0xE6, 0x40, 0x81, 0xB5, 0x4E, 0x27, 0x80, 0x3B, 0xCF, 0xC5, 0xB7, 0x3A, 0x2F,
+        0x84, 0xFF, 0x8E, 0xDC, 0x4D, 0x9A, 0x5D, 0xD9, 0x1C, 0x43, 0x6A, 0xF8, 0x01, 0x71, 0x8E,
+        0xA9, 0xC1,
+    ];
+
+    const REF_MULTI_DJVU: &[u8] = &[
+        0x41, 0x54, 0x26, 0x54, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00, 0x02, 0x4F, 0x44, 0x4A, 0x56,
+        0x4D, 0x44, 0x49, 0x52, 0x4D, 0x00, 0x00, 0x00, 0x25, 0x81, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x6C, 0x00, 0x00, 0x01, 0xBC, 0xFF, 0xFF, 0xE6, 0xBF, 0x8A, 0x20, 0xD4, 0xB8, 0x64, 0xF1,
+        0xAC, 0x4D, 0x66, 0x44, 0x1A, 0x80, 0x92, 0xB7, 0x9E, 0x8E, 0x3D, 0x97, 0x56, 0x88, 0x8E,
+        0x7F, 0x00, 0x4E, 0x41, 0x56, 0x4D, 0x00, 0x00, 0x00, 0x25, 0xFF, 0xFF, 0xD5, 0xFE, 0x6A,
+        0xE1, 0x15, 0x0F, 0x93, 0x98, 0xE2, 0xBF, 0x72, 0xF2, 0x3C, 0xDD, 0xFB, 0x1C, 0x45, 0xAE,
+        0xE0, 0xAA, 0x1D, 0xF8, 0x53, 0x44, 0x11, 0x78, 0x03, 0xBB, 0x7E, 0x15, 0x65, 0xAF, 0xE8,
+        0xCA, 0xDF, 0x00, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00, 0x01, 0x48, 0x44, 0x4A, 0x56, 0x55,
+        0x49, 0x4E, 0x46, 0x4F, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x20, 0x00, 0x20, 0x18, 0x00, 0x64,
+        0x00, 0x16, 0x01, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x4B, 0x00, 0x4A, 0x01, 0x02,
+        0x00, 0x20, 0x00, 0x20, 0x8A, 0xE7, 0x76, 0xA9, 0x14, 0xB2, 0x3D, 0x35, 0xC8, 0xDD, 0xBD,
+        0x4E, 0x82, 0x63, 0x71, 0x80, 0x7A, 0x79, 0xE7, 0xFD, 0x2F, 0xF5, 0x0D, 0x2A, 0xF4, 0x00,
+        0x68, 0x80, 0xA3, 0xBD, 0xDF, 0xBD, 0xBE, 0x64, 0xBE, 0xB3, 0x52, 0x74, 0xF4, 0x19, 0x0B,
+        0xE5, 0xA9, 0x4D, 0x29, 0xA6, 0x81, 0xF2, 0xDE, 0x98, 0x9B, 0x7D, 0xEC, 0xE3, 0xEC, 0x4E,
+        0xDD, 0xD7, 0x7B, 0x4C, 0xC2, 0xC8, 0xF2, 0x44, 0x14, 0x1E, 0x2F, 0x00, 0x42, 0x47, 0x34,
+        0x34, 0x00, 0x00, 0x00, 0x43, 0x01, 0x0D, 0x91, 0xA9, 0xB6, 0xCD, 0x89, 0x09, 0xCD, 0xE3,
+        0x31, 0x9D, 0x8A, 0xCC, 0xBF, 0xB7, 0x63, 0x40, 0x63, 0x86, 0x90, 0xC6, 0xA1, 0x41, 0x81,
+        0x25, 0x45, 0x44, 0xC7, 0xD6, 0xDF, 0x57, 0x20, 0xE7, 0x78, 0x99, 0x04, 0xAF, 0x8E, 0x80,
+        0x63, 0x7F, 0xCE, 0xDC, 0x41, 0x80, 0xA3, 0xDB, 0x8E, 0x0D, 0x66, 0xC1, 0x1A, 0x0A, 0xBB,
+        0xB7, 0xE0, 0xC1, 0x82, 0xE3, 0x31, 0xBE, 0xE2, 0xE1, 0x3D, 0x7A, 0xD7, 0x00, 0x42, 0x47,
+        0x34, 0x34, 0x00, 0x00, 0x00, 0x49, 0x02, 0x0A, 0x26, 0x19, 0x9A, 0x98, 0xD3, 0x1A, 0x39,
+        0x34, 0x6D, 0x0E, 0x95, 0x7C, 0xAF, 0x96, 0x4A, 0x6E, 0xDD, 0x38, 0x60, 0x4B, 0x2F, 0xC0,
+        0x46, 0x88, 0x8E, 0xF1, 0x97, 0xE7, 0x69, 0x55, 0xA3, 0xC0, 0x7D, 0x92, 0xC2, 0x19, 0xC4,
+        0x94, 0x9F, 0xE4, 0x83, 0x32, 0x69, 0x5C, 0x8C, 0xA8, 0xAD, 0xBE, 0xED, 0x3F, 0xE0, 0xF4,
+        0x30, 0x51, 0x3C, 0x69, 0xD8, 0x52, 0xC6, 0x87, 0xB7, 0x34, 0x7D, 0x61, 0x95, 0x33, 0x51,
+        0x56, 0x46, 0xE4, 0x25, 0x00, 0x54, 0x58, 0x54, 0x7A, 0x00, 0x00, 0x00, 0x38, 0xFF, 0xFF,
+        0xA9, 0x88, 0x64, 0x40, 0x42, 0xA5, 0x2E, 0x1F, 0x88, 0x22, 0x58, 0x09, 0x49, 0xCF, 0x9F,
+        0x2A, 0xC2, 0xD0, 0xC3, 0xEB, 0xAF, 0xBE, 0xDA, 0xED, 0x45, 0x1A, 0x5E, 0x1C, 0x5C, 0x35,
+        0x84, 0x26, 0xB4, 0xBE, 0x5B, 0x2D, 0x97, 0x51, 0xF4, 0x10, 0x77, 0x41, 0x7F, 0xBA, 0xAC,
+        0x24, 0x9B, 0xA3, 0x8C, 0x22, 0x79, 0xF0, 0x6F, 0x3F, 0x46, 0x4F, 0x52, 0x4D, 0x00, 0x00,
+        0x00, 0x97, 0x44, 0x4A, 0x56, 0x55, 0x49, 0x4E, 0x46, 0x4F, 0x00, 0x00, 0x00, 0x0A, 0x00,
+        0x20, 0x00, 0x20, 0x18, 0x00, 0x64, 0x00, 0x16, 0x01, 0x42, 0x47, 0x34, 0x34, 0x00, 0x00,
+        0x00, 0x27, 0x00, 0x4A, 0x81, 0x02, 0x00, 0x20, 0x00, 0x20, 0x00, 0x94, 0xA3, 0x59, 0x73,
+        0x4A, 0xBA, 0x5B, 0xC1, 0x5E, 0x9D, 0xB5, 0x93, 0x13, 0x79, 0x34, 0x51, 0x12, 0x19, 0x3E,
+        0xD1, 0x6B, 0x0A, 0xC7, 0x45, 0xA3, 0xDE, 0x15, 0x2C, 0x26, 0x91, 0x00, 0x42, 0x47, 0x34,
+        0x34, 0x00, 0x00, 0x00, 0x0A, 0x01, 0x0D, 0xD1, 0xC5, 0x01, 0xE9, 0xE7, 0xAD, 0x33, 0x73,
+        0x42, 0x47, 0x34, 0x34, 0x00, 0x00, 0x00, 0x07, 0x02, 0x0A, 0xFF, 0xFF, 0xCC, 0x1B, 0x5E,
+        0x00, 0x54, 0x58, 0x54, 0x7A, 0x00, 0x00, 0x00, 0x27, 0xFF, 0xFF, 0xD0, 0x88, 0xEA, 0x21,
+        0x57, 0x0A, 0x18, 0x2B, 0x1A, 0xD3, 0xA5, 0x9A, 0xBC, 0x3F, 0xB4, 0x4D, 0x4F, 0xA8, 0x1E,
+        0xAF, 0xB8, 0x91, 0xFA, 0xF8, 0xFE, 0xA8, 0xEA, 0x87, 0x1A, 0x4A, 0x2B, 0x3A, 0xFD, 0xA5,
+        0x67, 0x9D, 0x2F,
+    ];
+
+    fn decode_first_page_raster(doc: &DjVuDocument, page: usize) -> Arc<Raster> {
+        let list = doc
+            .display_list(page, &PageOptions::default())
+            .expect("page display list");
+        let img = list
+            .events()
+            .find_map(|e| match e {
+                Event::FillImage { image, .. } => Some(image),
+                _ => None,
+            })
+            .expect("expected FillImage event");
+        img.decode(
+            ImageRequest {
+                reduce: 0,
+                limit: 1 << 20,
+            },
+            &CancelToken::new(),
+        )
+        .expect("decodes raster")
+    }
+
+    #[test]
+    fn bzz_decodes_independent_djvulibre_bitstreams() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (
+                &[
+                    0xFF, 0xFF, 0xE7, 0xFF, 0x19, 0xDF, 0xFE, 0x53, 0x08, 0x72, 0x97, 0xC3, 0xDA,
+                    0x4C, 0x5F, 0x38, 0x3E, 0xE8, 0x30, 0xB1, 0x45, 0x86, 0x94, 0x9E, 0x1E, 0xC3,
+                ],
+                b"Hidden text layer words",
+            ),
+            (
+                &[
+                    0xFF, 0xFF, 0xF8, 0xFF, 0x3D, 0xCF, 0x0E, 0x8F, 0x7E, 0xDB, 0xE3,
+                ],
+                b"banana",
+            ),
+            (
+                &[
+                    0xFF, 0xFF, 0xF1, 0xFF, 0x79, 0x96, 0x55, 0x7F, 0xBC, 0xE3, 0x90, 0xF1, 0xA5,
+                    0x05, 0xF0, 0x2D, 0x79, 0x5F,
+                ],
+                &[0, 1, 2, 255, 254, 0, 0, 0, 127, 128, 65, 66, 67],
+            ),
+        ];
+        for (encoded, expected) in cases {
+            let decoded = bzz_decode(encoded, 1 << 20).expect("decodes DjVuLibre bzz stream");
+            assert_eq!(decoded.as_slice(), *expected);
+        }
+        let repeat_bzz: &[u8] = &[
+            0xFF, 0xFE, 0xFA, 0xFE, 0xFF, 0x76, 0x84, 0x24, 0xA6, 0x50, 0xBA, 0x8F, 0x07, 0x40,
+            0xC5, 0x30, 0x6D, 0x4A, 0xB7, 0xC3, 0xD8, 0x5F, 0x04, 0x32, 0x01, 0x37, 0xC9, 0xBB,
+            0x2A, 0xF2, 0xC2, 0xBC, 0x47, 0xFC, 0xE5, 0xAE, 0xF5, 0xB6, 0xBA, 0x9B, 0xF4, 0x79,
+            0xD5, 0x71, 0x19, 0x63,
+        ];
+        let repeat_expected = b"DjVu BZZ repeated phrase! ".repeat(10);
+        let decoded_repeat = bzz_decode(repeat_bzz, 1 << 20).expect("decodes repeated bzz");
+        assert_eq!(decoded_repeat, repeat_expected);
+    }
+
+    #[test]
+    fn decodes_real_djvulibre_c44_iw44_bit_for_bit_against_ddjvu() {
+        let cases: &[(&str, &[u8], u32, u32, u8, u64)] = &[
+            ("color", REF_COLOR_DJVU, 32, 32, 3, 0xF451_15DB_0EF1_8E0F),
+            (
+                "color_half",
+                REF_COLOR_HALF_DJVU,
+                32,
+                32,
+                3,
+                0xB30B_6E72_1556_2206,
+            ),
+            ("gray", REF_GRAY_DJVU, 32, 32, 1, 0xBA40_C51A_B36F_C345),
+            ("odd", REF_ODD_DJVU, 20, 18, 3, 0xDA6F_634A_B55F_A955),
+        ];
+        for &(name, bytes, w, h, comps, expected_hash) in cases {
+            let doc = DjVuDocument::open(Arc::from(bytes), &OpenOptions::default())
+                .expect("opens DjVuLibre c44 file");
+            assert!(
+                doc.take_warnings().is_empty(),
+                "{name}: unexpected warnings"
+            );
+            let raster = decode_first_page_raster(&doc, 0);
+            assert_eq!(
+                (raster.width, raster.height, raster.components),
+                (w, h, comps),
+                "{name}: raster geometry mismatch"
+            );
+            let RasterSamples::Eight(samples) = &raster.samples else {
+                panic!("{name}: expected 8-bit samples");
+            };
+            assert_eq!(
+                fnv1a_64(samples),
+                expected_hash,
+                "{name}: decoded pixels differ from DjVuLibre ddjvu ground truth"
+            );
+        }
+    }
+
+    #[test]
+    fn opens_real_djvulibre_multipage_djvm_with_dirm_navm_txtz_and_iw44() {
+        let doc = DjVuDocument::open(Arc::from(REF_MULTI_DJVU), &OpenOptions::default())
+            .expect("opens real DjVuLibre multi-page DJVM");
+        assert!(
+            doc.take_warnings().is_empty(),
+            "valid DJVM must open with zero warnings"
+        );
+        assert_eq!(doc.page_count(&CancelToken::new()).ok(), Some(2));
+        assert_eq!(doc.page_text(0), Some("Hidden text \n"));
+        assert_eq!(doc.page_text(1), Some("PageTwo "));
+
+        let p0_words: Vec<&str> = doc.page_zones(0)[0].children[0]
+            .children
+            .iter()
+            .map(|z| z.text.trim())
+            .collect();
+        assert_eq!(p0_words, vec!["Hidden", "text"]);
+
+        let outline = doc.outline();
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].title, "First Page");
+        assert_eq!(
+            outline[0].target,
+            Some(LinkTarget::Internal(Destination::page_top(0)))
+        );
+        assert_eq!(outline[1].title, "Second Page");
+        assert_eq!(
+            outline[1].target,
+            Some(LinkTarget::Internal(Destination::page_top(1)))
+        );
+
+        let r0 = decode_first_page_raster(&doc, 0);
+        let RasterSamples::Eight(px0) = &r0.samples else {
+            panic!("expected 8-bit page 0");
+        };
+        assert_eq!(fnv1a_64(px0), 0xF451_15DB_0EF1_8E0F);
+
+        let r1 = decode_first_page_raster(&doc, 1);
+        let RasterSamples::Eight(px1) = &r1.samples else {
+            panic!("expected 8-bit page 1");
+        };
+        assert_eq!(fnv1a_64(px1), 0xBA40_C51A_B36F_C345);
     }
 
     fn iff_chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -2979,8 +3546,10 @@ mod tests {
         }
 
         // Unpacking a single DC coefficient places it at (0, 0) of the 32x32 block.
-        let mut block = vec![0_i32; 1024];
-        block[0] = 640;
+        let mut block = Iw44Block::default();
+        let mut dc_bucket = [0_i32; 16];
+        dc_bucket[0] = 640;
+        block.buckets[0] = Some(dc_bucket);
         let plane = unpack_iw44_blocks(&[block], 32, 32);
         assert_eq!(plane[0], 640);
         assert!(plane[1..].iter().all(|&v| v == 0));
@@ -3038,57 +3607,62 @@ mod tests {
     }
 
     #[test]
-    fn djvu_zp_table_state13_stays_skewed_and_lps_reaches_all_tiers() {
-        // State 13 (`ctx = 26`, MPS=0) must NOT jump to state 14 (`p = 0x5a7f`) on MPS!
-        let (p13, m13, up13, dn13) = zp_params(13 << 1);
-        assert_eq!(p13, 0x0001);
-        assert_eq!(m13, 0x0000);
-        assert_eq!(up13 >> 1, 13);
-        assert_eq!(dn13 >> 1, 38); // jumps into Tier 1!
-
-        // LPS from Tier 1 (`14`) reaches Tier 2 (`48`), and LPS from Tier 2 (`48`) reaches Tier 3 (`90`).
-        let (_, _, _, dn14) = zp_params(14 << 1);
-        assert_eq!(dn14, (48 << 1) | 1); // flips MPS and enters Tier 2
-        let (_, _, _, dn48) = zp_params(48 << 1);
-        assert_eq!(dn48, (90 << 1) | 1); // flips MPS and enters Tier 3
+    fn djvu_zp_table_matches_authentic_v3_states_and_stays_in_bounds() {
+        assert_eq!(ZP_TABLE.len(), 251);
+        for (idx, &(p, m, up, dn)) in ZP_TABLE.iter().enumerate() {
+            assert!(
+                usize::from(up) < ZP_TABLE.len() && usize::from(dn) < ZP_TABLE.len(),
+                "state {idx} transitions out of bounds: up={up}, dn={dn}"
+            );
+            assert!(p <= 0x8000 && m <= 0x7FFF, "state {idx} invalid p/m");
+        }
+        // State 0 (initial 50/50) branches symmetrically into MPS=0 (84) and MPS=1 (145).
+        assert_eq!(zp_params(0), (0x8000, 0x0000, 84, 145));
+        // Terminal ultra-skewed states 81 (MPS=1) and 82 (MPS=0) saturate on MPS.
+        assert_eq!(zp_params(81), (0x0001, 0x7FFF, 81, 79));
+        assert_eq!(zp_params(82), (0x0001, 0x7FFF, 82, 80));
+        // Final table state 250 matches DjVuLibre ZPCodec default_ztable.
+        assert_eq!(zp_params(250), (0x481A, 0x0000, 230, 246));
     }
 
     #[test]
     fn djvu_iw44_symmetric_refinement_converges_without_upward_bias() {
-        // Drive band 0 DC coefficient through discovery at step 0x4000 (`mag = 0x6000`),
-        // then refine with `mant = 0` at step 0x2000 -> must decrease symmetrically to `0x5000`,
-        // then `mant = 0` at step 0x1000 -> `0x4800`, then `mant = 1` at step 0x0800 -> `0x4C00`.
+        // Drive band 0 DC coefficient through discovery at step 0x4000 (`coeff = 0x5800` = 1.375 * thres),
+        // then refine with `ctx_mant = 0` at step 0x2000 -> `(0x5800 + 0x0800) - 0x2000 + 0x1000 = 0x5000`,
+        // then `encode_iw(0)` at step 0x1000 -> `0x4800`, then `encode_iw(1)` at step 0x0800 -> `0x4C00`.
         let mut enc = ZpEncoder::new();
-        let mut ctx_root = 0_u8;
-        let mut ctx_start = 0_u8;
-        // Slice 0 (band 0, step = 0x4000): root=1, coeff[0] becomes significant (+, mag = 0x6000).
-        enc.encode(1, &mut ctx_root);
-        enc.encode(1, &mut ctx_start);
-        enc.encode_raw(0); // positive sign
-        // Slice 10 (band 0, step_lo[0] = 0x2000, step_lo[1..=2] = 0x4000):
-        //   bucket 0 already ACTIVE -> ctx_bucket[0][1] = 0 (no new coeffs in bucket 0),
-        //   mantissa refinement for coeff[0]: abs_val = 0x6000 >= 3 * 0x2000 -> raw bit `0` -> 0x5000!
-        let mut ctx_b0 = 0_u8;
-        enc.encode(0, &mut ctx_b0);
-        enc.encode_raw(0);
+        let mut ctx_bucket_0_0 = 0_u8;
+        let mut ctx_bucket_0_4 = 0_u8;
+        let mut ctx_start_1 = 0_u8;
+        let mut ctx_mant = 0_u8;
+        // Slice 0 (band 0, step = 0x4000): nbucket=1 (<16 -> no root bit),
+        // bucket 0 becomes significant, coeff[0] becomes significant (+, mag = 0x5800).
+        enc.encode(1, &mut ctx_bucket_0_0);
+        enc.encode(1, &mut ctx_start_1);
+        enc.encode_iw(0); // positive sign
+        // Slice 10 (band 0, step_lo[0] = 0x2000):
+        //   bucket 0 already ACTIVE -> ctx_bucket[0][4] = 0 (no new coeffs in bucket 0),
+        //   mantissa refinement: coeff = 0x5800 <= 3 * 0x2000 -> ctx_mant = 0 -> 0x5000.
+        enc.encode(0, &mut ctx_bucket_0_4);
+        enc.encode(0, &mut ctx_mant);
         // Slice 20 (band 0, step_lo[0] = 0x1000):
-        //   ctx_bucket[0][1] = 0, mantissa for coeff[0]: 0x5000 >= 3 * 0x1000 -> raw bit `0` -> 0x4800!
-        enc.encode(0, &mut ctx_b0);
-        enc.encode_raw(0);
+        //   ctx_bucket[0][4] = 0, mantissa: 0x5000 > 3 * 0x1000 -> IWdecoder(0) -> 0x4800.
+        enc.encode(0, &mut ctx_bucket_0_4);
+        enc.encode_iw(0);
         // Slice 30 (band 0, step_lo[0] = 0x0800):
-        //   ctx_bucket[0][1] = 0, mantissa for coeff[0]: 0x4800 >= 3 * 0x0800 -> raw bit `1` -> 0x4C00!
-        enc.encode(0, &mut ctx_b0);
-        enc.encode_raw(1);
+        //   ctx_bucket[0][4] = 0, mantissa: 0x4800 > 3 * 0x0800 -> IWdecoder(1) -> 0x4C00.
+        enc.encode(0, &mut ctx_bucket_0_4);
+        enc.encode_iw(1);
         let payload = enc.finish();
 
         let mut zp = ZpDecoder::new(&payload);
         let mut state = Iw44ChannelState::new();
-        let mut blocks = vec![vec![0_i32; 1024]];
-        // Run 31 slices (0..=30): bands 1..9 in slices 1..9, 11..19, 21..29 are all null slices!
+        let mut blocks = vec![Iw44Block::default()];
+        // Run 31 slices (0..=30): bands 1..9 in slices 1..9, 11..19, 21..29 are all null slices.
         for _ in 0..31 {
             state.decode_slice(&mut zp, &mut blocks);
         }
-        assert_eq!(blocks[0][0], 0x4C00);
+        assert_eq!(blocks[0].buckets[0].expect("bucket 0 allocated")[0], 0x4C00);
     }
 
     #[test]

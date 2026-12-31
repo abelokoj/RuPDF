@@ -46,6 +46,11 @@ impl Picture {
         diagnostics: &Diagnostics,
     ) -> Result<Self, CodecError> {
         let info = image::info(&data)?;
+        if info.format == ImageFormat::Avif {
+            return Err(CodecError::Unsupported(
+                "AVIF image decoding is not supported",
+            ));
+        }
         if frame >= info.frames.max(1) {
             return Err(CodecError::Corrupt("no such frame"));
         }

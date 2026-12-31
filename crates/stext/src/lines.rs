@@ -67,6 +67,15 @@ struct LineScratch {
     cluster_spans: Vec<Range<usize>>,
 }
 
+/// A vertical column gutter detected across runs before line splitting.
+#[derive(Debug, Clone, Copy)]
+struct ColumnGutter {
+    u0: f32,
+    u1: f32,
+    v_min: f32,
+    v_max: f32,
+}
+
 /// Groups characters, given in painting order, into lines.
 pub(crate) fn build(
     chars: &[RawChar],
@@ -77,14 +86,20 @@ pub(crate) fn build(
     let mut scratch = LineScratch::default();
     for direction in split_directions(chars, rules) {
         cancel.check()?;
+        let gutters = if rules.tags.is_none() {
+            find_column_gutters(&direction.runs, direction.is_vertical)
+        } else {
+            Vec::new()
+        };
         for row in split_rows(direction.runs, direction.is_vertical, &rules.options.tuning) {
             cancel.check()?;
-            for layer in split_layers(row, &rules.options.tuning) {
+            for layer in split_layers(row, &rules.options.tuning, &gutters) {
                 add_lines(
                     chars,
                     &layer,
                     &direction.frame,
                     rules,
+                    &gutters,
                     &mut scratch,
                     &mut lines,
                 );
@@ -92,6 +107,180 @@ pub(crate) fn build(
         }
     }
     Ok(lines)
+}
+
+/// Detects persistent vertical column gutters between wide multi-row prose columns before lines
+/// are formed so narrow inter-column gutters (e.g. `1.2–1.9 em` with trailing spaces) never glue
+/// adjacent columns into a single line.
+fn find_column_gutters(runs: &[Run], is_vertical: bool) -> Vec<ColumnGutter> {
+    const MIN_GUTTER_ROWS: usize = 6;
+    const MIN_GUTTER_EM: f32 = 0.9;
+    const MIN_SIDE_EM: f32 = 12.0;
+
+    if is_vertical || runs.len() < 2 * MIN_GUTTER_ROWS {
+        return Vec::new();
+    }
+    let mut sizes: Vec<f32> = runs
+        .iter()
+        .filter(|r| !r.is_blank && r.size > 0.0)
+        .map(|r| r.size)
+        .collect();
+    if sizes.len() < 2 * MIN_GUTTER_ROWS {
+        return Vec::new();
+    }
+    let mid = sizes.len() / 2;
+    let body_size = *sizes.select_nth_unstable_by(mid, f32::total_cmp).1;
+    let (min_u, max_u) = runs
+        .iter()
+        .filter(|r| !r.is_blank)
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), r| {
+            (lo.min(r.u0), hi.max(r.u1))
+        });
+    let total_u = max_u - min_u;
+    if !total_u.is_finite() || total_u < (2.0 * MIN_SIDE_EM + MIN_GUTTER_EM) * body_size {
+        return Vec::new();
+    }
+
+    // Keep body-sized non-spanning runs (ignoring full-width titles/abstracts and tiny scripts).
+    let max_run_w = 0.60 * total_u;
+    let mut body_runs: Vec<(f32, f32, f32)> = runs
+        .iter()
+        .filter(|r| {
+            !r.is_blank
+                && r.size >= 0.7 * body_size
+                && r.size <= 1.6 * body_size
+                && (r.u1 - r.u0) <= max_run_w
+        })
+        .map(|r| (r.v, r.u0, r.u1))
+        .collect();
+    if body_runs.len() < 2 * MIN_GUTTER_ROWS {
+        return Vec::new();
+    }
+    body_runs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+
+    // Group into approximate rows by baseline `v`.
+    let mut rows: Vec<(f32, Vec<(f32, f32)>)> = Vec::new();
+    for (v, u0, u1) in body_runs {
+        if let Some((row_v, spans)) = rows.last_mut()
+            && (v - *row_v).abs() <= 0.5 * body_size
+        {
+            spans.push((u0, u1));
+        } else {
+            rows.push((v, vec![(u0, u1)]));
+        }
+    }
+    let min_gap = MIN_GUTTER_EM * body_size;
+    let bucket_step = (0.5 * body_size).max(1.0);
+    let mut buckets: Vec<(i32, usize, f32)> = Vec::new();
+    for (_, spans) in &mut rows {
+        if spans.len() < 2 {
+            continue;
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut right_edge = spans[0].1;
+        for &(u0, u1) in &spans[1..] {
+            if u0 - right_edge >= min_gap {
+                let gx = f32::midpoint(right_edge, u0);
+                let key = (gx / bucket_step).round() as i32;
+                if let Some(entry) = buckets.iter_mut().find(|(k, _, _)| *k == key) {
+                    entry.1 += 1;
+                    entry.2 += gx;
+                } else {
+                    buckets.push((key, 1, gx));
+                }
+            }
+            right_edge = right_edge.max(u1);
+        }
+    }
+    buckets.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let min_side = MIN_SIDE_EM * body_size;
+    let mut gutters: Vec<ColumnGutter> = Vec::new();
+    for (_, count, sum_gx) in buckets {
+        if count < MIN_GUTTER_ROWS {
+            break;
+        }
+        let gx = sum_gx / count as f32;
+        if gutters
+            .iter()
+            .any(|g| gx >= g.u0 - body_size && gx <= g.u1 + body_size)
+        {
+            continue;
+        }
+        let mut split_rows_count = 0_usize;
+        let mut v_min = f32::INFINITY;
+        let mut v_max = f32::NEG_INFINITY;
+        let mut left_min = f32::INFINITY;
+        let mut left_max = f32::NEG_INFINITY;
+        let mut right_min = f32::INFINITY;
+        let mut right_max = f32::NEG_INFINITY;
+        for (v, spans) in &rows {
+            if spans.iter().any(|&(u0, u1)| u0 < gx && u1 > gx) {
+                continue;
+            }
+            let (mut l0, mut l1, mut has_l) = (f32::INFINITY, f32::NEG_INFINITY, false);
+            let (mut r0, mut r1, mut has_r) = (f32::INFINITY, f32::NEG_INFINITY, false);
+            for &(u0, u1) in spans {
+                if u1 <= gx {
+                    l0 = l0.min(u0);
+                    l1 = l1.max(u1);
+                    has_l = true;
+                } else if u0 >= gx {
+                    r0 = r0.min(u0);
+                    r1 = r1.max(u1);
+                    has_r = true;
+                }
+            }
+            if has_l && has_r && r0 - l1 >= min_gap {
+                split_rows_count += 1;
+                v_min = v_min.min(*v);
+                v_max = v_max.max(*v);
+                left_min = left_min.min(l0);
+                left_max = left_max.max(l1);
+                right_min = right_min.min(r0);
+                right_max = right_max.max(r1);
+            }
+        }
+        if split_rows_count < MIN_GUTTER_ROWS
+            || left_max - left_min < min_side
+            || right_max - right_min < min_side
+            || right_min - left_max < min_gap
+        {
+            continue;
+        }
+        let band_crossings = rows
+            .iter()
+            .filter(|(v, spans)| {
+                *v >= v_min && *v <= v_max && spans.iter().any(|&(u0, u1)| u0 < gx && u1 > gx)
+            })
+            .count();
+        if band_crossings <= 1 && band_crossings * 10 <= split_rows_count {
+            gutters.push(ColumnGutter {
+                u0: left_max,
+                u1: right_min,
+                v_min,
+                v_max,
+            });
+        }
+    }
+    gutters
+}
+
+/// Returns `true` when joining `left_u1` to `right_u0` at baseline `v` would bridge a detected
+/// vertical column gutter.
+fn crosses_gutter(
+    left_u1: f32,
+    right_u0: f32,
+    v: f32,
+    size: f32,
+    gutters: &[ColumnGutter],
+) -> bool {
+    gutters.iter().any(|g| {
+        v >= g.v_min - size
+            && v <= g.v_max + size
+            && left_u1 <= g.u0 + 0.25 * size
+            && right_u0 >= g.u1 - 0.25 * size
+    })
 }
 
 /// Runs of text that all advance in one direction.
@@ -302,7 +491,7 @@ fn split_rows(mut runs: Vec<Run>, is_vertical: bool, tuning: &Tuning) -> Vec<Vec
 }
 
 /// Splits a row where runs lie on top of each other, or far apart.
-fn split_layers(mut row: Vec<Run>, tuning: &Tuning) -> Vec<Vec<Run>> {
+fn split_layers(mut row: Vec<Run>, tuning: &Tuning, gutters: &[ColumnGutter]) -> Vec<Vec<Run>> {
     row.sort_by(|a, b| a.u0.total_cmp(&b.u0));
     let mut layers: Vec<Vec<Run>> = Vec::new();
     // End of each layer, not counting spaces.
@@ -319,7 +508,8 @@ fn split_layers(mut row: Vec<Run>, tuning: &Tuning) -> Vec<Vec<Run>> {
             let size = run.size.max(last.size);
             let fits = last.node == run.node
                 && gap >= -allowed
-                && gap <= tuning.line_gap_with_space * size;
+                && gap <= tuning.line_gap_with_space * size
+                && !crosses_gutter(*end, run.u0, run.v, size, gutters);
             if fits && best.is_none_or(|(known, _)| gap.abs() < known) {
                 best = Some((gap.abs(), index));
             }
@@ -357,6 +547,7 @@ fn add_lines(
     layer: &[Run],
     frame: &Frame,
     rules: LineRules<'_>,
+    gutters: &[ColumnGutter],
     scratch: &mut LineScratch,
     lines: &mut Vec<RawLine>,
 ) {
@@ -388,6 +579,7 @@ fn add_lines(
     }
     clusters.sort_by(|a, b| a.u0.total_cmp(&b.u0));
     let node = layer.first().map_or(0, |run| run.node);
+    let row_v = layer.first().map_or(0.0, |run| run.v);
     let mut piece: Vec<Cluster> = Vec::new();
     let mut spaces: Vec<Cluster> = Vec::new();
     // End of the last cluster that is not a space.
@@ -429,7 +621,9 @@ fn add_lines(
             } else {
                 tuning.line_gap
             };
-            if gap > limit * size.max(cluster.size) {
+            if gap > limit * size.max(cluster.size)
+                || crosses_gutter(u1, cluster.u0, row_v, size.max(cluster.size), gutters)
+            {
                 finish(&mut piece);
                 spaces.clear();
                 trailing_leaders = 0;

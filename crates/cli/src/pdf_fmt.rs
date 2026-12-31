@@ -562,11 +562,13 @@ fn parse_write_permissions(spec: &str) -> CliResult<Permissions> {
     if let Ok(raw) = spec.trim().parse::<i32>() {
         return Ok(Permissions::from_entry(raw));
     }
-    let mut perms = Permissions::NONE;
+    // Keep screen-reader accessibility text extraction permitted on named permission specs
+    // (ISO 14289-1 §7.16 / ISO 32000-2 §7.6.4.2; V-11).
+    let mut perms = Permissions::NONE.with(Permissions::ACCESSIBILITY);
     for token in spec.split(['+', '|', ' ']).filter(|t| !t.is_empty()) {
         match token.trim().to_ascii_lowercase().as_str() {
             "all" => perms = Permissions::ALL,
-            "none" => perms = Permissions::NONE,
+            "none" => perms = Permissions::NONE.with(Permissions::ACCESSIBILITY),
             "print" => perms = perms.with(Permissions::PRINT),
             "print-hq" | "hqprint" => {
                 perms = perms

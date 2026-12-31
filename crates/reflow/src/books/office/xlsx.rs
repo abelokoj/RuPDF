@@ -10,6 +10,11 @@ use rupdf_display::{MetadataKey, PagedDocument};
 
 use super::super::markup::{self, Css, Pt, address, font_family, push_text, squeeze};
 use super::super::package::{Package, Relationships, related};
+use super::charts;
+use super::sheet_layout::{
+    SheetOrientation, SheetPrintSetup, column_range_label, estimate_col_width_pt, paper_size_pt,
+    plan_sheet_layout,
+};
 use super::{
     MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_MERGED_CELLS, MAX_ROWS, MAX_SHEETS,
     Theme, alpha_label, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt,
@@ -98,7 +103,7 @@ const BASE_CSS: &str = "body { font-family: \"Calibri\", sans-serif; font-size: 
 h2.sheet-title { font-size: 12pt; margin: 0 0 6pt 0; break-after: avoid; }
 table.sheet { border-collapse: collapse; table-layout: fixed; }
 table.sheet.landscape { max-width: none; }
-table.sheet td { border: 0.5pt solid #d9d9d9; padding: 2pt 4pt; vertical-align: bottom; overflow: hidden; }
+table.sheet td { border: 0.5pt solid #d9d9d9; padding: 2pt 4pt; vertical-align: bottom; overflow-wrap: break-word; word-break: break-word; }
 table.sheet td.has-drawing { overflow: visible; vertical-align: top; }
 div.drawing-shape { border: 0.5pt solid #888; background-color: #f8fafc; padding: 3pt 5pt; box-sizing: border-box; }
 div.sheet-drawings { margin-top: 8pt; }
@@ -166,6 +171,7 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
         .collect();
 
     struct LoadedSheet {
+        raw_sheet_idx: usize,
         sheet_idx: usize,
         name: String,
         target: String,
@@ -174,13 +180,15 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
 
     let mut loaded_sheets: Vec<LoadedSheet> = Vec::new();
     let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut raw_name_to_raw_idx: HashMap<String, usize> = HashMap::new();
 
-    for sheet_node in sheet_nodes {
+    for (raw_sheet_idx, sheet_node) in sheet_nodes.into_iter().enumerate() {
+        let name = attr_local(sheet_node, "name").unwrap_or("Sheet").to_owned();
+        raw_name_to_raw_idx.insert(name.to_lowercase(), raw_sheet_idx);
         let state = attr_local(sheet_node, "state").unwrap_or("visible");
         if !options.office.include_hidden && (state == "hidden" || state == "veryHidden") {
             continue;
         }
-        let name = attr_local(sheet_node, "name").unwrap_or("Sheet").to_owned();
         let Some(rid) = attr_rel_id(sheet_node) else {
             continue;
         };
@@ -196,12 +204,15 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
         let sheet_idx = loaded_sheets.len();
         name_to_idx.insert(name.to_lowercase(), sheet_idx);
         loaded_sheets.push(LoadedSheet {
+            raw_sheet_idx,
             sheet_idx,
             name,
             target: rel.target.clone(),
             doc: sheet_doc,
         });
     }
+
+    let print_defs_by_raw_sheet = read_workbook_print_defs(wb_root, &raw_name_to_raw_idx);
 
     // Pre-scan internal workbook hyperlink targets so targeted cells are guaranteed to exist and
     // carry `id="sheet-<idx>-<cell>"` anchors even when the target cell is empty.
@@ -246,6 +257,7 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
                 styles: &styles,
                 name_to_idx: &name_to_idx,
                 target_cells,
+                print_defs: print_defs_by_raw_sheet.get(&ls.raw_sheet_idx),
                 date_1904,
                 include_hidden: options.office.include_hidden,
             },
@@ -672,6 +684,10 @@ impl WorkbookStyles {
     }
 
     fn cell_css(&self, style_idx: Option<usize>, is_number: bool) -> Css {
+        self.cell_css_scaled(style_idx, is_number, 1.0)
+    }
+
+    fn cell_css_scaled(&self, style_idx: Option<usize>, is_number: bool, scale: f32) -> Css {
         let mut css = Css::default();
         let Some(xf) = style_idx.and_then(|idx| self.xfs.get(idx)) else {
             if is_number {
@@ -679,12 +695,18 @@ impl WorkbookStyles {
             }
             return css;
         };
+        let font_scale = scale.clamp(0.45, 1.25);
         if let Some(font) = self.fonts.get(xf.font_id) {
             if let Some(name) = &font.name {
                 css.set("font-family", font_family(name));
             }
             if let Some(size) = font.size_pt {
-                css.set("font-size", Pt(size));
+                let scaled = if (font_scale - 1.0).abs() > 0.01 {
+                    (size * font_scale).max(5.0)
+                } else {
+                    size
+                };
+                css.set("font-size", Pt(scaled));
             }
             if font.bold {
                 css.set("font-weight", "bold");
@@ -1033,31 +1055,62 @@ fn extract_anchor_objects(
                     && !rel.is_external
                 {
                     ctx.package.diagnostics.warn(format!(
-                        "sheet '{}': approximated chart ({}) from cached text",
+                        "sheet '{}': rendered chart ({}) from cached chart data",
                         ctx.sheet_name, rel.target
                     ));
                     if let Some(cdoc) = ctx.package.xml(&rel.target)
                         && let Some(croot) = cdoc.root()
                     {
-                        let title = croot
-                            .find("title")
-                            .map(|t| squeeze(&t.text()))
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| "Chart".to_owned());
-                        let mut html = format!(
-                            "<div class=\"drawing-shape\" style=\"width:{};min-height:{};\"><strong>",
-                            Pt(w.max(48.0)),
-                            Pt(h.max(24.0))
-                        );
-                        push_text(&mut html, &title);
-                        html.push_str("</strong></div>");
-                        out.push(AnchoredDrawing {
-                            cell,
-                            width_pt: w.max(48.0),
-                            height_pt: h.max(24.0),
-                            caption: title,
-                            html,
-                        });
+                        let cw = w.clamp(160.0, 640.0);
+                        let ch = h.clamp(100.0, 420.0);
+                        if let Some(model) = charts::parse_ooxml_chart(croot, &|fill| {
+                            if let Some(rgb) = fill
+                                .child("srgbClr")
+                                .and_then(|c| attr_local(c, "val"))
+                                .and_then(parse_hex_rgb)
+                            {
+                                return Some(format_rgb(rgb));
+                            }
+                            fill.child("schemeClr")
+                                .and_then(|c| attr_local(c, "val"))
+                                .and_then(|slot| ctx.theme.color(slot))
+                                .map(format_rgb)
+                        }) {
+                            let svg = charts::render_chart_svg(&model, cw, ch);
+                            let html = format!(
+                                "<div class=\"drawing-shape\" style=\"width:{};height:{};padding:0;border:none;background:none;\">{svg}</div>",
+                                Pt(cw),
+                                Pt(ch)
+                            );
+                            let caption = model.title.unwrap_or_else(|| "Chart".to_owned());
+                            out.push(AnchoredDrawing {
+                                cell,
+                                width_pt: cw,
+                                height_pt: ch,
+                                caption,
+                                html,
+                            });
+                        } else {
+                            let title = croot
+                                .find("title")
+                                .map(|t| squeeze(&t.text()))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "Chart".to_owned());
+                            let mut html = format!(
+                                "<div class=\"drawing-shape\" style=\"width:{};min-height:{};\"><strong>",
+                                Pt(w.max(48.0)),
+                                Pt(h.max(24.0))
+                            );
+                            push_text(&mut html, &title);
+                            html.push_str("</strong></div>");
+                            out.push(AnchoredDrawing {
+                                cell,
+                                width_pt: w.max(48.0),
+                                height_pt: h.max(24.0),
+                                caption: title,
+                                html,
+                            });
+                        }
                     }
                 }
             }
@@ -1070,6 +1123,148 @@ fn extract_anchor_objects(
 // Sheet Rendering, Empty Gap Rows, Visible-Only Merges & Workbook Links
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default)]
+struct SheetPrintDefs {
+    print_area: Option<(usize, usize, usize, usize)>,
+    repeat_cols: Option<(usize, usize)>,
+    repeat_rows: Option<(usize, usize)>,
+}
+
+fn read_workbook_print_defs(
+    wb_root: Node<'_>,
+    raw_name_to_raw_idx: &HashMap<String, usize>,
+) -> HashMap<usize, SheetPrintDefs> {
+    let mut out: HashMap<usize, SheetPrintDefs> = HashMap::new();
+    let Some(defs) = wb_root.child("definedNames") else {
+        return out;
+    };
+    for dn in defs.elements().filter(|n| n.matches("definedName")) {
+        let Some(name) = attr_local(dn, "name") else {
+            continue;
+        };
+        let formula = dn.text();
+        let trimmed = formula.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let local_id = attr_local(dn, "localSheetId").and_then(|v| v.parse::<usize>().ok());
+        if name.eq_ignore_ascii_case("_xlnm.Print_Area") {
+            for part in split_defined_name_ranges(trimmed) {
+                let (sheet_idx, range) = split_sheet_prefix(part, local_id, raw_name_to_raw_idx);
+                let Some(idx) = sheet_idx else {
+                    continue;
+                };
+                if let Some(rect) = parse_cell_range_rect(range) {
+                    let entry = out.entry(idx).or_default();
+                    entry.print_area = Some(match entry.print_area {
+                        None => rect,
+                        Some((r0, c0, r1, c1)) => (
+                            r0.min(rect.0),
+                            c0.min(rect.1),
+                            r1.max(rect.2),
+                            c1.max(rect.3),
+                        ),
+                    });
+                }
+            }
+        } else if name.eq_ignore_ascii_case("_xlnm.Print_Titles") {
+            for part in split_defined_name_ranges(trimmed) {
+                let (sheet_idx, range) = split_sheet_prefix(part, local_id, raw_name_to_raw_idx);
+                let Some(idx) = sheet_idx else {
+                    continue;
+                };
+                let entry = out.entry(idx).or_default();
+                if let Some(cols) = parse_col_only_range(range) {
+                    entry.repeat_cols = Some(cols);
+                } else if let Some(rows) = parse_row_only_range(range) {
+                    entry.repeat_rows = Some(rows);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn split_defined_name_ranges(formula: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut in_quote = false;
+    for (i, ch) in formula.char_indices() {
+        match ch {
+            '\'' => in_quote = !in_quote,
+            ',' if !in_quote => {
+                parts.push(formula[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(formula[start..].trim());
+    parts
+}
+
+fn split_sheet_prefix<'a>(
+    part: &'a str,
+    local_id: Option<usize>,
+    raw_name_to_raw_idx: &HashMap<String, usize>,
+) -> (Option<usize>, &'a str) {
+    if let Some((raw_sheet, range)) = part.rsplit_once('!') {
+        let unquoted = raw_sheet
+            .trim()
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .map_or_else(|| raw_sheet.trim().to_owned(), |s| s.replace("''", "'"));
+        let idx = local_id.or_else(|| raw_name_to_raw_idx.get(&unquoted.to_lowercase()).copied());
+        (idx, range.trim())
+    } else {
+        (local_id, part.trim())
+    }
+}
+
+fn parse_cell_range_rect(range: &str) -> Option<(usize, usize, usize, usize)> {
+    let (s0, s1) = range.split_once(':').unwrap_or((range, range));
+    let (r0, c0) = parse_cell_ref(s0)?;
+    let (r1, c1) = parse_cell_ref(s1)?;
+    Some((r0.min(r1), c0.min(c1), r0.max(r1), c0.max(c1)))
+}
+
+fn parse_col_letters(raw: &str) -> Option<usize> {
+    let clean = raw.trim().replace('$', "");
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut col = 0_usize;
+    for b in clean.bytes() {
+        let d = usize::from(b.to_ascii_uppercase() - b'A') + 1;
+        col = col.checked_mul(26)?.checked_add(d)?;
+    }
+    col.checked_sub(1)
+}
+
+fn parse_col_only_range(range: &str) -> Option<(usize, usize)> {
+    let (s0, s1) = range.split_once(':')?;
+    let c0 = parse_col_letters(s0)?;
+    let c1 = parse_col_letters(s1)?;
+    Some((c0.min(c1), c0.max(c1)))
+}
+
+fn parse_row_only_range(range: &str) -> Option<(usize, usize)> {
+    let (s0, s1) = range.split_once(':')?;
+    let r0 = s0
+        .trim()
+        .replace('$', "")
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)?;
+    let r1 = s1
+        .trim()
+        .replace('$', "")
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)?;
+    Some((r0.min(r1), r0.max(r1)))
+}
+
 struct SheetRenderCtx<'a> {
     package: &'a Package,
     sheet_idx: usize,
@@ -1080,6 +1275,7 @@ struct SheetRenderCtx<'a> {
     styles: &'a WorkbookStyles,
     name_to_idx: &'a HashMap<String, usize>,
     target_cells: &'a HashSet<(usize, usize)>,
+    print_defs: Option<&'a SheetPrintDefs>,
     date_1904: bool,
     include_hidden: bool,
 }
@@ -1502,11 +1698,37 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         }
     }
 
-    let visible_cols: Vec<usize> = (0..max_col).filter(|c| !hidden_cols.contains(c)).collect();
+    let mut visible_cols: Vec<usize> = (0..max_col).filter(|c| !hidden_cols.contains(c)).collect();
 
-    // Compute visible-only `rowspan` and `colspan` for `<mergeCells>`!
-    let mut merge_origins: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
-    let mut covered: HashSet<(usize, usize)> = HashSet::new();
+    let print_setup = parse_xlsx_print_setup(root, ctx.print_defs);
+
+    // Apply `_xlnm.Print_Area` when it intersects populated rows and visible columns.
+    if let Some((pr0, pc0, pr1, pc1)) = print_setup.print_area {
+        let filtered_rows: Vec<usize> = rendered_rows
+            .iter()
+            .copied()
+            .filter(|&r| r >= pr0 && r <= pr1)
+            .collect();
+        let filtered_cols: Vec<usize> = visible_cols
+            .iter()
+            .copied()
+            .filter(|&c| c >= pc0 && c <= pc1)
+            .collect();
+        let has_data = filtered_rows.iter().any(|&r| {
+            cell_grid.get(&r).is_some_and(|rc| {
+                filtered_cols
+                    .iter()
+                    .any(|&c| rc.get(&c).is_some_and(CellData::is_meaningful))
+            })
+        });
+        if has_data {
+            rendered_rows = filtered_rows;
+            visible_cols = filtered_cols;
+        }
+    }
+
+    // Migrate content/drawings from hidden merge anchors onto visible origins before band rendering.
+    let mut visible_merges: Vec<(usize, usize, usize, usize)> = Vec::new();
     for &(r0, c0, r1, c1) in &raw_merges {
         let r_start = rendered_rows.partition_point(|&r| r < r0);
         let r_end = rendered_rows.partition_point(|&r| r <= r1);
@@ -1519,8 +1741,6 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         let vis_cols = &visible_cols[c_start..c_end];
         let origin = (vis_rows[0], vis_cols[0]);
 
-        // If the original merge anchor `(r0, c0)` was hidden (or a drawing landed on a covered
-        // cell inside the merge), migrate its content/drawings onto the visible `origin`!
         if origin != (r0, c0)
             && let Some(orig_cell) = cell_grid.get(&r0).and_then(|rc| rc.get(&c0)).cloned()
         {
@@ -1543,36 +1763,88 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         }
         for &vr in vis_rows {
             for &vc in vis_cols {
-                if (vr, vc) != origin {
-                    if covered.len() >= MAX_MERGED_CELLS {
-                        break;
-                    }
-                    covered.insert((vr, vc));
-                    if let Some(extra_drawings) = cell_grid
+                if (vr, vc) != origin
+                    && let Some(extra_drawings) = cell_grid
                         .get_mut(&vr)
                         .and_then(|rc| rc.get_mut(&vc))
                         .map(|cd| std::mem::take(&mut cd.drawings))
                         .filter(|d| !d.is_empty())
-                    {
-                        cell_grid
-                            .entry(origin.0)
-                            .or_default()
-                            .entry(origin.1)
-                            .or_default()
-                            .drawings
-                            .extend(extra_drawings);
-                    }
+                {
+                    cell_grid
+                        .entry(origin.0)
+                        .or_default()
+                        .entry(origin.1)
+                        .or_default()
+                        .drawings
+                        .extend(extra_drawings);
                 }
             }
         }
-        let rowspan = vis_rows.len();
-        let colspan = vis_cols.len();
-        if rowspan > 1 || colspan > 1 {
-            merge_origins.insert(origin, (rowspan, colspan));
-        }
+        visible_merges.push((r_start, r_end, c_start, c_end));
     }
 
-    let (mut page_css, is_landscape) = resolve_page_setup(root, visible_cols.len());
+    // Measure per-column natural widths (explicit `<cols>` width or max single-cell text length).
+    let mut col_max_chars = vec![0_usize; visible_cols.len()];
+    let mut single_col_merged: HashSet<(usize, usize)> = HashSet::new();
+    for &(r_start, r_end, c_start, c_end) in &visible_merges {
+        if c_end - c_start > 1 {
+            for &r in &rendered_rows[r_start..r_end] {
+                for &c in &visible_cols[c_start..c_end] {
+                    single_col_merged.insert((r, c));
+                }
+            }
+        }
+    }
+    for &r in &rendered_rows {
+        let Some(rc) = cell_grid.get(&r) else {
+            continue;
+        };
+        for (vi, &c) in visible_cols.iter().enumerate() {
+            if single_col_merged.contains(&(r, c)) {
+                continue;
+            }
+            if let Some(cd) = rc.get(&c) {
+                let max_line = cd
+                    .content
+                    .plain
+                    .lines()
+                    .map(|l| l.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                col_max_chars[vi] = col_max_chars[vi].max(max_line);
+            }
+        }
+    }
+    let natural_widths: Vec<f32> = visible_cols
+        .iter()
+        .enumerate()
+        .map(|(vi, &raw_c)| {
+            estimate_col_width_pt(col_widths.get(&raw_c).copied(), col_max_chars[vi])
+        })
+        .collect();
+
+    let repeat_vis_cols: Vec<usize> = print_setup
+        .repeat_cols
+        .map(|(rc0, rc1)| {
+            visible_cols
+                .iter()
+                .enumerate()
+                .filter(|&(_, &raw_c)| raw_c >= rc0 && raw_c <= rc1)
+                .map(|(vi, _)| vi)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let plan = plan_sheet_layout(
+        &natural_widths,
+        &repeat_vis_cols,
+        &print_setup,
+        9.5,
+        ctx.sheet_name,
+        &ctx.package.diagnostics,
+    );
+    let mut page_css = plan.page_css();
+    let is_landscape = plan.is_landscape;
     let mut used_xfs = vec![false; ctx.styles.xf_rules.len()];
     let mut used_xn = false;
 
@@ -1585,6 +1857,25 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
     push_text(&mut html, ctx.sheet_name);
     html.push_str("</h2>");
 
+    if truncated_rows > 0 {
+        ctx.package.diagnostics.warn(format!(
+            "xlsx sheet '{}': truncated {} row(s) exceeding limit {}",
+            ctx.sheet_name, truncated_rows, MAX_ROWS
+        ));
+    }
+    if truncated_cols {
+        ctx.package.diagnostics.warn(format!(
+            "xlsx sheet '{}': truncated column(s) exceeding limit {}",
+            ctx.sheet_name, MAX_COLS
+        ));
+    }
+    if truncated_cells {
+        ctx.package.diagnostics.warn(format!(
+            "xlsx sheet '{}': truncated cells exceeding limit {}",
+            ctx.sheet_name, MAX_CELLS
+        ));
+    }
+
     if (rendered_rows.is_empty() || visible_cols.is_empty()) && overflow_drawings.is_empty() {
         html.push_str("<p>(empty sheet)</p>");
     } else if !rendered_rows.is_empty() && !visible_cols.is_empty() {
@@ -1593,137 +1884,211 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         } else {
             "sheet"
         };
-        let _ = write!(html, "<table class=\"{tbl_class}\"><colgroup>");
-        for &c in &visible_cols {
-            let w = col_widths.get(&c).copied().unwrap_or(DEFAULT_COL_WIDTH_PT);
-            let _ = write!(html, "<col style=\"width:{};\"/>", Pt(w));
-        }
-        html.push_str("</colgroup><tbody>");
-
-        if truncated_rows > 0 {
-            ctx.package.diagnostics.warn(format!(
-                "xlsx sheet '{}': truncated {} row(s) exceeding limit {}",
-                ctx.sheet_name, truncated_rows, MAX_ROWS
-            ));
-        }
-        if truncated_cols {
-            ctx.package.diagnostics.warn(format!(
-                "xlsx sheet '{}': truncated column(s) exceeding limit {}",
-                ctx.sheet_name, MAX_COLS
-            ));
-        }
-        if truncated_cells {
-            ctx.package.diagnostics.warn(format!(
-                "xlsx sheet '{}': truncated cells exceeding limit {}",
-                ctx.sheet_name, MAX_CELLS
-            ));
-        }
+        let header_row_count = print_setup
+            .repeat_rows
+            .map(|(hr0, hr1)| {
+                rendered_rows
+                    .iter()
+                    .take_while(|&&r| r >= hr0 && r <= hr1)
+                    .count()
+            })
+            .unwrap_or(0);
 
         let mut emitted_cells = 0_usize;
         let mut emit_truncated = false;
-        for &r_idx in &rendered_rows {
+
+        for (band_idx, band) in plan.bands.iter().enumerate() {
             if emitted_cells >= MAX_CELLS || html.len() >= MAX_CHAPTER_HTML_BYTES {
                 emit_truncated = true;
                 break;
             }
-            let row_cells = cell_grid.get(&r_idx);
-            let is_spacer = row_cells.is_none_or(HashMap::is_empty);
-            let height = explicit_row_heights
-                .get(&r_idx)
-                .copied()
-                .or_else(|| is_spacer.then_some(default_row_ht));
-            if let Some(h) = height {
-                let _ = write!(html, "<tr style=\"height:{};\">", Pt(h));
-            } else {
-                html.push_str("<tr>");
+            if band_idx > 0 {
+                let first_raw = visible_cols[band.first_own_vis];
+                let last_raw = visible_cols[band.last_own_vis];
+                let range_lbl = column_range_label(first_raw, last_raw);
+                html.push_str("<div class=\"sheet-band-cont\"><h3 class=\"sheet-band-title\">");
+                push_text(&mut html, &format!("{} ({range_lbl})", ctx.sheet_name));
+                html.push_str("</h3>");
             }
-            for &c in &visible_cols {
-                if covered.contains(&(r_idx, c)) {
-                    continue;
+
+            // Compute band-local merges clipped to contiguous visible columns within this band.
+            let mut band_merge_origins: HashMap<(usize, usize), (usize, usize)> = HashMap::new();
+            let mut band_covered: HashSet<(usize, usize)> = HashSet::new();
+            for &(r_start, r_end, c_start, c_end) in &visible_merges {
+                let rowspan = r_end - r_start;
+                let mut bi = 0_usize;
+                while bi < band.vis_indices.len() {
+                    let v = band.vis_indices[bi];
+                    if v < c_start || v >= c_end {
+                        bi += 1;
+                        continue;
+                    }
+                    let mut span = 1_usize;
+                    while bi + span < band.vis_indices.len()
+                        && band.vis_indices[bi + span] == band.vis_indices[bi + span - 1] + 1
+                        && band.vis_indices[bi + span] < c_end
+                    {
+                        span += 1;
+                    }
+                    if rowspan > 1 || span > 1 {
+                        band_merge_origins.insert((r_start, bi), (rowspan, span));
+                        for r_pos in r_start..r_end {
+                            for b_pos in bi..(bi + span) {
+                                if (r_pos, b_pos) != (r_start, bi)
+                                    && band_covered.len() < MAX_MERGED_CELLS
+                                {
+                                    band_covered.insert((r_pos, b_pos));
+                                }
+                            }
+                        }
+                    }
+                    bi += span;
                 }
+            }
+
+            let _ = write!(
+                html,
+                "<table class=\"{tbl_class}\" style=\"width:{};\"><colgroup>",
+                Pt(band.table_width_pt())
+            );
+            for &w in &band.widths_pt {
+                let _ = write!(html, "<col style=\"width:{};\"/>", Pt(w));
+            }
+            html.push_str("</colgroup>");
+
+            let mut in_thead = false;
+            let mut in_tbody = false;
+
+            for (r_pos, &r_idx) in rendered_rows.iter().enumerate() {
                 if emitted_cells >= MAX_CELLS || html.len() >= MAX_CHAPTER_HTML_BYTES {
                     emit_truncated = true;
                     break;
                 }
-                emitted_cells += 1;
-                let cell = row_cells.and_then(|rc| rc.get(&c));
-                let has_drawing = cell.is_some_and(|cd| !cd.drawings.is_empty());
-                let xf_idx = cell.and_then(|cd| cd.style).filter(|&idx| {
-                    ctx.styles
-                        .xf_rules
-                        .get(idx)
-                        .is_some_and(|rule| !rule.is_empty())
-                });
-                let needs_num_right = cell.is_some_and(|cd| {
-                    cd.is_number
-                        && cd
-                            .style
-                            .and_then(|idx| ctx.styles.xfs.get(idx))
-                            .is_none_or(|xf| xf.align_h.is_none())
-                });
-                if let Some(idx) = xf_idx {
-                    used_xfs[idx] = true;
+                if r_pos == 0 && header_row_count > 0 {
+                    html.push_str("<thead>");
+                    in_thead = true;
                 }
-                if needs_num_right {
-                    used_xn = true;
-                }
-                html.push_str("<td");
-                if ctx.target_cells.contains(&(r_idx, c)) {
-                    let _ = write!(
-                        html,
-                        " id=\"sheet-{}-{}\"",
-                        ctx.sheet_idx,
-                        format_cell_ref(r_idx, c)
-                    );
-                }
-                if has_drawing || xf_idx.is_some() || needs_num_right {
-                    html.push_str(" class=\"");
-                    let mut first_cls = true;
-                    if has_drawing {
-                        html.push_str("has-drawing");
-                        first_cls = false;
+                if r_pos == header_row_count {
+                    if in_thead {
+                        html.push_str("</thead>");
+                        in_thead = false;
                     }
+                    html.push_str("<tbody>");
+                    in_tbody = true;
+                }
+                let row_cells = cell_grid.get(&r_idx);
+                let is_spacer = row_cells.is_none_or(HashMap::is_empty);
+                let height = explicit_row_heights
+                    .get(&r_idx)
+                    .copied()
+                    .or_else(|| is_spacer.then_some(default_row_ht));
+                if let Some(h) = height {
+                    let _ = write!(html, "<tr style=\"height:{};\">", Pt(h));
+                } else {
+                    html.push_str("<tr>");
+                }
+                for (bi, &vi) in band.vis_indices.iter().enumerate() {
+                    if band_covered.contains(&(r_pos, bi)) {
+                        continue;
+                    }
+                    if emitted_cells >= MAX_CELLS || html.len() >= MAX_CHAPTER_HTML_BYTES {
+                        emit_truncated = true;
+                        break;
+                    }
+                    emitted_cells += 1;
+                    let c = visible_cols[vi];
+                    let cell = row_cells.and_then(|rc| rc.get(&c));
+                    let has_drawing = cell.is_some_and(|cd| !cd.drawings.is_empty());
+                    let xf_idx = cell.and_then(|cd| cd.style).filter(|&idx| {
+                        ctx.styles
+                            .xf_rules
+                            .get(idx)
+                            .is_some_and(|rule| !rule.is_empty())
+                    });
+                    let needs_num_right = cell.is_some_and(|cd| {
+                        cd.is_number
+                            && cd
+                                .style
+                                .and_then(|idx| ctx.styles.xfs.get(idx))
+                                .is_none_or(|xf| xf.align_h.is_none())
+                    });
                     if let Some(idx) = xf_idx {
-                        if !first_cls {
-                            html.push(' ');
-                        }
-                        let _ = write!(html, "xf{idx}");
-                        first_cls = false;
+                        used_xfs[idx] = true;
                     }
                     if needs_num_right {
-                        if !first_cls {
-                            html.push(' ');
+                        used_xn = true;
+                    }
+                    html.push_str("<td");
+                    let is_primary_occurrence = band_idx == 0 || bi >= band.repeat_count;
+                    if is_primary_occurrence && ctx.target_cells.contains(&(r_idx, c)) {
+                        let _ = write!(
+                            html,
+                            " id=\"sheet-{}-{}\"",
+                            ctx.sheet_idx,
+                            format_cell_ref(r_idx, c)
+                        );
+                    }
+                    if has_drawing || xf_idx.is_some() || needs_num_right {
+                        html.push_str(" class=\"");
+                        let mut first_cls = true;
+                        if has_drawing {
+                            html.push_str("has-drawing");
+                            first_cls = false;
                         }
-                        html.push_str("xn");
+                        if let Some(idx) = xf_idx {
+                            if !first_cls {
+                                html.push(' ');
+                            }
+                            let _ = write!(html, "xf{idx}");
+                            first_cls = false;
+                        }
+                        if needs_num_right {
+                            if !first_cls {
+                                html.push(' ');
+                            }
+                            html.push_str("xn");
+                        }
+                        html.push('"');
                     }
-                    html.push('"');
-                }
-                if let Some(&(rowspan, colspan)) = merge_origins.get(&(r_idx, c)) {
-                    if colspan > 1 {
-                        let _ = write!(html, " colspan=\"{colspan}\"");
-                    }
-                    if rowspan > 1 {
-                        let _ = write!(html, " rowspan=\"{rowspan}\"");
-                    }
-                }
-                html.push('>');
-                if let Some(cd) = cell {
-                    if !cd.content.is_empty() {
-                        if let Some(href) = &cd.hyperlink {
-                            let _ = write!(html, "<a href=\"{}\">", escape_attribute(href));
-                            cd.content.write_into(&mut html);
-                            html.push_str("</a>");
-                        } else {
-                            cd.content.write_into(&mut html);
+                    if let Some(&(rowspan, colspan)) = band_merge_origins.get(&(r_pos, bi)) {
+                        if colspan > 1 {
+                            let _ = write!(html, " colspan=\"{colspan}\"");
+                        }
+                        if rowspan > 1 {
+                            let _ = write!(html, " rowspan=\"{rowspan}\"");
                         }
                     }
-                    for dr_html in &cd.drawings {
-                        html.push_str(dr_html);
+                    html.push('>');
+                    if let Some(cd) = cell {
+                        if !cd.content.is_empty() {
+                            if let Some(href) = &cd.hyperlink {
+                                let _ = write!(html, "<a href=\"{}\">", escape_attribute(href));
+                                cd.content.write_into(&mut html);
+                                html.push_str("</a>");
+                            } else {
+                                cd.content.write_into(&mut html);
+                            }
+                        }
+                        if is_primary_occurrence {
+                            for dr_html in &cd.drawings {
+                                html.push_str(dr_html);
+                            }
+                        }
                     }
+                    html.push_str("</td>");
                 }
-                html.push_str("</td>");
+                html.push_str("</tr>");
             }
-            html.push_str("</tr>");
+            if in_thead {
+                html.push_str("</thead>");
+            }
+            if in_tbody {
+                html.push_str("</tbody>");
+            }
+            html.push_str("</table>");
+            if band_idx > 0 {
+                html.push_str("</div>");
+            }
         }
         if emit_truncated {
             ctx.package.diagnostics.warn(format!(
@@ -1731,7 +2096,6 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 ctx.sheet_name
             ));
         }
-        html.push_str("</tbody></table>");
     }
 
     if !overflow_drawings.is_empty() {
@@ -1754,9 +2118,17 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
         html.push_str("</div>");
     }
 
+    let scale_xfs = (plan.scale - 1.0).abs() > 0.01;
     for (idx, &used) in used_xfs.iter().enumerate() {
         if used {
-            page_css.push_str(&ctx.styles.xf_rules[idx]);
+            if scale_xfs {
+                let css = ctx.styles.cell_css_scaled(Some(idx), false, plan.scale);
+                if !css.is_empty() {
+                    let _ = write!(page_css, "\ntable.sheet td.xf{idx}{{{}}}", css.as_str());
+                }
+            } else {
+                page_css.push_str(&ctx.styles.xf_rules[idx]);
+            }
         }
     }
     if used_xn {
@@ -1766,30 +2138,57 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
     (html, page_css)
 }
 
-fn resolve_page_setup(root: Node<'_>, visible_col_count: usize) -> (String, bool) {
-    let ps = root.child("pageSetup");
-    let paper_code = ps
-        .and_then(|p| attr_local(p, "paperSize"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(9);
-    let (mut w, mut h): (f32, f32) = match paper_code {
-        1 => (612.0, 792.0),  // US Letter
-        3 => (792.0, 1224.0), // Tabloid
-        5 => (612.0, 1008.0), // US Legal
-        8 => (842.0, 1191.0), // A3
-        11 => (420.0, 595.0), // A5
-        _ => (595.0, 842.0),  // A4 default
-    };
-    let landscape = ps
-        .and_then(|p| attr_local(p, "orientation"))
-        .map_or(visible_col_count > 6, |o| o == "landscape");
-    if (landscape && w < h) || (!landscape && w > h) {
-        std::mem::swap(&mut w, &mut h);
+fn parse_xlsx_print_setup(root: Node<'_>, defs: Option<&SheetPrintDefs>) -> SheetPrintSetup {
+    let mut setup = SheetPrintSetup::default();
+    if let Some(d) = defs {
+        setup.print_area = d.print_area;
+        setup.repeat_cols = d.repeat_cols;
+        setup.repeat_rows = d.repeat_rows;
     }
-    (
-        format!("@page {{ size: {} {}; margin: 36pt; }}", Pt(w), Pt(h)),
-        landscape,
-    )
+
+    if let Some(pr) = root.child("sheetPr").and_then(|s| s.child("pageSetUpPr"))
+        && attr_local(pr, "fitToPage").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        setup.fit_to_page = true;
+    }
+
+    if let Some(ps) = root.child("pageSetup") {
+        if let Some(code) = attr_local(ps, "paperSize").and_then(|v| v.parse::<u32>().ok()) {
+            setup.paper_pt = Some(paper_size_pt(code));
+        }
+        match attr_local(ps, "orientation") {
+            Some("landscape") => setup.orientation = Some(SheetOrientation::Landscape),
+            Some("portrait") => setup.orientation = Some(SheetOrientation::Portrait),
+            _ => {}
+        }
+        if let Some(fw) = attr_local(ps, "fitToWidth").and_then(|v| v.parse::<u32>().ok()) {
+            setup.fit_to_width = Some(fw);
+        }
+        if let Some(fh) = attr_local(ps, "fitToHeight").and_then(|v| v.parse::<u32>().ok()) {
+            setup.fit_to_height = Some(fh);
+        }
+        if let Some(sc) = attr_local(ps, "scale").and_then(|v| v.parse::<u32>().ok())
+            && sc > 0
+        {
+            setup.scale_pct = Some(sc);
+        }
+    }
+
+    if let Some(pm) = root.child("pageMargins") {
+        let left = attr_local(pm, "left")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|inch| inch * 72.0);
+        let right = attr_local(pm, "right")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|inch| inch * 72.0);
+        if let (Some(l), Some(r)) = (left, right) {
+            setup.margin_pt = Some(((l + r) * 0.5).clamp(14.0, 72.0));
+        } else if let Some(m) = left.or(right) {
+            setup.margin_pt = Some(m.clamp(14.0, 72.0));
+        }
+    }
+
+    setup
 }
 
 fn read_cell_value(
@@ -3366,6 +3765,7 @@ mod tests {
                 styles: &wb_styles,
                 name_to_idx: &dir,
                 target_cells: &HashSet::new(),
+                print_defs: None,
                 date_1904: false,
                 include_hidden: false,
             },
@@ -3524,6 +3924,7 @@ mod tests {
                 styles: &wb_styles,
                 name_to_idx: &dir,
                 target_cells: &targets,
+                print_defs: None,
                 date_1904: false,
                 include_hidden: false,
             },
@@ -3544,5 +3945,99 @@ mod tests {
             warnings.iter().any(|w| w.contains("truncated column")),
             "expected column truncation warning, got {warnings:?}"
         );
+    }
+
+    #[test]
+    fn xlsx_wide_15_column_sheet_paginates_all_columns_with_print_titles() {
+        use rupdf_core::CancelToken;
+
+        let rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+        </Relationships>"#;
+        let wb_rels = br#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+        </Relationships>"#;
+        let wb = br#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <sheets><sheet name="Wide15" sheetId="1" r:id="rId1"/></sheets>
+            <definedNames>
+              <definedName name="_xlnm.Print_Titles" localSheetId="0">Wide15!$A:$A,Wide15!$1:$1</definedName>
+            </definedNames>
+        </workbook>"#;
+
+        let mut row1 = String::new();
+        let mut row2 = String::new();
+        for c in 0..15 {
+            let col_lbl = alpha_label(c + 1, true);
+            let _ = write!(
+                row1,
+                "<c r=\"{col_lbl}1\" t=\"inlineStr\"><is><t>ColHdr{:02}</t></is></c>",
+                c + 1
+            );
+            let _ = write!(
+                row2,
+                "<c r=\"{col_lbl}2\" t=\"inlineStr\"><is><t>ValCell{:02}</t></is></c>",
+                c + 1
+            );
+        }
+        let sheet1 = format!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+             <cols><col min=\"1\" max=\"15\" width=\"22\"/></cols>\
+             <sheetData><row r=\"1\">{row1}</row><row r=\"2\">{row2}</row></sheetData>\
+             </worksheet>"
+        );
+        let file = zip(&[
+            ("_rels/.rels", rels),
+            ("xl/_rels/workbook.xml.rels", wb_rels),
+            ("xl/workbook.xml", wb),
+            ("xl/worksheets/sheet1.xml", sheet1.as_bytes()),
+        ]);
+
+        let doc = open(file, &test_options()).expect("opens wide XLSX");
+        let page_count = doc.page_count(&CancelToken::new()).expect("page count");
+        assert!(
+            page_count >= 2,
+            "15 wide columns should split into >= 2 landscape band pages, got {page_count}"
+        );
+
+        let mut all_text = String::new();
+        for p in 0..page_count {
+            let (pw, ph) = doc.page_size(p).expect("page size");
+            assert!(pw > ph, "wide sheet page {p} must be landscape: {pw}x{ph}");
+            let list = doc
+                .display_list(p, &PageOptions::default())
+                .expect("page display list");
+            let mut page_text = String::new();
+            for event in list.events() {
+                if let Event::FillText {
+                    text: run,
+                    transform,
+                    ..
+                } = event
+                {
+                    for span in &run.spans {
+                        let tx = span.matrix.concat(*transform).e;
+                        assert!(
+                            tx <= pw + 2.0,
+                            "text '{}' at x={tx} clipped past page width {pw}",
+                            span.text()
+                        );
+                        page_text.push_str(span.text());
+                    }
+                    page_text.push(' ');
+                }
+            }
+            // Repeated row-header column A (`ColHdr01` / `ValCell01`) must appear on every band page!
+            assert!(
+                page_text.contains("ColHdr01") && page_text.contains("ValCell01"),
+                "page {p} missing repeated Print_Titles column A: {page_text}"
+            );
+            all_text.push_str(&page_text);
+        }
+        for c in 1..=15 {
+            let hdr = format!("ColHdr{c:02}");
+            let val = format!("ValCell{c:02}");
+            assert!(all_text.contains(&hdr), "missing {hdr} in: {all_text}");
+            assert!(all_text.contains(&val), "missing {val} in: {all_text}");
+        }
     }
 }

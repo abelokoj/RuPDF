@@ -1,5 +1,7 @@
 //! Facts about single characters.
 
+use std::collections::HashSet;
+
 use rupdf_core::text::Script;
 
 /// Letters read from right to left.
@@ -60,6 +62,117 @@ pub(crate) fn is_broken_word(mut end: impl DoubleEndedIterator<Item = char>, sta
         return false;
     }
     last == '\u{AD}' || end.next_back().is_some_and(char::is_alphabetic)
+}
+
+/// Records mid-line lowercase hyphenated compounds (`left-right` with explicit `-` or `U+2010`,
+/// where both sides contain at least two letters) so line-end splits of the same compound keep
+/// their real hyphen instead of being joined into one word.
+pub(crate) fn collect_inline_compounds(
+    chars: impl Iterator<Item = char>,
+    compounds: &mut HashSet<String>,
+) {
+    let mut prev_word = String::new();
+    let mut curr_word = String::new();
+    let mut after_hyphen = false;
+    let mut flush_pair = |prev: &mut String, curr: &mut String, after: &mut bool| {
+        if *after && prev.chars().count() >= 2 && curr.chars().count() >= 2 {
+            let mut key = String::with_capacity(prev.len() + 1 + curr.len());
+            key.push_str(prev);
+            key.push('-');
+            key.push_str(curr);
+            compounds.insert(key);
+        }
+        prev.clear();
+        curr.clear();
+        *after = false;
+    };
+    for c in chars {
+        if c.is_alphabetic() {
+            let target = if after_hyphen {
+                &mut curr_word
+            } else {
+                &mut prev_word
+            };
+            target.extend(c.to_lowercase());
+        } else if matches!(c, '-' | '\u{2010}') {
+            if after_hyphen {
+                if prev_word.chars().count() >= 2 && curr_word.chars().count() >= 2 {
+                    let mut key = String::with_capacity(prev_word.len() + 1 + curr_word.len());
+                    key.push_str(&prev_word);
+                    key.push('-');
+                    key.push_str(&curr_word);
+                    compounds.insert(key);
+                }
+                std::mem::swap(&mut prev_word, &mut curr_word);
+                curr_word.clear();
+                after_hyphen = prev_word.chars().count() >= 2;
+            } else if prev_word.chars().count() >= 2 {
+                after_hyphen = true;
+            } else {
+                prev_word.clear();
+            }
+        } else {
+            flush_pair(&mut prev_word, &mut curr_word, &mut after_hyphen);
+        }
+    }
+    flush_pair(&mut prev_word, &mut curr_word, &mut after_hyphen);
+}
+
+/// Returns `true` when a line ending in a hyphen and the following line should be joined by
+/// dropping the line-end hyphen.
+///
+/// Explicit soft hyphens (`U+00AD`) always join. Hard hyphens (`-`, `U+2010`) keep their hyphen
+/// when the preceding token already contains a hyphen (`state-of-the-\nart`) or when the joined
+/// `left-right` compound appears mid-line elsewhere on the page (`nordrhein-\nwestfälische`).
+pub(crate) fn should_join_hyphenated_line(
+    line: impl DoubleEndedIterator<Item = char> + Clone,
+    next: impl Iterator<Item = char>,
+    compounds: &HashSet<String>,
+) -> bool {
+    let mut rev = line.clone().rev();
+    let Some(last) = rev.next() else {
+        return false;
+    };
+    let mut next_iter = next.peekable();
+    let Some(&first) = next_iter.peek() else {
+        return false;
+    };
+    if !is_broken_word(line, first) {
+        return false;
+    }
+    if last == '\u{AD}' {
+        return true;
+    }
+    let mut left_rev: Vec<char> = Vec::new();
+    let mut has_earlier_hyphen = false;
+    for ch in rev {
+        if ch.is_alphabetic() {
+            left_rev.push(ch);
+        } else {
+            has_earlier_hyphen = matches!(ch, '-' | '\u{2010}');
+            break;
+        }
+    }
+    if has_earlier_hyphen {
+        return false;
+    }
+    if compounds.is_empty() || left_rev.len() < 2 {
+        return true;
+    }
+    let right: String = next_iter
+        .take_while(|c| c.is_alphabetic())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if right.chars().count() < 2 {
+        return true;
+    }
+    let mut key = String::with_capacity(left_rev.len() + 1 + right.len());
+    for ch in left_rev.into_iter().rev() {
+        key.extend(ch.to_lowercase());
+    }
+    key.push('-');
+    key.push_str(&right);
+    !compounds.contains(&key)
 }
 
 /// Letters of a ligature character.
@@ -199,6 +312,41 @@ mod tests {
         assert!(!is_broken_word("1990-".chars(), 'p'));
         assert!(!is_broken_word("exam-".chars(), 'P'));
         assert!(!is_broken_word("exam".chars(), 'p'));
+    }
+
+    #[test]
+    fn inline_compounds_and_multi_hyphen_tokens_preserve_real_hyphens() {
+        let mut compounds = HashSet::new();
+        collect_inline_compounds(
+            "Die nordrhein-westfälische Landesregierung und e-mail.".chars(),
+            &mut compounds,
+        );
+        assert!(compounds.contains("nordrhein-westfälische"));
+        assert!(!compounds.contains("e-mail"));
+        // Normal broken word joins cleanly.
+        assert!(should_join_hyphenated_line(
+            "early inter-".chars(),
+            "ventions work".chars(),
+            &compounds,
+        ));
+        // Known in-page compound keeps its real hyphen.
+        assert!(!should_join_hyphenated_line(
+            "Die nordrhein-".chars(),
+            "westfälische Politik".chars(),
+            &compounds,
+        ));
+        // Explicit soft hyphen still joins even if the compound appears mid-line.
+        assert!(should_join_hyphenated_line(
+            "Die nordrhein\u{AD}".chars(),
+            "westfälische Politik".chars(),
+            &compounds,
+        ));
+        // Multi-hyphenated compound token (`state-of-the-\nart`) keeps its hyphen.
+        assert!(!should_join_hyphenated_line(
+            "using state-of-the-".chars(),
+            "art tools".chars(),
+            &HashSet::new(),
+        ));
     }
 
     #[test]

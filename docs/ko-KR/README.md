@@ -12,7 +12,7 @@
 
 **RuPDF는 PDF 파일을 읽고, 렌더링하고, 편집하고, 서명하고, 영구 마스킹(Redaction)합니다.** Office 문서, 전자책, 벡터 그래픽, 이미지도 35+ 출력 형식으로 변환합니다. 모든 기능이 C/C++ 의존성 없는 단일 순수 Rust 엔진에서 오프라인으로 동작하며 CLI, 데스크톱 뷰어, 브라우저 WebViewer, MCP 서버, 6개 언어 바인딩을 지원합니다.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.4-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.4"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.5"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
@@ -23,38 +23,43 @@
 
 <a href="#download">다운로드</a> · <a href="#quickstart">빠른 시작</a> · <a href="#features">기능</a> · <a href="#independent-benchmarks">벤치마크</a> · <a href="#cli-and-sdks">SDK</a> · <a href="#security-and-safety">보안</a> · <a href="#build-it-yourself">직접 빌드</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.4-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.4 다운로드"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.5 다운로드"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="문서 읽기"></a>
 
 </div>
 
 ---
 
-> **베타 상태(`v0.1.0-beta.4`):** 평가, 렌더링, 포맷 변환, 텍스트 추출 및 검증 가능한 파이프라인에 적합합니다. 법적 효력이 있는 PDF/A 아카이브 인증에는 외부 [`veraPDF`](https://verapdf.org/)를 함께 실행하세요. [알려진 제한 사항](../reference/known-limits.md), [문제 해결](../guides/troubleshooting.md), [`CHANGELOG.md`](../../CHANGELOG.md)를 확인하세요. 문서는 **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (미러 [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/))에서 볼 수 있습니다.
+> **베타 상태(`v0.1.0-beta.5`):** 평가, PDF 렌더링, 텍스트 추출, 검증된 마스킹, 문서 변환에 적합합니다. PDF/A 및 PDF/UA 쓰기는 활발한 베타 단계이므로 중요한 아카이브나 접근성 파일은 외부 [`veraPDF`](https://verapdf.org/) (PDF/UA는 스크린 리더 또는 PAC 포함)로 검증하세요. [알려진 제한 사항](../reference/known-limits.md), [문제 해결](../guides/troubleshooting.md), [`CHANGELOG.md`](../../CHANGELOG.md)를 확인하세요. 문서는 **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (미러 [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/))에서 볼 수 있습니다.
+
+<p align="center">
+  <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="벡터 산점도가 포함된 학술 PDF를 표시하는 RuPDF 네이티브 GPU 데스크톱 뷰어 미리보기" width="900"></a>
+</p>
+<p align="center"><em><strong>RuPDF 네이티브 GPU 데스크톱 뷰어(<code>rupdf-viewer</code>).</strong> 멀티탭 렌더링, 즉시 검색, ICC 색상 관리, 주석, AcroForm 및 마스킹(<a href="../guides/viewer.md">뷰어 가이드</a>).</em></p>
 
 <a id="download"></a><a id="install"></a>
 
 ## 📥 어떤 파일을 다운로드해야 하나요?
 
-**[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4)**에서 검증된 **`v0.1.0-beta.4`** 바이너리와 `SHA256SUMS.txt`를 받으세요(베타 중 crates.io, PyPI, npm, NuGet, Maven Central은 아직 미게시):
+**[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)**에서 검증된 **`v0.1.0-beta.5`** 바이너리와 `SHA256SUMS.txt`를 받으세요(베타 중 crates.io, PyPI, npm, NuGet, Maven Central은 아직 미게시):
 
-| 사용 목적 | 선택할 파일 (`v0.1.0-beta.4`) | 다음 단계 |
+| 사용 목적 | 선택할 파일 (`v0.1.0-beta.5`) | 다음 단계 |
 |---|---|---|
-| **Windows 데스크톱 뷰어** | `RuPDF-Viewer-v0.1.0-beta.4-windows-x64.msi` | 설치 프로그램 실행 (`x86`, `arm64`도 제공) |
-| **Windows 명령줄** | `rupdf-v0.1.0-beta.4-windows-x64.msi` | 설치 후 터미널에서 `rupdf --version` 실행 |
-| **macOS 데스크톱 뷰어** | `RuPDF-Viewer-v0.1.0-beta.4-macos-universal.dmg` | `.dmg`를 열고 `RuPDF Viewer`를 Applications로 드래그 |
-| **macOS 명령줄** | `rupdf-v0.1.0-beta.4-macos-universal.tar.gz` | 압축 해제 후 `rupdf`를 `PATH`에 추가 |
-| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.4_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.4_amd64.deb` 실행 (`arm64`도 제공) |
-| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.4-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.4-1.x86_64.rpm` 실행 (`aarch64`도 제공) |
-| **구형 Linux / Alpine / 컨테이너** | `rupdf-v0.1.0-beta.4-linux-x86_64-musl.tar.gz` | 압축 해제 후 바로 실행 (동적 라이브러리 의존성 제로) |
-| **Python 3.9+ (`pyrupdf`)** | OS에 맞는 `pyrupdf-0.1.0b4-cp39-abi3-*.whl` | 해당 폴더에서 `pip install --find-links . pyrupdf --pre` (`rupdf` 설치 **금지**) |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.4.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.4.jar` | 클래스패스에 추가 (번들 JNI 자동 추출 및 캐시) |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.4-android.aar` | `app/libs/`에 배치 (4개 ABI 전체 포함) |
-| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.4-apple-xcframework.zip` | 압축 해제 후 로컬 Swift Package 의존성으로 추가 |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.4.tar.gz` | 압축 해제 후 포함된 tarball에 `npm install` 실행 |
+| **Windows 데스크톱 뷰어** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | 설치 프로그램 실행 (`x86`, `arm64`도 제공) |
+| **Windows 명령줄** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | 설치 후 터미널에서 `rupdf --version` 실행 |
+| **macOS 데스크톱 뷰어** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | `.dmg`를 열고 `RuPDF Viewer`를 Applications로 드래그 |
+| **macOS 명령줄** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | 압축 해제 후 `rupdf`를 `PATH`에 추가 |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.5_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb` 실행 (`arm64`도 제공) |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm` 실행 (`aarch64`도 제공) |
+| **구형 Linux / Alpine / 컨테이너** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | 압축 해제 후 바로 실행 (동적 라이브러리 의존성 제로) |
+| **Python 3.9+ (`pyrupdf`)** | OS에 맞는 `pyrupdf-0.1.0b5-cp39-abi3-*.whl` | 해당 폴더에서 `pip install --find-links . pyrupdf --pre` (`rupdf` 설치 **금지**) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | 클래스패스에 추가 (번들 JNI 자동 추출 및 캐시) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | `app/libs/`에 배치 (4개 ABI 전체 포함) |
+| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | 압축 해제 후 로컬 Swift Package 의존성으로 추가 |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | 압축 해제 후 포함된 tarball에 `npm install` 실행 |
 
-`v0.1.0-beta.2` Debian `.deb`에서 업그레이드할 때는 한 번 `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.4_amd64.deb`를 실행하세요. 패키지 메타데이터는 정식 `0.1.0` 업그레이드를 위해 `0.1.0~beta.4`를 사용합니다. C/C++ SDK, Cargo 피처, 패키지 매니저 템플릿은 [설치 가이드](../getting-started/installation.md)를 참고하세요.
+`v0.1.0-beta.2` Debian `.deb`에서 업그레이드할 때는 한 번 `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb`를 실행하세요. 패키지 메타데이터는 정식 `0.1.0` 업그레이드를 위해 `0.1.0~beta.5`를 사용합니다. C/C++ SDK, Cargo 피처, 패키지 매니저 템플릿은 [설치 가이드](../getting-started/installation.md)를 참고하세요.
 
 <a id="quickstart"></a>
 
@@ -64,7 +69,7 @@
 # 페이지를 150 DPI PNG로 렌더링
 rupdf draw -r 150 -o page-%d.png report.pdf
 
-# 읽기 순서 평문 또는 Markdown 추출
+# 읽기 순서 평문 추출 (줄 끝 하이픈을 유지하려면 --keep-hyphens 추가)
 rupdf draw -F txt -o report.txt report.pdf
 
 # PII 및 모든 내장 첨부 파일 영구 마스킹 (종료 코드 0 전에 저장 결과 재검증)
@@ -77,16 +82,12 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ## ✨ RuPDF에 포함된 기능
 
-<p align="center">
-  <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="벡터 산점도가 포함된 학술 PDF를 표시하는 RuPDF GPU 데스크톱 뷰어 미리보기" width="880"></a>
-</p>
-
 | 영역 | 주요 내용 |
 |---|---|
 | 🖼️ **렌더링 및 뷰어** | 순수 Rust 소프트웨어 래스터라이저, ICC v2/v4 색상 관리, CMYK 오버프린트, 600+ DPI 밴드 스트리밍(`rupdf raster`), 네이티브 GPU 데스크톱 뷰어(`rupdf-viewer`), 무-프레임워크 WebViewer(`apps/webviewer/`). |
-| 🔄 **29+ 입력을 35+ 출력으로** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, 레거시 DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu, OFD, 만화, 15+ 이미지 코덱 지원. `--preset <archive\|print\|web\|rag\|editable>`로 PDF, EPS, SVG, 이미지, 인쇄 스트림, Markdown, Office, EPUB 내보내기. |
-| ✍️ **편집, 폼 및 서명** | 불변 스냅샷 편집, AcroForm, CSV/JSON `multifill`, XFDF/FDF, 제거 가능한 스탬프 및 Bates 번호, PDF/A(`1b`–`4f`), PDF/UA, PDF/X, Factur-X/ZUGFeRD 송장, SHA-256 PAdES / Ed25519 서명. |
-| 🔍 **텍스트, 표, OCR 및 RAG** | 페이지별 읽기 순서 추출(`--order <auto\|stream\|layout\|visual\|tags>`), 5전략 표 탐지, 제목 계층 RAG 청킹(`rupdf chunks`), 트라이그램 및 퍼지 검색, 오프라인 순수 Rust OCR(`ocrs`/`rten`), 21종 바코드. |
+| 🔄 **29+ 입력을 35+ 출력으로** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, 레거시 DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu(`IW44`/`TXTz`/`DIRM`, `JB2` 미지원), OFD, 만화, 15+ 이미지 코덱 지원. `--preset <archive\|print\|web\|rag\|editable>`로 PDF, EPS, SVG, 이미지, 인쇄 스트림, Markdown, Office, EPUB 내보내기. |
+| ✍️ **편집, 폼 및 서명** | 불변 스냅샷 편집, AcroForm, CSV/JSON `multifill`, XFDF/FDF, 제거 가능한 스탬프 및 Bates 번호, PDF/A(`1b`–`4f`) 및 PDF/UA(`1`/`2`) 검증과 베타 쓰기, PDF/X, Factur-X/ZUGFeRD 송장, SHA-256 PAdES / Ed25519 서명. |
+| 🔍 **텍스트, 표, OCR 및 RAG** | 페이지별 읽기 순서 추출(`--order <auto\|stream\|layout\|visual\|tags>`, `--keep-hyphens`), 5전략 표 탐지, 제목 계층 RAG 청킹(`rupdf chunks`), 트라이그램 및 퍼지 검색, 오프라인 순수 Rust OCR(`ocrs`/`rten`), 21종 바코드. |
 | 🔐 **진짜 마스킹 및 보안 강화** | 콘텐츠 스트림, 픽셀, 링크 대상, 스트림 폼, OCG, 페이지 레이블, JPEG 메타데이터 및 모든 첨부 파일을 제거하고 문자열, 비표준 PDF 이름, 스트림을 저장 후 필수 검증합니다. 워크스페이스 전역 `#![forbid(unsafe_code)]`, `--timeout`, `--strict-warnings`. |
 | 🧩 **모듈형 크레이트, MCP 및 SDK** | 통합 `rupdf` 크레이트(7개 가산 Cargo 피처), 경량 `ruoffice` 크레이트, 43개 하위 명령 CLI, 11개 도구 샌드박스 MCP(`rupdf-mcp`), C11, C++20, .NET 8, Python(`pyrupdf`), Java/Android, iOS/Swift, `@rupdf/wasm`. |
 
@@ -94,22 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 독립 벤치마크 (`v0.1.0-beta.3`, 2026년 12월 30일)
+## 📊 독립 벤치마크 (`v0.1.0-beta.4`, 2026년 12월 31일)
 
-독립 감사는 2026년 12월 30일 배포된 **`v0.1.0-beta.3`** 바이너리를 측정했습니다(AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI 비압축, 별도 표기 없으면 단일 스레드). 신뢰 구간, 전체 표 및 `v0.1.0-beta.4` 성능 개선은 [벤치마크 및 검증](../benchmarks/index.md)을, 상세 한계는 [알려진 제한 사항](../reference/known-limits.md)을 참조하세요.
+독립 감사는 2026년 12월 31일 배포된 **`v0.1.0-beta.4`** 바이너리를 측정했습니다(AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, 렌더링은 단일 스레드). 전체 표, 변환 및 `v0.1.0-beta.5` 수정은 [벤치마크 및 검증](../benchmarks/index.md)을, 상세 한계는 [알려진 제한 사항](../reference/known-limits.md)을 참조하세요.
 
-| 벤치마크 | RuPDF `beta.3` | MuPDF `1.28.7` | PDFium `162.0` | 비고 및 `v0.1.0-beta.4` 개선 |
+| 벤치마크 | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | 비고 및 `v0.1.0-beta.5` 개선 |
 |---|---|---|---|---|
-| **시각 정확도** (1,509파일, 2,252회 점검) | **`0 / 2,252` (`0.00%`)** | `24 / 2,303` | `3 / 2,294` | 미공개 GovDocs1 226파일 `0 / 355` (Xpdf와 공동 1위, `beta.2` 대비 회귀 0건) |
-| **장편 서적** (기존 12권 / 신규 10권, 파일당 시작) | **`19.1 s`** / **`14.5 s`** | `21.8 s` / `22.4 s` | `22.8 s` / `19.6 s` | 총 시간 최저 (hayro `32.8 s` / `26.1 s`). 상주 순수 작업 `18.9 s` / `14.2 s` |
-| **혼합 파일** (기존 40 / 신규 40, 파일당 시작) | **`9.8 s`** / **`9.4 s`** | `10.1 s` / `10.2 s` | `11.4 s` / `10.2 s` | 순수 작업 PDFium `8.9 s` / `7.7 s`, RuPDF `9.3 s` / `8.5 s`, MuPDF `9.9 s` / `10.0 s`. `beta.4`는 1비트 패킹 스캔(`U-08`)과 1:1 이미지/벡터 고속 경로 연결 |
-| **멀티스레드** (300페이지, 8스레드, CLI) | **`2.63 s`** | `8.89 s` | 단일 스레드 | 1스레드 `7.15 s` vs MuPDF `10.2 s`. `beta.4`는 동적 작업 훔치기와 단일 페이지 밴드 병렬화 추가 |
-| **텍스트 속도** (기존 40 / 신규 40파일) | `2.39 s` / `2.86 s` | `2.19 s` / **`1.80 s`** | `4.06 s` / `3.73 s` | `beta.3`는 텍스트 명령에서도 OS 폰트를 조회함 (`U-07`). `beta.4`는 `skip_system_fonts`, `skip_images_and_clips` 및 Base 35 별칭 적용 |
-| **웹 텍스트 재현율** (254파일, 단어 / 순서) | **`97.98%`** / `93.58%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | `--order stream`은 `95.86%` (`beta.4`에서 다단/줄 순서와 하이픈 결합 개선, `U-10`) |
-| **손상된 PDF** (신규 무작위 손상 4,400개) | **`0` 크래시 / `0` 멈춤** (`3,835` 열림) | `0` 크래시 (`1`개 &gt;15 s) | `0` 크래시 (`2`개 &gt;15 s) | hayro `805` 크래시, Poppler `10`개 &gt;15 s. RuPDF만 연 파일 중 `39%`는 경고와 함께 빈 페이지 |
-| **인쇄 색상** (CMYK 500패치, CIE76) | 평균 `2.8` | 평균 **`0.2`** | 평균 `0.7` | `beta.2`의 `5.8`에서 개선 (Poppler `5.0`). `beta.4`는 4D 코팅지 CMYK LUT로 업그레이드하여 `< 1.0` 목표 |
-| **PDF/A & PDF/UA** (전체 `veraPDF` 코퍼스) | `1,026/1,333` PDF/A (`77%`), `119/240` PDF/UA | — | — | PDF/A 오탐 `6%`, 변환+시각 서명 **`10/10`** `veraPDF` 통과. `beta.4`에서 7종 변환 검증과 주요 규칙 추가 (`U-03`, `U-09`) |
-| **서명, 마스킹 및 플롯** | **`18/18`** 서명, 기존 `35/39` 제거 | — | — | `beta.4`는 `--scrub-attachments`로 모든 첨부 제거 (`U-04`), 비표준 PDF 이름 전수 검사 (`U-06`), 논문 내 중첩 플롯 해결 (`U-01`) |
+| **혼합 파일** (신규 40 / 기존 40, 파일당 시작) | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | 8개 속도 열 전체 총 시간 1위. 상주 순수 작업 `8.4 s` / `10.5 s` (hayro `13.3 s` / `13.8 s`) |
+| **장편 문서** (신규 10 / 기존 12, 파일당 시작) | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | 상주 순수 작업 `21.9 s` / `24.9 s` (hayro `33.1 s` / `40.4 s`). 스캔은 `beta.3` 대비 약 2배 빠름 |
+| **멀티스레드** (300페이지, 8스레드, CLI) | **`2.7 s`** | `12.8 s` | 단일 스레드 | 1스레드 `8.3 s` vs MuPDF `13.5 s`. 신규 40파일 최대 RAM `156 MB`에서 **`92 MB`**로 감소 (평균 `28 MB`) |
+| **텍스트 속도** (신규 40 / 기존 40파일) | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | 기본 멀티스레드. 단일 스레드 `-T 1` `1.50 s` vs MuPDF `1.51 s` (`beta.3`은 `2.16 s`) |
+| **시각 정확도** (미공개 233 / 기존 1,283파일) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 미공개 GovDocs1 이상치 0건. 기존 집합 1건은 `Arial Black`을 정확히 굵게 그림 |
+| **텍스트 정확도** (웹 254 / 논문 15, 단어 및 순서) | `97.67%` / `93.57%` 및 `95.47%` / `96.51%` | `97.11%` / `97.93%` 및 `94.13%` / `98.17%` | `97.85%` / **`98.22%`** 및 `94.28%` / `98.06%` | 논문 순서 `93.75%`에서 `96.51%`로 상승. `beta.5`에서 `--keep-hyphens`(`V-19`) 및 태그 우선 정렬(`U-10`) 추가 |
+| **손상된 PDF** (신규 무작위 손상 3,800개) | **`0` 크래시 / `0` 멈춤** (`3,339` 열림) | `0` 크래시 (`2`개 &gt;15 s) | `0` 크래시 (`1`개 &gt;15 s) | `88%` 열림 (hayro `708` 크래시, Poppler `1` 크래시). RuPDF만 연 파일 중 `42%`는 경고와 함께 빈 페이지 |
+| **마스킹 및 서명** (63곳 / 18서명) | **`0` 유출** (`54` 제거, `9` 거부), **`18/18`** 서명 | — | — | 기존 45 + 신규 18곳 유출 제로. `beta.5`에서 `clean -S` CFF 서브셋 수정 (`V-17`) |
+| **인쇄 색상** (CMYK 500패치, CIE76) | 평균 `4.0` (`beta.3` `2.8`) | 평균 **`0.2`** | 평균 `0.7` | 0% 블랙 개선 (`1.7`→`1.5`), 진한 블랙 후퇴 (`V-18`). `beta.5`에서 흑점 보정과 500패치 외부 CI 검증 추가 |
+| **PDF/A & PDF/UA** (전체 `veraPDF` 코퍼스) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5`에서 약 200배 빠른 PDF 쓰기(`V-03`), 굵게/기울임(`V-02`), ODS(`V-07`), 넓은 표(`V-08`), DjVu(`V-01`), PDF/UA 쓰기·태그 보존 수정(`V-04`–`V-06`, `V-11`) |
 
 ---
 
@@ -123,11 +124,11 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 # 최소 PDF 전용 빌드:
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
 # 경량 Office 전용 크레이트 (JS, OCR, 바코드 의존성 없음):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
 ```
 
 ```rust
@@ -173,7 +174,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS & WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM & TS 레퍼런스](../reference/wasm-typescript.md) |
 | **C11 & C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C, C++ & C# 레퍼런스](../reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C, C++ & C# 레퍼런스](../reference/c-cpp-csharp.md) |
-| **Java, Android & iOS** | `rupdf-java-0.1.0-beta.4.jar`, `rupdf-v0.1.0-beta.4-android.aar`, `RuPDF.xcframework` | [Java, Android & iOS](../reference/java-android.md) |
+| **Java, Android & iOS** | `rupdf-java-0.1.0-beta.5.jar`, `rupdf-v0.1.0-beta.5-android.aar`, `RuPDF.xcframework` | [Java, Android & iOS](../reference/java-android.md) |
 | **타 도구에서 마이그레이션** | 나란히 비교하는 CLI 및 API 표 | [MuPDF에서 전환](../migration/from-mupdf.md) · [PDFium / Poppler / qpdf에서 전환](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---

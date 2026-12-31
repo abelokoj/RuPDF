@@ -1,6 +1,6 @@
 {
   "name": "@rupdf/wasm",
-  "version": "0.1.0-beta.4",
+  "version": "0.1.0-beta.5",
   "description": "Pure-Rust WebAssembly PDF & multi-format document engine with TypeScript wrappers and Web Worker parallel render pool",
   "type": "module",
   "license": "AGPL-3.0-or-later",

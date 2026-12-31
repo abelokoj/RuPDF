@@ -1,12 +1,13 @@
 //! Turns what the device collected into a finished page.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rupdf_core::{CancelToken, Cancelled, Rect};
 use rupdf_display::StructureRole;
 use rupdf_font::WritingMode;
 
-use crate::letters::is_broken_word;
+use crate::letters::{collect_inline_compounds, should_join_hyphenated_line};
 use crate::lines::{self, LineRules};
 use crate::model::{StencilColor, has_same_look, matrix_bits};
 use crate::order::{self, Part, Region};
@@ -66,7 +67,7 @@ pub(crate) fn build(
     let use_stream = match options.reading_order {
         ReadingOrder::Stream => true,
         ReadingOrder::Automatic if !tags_decide && is_plain_text(options) => {
-            order::prefer_stream_order(&lines, page.bounds)
+            order::prefer_stream_order(&lines, page.bounds, &shapes.rules)
         }
         ReadingOrder::Automatic | ReadingOrder::Layout | ReadingOrder::Tags => false,
     };
@@ -93,7 +94,15 @@ pub(crate) fn build(
         use_stream,
     };
     let regions = order::arrange(blocks, &facts, cancel)?;
-    let mut builder = Builder { page, options };
+    let mut compounds = HashSet::new();
+    if options.dehyphenate {
+        collect_region_compounds(&regions, &mut compounds);
+    }
+    let mut builder = Builder {
+        page,
+        options,
+        compounds,
+    };
     builder.page.blocks = if options.structured {
         let items: Vec<(u32, Block)> = regions
             .into_iter()
@@ -126,9 +135,35 @@ const fn is_plain_text(options: &StextOptions) -> bool {
         && !options.collect_styles
 }
 
-/// Returns `true` when most of the text that is not decoration has tags.
+/// Collects mid-line hyphenated compounds from all text lines (including table cells) on a page.
+fn collect_region_compounds(regions: &[Region], compounds: &mut HashSet<String>) {
+    for region in regions {
+        for block in &region.blocks {
+            match &block.content {
+                RawContent::Text(text) => {
+                    for line in &text.lines {
+                        collect_inline_compounds(line.letters(), compounds);
+                    }
+                }
+                RawContent::Table(table) => {
+                    for cell in &table.cells {
+                        for line in &cell.lines {
+                            collect_inline_compounds(line.letters(), compounds);
+                        }
+                    }
+                }
+                RawContent::Image(_) | RawContent::Vector(_) => {}
+            }
+        }
+    }
+}
+
+/// Returns `true` when most non-artifact text has structure tags across at least two distinct
+/// block elements (ignoring trivial single-wrapper trees).
 fn is_tagged(chars: &[RawChar], tags: &Tags, tuning: &Tuning) -> bool {
     let (mut tagged, mut all) = (0_usize, 0_usize);
+    let mut first_block = 0_u32;
+    let mut has_multiple_blocks = false;
     for run in chars.chunk_by(|a, b| a.node == b.node) {
         let node = run.first().map_or(0, |raw| raw.node);
         if tags.is_artifact(node) {
@@ -137,15 +172,23 @@ fn is_tagged(chars: &[RawChar], tags: &Tags, tuning: &Tuning) -> bool {
         all += run.len();
         if node != 0 {
             tagged += run.len();
+            let block = tags.block_node(node);
+            let key = if block != 0 { block } else { node };
+            if first_block == 0 {
+                first_block = key;
+            } else if key != first_block {
+                has_multiple_blocks = true;
+            }
         }
     }
-    tagged > 0 && tagged as f32 >= tuning.tagged_share * all as f32
+    tagged > 0 && has_multiple_blocks && tagged as f32 >= tuning.tagged_share * all as f32
 }
 
 /// Moves blocks into the page's storage.
 struct Builder<'page> {
     page: TextPage,
     options: &'page StextOptions,
+    compounds: HashSet<String>,
 }
 
 impl Builder<'_> {
@@ -181,9 +224,10 @@ impl Builder<'_> {
         for (index, line) in lines.iter().enumerate() {
             self.line(line, index == 0);
             bbox = bbox.enclose(line.bbox);
-            let next = lines.get(index + 1).and_then(|next| next.letters().next());
             let is_broken = self.options.dehyphenate
-                && next.is_some_and(|next| is_broken_word(line.letters(), next));
+                && lines.get(index + 1).is_some_and(|next| {
+                    should_join_hyphenated_line(line.letters(), next.letters(), &self.compounds)
+                });
             if is_broken && let Some(hyphen) = self.page.chars.last_mut() {
                 hyphen.style |= Style::LINE_HYPHEN;
             }

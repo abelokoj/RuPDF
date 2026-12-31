@@ -36,6 +36,12 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
     open_with(data, options.text_line_mode, options)
 }
 
+/// Lines placed into one `<pre class="text-lines">` block in [`LineMode::PreserveLines`].
+///
+/// Chunking large plain-text files keeps paragraphs small so parallel shaping and line breaking
+/// stay linear without introducing visual gaps (`margin: 0`).
+const PRESERVE_CHUNK_LINES: usize = 64;
+
 /// Opens a plain text document with an explicit [`LineMode`].
 ///
 /// # Errors
@@ -52,11 +58,25 @@ pub fn open_with(
     }
     let encoding = detect_encoding(&data);
     let text = decode(&data, encoding);
-    let source = to_html(&text, mode);
-    let book = Book::builder(DocumentFormat::Text)
-        .chapter(Chapter::new(source))
-        .build(options);
-    Ok(Arc::new(book))
+    let normalized = normalize_newlines(&text);
+    let mut builder = Book::builder(DocumentFormat::Text);
+    for (page_index, page) in normalized.split('\x0C').enumerate() {
+        let mut body = String::with_capacity(page.len() + 64);
+        match mode {
+            LineMode::Paragraphs => write_paragraphs(page, &mut body),
+            LineMode::PreserveLines => write_preserved(page, &mut body),
+        }
+        if body.is_empty() {
+            body.push_str("<p></p>");
+        }
+        let mut source = HtmlSource::xhtml(
+            markup::document("", None, "", &body),
+            format!("text/{page_index}.xhtml"),
+        );
+        source.css.push(STYLE.to_owned());
+        builder = builder.chapter(Chapter::new(source));
+    }
+    Ok(Arc::new(builder.build(options)))
 }
 
 /// Turns decoded plain text into an [`HtmlSource`] chapter.
@@ -124,31 +144,33 @@ fn write_paragraphs(text: &str, out: &mut String) {
     flush(&mut paragraph, out);
 }
 
-/// Writes text verbatim inside a wrapping `<pre>` block, expanding tabs to 4-column stops.
+/// Writes text verbatim inside wrapping `<pre>` blocks, expanding tabs to 4-column stops and
+/// chunking long documents so each block stays fast to shape and break.
 fn write_preserved(text: &str, out: &mut String) {
-    out.push_str("<pre class=\"text-lines\">");
-    let mut column = 0_usize;
-    for c in text.chars() {
-        match c {
-            '\t' => {
-                let spaces = 4 - (column % 4);
-                for _ in 0..spaces {
-                    out.push(' ');
-                }
-                column += spaces;
-            }
-            '\n' => {
+    let lines: Vec<&str> = text.split('\n').collect();
+    for chunk in lines.chunks(PRESERVE_CHUNK_LINES) {
+        out.push_str("<pre class=\"text-lines\">");
+        for (idx, line) in chunk.iter().enumerate() {
+            if idx > 0 {
                 out.push('\n');
-                column = 0;
             }
-            c => {
-                let mut buf = [0_u8; 4];
-                push_text(out, c.encode_utf8(&mut buf));
-                column += 1;
+            let mut column = 0_usize;
+            for c in line.chars() {
+                if c == '\t' {
+                    let spaces = 4 - (column % 4);
+                    for _ in 0..spaces {
+                        out.push(' ');
+                    }
+                    column += spaces;
+                } else {
+                    let mut buf = [0_u8; 4];
+                    push_text(out, c.encode_utf8(&mut buf));
+                    column += 1;
+                }
             }
         }
+        out.push_str("</pre>");
     }
-    out.push_str("</pre>");
 }
 
 #[cfg(test)]
@@ -187,5 +209,20 @@ mod tests {
             open(b"abcdef".as_slice().into(), &limited),
             Err(ReflowError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn large_preserved_text_chunks_into_multiple_pre_blocks() {
+        let many_lines = (0..150)
+            .map(|i| format!("Line {i:03} of sample plain text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let html = to_html(&many_lines, LineMode::PreserveLines);
+        assert_eq!(
+            html.html.matches("<pre class=\"text-lines\">").count(),
+            3,
+            "150 lines should chunk cleanly into 3 <pre> blocks"
+        );
+        assert!(html.html.contains("Line 000") && html.html.contains("Line 149"));
     }
 }
