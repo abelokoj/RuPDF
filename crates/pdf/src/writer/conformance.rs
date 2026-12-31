@@ -5117,20 +5117,26 @@ fn check_font_dict(
         && matches!(subtype.as_bytes(), b"Type1" | b"MMType1")
         && let Some(fd) = descriptor.as_dict()
     {
-        if fd.contains_key("CharSet") {
-            let cs_clause = if part == 1 {
-                "ISO 19005-1, 6.3.5"
-            } else {
-                "ISO 19005-2, 6.2.11.4.2"
-            };
-            check_charset_completeness(file, id, fd, cs_clause, std_name, report);
-        } else if part == 1 && embedded {
-            let base_font = file
-                .get(dict, "BaseFont")
-                .as_name()
-                .map(|n| n.to_text().into_owned())
-                .unwrap_or_default();
-            if is_subset_font_name(&base_font) {
+        let base_font = file
+            .get(dict, "BaseFont")
+            .as_name()
+            .map(|n| n.to_text().into_owned())
+            .unwrap_or_default();
+        let fd_font_name = file
+            .get(fd, "FontName")
+            .as_name()
+            .map(|n| n.to_text().into_owned())
+            .unwrap_or_default();
+        let is_subset = is_subset_font_name(&base_font) || is_subset_font_name(&fd_font_name);
+        if is_subset {
+            if fd.contains_key("CharSet") {
+                let cs_clause = if part == 1 {
+                    "ISO 19005-1, 6.3.5"
+                } else {
+                    "ISO 19005-2, 6.2.11.4.2"
+                };
+                check_charset_completeness(file, id, fd, cs_clause, std_name, report);
+            } else if part == 1 && embedded {
                 report.push(
                     std_name,
                     "ISO 19005-1, 6.3.5",
@@ -5869,12 +5875,17 @@ fn check_pdf_ua_file(
         }
     }
 
-    // Resolve deferred Figure / Formula description checks using marked-content `/Alt`/`/ActualText`.
+    // Resolve deferred Figure / Formula description checks using marked-content `/Alt`/`/ActualText`
+    // (or `/AF` on drawn XObjects in PDF/UA-2).
     for pending in &struct_info.pending_alt_checks {
         let covered_by_mc = !pending.mcids.is_empty()
             && pending.mcids.iter().all(|&(pg, mcid)| {
                 page_scan.mcids_with_alt.contains(&(pg, mcid))
                     || page_scan.mcids_with_alt.contains(&(None, mcid))
+                    || (pending.is_formula
+                        && pdf_ua == PdfUaLevel::Ua2
+                        && (page_scan.mcids_with_af.contains(&(pg, mcid))
+                            || page_scan.mcids_with_af.contains(&(None, mcid))))
             });
         if covered_by_mc {
             continue;
@@ -6662,6 +6673,7 @@ struct StructTreeFindings {
 #[derive(Default)]
 struct UaPageScanState {
     mcids_with_alt: HashSet<(Option<u32>, i64)>,
+    mcids_with_af: HashSet<(Option<u32>, i64)>,
     form_invocations: HashMap<u32, usize>,
     tagged_forms: HashSet<u32>,
 }
@@ -6795,7 +6807,7 @@ fn resolve_role_ua2(
                     };
                 }
             }
-            Some(NS_MATHML) => {
+            Some(uri) if uri.trim_end_matches('/') == NS_MATHML => {
                 return Ua2RoleResolution::Standard {
                     role: cur_name,
                     ns: NS_MATHML.to_owned(),
@@ -7083,11 +7095,20 @@ fn validate_table_element(
     }
 
     // 2D occupancy grid per row group + consistent column count across the entire table.
+    struct ThCellInfo {
+        cell_ref: Option<ObjRef>,
+        cell_dict: Dict,
+        global_row: usize,
+        col: usize,
+        row_span: usize,
+        col_span: usize,
+        has_headers_attr: bool,
+    }
     let mut expected_cols: Option<usize> = None;
     let mut irregular = false;
-    let mut th_cells: Vec<(Option<ObjRef>, Dict)> = Vec::new();
-    let mut th_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut th_cells: Vec<ThCellInfo> = Vec::new();
     let mut referenced_header_ids: HashSet<Vec<u8>> = HashSet::new();
+    let mut global_row_offset = 0usize;
 
     for group in &row_groups {
         let mut occupied: HashSet<(usize, usize)> = HashSet::new();
@@ -7110,6 +7131,7 @@ fn validate_table_element(
                 while occupied.contains(&(row_idx, col)) {
                     col += 1;
                 }
+                let cell_col = col;
                 let col_span = find_struct_attribute(
                     ctx.file,
                     ctx.struct_root,
@@ -7148,6 +7170,7 @@ fn validate_table_element(
                 }
                 col += col_span;
 
+                let mut cell_has_headers = false;
                 if let Some(Object::Array(headers)) =
                     find_struct_attribute(ctx.file, ctx.struct_root, &cell_dict, "Table", "Headers")
                 {
@@ -7156,16 +7179,20 @@ fn validate_table_element(
                             && !s.as_bytes().is_empty()
                         {
                             referenced_header_ids.insert(s.as_bytes().to_vec());
+                            cell_has_headers = true;
                         }
                     }
                 }
                 if cell_role == "TH" {
-                    if let Some(id_str) = ctx.file.get(&cell_dict, "ID").as_string()
-                        && !id_str.as_bytes().is_empty()
-                    {
-                        th_ids.insert(id_str.as_bytes().to_vec());
-                    }
-                    th_cells.push((cell_ref, cell_dict));
+                    th_cells.push(ThCellInfo {
+                        cell_ref,
+                        cell_dict,
+                        global_row: global_row_offset + row_idx,
+                        col: cell_col,
+                        row_span,
+                        col_span,
+                        has_headers_attr: cell_has_headers,
+                    });
                 }
             }
             while occupied.contains(&(row_idx, col)) {
@@ -7177,6 +7204,7 @@ fn validate_table_element(
                 Some(_) => {}
             }
         }
+        global_row_offset += num_rows;
     }
 
     if irregular {
@@ -7188,21 +7216,24 @@ fn validate_table_element(
         );
     }
 
-    let invalid_header_ref = referenced_header_ids
-        .iter()
-        .any(|hdr_id| !th_ids.contains(hdr_id));
-    if invalid_header_ref {
-        report.push(
-            ctx.std_name,
-            clause_headers,
-            "Table cell /Headers attribute references an /ID that does not match any TH cell in the table",
-            table_id,
-        );
-    }
+    // In a regular table where every TH lies unambiguously in the first row alone or in the first
+    // column alone, explicit /Scope is unnecessary (ISO 14289-1 7.5 / ISO 14289-2 8.2.5.26).
+    let single_first_row_headers = !irregular
+        && !th_cells.is_empty()
+        && th_cells
+            .iter()
+            .all(|th| th.global_row == 0 && th.row_span == 1);
+    let single_first_col_headers = !irregular
+        && !th_cells.is_empty()
+        && th_cells.iter().all(|th| th.col == 0 && th.col_span == 1);
+    let unambiguous_single_axis = single_first_row_headers || single_first_col_headers;
+    let table_uses_headers = !referenced_header_ids.is_empty();
 
-    // Every TH cell must specify /Scope (Row, Column, or Both) or be referenced via /ID in /Headers.
-    for (th_ref, th_dict) in &th_cells {
-        let scope_obj = find_struct_attribute(ctx.file, ctx.struct_root, th_dict, "Table", "Scope");
+    // Every TH cell must have a valid /Scope (/Row, /Column, /Both) when specified, and ambiguous
+    // TH cells must specify /Scope or associate via /ID + /Headers.
+    for th in &th_cells {
+        let scope_obj =
+            find_struct_attribute(ctx.file, ctx.struct_root, &th.cell_dict, "Table", "Scope");
         let valid_scope = matches!(
             &scope_obj,
             Some(Object::Name(n)) if matches!(n.as_bytes(), b"Row" | b"Column" | b"Both")
@@ -7215,19 +7246,32 @@ fn validate_table_element(
                 ctx.std_name,
                 clause_headers,
                 "TH cell /Scope attribute must be /Row, /Column, or /Both",
-                *th_ref,
+                th.cell_ref,
             );
             break;
         }
-        let linked_by_headers = ctx.file.get(th_dict, "ID").as_string().is_some_and(|s| {
-            !s.as_bytes().is_empty() && referenced_header_ids.contains(s.as_bytes())
-        });
+        if unambiguous_single_axis || th.has_headers_attr {
+            continue;
+        }
+        let has_id = ctx
+            .file
+            .get(&th.cell_dict, "ID")
+            .as_string()
+            .is_some_and(|s| !s.as_bytes().is_empty());
+        let linked_by_headers = ctx
+            .file
+            .get(&th.cell_dict, "ID")
+            .as_string()
+            .is_some_and(|s| {
+                !s.as_bytes().is_empty() && referenced_header_ids.contains(s.as_bytes())
+            })
+            || (table_uses_headers && has_id);
         if !linked_by_headers {
             report.push(
                 ctx.std_name,
                 clause_headers,
                 "TH table header cell must specify a /Scope attribute (/Row, /Column, or /Both) or be referenced via /Headers",
-                *th_ref,
+                th.cell_ref,
             );
             break;
         }
@@ -7389,7 +7433,7 @@ fn collect_subtree_alt_and_mcids(
         file.get(d, "NS").as_dict().is_some_and(|ns| {
             file.get(ns, "NS")
                 .as_string()
-                .is_some_and(|s| s.to_text() == NS_MATHML)
+                .is_some_and(|s| s.to_text().trim_end_matches('/') == NS_MATHML)
         })
     };
     let mut info = SubtreeAltInfo {
@@ -8191,6 +8235,7 @@ struct UaMarkFrame {
     is_artifact: bool,
     mcid: Option<i64>,
     has_lang: bool,
+    has_alt: bool,
 }
 
 /// Scans a page's content streams (and Form `XObject`s invoked outside an active tag/artifact) for
@@ -8252,6 +8297,7 @@ fn inspect_page_ua_content(
         0,
         0,
         0,
+        0,
         None,
         &mut stream_has_mcid,
         &mut issues,
@@ -8278,6 +8324,7 @@ fn inspect_stream_ua_content(
     init_artifact_depth: usize,
     init_mcid_depth: usize,
     init_lang_depth: usize,
+    init_alt_depth: usize,
     init_active_mcid: Option<i64>,
     stream_has_mcid: &mut bool,
     issues: &mut PageUaIssues,
@@ -8295,6 +8342,7 @@ fn inspect_stream_ua_content(
     let mut artifact_depth = init_artifact_depth;
     let mut mcid_depth = init_mcid_depth;
     let mut lang_depth = init_lang_depth;
+    let mut alt_depth = init_alt_depth;
     let mut active_mcid = init_active_mcid;
     let page_num = page_id.map(|r| r.number);
     let can_check_orphan = has_struct_tree
@@ -8359,8 +8407,11 @@ fn inspect_stream_ua_content(
                             .as_string()
                             .is_some_and(|s| !s.to_text().is_empty())
                 });
-                if has_mc_alt && let Some(m) = mcid.or(active_mcid) {
+                if (has_mc_alt || alt_depth > 0)
+                    && let Some(m) = mcid.or(active_mcid)
+                {
                     page_scan.mcids_with_alt.insert((page_num, m));
+                    page_scan.mcids_with_alt.insert((None, m));
                 }
                 let mut has_lang = false;
                 if let Some(d) = resolved_prop.as_ref()
@@ -8393,6 +8444,7 @@ fn inspect_stream_ua_content(
                     is_artifact,
                     mcid,
                     has_lang,
+                    has_alt: has_mc_alt,
                 });
                 if is_artifact {
                     artifact_depth += 1;
@@ -8403,6 +8455,9 @@ fn inspect_stream_ua_content(
                 }
                 if has_lang {
                     lang_depth += 1;
+                }
+                if has_mc_alt {
+                    alt_depth += 1;
                 }
             }
             Operation::EndMarked => {
@@ -8420,6 +8475,9 @@ fn inspect_stream_ua_content(
                     }
                     if frame.has_lang {
                         lang_depth = lang_depth.saturating_sub(1);
+                    }
+                    if frame.has_alt {
+                        alt_depth = alt_depth.saturating_sub(1);
                     }
                 }
             }
@@ -8479,6 +8537,12 @@ fn inspect_stream_ua_content(
                 {
                     match file.get(&stream.dict, "Subtype").as_name() {
                         Some(sub) if *sub == "Image" => {
+                            if let Some(m) = active_mcid
+                                && !file.get(&stream.dict, "AF").is_null()
+                            {
+                                page_scan.mcids_with_af.insert((page_num, m));
+                                page_scan.mcids_with_af.insert((None, m));
+                            }
                             note_paint(
                                 issues,
                                 artifact_depth,
@@ -8489,6 +8553,12 @@ fn inspect_stream_ua_content(
                             );
                         }
                         Some(sub) if *sub == "Form" => {
+                            if let Some(m) = active_mcid
+                                && !file.get(&stream.dict, "AF").is_null()
+                            {
+                                page_scan.mcids_with_af.insert((page_num, m));
+                                page_scan.mcids_with_af.insert((None, m));
+                            }
                             if let Some(fid) = xval.as_reference() {
                                 *page_scan.form_invocations.entry(fid.number).or_insert(0) += 1;
                                 if stream.dict.contains_key("StructParents") {
@@ -8518,6 +8588,7 @@ fn inspect_stream_ua_content(
                                     artifact_depth,
                                     mcid_depth,
                                     lang_depth,
+                                    alt_depth,
                                     active_mcid,
                                     &mut child_has_mcid,
                                     issues,
@@ -8729,7 +8800,19 @@ fn check_font_dict_pdfua(
             && let Some(fd_dict) = fd
             && fd_dict.contains_key("CharSet")
         {
-            check_charset_completeness(file, id, fd_dict, subset_clause, std_name, report);
+            let base_font = file
+                .get(dict, "BaseFont")
+                .as_name()
+                .map(|n| n.to_text().into_owned())
+                .unwrap_or_default();
+            let fd_font_name = file
+                .get(fd_dict, "FontName")
+                .as_name()
+                .map(|n| n.to_text().into_owned())
+                .unwrap_or_default();
+            if is_subset_font_name(&base_font) || is_subset_font_name(&fd_font_name) {
+                check_charset_completeness(file, id, fd_dict, subset_clause, std_name, report);
+            }
         }
         if *subtype == "CIDFontType2" {
             let cid_map = file.get(dict, "CIDToGIDMap");
@@ -13300,6 +13383,189 @@ mod tests {
                 .iter()
                 .any(|v| v.clause == "ISO 19005-1, 6.3.5" && v.message.contains("/CharSet")),
             "expected incomplete /CharSet to fail ISO 19005-1, 6.3.5: {pdfa1}"
+        );
+    }
+
+    #[test]
+    fn verapdf_fp_guards_cover_nonsubset_charset_single_axis_tables_and_outer_mc_alt() {
+        // 1. Non-subset Type 1 font with extra/missing /CharSet must NOT fail ISO 19005-1 6.3.5.
+        let mut edit = Edit::new(&File::empty());
+        let raw_t1 = b"%!PS-AdobeFont-1.0: FullT1 001.000\n\
+            /FontName /FullT1 def\n\
+            /FontType 1 def\n\
+            /FontMatrix [0.001 0 0 0.001 0 0] def\n\
+            /FontBBox [0 0 500 700] def\n\
+            /lenIV -1 def\n\
+            /CharStrings 3 dict dup begin\n\
+            /.notdef 1 RD \x0e ND\n\
+            /A 1 RD \x0e ND\n\
+            /x 1 RD \x0e ND\n\
+            end\n"
+            .to_vec();
+        let mut t1_sd = Dict::new();
+        t1_sd.set("Length1", raw_t1.len() as i64);
+        t1_sd.set("Length2", 0);
+        t1_sd.set("Length3", 0);
+        let t1_file_ref = edit.add(Stream::new(t1_sd, raw_t1));
+        let mut t1_fd = Dict::new();
+        t1_fd.set("Type", Object::name("FontDescriptor"));
+        t1_fd.set("FontName", Object::name("FullT1"));
+        t1_fd.set("Flags", 32);
+        t1_fd.set("FontFile", t1_file_ref);
+        t1_fd.set("CharSet", PdfString::from_text("/A/z"));
+        let t1_fd_ref = edit.add(t1_fd);
+        let mut t1_font = Dict::new();
+        t1_font.set("Type", Object::name("Font"));
+        t1_font.set("Subtype", Object::name("Type1"));
+        t1_font.set("BaseFont", Object::name("FullT1"));
+        t1_font.set("Encoding", Object::name("WinAnsiEncoding"));
+        t1_font.set("FontDescriptor", t1_fd_ref);
+        let t1_font_ref = edit.add(t1_font);
+        let mut fonts = Dict::new();
+        fonts.set("F1", t1_font_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"/Span << /ActualText (Diagram) >> BDC /Figure << /MCID 0 >> BDC BT /F1 12 Tf (A) Tj ET EMC EMC"
+                .to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+
+        // Regular first-row TH table without /Scope + Figure without /Pg covered by outer /Span /ActualText.
+        let make_cell = |e: &mut Edit, tag: &str| {
+            let mut d = Dict::new();
+            d.set("Type", Object::name("StructElem"));
+            d.set("S", Object::name(tag));
+            e.add(d)
+        };
+        let th1 = make_cell(&mut edit, "TH");
+        let th2 = make_cell(&mut edit, "TH");
+        let td1 = make_cell(&mut edit, "TD");
+        let td2 = make_cell(&mut edit, "TD");
+        let mut tr1 = Dict::new();
+        tr1.set("Type", Object::name("StructElem"));
+        tr1.set("S", Object::name("TR"));
+        tr1.set("K", vec![Object::Reference(th1), Object::Reference(th2)]);
+        let tr1_ref = edit.add(tr1);
+        let mut tr2 = Dict::new();
+        tr2.set("Type", Object::name("StructElem"));
+        tr2.set("S", Object::name("TR"));
+        tr2.set("K", vec![Object::Reference(td1), Object::Reference(td2)]);
+        let tr2_ref = edit.add(tr2);
+        let mut tbl = Dict::new();
+        tbl.set("Type", Object::name("StructElem"));
+        tbl.set("S", Object::name("Table"));
+        tbl.set(
+            "K",
+            vec![Object::Reference(tr1_ref), Object::Reference(tr2_ref)],
+        );
+        let tbl_ref = edit.add(tbl);
+
+        // Figure omitting /Pg, covered by outer /Span << /ActualText (Diagram) >> BDC on page 0.
+        let mut fig = Dict::new();
+        fig.set("Type", Object::name("StructElem"));
+        fig.set("S", Object::name("Figure"));
+        fig.set("K", Object::Int(0));
+        let fig_ref = edit.add(fig);
+
+        let mut doc_el = Dict::new();
+        doc_el.set("Type", Object::name("StructElem"));
+        doc_el.set("S", Object::name("Document"));
+        doc_el.set(
+            "K",
+            vec![Object::Reference(tbl_ref), Object::Reference(fig_ref)],
+        );
+        let doc_ref = edit.add(doc_el);
+        let mut sr = Dict::new();
+        sr.set("Type", Object::name("StructTreeRoot"));
+        sr.set("K", doc_ref);
+        let sr_ref = edit.add(sr);
+        edit.update_root(|r| r.set("StructTreeRoot", sr_ref));
+
+        let doc = edit.commit();
+        let pdfa1 = check_conformance(&doc, Conformance::pdf_a(PdfALevel::A1b));
+        assert!(
+            !pdfa1
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 19005-1, 6.3.5" && v.message.contains("/CharSet")),
+            "non-subset Type 1 font must not trigger 6.3.5 /CharSet FP: {pdfa1}"
+        );
+        let ua1 = check_conformance(&doc, Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            !ua1.violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-1, 7.5"),
+            "regular first-row TH table must not trigger 7.5 FP: {ua1}"
+        );
+        assert!(
+            !ua1.violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-1, 7.3"),
+            "Figure covered by outer /Span /ActualText must not trigger 7.3 FP: {ua1}"
+        );
+
+        // 2. Two-axis (row 0 + col 0) TH table without /Scope MUST still fail ISO 14289-1 7.5.
+        let mut edit2 = Edit::new(&doc);
+        let th_r0c0 = make_cell(&mut edit2, "TH");
+        let th_r0c1 = make_cell(&mut edit2, "TH");
+        let th_r1c0 = make_cell(&mut edit2, "TH");
+        let td_r1c1 = make_cell(&mut edit2, "TD");
+        let mut r0 = Dict::new();
+        r0.set("Type", Object::name("StructElem"));
+        r0.set("S", Object::name("TR"));
+        r0.set(
+            "K",
+            vec![Object::Reference(th_r0c0), Object::Reference(th_r0c1)],
+        );
+        let r0_ref = edit2.add(r0);
+        let mut r1 = Dict::new();
+        r1.set("Type", Object::name("StructElem"));
+        r1.set("S", Object::name("TR"));
+        r1.set(
+            "K",
+            vec![Object::Reference(th_r1c0), Object::Reference(td_r1c1)],
+        );
+        let r1_ref = edit2.add(r1);
+        let mut ambig_tbl = Dict::new();
+        ambig_tbl.set("Type", Object::name("StructElem"));
+        ambig_tbl.set("S", Object::name("Table"));
+        ambig_tbl.set(
+            "K",
+            vec![Object::Reference(r0_ref), Object::Reference(r1_ref)],
+        );
+        let ambig_ref = edit2.add(ambig_tbl);
+        let mut doc2_el = Dict::new();
+        doc2_el.set("Type", Object::name("StructElem"));
+        doc2_el.set("S", Object::name("Document"));
+        doc2_el.set("K", ambig_ref);
+        let doc2_ref = edit2.add(doc2_el);
+        let mut sr2 = Dict::new();
+        sr2.set("Type", Object::name("StructTreeRoot"));
+        sr2.set("K", doc2_ref);
+        let sr2_ref = edit2.add(sr2);
+        edit2.update_root(|r| r.set("StructTreeRoot", sr2_ref));
+
+        let ua1_ambig = check_conformance(&edit2.commit(), Conformance::pdf_ua(PdfUaLevel::Ua1));
+        assert!(
+            ua1_ambig
+                .violations
+                .iter()
+                .any(|v| v.clause == "ISO 14289-1, 7.5"),
+            "two-axis TH table without /Scope must still fail ISO 14289-1 7.5: {ua1_ambig}"
         );
     }
 }
