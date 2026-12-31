@@ -2450,7 +2450,7 @@ mod tests {
             panic!("expected 8-bit mask");
         };
         for (idx, &b) in unpacked.iter().enumerate() {
-            let want = if idx % 2 == 0 { 255 } else { 0 };
+            let want = if idx.is_multiple_of(2) { 255 } else { 0 };
             assert_eq!(b, want, "1:1 pixel {idx}");
         }
     }

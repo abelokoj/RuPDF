@@ -1060,7 +1060,11 @@ fn build_scan_1bit_benchmark_pdf(page_count: usize) -> Vec<u8> {
         for dy in 0..6 {
             let row = &mut raw[(y + dy) * row_bytes..(y + dy + 1) * row_bytes];
             for (i, byte) in row.iter_mut().enumerate().take(row_bytes - 20).skip(20) {
-                *byte = if (i + dy) % 7 == 0 { 0x00 } else { 0xAA };
+                *byte = if (i + dy).is_multiple_of(7) {
+                    0x00
+                } else {
+                    0xAA
+                };
             }
         }
     }
@@ -1197,7 +1201,11 @@ fn build_db_report_benchmark_pdf(page_count: usize) -> Vec<u8> {
         stream.push_str("0.5 w 0.2 0.2 0.2 RG\n");
         for row in 0..50_usize {
             let y = 740.0 - (row as f32) * 14.0;
-            let shade = if row % 2 == 0 { "0.95" } else { "1.00" };
+            let shade = if row.is_multiple_of(2) {
+                "0.95"
+            } else {
+                "1.00"
+            };
             for col in 0..10_usize {
                 let x = 36.0 + (col as f32) * 54.0;
                 let _ = writeln!(
@@ -1215,7 +1223,7 @@ fn build_db_report_benchmark_pdf(page_count: usize) -> Vec<u8> {
     assemble_pdf(&objects, 1)
 }
 
-/// Builds a 2-page nested scatter-plot PDF simulating LaTeX `\includegraphics` / Typst figures:
+/// Builds a 2-page nested scatter-plot PDF simulating `LaTeX` `\includegraphics` / Typst figures:
 /// - Page 1: 5,000-point scatter plot inside 1 outer Form `XObject`.
 /// - Page 2: 20,000-point scatter plot inside 2 outer Form `XObject`s (subfigure).
 fn build_nested_plot_benchmark_pdf() -> Vec<u8> {

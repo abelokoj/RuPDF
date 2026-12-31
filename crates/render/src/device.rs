@@ -2988,6 +2988,7 @@ mod tests {
             let mut path = Path::new();
             path.move_to(p0).line_to(p1);
             let path = Arc::new(path);
+            let style = Arc::new(style);
 
             let mut fast_pixmap =
                 Pixmap::new(area, PixelFormat::new(ColorSpace::device_rgb()), 1 << 16)
@@ -2998,7 +2999,7 @@ mod tests {
             fast_dev
                 .event(&Event::StrokePath {
                     path: Arc::clone(&path),
-                    style: style.clone(),
+                    style: Arc::clone(&style),
                     transform,
                     paint: paint.clone(),
                 })
@@ -3071,13 +3072,13 @@ mod tests {
         diag.move_to(Point::new(0.0, 0.0))
             .line_to(Point::new(64.0, 64.0));
         let diag = Arc::new(diag);
-        let style = StrokeStyle::default();
+        let style = Arc::new(StrokeStyle::default());
         let paint = Paint::rgb(0.0, 0.0, 0.0);
         for _ in 0..200_000 {
             device
                 .event(&Event::StrokePath {
                     path: Arc::clone(&diag),
-                    style: style.clone(),
+                    style: Arc::clone(&style),
                     transform: Matrix::IDENTITY,
                     paint: paint.clone(),
                 })
@@ -3105,7 +3106,7 @@ mod tests {
                 .line_to(Point::new(1024.0, 1024.0 - offset));
             match device.event(&Event::StrokePath {
                 path: Arc::new(path),
-                style: style.clone(),
+                style: Arc::clone(&style),
                 transform: Matrix::IDENTITY,
                 paint: paint.clone(),
             }) {

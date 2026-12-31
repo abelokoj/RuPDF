@@ -32,7 +32,7 @@ const MAX_EVENTS: usize = 20_000_000;
 /// Form on the call stack has already been entered two or more times on this page).
 ///
 /// Stops exponential (`F0 -> 2x F1 -> ...`) and multiplicative (`200x F1 -> 200x F2`) bombs in
-/// milliseconds without blocking 1M-point scatter plots wrapped inside LaTeX or Typst outer Form
+/// milliseconds without blocking 1M-point scatter plots wrapped inside `LaTeX` or Typst outer Form
 /// `XObject`s (whose outer wrappers execute once and invoke leaf markers).
 const DEFAULT_MAX_AMPLIFIED_FORM_EXPANSIONS: usize = 4_096;
 
@@ -112,7 +112,7 @@ struct FormMeta {
     /// the Form's `BBox` clip provably redundant.
     bbox_clip_redundant: bool,
     /// Pre-built single path when an `is_fast_leaf` Form has zero state changes and ends with one
-    /// `PaintPath` operator (the standard matplotlib/Typst/LaTeX scatter marker shape).
+    /// `PaintPath` operator (the standard matplotlib, Typst, and `LaTeX` scatter marker shape).
     single_shape: Option<(Arc<Path>, PathPainting)>,
     ops_len: usize,
 }

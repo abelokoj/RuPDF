@@ -1092,7 +1092,7 @@ fn check_pdf_a_file(
                             Some(id),
                         );
                     }
-                } else if !is_standard_pdf_filter(&filter.name) {
+                } else if !is_standard_pdf_filter(filter.name.as_bytes()) {
                     report.push(
                         std_name,
                         filter_clause,
@@ -1917,19 +1917,19 @@ const fn action_clause_pdfa(part: u8) -> &'static str {
     }
 }
 
-fn is_standard_pdf_filter(name: &str) -> bool {
+fn is_standard_pdf_filter(name: &[u8]) -> bool {
     matches!(
         name,
-        "ASCIIHexDecode"
-            | "ASCII85Decode"
-            | "FlateDecode"
-            | "RunLengthDecode"
-            | "CCITTFaxDecode"
-            | "JBIG2Decode"
-            | "DCTDecode"
-            | "JPXDecode"
-            | "LZWDecode"
-            | "Crypt"
+        b"ASCIIHexDecode"
+            | b"ASCII85Decode"
+            | b"FlateDecode"
+            | b"RunLengthDecode"
+            | b"CCITTFaxDecode"
+            | b"JBIG2Decode"
+            | b"DCTDecode"
+            | b"JPXDecode"
+            | b"LZWDecode"
+            | b"Crypt"
     )
 }
 
@@ -2013,7 +2013,6 @@ fn check_pdfa_xref_and_eof(
                             "cross-reference 'xref' keyword must be followed immediately by a single EOL marker",
                             None,
                         );
-                        reported_xref_fmt = true;
                     }
                     break;
                 }
@@ -2025,7 +2024,6 @@ fn check_pdfa_xref_and_eof(
                     "cross-reference 'xref' keyword and subsection header must be separated by a single EOL marker",
                     None,
                 );
-                reported_xref_fmt = true;
                 break;
             }
             let mut section_ok = true;

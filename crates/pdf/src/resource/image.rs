@@ -1764,7 +1764,7 @@ mod tests {
     #[test]
     fn decode_packed_1bit_matches_decode_across_real_pdf_scans_and_stencils() {
         use crate::PdfDocument;
-        use crate::syntax::Edit;
+        use crate::syntax::{Edit, Real};
         use rupdf_display::{Event, PageOptions, PagedDocument};
 
         // Build a real PDF containing 1-bit CCITT (normal & inverted), 1-bit Flate with
@@ -1846,7 +1846,10 @@ mod tests {
         let ckey_img = add_img(ckey_d, encode_flate(&flate_raw, 6));
 
         let mut frac_d = flate_norm_d;
-        frac_d.set("Decode", vec![Object::Real(0.2), Object::Real(0.8)]);
+        frac_d.set(
+            "Decode",
+            vec![Object::Real(Real::new(0.2)), Object::Real(Real::new(0.8))],
+        );
         let frac_img = add_img(frac_d, encode_flate(&flate_raw, 6));
 
         let mut xobjs = Dict::new();

@@ -559,14 +559,11 @@ fn bundled_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str
     let mut name_bold = implied_bold;
     let mut name_italic = false;
     while !rest.is_empty() {
-        let Some((next, bold, italic)) = MODIFIERS
+        let (next, bold, italic) = MODIFIERS
             .iter()
             .find_map(|&(token, bold, italic)| Some((rest.strip_prefix(token)?, bold, italic)))
             .or_else(|| rest.strip_prefix("it").map(|next| (next, false, true)))
-            .or_else(|| rest.strip_prefix("rg").map(|next| (next, false, false)))
-        else {
-            return None;
-        };
+            .or_else(|| rest.strip_prefix("rg").map(|next| (next, false, false)))?;
         rest = next;
         name_bold |= bold;
         name_italic |= italic;

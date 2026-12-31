@@ -1023,7 +1023,7 @@ mod tests {
     }
 
     /// Builds a scatter plot with `points` leaf markers wrapped inside `wrapper_depth` outer Form
-    /// `XObject`s (`0` = standalone, `1` = LaTeX `\includegraphics` / Typst figure, `2` = subfigure).
+    /// `XObject`s (`0` = standalone, `1` = `LaTeX` `\includegraphics` / Typst figure, `2` = subfigure).
     fn build_nested_scatter_plot_doc(points: usize, wrapper_depth: usize) -> PdfDocument {
         let mut edit = Edit::new(&File::empty());
         let mut marker_dict = Dict::new();

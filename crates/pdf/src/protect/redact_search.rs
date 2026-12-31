@@ -160,6 +160,9 @@ pub fn preview_redaction_matches(
         let mut seen_spans: HashSet<(usize, usize, String)> = HashSet::new();
         for query in &compiled {
             let mut orig_spans: Vec<(usize, usize)> = Vec::new();
+            if matches!(query.kind, CompiledQueryKind::Regex(_)) {
+                orig_spans.extend(query.find_spans(&extracted.text));
+            }
             let mut collect_from = |folded: &FoldedText| {
                 for (s, e) in query.find_spans(&folded.text) {
                     if let Some(mapped) = folded.map_span(s, e) {
@@ -168,21 +171,7 @@ pub fn preview_redaction_matches(
                 }
             };
             match &query.kind {
-                CompiledQueryKind::Literal(_) => {
-                    collect_from(&folded_space);
-                    collect_from(&folded_dehyphen);
-                    if let Some(f) = &folded_winansi_soft {
-                        collect_from(f);
-                    }
-                    if let Some(f) = &folded_spaced {
-                        collect_from(f);
-                    }
-                    if let Some(f) = &folded_synthetic_spaced {
-                        collect_from(f);
-                    }
-                }
-                CompiledQueryKind::Regex(_) => {
-                    orig_spans.extend(query.find_spans(&extracted.text));
+                CompiledQueryKind::Literal(_) | CompiledQueryKind::Regex(_) => {
                     collect_from(&folded_space);
                     collect_from(&folded_dehyphen);
                     if let Some(f) = &folded_winansi_soft {

@@ -182,6 +182,7 @@ impl StextOptions {
     ///
     /// Returns [`OptionError::InvalidValue`] for a value of the wrong kind.
     pub fn take(options: &mut Options) -> Result<Self, OptionError> {
+        let dehyphenate = options.take_bool("dehyphenate")?.unwrap_or(true);
         let mut flag = |name: &str| options.take_bool(name).map(Option::unwrap_or_default);
         // Known so that it gives no warning; see `parse`.
         flag("lazy-vectors")?;
@@ -192,7 +193,7 @@ impl StextOptions {
             preserve_whitespace: flag("preserve-whitespace")?,
             inhibit_spaces: flag("inhibit-spaces")?,
             paragraph_break: flag("paragraph-break")?,
-            dehyphenate: options.take_bool("dehyphenate")?.unwrap_or(true),
+            dehyphenate,
             ignore_actual_text: flag("ignore-actualtext")?,
             use_code_for_unknown: flag("use-cid-for-unknown-unicode")?,
             use_glyph_for_unknown: flag("use-gid-for-unknown-unicode")?,
