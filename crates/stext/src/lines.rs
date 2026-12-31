@@ -249,16 +249,16 @@ fn split_rows(mut runs: Vec<Run>, is_vertical: bool, tuning: &Tuning) -> Vec<Vec
             let larger = row.size.max(run.size);
             let row_chars: usize = row.runs.iter().map(|r| r.chars.len()).sum();
             let is_drop_cap = larger >= tuning.drop_cap_size * smaller && {
-                let (large_len, small_len, large_v, small_v) = if row.size >= run.size {
-                    (row_chars, run.chars.len(), row.v, run.v)
+                let (large_len, small_len) = if row.size >= run.size {
+                    (row_chars, run.chars.len())
                 } else {
-                    (run.chars.len(), row_chars, run.v, row.v)
+                    (run.chars.len(), row_chars)
                 };
-                // A genuine drop cap is a huge 1–2 char initial sitting below a multi-char line,
-                // or an extreme display-size contrast (>= 3.5x). Small 4–6 pt superscripts and
-                // subscripts next to 10–12 pt prose remain eligible to join their host line.
-                larger >= 3.5 * smaller
-                    || (large_len <= 2 && small_len >= 3 && large_v >= small_v + 0.5 * smaller)
+                // A genuine drop cap is a 1–2 char initial beside a multi-char line (aligned to
+                // the top line and spanning down to subsequent lines), or an extreme display-size
+                // contrast (>= 3.5x). Small 4–6 pt superscripts and subscripts next to 10–12 pt
+                // prose remain eligible to join their host line.
+                larger >= 3.5 * smaller || (large_len <= 2 && small_len >= 3)
             };
             if is_drop_cap {
                 continue;

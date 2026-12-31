@@ -5347,7 +5347,7 @@ mod tests {
 
     #[test]
     fn convert_to_pdfa_repairs_font_widths_opm1_bad_xmp_and_widget_ap_actions() {
-        let fonts_lib = FontLibrary::new();
+        let fonts_lib = FontLibrary::bundled();
         let helv = fonts_lib
             .standard14_without_system("Helvetica")
             .expect("bundled Helvetica");

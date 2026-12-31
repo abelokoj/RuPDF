@@ -2125,6 +2125,9 @@ fn check_pdfa_xref_and_eof(
                 if !section_ok {
                     break;
                 }
+                while pos < raw.len() && matches!(raw[pos], b' ' | b'\t' | b'\r' | b'\n') {
+                    pos += 1;
+                }
             }
             if !section_ok || !raw[pos..].starts_with(b"trailer") {
                 break;
@@ -9725,9 +9728,10 @@ mod tests {
         // 2. Malformed `xref` keyword line (`xref \n` instead of `xref\n`) fails 6.1.4.
         let mut bad_xref = valid.source().to_vec();
         let xref_pos = bad_xref
-            .windows(5)
-            .rposition(|w| w == b"xref\n")
-            .expect("xref keyword");
+            .windows(6)
+            .rposition(|w| w == b"\nxref\n")
+            .expect("xref keyword")
+            + 1;
         bad_xref.insert(xref_pos + 4, b' ');
         let bad_xref_doc = File::open(Arc::from(bad_xref), &OpenOptions::default()).expect("opens");
         let rep_xref = check_conformance(&bad_xref_doc, Conformance::pdf_a(PdfALevel::A2b));
@@ -9737,6 +9741,26 @@ mod tests {
                 .iter()
                 .any(|v| v.clause == "ISO 19005-2, 6.1.4"),
             "expected malformed xref violation: {rep_xref}"
+        );
+
+        // 2b. Blank line between the last xref entry and `trailer` is valid PDF/A (matches
+        //     passing veraPDF fixtures such as `pdfa1a-6-8-2-2-t01-pass-a.pdf`).
+        let mut blank_before_trailer = valid.source().to_vec();
+        let trailer_pos = blank_before_trailer
+            .windows(9)
+            .rposition(|w| w == b"\ntrailer\n")
+            .expect("trailer keyword")
+            + 1;
+        blank_before_trailer.splice(trailer_pos..trailer_pos, *b"\r\n");
+        let blank_before_trailer_doc =
+            File::open(Arc::from(blank_before_trailer), &OpenOptions::default()).expect("opens");
+        let rep_blank = check_conformance(
+            &blank_before_trailer_doc,
+            Conformance::pdf_a(PdfALevel::A2b),
+        );
+        assert!(
+            rep_blank.is_conformant(),
+            "blank line before trailer must pass PDF/A-2b 6.1.4: {rep_blank}"
         );
 
         // 3. Bare CR after `stream` keyword fails 6.1.7.1 without shifting byte offsets.
@@ -10151,7 +10175,7 @@ mod tests {
 
     #[test]
     fn pdfa_validates_font_glyph_widths_and_notdef() {
-        let fonts_lib = rupdf_font::FontLibrary::new();
+        let fonts_lib = rupdf_font::FontLibrary::bundled();
         let font = fonts_lib
             .standard14_without_system("Helvetica")
             .expect("bundled Helvetica");

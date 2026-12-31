@@ -273,7 +273,7 @@ pub(crate) fn from_xyz(xyz: Xyz) -> [f32; 4] {
 mod tests {
     use super::*;
     use crate::math::{D50, xyz_to_lab};
-    use crate::{ColorParams, ColorSpace, Converter};
+    use crate::{BlackPoint, ColorParams, ColorSpace, Converter};
 
     fn cmyk_to_srgb8(space: &ColorSpace, cmyk: [f32; 4]) -> [u8; 3] {
         let conv = Converter::new(space, &ColorSpace::device_rgb(), ColorParams::default())
@@ -492,22 +492,20 @@ mod tests {
 
         // Deterministic 500-patch sweep verifying the built-in ICC profile LUT reproduces the
         // 16-primary coated CMYK model with < 1.0 mean CIE76 across the full 4D hypercube.
-        let conv_exact = Converter::new(
-            &default_cmyk,
-            &ColorSpace::device_rgb(),
-            ColorParams::default(),
-        )
-        .expect("exact CMYK->RGB");
+        // Disable black-point compensation so both paths compare direct colorimetric output
+        // (ICC coated black L* ≈ 5 would otherwise be remapped to 0 while DeviceCMYK is not).
+        let colorimetric = ColorParams {
+            black_point: BlackPoint::Off,
+            ..ColorParams::default()
+        };
+        let conv_exact = Converter::new(&default_cmyk, &ColorSpace::device_rgb(), colorimetric)
+            .expect("exact CMYK->RGB");
         let icc_bytes = default_cmyk
             .to_icc(crate::IccVersion::V4)
             .expect("default CMYK ICC");
         let icc_space = ColorSpace::from_icc(&icc_bytes, 4).expect("valid CMYK ICC");
-        let conv_icc = Converter::new(
-            &icc_space,
-            &ColorSpace::device_rgb(),
-            ColorParams::default(),
-        )
-        .expect("ICC CMYK->RGB");
+        let conv_icc = Converter::new(&icc_space, &ColorSpace::device_rgb(), colorimetric)
+            .expect("ICC CMYK->RGB");
 
         let mut seed = 0x1357_9BDF_u32;
         let mut next = || {
