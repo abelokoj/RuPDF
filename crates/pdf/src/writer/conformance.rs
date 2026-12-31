@@ -7271,7 +7271,7 @@ fn validate_list_numbering_ua2(
         "List",
         "ListNumbering",
     );
-    let valid = matches!(list_num, Some(Object::Name(n)) if *n != "None");
+    let valid = matches!(list_num, Some(Object::Name(n)) if n.as_bytes() != b"None");
     if !valid {
         report.push(
             ctx.std_name,

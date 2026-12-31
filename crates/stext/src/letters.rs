@@ -71,21 +71,19 @@ pub(crate) fn collect_inline_compounds(
     chars: impl Iterator<Item = char>,
     compounds: &mut HashSet<String>,
 ) {
-    let mut prev_word = String::new();
-    let mut curr_word = String::new();
-    let mut after_hyphen = false;
-    let mut flush_pair = |prev: &mut String, curr: &mut String, after: &mut bool| {
-        if *after && prev.chars().count() >= 2 && curr.chars().count() >= 2 {
+    fn insert_compound(prev: &str, curr: &str, compounds: &mut HashSet<String>) {
+        if prev.chars().count() >= 2 && curr.chars().count() >= 2 {
             let mut key = String::with_capacity(prev.len() + 1 + curr.len());
             key.push_str(prev);
             key.push('-');
             key.push_str(curr);
             compounds.insert(key);
         }
-        prev.clear();
-        curr.clear();
-        *after = false;
-    };
+    }
+
+    let mut prev_word = String::new();
+    let mut curr_word = String::new();
+    let mut after_hyphen = false;
     for c in chars {
         if c.is_alphabetic() {
             let target = if after_hyphen {
@@ -96,13 +94,7 @@ pub(crate) fn collect_inline_compounds(
             target.extend(c.to_lowercase());
         } else if matches!(c, '-' | '\u{2010}') {
             if after_hyphen {
-                if prev_word.chars().count() >= 2 && curr_word.chars().count() >= 2 {
-                    let mut key = String::with_capacity(prev_word.len() + 1 + curr_word.len());
-                    key.push_str(&prev_word);
-                    key.push('-');
-                    key.push_str(&curr_word);
-                    compounds.insert(key);
-                }
+                insert_compound(&prev_word, &curr_word, compounds);
                 std::mem::swap(&mut prev_word, &mut curr_word);
                 curr_word.clear();
                 after_hyphen = prev_word.chars().count() >= 2;
@@ -112,10 +104,17 @@ pub(crate) fn collect_inline_compounds(
                 prev_word.clear();
             }
         } else {
-            flush_pair(&mut prev_word, &mut curr_word, &mut after_hyphen);
+            if after_hyphen {
+                insert_compound(&prev_word, &curr_word, compounds);
+                after_hyphen = false;
+            }
+            prev_word.clear();
+            curr_word.clear();
         }
     }
-    flush_pair(&mut prev_word, &mut curr_word, &mut after_hyphen);
+    if after_hyphen {
+        insert_compound(&prev_word, &curr_word, compounds);
+    }
 }
 
 /// Returns `true` when a line ending in a hyphen and the following line should be joined by

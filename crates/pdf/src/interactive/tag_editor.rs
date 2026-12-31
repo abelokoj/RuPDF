@@ -2986,10 +2986,12 @@ fn form_xobject_has_image(file: &File, form_dict: &Dict, ops: &[Operation]) -> b
     if ops.iter().any(|op| matches!(op, Operation::InlineImage(_))) {
         return true;
     }
-    let Some(res) = file.get(form_dict, "Resources").as_dict() else {
+    let res_obj = file.get(form_dict, "Resources");
+    let Some(res) = res_obj.as_dict() else {
         return false;
     };
-    let Some(xobjs) = file.get(res, "XObject").as_dict() else {
+    let xobjs_obj = file.get(res, "XObject");
+    let Some(xobjs) = xobjs_obj.as_dict() else {
         return false;
     };
     xobjs.iter().any(|(_, val)| {

@@ -2042,7 +2042,7 @@ impl Shaper<'_> {
             && options.features.is_empty()
             && options.caps == Caps::Normal
             && options.script.is_none()
-            && font.glyph(' ').is_some()
+            && font.glyph_for_char(' ').is_some()
             && is_cacheable_ltr_latin(text);
         if can_cache {
             let run = self.runs.len() as u32;

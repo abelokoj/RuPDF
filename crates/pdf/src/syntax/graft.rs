@@ -1588,10 +1588,9 @@ impl Graft {
                 .as_ref()
                 .and_then(Object::as_reference)
                 .filter(|&r| {
-                    snap.object(r)
-                        .as_dict()
-                        .and_then(|d| snap.get(d, "S").as_name())
-                        .is_some_and(|n| *n == "Document")
+                    snap.object(r).as_dict().is_some_and(|d| {
+                        snap.get(d, "S").as_name().is_some_and(|n| *n == "Document")
+                    })
                 });
 
             if let Some(doc_ref) = single_doc_ref {
@@ -1667,10 +1666,9 @@ impl Graft {
                     None => Vec::new(),
                 };
                 let target_has_doc = combined_roots.iter().any(|item| {
-                    snap.resolve(item)
-                        .as_dict()
-                        .and_then(|d| snap.get(d, "S").as_name())
-                        .is_some_and(|n| *n == "Document")
+                    snap.resolve(item).as_dict().is_some_and(|d| {
+                        snap.get(d, "S").as_name().is_some_and(|n| *n == "Document")
+                    })
                 });
                 for mut root_elem in pruned_roots {
                     if target_has_doc
@@ -1947,10 +1945,10 @@ impl Graft {
 
         // Trailer /Info (preserves /Title etc. when starting from File::empty()).
         if !edit.file().trailer().contains_key("Info")
-            && let Some(info_obj) = self.source.trailer().get("Info")
+            && let Some(info_obj) = self.source.trailer().get("Info").cloned()
         {
             let mut waiting = Vec::new();
-            let translated = self.translate_merge(edit, plan, None, info_obj, &mut waiting, 0);
+            let translated = self.translate_merge(edit, plan, None, &info_obj, &mut waiting, 0);
             self.finish_merge(edit, plan, waiting);
             if !translated.is_null() {
                 let info_ref = match translated {

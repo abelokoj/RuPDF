@@ -2795,7 +2795,7 @@ mod tests {
             .cloned()
             .expect("Document /NS");
         assert_eq!(
-            f2.get(&ns_dict, "NS").as_string(),
+            f2.get(&ns_dict, "NS").as_string().map(|s| s.as_bytes()),
             Some(&b"http://iso.org/pdf2/ssn"[..])
         );
 

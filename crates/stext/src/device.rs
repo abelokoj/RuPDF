@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 use rupdf_color::{ColorSpace, Converter};
 use rupdf_core::{CancelToken, ColorRgba8, Matrix, Path, Point, Quad, Rect};
 use rupdf_display::{
-    Device, DeviceError, DisplayList, Event, Image, MetatextKind, Paint, ReplayOptions, Text,
-    TextFont, TextGlyph, TextSpan,
+    Device, DeviceError, DisplayList, Event, Image, MetatextKind, Paint, ReplayOptions,
+    StructureRole, Text, TextFont, TextGlyph, TextSpan,
 };
 use rupdf_font::{Font, FontLibrary, GlyphMatcher, WritingMode};
 

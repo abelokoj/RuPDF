@@ -3798,7 +3798,7 @@ fn glyph_em_box(
         .font()
         .and_then(|f| {
             code.glyph
-                .filter(|g| *g != rupdf_font::GlyphId::NOTDEF)
+                .filter(|g| *g != GlyphId::NOTDEF)
                 .map(|g| f.glyph_bounds(g))
         })
         .filter(|r| !r.is_empty());

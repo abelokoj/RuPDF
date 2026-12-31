@@ -1415,7 +1415,7 @@ mod tests {
         lines.push(raw_line(8, 290.0, 310.0, 770.0, 9.0));
         lines.push(raw_line(9, 72.0, 260.0, 36.0, 9.0));
         assert!(
-            prefer_stream_order(&lines, PAGE),
+            prefer_stream_order(&lines, PAGE, &[]),
             "header/footer margin jumps should not reject painting order"
         );
     }
@@ -1432,7 +1432,7 @@ mod tests {
         lines.push(raw_line(10, 20.0, 96.0, 180.0, 9.0));
         lines.push(raw_line(11, 20.0, 92.0, 120.0, 9.0));
         assert!(
-            prefer_stream_order(&lines, PAGE),
+            prefer_stream_order(&lines, PAGE, &[]),
             "narrow outer-margin side-note jumps should keep painting order"
         );
 
@@ -1440,7 +1440,7 @@ mod tests {
         lines.push(raw_line(12, 140.0, 320.0, 160.0, 10.0));
         lines.push(raw_line(13, 140.0, 540.0, 620.0, 10.0));
         assert!(
-            prefer_stream_order(&lines, PAGE),
+            prefer_stream_order(&lines, PAGE, &[]),
             "a single isolated body jump should not reject painting order"
         );
     }
@@ -1460,7 +1460,7 @@ mod tests {
             raw_line(8, 50.0, 280.0, 200.0, 10.0), // major backward same-column jump #3
         ];
         assert!(
-            !prefer_stream_order(&lines, PAGE),
+            !prefer_stream_order(&lines, PAGE, &[]),
             "repeated multi-column backward jumps must switch to layout order"
         );
     }
@@ -1477,7 +1477,7 @@ mod tests {
             raw_line(5, 400.0, 550.0, 300.0, 10.0),
         ];
         assert!(
-            prefer_stream_order(&lines, PAGE),
+            prefer_stream_order(&lines, PAGE, &[]),
             "clean forward column-by-column streams should keep painting order"
         );
     }

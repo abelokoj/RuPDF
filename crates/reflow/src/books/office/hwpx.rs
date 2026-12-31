@@ -1913,7 +1913,6 @@ mod tests {
             doc.display_list(0, &PageOptions::default())
                 .expect("display list")
                 .events()
-                .iter()
                 .filter(|e| matches!(e, Event::FillImage { .. }))
                 .count()
         };

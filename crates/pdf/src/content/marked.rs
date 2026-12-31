@@ -254,7 +254,7 @@ impl Tags {
             attrs.language = Some(lang.to_owned());
         }
         if let Some(id_bytes) = file.get(dict, "ID").as_string() {
-            let id_str = String::from_utf8_lossy(id_bytes).into_owned();
+            let id_str = String::from_utf8_lossy(id_bytes.as_bytes()).into_owned();
             if !id_str.is_empty() {
                 attrs.id = Some(id_str);
             }
@@ -284,7 +284,7 @@ impl Tags {
                     if let Object::Array(hdrs) = file.get(attr, "Headers") {
                         for item in hdrs.iter() {
                             if let Some(bytes) = file.resolve(item).as_string() {
-                                let s = String::from_utf8_lossy(bytes).into_owned();
+                                let s = String::from_utf8_lossy(bytes.as_bytes()).into_owned();
                                 if !s.is_empty() {
                                     attrs.headers.push(s);
                                 }

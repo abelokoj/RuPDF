@@ -1539,7 +1539,7 @@ fn inject_default_device_colorspace(
     let target_device_name = match space {
         IccSpace::Cmyk => b"DeviceCMYK".as_slice(),
         IccSpace::Gray => b"DeviceGray".as_slice(),
-        IccSpace::Rgb => b"DeviceRGB".as_slice(),
+        _ => b"DeviceRGB".as_slice(),
     };
     let mut ap_stream_ids: HashSet<u32> = HashSet::new();
 
@@ -1655,8 +1655,8 @@ fn inject_default_device_colorspace(
             scan_content_device_colors(&snap, &data, None, &mut usage);
             match space {
                 IccSpace::Cmyk => usage.cmyk,
-                IccSpace::Rgb => usage.rgb,
                 IccSpace::Gray => usage.gray,
+                _ => usage.rgb,
             }
         };
         if stream_uses_space {
