@@ -92,8 +92,8 @@ pub(crate) fn run_pdfua_writer_matrix(root: &Path, args: &[&str]) -> Result<(), 
                         ),
                     );
                 } else {
-                    let msg = first_nonempty_line(&output.stderr)
-                        .or_else(|| first_nonempty_line(&output.stdout))
+                    let msg = join_nonempty_lines(&output.stderr, 3)
+                        .or_else(|| join_nonempty_lines(&output.stdout, 3))
                         .unwrap_or_else(|| format!("exit {:?}", output.status.code()));
                     status_vec[idx] = ("CONVERT_REFUSED", msg);
                 }
@@ -1312,22 +1312,53 @@ fn build_37_pdfua_cases() -> Vec<PdfUaCase> {
         PdfUaCase {
             id: "35-markdown-basic",
             filename: "35-markdown-basic.md",
-            content: "# Document Title\n\nA **bold** and *italic* sentence.\n\n- Alpha\n- Beta\n"
+            content: "---\nlang: en\n---\n\n# Document Title\n\nA **bold** and *italic* sentence.\n\n- Alpha\n- Beta\n"
                 .to_owned(),
         },
         PdfUaCase {
             id: "36-markdown-link",
             filename: "36-markdown-link.md",
-            content: "# Links\n\nVisit [Example Domain](https://example.org) for documentation.\n"
+            content: "---\nlang: en\n---\n\n# Links\n\nVisit [Example Domain](https://example.org) for documentation.\n"
                 .to_owned(),
         },
         PdfUaCase {
             id: "37-markdown-table",
             filename: "37-markdown-table.md",
-            content: "# Metrics\n\n| Item | Score |\n|---|---|\n| Alpha | 98 |\n| Beta | 99 |\n"
+            content: "---\nlang: en\n---\n\n# Metrics\n\n| Item | Score |\n|---|---|\n| Alpha | 98 |\n| Beta | 99 |\n"
                 .to_owned(),
         },
     ]
+}
+
+fn ends_with_pdf_ext(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn parse_verapdf_text_verdict(line: &str, flavour: &str) -> Option<(String, &'static str)> {
+    let trimmed = line.trim();
+    let (verdict, rest) = if let Some(rest) = trimmed.strip_prefix("PASS ") {
+        ("PASS", rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("FAIL ") {
+        ("FAIL", rest.trim())
+    } else {
+        return None;
+    };
+    let path_str = if let Some((head, tail)) = rest.rsplit_once(char::is_whitespace) {
+        let head = head.trim_end();
+        if tail.eq_ignore_ascii_case(flavour)
+            || (!ends_with_pdf_ext(rest) && ends_with_pdf_ext(head))
+        {
+            head
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    let fname = Path::new(path_str).file_name()?.to_str()?;
+    Some((fname.to_owned(), verdict))
 }
 
 fn validate_verapdf_batch(
@@ -1351,14 +1382,8 @@ fn validate_verapdf_batch(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut by_name: HashMap<String, (&'static str, String)> = HashMap::new();
     for line in stdout.lines() {
-        let trimmed = line.trim();
-        for (prefix, verdict) in [("PASS ", "PASS"), ("FAIL ", "FAIL")] {
-            if let Some(rest) = trimmed.strip_prefix(prefix)
-                && let Some(fname) = Path::new(rest.trim()).file_name().and_then(|s| s.to_str())
-            {
-                by_name.insert(fname.to_owned(), (verdict, String::new()));
-                break;
-            }
+        if let Some((fname, verdict)) = parse_verapdf_text_verdict(line, flavour) {
+            by_name.insert(fname, (verdict, String::new()));
         }
     }
 
@@ -1376,13 +1401,51 @@ fn validate_verapdf_batch(
                 status_vec[*idx] = ("FAIL", detail);
             }
             None => {
-                let err_msg = first_nonempty_line(&output.stderr)
+                let err_msg = join_nonempty_lines(&output.stderr, 3)
+                    .or_else(|| join_nonempty_lines(&output.stdout, 3))
                     .unwrap_or_else(|| "no veraPDF verdict".to_owned());
                 status_vec[*idx] = ("VERAPDF_ERR", err_msg);
             }
         }
     }
     Ok(())
+}
+
+fn extract_verapdf_failure_detail(stdout: &str, stderr: &str) -> String {
+    let mut clauses: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("clause=") || trimmed.starts_with("Rule ") {
+            clauses.push(trimmed.chars().take(160).collect());
+            if clauses.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if !clauses.is_empty() {
+        return clauses.join("; ");
+    }
+    let mut lines = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .peekable();
+    if lines
+        .peek()
+        .is_some_and(|l| l.starts_with("PASS ") || l.starts_with("FAIL "))
+    {
+        let _ = lines.next();
+    }
+    let fallback: Vec<String> = lines
+        .take(3)
+        .map(|l| l.chars().take(160).collect())
+        .collect();
+    if !fallback.is_empty() {
+        return fallback.join("; ");
+    }
+    join_nonempty_lines(stderr.as_bytes(), 3)
+        .or_else(|| join_nonempty_lines(stdout.as_bytes(), 3))
+        .unwrap_or_else(|| "veraPDF FAIL".to_owned())
 }
 
 fn fetch_verapdf_failure_clauses(verapdf_bin: &Path, flavour: &str, pdf: &Path) -> String {
@@ -1394,32 +1457,25 @@ fn fetch_verapdf_failure_clauses(verapdf_bin: &Path, flavour: &str, pdf: &Path) 
     else {
         return "failed".to_owned();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut clauses: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.contains("clause=") || trimmed.starts_with("Rule ") {
-            clauses.push(trimmed.to_owned());
-            if clauses.len() >= 3 {
-                break;
-            }
-        }
-    }
-    if clauses.is_empty() {
-        first_nonempty_line(&out.stdout)
-            .or_else(|| first_nonempty_line(&out.stderr))
-            .unwrap_or_else(|| "veraPDF FAIL".to_owned())
-    } else {
-        clauses.join("; ")
-    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    extract_verapdf_failure_detail(&stdout, &stderr)
 }
 
-fn first_nonempty_line(bytes: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(bytes)
+fn join_nonempty_lines(bytes: &[u8], max_lines: usize) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<String> = text
         .lines()
         .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(|s| s.chars().take(140).collect())
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .map(|l| l.chars().take(120).collect())
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(" | "))
+    }
 }
 
 fn sanitize_md(s: &str) -> String {
@@ -2000,6 +2056,13 @@ mod tests {
     fn builds_all_37_pdfua_cases_and_valid_cff_and_cmyk_500_pdfs() {
         let cases = build_37_pdfua_cases();
         assert_eq!(cases.len(), 37);
+        for case in cases.iter().filter(|c| c.filename.ends_with(".md")) {
+            assert!(
+                case.content.starts_with("---\nlang: en\n---\n"),
+                "Markdown case {} must declare lang: en frontmatter",
+                case.id
+            );
+        }
 
         let cff_pdf = build_turkish_custom_sid_cff_pdf();
         let cff_file = File::open(Arc::from(cff_pdf), &OpenOptions::default())
@@ -2096,5 +2159,52 @@ mod tests {
         .expect("parses cmyk-500-check flags");
         assert!((cmyk.max_mean_de - 2.0).abs() < 1e-9);
         assert!((cmyk.max_k100_de - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn parses_verapdf_text_verdicts_and_failure_details() {
+        assert_eq!(
+            parse_verapdf_text_verdict("PASS /tmp/01-paragraph.ua1.pdf ua1", "ua1"),
+            Some(("01-paragraph.ua1.pdf".to_owned(), "PASS"))
+        );
+        assert_eq!(
+            parse_verapdf_text_verdict("FAIL /tmp/02-headings.ua2.pdf ua2", "ua2"),
+            Some(("02-headings.ua2.pdf".to_owned(), "FAIL"))
+        );
+        assert_eq!(
+            parse_verapdf_text_verdict("PASS /tmp/with spaces/03-strong-em.ua1.pdf ua1", "ua1"),
+            Some(("03-strong-em.ua1.pdf".to_owned(), "PASS"))
+        );
+        assert_eq!(
+            parse_verapdf_text_verdict("PASS /tmp/04-code-block.ua1.pdf", "ua1"),
+            Some(("04-code-block.ua1.pdf".to_owned(), "PASS"))
+        );
+        assert_eq!(
+            parse_verapdf_text_verdict("FAIL /tmp/05-hr.ua2.pdf pdfua2", "ua2"),
+            Some(("05-hr.ua2.pdf".to_owned(), "FAIL"))
+        );
+        assert_eq!(parse_verapdf_text_verdict("INFO something", "ua1"), None);
+
+        let verbose_fallback =
+            "FAIL /tmp/02-headings.ua1.pdf ua1\n  7.2-1: Missing Lang\n  7.1-3: Untagged content\n";
+        assert_eq!(
+            extract_verapdf_failure_detail(verbose_fallback, ""),
+            "7.2-1: Missing Lang; 7.1-3: Untagged content"
+        );
+        let verbose_rules =
+            "FAIL /tmp/02-headings.ua1.pdf ua1\n  Rule 7.2-1 failed\n  clause=7.1 testNumber=3\n";
+        assert_eq!(
+            extract_verapdf_failure_detail(verbose_rules, ""),
+            "Rule 7.2-1 failed; clause=7.1 testNumber=3"
+        );
+
+        let refused = b"error: PDF/UA-1 check found 1 violation(s):\n  - [ISO 14289-1, 7.2] Missing /Lang\n\n  - extra\n  - ignored\n";
+        assert_eq!(
+            join_nonempty_lines(refused, 3),
+            Some(
+                "error: PDF/UA-1 check found 1 violation(s): | - [ISO 14289-1, 7.2] Missing /Lang | - extra"
+                    .to_owned()
+            )
+        );
     }
 }
