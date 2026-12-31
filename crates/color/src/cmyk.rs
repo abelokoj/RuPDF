@@ -1,17 +1,18 @@
 //! Built-in device CMYK, used when no CMYK profile is supplied.
 //!
 //! Overlapping halftone dots are modeled with the full 16-primary Yule-Nielsen spectral
-//! Neugebauer equations (`2^4 = 16` combinations of C, M, Y, and K) in a three-band spectral
-//! reflectance basis rather than raw CIE XYZ. Separating the red reflectance band from CIE
-//! `X`'s secondary blue lobe keeps light cyan tints and cyan-yellow greens saturated while
-//! matching coated-paper offset solids, and modeling all eight K-overprint primaries with
-//! coated-paper ink trapping and ISO 18619 black-point compensation maps high-coverage rich
-//! blacks (`>= 300%` total ink coverage) smoothly to true `(0, 0, 0)` while keeping single-ink
-//! `100% K` dark charcoal (`~(31, 31, 31)`). Raising band reflectances by the coated-paper
-//! Yule-Nielsen factor (`n = 1.24`) and applying per-ink ISO 12647-2 tone value increase (dot
-//! gain) curves reproduces coated offset printing across highlights, midtones, K-overprints,
-//! and solids. Callers that prefer pure `(0, 0, 0)` black for single-ink `100% K` can opt into
-//! the pure-black toggle.
+//! Neugebauer equations (`2^4 = 16` combinations of C, M, Y, and K) in a three-band press
+//! spectral reflectance basis. Separating the red reflectance band from CIE `X`'s secondary blue
+//! lobe keeps light cyan tints and cyan-yellow greens saturated while matching coated-paper
+//! offset solids, and modeling all eight K-overprint primaries in physical press reflectance space
+//! above the coated-paper surface specular floor with K-C-M-Y press-sequence wet-ink trapping
+//! followed by post-mix ISO 18619 black-point compensation maps high-coverage rich blacks
+//! (`>= 300%` total ink coverage) smoothly to true `(0, 0, 0)` while keeping single-ink `100% K`
+//! dark charcoal (`~(33, 33, 33)`) and preserving dark shadow chroma across `K = 25%–100%`.
+//! Raising band reflectances by the coated-paper Yule-Nielsen factor (`n = 1.24`) and applying
+//! per-ink ISO 12647-2 tone value increase (dot gain) curves reproduces coated offset printing
+//! across highlights, midtones, K-overprints, and solids. Callers that prefer pure `(0, 0, 0)`
+//! black for single-ink `100% K` can opt into the pure-black toggle.
 
 use std::sync::LazyLock;
 
@@ -42,67 +43,103 @@ const OVERPRINTS_SRGB: [[u8; 3]; 8] = [
 ///
 /// Models the negative cyan lobe of the sRGB red color-matching function so solid cyan and
 /// cyan-yellow inks stay strictly non-negative in spectral reflectance while producing the
-/// wide-gamut CIE `a*` needed for accurate cyan and green tints.
-const SPECTRAL_G_COUPLING: f32 = 0.14;
-const SPECTRAL_B_COUPLING: f32 = 0.14;
+/// wide-gamut CIE `a*` needed for accurate cyan and green tints. Satisfies
+/// `w_b > w_r * SPECTRAL_B_COUPLING` so D50 luminance stays strictly increasing in all three
+/// spectral bands.
+const SPECTRAL_G_COUPLING: f32 = 0.164;
+const SPECTRAL_B_COUPLING: f32 = 0.136;
 
 /// Coated-paper Yule-Nielsen exponent applied to the three spectral reflectance bands.
 const YULE_NIELSEN_N: f32 = 1.24;
 
+/// Coated-paper surface specular reflectance floor removed after mixing by ISO 18619 black-point
+/// compensation (`display = (press - floor) / (1 - floor)`).
+const PRESS_SURFACE_FLOOR: f32 = 0.0072;
+
+/// Fraction of [`PRESS_SURFACE_FLOOR`] retained in solid magenta's absorbed green band to model
+/// coated magenta's slight out-of-sRGB-gamut negative green lobe without violating monotonicity.
+const MAGENTA_GREEN_FLOOR_SCALE: f32 = 0.67;
+
 /// Per-ink asymmetry factors for the ISO 12647-2 coated-paper cubic TVI curve
 /// (`x + g * x * (1 - x) * (a - x)`), peaking in the 40–45% midtone range.
-const TVI_ASYMMETRY: [f32; 3] = [1.43, 1.45, 1.45];
+const TVI_ASYMMETRY: [f32; 3] = [1.44, 1.44, 1.62];
 
 /// Per-ink coated-paper dot-gain weights for `[C, M, Y]` in the asymmetric TVI curve.
-const TVI_GAIN: [f32; 3] = [0.565, 0.415, 0.425];
+const TVI_GAIN: [f32; 3] = [0.52, 0.42, 0.377];
 
-/// ISO 18619 black-point compensation reflectance shift applied to K-overprint primaries so
-/// high-coverage coated rich blacks (`>= 300%` TAC) map smoothly to display `(0, 0, 0)`.
-const BLACK_BPC_OFFSET: f32 = 0.002;
+/// Wet-ink trapping exponents for `[C, M, Y]` printed over `100% K` in K-C-M-Y offset sequence.
+const BLACK_INK_TRAPPING: [f32; 3] = [0.96, 0.94, 1.04];
 
-/// Wet-ink absorption exponent for black ink printed over CMY ink films.
-const BLACK_OVERPRINT_GAMMA: f32 = 1.45;
+/// Wet-on-wet trapping reduction factor when two colored inks overprint `100% K`.
+const BLACK_TWO_INK_TRAPPING_SCALE: f32 = 0.84;
 
-/// Square root of relative luminance for coated-paper black ink at `k = 0.00, 0.25, 0.50, 0.75, 1.00`.
+/// CMY band absorption exponents under `100% K` for single-ink and two-ink wet overprints.
+const BLACK_CMY_SINGLE_GAMMA: f32 = 0.90;
+const BLACK_CMY_MULTI_GAMMA: f32 = 1.00;
+
+/// Square root of display-referred relative luminance for coated-paper black ink at
+/// `k = 0.00, 0.25, 0.50, 0.75, 1.00`.
 ///
-/// Produces `100% K ≈ (31, 31, 31)`, `75% K ≈ (97, 97, 97)`, `50% K ≈ (147, 147, 147)`,
-/// `25% K ≈ (199, 199, 199)`, and `0% K = (255, 255, 255)` in sRGB (matching coated offset
+/// Produces `100% K ≈ (33, 33, 33)`, `75% K ≈ (99, 99, 99)`, `50% K ≈ (151, 151, 151)`,
+/// `25% K ≈ (201, 201, 201)`, and `0% K = (255, 255, 255)` in sRGB (matching coated offset
 /// printing under ISO 18619 black-point compensation) while staying strictly decreasing and
 /// invertible for neutral grays.
-const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.755, 0.540, 0.346, 0.116];
+const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.766, 0.558, 0.352, 0.122];
 
 static SRGB_MODEL: LazyLock<MatrixModel> = LazyLock::new(MatrixModel::srgb);
 
-/// Yule-Nielsen roots (`S^(1/n)`) of all 16 solid CMYK overprints in the three-band spectral
-/// basis: indices `0..8` have `K = 0` (bits 0/1/2 = C/M/Y) and `8..16` add `100% K` with
-/// coated-paper wet-ink absorption, ISO 18619 BPC shadow mapping, and subset-monotone clamping.
+/// Yule-Nielsen roots (`S^(1/n)`) of all 16 solid CMYK overprints in the coated-paper press
+/// three-band spectral basis: indices `0..8` have `K = 0` (bits 0/1/2 = C/M/Y) and `8..16` add
+/// `100% K` with K-C-M-Y wet-ink trapping and subset-monotone clamping above
+/// [`PRESS_SURFACE_FLOOR`].
 static SPECTRAL_ROOTS_16: LazyLock<[[f32; 3]; 16]> = LazyLock::new(|| {
     let inv_n = 1.0 / YULE_NIELSEN_N;
     let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
+    let press_span = 1.0 - PRESS_SURFACE_FLOOR;
     let mut spectral = [[0.0_f32; 3]; 16];
-    for index in 0..8 {
-        let lin = OVERPRINTS_SRGB[index].map(|v| SRGB.eval(f32::from(v) / 255.0));
-        let s_g = lin[1];
-        let s_b = lin[2];
+    for (index, srgb) in OVERPRINTS_SRGB.iter().enumerate() {
+        let press_lin =
+            srgb.map(|v| PRESS_SURFACE_FLOOR + press_span * SRGB.eval(f32::from(v) / 255.0));
+        let s_b = press_lin[2];
+        // Solid magenta absorbs green slightly below the glossy surface floor (clamping cleanly
+        // to `G = 0` in sRGB after ISO 18619 BPC).
+        let s_g = if index == 2 {
+            PRESS_SURFACE_FLOOR * MAGENTA_GREEN_FLOOR_SCALE
+        } else {
+            press_lin[1]
+        };
         // Solid cyan (index 1) and solid green (index 5) absorb the red band completely.
         let s_r = if index == 1 || index == 5 {
             0.0
         } else {
-            ((lin[0] + SPECTRAL_G_COUPLING * s_g + SPECTRAL_B_COUPLING * s_b) / red_scale).max(0.0)
+            ((press_lin[0] + SPECTRAL_G_COUPLING * s_g + SPECTRAL_B_COUPLING * s_b) / red_scale)
+                .max(0.0)
         };
         spectral[index] = [s_r, s_g, s_b];
     }
-    let r_k = BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4];
-    spectral[8] = [r_k; 3];
+    let rk_disp = BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4];
+    let rk_press = PRESS_SURFACE_FLOOR + press_span * rk_disp;
+    spectral[8] = [rk_press; 3];
     for index in 1..7 {
-        let cmy_inks = (index & 1) + ((index >> 1) & 1) + ((index >> 2) & 1);
-        let bpc_shift = if cmy_inks >= 2 {
-            BLACK_BPC_OFFSET * 1.5
+        let mut ink_count = 0_u32;
+        let mut trap_sum = 0.0_f32;
+        for (bit, &trap) in BLACK_INK_TRAPPING.iter().enumerate() {
+            if (index >> bit) & 1 != 0 {
+                ink_count += 1;
+                trap_sum += trap;
+            }
+        }
+        let mut k_exp = trap_sum / ink_count as f32;
+        if ink_count >= 2 {
+            k_exp *= BLACK_TWO_INK_TRAPPING_SCALE;
+        }
+        let cmy_exp = if ink_count == 1 {
+            BLACK_CMY_SINGLE_GAMMA
         } else {
-            BLACK_BPC_OFFSET
+            BLACK_CMY_MULTI_GAMMA
         };
-        let mut s = spectral[index]
-            .map(|r| (r_k * r.max(0.0).powf(BLACK_OVERPRINT_GAMMA) - bpc_shift).max(0.0));
+        let k_factor = rk_press.powf(k_exp);
+        let mut s = spectral[index].map(|r| (k_factor * r.max(0.0).powf(cmy_exp)).max(0.0));
         // Adding any ink to a K-overprint can never increase reflectance in any spectral band.
         for bit in 0..3 {
             if (index >> bit) & 1 != 0 {
@@ -112,10 +149,21 @@ static SPECTRAL_ROOTS_16: LazyLock<[[f32; 3]; 16]> = LazyLock::new(|| {
                 }
             }
         }
+        for (band, base) in s.iter_mut().zip(spectral[index]) {
+            *band = band.min(base);
+        }
         spectral[8 + index] = s;
     }
-    // 400% CMYK rich black maps directly to the BPC display black point (0, 0, 0).
-    spectral[15] = [0.0; 3];
+    // 400% CMYK rich black sits at or below the press black point, mapping cleanly to display
+    // `(0, 0, 0)` after post-mix ISO 18619 BPC while staying subset-monotone below 300% overprints.
+    let mut rich = [PRESS_SURFACE_FLOOR; 3];
+    for bit in 0..3 {
+        let subset = spectral[8 + (7 & !(1 << bit))];
+        for (band, sub) in rich.iter_mut().zip(subset) {
+            *band = band.min(sub);
+        }
+    }
+    spectral[15] = rich;
     spectral.map(|bands| bands.map(|v| v.max(0.0).powf(inv_n)))
 });
 
@@ -125,18 +173,21 @@ fn apply_tvi(ink: f32, gain: f32, asymmetry: f32) -> f32 {
     (x + gain * x * (1.0 - x) * (asymmetry - x)).clamp(0.0, 1.0)
 }
 
-/// Converts spectral band sums back to D50 CIE XYZ.
+/// Converts press spectral band sums back to display-referred D50 CIE XYZ with ISO 18619
+/// black-point compensation.
 fn spectral_to_xyz(sum: [f32; 3]) -> Xyz {
     let spectral = sum.map(|s| s.max(0.0).powf(YULE_NIELSEN_N));
     let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
-    let linear_rgb = [
+    let press_linear = [
         red_scale * spectral[0]
             - SPECTRAL_G_COUPLING * spectral[1]
             - SPECTRAL_B_COUPLING * spectral[2],
         spectral[1],
         spectral[2],
     ];
-    mul_vec(&SRGB_MODEL.matrix, linear_rgb)
+    let inv_scale = 1.0 / (1.0 - PRESS_SURFACE_FLOOR);
+    let display_linear = press_linear.map(|v| (v - PRESS_SURFACE_FLOOR) * inv_scale);
+    mul_vec(&SRGB_MODEL.matrix, display_linear).map(|v| v.max(0.0))
 }
 
 fn mix_inks(cmy: [f32; 3]) -> Xyz {
@@ -172,12 +223,15 @@ fn black_light(k: f32) -> f32 {
     root * root
 }
 
-/// Converts nominal black ink `k` in `0..=1` into its effective Yule-Nielsen dot area so that
-/// neutral `[0, 0, 0, k]` reproduces [`black_light`] exactly.
+/// Converts nominal black ink `k` in `0..=1` into its effective Yule-Nielsen dot area in press
+/// reflectance space so that neutral `[0, 0, 0, k]` reproduces [`black_light`] exactly after BPC.
 fn black_effective_area(k: f32) -> f32 {
     let inv_n = 1.0 / YULE_NIELSEN_N;
-    let k_root = black_light(k).powf(inv_n);
-    let k1_root = (BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4]).powf(inv_n);
+    let press_span = 1.0 - PRESS_SURFACE_FLOOR;
+    let bk_press = PRESS_SURFACE_FLOOR + press_span * black_light(k);
+    let rk_press = PRESS_SURFACE_FLOOR + press_span * (BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4]);
+    let k_root = bk_press.powf(inv_n);
+    let k1_root = rk_press.powf(inv_n);
     ((1.0 - k_root) / (1.0 - k1_root)).clamp(0.0, 1.0)
 }
 
@@ -206,7 +260,7 @@ fn solve_black_light(light: f32) -> f32 {
 ///
 /// When `pure_black` is `false` (the default), all four inks combine through the 16-primary
 /// coated-paper Yule-Nielsen spectral Neugebauer model with ISO 18619 black-point compensation
-/// (`100% K ≈ sRGB (31, 31, 31)`, rich black `100% CMYK = sRGB (0, 0, 0)`). When `pure_black`
+/// (`100% K ≈ sRGB (33, 33, 33)`, rich black `100% CMYK = sRGB (0, 0, 0)`). When `pure_black`
 /// is `true`, black scales along the sRGB tone curve so `[0, 0, 0, 1]` maps to `[0.0, 0.0, 0.0]`.
 #[must_use]
 pub fn to_xyz_with_options(cmyk: [f32; 4], pure_black: bool) -> [f32; 3] {
@@ -460,21 +514,43 @@ mod tests {
             "325% CMYK rich black (0.75,0.75,0.75,1.0) must map to <= (8,8,8), got {rich_325:?}"
         );
 
-        // Published FOGRA39 / SWOP v2 + ISO 18619 BPC K-overprint shadow targets.
+        // Published FOGRA39 / SWOP v2 + ISO 18619 BPC K-overprint shadow and mid-K targets.
         let ck = cmyk_to_srgb8(&default_cmyk, [1.0, 0.0, 0.0, 1.0]);
         assert!(
-            ck[0] <= 4 && ck[1] <= 16 && (14..=32).contains(&ck[2]),
+            ck[0] <= 4 && ck[1] <= 16 && (24..=38).contains(&ck[2]),
             "C+K BPC shadow out of coated range: {ck:?}"
         );
         let mk = cmyk_to_srgb8(&default_cmyk, [0.0, 1.0, 0.0, 1.0]);
         assert!(
-            (12..=32).contains(&mk[0]) && mk[1] <= 6 && mk[2] <= 12,
+            (20..=36).contains(&mk[0]) && mk[1] <= 6 && mk[2] <= 12,
             "M+K BPC shadow out of coated range: {mk:?}"
         );
         let yk = cmyk_to_srgb8(&default_cmyk, [0.0, 0.0, 1.0, 1.0]);
         assert!(
             (18..=35).contains(&yk[0]) && (16..=33).contains(&yk[1]) && yk[2] <= 8,
             "Y+K BPC shadow out of coated range: {yk:?}"
+        );
+        let cy_k = cmyk_to_srgb8(&default_cmyk, [1.0, 0.0, 1.0, 1.0]);
+        assert!(
+            cy_k[0] <= 4 && (4..=16).contains(&cy_k[1]) && cy_k[2] <= 4,
+            "C+Y+K BPC shadow out of coated range: {cy_k:?}"
+        );
+        let my_k = cmyk_to_srgb8(&default_cmyk, [0.0, 1.0, 1.0, 1.0]);
+        assert!(
+            (18..=34).contains(&my_k[0]) && my_k[1] <= 4 && my_k[2] <= 4,
+            "M+Y+K BPC shadow out of coated range: {my_k:?}"
+        );
+        let violet_k50 = cmyk_to_srgb8(&default_cmyk, [0.75, 1.0, 0.0, 0.5]);
+        assert!(
+            (48..=66).contains(&violet_k50[0])
+                && violet_k50[1] <= 10
+                && (76..=92).contains(&violet_k50[2]),
+            "75%C 100%M 50%K BPC shadow out of coated range: {violet_k50:?}"
+        );
+        let red_k50 = cmyk_to_srgb8(&default_cmyk, [0.0, 1.0, 1.0, 0.5]);
+        assert!(
+            (130..=148).contains(&red_k50[0]) && red_k50[1] <= 8 && red_k50[2] <= 8,
+            "100%M 100%Y 50%K BPC shadow out of coated range: {red_k50:?}"
         );
         let mid_cmyk = cmyk_to_srgb8(&default_cmyk, [0.5, 0.5, 0.5, 0.5]);
         assert!(
