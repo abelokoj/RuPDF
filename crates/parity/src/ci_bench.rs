@@ -182,11 +182,10 @@ fn parse_positive_ratio(raw: &str, flag: &str) -> Result<f64, String> {
 fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
     fs::create_dir_all(&options.out_dir)
         .map_err(|err| format!("cannot create {}: {err}", options.out_dir.display()))?;
-    let work_dir = options.out_dir.join("ci-bench-work");
-    fs::create_dir_all(&work_dir)
-        .map_err(|err| format!("cannot create {}: {err}", work_dir.display()))?;
+    let work_dir_guard = WorkDirGuard::create(&options.out_dir)?;
+    let work_dir = work_dir_guard.path();
 
-    let fixtures = prepare_fixtures(root, &work_dir)?;
+    let fixtures = prepare_fixtures(root, work_dir)?;
     verify_real_pdf_fast_paths(&fixtures)?;
     let rupdf_runner = detect_rupdf_runner(root);
     let mutool_bin = detect_mutool_binary();
@@ -194,7 +193,7 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
     let open_opts = OpenOptions::new().with_fonts(Arc::new(FontLibrary::bundled()));
 
     println!(
-        "ci-bench: {} fixture(s), {} run(s)/op, rupdf={}, mutool={}, pdfium={}",
+        "ci-bench: {} fixture(s), {} run(s)/op, rupdf={}, mutool={}, pdfium={}, work_dir={}",
         fixtures.len(),
         options.runs,
         rupdf_runner.label(),
@@ -203,7 +202,8 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
             .map_or("unavailable", |p| p.to_str().unwrap_or("mutool")),
         pdfium_bin
             .as_ref()
-            .map_or("unavailable", |(_, ver)| ver.as_str())
+            .map_or("unavailable", |(_, ver)| ver.as_str()),
+        work_dir.display()
     );
 
     let operations: [(&'static str, BenchOp); 4] = [
@@ -218,47 +218,61 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
         open_opts: &open_opts,
         mutool_bin: mutool_bin.as_deref(),
         pdfium_bin: pdfium_bin.as_ref().map(|(bin, _)| bin.as_path()),
-        work_dir: &work_dir,
+        work_dir,
         runs: options.runs,
     };
 
-    let mut rows = Vec::with_capacity(fixtures.len() * operations.len());
+    let mut cells = Vec::with_capacity(fixtures.len() * operations.len());
     let mut mutool_failures = Vec::new();
     for fixture in &fixtures {
         for &(op_name, op) in &operations {
-            let row = measure_cell(&cell_env, fixture, op_name, op, &mut mutool_failures)?;
-            rows.push(row);
+            let cell = measure_cell(&cell_env, fixture, op_name, op, &mut mutool_failures)?;
+            cells.push(cell);
         }
     }
 
-    // Re-measure any single-cell outlier once after a short cooldown so transient 100 ms Linux
-    // CFS quota stalls on shared runners do not flake strict `--max-single-ratio` gates, while
-    // genuine regressions still fail deterministically.
+    // Re-measure any single-cell outlier once after a short cooldown so transient runner spikes do
+    // not flake strict `--max-single-ratio` gates, while genuine regressions still fail.
     if let Some(limit) = options.max_single_ratio {
-        for (idx, row) in rows.iter_mut().enumerate() {
-            if let Some(prev_mutool) = row.mutool_median_ms
-                && exceeds_single_ratio(row, limit)
+        for (idx, cell) in cells.iter_mut().enumerate() {
+            if let Some(prev_mutool) = cell.row.mutool_median_ms
+                && exceeds_single_ratio(&cell.row, limit)
             {
                 let fixture = &fixtures[idx / operations.len()];
                 let (op_name, op) = operations[idx % operations.len()];
-                let prev_ratio = row.rupdf_median_ms / prev_mutool;
+                let prev_ratio = cell.row.rupdf_median_ms / prev_mutool;
                 eprintln!(
                     "ci-bench: re-measuring {}/{op_name} once after outlier ratio \
-                     {prev_ratio:.2}x > {limit:.2}x (rupdf={:.2}ms, mutool={prev_mutool:.2}ms)",
-                    fixture.name, row.rupdf_median_ms
+                     {prev_ratio:.2}x > {limit:.2}x (rupdf={:.2}ms samples={}, \
+                     mutool={prev_mutool:.2}ms samples={})",
+                    fixture.name,
+                    cell.row.rupdf_median_ms,
+                    format_samples(&cell.rupdf_samples),
+                    format_samples(&cell.mutool_samples),
                 );
                 thread::sleep(Duration::from_millis(CFS_COOLDOWN_MS));
-                *row = measure_cell(&cell_env, fixture, op_name, op, &mut mutool_failures)?;
+                let retried = measure_cell(&cell_env, fixture, op_name, op, &mut mutool_failures)?;
+                eprintln!(
+                    "ci-bench: re-measured {}/{op_name} -> rupdf={:.2}ms samples={}, \
+                     mutool={:.2}ms samples={}",
+                    fixture.name,
+                    retried.row.rupdf_median_ms,
+                    format_samples(&retried.rupdf_samples),
+                    retried.row.mutool_median_ms.unwrap_or(0.0),
+                    format_samples(&retried.mutool_samples),
+                );
+                *cell = retried;
             }
         }
     }
 
+    let rows: Vec<BenchRow> = cells.into_iter().map(|cell| cell.row).collect();
     let tsv_path = options.out_dir.join("ci-bench.tsv");
     write_bench_tsv(&tsv_path, &rows)?;
     let summary = print_summary_table(&rows);
     println!("ci-bench report written to {}", tsv_path.display());
 
-    let _ = fs::remove_dir_all(&work_dir);
+    drop(work_dir_guard);
     enforce_median_ratio(
         &summary,
         &mutool_failures,
@@ -266,6 +280,65 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
         &tsv_path,
     )?;
     enforce_single_ratio(&rows, &mutool_failures, options.max_single_ratio, &tsv_path)
+}
+
+/// RAII temporary working directory that prefers RAM-backed `/dev/shm` on Unix to avoid ext4
+/// dirty-page writeback throttling when writing multi-gigabyte PPM outputs, falling back to
+/// `out_dir/ci-bench-work` elsewhere.
+struct WorkDirGuard(PathBuf);
+
+impl WorkDirGuard {
+    fn create(out_dir: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        if let Some(shm_dir) = create_shm_work_dir() {
+            return Ok(Self(shm_dir));
+        }
+
+        let fallback = out_dir.join("ci-bench-work");
+        let _ = fs::remove_dir_all(&fallback);
+        fs::create_dir_all(&fallback)
+            .map_err(|err| format!("cannot create {}: {err}", fallback.display()))?;
+        Ok(Self(fallback))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for WorkDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn create_shm_work_dir() -> Option<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SHM_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let shm_root = Path::new("/dev/shm");
+    if !shm_root.is_dir() {
+        return None;
+    }
+    let seq = SHM_SEQ.fetch_add(1, Ordering::Relaxed);
+    let candidate = shm_root.join(format!("rupdf-ci-bench-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&candidate);
+    fs::create_dir_all(&candidate).ok()?;
+    Some(candidate)
+}
+
+fn format_samples(samples: &[f64]) -> String {
+    let mut out = String::from("[");
+    for (idx, value) in samples.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{value:.2}");
+    }
+    out.push(']');
+    out
 }
 
 fn exceeds_single_ratio(row: &BenchRow, limit: f64) -> bool {
@@ -515,13 +588,85 @@ struct BenchCellEnv<'a> {
     runs: usize,
 }
 
+struct MeasuredCell {
+    row: BenchRow,
+    rupdf_samples: Vec<f64>,
+    mutool_samples: Vec<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum EngineSlot {
+    Rupdf,
+    Mutool,
+    Pdfium,
+}
+
+/// Cyclic execution orders rotated per repetition so no engine is phase-locked behind another.
+const ENGINE_ORDERS: [[EngineSlot; 3]; 3] = [
+    [EngineSlot::Rupdf, EngineSlot::Mutool, EngineSlot::Pdfium],
+    [EngineSlot::Mutool, EngineSlot::Pdfium, EngineSlot::Rupdf],
+    [EngineSlot::Pdfium, EngineSlot::Rupdf, EngineSlot::Mutool],
+];
+
+struct CellOutputGuard<'a> {
+    work_dir: &'a Path,
+    fixture_name: &'a str,
+    op: BenchOp,
+}
+
+impl Drop for CellOutputGuard<'_> {
+    fn drop(&mut self) {
+        cleanup_cell_outputs(self.work_dir, self.fixture_name, self.op);
+    }
+}
+
+/// Deletes temporary outputs written by a single `(fixture, op)` benchmark cell while leaving the
+/// input fixture PDFs intact, keeping peak `/dev/shm` usage small (`< 60 MB`).
+fn cleanup_cell_outputs(work_dir: &Path, fixture_name: &str, op: BenchOp) {
+    match op {
+        BenchOp::Info => {}
+        BenchOp::Draw150 => {
+            let _ = fs::remove_dir_all(work_dir.join(format!("pdfium-{fixture_name}")));
+            let rupdf_prefix = format!("rupdf-{fixture_name}-");
+            let mutool_prefix = format!("mutool-{fixture_name}-");
+            if let Ok(entries) = fs::read_dir(work_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                        && name.ends_with(".ppm")
+                        && (name.starts_with(&rupdf_prefix) || name.starts_with(&mutool_prefix))
+                    {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+            }
+        }
+        BenchOp::Text => {
+            for tag in ["rupdf", "mutool", "pdfium"] {
+                let _ = fs::remove_file(work_dir.join(format!("{tag}-{fixture_name}.txt")));
+            }
+        }
+        BenchOp::Clean => {
+            for tag in ["rupdf", "mutool"] {
+                let _ = fs::remove_file(work_dir.join(format!("{tag}-{fixture_name}-clean.pdf")));
+            }
+        }
+    }
+}
+
 fn measure_cell(
     env: &BenchCellEnv<'_>,
     fixture: &BenchFixture,
     op_name: &'static str,
     op: BenchOp,
     mutool_failures: &mut Vec<String>,
-) -> Result<BenchRow, String> {
+) -> Result<MeasuredCell, String> {
+    let _cell_cleanup = CellOutputGuard {
+        work_dir: env.work_dir,
+        fixture_name: &fixture.name,
+        op,
+    };
+
     let rupdf_args = match env.rupdf_runner {
         RupdfRunner::Binary(_) => Some(build_cli_args(true, fixture, op, env.work_dir)),
         RupdfRunner::InProcess => None,
@@ -573,47 +718,66 @@ fn measure_cell(
         pdfium_active = false;
     }
 
-    // Interleave engine repetitions per `(fixture, op)` so transient runner CPU bursts affect
-    // engines symmetrically instead of clustering onto one engine's consecutive block.
+    // Interleave engines with a per-repetition cyclic rotation `(rep % 3)` so no engine is ever
+    // phase-locked behind another engine's output writes or bursts.
     let mut rupdf_samples = Vec::with_capacity(env.runs);
     let mut mutool_samples = Vec::with_capacity(env.runs);
     let mut pdfium_samples = Vec::with_capacity(env.runs);
 
-    for _ in 0..env.runs {
-        rupdf_samples.push(run_rupdf_once()?);
-        if mutool_active && let (Some(bin), Some(args)) = (env.mutool_bin, mutool_args.as_deref()) {
-            match run_cli_once(bin, args, fixture, op) {
-                Ok(ms) => mutool_samples.push(ms),
-                Err(err) => {
-                    mutool_failures.push(format!("{}/{op_name}: {err}", fixture.name));
-                    mutool_active = false;
+    for rep in 0..env.runs {
+        for engine in ENGINE_ORDERS[rep % ENGINE_ORDERS.len()] {
+            match engine {
+                EngineSlot::Rupdf => rupdf_samples.push(run_rupdf_once()?),
+                EngineSlot::Mutool => {
+                    if mutool_active
+                        && let (Some(bin), Some(args)) = (env.mutool_bin, mutool_args.as_deref())
+                    {
+                        match run_cli_once(bin, args, fixture, op) {
+                            Ok(ms) => mutool_samples.push(ms),
+                            Err(err) => {
+                                mutool_failures.push(format!("{}/{op_name}: {err}", fixture.name));
+                                mutool_active = false;
+                            }
+                        }
+                    }
                 }
-            }
-        }
-        if pdfium_active && let (Some(bin), Some(args)) = (env.pdfium_bin, pdfium_args.as_deref()) {
-            match run_cli_once(bin, args, fixture, op) {
-                Ok(ms) => pdfium_samples.push(ms),
-                Err(err) => {
-                    eprintln!(
-                        "ci-bench: pdfium failed on {}/{op_name}: {err}",
-                        fixture.name
-                    );
-                    pdfium_active = false;
+                EngineSlot::Pdfium => {
+                    if pdfium_active
+                        && let (Some(bin), Some(args)) = (env.pdfium_bin, pdfium_args.as_deref())
+                    {
+                        match run_cli_once(bin, args, fixture, op) {
+                            Ok(ms) => pdfium_samples.push(ms),
+                            Err(err) => {
+                                eprintln!(
+                                    "ci-bench: pdfium failed on {}/{op_name}: {err}",
+                                    fixture.name
+                                );
+                                pdfium_active = false;
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    Ok(BenchRow {
+    let mut rupdf_sorted = rupdf_samples.clone();
+    let mut mutool_sorted = mutool_samples.clone();
+    let row = BenchRow {
         fixture: fixture.name.clone(),
         operation: op_name,
         rupdf_mode: env.rupdf_runner.label(),
         runs: env.runs,
-        rupdf_median_ms: median_ms(&mut rupdf_samples),
-        mutool_median_ms: (mutool_active && !mutool_samples.is_empty())
-            .then(|| median_ms(&mut mutool_samples)),
+        rupdf_median_ms: median_ms(&mut rupdf_sorted),
+        mutool_median_ms: (mutool_active && !mutool_sorted.is_empty())
+            .then(|| median_ms(&mut mutool_sorted)),
         pdfium_median_ms: (pdfium_active && !pdfium_samples.is_empty())
             .then(|| median_ms(&mut pdfium_samples)),
+    };
+    Ok(MeasuredCell {
+        row,
+        rupdf_samples,
+        mutool_samples,
     })
 }
 
@@ -1690,6 +1854,60 @@ mod tests {
             "fixture\toperation\trupdf_mode\truns\trupdf_median_ms\tmutool_median_ms\tratio_rupdf_over_mutool\tpdfium_median_ms\tratio_rupdf_over_pdfium"
         );
 
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn work_dir_guard_and_cell_cleanup_preserve_fixtures_and_clean_outputs() {
+        let unique = std::process::id();
+        let temp_root = env::temp_dir().join(format!("rupdf-ci-bench-cleanup-{unique}"));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).expect("create temp root");
+
+        let created_path = {
+            let guard = WorkDirGuard::create(&temp_root).expect("create work dir");
+            let dir = guard.path();
+            assert!(dir.is_dir(), "work dir must exist");
+
+            // Create an input fixture PDF alongside temporary draw/text/clean cell outputs.
+            let fixture_pdf = dir.join("synth-demo.pdf");
+            fs::write(&fixture_pdf, b"%PDF-1.7\n").expect("write fixture");
+            fs::write(dir.join("rupdf-synth-demo-1.ppm"), b"P6").expect("write rupdf ppm");
+            fs::write(dir.join("mutool-synth-demo-2.ppm"), b"P6").expect("write mutool ppm");
+            let pdfium_dir = dir.join("pdfium-synth-demo");
+            fs::create_dir_all(&pdfium_dir).expect("create pdfium dir");
+            fs::write(pdfium_dir.join("page.0.ppm"), b"P6").expect("write pdfium ppm");
+            fs::write(dir.join("rupdf-synth-demo.txt"), b"txt").expect("write rupdf txt");
+            fs::write(dir.join("mutool-synth-demo.txt"), b"txt").expect("write mutool txt");
+            fs::write(dir.join("pdfium-synth-demo.txt"), b"txt").expect("write pdfium txt");
+            fs::write(dir.join("rupdf-synth-demo-clean.pdf"), b"pdf").expect("write clean pdf");
+            fs::write(dir.join("mutool-synth-demo-clean.pdf"), b"pdf").expect("write mutool pdf");
+
+            cleanup_cell_outputs(dir, "synth-demo", BenchOp::Draw150);
+            assert!(!dir.join("rupdf-synth-demo-1.ppm").exists());
+            assert!(!dir.join("mutool-synth-demo-2.ppm").exists());
+            assert!(!pdfium_dir.exists());
+
+            cleanup_cell_outputs(dir, "synth-demo", BenchOp::Text);
+            assert!(!dir.join("rupdf-synth-demo.txt").exists());
+            assert!(!dir.join("mutool-synth-demo.txt").exists());
+            assert!(!dir.join("pdfium-synth-demo.txt").exists());
+
+            cleanup_cell_outputs(dir, "synth-demo", BenchOp::Clean);
+            assert!(!dir.join("rupdf-synth-demo-clean.pdf").exists());
+            assert!(!dir.join("mutool-synth-demo-clean.pdf").exists());
+
+            // Input fixture PDF must remain intact for subsequent operations and outlier retries.
+            assert!(fixture_pdf.is_file());
+            dir.to_path_buf()
+        };
+
+        assert!(
+            !created_path.exists(),
+            "WorkDirGuard::drop must remove {}",
+            created_path.display()
+        );
+        assert_eq!(format_samples(&[17.5, 18.254]), "[17.50, 18.25]");
         let _ = fs::remove_dir_all(&temp_root);
     }
 }
