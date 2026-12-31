@@ -4778,7 +4778,7 @@ fn embed_redact_overlay_font(edit: &mut Edit, used_codes: &BTreeSet<u8>) -> ObjR
     let is_pdfa_1 = XmpPacket::from_file(edit.file()).is_some_and(|xmp| xmp.pdfa_part == Some(1));
     let enc = Encoding::new(Some(BaseEncoding::WinAnsi));
     let effective_codes: BTreeSet<u8> = if used_codes.is_empty() {
-        BTreeSet::from([b' '])
+        BTreeSet::from(*b" ")
     } else {
         used_codes.clone()
     };

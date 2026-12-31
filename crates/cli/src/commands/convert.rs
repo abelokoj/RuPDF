@@ -1,6 +1,5 @@
 //! `rupdf convert` -- batch multi-format document conversion with task presets.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 

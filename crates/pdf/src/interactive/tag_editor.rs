@@ -2279,11 +2279,13 @@ fn detect_page_tables(page: &mut ParsedPage, body_size: f32) {
     }
 }
 
+type MatchedTableColumns = (usize, Vec<Vec<(usize, usize)>>);
+
 fn match_table_columns(
     rows: &[(f32, Vec<usize>)],
     runs: &[TextRunInfo],
     min_col_gap: f32,
-) -> Option<(usize, Vec<Vec<(usize, usize)>>)> {
+) -> Option<MatchedTableColumns> {
     let num_cols = rows.iter().map(|(_, r)| r.len()).max()?;
     if num_cols < 2 {
         return None;

@@ -2236,9 +2236,10 @@ impl Iw44ChannelState {
         }
 
         // 2. Decode root bit (only for 16-bucket high bands with no active coefficients yet).
-        if nbucket < 16 || (bbstate & IW44_ACTIVE) != 0 {
-            bbstate |= IW44_NEW;
-        } else if (bbstate & IW44_UNK) != 0 && zp.decode(&mut self.ctx_root) != 0 {
+        if nbucket < 16
+            || (bbstate & IW44_ACTIVE) != 0
+            || ((bbstate & IW44_UNK) != 0 && zp.decode(&mut self.ctx_root) != 0)
+        {
             bbstate |= IW44_NEW;
         }
 
@@ -2322,8 +2323,8 @@ impl Iw44ChannelState {
                         }
                         if (self.coeff_state[base + i] & IW44_NEW) != 0 {
                             gotcha = 0;
-                        } else if gotcha > 0 {
-                            gotcha -= 1;
+                        } else {
+                            gotcha = gotcha.saturating_sub(1);
                         }
                     }
                 }
@@ -3173,7 +3174,8 @@ mod tests {
 
     #[test]
     fn decodes_real_djvulibre_c44_iw44_bit_for_bit_against_ddjvu() {
-        let cases: &[(&str, &[u8], u32, u32, u8, u64)] = &[
+        type RefCase = (&'static str, &'static [u8], u32, u32, u8, u64);
+        let cases: &[RefCase] = &[
             ("color", REF_COLOR_DJVU, 32, 32, 3, 0xF451_15DB_0EF1_8E0F),
             (
                 "color_half",

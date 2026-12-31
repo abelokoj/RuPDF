@@ -462,10 +462,8 @@ pub(super) fn parse_odf_chart(root: Node<'_>) -> Option<ChartModel> {
                         body_rows.push(parse_odf_chart_row(row));
                     }
                 }
-                "table-row" => {
-                    if body_rows.len() < MAX_PLOT_POINTS {
-                        body_rows.push(parse_odf_chart_row(child));
-                    }
+                "table-row" if body_rows.len() < MAX_PLOT_POINTS => {
+                    body_rows.push(parse_odf_chart_row(child));
                 }
                 _ => {}
             }

@@ -1982,10 +1982,8 @@ mod tests {
                 Event::EndStructure => {
                     stack.pop();
                 }
-                Event::FillText { .. } | Event::StrokeText { .. } => {
-                    if stack.is_empty() {
-                        untagged_text += 1;
-                    }
+                Event::FillText { .. } | Event::StrokeText { .. } if stack.is_empty() => {
+                    untagged_text += 1;
                 }
                 _ => {}
             }

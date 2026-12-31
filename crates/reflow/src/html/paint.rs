@@ -1368,10 +1368,8 @@ impl<'p> Painter<'p> {
             StructureRole::List => {
                 attrs.list_numbering = list_numbering_for(dom, node, leaf_style);
             }
-            StructureRole::Span => {
-                if attrs.title.is_none() {
-                    attrs.title = non_empty_attr(dom, node, "aria-label");
-                }
+            StructureRole::Span if attrs.title.is_none() => {
+                attrs.title = non_empty_attr(dom, node, "aria-label");
             }
             _ => {}
         }
@@ -1723,9 +1721,7 @@ fn sibling_figcaption_text(dom: &Dom, node: NodeId) -> Option<String> {
 }
 
 fn figure_alt_text(dom: &Dom, node: NodeId) -> Option<String> {
-    let Some(el) = dom.element(node) else {
-        return None;
-    };
+    let el = dom.element(node)?;
     if el.namespace == Namespace::Svg {
         if let Some(label) = non_empty_attr(dom, node, "aria-label")
             .or_else(|| non_empty_attr(dom, node, "alt"))

@@ -1,5 +1,6 @@
 //! Puts characters together into lines and adds the spaces that only show as gaps.
 
+use std::cmp::Reverse;
 use std::ops::Range;
 
 use rupdf_core::text::visual_order;
@@ -192,7 +193,7 @@ fn find_column_gutters(runs: &[Run], is_vertical: bool) -> Vec<ColumnGutter> {
             right_edge = right_edge.max(u1);
         }
     }
-    buckets.sort_by(|a, b| b.1.cmp(&a.1));
+    buckets.sort_by_key(|b| Reverse(b.1));
 
     let min_side = MIN_SIDE_EM * body_size;
     let mut gutters: Vec<ColumnGutter> = Vec::new();

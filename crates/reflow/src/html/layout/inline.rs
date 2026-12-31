@@ -28,11 +28,14 @@ const MAX_CACHED_WORDS: usize = 32_768;
 /// Maximum byte length of a single word inserted into [`WordShapeCache`].
 const MAX_CACHED_WORD_BYTES: usize = 64;
 
+type WordCacheKey = (u64, Box<str>);
+type WordCacheTable = HashMap<Box<str>, Arc<[ShapedGlyph]>>;
+
 /// Thread-local cache of shaped glyphs for repeated simple LTR words, keyed by font ID, language,
 /// and text.
 #[derive(Default)]
 pub(super) struct WordShapeCache {
-    buckets: Vec<((u64, Box<str>), HashMap<Box<str>, Arc<[ShapedGlyph]>>)>,
+    buckets: Vec<(WordCacheKey, WordCacheTable)>,
     total: usize,
 }
 

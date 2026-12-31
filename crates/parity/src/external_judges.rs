@@ -1537,32 +1537,30 @@ fn build_turkish_custom_sid_cff_pdf() -> Vec<u8> {
     // Turkish SIDs so subsetting strips a large payload and always triggers stream replacement.
     let mut custom_strings_owned: Vec<Vec<u8>> = Vec::with_capacity(44);
     let mut is_used_custom: Vec<bool> = Vec::with_capacity(44);
-    let mut push_unused = |start: usize, count: usize| {
+    fn push_unused(strings: &mut Vec<Vec<u8>>, used: &mut Vec<bool>, start: usize, count: usize) {
         for n in start..start + count {
-            custom_strings_owned.push(format!("unusedGlyphName{n:03}").into_bytes());
-            is_used_custom.push(false);
+            strings.push(format!("unusedGlyphName{n:03}").into_bytes());
+            used.push(false);
         }
-    };
-    push_unused(0, 20);
+    }
+    push_unused(&mut custom_strings_owned, &mut is_used_custom, 0, 20);
     custom_strings_owned.push(b"dotlessi".to_vec());
     is_used_custom.push(true);
-    push_unused(20, 6);
+    push_unused(&mut custom_strings_owned, &mut is_used_custom, 20, 6);
     custom_strings_owned.push(b"scedilla".to_vec());
     is_used_custom.push(true);
-    push_unused(26, 6);
+    push_unused(&mut custom_strings_owned, &mut is_used_custom, 26, 6);
     custom_strings_owned.push(b"gbreve".to_vec());
     is_used_custom.push(true);
-    push_unused(32, 6);
+    push_unused(&mut custom_strings_owned, &mut is_used_custom, 32, 6);
     custom_strings_owned.push(b"Idotaccent".to_vec());
     is_used_custom.push(true);
-    push_unused(38, 2);
+    push_unused(&mut custom_strings_owned, &mut is_used_custom, 38, 2);
 
     let custom_strings: Vec<&[u8]> = custom_strings_owned.iter().map(Vec::as_slice).collect();
 
     // Standard ASCII SIDs (Adobe Tech Note #5176 Annex A: printable ASCII c -> SID c - 31).
-    let ascii_chars: [u8; 11] = [
-        b' ', b'a', b'd', b'e', b'g', b'i', b'l', b'm', b'o', b'p', b'r',
-    ];
+    let ascii_chars: [u8; 11] = *b" adegilmopr";
     let mut charset_sids: Vec<u16> = Vec::new();
     for ch in ascii_chars {
         charset_sids.push(u16::from(ch - 31));
