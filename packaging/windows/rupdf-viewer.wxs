@@ -3,8 +3,11 @@
   <?ifndef ProgramFilesFolder?>
     <?define ProgramFilesFolder = "ProgramFiles6432Folder"?>
   <?endif?>
+  <?ifndef Version?>
+    <?define Version = "0.1.0.4"?>
+  <?endif?>
   <?ifndef BuildVersion?>
-    <?define BuildVersion = "$(var.Version)"?>
+    <?define BuildVersion = "0.1.0-beta.4"?>
   <?endif?>
   <?ifndef ReleaseDate?>
     <?define ReleaseDate = "2026-12-30"?>

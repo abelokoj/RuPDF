@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rupdf_codec::encode_flate;
 use rupdf_core::CancelToken;
-use rupdf_font::cmap::write_to_unicode;
+use rupdf_font::cmap::{CMap, NoCMaps, write_to_unicode};
 use rupdf_font::encoding::{BaseEncoding, Encoding};
 use rupdf_font::subset::{
     CffContainer, CffKeying, CmapPolicy, EmbedOptions, FontFileKind, font_file,
@@ -95,6 +95,7 @@ pub fn resubset_fonts(
     } else {
         HashSet::new()
     };
+    let all_descriptor_referrers = descriptor_referrers(file);
 
     // 1. Collect used glyph IDs per embedded font descriptor across every page so multiple font
     // dictionaries sharing one `/FontDescriptor` union their glyph sets safely, and record each
@@ -103,7 +104,9 @@ pub fn resubset_fonts(
     struct FontPlan {
         font_ref: ObjRef,
         is_composite: bool,
+        is_identity_cmap: bool,
         has_to_unicode: bool,
+        to_unicode_cmap: Option<CMap>,
         uniform_code_len: Option<u8>,
         simple_encoding: Option<Encoding>,
         used_code_glyphs: BTreeMap<u32, u32>,
@@ -137,6 +140,7 @@ pub fn resubset_fonts(
                 continue;
             };
             let is_composite = is_composite_font(file, &font_dict);
+            let is_identity_cmap = is_identity_composite(file, &font_dict);
             let is_two_byte = is_two_byte_composite(file, &font_dict);
             let has_to_unicode = font_dict.contains_key("ToUnicode");
             let entry = by_descriptor
@@ -162,7 +166,9 @@ pub fn resubset_fonts(
                 .or_insert_with(|| FontPlan {
                     font_ref,
                     is_composite,
+                    is_identity_cmap,
                     has_to_unicode,
+                    to_unicode_cmap: parse_font_to_unicode(file, &font_dict),
                     uniform_code_len: Some(if is_two_byte { 2 } else { 1 }),
                     simple_encoding: (!is_composite)
                         .then(|| read_simple_encoding(file, &font_dict)),
@@ -244,6 +250,56 @@ pub fn resubset_fonts(
         };
 
         report.fonts_inspected += 1;
+
+        // If another font dictionary in the file (e.g. an AcroForm font, rollover/down
+        // appearance, or unvisited stream) shares this `/FontDescriptor`, skip subsetting so
+        // its glyphs are never stripped.
+        if let Some(referrers) = all_descriptor_referrers.get(&desc_ref.number)
+            && referrers.iter().any(|id| !entry.fonts.contains_key(id))
+        {
+            file.diagnostics().warn(format!(
+                "font {} not resubsetted: font descriptor is shared with an unvisited or protected font dictionary",
+                entry.font_name
+            ));
+            continue;
+        }
+
+        // Preserve `cmap` whenever any referencing font's `/ToUnicode` is absent, unparseable,
+        // or incomplete for the codes actually drawn on pages.
+        for plan in entry.fonts.values() {
+            let tu_complete = plan.has_to_unicode
+                && plan.to_unicode_cmap.as_ref().is_some_and(|cmap| {
+                    plan.used_code_glyphs
+                        .keys()
+                        .all(|&code| cmap.unicode(code).is_some())
+                });
+            if !tu_complete {
+                entry.keep_cmap = true;
+            }
+        }
+
+        // Symbolic simple fonts without a complete `/ToUnicode` rely on raw `post`, `OS/2`, and
+        // symbolic `cmap` subtables for PDFium text copying; skip subsetting them safely.
+        let desc_flags = file.get(&desc_dict, "Flags").as_int().unwrap_or(0);
+        let is_symbolic = desc_flags & 4 != 0 && desc_flags & 32 == 0;
+        if is_symbolic
+            && entry.fonts.values().any(|plan| {
+                !plan.is_composite
+                    && !(plan.has_to_unicode
+                        && plan.to_unicode_cmap.as_ref().is_some_and(|cmap| {
+                            plan.used_code_glyphs
+                                .keys()
+                                .all(|&code| cmap.unicode(code).is_some())
+                        }))
+            })
+        {
+            file.diagnostics().warn(format!(
+                "font {} not resubsetted: symbolic simple font without complete /ToUnicode",
+                entry.font_name
+            ));
+            continue;
+        }
+
         let raw_program = file.stream_bytes(&orig_stream).data;
         if raw_program.is_empty() {
             continue;
@@ -276,10 +332,21 @@ pub fn resubset_fonts(
         if subsetted.kind == FontFileKind::Type1 {
             continue;
         }
+        if subsetted.kind.descriptor_key() != stream_key
+            || (subsetted.kind != FontFileKind::TrueType
+                && subsetted.kind.stream_subtype() != orig_subtype.as_deref())
+        {
+            file.diagnostics().warn(format!(
+                "font {} not resubsetted: subset container kind changed",
+                entry.font_name
+            ));
+            continue;
+        }
 
-        // Verify the subsetted font program retains every used outline, advance width, and
-        // simple-font glyph-name resolution (skipping fonts whose rendering depends on a
-        // dropped TrueType `post` table).
+        // Verify the subsetted font program retains every used outline, advance width,
+        // simple-font glyph-name resolution, and Unicode/glyph-name mapping relied upon when
+        // `/ToUnicode` is absent or incomplete (skipping fonts whose copied text would change
+        // after `post` or `cmap` stripping).
         if let Some(orig) = orig_font.as_ref() {
             let Ok(sub) = Font::from_bytes(Arc::from(subsetted.data.clone()), 0) else {
                 file.diagnostics().warn(format!(
@@ -313,10 +380,11 @@ pub fn resubset_fonts(
                 continue;
             }
 
-            // Fill in any remaining Unicode mappings from the original font's `cmap` before the
-            // original stream is replaced so symbols like Greek letters and primes survive.
+            // Fill in any remaining Unicode mappings from the original font's `cmap` ONLY for
+            // Identity-H/V composite fonts lacking `/ToUnicode` so symbols like Greek letters and
+            // primes survive without altering simple or predefined-CMap fonts.
             for plan in entry.fonts.values_mut() {
-                if !plan.has_to_unicode {
+                if plan.is_composite && plan.is_identity_cmap && !plan.has_to_unicode {
                     for (&code, &gid) in &plan.used_code_glyphs {
                         if plan.code_to_unicode.contains_key(&code) {
                             continue;
@@ -330,14 +398,75 @@ pub fn resubset_fonts(
                     }
                 }
             }
+
+            // Verify every code not already covered by an existing `/ToUnicode` stream retains
+            // identical glyph-name and `cmap` mappings in the subsetted font (otherwise PDFium
+            // text extraction could change when `post` is stripped by TrueType subsetting).
+            let text_fidelity_ok = entry.fonts.values().all(|plan| {
+                let will_synthesize_tu = plan.is_composite
+                    && plan.is_identity_cmap
+                    && !plan.has_to_unicode
+                    && !plan.used_code_glyphs.is_empty()
+                    && plan
+                        .used_code_glyphs
+                        .keys()
+                        .all(|code| plan.code_to_unicode.contains_key(code));
+                for (&code, &gid) in &plan.used_code_glyphs {
+                    if gid == 0 {
+                        continue;
+                    }
+                    if plan
+                        .to_unicode_cmap
+                        .as_ref()
+                        .is_some_and(|cmap| cmap.unicode(code).is_some())
+                    {
+                        continue;
+                    }
+                    let glyph = GlyphId(gid);
+                    let orig_name = orig.glyph_name(glyph);
+                    let sub_name = sub.glyph_name(glyph);
+                    let orig_char = orig.char_for_glyph(glyph);
+                    let sub_char = sub.char_for_glyph(glyph);
+                    if will_synthesize_tu {
+                        // Only rely on synthesized `/ToUnicode` when `orig` had a direct `cmap`
+                        // mapping (not solely a stripped `post` glyph name).
+                        if orig_name.is_some() && sub_name != orig_name && orig_char.is_none() {
+                            return false;
+                        }
+                    } else {
+                        if orig_name.is_some() && sub_name != orig_name {
+                            return false;
+                        }
+                        if orig_char.is_some() && sub_char != orig_char {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if !text_fidelity_ok {
+                file.diagnostics().warn(format!(
+                    "font {} not resubsetted: subset stripped glyph-name or cmap metadata needed for text copy",
+                    entry.font_name
+                ));
+                continue;
+            }
         }
 
-        // Prepare any synthesized `/ToUnicode` CMap streams needed for referencing fonts that
-        // lacked `/ToUnicode` so PDFium and text extractors never lose symbol/math meanings.
+        // Synthesize `/ToUnicode` ONLY for Identity-H/V composite fonts that lacked `/ToUnicode`
+        // and have 100% verified mappings for every used code. Never attach a synthetic
+        // `/ToUnicode` onto simple fonts or predefined-CMap CJK fonts, where doing so would
+        // override PDFium's native `/Encoding` or Adobe character-collection text extraction.
         let mut new_to_unicode_streams: Vec<(ObjRef, Vec<u8>)> = Vec::new();
         for plan in entry.fonts.values() {
-            if !plan.has_to_unicode
-                && !plan.code_to_unicode.is_empty()
+            if plan.is_composite
+                && plan.is_identity_cmap
+                && !plan.has_to_unicode
+                && !plan.used_code_glyphs.is_empty()
+                && plan
+                    .used_code_glyphs
+                    .keys()
+                    .all(|code| plan.code_to_unicode.contains_key(code))
                 && let Some(code_len) = plan.uniform_code_len
                 && matches!(code_len, 1 | 2)
             {
@@ -505,6 +634,50 @@ fn is_composite_font(file: &File, font_dict: &Dict) -> bool {
         || font_dict.contains_key("DescendantFonts")
 }
 
+fn is_identity_composite(file: &File, font_dict: &Dict) -> bool {
+    if !is_composite_font(file, font_dict) {
+        return false;
+    }
+    matches!(
+        read::name(file, font_dict, "Encoding").as_deref(),
+        Some("Identity-H" | "Identity-V")
+    )
+}
+
+fn parse_font_to_unicode(file: &File, font_dict: &Dict) -> Option<CMap> {
+    match file.get(font_dict, "ToUnicode") {
+        Object::Stream(stream) => {
+            let data = file.stream_bytes(&stream).data;
+            CMap::parse(&data, &NoCMaps).ok()
+        }
+        Object::Name(name) => match name.to_text().as_ref() {
+            "Identity-H" | "Identity" => Some(CMap::identity_unicode(WritingMode::Horizontal)),
+            "Identity-V" => Some(CMap::identity_unicode(WritingMode::Vertical)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Maps each `/FontDescriptor` indirect object number to the set of top-level `/Font` indirect
+/// object numbers (simple fonts and `Type0` parent fonts) that refer to it anywhere in `file`.
+fn descriptor_referrers(file: &File) -> BTreeMap<u32, BTreeSet<u32>> {
+    let mut map: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for id in file.object_ids() {
+        let Object::Dict(dict) = file.object(id) else {
+            continue;
+        };
+        let subtype = read::name(file, &dict, "Subtype");
+        if matches!(subtype.as_deref(), Some("CIDFontType0" | "CIDFontType2")) {
+            continue;
+        }
+        if let Some(desc_ref) = find_descriptor_ref(file, &dict) {
+            map.entry(desc_ref.number).or_default().insert(id.number);
+        }
+    }
+    map
+}
+
 fn is_two_byte_composite(file: &File, font_dict: &Dict) -> bool {
     if !is_composite_font(file, font_dict) {
         return false;
@@ -589,7 +762,6 @@ fn find_font_stream(file: &File, desc: &Dict) -> Option<(&'static str, Arc<Strea
 #[cfg(test)]
 mod tests {
     use rupdf_font::FontLibrary;
-    use rupdf_font::cmap::NoCMaps;
 
     use super::*;
     use crate::protect::testing::page_file;
@@ -901,6 +1073,185 @@ mod tests {
         assert_eq!(
             report.fonts_resubsetted, 0,
             "simple TrueType font whose /Differences names rely on the `post` table must not be broken by subsetting"
+        );
+    }
+
+    #[test]
+    fn resubset_never_injects_tounicode_on_simple_fonts_and_skips_symbolic_or_shared() {
+        // 1. Simple non-symbolic WinAnsi font without `post` or `/ToUnicode`: subsetting succeeds
+        //    and MUST NOT inject a synthetic `/ToUnicode` (leaving PDFium's WinAnsi copy intact).
+        let ttf = synthetic_ttf(120);
+        let mut edit = Edit::new(&page_file("", "", ""));
+        let mut ff_dict = Dict::new();
+        ff_dict.set("Length1", read::count(ttf.len()));
+        let ff_ref = edit.add(Stream::new(ff_dict, ttf));
+
+        let mut desc = Dict::new();
+        desc.set("Type", Object::name("FontDescriptor"));
+        desc.set("FontName", Object::name("PlainSimple"));
+        desc.set("Flags", 32);
+        desc.set("FontFile2", ff_ref);
+        let desc_ref = edit.add(desc);
+
+        let mut font = Dict::new();
+        font.set("Type", Object::name("Font"));
+        font.set("Subtype", Object::name("TrueType"));
+        font.set("BaseFont", Object::name("PlainSimple"));
+        font.set("Encoding", Object::name("WinAnsiEncoding"));
+        font.set("FontDescriptor", desc_ref);
+        let font_ref = edit.add(font);
+
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        let content_ref = edit.add(Stream::new(Dict::new(), b"BT /F1 12 Tf (A) Tj ET".to_vec()));
+        let page_id = edit.file().page(0).expect("page").id().expect("id");
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+        })
+        .expect("updates");
+        let file = edit.commit();
+
+        let loader = Loader::new(
+            file.clone(),
+            LoaderOptions {
+                fonts: Arc::new(FontLibrary::new()),
+                cmaps: Arc::new(NoCMaps),
+            },
+        );
+        let (out, report) = resubset_fonts(
+            &file,
+            &loader,
+            &ResubsetOptions::new(),
+            &CancelToken::default(),
+        )
+        .expect("resubsets simple font");
+        assert_eq!(report.fonts_resubsetted, 1);
+        let Object::Dict(out_font) = out.object(font_ref) else {
+            panic!("font dict");
+        };
+        assert!(
+            !out_font.contains_key("ToUnicode"),
+            "simple font without /ToUnicode must NOT receive a synthetic /ToUnicode stream"
+        );
+
+        // 2. Symbolic simple TrueType font without /ToUnicode MUST be skipped safely.
+        let mut edit_sym = Edit::new(&file);
+        edit_sym
+            .update_dict(desc_ref, |d| {
+                d.set("Flags", 4);
+            })
+            .expect("updates descriptor flags");
+        let sym_file = edit_sym.commit();
+        let sym_loader = loader.with_file(sym_file.clone());
+        let (_, sym_report) = resubset_fonts(
+            &sym_file,
+            &sym_loader,
+            &ResubsetOptions::new(),
+            &CancelToken::default(),
+        )
+        .expect("symbolic simple font skipped cleanly");
+        assert_eq!(
+            sym_report.fonts_resubsetted, 0,
+            "symbolic simple font without /ToUnicode must be skipped to preserve text copy"
+        );
+
+        // 3. Shared `/FontDescriptor` with an unvisited second font dictionary MUST be skipped.
+        let mut edit_shared = Edit::new(&file);
+        let mut extra_font = Dict::new();
+        extra_font.set("Type", Object::name("Font"));
+        extra_font.set("Subtype", Object::name("TrueType"));
+        extra_font.set("BaseFont", Object::name("PlainSimple"));
+        extra_font.set("Encoding", Object::name("WinAnsiEncoding"));
+        extra_font.set("FontDescriptor", desc_ref);
+        let _extra_ref = edit_shared.add(extra_font);
+        let shared_file = edit_shared.commit();
+        let shared_loader = loader.with_file(shared_file.clone());
+        let (_, shared_report) = resubset_fonts(
+            &shared_file,
+            &shared_loader,
+            &ResubsetOptions::new(),
+            &CancelToken::default(),
+        )
+        .expect("shared descriptor skipped cleanly");
+        assert_eq!(
+            shared_report.fonts_resubsetted, 0,
+            "descriptor shared with an unvisited font dictionary must be skipped safely"
+        );
+
+        // 4. Composite font with a PARTIAL `/ToUnicode` (maps only <0001>, omits <0002>) MUST keep
+        //    its `cmap` table so <0002> preserves its Unicode mapping after subsetting.
+        let sym_ttf = synthetic_ttf_with_symbol_cmap(120);
+        let mut edit_partial = Edit::new(&page_file("", "", ""));
+        let mut ff2_dict = Dict::new();
+        ff2_dict.set("Length1", read::count(sym_ttf.len()));
+        let ff2_ref = edit_partial.add(Stream::new(ff2_dict, sym_ttf));
+        let mut desc2 = Dict::new();
+        desc2.set("Type", Object::name("FontDescriptor"));
+        desc2.set("FontName", Object::name("PartialTU"));
+        desc2.set("Flags", 4);
+        desc2.set("FontFile2", ff2_ref);
+        let desc2_ref = edit_partial.add(desc2);
+        let mut cid2 = Dict::new();
+        cid2.set("Type", Object::name("Font"));
+        cid2.set("Subtype", Object::name("CIDFontType2"));
+        cid2.set("BaseFont", Object::name("PartialTU"));
+        cid2.set("CIDToGIDMap", Object::name("Identity"));
+        cid2.set("FontDescriptor", desc2_ref);
+        cid2.set("DW", 500);
+        let cid2_ref = edit_partial.add(cid2);
+
+        let mut partial_map = BTreeMap::new();
+        partial_map.insert(1_u32, "\u{03C9}".to_owned());
+        let partial_tu = write_to_unicode(&partial_map, 2);
+        let partial_tu_ref = edit_partial.add(Stream::new(Dict::new(), partial_tu));
+
+        let mut t0 = Dict::new();
+        t0.set("Type", Object::name("Font"));
+        t0.set("Subtype", Object::name("Type0"));
+        t0.set("BaseFont", Object::name("PartialTU"));
+        t0.set("Encoding", Object::name("Identity-H"));
+        t0.set("DescendantFonts", vec![Object::from(cid2_ref)]);
+        t0.set("ToUnicode", partial_tu_ref);
+        let t0_ref = edit_partial.add(t0);
+
+        let mut fonts2 = Dict::new();
+        fonts2.set("F1", t0_ref);
+        let mut res2 = Dict::new();
+        res2.set("Font", fonts2);
+        let content2 = edit_partial.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf <00010002> Tj ET".to_vec(),
+        ));
+        let p2_id = edit_partial.file().page(0).expect("page").id().expect("id");
+        edit_partial
+            .update_dict(p2_id, |d| {
+                d.set("Resources", res2);
+                d.set("Contents", content2);
+            })
+            .expect("updates");
+        let partial_file = edit_partial.commit();
+        let partial_loader = loader.with_file(partial_file.clone());
+        let (partial_out, partial_rep) = resubset_fonts(
+            &partial_file,
+            &partial_loader,
+            &ResubsetOptions::new(),
+            &CancelToken::default(),
+        )
+        .expect("resubsets partial-TU composite font");
+        assert_eq!(partial_rep.fonts_resubsetted, 1);
+        let out_partial_loader = loader.with_file(partial_out);
+        let usage = page_usage(&out_partial_loader, 0, &CancelToken::default()).expect("usage");
+        let decoded: String = usage.fonts[0]
+            .font
+            .decode(&[0x00, 0x01, 0x00, 0x02])
+            .map(|ch| ch.text.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            decoded, "\u{03C9}\u{2032}",
+            "partial /ToUnicode must keep cmap intact so unmapped code <0002> preserves prime"
         );
     }
 

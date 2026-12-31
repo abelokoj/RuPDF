@@ -71,4 +71,4 @@ To mirror RuPDF or a fork on Read the Docs:
 1. Sign in to [readthedocs.org](https://readthedocs.org/) with your GitHub account.
 2. Click **Add project**, select the repository, and keep the default branch (`main`).
 3. Read the Docs registers a webhook and builds automatically from `.readthedocs.yaml`.
-4. Optionally enable **Pull request previews**, tagged release versions (`v0.1.0-beta.3`, `stable`, `latest`), or a custom `CNAME` domain under **Settings**.
+4. Optionally enable **Pull request previews**, tagged release versions (`v0.1.0-beta.4`, `stable`, `latest`), or a custom `CNAME` domain under **Settings**.

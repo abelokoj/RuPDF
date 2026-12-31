@@ -181,6 +181,12 @@ pub(crate) struct Rasterizer {
     mode: AntiAliasing,
     tolerance: f64,
     storage: Storage,
+    /// Cumulative edge/cell work performed by this rasterizer for page-complexity budgeting.
+    work_units: u64,
+    /// Maximum allowed [`Self::work_units`] before aborting early.
+    work_budget: u64,
+    /// Set when [`Self::work_units`] exceeds [`Self::work_budget`].
+    work_overflowed: bool,
 }
 
 impl Rasterizer {
@@ -211,6 +217,9 @@ impl Rasterizer {
                 max_cells: (limit / size_of::<Cell>()).max(MERGE_AT),
                 overflowed: false,
             }),
+            work_units: 0,
+            work_budget: u64::MAX,
+            work_overflowed: false,
         }
     }
 
@@ -240,17 +249,36 @@ impl Rasterizer {
                 cells: dense_cells,
                 stride,
             },
+            work_units: 0,
+            work_budget: u64::MAX,
+            work_overflowed: false,
         }
     }
 
+    /// Caps the edge/cell work this rasterizer may perform before aborting cleanly.
+    pub(crate) const fn set_work_budget(&mut self, budget: u64) {
+        self.work_budget = budget;
+    }
+
+    /// Returns the cumulative edge/cell work performed by this rasterizer so far.
+    pub(crate) const fn work_units(&self) -> u64 {
+        self.work_units
+    }
+
+    /// Whether this rasterizer exceeded its per-page drawing complexity budget.
+    pub(crate) const fn is_work_overflowed(&self) -> bool {
+        self.work_overflowed
+    }
+
     pub(crate) fn is_overflowed(&self) -> bool {
-        matches!(
-            self.storage,
-            Storage::Sparse(SparseStorage {
-                overflowed: true,
-                ..
-            })
-        )
+        self.work_overflowed
+            || matches!(
+                self.storage,
+                Storage::Sparse(SparseStorage {
+                    overflowed: true,
+                    ..
+                })
+            )
     }
 
     /// Reserves sparse cell capacity upfront for large multi-segment paths to avoid repeated
@@ -306,6 +334,9 @@ impl Rasterizer {
         let mut start = Vec2::default();
         let mut current: Option<Vec2> = None;
         for segment in path.segments() {
+            if self.is_overflowed() {
+                return;
+            }
             match *segment {
                 PathSegment::MoveTo(point) => {
                     if let Some(from) = current {
@@ -378,6 +409,9 @@ impl Rasterizer {
 
     /// Adds one edge.
     pub(crate) fn line(&mut self, from: Vec2, to: Vec2) {
+        if self.is_overflowed() {
+            return;
+        }
         let (from, to) = (sane(from), sane(to));
         // Shared edges of neighboring shapes must give the same numbers in either direction.
         let (top, bottom, sign) = if (from.y, from.x) <= (to.y, to.x) {
@@ -385,6 +419,16 @@ impl Rasterizer {
         } else {
             (to, from, -1)
         };
+        let edge_cost = if top.y == bottom.y {
+            1_u64 + ((bottom.x - top.x).abs().min(1e6) as u64)
+        } else {
+            1_u64
+        };
+        self.work_units = self.work_units.saturating_add(edge_cost);
+        if self.work_units > self.work_budget {
+            self.work_overflowed = true;
+            return;
+        }
         if top.y == bottom.y {
             if self.mode == AntiAliasing::AnyPartOfPixel {
                 self.touch_row(top, bottom);
@@ -609,6 +653,14 @@ impl Rasterizer {
 
     #[inline(always)]
     fn add(&mut self, row: i32, x: i32, cover: i32, area: i32, touches: bool) {
+        if self.work_overflowed {
+            return;
+        }
+        self.work_units = self.work_units.saturating_add(1);
+        if self.work_units > self.work_budget {
+            self.work_overflowed = true;
+            return;
+        }
         match &mut self.storage {
             Storage::Dense { cells, stride } => {
                 if cover == 0
@@ -667,6 +719,12 @@ impl Rasterizer {
         let Storage::Sparse(mut sparse) = self.storage else {
             return (Ok(Coverage::default()), Vec::new());
         };
+        if self.work_overflowed {
+            return (
+                Err(DeviceError::LimitExceeded("page drawing complexity")),
+                sparse.cells,
+            );
+        }
         let rows = self.window.height() as usize;
         sparse.merge(rows);
         if sparse.overflowed {

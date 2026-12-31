@@ -121,17 +121,42 @@ impl Descriptor {
             (false, false) => "",
         };
         let has_sample = |font: &Font| language.is_none() || font.glyph_for_char(sample).is_some();
-        let named = (!name.is_empty())
-            .then(|| fonts.find(name, &query))
-            .flatten();
-        let font = named
+        let allow_system = !scope.loader().skip_system_fonts();
+        let alias = bundled_alias_standard14(name, query.weight >= 600, is_italic);
+
+        // 1. Honor caller-added fonts, custom AssetSource fonts, and exact standard-14 bundled
+        //    names FIRST without touching host system fonts.
+        // 2. Map common Windows/Office/Linux/PDF aliases (Arial, TimesNewRoman, CourierNew,
+        //    Calibri, Cambria, Verdana, Georgia, Tahoma, Liberation*, DejaVu*, Nimbus*, Symbol,
+        //    ZapfDingbats) directly to bundled Base35 fonts without triggering OS font discovery.
+        // 3. Only consult host system fonts if not covered by bundled fonts (and allowed).
+        let font = (!name.is_empty())
+            .then(|| fonts.find_without_system(name, &query))
+            .flatten()
             .filter(has_sample)
             .or_else(|| {
-                fonts
-                    .standard14(&format!("{family}{style}"))
+                alias
+                    .and_then(|std_name| fonts.standard14_without_system(std_name))
                     .filter(has_sample)
             })
-            .or_else(|| fonts.fallback(sample, &query))?;
+            .or_else(|| {
+                (allow_system && !name.is_empty())
+                    .then(|| fonts.find(name, &query))
+                    .flatten()
+                    .filter(has_sample)
+            })
+            .or_else(|| {
+                fonts
+                    .standard14_without_system(&format!("{family}{style}"))
+                    .filter(has_sample)
+            })
+            .or_else(|| {
+                if allow_system {
+                    fonts.fallback(sample, &query)
+                } else {
+                    fonts.fallback_without_system(sample, &query)
+                }
+            })?;
         let style = SyntheticStyle {
             embolden: if query.weight >= 600 && !font.is_bold() {
                 SyntheticStyle::BOLD_STRENGTH
@@ -149,6 +174,116 @@ impl Descriptor {
         } else {
             font.with_synthetic(style)
         })
+    }
+}
+
+/// Maps common Windows, Office, Linux, and PDF font family names (including bold/italic/PS/MT
+/// variants and subset prefixes) to their bundled Base35 standard-14 equivalent so non-embedded
+/// Western fonts resolve immediately without triggering host OS font discovery.
+pub(super) fn bundled_alias_standard14(
+    name: &str,
+    is_bold: bool,
+    is_italic: bool,
+) -> Option<&'static str> {
+    let bare = match name.split_once('+') {
+        Some((tag, rest))
+            if tag.len() == 6
+                && tag.bytes().all(|b| b.is_ascii_uppercase())
+                && !rest.is_empty() =>
+        {
+            rest
+        }
+        _ => name,
+    };
+    let lower = bare.to_ascii_lowercase();
+    let bold = is_bold
+        || lower.contains("bold")
+        || lower.contains("black")
+        || lower.contains("heavy")
+        || lower.contains("demi")
+        || lower.contains("semi");
+    let italic = is_italic
+        || lower.contains("italic")
+        || lower.contains("oblique")
+        || lower.contains("slant");
+    let normalized: String = lower
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(char::from)
+        .collect();
+    if normalized.is_empty() {
+        return None;
+    }
+
+    const SUFFIXES: [&str; 22] = [
+        "bolditalic",
+        "boldoblique",
+        "semibold",
+        "demibold",
+        "condensed",
+        "narrow",
+        "regular",
+        "normal",
+        "oblique",
+        "italic",
+        "slanted",
+        "medium",
+        "roman",
+        "heavy",
+        "black",
+        "light",
+        "book",
+        "bold",
+        "psmt",
+        "std",
+        "pro",
+        "ps",
+    ];
+    let mut stem = normalized.as_str();
+    loop {
+        let next = SUFFIXES
+            .iter()
+            .find_map(|s| stem.strip_suffix(s))
+            .or_else(|| stem.strip_suffix("mt"))
+            .or_else(|| stem.strip_suffix("ms"));
+        match next {
+            Some(trimmed) if !trimmed.is_empty() => stem = trimmed,
+            _ => break,
+        }
+    }
+
+    let pick = |names: [&'static str; 4]| names[usize::from(bold) + 2 * usize::from(italic)];
+    match stem {
+        "helvetica" | "arial" | "arialunicode" | "calibri" | "verdana" | "tahoma" | "trebuchet"
+        | "segoeui" | "aptos" | "liberationsans" | "dejavusans" | "nimbussans" | "nimbussansl"
+        | "freesans" | "arimo" | "carlito" | "opensans" | "roboto" | "cantarell"
+        | "helveticaneue" | "swiss" => Some(pick([
+            "Helvetica",
+            "Helvetica-Bold",
+            "Helvetica-Oblique",
+            "Helvetica-BoldOblique",
+        ])),
+        "times" | "timesroman" | "timesnewroman" | "cambria" | "georgia" | "palatino"
+        | "palatinolinotype" | "bookantiqua" | "garamond" | "century" | "liberationserif"
+        | "dejavuserif" | "nimbusroman" | "nimbusromanno9l" | "freeserif" | "tinos" | "caladea" => {
+            Some(pick([
+                "Times-Roman",
+                "Times-Bold",
+                "Times-Italic",
+                "Times-BoldItalic",
+            ]))
+        }
+        "courier" | "couriernew" | "consolas" | "lucidaconsole" | "menlo" | "monaco"
+        | "liberationmono" | "dejavusansmono" | "dejavumono" | "nimbusmono" | "nimbusmonol"
+        | "freemono" | "cousine" => Some(pick([
+            "Courier",
+            "Courier-Bold",
+            "Courier-Oblique",
+            "Courier-BoldOblique",
+        ])),
+        "symbol" | "standardsymbols" | "standardsymbolsl" => Some("Symbol"),
+        "zapfdingbats" | "itczapfdingbats" | "d050000l" => Some("ZapfDingbats"),
+        _ => None,
     }
 }
 

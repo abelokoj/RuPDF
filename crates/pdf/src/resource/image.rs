@@ -12,7 +12,7 @@ use rupdf_color::{ColorSpace, ColorSpaceKind};
 use rupdf_core::{BitReader, Cache, CancelToken};
 use rupdf_display::{
     EncodedImage, EncodedKind, Image, ImageKind, ImageRequest, ImageSource, ImageSourceError,
-    Interpolation, Raster, RasterSamples,
+    Interpolation, PackedBitmap, Raster, RasterSamples,
 };
 
 use super::ResourceError;
@@ -667,6 +667,126 @@ impl ImageSource for PdfImage {
         Ok(self.rasters.insert(key, raster, cost))
     }
 
+    fn decode_packed_1bit(
+        &self,
+        limit: usize,
+        cancel: &CancelToken,
+    ) -> Result<Option<PackedBitmap>, ImageSourceError> {
+        if self.bits != 1
+            || self.is_indexed
+            || self.color_key.is_some()
+            || self.alpha != AlphaUse::Ignore
+            || self.maps.len() != 1
+            || self.width == 0
+            || self.height == 0
+            || matches!(self.coding, Coding::Picture { .. })
+        {
+            return Ok(None);
+        }
+        let is_inverted = match self.maps[0] {
+            [a, b] if a == 0.0 && b == 1.0 => false,
+            [a, b] if a == 1.0 && b == 0.0 => true,
+            _ => return Ok(None),
+        };
+        let row_bytes = (self.width as usize).div_ceil(8);
+        let height = self.height as usize;
+        let packed_len = row_bytes
+            .checked_mul(height)
+            .ok_or(ImageSourceError::Codec(CodecError::LimitExceeded))?;
+        let effective_limit = limit.min(self.file.limits().max_bitmap);
+        if packed_len > effective_limit {
+            return Err(ImageSourceError::Codec(CodecError::LimitExceeded));
+        }
+        cancel.check()?;
+
+        let input = self.file.stream_bytes(&self.stream);
+        cancel.check()?;
+        let mut error = input.error;
+        let (mut data, stride) = match &self.coding {
+            Coding::Ccitt(params) => {
+                // Flip `black_is_1` before decoding when `/Decode` inverts polarity so the
+                // CCITT decoder produces final polarity in one pass without an extra XOR loop.
+                let ccitt = CcittParams {
+                    black_is_1: params.black_is_1 != is_inverted,
+                    ..*params
+                };
+                let stride = (ccitt.columns as usize).div_ceil(8);
+                let decode_limit = stride.saturating_mul(height).min(effective_limit);
+                let decoded =
+                    rupdf_codec::decode(&input.data, &Filter::CcittFax(ccitt), decode_limit);
+                error = decoded.error.or(error);
+                (decoded.data, stride)
+            }
+            Coding::Jbig2 { globals } => {
+                let mut page =
+                    jbig2::decode_embedded(&input.data, globals.as_deref(), effective_limit);
+                error = page.error.take().or(error);
+                let stride = (page.width as usize).div_ceil(8);
+                let mut bytes = std::mem::take(&mut page.data);
+                // JBIG2 outputs 1 = black; PDF raw samples expect 0 = black (1 inversion), and
+                // an inverted `/Decode` cancels that inversion completely.
+                if !is_inverted {
+                    invert_bytes_fast(&mut bytes);
+                }
+                (bytes, stride)
+            }
+            Coding::Raw => {
+                let mut bytes = input.data;
+                if bytes.len() > packed_len {
+                    bytes.truncate(packed_len);
+                }
+                if is_inverted {
+                    invert_bytes_fast(&mut bytes);
+                }
+                (bytes, row_bytes)
+            }
+            Coding::Picture { .. } => return Ok(None),
+        };
+        if data.is_empty() {
+            let error = error.unwrap_or(CodecError::Corrupt("image without data"));
+            return Err(error.into());
+        }
+        if stride < row_bytes || data.len() < stride.saturating_mul(height) {
+            self.warn(&error.unwrap_or(CodecError::Corrupt("too few samples")));
+        }
+
+        // Truncated streams pad missing pixels with `self.fill[0]`: 0 for stencils and plain
+        // grayscale, 1 (255) for inverted grayscale/soft masks.
+        let pad_byte = if !self.is_stencil && is_inverted {
+            0xFF_u8
+        } else {
+            0x00_u8
+        };
+        let packed = if stride == row_bytes {
+            if data.len() >= packed_len {
+                data.truncate(packed_len);
+            } else {
+                data.resize(packed_len, pad_byte);
+            }
+            data
+        } else {
+            let mut normalized = vec![pad_byte; packed_len];
+            let copy_len = stride.min(row_bytes);
+            for y in 0..height {
+                let src_start = y.saturating_mul(stride);
+                if src_start >= data.len() {
+                    break;
+                }
+                let src_end = src_start.saturating_add(copy_len).min(data.len());
+                let dst_start = y * row_bytes;
+                normalized[dst_start..dst_start + (src_end - src_start)]
+                    .copy_from_slice(&data[src_start..src_end]);
+            }
+            normalized
+        };
+
+        Ok(Some(PackedBitmap {
+            width: self.width,
+            height: self.height,
+            data: packed,
+        }))
+    }
+
     /// Returns the stored data if its samples mean colors just as they are.
     fn encoded(&self) -> Option<EncodedImage> {
         // How writers store the polarity of a stencil is up to them.
@@ -1106,6 +1226,18 @@ impl PdfImage {
             }
         }
         Ok(raster(out))
+    }
+}
+
+/// Inverts every byte in `bytes` using 64-bit word operations.
+fn invert_bytes_fast(bytes: &mut [u8]) {
+    let (chunks, rem) = bytes.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        *chunk = (!word).to_ne_bytes();
+    }
+    for byte in rem {
+        *byte = !*byte;
     }
 }
 
@@ -1614,5 +1746,219 @@ mod tests {
                                /Filter /FlateDecode \
                                /DecodeParms << /Predictor 12 /Colors 1 /BitsPerComponent 8 /Columns 1 >>";
         assert_eq!(samples(one_col_entries, &one_col_flate), one_col_pixels);
+    }
+
+    fn expand_packed_to_bytes(packed: &PackedBitmap) -> Vec<u8> {
+        let row_bytes = (packed.width as usize).div_ceil(8);
+        let mut out = Vec::with_capacity(packed.width as usize * packed.height as usize);
+        for y in 0..packed.height as usize {
+            let row = &packed.data[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..packed.width as usize {
+                let bit = (row[x >> 3] >> (7 - (x & 7))) & 1;
+                out.push(if bit != 0 { 255 } else { 0 });
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decode_packed_1bit_matches_decode_across_real_pdf_scans_and_stencils() {
+        use crate::PdfDocument;
+        use crate::syntax::Edit;
+        use rupdf_display::{Event, PageOptions, PagedDocument};
+
+        // Build a real PDF containing 1-bit CCITT (normal & inverted), 1-bit Flate with
+        // non-byte-aligned width (13x5, normal & inverted), 1-bit stencil masks (default &
+        // inverted /Decode), and color-key / indexed / fractional-Decode fallbacks.
+        let ccitt_bits = [0xAA_u8, 0x55, 0xF0, 0x0F, 0x81, 0x42];
+        let ccitt_encoded = encode_ccitt_g4(&ccitt_bits, 16, 3).expect("ccitt g4 data");
+        let flate_raw = vec![
+            0xD5_u8, 0xA0, // row 0 (13 bits: 11010101 10100...)
+            0x2A, 0x50, // row 1
+            0xFF, 0xF8, // row 2
+            0x00, 0x00, // row 3
+            0x96, 0x38, // row 4
+        ];
+        let flate_encoded = encode_flate(&flate_raw, 6);
+
+        let mut edit = Edit::new(&File::empty());
+        let mut add_img = |dict: Dict, data: Vec<u8>| edit.add(Stream::new(dict, data));
+
+        let make_ccitt = |decode_inv: bool, black_is_1: bool| -> (Dict, Vec<u8>) {
+            let mut parms = Dict::new();
+            parms.set("K", -1);
+            parms.set("Columns", 16);
+            parms.set("BlackIs1", black_is_1);
+            let mut d = Dict::new();
+            d.set("Type", Object::name("XObject"));
+            d.set("Subtype", Object::name("Image"));
+            d.set("Width", 16);
+            d.set("Height", 3);
+            d.set("BitsPerComponent", 1);
+            d.set("ColorSpace", Object::name("DeviceGray"));
+            d.set("Filter", Object::name("CCITTFaxDecode"));
+            d.set("DecodeParms", parms);
+            if decode_inv {
+                d.set("Decode", vec![Object::Int(1), Object::Int(0)]);
+            }
+            (d, ccitt_encoded.clone())
+        };
+
+        let (d0, p0) = make_ccitt(false, true);
+        let ccitt_norm = add_img(d0, p0);
+        let (d1, p1) = make_ccitt(true, true);
+        let ccitt_inv = add_img(d1, p1);
+        let (d2, p2) = make_ccitt(false, false);
+        let ccitt_b0 = add_img(d2, p2);
+        let (d3, p3) = make_ccitt(true, false);
+        let ccitt_b0_inv = add_img(d3, p3);
+
+        let mut flate_norm_d = Dict::new();
+        flate_norm_d.set("Type", Object::name("XObject"));
+        flate_norm_d.set("Subtype", Object::name("Image"));
+        flate_norm_d.set("Width", 13);
+        flate_norm_d.set("Height", 5);
+        flate_norm_d.set("BitsPerComponent", 1);
+        flate_norm_d.set("ColorSpace", Object::name("DeviceGray"));
+        flate_norm_d.set("Filter", Object::name("FlateDecode"));
+        let flate_norm = add_img(flate_norm_d.clone(), flate_encoded.clone());
+
+        let mut flate_inv_d = flate_norm_d.clone();
+        flate_inv_d.set("Decode", vec![Object::Int(1), Object::Int(0)]);
+        let flate_inv = add_img(flate_inv_d, flate_encoded.clone());
+
+        let mut stencil_def_d = Dict::new();
+        stencil_def_d.set("Type", Object::name("XObject"));
+        stencil_def_d.set("Subtype", Object::name("Image"));
+        stencil_def_d.set("ImageMask", true);
+        stencil_def_d.set("Width", 13);
+        stencil_def_d.set("Height", 5);
+        stencil_def_d.set("BitsPerComponent", 1);
+        stencil_def_d.set("Filter", Object::name("FlateDecode"));
+        let stencil_def = add_img(stencil_def_d.clone(), flate_encoded.clone());
+
+        let mut stencil_inv_d = stencil_def_d;
+        stencil_inv_d.set("Decode", vec![Object::Int(1), Object::Int(0)]);
+        let stencil_inv = add_img(stencil_inv_d, flate_encoded);
+
+        let mut ckey_d = flate_norm_d.clone();
+        ckey_d.set("Mask", vec![Object::Int(0), Object::Int(0)]);
+        let ckey_img = add_img(ckey_d, encode_flate(&flate_raw, 6));
+
+        let mut frac_d = flate_norm_d;
+        frac_d.set("Decode", vec![Object::Real(0.2), Object::Real(0.8)]);
+        let frac_img = add_img(frac_d, encode_flate(&flate_raw, 6));
+
+        let mut xobjs = Dict::new();
+        for (name, r) in [
+            ("I0", ccitt_norm),
+            ("I1", ccitt_inv),
+            ("I2", ccitt_b0),
+            ("I3", ccitt_b0_inv),
+            ("I4", flate_norm),
+            ("I5", flate_inv),
+            ("I6", stencil_def),
+            ("I7", stencil_inv),
+            ("I8", ckey_img),
+            ("I9", frac_img),
+        ] {
+            xobjs.set(name, r);
+        }
+        let mut res = Dict::new();
+        res.set("XObject", xobjs);
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"/I0 Do /I1 Do /I2 Do /I3 Do /I4 Do /I5 Do /I6 Do /I7 Do /I8 Do /I9 Do".to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+        let doc = PdfDocument::from(edit.commit());
+
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("display list");
+        let images: Vec<Image> = list
+            .events()
+            .filter_map(|e| match e {
+                Event::FillImage { image, .. } | Event::FillStencil { image, .. } => {
+                    Some(image.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 10, "expected all 10 images in display list");
+
+        let cancel = CancelToken::new();
+        // First 8 images MUST take the packed 1-bit fast path and match `decode()` pixel-for-pixel.
+        for (idx, image) in images[..8].iter().enumerate() {
+            let packed = image
+                .decode_packed_1bit(1 << 20, &cancel)
+                .expect("packed decode ok")
+                .unwrap_or_else(|| panic!("image #{idx} must return Some(PackedBitmap)"));
+            let raster = image.decode(FULL, &cancel).expect("full decode ok");
+            assert_eq!(
+                expand_packed_to_bytes(&packed),
+                eight(&raster),
+                "image #{idx} packed 1-bit pixels must match full decode() pixel-for-pixel"
+            );
+        }
+
+        // Color-key masked (I8) and fractional /Decode (I9) MUST fall back cleanly with Ok(None).
+        assert!(
+            images[8]
+                .decode_packed_1bit(1 << 20, &cancel)
+                .expect("color-key ok")
+                .is_none(),
+            "color-key masked image must return Ok(None)"
+        );
+        assert!(
+            images[9]
+                .decode_packed_1bit(1 << 20, &cancel)
+                .expect("fractional decode ok")
+                .is_none(),
+            "non-binary /Decode image must return Ok(None)"
+        );
+
+        // Tight limit MUST abort with LimitExceeded before allocating.
+        let limit_err = images[0]
+            .decode_packed_1bit(1, &cancel)
+            .expect_err("limit smaller than packed_len must fail");
+        assert!(matches!(
+            limit_err,
+            ImageSourceError::Codec(CodecError::LimitExceeded)
+        ));
+
+        // Truncated raw 1-bit stream (both normal and inverted) matches `decode()` padding.
+        let trunc_norm = load(
+            "/Width 16 /Height 3 /BitsPerComponent 1 /ColorSpace /DeviceGray",
+            &[0xAA, 0x55],
+        );
+        let trunc_inv = load(
+            "/Width 16 /Height 3 /BitsPerComponent 1 /ColorSpace /DeviceGray /Decode [1 0]",
+            &[0xAA, 0x55],
+        );
+        for (label, img) in [("trunc_norm", trunc_norm), ("trunc_inv", trunc_inv)] {
+            let packed = img
+                .decode_packed_1bit(1 << 20, &cancel)
+                .expect("trunc packed ok")
+                .expect("trunc returns Some");
+            let raster = decode(&img, FULL);
+            assert_eq!(
+                expand_packed_to_bytes(&packed),
+                eight(&raster),
+                "{label} padding must match decode() pixel-for-pixel"
+            );
+        }
     }
 }

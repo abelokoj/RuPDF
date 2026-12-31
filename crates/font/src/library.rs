@@ -203,6 +203,7 @@ impl FontLibrary {
             .min_by_key(|font| query.distance(font))
             .or_else(|| self.asset(name))
             .or_else(|| self.standard14_inner(name, allow_system))
+            .or_else(|| bundled_alias_asset(name, &query).and_then(|asset| self.asset(asset)))
             .or_else(|| {
                 allow_system
                     .then(|| self.system_font(|system| system.by_family(&[name, family], &query)))
@@ -445,6 +446,143 @@ impl Standard {
     }
 }
 
+/// Maps common office, desktop, and URW PDF font aliases directly to bundled Base 35 assets
+/// without initializing host system font scanning.
+///
+/// Official Standard-14 names keep strict semantics in [`standard_font_name`]; this helper covers
+/// metric-compatible and common document families (such as `Calibri`, `Cambria`, `Verdana`,
+/// `Georgia`, `Tahoma`, `TrebuchetMS`, `ArialNarrow`, `Liberation*`, `DejaVu*`, and `Nimbus*`)
+/// before falling back to `fontique`.
+fn bundled_alias_asset(name: &str, query: &FallbackQuery) -> Option<&'static str> {
+    /// Longer prefixes first so narrow/mono variants match before shorter family prefixes.
+    const ALIASES: [(&str, StandardFamily, bool); 55] = [
+        ("liberationsansnarrow", StandardFamily::Helvetica, false),
+        ("liberationsans", StandardFamily::Helvetica, false),
+        ("liberationserif", StandardFamily::Times, false),
+        ("liberationmono", StandardFamily::Courier, false),
+        ("dejavusansmono", StandardFamily::Courier, false),
+        ("dejavusanscondensed", StandardFamily::Helvetica, false),
+        ("dejavusans", StandardFamily::Helvetica, false),
+        ("dejavuserifcondensed", StandardFamily::Times, false),
+        ("dejavuserif", StandardFamily::Times, false),
+        ("nimbussansnarrow", StandardFamily::Helvetica, false),
+        ("nimbussansl", StandardFamily::Helvetica, false),
+        ("nimbussans", StandardFamily::Helvetica, false),
+        ("nimbusromno9l", StandardFamily::Times, false),
+        ("nimbusroman", StandardFamily::Times, false),
+        ("nimbusmonops", StandardFamily::Courier, false),
+        ("nimbusmonol", StandardFamily::Courier, false),
+        ("nimbusmono", StandardFamily::Courier, false),
+        ("standardsymbolsps", StandardFamily::Symbol, false),
+        ("standardsymbolsl", StandardFamily::Symbol, false),
+        ("d050000l", StandardFamily::ZapfDingbats, false),
+        ("arialnarrow", StandardFamily::Helvetica, false),
+        ("arialblack", StandardFamily::Helvetica, true),
+        ("arialroundedmt", StandardFamily::Helvetica, false),
+        ("arialrounded", StandardFamily::Helvetica, false),
+        ("calibri", StandardFamily::Helvetica, false),
+        ("carlito", StandardFamily::Helvetica, false),
+        ("cambria", StandardFamily::Times, false),
+        ("caladea", StandardFamily::Times, false),
+        ("verdana", StandardFamily::Helvetica, false),
+        ("georgia", StandardFamily::Times, false),
+        ("tahoma", StandardFamily::Helvetica, false),
+        ("trebuchetms", StandardFamily::Helvetica, false),
+        ("trebuchet", StandardFamily::Helvetica, false),
+        ("consolas", StandardFamily::Courier, false),
+        ("segoeui", StandardFamily::Helvetica, false),
+        ("candara", StandardFamily::Helvetica, false),
+        ("corbel", StandardFamily::Helvetica, false),
+        ("constantia", StandardFamily::Times, false),
+        ("centurygothic", StandardFamily::Helvetica, false),
+        ("century", StandardFamily::Times, false),
+        ("helveticaneue", StandardFamily::Helvetica, false),
+        ("palatinolinotype", StandardFamily::Times, false),
+        ("palatino", StandardFamily::Times, false),
+        ("bookantiqua", StandardFamily::Times, false),
+        ("garamond", StandardFamily::Times, false),
+        ("notosansmono", StandardFamily::Courier, false),
+        ("notosans", StandardFamily::Helvetica, false),
+        ("notoserif", StandardFamily::Times, false),
+        ("opensans", StandardFamily::Helvetica, false),
+        ("roboto", StandardFamily::Helvetica, false),
+        ("timesnewroman", StandardFamily::Times, false),
+        ("couriernew", StandardFamily::Courier, false),
+        ("arial", StandardFamily::Helvetica, false),
+        ("helvetica", StandardFamily::Helvetica, false),
+        ("courier", StandardFamily::Courier, false),
+    ];
+    /// Longest suffixes first so compound modifiers strip cleanly.
+    const MODIFIERS: [(&str, bool, bool); 37] = [
+        ("bolditalic", true, true),
+        ("boldoblique", true, true),
+        ("semibold", true, false),
+        ("demibold", true, false),
+        ("extrabold", true, false),
+        ("ultrabold", true, false),
+        ("extralight", false, false),
+        ("condensed", false, false),
+        ("compressed", false, false),
+        ("extended", false, false),
+        ("expanded", false, false),
+        ("unicode", false, false),
+        ("regular", false, false),
+        ("oblique", false, true),
+        ("slanted", false, true),
+        ("display", false, false),
+        ("narrow", false, false),
+        ("normal", false, false),
+        ("medium", false, false),
+        ("italic", false, true),
+        ("roman", false, false),
+        ("light", false, false),
+        ("heavy", true, false),
+        ("black", true, false),
+        ("psmt", false, false),
+        ("bold", true, false),
+        ("book", false, false),
+        ("thin", false, false),
+        ("text", false, false),
+        ("std", false, false),
+        ("pro", false, false),
+        ("ps", false, false),
+        ("mt", false, false),
+        ("ms", false, false),
+        ("lt", false, false),
+        ("bi", true, true),
+        ("bd", true, false),
+    ];
+    let key = normalized(without_subset_tag(name));
+    let (mut rest, family, implied_bold) = ALIASES
+        .iter()
+        .find_map(|&(prefix, family, bold)| Some((key.strip_prefix(prefix)?, family, bold)))?;
+    let mut name_bold = implied_bold;
+    let mut name_italic = false;
+    while !rest.is_empty() {
+        let Some((next, bold, italic)) = MODIFIERS
+            .iter()
+            .find_map(|&(token, bold, italic)| Some((rest.strip_prefix(token)?, bold, italic)))
+            .or_else(|| rest.strip_prefix("it").map(|next| (next, false, true)))
+            .or_else(|| rest.strip_prefix("rg").map(|next| (next, false, false)))
+        else {
+            return None;
+        };
+        rest = next;
+        name_bold |= bold;
+        name_italic |= italic;
+    }
+    let has_styles = !matches!(
+        family,
+        StandardFamily::Symbol | StandardFamily::ZapfDingbats
+    );
+    let standard = Standard {
+        family,
+        is_bold: has_styles && (name_bold || query.weight >= 600),
+        is_italic: has_styles && (name_italic || query.italic),
+    };
+    Some(standard.asset())
+}
+
 /// The styles a font name mentions.
 struct StyleWords {
     bold: bool,
@@ -567,11 +705,33 @@ fn asset_names(character: char, query: &FallbackQuery) -> Vec<String> {
         ));
     }
     let general: &[&str] = if query.monospace {
-        &["NotoSansMono", "NotoSans", "NotoSerif", "CharisSIL"]
+        &[
+            "NotoSansMono",
+            "NotoSans",
+            "NotoSerif",
+            "CharisSIL",
+            "NimbusMonoPS",
+            "NimbusSans",
+            "NimbusRoman",
+        ]
     } else if query.serif {
-        &["CharisSIL", "NotoSerif", "NotoSans"]
+        &[
+            "CharisSIL",
+            "NotoSerif",
+            "NotoSans",
+            "NimbusRoman",
+            "NimbusSans",
+            "NimbusMonoPS",
+        ]
     } else {
-        &["NotoSans", "NotoSerif", "CharisSIL"]
+        &[
+            "NotoSans",
+            "NotoSerif",
+            "CharisSIL",
+            "NimbusSans",
+            "NimbusRoman",
+            "NimbusMonoPS",
+        ]
     };
     let symbols: &[&str] = &[
         "NotoSansSymbols",
@@ -581,6 +741,8 @@ fn asset_names(character: char, query: &FallbackQuery) -> Vec<String> {
         "NotoColorEmoji",
         "NotoEmoji",
         "DroidSansFallback",
+        "StandardSymbolsPS",
+        "D050000L",
     ];
     // Text fonts have a few emoji and arrows too, but the special fonts draw them better.
     let is_pictograph = matches!(character, '\u{1f000}'..='\u{1faff}');
@@ -863,6 +1025,74 @@ mod tests {
                 .get()
                 .is_none(),
             "*_without_system lookups must never initialize system fonts"
+        );
+    }
+
+    #[test]
+    fn common_office_and_pdf_aliases_resolve_to_bundled_without_system_scan() {
+        let library = FontLibrary::bundled().with_system_fonts();
+        let cases = [
+            ("Arial", "Helvetica"),
+            ("Arial-BoldMT", "Helvetica-Bold"),
+            ("TimesNewRomanPSMT", "Times-Roman"),
+            ("CourierNewPSMT", "Courier"),
+            ("Calibri", "Helvetica"),
+            ("Calibri-Bold", "Helvetica-Bold"),
+            ("Calibri-Italic", "Helvetica-Oblique"),
+            ("Calibri-BoldItalic", "Helvetica-BoldOblique"),
+            ("ABCDEF+Calibri,Bold", "Helvetica-Bold"),
+            ("Cambria", "Times-Roman"),
+            ("Cambria-Bold", "Times-Bold"),
+            ("Verdana", "Helvetica"),
+            ("Georgia", "Times-Roman"),
+            ("Georgia-Italic", "Times-Italic"),
+            ("Tahoma", "Helvetica"),
+            ("TrebuchetMS", "Helvetica"),
+            ("ArialNarrow", "Helvetica"),
+            ("ArialNarrow-Bold", "Helvetica-Bold"),
+            ("Arial-Black", "Helvetica-Bold"),
+            ("LiberationSans", "Helvetica"),
+            ("LiberationSerif-Bold", "Times-Bold"),
+            ("LiberationMono", "Courier"),
+            ("DejaVuSans", "Helvetica"),
+            ("DejaVuSansMono-Bold", "Courier-Bold"),
+            ("DejaVuSerif-Italic", "Times-Italic"),
+            ("NimbusSans-Regular", "Helvetica"),
+            ("NimbusRoman-Bold", "Times-Bold"),
+            ("NimbusMonoPS-Italic", "Courier-Oblique"),
+            ("Consolas", "Courier"),
+            ("Symbol", "Symbol"),
+            ("ZapfDingbats", "ZapfDingbats"),
+        ];
+        for (alias, expected_standard) in cases {
+            let found = library
+                .find(alias, &FallbackQuery::default())
+                .unwrap_or_else(|| panic!("expected bundled alias for {alias}"));
+            let expected = library
+                .standard14(expected_standard)
+                .unwrap_or_else(|| panic!("expected standard14 {expected_standard}"));
+            assert_eq!(
+                found.id(),
+                expected.id(),
+                "{alias} should map to bundled {expected_standard}"
+            );
+        }
+        // Fallback for common Latin and symbol glyphs should also resolve via bundled URW fonts
+        // without initializing `fontique`.
+        assert!(library.fallback('A', &FallbackQuery::default()).is_some());
+        assert!(
+            library
+                .fallback('\u{03B1}', &FallbackQuery::default())
+                .is_some()
+        );
+        assert!(
+            library
+                .system
+                .as_ref()
+                .expect("system fonts configured")
+                .get()
+                .is_none(),
+            "common office/PDF aliases and bundled glyph fallbacks must not initialize system fonts"
         );
     }
 }

@@ -8,7 +8,7 @@ plugins {
 
 val buildVersion = System.getenv("RUPDF_BUILD_VERSION")?.takeIf { it.isNotBlank() }
     ?: findProperty("rupdfVersion")?.toString()?.takeIf { it.isNotBlank() }
-    ?: "0.1.0-beta.3"
+    ?: "0.1.0-beta.4"
 val releaseDate = System.getenv("RUPDF_RELEASE_DATE")?.takeIf { it.isNotBlank() }
     ?: LocalDate.now(ZoneOffset.UTC).toString()
 

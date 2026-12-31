@@ -9,6 +9,7 @@ repo_url: https://github.com/abelokoj/RuPDF
 edit_uri: edit/main/docs/
 
 exclude_docs: |
+  publishing/readthedocs.md
   ar/README.md
   bn/README.md
   de-DE/README.md
@@ -161,7 +162,6 @@ nav:
       - Java, Android & iOS Bindings: reference/java-android.md
       - WebAssembly & TypeScript: reference/wasm-typescript.md
       - Options & Coordinates: reference/options-and-coords.md
-      - Docs Hosting (GitHub Pages & RTD): publishing/readthedocs.md
   - Trust & Benchmarks:
       - Benchmarks & Verification: benchmarks/index.md
       - Known Limits: reference/known-limits.md

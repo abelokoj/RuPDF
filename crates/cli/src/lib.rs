@@ -4616,4 +4616,377 @@ MIIKDwIBAzCCCcUGCSqGSIb3DQEHAaCCCbYEggmyMIIJrjCCBBoGCSqGSIb3DQEHBqCCBAswggQHAgEA
         assert_eq!(acode, EXIT_CHECK_FAILED);
         assert!(!fs::exists(&absent_out).unwrap_or(false));
     }
+
+    #[test]
+    fn beta4_u01_u04_u06_u07_parallel_text_and_outlier_band_draw_work() {
+        use rupdf_pdf::syntax::write::{WriteOptions, save};
+        use rupdf_pdf::syntax::{Dict, Edit, File as PdfFile, FileSpec, Object as PdfObj, Stream};
+
+        let tmp = TempDir::new("beta4_cli_u01_u04_u06_u07");
+
+        // 1. U-01: `--max-form-expansions` overrides BOTH flat and nested Form XObject limits
+        //    (LaTeX/Typst pattern: outer figure Form calling repeated inner leaf Forms).
+        let nested_pdf = tmp.file("nested_plot.pdf");
+        let mut edit = Edit::new(&PdfFile::empty());
+        let mut font = Dict::new();
+        font.set("Type", PdfObj::name("Font"));
+        font.set("Subtype", PdfObj::name("Type1"));
+        font.set("BaseFont", PdfObj::name("Helvetica"));
+        let font_ref = edit.add(font);
+
+        let mut leaf_dict = Dict::new();
+        leaf_dict.set("Type", PdfObj::name("XObject"));
+        leaf_dict.set("Subtype", PdfObj::name("Form"));
+        leaf_dict.set(
+            "BBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(6),
+                PdfObj::Int(6),
+            ],
+        );
+        let leaf_ref = edit.add(Stream::new(leaf_dict, b"0 0 3 3 re f".to_vec()));
+
+        let mut inner_xobjs = Dict::new();
+        inner_xobjs.set("Leaf", PdfObj::Reference(leaf_ref));
+        let mut inner_fonts = Dict::new();
+        inner_fonts.set("F1", PdfObj::Reference(font_ref));
+        let mut outer_res = Dict::new();
+        outer_res.set("XObject", inner_xobjs);
+        outer_res.set("Font", inner_fonts);
+
+        let mut outer_dict = Dict::new();
+        outer_dict.set("Type", PdfObj::name("XObject"));
+        outer_dict.set("Subtype", PdfObj::name("Form"));
+        outer_dict.set(
+            "BBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(200),
+                PdfObj::Int(120),
+            ],
+        );
+        outer_dict.set("Resources", outer_res);
+        let outer_ref = edit.add(Stream::new(
+            outer_dict,
+            b"/Leaf Do /Leaf Do /Leaf Do /Leaf Do /Leaf Do /Leaf Do BT /F1 12 Tf 20 80 Td (NestedPlotText) Tj ET"
+                .to_vec(),
+        ));
+
+        let mut page_xobjs = Dict::new();
+        page_xobjs.set("Outer", PdfObj::Reference(outer_ref));
+        let mut page_res = Dict::new();
+        page_res.set("XObject", page_xobjs);
+        let page_content = edit.add(Stream::new(Dict::new(), b"/Outer Do".to_vec()));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(200),
+                PdfObj::Int(120),
+            ],
+        );
+        page.set("Resources", page_res);
+        page.set("Contents", page_content);
+        edit.insert_page(0, page).expect("insert nested plot page");
+        save(&edit.commit(), &nested_pdf, &WriteOptions::default()).expect("save nested plot pdf");
+
+        let plot_png = tmp.file("nested_plot.png");
+        let (fail_code, _, fail_err) = exec(&[
+            "draw",
+            "--max-form-expansions",
+            "3",
+            "-F",
+            "png",
+            "-o",
+            &plot_png,
+            &nested_pdf,
+        ]);
+        assert_eq!(fail_code, EXIT_RUNTIME, "expected nested cap: {fail_err}");
+        assert!(
+            fail_err.contains("hint:") && fail_err.contains("--max-form-expansions"),
+            "missing hint for nested form cap: {fail_err}"
+        );
+
+        let (ok_png_code, _, ok_png_err) = exec(&[
+            "draw",
+            "--max-form-expansions",
+            "10",
+            "-F",
+            "png",
+            "-o",
+            &plot_png,
+            &nested_pdf,
+        ]);
+        assert_eq!(ok_png_code, EXIT_OK, "nested draw png stderr: {ok_png_err}");
+
+        let (ok_txt_code, ok_txt_out, ok_txt_err) = exec(&[
+            "draw",
+            "--max-form-expansions",
+            "10",
+            "-F",
+            "txt",
+            &nested_pdf,
+        ]);
+        assert_eq!(ok_txt_code, EXIT_OK, "nested draw txt stderr: {ok_txt_err}");
+        assert!(ok_txt_out.contains("NestedPlotText"));
+
+        let (ok_grep_code, ok_grep_out, ok_grep_err) = exec(&[
+            "grep",
+            "--max-form-expansions",
+            "10",
+            "NestedPlotText",
+            &nested_pdf,
+        ]);
+        assert_eq!(ok_grep_code, EXIT_OK, "nested grep stderr: {ok_grep_err}");
+        assert!(ok_grep_out.contains("NestedPlotText"));
+
+        let (ok_chunks_code, ok_chunks_out, ok_chunks_err) =
+            exec(&["chunks", "--max-form-expansions", "10", &nested_pdf]);
+        assert_eq!(
+            ok_chunks_code, EXIT_OK,
+            "nested chunks stderr: {ok_chunks_err}"
+        );
+        assert!(ok_chunks_out.contains("NestedPlotText"));
+
+        let (ok_intel_code, ok_intel_out, ok_intel_err) = exec(&[
+            "intel",
+            "--layout",
+            "--json",
+            "--max-form-expansions",
+            "10",
+            &nested_pdf,
+        ]);
+        assert_eq!(
+            ok_intel_code, EXIT_OK,
+            "nested intel stderr: {ok_intel_err}"
+        );
+        assert!(ok_intel_out.contains("NestedPlotText"));
+
+        // 2. U-07: Multi-page parallel text extraction (`-T 4` vs `-T 1`) produces byte-identical
+        //    output across txt, md, and json (stdout and buffered file output).
+        let multi_pdf = tmp.file("multi_text.pdf");
+        let mut tedit = Edit::new(&PdfFile::empty());
+        let mut tfont = Dict::new();
+        tfont.set("Type", PdfObj::name("Font"));
+        tfont.set("Subtype", PdfObj::name("Type1"));
+        tfont.set("BaseFont", PdfObj::name("Helvetica"));
+        let tfont_ref = tedit.add(tfont);
+        let mut tfonts = Dict::new();
+        tfonts.set("F1", PdfObj::Reference(tfont_ref));
+        let mut tres = Dict::new();
+        tres.set("Font", tfonts);
+
+        for idx in 1..=6_usize {
+            let mut stream_data = Vec::new();
+            if idx == 2 {
+                // Heavy vector outlier (>32 KB uncompressed stream + >100 filled rects) to
+                // exercise immediate outlier band splitting under multi-threaded raster render.
+                for r in 0..700_usize {
+                    let x = (r % 25) * 8;
+                    let y = (r / 25) * 6;
+                    let rect_op = format!("0.2 0.4 0.7 rg {x} {y} 6 4 re f\n");
+                    stream_data.extend_from_slice(rect_op.as_bytes());
+                }
+            }
+            let text_op =
+                format!("0 g BT /F1 12 Tf 20 260 Td (Page {idx} MarkerToken{idx}) Tj ET\n");
+            stream_data.extend_from_slice(text_op.as_bytes());
+            let cref = tedit.add(Stream::new(Dict::new(), stream_data));
+            let mut p = Dict::new();
+            p.set(
+                "MediaBox",
+                vec![
+                    PdfObj::Int(0),
+                    PdfObj::Int(0),
+                    PdfObj::Int(240),
+                    PdfObj::Int(320),
+                ],
+            );
+            p.set("Resources", tres.clone());
+            p.set("Contents", cref);
+            tedit.insert_page(idx - 1, p).expect("insert multi page");
+        }
+        save(&tedit.commit(), &multi_pdf, &WriteOptions::default()).expect("save multi pdf");
+
+        for fmt in ["txt", "md", "json"] {
+            let (c1, out1, err1) = exec(&["draw", "-F", fmt, "-T", "1", &multi_pdf]);
+            assert_eq!(c1, EXIT_OK, "draw -F {fmt} -T 1 stderr: {err1}");
+            let (c4, out4, err4) = exec(&["draw", "-F", fmt, "-T", "4", &multi_pdf]);
+            assert_eq!(c4, EXIT_OK, "draw -F {fmt} -T 4 stderr: {err4}");
+            assert_eq!(
+                out1, out4,
+                "parallel draw -F {fmt} -T 4 must match -T 1 byte-for-byte"
+            );
+            for idx in 1..=6_usize {
+                assert!(
+                    out4.contains(&format!("MarkerToken{idx}")),
+                    "draw -F {fmt} missing page {idx} marker"
+                );
+            }
+        }
+
+        let txt_file_t1 = tmp.file("out_t1.txt");
+        let txt_file_t4 = tmp.file("out_t4.txt");
+        assert_eq!(
+            exec(&[
+                "draw",
+                "-F",
+                "txt",
+                "-T",
+                "1",
+                "-o",
+                &txt_file_t1,
+                &multi_pdf
+            ])
+            .0,
+            EXIT_OK
+        );
+        assert_eq!(
+            exec(&[
+                "draw",
+                "-F",
+                "txt",
+                "-T",
+                "4",
+                "-o",
+                &txt_file_t4,
+                &multi_pdf
+            ])
+            .0,
+            EXIT_OK
+        );
+        assert_eq!(
+            fs::read(&txt_file_t1).expect("read t1 txt"),
+            fs::read(&txt_file_t4).expect("read t4 txt"),
+            "buffered file output under -T 4 must match -T 1 byte-for-byte"
+        );
+
+        // 3. Multi-threaded raster draw with heavy outlier page matches -T 1 byte-for-byte.
+        let ppm_t1_pat = tmp.file("outlier_t1_%d.ppm");
+        let ppm_t4_pat = tmp.file("outlier_t4_%d.ppm");
+        let (rc1, _, rerr1) = exec(&[
+            "draw",
+            "-F",
+            "ppm",
+            "-r",
+            "72",
+            "-T",
+            "1",
+            "-o",
+            &ppm_t1_pat,
+            &multi_pdf,
+        ]);
+        assert_eq!(rc1, EXIT_OK, "outlier -T 1 stderr: {rerr1}");
+        let (rc4, _, rerr4) = exec(&[
+            "draw",
+            "-F",
+            "ppm",
+            "-r",
+            "72",
+            "-T",
+            "4",
+            "-o",
+            &ppm_t4_pat,
+            &multi_pdf,
+        ]);
+        assert_eq!(rc4, EXIT_OK, "outlier -T 4 stderr: {rerr4}");
+        for idx in 1..=6_usize {
+            let p1 = tmp.file(&format!("outlier_t1_{idx}.ppm"));
+            let p4 = tmp.file(&format!("outlier_t4_{idx}.ppm"));
+            assert_eq!(
+                fs::read(&p1).expect("read t1 ppm"),
+                fs::read(&p4).expect("read t4 ppm"),
+                "page {idx} PPM under -T 4 outlier band-split must match -T 1 byte-for-byte"
+            );
+        }
+
+        // 4. U-04 & U-06: `redact --help`, `rupdf attach --remove` hint on uninspected binary
+        //    attachment, full attachment removal under `--scrub-attachments`, and exit code 3 when
+        //    a redacted term survives in a non-standard PDF Name.
+        let (rh_code, rh_out, _) = exec(&["redact", "--help"]);
+        assert_eq!(rh_code, EXIT_OK);
+        assert!(
+            rh_out.contains("Office, ZIP, PDF, images")
+                && rh_out.contains("non-standard PDF names"),
+            "redact --help must document U-04/U-06 behavior: {rh_out}"
+        );
+
+        let bin_att_pdf = tmp.file("bin_att.pdf");
+        let mut bedit = Edit::new(&PdfFile::empty());
+        let mut bfont = Dict::new();
+        bfont.set("Type", PdfObj::name("Font"));
+        bfont.set("Subtype", PdfObj::name("Type1"));
+        bfont.set("BaseFont", PdfObj::name("Helvetica"));
+        let bfont_ref = bedit.add(bfont);
+        let mut bfonts = Dict::new();
+        bfonts.set("F1", PdfObj::Reference(bfont_ref));
+        let mut bres = Dict::new();
+        bres.set("Font", bfonts);
+        let bcontent = bedit.add(Stream::new(
+            Dict::new(),
+            b"BT /F1 12 Tf 20 80 Td (SecretCode42) Tj ET".to_vec(),
+        ));
+        let mut bpage = Dict::new();
+        bpage.set(
+            "MediaBox",
+            vec![
+                PdfObj::Int(0),
+                PdfObj::Int(0),
+                PdfObj::Int(240),
+                PdfObj::Int(120),
+            ],
+        );
+        bpage.set("Resources", bres);
+        bpage.set("Contents", bcontent);
+        bedit.insert_page(0, bpage).expect("insert bin att page");
+        let mut png_spec = FileSpec::default();
+        png_spec.name = "scan.png".to_owned();
+        png_spec.mime_type = Some("image/png".to_owned());
+        let fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRbinarypayload";
+        let _ = bedit.attach_file(&png_spec, fake_png);
+        save(&bedit.commit(), &bin_att_pdf, &WriteOptions::default()).expect("save bin att pdf");
+
+        let keep_out = tmp.file("bin_att_keep.pdf");
+        let (kcode, kout, kerr) = exec(&[
+            "redact",
+            "--text",
+            "SecretCode42",
+            "--json",
+            "-o",
+            &keep_out,
+            &bin_att_pdf,
+        ]);
+        assert_eq!(kcode, EXIT_CHECK_FAILED, "expected exit 3: {kerr}");
+        assert!(
+            kerr.contains("rupdf attach --remove") && kerr.contains("scan.png"),
+            "warning must name `rupdf attach --remove` and scan.png: {kerr}"
+        );
+        let kj: Value = serde_json::from_str(&kout).expect("keep json");
+        assert_eq!(
+            kj["uninspected_attachments"],
+            serde_json::json!(["scan.png"])
+        );
+
+        let scrub_out = tmp.file("bin_att_scrubbed.pdf");
+        let (scode, sout, serr) = exec(&[
+            "redact",
+            "--text",
+            "SecretCode42",
+            "--scrub-attachments",
+            "--json",
+            "-o",
+            &scrub_out,
+            &bin_att_pdf,
+        ]);
+        assert_eq!(scode, EXIT_OK, "binary --scrub-attachments stderr: {serr}");
+        let sj: Value = serde_json::from_str(&sout).expect("scrub json");
+        assert_eq!(sj["written"], true);
+        assert_eq!(sj["uninspected_attachments"], serde_json::json!([]));
+        assert!(sj["removed_attachments"].as_u64().unwrap_or(0) >= 1);
+    }
 }

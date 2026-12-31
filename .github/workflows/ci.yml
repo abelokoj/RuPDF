@@ -309,7 +309,7 @@ jobs:
           mkdir -p target/jar-stage/META-INF/native/linux-x86_64 /tmp/java-smoke/tmpdir
           cp -R target/java-classes/org target/jar-stage/
           cp target/debug/librupdf_java.so target/jar-stage/META-INF/native/linux-x86_64/librupdf_java.so
-          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.3\n' > /tmp/java-smoke/MANIFEST.MF
+          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.4\n' > /tmp/java-smoke/MANIFEST.MF
           jar cfm /tmp/java-smoke/rupdf-java.jar /tmp/java-smoke/MANIFEST.MF -C target/jar-stage .
           cat << 'EOF' > /tmp/java-smoke/SmokeExample.java
           import java.nio.charset.StandardCharsets;
@@ -816,18 +816,26 @@ jobs:
           target/release/rupdf-parity verapdf-accuracy \
             --dir /tmp/verapdf-full-corpus/staged \
             --out-dir target/parity/verapdf-full \
-            --min-tp 1000 \
-            --max-fp 58 \
-            --min-recall 0.66 \
-            --max-fp-rate 0.061 | tee target/parity/verapdf-full/summary.txt
+            --min-tp 1100 \
+            --max-fp 45 \
+            --min-recall 0.725 \
+            --max-fp-rate 0.048 | tee target/parity/verapdf-full/summary.txt
           {
-            echo "### Full veraPDF Corpus Validator Score (S-04, T-10)"
+            echo "### Full veraPDF Corpus Validator Score (S-04, T-10, U-09)"
             echo '```text'
             grep -E '^(profile|PDF/|TOTAL)' target/parity/verapdf-full/summary.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Run CI performance benchmarks (C-30, T-10)
-        run: target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 1.15 --max-single-ratio 2.5
+      - name: Run CI performance benchmarks (C-30, T-10, U-08)
+        run: |
+          set -euo pipefail
+          target/release/rupdf-parity ci-bench --out-dir target/parity --max-median-ratio 1.15 --max-single-ratio 2.5 | tee target/parity/ci-bench-summary.txt
+          {
+            echo "### CI Performance Benchmarks (C-30, U-08)"
+            echo '```text'
+            cat target/parity/ci-bench-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Validate PDF/A-2b output with veraPDF (WRT-05)
         run: |
           set -euo pipefail
@@ -934,4 +942,5 @@ jobs:
           path: |
             target/parity/*.tsv
             target/parity/verapdf-full/*.tsv
+            target/parity/ci-bench-summary.txt
             target/parity/ci-summary.md

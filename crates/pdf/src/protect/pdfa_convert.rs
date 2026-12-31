@@ -7,7 +7,7 @@
 //! - [`check_policy`] evaluates declarative [`PolicyRule`] constraints and returns a [`PolicyReport`].
 //! - [`fix_metadata_sync`] repairs `/Info` to `XMP` discrepancies and normalizes malformed `XMP` dates.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -15,16 +15,19 @@ use rupdf_codec::crypto::sha256;
 use rupdf_codec::encode_flate;
 use rupdf_color::{IccProfile, IccSpace, IccVersion, ProfileModel, ProfileSpec, write_profile};
 use rupdf_core::Rect;
-use rupdf_font::encoding::{BaseEncoding, Encoding};
+use rupdf_font::cmap::{BundledCMaps, CMap};
+use rupdf_font::encoding::{BaseEncoding, Encoding, glyph_name_to_unicode_lenient};
 use rupdf_font::subset::{CffContainer, CffKeying, CmapPolicy, EmbedOptions, font_file};
+use rupdf_font::type1::Type1Font;
 use rupdf_font::{
-    FallbackQuery, Font, FontFormat, FontLibrary, GlyphId, WritingMode, standard_font_name,
+    CmapTable, FallbackQuery, Font, FontFormat, FontLibrary, GlyphId, WritingMode,
+    standard_font_name,
 };
 
 use super::ProtectError;
-use super::metadata::{Trapped as ProtectTrapped, read_metadata};
+use super::metadata::read_metadata;
 use super::read;
-use crate::content::{Operation, OperationParser};
+use crate::content::{Operation, OperationParser, TextItem};
 use crate::syntax::write::{
     EncryptionChange, Garbage, WriteMode, WriteOptions, write as write_pdf_bytes,
 };
@@ -33,8 +36,8 @@ use crate::syntax::{
     read_name_tree,
 };
 use crate::writer::{
-    Conformance, ConformanceViolation, ExtendedProfile, PdfALevel, Trapped as WriterTrapped,
-    XmpPacket, check_conformance, check_extended_conformance, validate_xmp_for_pdfa,
+    Conformance, ConformanceViolation, ExtendedProfile, PdfALevel, XmpPacket, check_conformance,
+    check_extended_conformance, validate_xmp_for_pdfa,
 };
 
 /// Maximum indirect objects walked while scanning or converting a document.
@@ -368,9 +371,19 @@ pub enum ConversionAction {
         /// Number of `CIDFont` descriptors repaired.
         count: usize,
     },
-    /// Stripped undeclared custom XMP properties outside predefined PDF/A schemas.
+    /// Stripped undeclared custom `XMP` properties outside predefined `PDF/A` schemas.
     StrippedUndeclaredXmpProperties {
-        /// Number of undeclared XMP properties removed.
+        /// Number of undeclared `XMP` properties removed.
+        count: usize,
+    },
+    /// Recomputed mismatched font `/Widths` or `/W` glyph widths from embedded font programs.
+    RepairedFontWidths {
+        /// Number of font dictionaries whose glyph widths were repaired.
+        count: usize,
+    },
+    /// Reset `ExtGState` overprint mode (`/OPM`) from `1` to `0` for `ICCBased` `CMYK` compatibility.
+    SanitizedOverprintMode {
+        /// Number of `ExtGState` dictionaries whose `/OPM` was reset to `0`.
         count: usize,
     },
 }
@@ -561,7 +574,11 @@ pub fn convert_to_pdfa(
         );
     }
 
-    // 5b. Remove (PDF/A-2/3/4) or rebuild (PDF/A-1) incomplete /CIDSet streams on CIDFonts.
+    // 5b. Recompute mismatched font /Widths and CIDFont /W entries from embedded font programs
+    // (ISO 19005-1 6.3.6, ISO 19005-2/3 6.2.11.5, ISO 19005-4 6.2.10.5).
+    repair_font_widths_for_pdfa(&mut edit, &mut actions_taken);
+
+    // 5c. Remove (PDF/A-2/3/4) or rebuild (PDF/A-1) incomplete /CIDSet streams on CIDFonts.
     repair_cid_sets(&mut edit, target, &mut actions_taken);
 
     // 6. Ensure /AFRelationship, MIME /Subtype, and catalog /AF for PDF/A-3 / PDF/A-4e / PDF/A-4f.
@@ -585,16 +602,12 @@ pub fn convert_to_pdfa(
         actions_taken.push(ConversionAction::AddedFileId);
     }
 
-    // 8. Language tag if requested.
-    if let Some(lang) = &options.language
-        && !lang.trim().is_empty()
-    {
+    // 8. Language tag if requested (normalized to valid BCP 47 when possible).
+    if let Some(lang) = options.language.as_deref().and_then(normalize_bcp47_lang) {
         edit.update_root(|root| {
-            root.set("Lang", PdfString::from_text(lang.trim()));
+            root.set("Lang", PdfString::from_text(&lang));
         });
-        actions_taken.push(ConversionAction::SetCatalogLanguage {
-            language: lang.trim().to_owned(),
-        });
+        actions_taken.push(ConversionAction::SetCatalogLanguage { language: lang });
     }
 
     // 9. Synchronize /Info and XMP /Metadata with pdfaid:part / conformance / rev.
@@ -1710,14 +1723,46 @@ fn has_compatible_pdfa_output_intent(
     pdfa_count == 1 && compatible
 }
 
-fn is_forbidden_pdfa_action(name: &Name, target: ExtendedPdfAProfile) -> bool {
-    match name.as_bytes() {
-        b"Launch" | b"Sound" | b"Movie" | b"ResetForm" | b"ImportData" | b"JavaScript"
-        | b"SetState" | b"NOP" => true,
-        b"Hide" if target.part() >= 2 => true,
-        b"GoTo3DView" if target != ExtendedPdfAProfile::A4e => true,
-        _ => false,
+fn forbidden_action_name_in_dict(
+    snap: &File,
+    dict: &Dict,
+    target: ExtendedPdfAProfile,
+) -> Option<String> {
+    if dict.is_type("StructElem")
+        || dict.is_type("OutputIntent")
+        || dict.is_type("Group")
+        || dict.is_type("Mask")
+    {
+        return None;
     }
+    let s_obj = snap.get(dict, "S");
+    let s = s_obj.as_name()?;
+    let forbidden = match s.as_bytes() {
+        b"Launch" | b"Sound" | b"Movie" | b"ResetForm" | b"ImportData" | b"JavaScript"
+        | b"SetState" | b"set-state" | b"NOP" | b"no-op" => true,
+        b"Hide" | b"SetOCGState" | b"Rendition" | b"Trans" if target.part() >= 2 => true,
+        b"GoTo3DView" | b"RichMediaExecute" if target != ExtendedPdfAProfile::A4e => true,
+        _ => false,
+    };
+    if forbidden {
+        return Some(s.to_text().into_owned());
+    }
+    if *s == "Named" {
+        let named_ok = snap.get(dict, "N").as_name().is_some_and(|n| {
+            matches!(
+                n.as_bytes(),
+                b"NextPage" | b"PrevPage" | b"FirstPage" | b"LastPage"
+            )
+        });
+        if !named_ok {
+            let bad = snap
+                .get(dict, "N")
+                .as_name()
+                .map_or_else(|| "Named".to_owned(), |n| format!("Named/{}", n.to_text()));
+            return Some(bad);
+        }
+    }
+    None
 }
 
 fn forbidden_action_type_name(
@@ -1727,9 +1772,7 @@ fn forbidden_action_type_name(
 ) -> Option<String> {
     let resolved = snap.resolve(obj);
     let dict = resolved.as_dict()?;
-    let s_obj = snap.get(dict, "S");
-    let s = s_obj.as_name()?;
-    is_forbidden_pdfa_action(s, target).then(|| s.to_text().into_owned())
+    forbidden_action_name_in_dict(snap, dict, target)
 }
 
 fn clean_next_field(
@@ -1774,11 +1817,9 @@ fn clean_next_field(
             }
         }
         Object::Dict(dict) => {
-            if let Some(s) = snap.get(dict, "S").as_name()
-                && is_forbidden_pdfa_action(s, target)
-            {
+            if let Some(action_name) = forbidden_action_name_in_dict(snap, dict, target) {
                 actions_taken.push(ConversionAction::StrippedForbiddenAction {
-                    action_type: s.to_text().into_owned(),
+                    action_type: action_name,
                     object: context_id,
                 });
                 if let Some(next_of_stripped) = dict.get("Next") {
@@ -1874,7 +1915,19 @@ fn strip_forbidden_in_dict(
         });
     }
 
-    if let Some(a_obj) = updated.get("A").cloned()
+    // ISO 19005-2/3/4, 6.4.1: Widget annotations and Form fields must not include /A actions.
+    let is_widget_or_field = updated.contains_key("FT")
+        || snap
+            .get(&updated, "Subtype")
+            .as_name()
+            .is_some_and(|n| *n == "Widget");
+    if target.part() >= 2 && is_widget_or_field && updated.remove("A").is_some() {
+        modified = true;
+        actions_taken.push(ConversionAction::StrippedForbiddenAction {
+            action_type: "Widget/A".to_owned(),
+            object: context_id,
+        });
+    } else if let Some(a_obj) = updated.get("A").cloned()
         && let Some(action_type) = forbidden_action_type_name(snap, &a_obj, target)
     {
         updated.remove("A");
@@ -2021,11 +2074,10 @@ fn strip_forbidden_actions(
     for &id in ids.iter().take(MAX_WALK) {
         let obj = snap.object(id);
         if let Some(dict) = obj.as_dict()
-            && let Some(s) = snap.get(dict, "S").as_name()
-            && is_forbidden_pdfa_action(s, target)
+            && let Some(action_name) = forbidden_action_name_in_dict(&snap, dict, target)
         {
             forbidden_ids.insert(id.number);
-            forbidden_entries.push((id, s.to_text().into_owned()));
+            forbidden_entries.push((id, action_name));
         }
     }
 
@@ -2487,6 +2539,872 @@ fn find_unembedded_fonts(file: &File) -> Vec<(ObjRef, String)> {
     out
 }
 
+struct RepairFontProgram {
+    font: Font,
+    type1: Option<Type1Font>,
+}
+
+fn load_repair_font_program(file: &File, fd: &Dict) -> Option<RepairFontProgram> {
+    for key in ["FontFile", "FontFile2", "FontFile3"] {
+        let Object::Stream(stream) = file.get(fd, key) else {
+            continue;
+        };
+        let bytes = file.stream_bytes(&stream).data;
+        if let Ok(font) = Font::from_bytes(Arc::from(bytes.as_slice()), 0) {
+            let type1 = (font.format() == FontFormat::Type1)
+                .then(|| Type1Font::parse(&bytes).ok())
+                .flatten();
+            return Some(RepairFontProgram { font, type1 });
+        }
+    }
+    None
+}
+
+fn repair_glyph_width_1000(prog: &RepairFontProgram, gid: GlyphId) -> Option<f64> {
+    if gid.0 >= prog.font.glyph_count() {
+        return None;
+    }
+    let adv = prog.font.advance(gid, WritingMode::Horizontal);
+    if !adv.is_finite() || adv < 0.0 {
+        return None;
+    }
+    if prog.font.format() == FontFormat::Type1 && adv == 0.0 && prog.font.outline(gid).is_none() {
+        return None;
+    }
+    Some(f64::from(adv) * 1000.0)
+}
+
+fn format_pdf_width(w: f64) -> Object {
+    let rounded = w.round();
+    if (w - rounded).abs() <= 0.4 {
+        Object::Int(rounded as i64)
+    } else {
+        read::number(((w * 10.0).round() / 10.0) as f32)
+    }
+}
+
+fn parse_simple_encoding_for_repair(file: &File, dict: &Dict) -> (Encoding, bool) {
+    match file.get(dict, "Encoding") {
+        Object::Name(n) => (
+            Encoding::new(BaseEncoding::from_pdf_name(&n.to_text())),
+            true,
+        ),
+        Object::Dict(enc_dict) => {
+            let base = file
+                .get(&enc_dict, "BaseEncoding")
+                .as_name()
+                .and_then(|n| BaseEncoding::from_pdf_name(&n.to_text()));
+            let mut enc = Encoding::new(base);
+            if let Object::Array(diffs) = file.get(&enc_dict, "Differences") {
+                let mut code: u32 = 0;
+                for item in diffs.iter() {
+                    match file.resolve(item) {
+                        Object::Int(n) if (0..=255).contains(&n) => code = n as u32,
+                        Object::Name(name) => {
+                            if let Ok(c) = u8::try_from(code) {
+                                enc.set_difference(c, &name.to_text());
+                            }
+                            code = code.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            (enc, true)
+        }
+        _ => (Encoding::new(None), false),
+    }
+}
+
+fn built_in_glyphs_for_repair(prog: &RepairFontProgram) -> Vec<Option<GlyphId>> {
+    match prog.font.format() {
+        FontFormat::Type1 => {
+            let Some(t1) = &prog.type1 else {
+                return Vec::new();
+            };
+            (0..=u8::MAX)
+                .map(|c| t1.encoding(c).and_then(|n| prog.font.glyph_for_name(n)))
+                .collect()
+        }
+        FontFormat::Cff | FontFormat::OpenTypeCff => {
+            let table = match prog.font.table(b"CFF ") {
+                Some(t) => Some(t.to_vec()),
+                None => prog.font.to_bytes(),
+            };
+            let table = table.unwrap_or_default();
+            let encoding = read_fonts::ps::cff::CffFontRef::new_cff(&table, 0, None)
+                .ok()
+                .and_then(|f| f.encoding());
+            let Some(enc) = encoding else {
+                return Vec::new();
+            };
+            (0..=u8::MAX)
+                .map(|c| {
+                    enc.map(c)
+                        .map(|g| GlyphId(g.to_u32()))
+                        .filter(|&g| g != GlyphId::NOTDEF)
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn single_char_str(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+fn resolve_simple_glyph_for_repair(
+    prog: &RepairFontProgram,
+    code: u8,
+    encoding: &Encoding,
+    has_encoding: bool,
+    is_symbolic: bool,
+    built_in: &[Option<GlyphId>],
+) -> Option<GlyphId> {
+    let enc_name = encoding.name(code);
+    match prog.font.format() {
+        FontFormat::Type1 | FontFormat::Cff | FontFormat::OpenTypeCff => {
+            if let Some(name) = enc_name {
+                if name == ".notdef" {
+                    return None;
+                }
+                if let Some(g) = prog.font.glyph_for_name(name) {
+                    return (g != GlyphId::NOTDEF).then_some(g);
+                }
+                if prog.font.format() == FontFormat::OpenTypeCff
+                    && let Some(ch) =
+                        glyph_name_to_unicode_lenient(name).and_then(|s| single_char_str(&s))
+                    && let Some(g) = prog.font.glyph_for_char(ch)
+                {
+                    return (g != GlyphId::NOTDEF).then_some(g);
+                }
+                return None;
+            }
+            built_in
+                .get(usize::from(code))
+                .copied()
+                .flatten()
+                .filter(|&g| g != GlyphId::NOTDEF)
+        }
+        FontFormat::TrueType => {
+            const UNICODE: [CmapTable; 3] = [
+                CmapTable::WindowsUnicodeFull,
+                CmapTable::WindowsUnicode,
+                CmapTable::Unicode,
+            ];
+            let non_notdef = |g: Option<GlyphId>| g.filter(|&gid| gid != GlyphId::NOTDEF);
+            let in_unicode = |ch: char| {
+                let cp = u32::from(ch);
+                UNICODE
+                    .into_iter()
+                    .find_map(|t| non_notdef(prog.font.cmap_glyph(t, cp)))
+            };
+            let raw = u32::from(code);
+            if is_symbolic {
+                return non_notdef(prog.font.cmap_glyph(CmapTable::WindowsSymbol, raw))
+                    .or_else(|| non_notdef(prog.font.cmap_glyph(CmapTable::MacRoman, raw)))
+                    .or_else(|| {
+                        UNICODE
+                            .into_iter()
+                            .find_map(|t| non_notdef(prog.font.cmap_glyph(t, raw)))
+                    });
+            }
+            let eff_name = enc_name.or_else(|| {
+                (!has_encoding)
+                    .then(|| BaseEncoding::Standard.name(code))
+                    .flatten()
+            });
+            if let Some(name) = eff_name {
+                if name == ".notdef" {
+                    return None;
+                }
+                let by_name = glyph_name_to_unicode_lenient(name)
+                    .and_then(|s| single_char_str(&s))
+                    .and_then(in_unicode)
+                    .or_else(|| {
+                        let mac = BaseEncoding::MacOsRoman.code_for_name(name)?;
+                        non_notdef(prog.font.cmap_glyph(CmapTable::MacRoman, u32::from(mac)))
+                    })
+                    .or_else(|| non_notdef(prog.font.glyph_for_name(name)));
+                if by_name.is_some() {
+                    return by_name;
+                }
+            }
+            if !has_encoding {
+                return non_notdef(prog.font.cmap_glyph(CmapTable::MacRoman, raw)).or_else(|| {
+                    UNICODE
+                        .into_iter()
+                        .find_map(|t| non_notdef(prog.font.cmap_glyph(t, raw)))
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn load_type0_cmap_for_repair(file: &File, dict: &Dict) -> Option<CMap> {
+    match file.get(dict, "Encoding") {
+        Object::Name(name) => match name.to_text().as_ref() {
+            "Identity-H" => Some(CMap::identity(WritingMode::Horizontal)),
+            "Identity-V" => Some(CMap::identity(WritingMode::Vertical)),
+            other => CMap::predefined(other, &BundledCMaps).ok(),
+        },
+        Object::Stream(stream) => {
+            let bytes = file.stream_bytes(&stream).data;
+            let mut cmap = CMap::parse(&bytes, &BundledCMaps).ok()?;
+            match file.get(&stream.dict, "UseCMap") {
+                Object::Name(base_name) => {
+                    if let Ok(base) = CMap::predefined(&base_name.to_text(), &BundledCMaps) {
+                        cmap = cmap.with_base(base);
+                    }
+                }
+                Object::Stream(base_stream) => {
+                    let base_bytes = file.stream_bytes(&base_stream).data;
+                    if let Ok(base) = CMap::parse(&base_bytes, &BundledCMaps) {
+                        cmap = cmap.with_base(base);
+                    }
+                }
+                _ => {}
+            }
+            Some(cmap)
+        }
+        _ => None,
+    }
+}
+
+fn parse_cid_widths_for_repair(file: &File, cid_dict: &Dict) -> BTreeMap<u32, f64> {
+    let mut map = BTreeMap::new();
+    let Object::Array(arr) = file.get(cid_dict, "W") else {
+        return map;
+    };
+    let mut i = 0usize;
+    while i + 1 < arr.len() && map.len() < 131_072 {
+        let Some(first) = file
+            .resolve(&arr[i])
+            .as_int()
+            .and_then(|v| u32::try_from(v).ok())
+        else {
+            i += 1;
+            continue;
+        };
+        match file.resolve(&arr[i + 1]) {
+            Object::Array(widths) => {
+                for (offset, w_obj) in widths.iter().enumerate() {
+                    if map.len() >= 131_072 {
+                        break;
+                    }
+                    if let (Ok(off_u32), Some(w)) =
+                        (u32::try_from(offset), file.resolve(w_obj).as_f64())
+                        && let Some(cid) = first.checked_add(off_u32)
+                    {
+                        map.insert(cid, w);
+                    }
+                }
+                i += 2;
+            }
+            Object::Int(last_i) if i + 2 < arr.len() => {
+                if let (Ok(last), Some(w)) =
+                    (u32::try_from(last_i), file.resolve(&arr[i + 2]).as_f64())
+                {
+                    let end = last.min(first.saturating_add(65_535));
+                    for cid in first..=end {
+                        if map.len() >= 131_072 {
+                            break;
+                        }
+                        map.insert(cid, w);
+                    }
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+    map
+}
+
+fn build_compact_cid_w_array(w_map: &BTreeMap<u32, f64>, dw: f64) -> Vec<Object> {
+    let entries: Vec<(u32, f64)> = w_map
+        .iter()
+        .filter(|(_, w)| (*w - dw).abs() > 0.1)
+        .map(|(&cid, &w)| (cid, w))
+        .collect();
+    let mut out: Vec<Object> = Vec::new();
+    let mut idx = 0usize;
+    while idx < entries.len() {
+        let start_cid = entries[idx].0;
+        let mut run: Vec<Object> = vec![format_pdf_width(entries[idx].1)];
+        let mut prev_cid = start_cid;
+        idx += 1;
+        while idx < entries.len() && entries[idx].0 == prev_cid + 1 && run.len() < 256 {
+            run.push(format_pdf_width(entries[idx].1));
+            prev_cid = entries[idx].0;
+            idx += 1;
+        }
+        out.push(Object::Int(i64::from(start_cid)));
+        out.push(Object::from(run));
+    }
+    out
+}
+
+fn record_font_text_for_repair(
+    used_text: &mut HashMap<u32, Vec<Vec<u8>>>,
+    budgets: &mut HashMap<u32, usize>,
+    font_num: u32,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() {
+        return;
+    }
+    let used_bytes = budgets.entry(font_num).or_insert(0);
+    if *used_bytes >= 65_536 {
+        return;
+    }
+    let take_len = bytes.len().min(65_536 - *used_bytes);
+    if take_len == 0 {
+        return;
+    }
+    let chunk = &bytes[..take_len];
+    let list = used_text.entry(font_num).or_default();
+    if list.len() < 1_024 && !list.iter().any(|existing| existing.as_slice() == chunk) {
+        *used_bytes += take_len;
+        list.push(chunk.to_vec());
+    }
+}
+
+fn scan_stream_font_text_for_repair(
+    bytes: &[u8],
+    font_map: &HashMap<Name, u32>,
+    used_text: &mut HashMap<u32, Vec<Vec<u8>>>,
+    budgets: &mut HashMap<u32, usize>,
+) {
+    if font_map.is_empty() || bytes.is_empty() {
+        return;
+    }
+    let mut stack: Vec<Option<u32>> = Vec::new();
+    let mut active: Option<u32> = None;
+    for op in OperationParser::new(bytes, 64) {
+        match op {
+            Operation::Save => stack.push(active),
+            Operation::Restore => {
+                if let Some(prev) = stack.pop() {
+                    active = prev;
+                }
+            }
+            Operation::Font { name, .. } => {
+                active = font_map.get(&name).copied();
+            }
+            Operation::ShowText(s)
+            | Operation::NextLineShow(s)
+            | Operation::NextLineShowSpaced { text: s, .. } => {
+                if let Some(fnum) = active {
+                    record_font_text_for_repair(used_text, budgets, fnum, s.as_bytes());
+                }
+            }
+            Operation::ShowAdjusted(items) => {
+                if let Some(fnum) = active {
+                    for item in items.iter() {
+                        if let TextItem::Text(s) = item {
+                            record_font_text_for_repair(used_text, budgets, fnum, s.as_bytes());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_used_font_text_in_resources(
+    file: &File,
+    res: &Dict,
+    used_text: &mut HashMap<u32, Vec<Vec<u8>>>,
+    budgets: &mut HashMap<u32, usize>,
+    visited_streams: &mut HashSet<u32>,
+    depth: usize,
+) -> HashMap<Name, u32> {
+    let mut local_map = HashMap::new();
+    if depth > 64 || visited_streams.len() > MAX_WALK {
+        return local_map;
+    }
+    if let Some(font_dict) = file.get(res, "Font").as_dict() {
+        for (fname, fval) in font_dict.iter() {
+            if let Some(fid) = fval.as_reference() {
+                local_map.insert(fname.clone(), fid.number);
+            }
+        }
+    }
+    if let Some(xobj_dict) = file.get(res, "XObject").as_dict() {
+        for (_, xval) in xobj_dict.iter() {
+            if let Some(xid) = xval.as_reference()
+                && !visited_streams.insert(xid.number)
+            {
+                continue;
+            }
+            if let Object::Stream(xstream) = file.resolve(xval)
+                && file
+                    .get(&xstream.dict, "Subtype")
+                    .as_name()
+                    .is_some_and(|n| *n == "Form")
+            {
+                let own_map = file
+                    .get(&xstream.dict, "Resources")
+                    .as_dict()
+                    .cloned()
+                    .map(|xres| {
+                        collect_used_font_text_in_resources(
+                            file,
+                            &xres,
+                            used_text,
+                            budgets,
+                            visited_streams,
+                            depth + 1,
+                        )
+                    });
+                let active_map = own_map.as_ref().unwrap_or(&local_map);
+                let bytes = file.stream_bytes(&xstream).data;
+                scan_stream_font_text_for_repair(&bytes, active_map, used_text, budgets);
+            }
+        }
+    }
+    if let Some(pat_dict) = file.get(res, "Pattern").as_dict() {
+        for (_, pval) in pat_dict.iter() {
+            if let Some(pid) = pval.as_reference()
+                && !visited_streams.insert(pid.number)
+            {
+                continue;
+            }
+            if let Object::Stream(pstream) = file.resolve(pval) {
+                let own_map = file
+                    .get(&pstream.dict, "Resources")
+                    .as_dict()
+                    .cloned()
+                    .map(|pres| {
+                        collect_used_font_text_in_resources(
+                            file,
+                            &pres,
+                            used_text,
+                            budgets,
+                            visited_streams,
+                            depth + 1,
+                        )
+                    });
+                let active_map = own_map.as_ref().unwrap_or(&local_map);
+                let bytes = file.stream_bytes(&pstream).data;
+                scan_stream_font_text_for_repair(&bytes, active_map, used_text, budgets);
+            }
+        }
+    }
+    local_map
+}
+
+fn collect_used_font_text_in_ap(
+    file: &File,
+    entry: &Object,
+    parent_map: &HashMap<Name, u32>,
+    used_text: &mut HashMap<u32, Vec<Vec<u8>>>,
+    budgets: &mut HashMap<u32, usize>,
+    visited_streams: &mut HashSet<u32>,
+    depth: usize,
+) {
+    if depth > 64 || visited_streams.len() > MAX_WALK {
+        return;
+    }
+    if let Some(id) = entry.as_reference()
+        && !visited_streams.insert(id.number)
+    {
+        return;
+    }
+    match file.resolve(entry) {
+        Object::Stream(stream) => {
+            let own_map = file
+                .get(&stream.dict, "Resources")
+                .as_dict()
+                .cloned()
+                .map(|res| {
+                    collect_used_font_text_in_resources(
+                        file,
+                        &res,
+                        used_text,
+                        budgets,
+                        visited_streams,
+                        depth + 1,
+                    )
+                });
+            let active_map = own_map.as_ref().unwrap_or(parent_map);
+            let bytes = file.stream_bytes(&stream).data;
+            scan_stream_font_text_for_repair(&bytes, active_map, used_text, budgets);
+        }
+        Object::Dict(states) => {
+            for (_, val) in states.iter() {
+                collect_used_font_text_in_ap(
+                    file,
+                    val,
+                    parent_map,
+                    used_text,
+                    budgets,
+                    visited_streams,
+                    depth + 1,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_used_font_text(file: &File) -> HashMap<u32, Vec<Vec<u8>>> {
+    let mut used_text: HashMap<u32, Vec<Vec<u8>>> = HashMap::new();
+    let mut budgets: HashMap<u32, usize> = HashMap::new();
+    let mut visited_streams: HashSet<u32> = HashSet::new();
+
+    for page_idx in 0..file.page_count() {
+        let Ok(page) = file.page(page_idx) else {
+            continue;
+        };
+        let page_map = page
+            .attribute("Resources")
+            .and_then(|o| file.resolve(o).as_dict().cloned())
+            .map(|res| {
+                collect_used_font_text_in_resources(
+                    file,
+                    &res,
+                    &mut used_text,
+                    &mut budgets,
+                    &mut visited_streams,
+                    0,
+                )
+            })
+            .unwrap_or_default();
+        if !page_map.is_empty() {
+            let contents = file.get(page.dict(), "Contents");
+            let streams: Vec<_> = match contents {
+                Object::Stream(s) => vec![s],
+                Object::Array(arr) => arr
+                    .iter()
+                    .filter_map(|o| match file.resolve(o) {
+                        Object::Stream(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if !streams.is_empty() {
+                let mut combined = Vec::new();
+                for (idx, stream) in streams.iter().enumerate() {
+                    if idx > 0 {
+                        combined.push(b'\n');
+                    }
+                    combined.extend_from_slice(&file.stream_bytes(stream).data);
+                }
+                scan_stream_font_text_for_repair(
+                    &combined,
+                    &page_map,
+                    &mut used_text,
+                    &mut budgets,
+                );
+            }
+        }
+        if let Object::Array(annots) = file.get(page.dict(), "Annots") {
+            for annot_item in annots.iter() {
+                let resolved = file.resolve(annot_item);
+                let Some(adict) = resolved.as_dict() else {
+                    continue;
+                };
+                let Some(ap) = file.get(adict, "AP").as_dict().cloned() else {
+                    continue;
+                };
+                for key in ["N", "R", "D"] {
+                    if let Some(entry) = ap.get(key) {
+                        collect_used_font_text_in_ap(
+                            file,
+                            entry,
+                            &page_map,
+                            &mut used_text,
+                            &mut budgets,
+                            &mut visited_streams,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    used_text
+}
+
+/// Recomputes mismatched `/Widths` (simple fonts) and `/W` (composite `CIDFont`s) entries from
+/// embedded font program metrics so converted files satisfy ISO 19005 glyph width consistency
+/// (`6.3.6` / `6.2.11.5` / `6.2.10.5`).
+fn repair_font_widths_for_pdfa(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
+    let snap = edit.file().clone();
+    let used_text = collect_used_font_text(&snap);
+    let mut repaired_count = 0usize;
+    let mut repaired_cid_ids: HashSet<u32> = HashSet::new();
+
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        let Object::Dict(font_dict) = snap.object(id) else {
+            continue;
+        };
+        if !font_dict.is_type("Font") && !font_dict.contains_key("Subtype") {
+            continue;
+        }
+        let Some(subtype) = snap.get(&font_dict, "Subtype").as_name().cloned() else {
+            continue;
+        };
+
+        // 1. Simple embedded fonts (`Type1`, `MMType1`, `TrueType`).
+        if matches!(subtype.as_bytes(), b"Type1" | b"MMType1" | b"TrueType") {
+            let fd_obj = snap.get(&font_dict, "FontDescriptor");
+            let Some(fd) = fd_obj.as_dict() else {
+                continue;
+            };
+            let Some(prog) = load_repair_font_program(&snap, fd) else {
+                continue;
+            };
+            let (encoding, has_encoding) = parse_simple_encoding_for_repair(&snap, &font_dict);
+            let flags = snap.get(fd, "Flags").as_int().unwrap_or(0);
+            let is_symbolic = (flags & 4 != 0) && (flags & 32 == 0);
+            let built_in = built_in_glyphs_for_repair(&prog);
+            let missing_width = snap.get(fd, "MissingWidth").as_f64().unwrap_or(0.0);
+
+            let orig_first = snap
+                .get(&font_dict, "FirstChar")
+                .as_int()
+                .and_then(|v| u8::try_from(v).ok());
+            let orig_widths: Option<Vec<Object>> = match snap.get(&font_dict, "Widths") {
+                Object::Array(arr) => Some(Vec::clone(&arr)),
+                _ => None,
+            };
+
+            let mut used_codes = [false; 256];
+            if let Some(texts) = used_text.get(&id.number) {
+                for bytes in texts {
+                    for &c in bytes {
+                        used_codes[usize::from(c)] = true;
+                    }
+                }
+            }
+
+            let mut new_first: Option<u8> = orig_first;
+            let mut new_last: Option<u8> = orig_first.and_then(|fc| {
+                let len = orig_widths.as_ref()?.len();
+                if len == 0 {
+                    return None;
+                }
+                Some(fc.saturating_add((len - 1).min(255) as u8))
+            });
+            for (c_idx, &used) in used_codes.iter().enumerate() {
+                if !used {
+                    continue;
+                }
+                let code = c_idx as u8;
+                if let Some(gid) = resolve_simple_glyph_for_repair(
+                    &prog,
+                    code,
+                    &encoding,
+                    has_encoding,
+                    is_symbolic,
+                    &built_in,
+                ) && let Some(font_w) = repair_glyph_width_1000(&prog, gid)
+                {
+                    let in_existing = orig_first.is_some_and(|fc| {
+                        code >= fc
+                            && orig_widths
+                                .as_ref()
+                                .is_some_and(|w| usize::from(code - fc) < w.len())
+                    });
+                    if !in_existing && (missing_width - font_w).abs() > 0.5 {
+                        new_first = Some(new_first.map_or(code, |f| f.min(code)));
+                        new_last = Some(new_last.map_or(code, |l| l.max(code)));
+                    }
+                }
+            }
+
+            let (Some(fc), Some(lc)) = (new_first, new_last) else {
+                continue;
+            };
+            if fc > lc {
+                continue;
+            }
+            let mut widths_out: Vec<Object> = Vec::with_capacity(usize::from(lc - fc) + 1);
+            let mut changed = orig_first != Some(fc)
+                || orig_widths
+                    .as_ref()
+                    .is_none_or(|w| w.len() != usize::from(lc - fc) + 1);
+            for code in fc..=lc {
+                let existing_obj = orig_first.and_then(|ofc| {
+                    let rel = code.checked_sub(ofc)?;
+                    orig_widths.as_ref()?.get(usize::from(rel)).cloned()
+                });
+                let cur_w = existing_obj
+                    .as_ref()
+                    .and_then(|o| snap.resolve(o).as_f64())
+                    .unwrap_or(missing_width);
+                if let Some(gid) = resolve_simple_glyph_for_repair(
+                    &prog,
+                    code,
+                    &encoding,
+                    has_encoding,
+                    is_symbolic,
+                    &built_in,
+                ) && let Some(font_w) = repair_glyph_width_1000(&prog, gid)
+                    && (cur_w - font_w).abs() > 0.5
+                {
+                    widths_out.push(format_pdf_width(font_w));
+                    changed = true;
+                    continue;
+                }
+                widths_out.push(existing_obj.unwrap_or_else(|| format_pdf_width(missing_width)));
+            }
+            if changed {
+                let mut updated = Dict::clone(&font_dict);
+                updated.set("FirstChar", i64::from(fc));
+                updated.set("LastChar", i64::from(lc));
+                updated.set("Widths", widths_out);
+                edit.set(id, updated);
+                repaired_count += 1;
+            }
+            continue;
+        }
+
+        // 2. Composite `Type0` fonts -> descendant `CIDFontType0` / `CIDFontType2`.
+        if subtype == "Type0" {
+            let Some(cmap) = load_type0_cmap_for_repair(&snap, &font_dict) else {
+                continue;
+            };
+            if cmap.writing_mode() != WritingMode::Horizontal {
+                continue;
+            }
+            let Object::Array(descendants) = snap.get(&font_dict, "DescendantFonts") else {
+                continue;
+            };
+            let Some(desc_ref) = descendants.first().and_then(Object::as_reference) else {
+                continue;
+            };
+            if !repaired_cid_ids.insert(desc_ref.number) {
+                continue;
+            }
+            let Some(cid_orig) = snap.object(desc_ref).as_dict().cloned() else {
+                continue;
+            };
+            let Some(cid_subtype) = snap.get(&cid_orig, "Subtype").as_name().cloned() else {
+                continue;
+            };
+            let is_cid_type2 = cid_subtype == "CIDFontType2";
+            if !is_cid_type2 && cid_subtype != "CIDFontType0" {
+                continue;
+            }
+            let fd_obj = snap.get(&cid_orig, "FontDescriptor");
+            let Some(fd) = fd_obj.as_dict() else {
+                continue;
+            };
+            let Some(prog) = load_repair_font_program(&snap, fd) else {
+                continue;
+            };
+
+            let cid_to_gid_bytes: Option<Vec<u8>> = match snap.get(&cid_orig, "CIDToGIDMap") {
+                Object::Stream(s) => Some(snap.stream_bytes(&s).data),
+                _ => None,
+            };
+            let has_identity_map = snap
+                .get(&cid_orig, "CIDToGIDMap")
+                .as_name()
+                .is_some_and(|n| *n == "Identity");
+            let mut cid_dict = cid_orig;
+            let mut changed = false;
+            if is_cid_type2 && cid_to_gid_bytes.is_none() && !has_identity_map {
+                cid_dict.set("CIDToGIDMap", Object::name("Identity"));
+                changed = true;
+            }
+
+            let dw = snap.get(&cid_dict, "DW").as_f64().unwrap_or(1000.0);
+            let mut w_map = parse_cid_widths_for_repair(&snap, &cid_dict);
+            let mut cids_to_check: BTreeSet<u32> = w_map.keys().copied().collect();
+            if let Some(texts) = used_text.get(&id.number) {
+                for raw in texts {
+                    let mut slice = raw.as_slice();
+                    while !slice.is_empty() {
+                        let (code, len) = cmap.next_code(slice);
+                        if len == 0 {
+                            break;
+                        }
+                        let cid = cmap.cid_with_len(code, len).unwrap_or(0);
+                        cids_to_check.insert(cid);
+                        slice = slice.get(len..).unwrap_or_default();
+                    }
+                }
+            }
+
+            let glyph_count = prog.font.glyph_count();
+            for cid in cids_to_check {
+                let gid_opt = if is_cid_type2 {
+                    if let Some(map_bytes) = &cid_to_gid_bytes {
+                        let off = (cid as usize).saturating_mul(2);
+                        map_bytes
+                            .get(off..off + 2)
+                            .map(|pair| GlyphId(u32::from(u16::from_be_bytes([pair[0], pair[1]]))))
+                    } else {
+                        (cid < glyph_count).then_some(GlyphId(cid))
+                    }
+                } else {
+                    u16::try_from(cid)
+                        .ok()
+                        .and_then(|c| prog.font.glyph_for_cid(c))
+                };
+                let Some(gid) = gid_opt.filter(|&g| g != GlyphId::NOTDEF && g.0 < glyph_count)
+                else {
+                    continue;
+                };
+                let Some(font_w) = repair_glyph_width_1000(&prog, gid) else {
+                    continue;
+                };
+                let cur_w = w_map.get(&cid).copied().unwrap_or(dw);
+                if (cur_w - font_w).abs() > 0.5 {
+                    w_map.insert(cid, font_w);
+                    changed = true;
+                }
+            }
+
+            if changed {
+                let w_arr = build_compact_cid_w_array(&w_map, dw);
+                if w_arr.is_empty() {
+                    cid_dict.remove("W");
+                } else {
+                    cid_dict.set("W", w_arr);
+                }
+                edit.set(desc_ref, cid_dict);
+                repaired_count += 1;
+            }
+        }
+    }
+
+    if repaired_count > 0 {
+        actions_taken.push(ConversionAction::RepairedFontWidths {
+            count: repaired_count,
+        });
+    }
+}
+
+fn normalize_bcp47_lang(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('_', "-");
+    if normalized.is_empty() || normalized.len() > 64 {
+        return None;
+    }
+    let mut parts = normalized.split('-');
+    let primary = parts.next()?;
+    if !(1..=8).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    for sub in parts {
+        if !(1..=8).contains(&sub.len()) || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+    }
+    Some(normalized)
+}
+
 fn fix_associated_files(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
     let snap = edit.file().clone();
     let root = snap.root();
@@ -2562,71 +3480,97 @@ fn sync_info_and_xmp_for_pdfa(
 ) {
     let snap = edit.file().clone();
     let meta = read_metadata(&snap);
-    let mut xmp = XmpPacket::from_file(&snap).unwrap_or_default();
+    let old_xmp = XmpPacket::from_file(&snap);
 
-    // Strip undeclared custom XMP properties outside predefined PDF/A schemas so converted
-    // files never leak unregistered extension properties.
-    if !xmp.custom.is_empty() {
-        let count = xmp.custom.len();
-        xmp.custom.clear();
-        actions_taken.push(ConversionAction::StrippedUndeclaredXmpProperties { count });
-    }
-
-    let title = options
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or(meta.title)
-        .or_else(|| xmp.title.clone());
-    xmp.title = title.clone();
-    if let Some(author) = &meta.author {
-        xmp.creators = split_authors(author);
-    }
-    if let Some(subject) = &meta.subject {
-        xmp.description = Some(subject.clone());
-    }
-    if let Some(keywords) = &meta.keywords {
-        xmp.keywords = Some(keywords.clone());
-    }
-    if let Some(creator) = &meta.creator {
-        xmp.creator_tool = Some(creator.clone());
-    }
-    xmp.producer = Some(meta.producer.clone().unwrap_or_else(|| "RuPDF".to_owned()));
-    if let Some(created) = meta.creation_date {
-        xmp.create_date = Some(format_iso8601(created));
-    } else if let Some(raw) = xmp.create_date.clone() {
-        xmp.create_date = parse_lenient_date(&raw).map(format_iso8601);
-    }
-    if let Some(modified) = meta.modification_date {
-        xmp.modify_date = Some(format_iso8601(modified));
-    } else if let Some(raw) = xmp.modify_date.clone() {
-        xmp.modify_date = parse_lenient_date(&raw).map(format_iso8601);
-    }
-    if let Some(raw) = xmp.metadata_date.clone() {
-        xmp.metadata_date = parse_lenient_date(&raw).map(format_iso8601);
-    }
-    if target.part() == 1 {
-        // XMP 2004 (PDF/A-1) does not define pdf:Trapped or xmpMM:InstanceID.
-        xmp.trapped = None;
-        xmp.instance_id = None;
-    } else if let Some(trapped) = meta.trapped {
-        xmp.trapped = Some(match trapped {
-            ProtectTrapped::True => WriterTrapped::True,
-            ProtectTrapped::False => WriterTrapped::False,
-            ProtectTrapped::Unknown => WriterTrapped::Unknown,
+    // Record undeclared custom XMP properties stripped by rebuilding canonical XMP from scratch.
+    if let Some(prev) = &old_xmp
+        && !prev.custom.is_empty()
+    {
+        actions_taken.push(ConversionAction::StrippedUndeclaredXmpProperties {
+            count: prev.custom.len(),
         });
     }
+
+    // Regenerate a clean canonical XMP packet from scratch using only predefined core XMP
+    // schemas (dc, pdf, xmp, pdfaid) so invalid extension schemas, malformed dates, invalid
+    // locales, or undeclared properties (such as `pdf:Trapped` in XMP 2005 / PDF/A-2) never leak
+    // into converted files (ISO 19005-1 6.7 / ISO 19005-2 6.6.2.3.1).
+    let mut xmp = XmpPacket::new();
+    let non_empty = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let title = non_empty(options.title.as_deref())
+        .or_else(|| non_empty(meta.title.as_deref()))
+        .or_else(|| non_empty(old_xmp.as_ref().and_then(|p| p.title.as_deref())));
+    xmp.title = title.clone();
+
+    if let Some(author) = non_empty(meta.author.as_deref()) {
+        xmp.creators = split_authors(&author);
+    } else if let Some(prev) = &old_xmp {
+        xmp.creators = prev
+            .creators
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    xmp.description = non_empty(meta.subject.as_deref())
+        .or_else(|| non_empty(old_xmp.as_ref().and_then(|p| p.description.as_deref())));
+    xmp.keywords = non_empty(meta.keywords.as_deref())
+        .or_else(|| non_empty(old_xmp.as_ref().and_then(|p| p.keywords.as_deref())));
+    xmp.creator_tool = non_empty(meta.creator.as_deref())
+        .or_else(|| non_empty(old_xmp.as_ref().and_then(|p| p.creator_tool.as_deref())));
+    xmp.producer = Some(
+        non_empty(meta.producer.as_deref())
+            .or_else(|| non_empty(old_xmp.as_ref().and_then(|p| p.producer.as_deref())))
+            .unwrap_or_else(|| "RuPDF".to_owned()),
+    );
+
+    let created_date = meta.creation_date.or_else(|| {
+        old_xmp
+            .as_ref()
+            .and_then(|p| p.create_date.as_deref())
+            .and_then(parse_lenient_date)
+    });
+    xmp.create_date = created_date.map(format_iso8601);
+
+    let modified_date = meta.modification_date.or_else(|| {
+        old_xmp
+            .as_ref()
+            .and_then(|p| p.modify_date.as_deref())
+            .and_then(parse_lenient_date)
+    });
+    xmp.modify_date = modified_date.map(format_iso8601);
+
+    xmp.metadata_date = old_xmp
+        .as_ref()
+        .and_then(|p| p.metadata_date.as_deref())
+        .and_then(parse_lenient_date)
+        .map(format_iso8601);
+
+    // Populate only valid BCP 47 language tags in dc:language.
     if let Some(lang) = options
         .language
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(meta.language.as_deref())
+        .and_then(normalize_bcp47_lang)
+        .or_else(|| meta.language.as_deref().and_then(normalize_bcp47_lang))
     {
-        xmp.languages = vec![lang.to_owned()];
+        xmp.languages = vec![lang];
+    } else if let Some(prev) = &old_xmp {
+        let valid_langs: Vec<String> = prev
+            .languages
+            .iter()
+            .filter_map(|l| normalize_bcp47_lang(l))
+            .collect();
+        if !valid_langs.is_empty() {
+            xmp.languages = valid_langs;
+        }
     }
+
     xmp.format = Some("application/pdf".to_owned());
     xmp.pdf_version = Some(target.pdf_version().to_string());
     xmp.pdfa_part = Some(target.part());
@@ -2641,7 +3585,11 @@ fn sync_info_and_xmp_for_pdfa(
         if let Object::Dict(existing_info) = snap.get(snap.trailer(), "Info") {
             for (k, v) in existing_info.iter() {
                 if has_piece_info && *k == "ModDate" {
-                    clean_info.insert(k.clone(), v.clone());
+                    if let Some(d) = modified_date {
+                        clean_info.set("ModDate", d.to_pdf_string());
+                    } else {
+                        clean_info.insert(k.clone(), v.clone());
+                    }
                 } else {
                     removed_keys.push(k.to_text().into_owned());
                 }
@@ -2649,7 +3597,7 @@ fn sync_info_and_xmp_for_pdfa(
         }
         if has_piece_info
             && !clean_info.contains_key("ModDate")
-            && let Some(d) = meta.modification_date
+            && let Some(d) = modified_date
         {
             clean_info.set("ModDate", d.to_pdf_string());
         }
@@ -2663,9 +3611,8 @@ fn sync_info_and_xmp_for_pdfa(
             edit.set_trailer_entry("Info", Some(info_ref.into()));
         }
     } else {
-        // Rebuild `/Info` strictly from the 8 standard keys (plus `/Trapped` for PDF/A-2/3) so
-        // unmapped custom `/Info` entries (such as `/PTEX.Fullbanner` or `/Company`) never cause
-        // veraPDF Info/XMP sync failures (ISO 19005-1 6.7.3, ISO 19005-2 6.6.2.3.1).
+        // Rebuild `/Info` strictly from the 8 standard keys (omitting `/Trapped` and custom keys)
+        // so `/Info` and canonical XMP stay 1:1 synchronized with zero undeclared properties.
         let mut info = Dict::new();
         if let Some(t) = &title {
             info.set("Title", PdfString::from_text(t));
@@ -2685,22 +3632,11 @@ fn sync_info_and_xmp_for_pdfa(
         if let Some(p) = &xmp.producer {
             info.set("Producer", PdfString::from_text(p));
         }
-        let created_date = meta
-            .creation_date
-            .or_else(|| xmp.create_date.as_deref().and_then(parse_lenient_date));
         if let Some(d) = created_date {
             info.set("CreationDate", d.to_pdf_string());
         }
-        let modified_date = meta
-            .modification_date
-            .or_else(|| xmp.modify_date.as_deref().and_then(parse_lenient_date));
         if let Some(d) = modified_date {
             info.set("ModDate", d.to_pdf_string());
-        }
-        if target.part() >= 2
-            && let Some(trapped) = xmp.trapped.and_then(WriterTrapped::xmp_value)
-        {
-            info.set("Trapped", Object::name(trapped));
         }
         if info.is_empty() {
             edit.set_trailer_entry("Info", None);
@@ -2714,8 +3650,115 @@ fn sync_info_and_xmp_for_pdfa(
     actions_taken.push(ConversionAction::SynchronizedXmpAndInfo);
 }
 
+fn is_bad_subobject_metadata(
+    snap: &File,
+    meta_obj: &Object,
+    catalog_meta_id: Option<u32>,
+    target: ExtendedPdfAProfile,
+) -> bool {
+    if let Some(r) = meta_obj.as_reference()
+        && Some(r.number) == catalog_meta_id
+    {
+        return false;
+    }
+    let Object::Stream(stream) = snap.resolve(meta_obj) else {
+        return true;
+    };
+    if !stream.dict.is_type("Metadata")
+        || snap
+            .get(&stream.dict, "Subtype")
+            .as_name()
+            .is_none_or(|n| *n != "XML")
+    {
+        return true;
+    }
+    if target.part() == 1 && !snap.stream_filters(&stream).is_empty() {
+        return true;
+    }
+    let raw_xmp = snap.stream_bytes(&stream).data;
+    !validate_xmp_for_pdfa(&raw_xmp, target.xmp_validation_level()).is_empty()
+}
+
+fn strip_bad_metadata_in_dict(
+    snap: &File,
+    dict: &Dict,
+    catalog_meta_id: Option<u32>,
+    target: ExtendedPdfAProfile,
+    skip_top_metadata: bool,
+    depth: usize,
+) -> (Dict, bool) {
+    if depth > 48 {
+        return (dict.clone(), false);
+    }
+    let mut updated = dict.clone();
+    let mut changed = false;
+    if !skip_top_metadata
+        && let Some(meta_obj) = updated.get("Metadata")
+        && is_bad_subobject_metadata(snap, meta_obj, catalog_meta_id, target)
+    {
+        updated.remove("Metadata");
+        changed = true;
+    }
+    let keys: Vec<Name> = updated.iter().map(|(k, _)| k.clone()).collect();
+    for key in keys {
+        if key == "Metadata" {
+            continue;
+        }
+        let Some(val) = updated.get_bytes(key.as_bytes()).cloned() else {
+            continue;
+        };
+        let (cleaned, val_changed) =
+            strip_bad_metadata_in_object(snap, &val, catalog_meta_id, target, depth + 1);
+        if val_changed {
+            updated.insert(key, cleaned);
+            changed = true;
+        }
+    }
+    (updated, changed)
+}
+
+fn strip_bad_metadata_in_object(
+    snap: &File,
+    obj: &Object,
+    catalog_meta_id: Option<u32>,
+    target: ExtendedPdfAProfile,
+    depth: usize,
+) -> (Object, bool) {
+    if depth > 48 {
+        return (obj.clone(), false);
+    }
+    match obj {
+        Object::Dict(dict) => {
+            let (cleaned, changed) =
+                strip_bad_metadata_in_dict(snap, dict, catalog_meta_id, target, false, depth);
+            if changed {
+                (Object::Dict(Arc::new(cleaned)), true)
+            } else {
+                (obj.clone(), false)
+            }
+        }
+        Object::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            let mut changed = false;
+            for item in arr.iter() {
+                let (cleaned, item_changed) =
+                    strip_bad_metadata_in_object(snap, item, catalog_meta_id, target, depth + 1);
+                changed |= item_changed;
+                out.push(cleaned);
+            }
+            if changed {
+                (Object::from(out), true)
+            } else {
+                (obj.clone(), false)
+            }
+        }
+        _ => (obj.clone(), false),
+    }
+}
+
 /// Removes non-conforming optional `/Metadata` streams attached to non-catalog objects (pages,
-/// images, forms) so broken embedded Adobe/third-party XMP metadata cannot fail PDF/A validation.
+/// images, forms, and inline dictionaries) so broken third-party XMP metadata cannot fail PDF/A
+/// validation.
 fn strip_invalid_subobject_metadata(edit: &mut Edit, target: ExtendedPdfAProfile) {
     let snap = edit.file().clone();
     let catalog_meta_id = snap
@@ -2728,52 +3771,37 @@ fn strip_invalid_subobject_metadata(edit: &mut Edit, target: ExtendedPdfAProfile
         .get("Root")
         .and_then(Object::as_reference)
         .map(|r| r.number);
-    let xmp_level = target.xmp_validation_level();
-
-    let is_bad_meta = |meta_obj: &Object| -> bool {
-        if let Some(r) = meta_obj.as_reference()
-            && Some(r.number) == catalog_meta_id
-        {
-            return false;
-        }
-        let Object::Stream(stream) = snap.resolve(meta_obj) else {
-            return true;
-        };
-        if !stream.dict.is_type("Metadata")
-            || snap
-                .get(&stream.dict, "Subtype")
-                .as_name()
-                .is_none_or(|n| *n != "XML")
-        {
-            return true;
-        }
-        if target.part() == 1 && !snap.stream_filters(&stream).is_empty() {
-            return true;
-        }
-        let raw_xmp = snap.stream_bytes(&stream).data;
-        !validate_xmp_for_pdfa(&raw_xmp, xmp_level).is_empty()
-    };
 
     for id in snap.object_ids().into_iter().take(MAX_WALK) {
-        if Some(id.number) == root_id {
-            continue;
-        }
+        let is_root = Some(id.number) == root_id;
         match snap.object(id) {
             Object::Dict(dict) => {
-                if let Some(meta_obj) = dict.get("Metadata")
-                    && is_bad_meta(meta_obj)
-                {
-                    let mut updated = Dict::clone(&dict);
-                    updated.remove("Metadata");
+                let (updated, changed) =
+                    strip_bad_metadata_in_dict(&snap, &dict, catalog_meta_id, target, is_root, 0);
+                if changed {
                     edit.set(id, updated);
                 }
             }
             Object::Stream(stream) => {
-                if let Some(meta_obj) = stream.dict.get("Metadata")
-                    && is_bad_meta(meta_obj)
-                {
+                let (updated_dict, changed) = strip_bad_metadata_in_dict(
+                    &snap,
+                    &stream.dict,
+                    catalog_meta_id,
+                    target,
+                    false,
+                    0,
+                );
+                if changed {
                     let mut updated = Stream::clone(&stream);
-                    updated.dict.remove("Metadata");
+                    updated.dict = updated_dict;
+                    edit.set(id, updated);
+                }
+            }
+            Object::Array(_) => {
+                let obj = snap.object(id);
+                let (updated, changed) =
+                    strip_bad_metadata_in_object(&snap, &obj, catalog_meta_id, target, 0);
+                if changed {
                     edit.set(id, updated);
                 }
             }
@@ -3082,7 +4110,8 @@ fn disable_image_interpolation(edit: &mut Edit, actions_taken: &mut Vec<Conversi
 }
 
 /// Strips forbidden `/TR`, non-Default `/TR2`, non-Default halftone `/TransferFunction` entries,
-/// and repairs invalid `ExtGState` `/BM`, `/RI`, `/SMask /TR`, and halftone keys.
+/// resets `/OPM 1` to `0` for `ICCBased` `CMYK` compatibility (ISO 19005-2/4 6.2.4.2), and
+/// repairs invalid `ExtGState` `/BM`, `/RI`, `/SMask /TR`, and halftone keys.
 fn strip_transfer_functions(
     edit: &mut Edit,
     target: ExtendedPdfAProfile,
@@ -3090,27 +4119,30 @@ fn strip_transfer_functions(
 ) {
     let snap = edit.file().clone();
     let mut count = 0usize;
+    let mut opm_count = 0usize;
 
     for id in snap.object_ids().into_iter().take(MAX_WALK) {
         match snap.object(id) {
             Object::Dict(dict) => {
                 let mut updated = Dict::clone(&dict);
-                let (removed, repaired_gs) =
+                let (removed, sanitized_opm, repaired_gs) =
                     scrub_transfer_in_container(&snap, &mut updated, target);
-                if removed > 0 || repaired_gs {
+                if removed > 0 || sanitized_opm > 0 || repaired_gs {
                     edit.set(id, updated);
                     count += removed;
+                    opm_count += sanitized_opm;
                 }
             }
             Object::Stream(stream) => {
                 let mut updated_dict = stream.dict.clone();
-                let (removed, repaired_gs) =
+                let (removed, sanitized_opm, repaired_gs) =
                     scrub_transfer_in_container(&snap, &mut updated_dict, target);
-                if removed > 0 || repaired_gs {
+                if removed > 0 || sanitized_opm > 0 || repaired_gs {
                     let mut updated = Stream::clone(&stream);
                     updated.dict = updated_dict;
                     edit.set(id, updated);
                     count += removed;
+                    opm_count += sanitized_opm;
                 }
             }
             _ => {}
@@ -3120,14 +4152,18 @@ fn strip_transfer_functions(
     if count > 0 {
         actions_taken.push(ConversionAction::StrippedTransferFunctions { count });
     }
+    if opm_count > 0 {
+        actions_taken.push(ConversionAction::SanitizedOverprintMode { count: opm_count });
+    }
 }
 
 fn scrub_transfer_in_container(
     snap: &File,
     dict: &mut Dict,
     target: ExtendedPdfAProfile,
-) -> (usize, bool) {
+) -> (usize, usize, bool) {
     let mut removed = 0usize;
+    let mut opm_fixed = 0usize;
     let mut repaired = false;
     let is_soft_mask_dict = dict.is_type("Mask")
         || (dict.contains_key("G")
@@ -3153,10 +4189,12 @@ fn scrub_transfer_in_container(
             || dict.contains_key("TR2")
             || dict.contains_key("BM")
             || dict.contains_key("RI")
-            || dict.contains_key("SMask"))
+            || dict.contains_key("SMask")
+            || dict.contains_key("OPM"))
     {
-        let (r, g) = scrub_transfer_in_gs(snap, dict, target);
+        let (r, o, g) = scrub_transfer_in_gs(snap, dict, target);
         removed += r;
+        opm_fixed += o;
         repaired |= g;
     }
     if dict.is_type("Halftone") {
@@ -3178,10 +4216,11 @@ fn scrub_transfer_in_container(
         for key in keys {
             if let Some(Object::Dict(inline_gs)) = new_ext_gs.get_bytes(key.as_bytes()).cloned() {
                 let mut cleaned = Dict::clone(&inline_gs);
-                let (r, g) = scrub_transfer_in_gs(snap, &mut cleaned, target);
-                if r > 0 || g {
+                let (r, o, g) = scrub_transfer_in_gs(snap, &mut cleaned, target);
+                if r > 0 || o > 0 || g {
                     new_ext_gs.insert(key, Object::from(cleaned));
                     removed += r;
+                    opm_fixed += o;
                     repaired |= g;
                     changed = true;
                 }
@@ -3194,14 +4233,15 @@ fn scrub_transfer_in_container(
     // Inline `/Resources` inside a Page, Form XObject, Pattern, or Type 3 font.
     if let Some(Object::Dict(res)) = dict.get("Resources").cloned() {
         let mut new_res = Dict::clone(&res);
-        let (r, g) = scrub_transfer_in_container(snap, &mut new_res, target);
-        if r > 0 || g {
+        let (r, o, g) = scrub_transfer_in_container(snap, &mut new_res, target);
+        if r > 0 || o > 0 || g {
             dict.set("Resources", new_res);
             removed += r;
+            opm_fixed += o;
             repaired |= g;
         }
     }
-    (removed, repaired)
+    (removed, opm_fixed, repaired)
 }
 
 const VALID_BLEND_MODES: [&[u8]; 17] = [
@@ -3224,8 +4264,13 @@ const VALID_BLEND_MODES: [&[u8]; 17] = [
     b"Luminosity",
 ];
 
-fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict, target: ExtendedPdfAProfile) -> (usize, bool) {
+fn scrub_transfer_in_gs(
+    snap: &File,
+    gs: &mut Dict,
+    target: ExtendedPdfAProfile,
+) -> (usize, usize, bool) {
     let mut removed = 0usize;
+    let mut opm_fixed = 0usize;
     let mut repaired = false;
     if gs.remove("TR").is_some() {
         removed += 1;
@@ -3236,6 +4281,14 @@ fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict, target: ExtendedPdfAProfile)
             gs.remove("TR2");
             removed += 1;
         }
+    }
+    if target.part() >= 2
+        && gs
+            .get("OPM")
+            .is_some_and(|v| snap.resolve(v).as_int() == Some(1))
+    {
+        gs.set("OPM", 0);
+        opm_fixed += 1;
     }
     if let Some(bm_raw) = gs.get("BM") {
         let resolved = snap.resolve(bm_raw);
@@ -3317,7 +4370,34 @@ fn scrub_transfer_in_gs(snap: &File, gs: &mut Dict, target: ExtendedPdfAProfile)
             }
         }
     }
-    (removed, repaired)
+    (removed, opm_fixed, repaired)
+}
+
+fn resolve_field_ft_for_pdfa(file: &File, dict: &Dict) -> Option<String> {
+    if let Some(ft) = file.get(dict, "FT").as_name() {
+        return Some(ft.to_text().into_owned());
+    }
+    let mut cur = dict.get("Parent").cloned();
+    let mut seen: HashSet<u32> = HashSet::new();
+    for _ in 0..16 {
+        let Some(parent_obj) = cur else {
+            break;
+        };
+        if let Some(r) = parent_obj.as_reference()
+            && !seen.insert(r.number)
+        {
+            break;
+        }
+        let resolved = file.resolve(&parent_obj);
+        let Some(pdict) = resolved.as_dict() else {
+            break;
+        };
+        if let Some(ft) = file.get(pdict, "FT").as_name() {
+            return Some(ft.to_text().into_owned());
+        }
+        cur = pdict.get("Parent").cloned();
+    }
+    None
 }
 
 /// Repairs annotation `/F` flags and synthesizes missing `/AP` appearance streams for PDF/A.
@@ -3410,14 +4490,55 @@ fn repair_annotations_for_pdfa(
             });
             let mut ap_changed = false;
 
-            if target.part() == 1
-                && let Some(ap) = ap_dict.as_mut()
-            {
+            // Strip forbidden /R (rollover) and /D (down) appearance states in ALL PDF/A parts
+            // (ISO 19005-1 6.5.3, ISO 19005-2/3/4 6.3.3 require /AP to contain only /N).
+            if let Some(ap) = ap_dict.as_mut() {
                 if ap.remove("R").is_some() {
                     ap_changed = true;
                 }
                 if ap.remove("D").is_some() {
                     ap_changed = true;
+                }
+            }
+
+            // ISO 19005-2/3/4, 6.3.3: for non-Btn annotations, /AP /N must be an appearance
+            // stream directly rather than a state subdictionary.
+            let is_btn_widget = subtype == "Widget"
+                && resolve_field_ft_for_pdfa(&snap, &adict).as_deref() == Some("Btn");
+            if target.part() >= 2
+                && !is_btn_widget
+                && !is_popup
+                && !zero_area
+                && let Some(ap) = ap_dict.as_mut()
+                && let Object::Dict(n_subdict) = snap.get(ap, "N")
+            {
+                let as_key = snap
+                    .get(&adict, "AS")
+                    .as_name()
+                    .map(|n| n.to_text().into_owned());
+                let promoted = as_key
+                    .as_deref()
+                    .and_then(|k| n_subdict.get(k))
+                    .filter(|v| matches!(snap.resolve(v), Object::Stream(_)))
+                    .cloned()
+                    .or_else(|| {
+                        n_subdict.iter().find_map(|(_, v)| {
+                            matches!(snap.resolve(v), Object::Stream(_)).then(|| v.clone())
+                        })
+                    });
+                match promoted {
+                    Some(stream_obj) => {
+                        ap.set("N", stream_obj);
+                        ap_changed = true;
+                        if adict.remove("AS").is_some() {
+                            modified = true;
+                        }
+                        appearances_added += 1;
+                    }
+                    None => {
+                        ap.remove("N");
+                        ap_changed = true;
+                    }
                 }
             }
 
@@ -4222,5 +5343,213 @@ mod tests {
             "expected 6.2.2 violation in report: {:?}",
             bad_report.remaining_violations
         );
+    }
+
+    #[test]
+    fn convert_to_pdfa_repairs_font_widths_opm1_bad_xmp_and_widget_ap_actions() {
+        let fonts_lib = FontLibrary::new();
+        let helv = fonts_lib
+            .standard14_without_system("Helvetica")
+            .expect("bundled Helvetica");
+        let helv_bytes = helv.to_bytes().expect("embeddable font bytes");
+        let gid_a = helv.glyph_for_name("A").expect("glyph A");
+        let exact_w = (f64::from(helv.advance(gid_a, WritingMode::Horizontal)) * 1000.0).round();
+
+        let base = page_file("", "0 g 0 0 10 10 re f", "");
+        let page_id = base.page(0).expect("page 0").id().expect("page id");
+        let mut edit = Edit::new(&base);
+
+        // 1. Embedded simple font with intentionally wrong /Widths (6.2.11.5) and composite Type0
+        //    font with intentionally wrong /W (6.2.11.5).
+        let mut fstream_d = Dict::new();
+        fstream_d.set("Subtype", Object::name("OpenType"));
+        fstream_d.set("Filter", Object::name("FlateDecode"));
+        let fstream_ref = edit.add(Stream::new(fstream_d, encode_flate(&helv_bytes, 6)));
+
+        let mut fd = Dict::new();
+        fd.set("Type", Object::name("FontDescriptor"));
+        fd.set("FontName", Object::name("TestHelv"));
+        fd.set("Flags", 32);
+        fd.set("FontFile3", fstream_ref);
+        let fd_ref = edit.add(fd);
+
+        let mut simple_font = Dict::new();
+        simple_font.set("Type", Object::name("Font"));
+        simple_font.set("Subtype", Object::name("Type1"));
+        simple_font.set("BaseFont", Object::name("TestHelv"));
+        simple_font.set("Encoding", Object::name("WinAnsiEncoding"));
+        simple_font.set("FirstChar", 65);
+        simple_font.set("LastChar", 65);
+        simple_font.set("Widths", vec![Object::Int(exact_w as i64 + 180)]);
+        simple_font.set("FontDescriptor", fd_ref);
+        let simple_font_ref = edit.add(simple_font);
+
+        let mut cid_font = Dict::new();
+        cid_font.set("Type", Object::name("Font"));
+        cid_font.set("Subtype", Object::name("CIDFontType0"));
+        cid_font.set("BaseFont", Object::name("TestHelvCID"));
+        cid_font.set("DW", 1000);
+        cid_font.set(
+            "W",
+            vec![
+                Object::Int(i64::from(gid_a.0)),
+                Object::from(vec![Object::Int(exact_w as i64 + 220)]),
+            ],
+        );
+        cid_font.set("FontDescriptor", fd_ref);
+        let cid_font_ref = edit.add(cid_font);
+
+        let mut type0 = Dict::new();
+        type0.set("Type", Object::name("Font"));
+        type0.set("Subtype", Object::name("Type0"));
+        type0.set("BaseFont", Object::name("TestHelvCID"));
+        type0.set("Encoding", Object::name("Identity-H"));
+        type0.set("DescendantFonts", vec![Object::Reference(cid_font_ref)]);
+        let type0_ref = edit.add(type0);
+
+        // 2. ExtGState with /OP true /op true /OPM 1 on mixed RGB + CMYK page (6.2.4.2).
+        let mut gs = Dict::new();
+        gs.set("Type", Object::name("ExtGState"));
+        gs.set("OP", true);
+        gs.set("op", true);
+        gs.set("OPM", 1);
+        let gs_ref = edit.add(gs);
+
+        // 3. Non-Btn Widget with /AP /R & /D, /AP /N subdict, /A, /AA (6.3.3 + 6.4.1),
+        //    plus Link with forbidden Named /Print and SetOCGState (6.5.1).
+        let mut ap_form_d = Dict::new();
+        ap_form_d.set("Type", Object::name("XObject"));
+        ap_form_d.set("Subtype", Object::name("Form"));
+        ap_form_d.set("FormType", 1);
+        ap_form_d.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(40),
+                Object::Int(20),
+            ],
+        );
+        ap_form_d.set("Resources", Dict::new());
+        let ap_stream_ref = edit.add(Stream::new(ap_form_d, Vec::new()));
+
+        let mut n_sub = Dict::new();
+        n_sub.set("Normal", ap_stream_ref);
+        let mut ap = Dict::new();
+        ap.set("N", n_sub);
+        ap.set("R", ap_stream_ref);
+        ap.set("D", ap_stream_ref);
+        let mut go_to = Dict::new();
+        go_to.set("S", Object::name("GoTo"));
+        let mut widget = Dict::new();
+        widget.set("Type", Object::name("Annot"));
+        widget.set("Subtype", Object::name("Widget"));
+        widget.set("FT", Object::name("Tx"));
+        widget.set("F", 4);
+        widget.set("AS", Object::name("Normal"));
+        widget.set(
+            "Rect",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(40),
+                Object::Int(20),
+            ],
+        );
+        widget.set("AP", ap);
+        widget.set("A", go_to);
+        let widget_ref = edit.add(widget);
+
+        let mut bad_named = Dict::new();
+        bad_named.set("S", Object::name("Named"));
+        bad_named.set("N", Object::name("Print"));
+        let mut link = Dict::new();
+        link.set("Type", Object::name("Annot"));
+        link.set("Subtype", Object::name("Link"));
+        link.set("F", 4);
+        link.set(
+            "Rect",
+            vec![
+                Object::Int(50),
+                Object::Int(0),
+                Object::Int(90),
+                Object::Int(20),
+            ],
+        );
+        link.set("A", bad_named);
+        let link_ref = edit.add(link);
+
+        // 4. Dirty /Info with /Trapped /False and broken XMP with invalid locale (6.6.2.3.1).
+        let mut info = Dict::new();
+        info.set("Title", PdfString::from_text("Repair Test"));
+        info.set("Trapped", Object::name("False"));
+        let info_ref = edit.add(info);
+        edit.set_trailer_entry("Info", Some(info_ref.into()));
+
+        let mut bad_xmp = XmpPacket::new();
+        bad_xmp.languages = vec!["en_US".to_owned(), "not valid lang!".to_owned()];
+        bad_xmp.write_to_edit(&mut edit);
+
+        let mut fonts_res = Dict::new();
+        fonts_res.set("F1", simple_font_ref);
+        fonts_res.set("F2", type0_ref);
+        let mut gs_res = Dict::new();
+        gs_res.set("GS1", gs_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts_res);
+        res.set("ExtGState", gs_res);
+
+        let gid_be = (gid_a.0 as u16).to_be_bytes();
+        let content_bytes = format!(
+            "/GS1 gs 1 0 0 rg 0 0 10 10 re f 0 0 0 1 k 20 0 10 10 re f BT /F1 12 Tf (A) Tj /F2 12 Tf <{:02X}{:02X}> Tj ET",
+            gid_be[0], gid_be[1]
+        );
+        let content_ref = edit.add(Stream::new(Dict::new(), content_bytes.into_bytes()));
+        edit.update_dict(page_id, |d| {
+            d.set("Resources", res);
+            d.set("Contents", content_ref);
+            d.set(
+                "Annots",
+                vec![Object::Reference(widget_ref), Object::Reference(link_ref)],
+            );
+        })
+        .expect("update page");
+
+        let dirty = edit.commit();
+        let (converted, report) =
+            convert_to_pdfa(&dirty, &PdfAConvertOptions::new(ExtendedPdfAProfile::A2b))
+                .expect("convert succeeds");
+        assert!(
+            report.converted,
+            "expected all U-03 faults to be repaired cleanly, remaining violations: {:?}",
+            report.remaining_violations
+        );
+        assert!(
+            report
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::RepairedFontWidths { count: 2 })),
+            "expected RepairedFontWidths for both simple and CID fonts: {:?}",
+            report.actions_taken
+        );
+        assert!(
+            report
+                .actions_taken
+                .iter()
+                .any(|a| matches!(a, ConversionAction::SanitizedOverprintMode { count: 1 })),
+            "expected SanitizedOverprintMode: {:?}",
+            report.actions_taken
+        );
+
+        // Verify clean regenerated XMP: normalized BCP 47 language, no pdf:Trapped, no /Info /Trapped.
+        let out_xmp = XmpPacket::from_file(&converted).expect("clean XMP");
+        assert_eq!(out_xmp.languages, vec!["en-US".to_owned()]);
+        assert!(out_xmp.trapped.is_none());
+        let out_info = converted
+            .get(converted.trailer(), "Info")
+            .as_dict()
+            .cloned()
+            .expect("Info dict");
+        assert!(!out_info.contains_key("Trapped"));
     }
 }

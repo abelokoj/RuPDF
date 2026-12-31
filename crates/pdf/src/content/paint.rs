@@ -640,6 +640,9 @@ impl Interpreter<'_, '_> {
     ///
     /// It stays there for the objects that follow, until something changes the clips.
     pub(super) fn sync_mask(&mut self) {
+        if self.budgets.skip_images_and_clips {
+            return;
+        }
         let is_open = match (&self.state().soft_mask, &self.frame.open_mask) {
             (None, None) => true,
             (Some(wanted), Some(open)) => Arc::ptr_eq(wanted, open),

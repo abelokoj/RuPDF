@@ -1,6 +1,6 @@
 {
   "name": "@rupdf/webviewer",
-  "version": "0.1.0-beta.3",
+  "version": "0.1.0-beta.4",
   "private": true,
   "description": "Zero-framework interactive browser PDF and multi-format document viewer powered by @rupdf/wasm and RenderPool Web Workers",
   "type": "module",

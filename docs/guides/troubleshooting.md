@@ -4,20 +4,20 @@ This guide explains the most common errors, warnings, and platform issues you ma
 
 ---
 
-## `error: limit exceeded: form XObject expansions`
+## `error: limit exceeded: form XObject expansions` or `nested form XObject expansions`
 
-**What it means.** A page placed more Form XObject instances than the configured safety cap. Scientific scatter plots, CAD blueprints, and vector maps often place tens of thousands of repeated point or symbol XObjects.
+**What it means.** A page placed more Form XObject instances than the configured safety cap, or triggered the exponential nested-form bomb guard. Scientific scatter plots embedded inside LaTeX (`\includegraphics`) or Typst figures wrap tens of thousands of plot markers inside one or two outer Form XObjects. In `v0.1.0-beta.3`, those nested plots hit the `4,096` nested limit even when standalone plots worked.
 
 **How to fix it:**
 
-1. Upgrade to **`v0.1.0-beta.3`** or later, which raises the default flat top-level cap to **`1,000,000`** while keeping nested recursive Form XObjects capped at `4,096`.
-2. For extreme CAD or cartographic PDFs exceeding one million flat symbols, pass `--max-form-expansions <N>` on the CLI:
+1. Upgrade to **`v0.1.0-beta.4`** or later. Both flat and nested Form XObject limits now default to **`1,000,000`** (with `10,000,000` display events and `5,000,000` page characters). Exponential repeated-ancestor recursion stays capped at **`4,096`** (`exponential nested form XObject expansions`) so 3 KB nested bombs still stop in milliseconds.
+2. For extreme CAD or cartographic PDFs exceeding one million symbols, pass `--max-form-expansions <N>` on the CLI. Starting in `v0.1.0-beta.4`, this flag adjusts **both** flat and nested limits and scales the display-event budget automatically:
 
 ```bash
 rupdf --max-form-expansions 2000000 draw -r 150 -o page-%d.png map.pdf
 ```
 
-3. In Rust, raise `PageOptions::max_form_expansions` directly. Keep `max_nested_form_expansions` low (`4,096`) when processing untrusted files so exponential nested-form bombs still abort immediately.
+3. In Rust, raise `PageOptions::max_form_expansions`, `PageOptions::max_nested_form_expansions`, and `PageOptions::max_events` together. Avoid disabling limits (`None`) when processing untrusted files so exponential nested-form bombs still abort immediately.
 
 ---
 
@@ -26,13 +26,13 @@ rupdf --max-form-expansions 2000000 draw -r 150 -o page-%d.png map.pdf
 **What it means.** `rupdf redact` refuses to leave behind an unsafe or incomplete redacted file. Exit code `3` happens for one of three reasons:
 
 1. **Zero matches found.** None of your `--text`, `--regex`, or `--pii` patterns matched anything in the document. Verify patterns with `--preview --json`, or pass `--allow-empty` if an unchanged copy is acceptable.
-2. **Uninspected attachments present.** The PDF contains embedded files (such as `.docx`, `.zip`, `.pdf`, or `/AF` entries) that RuPDF cannot safely redact in place. Pass `--scrub-attachments` to strip attachment links and nullify `/EF` streams:
+2. **Uninspected attachments present.** The PDF contains embedded files (such as `.docx`, `.zip`, `.gz`, `.pdf`, images, or `/AF` entries) that RuPDF cannot redact in place. Remove a single file with `rupdf attach --remove <name>`, or pass `--scrub-attachments` (in `v0.1.0-beta.4+`, this removes **every** embedded attachment, including Office, archive, PDF, and image attachments):
 
 ```bash
 rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
 ```
 
-3. **Post-save verification detected a surviving term.** After writing the file, RuPDF re-opens the output and scans every string, name, decoded stream, and raw image stream. If a redacted term still appears, RuPDF deletes the output file and exits `3`. Inspect the stderr report to see where the term survived (for example, inside text drawn as vector paths, which requires `--rect` redaction).
+3. **Post-save verification detected a surviving term.** After writing the file, RuPDF re-opens the output and scans every string, every non-standard PDF Name across dictionaries, arrays, and content streams, decoded indirect streams, and raw image streams. If a redacted term still appears, RuPDF deletes the output file and exits `3`. Inspect the stderr report to see where the term survived (for example, inside text drawn as vector paths, which requires `--rect` redaction).
 
 ---
 
@@ -43,7 +43,7 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 | `0` | Success | Operation finished cleanly and all checks passed. |
 | `1` | Runtime error | Missing file, wrong password, corrupt unrecoverable PDF, limit exceeded, or `--timeout` deadline reached. Check stderr or pass `--json` for structured error details. |
 | `2` | Usage error | Unknown flag, missing required option, or invalid page range syntax. Run `rupdf help <subcommand>`. |
-| `3` | Check failed | Non-crash negative check result: `compare` found differences, `validate` found conformance errors, `sign -v` failed, `redact` found 0 matches or surviving text, or `--strict-warnings` escalated a warning. |
+| `3` | Check failed | Non-crash negative check result. Returned when `compare` finds differences, `validate` finds conformance errors, `sign -v` fails, `redact` finds 0 matches or surviving text, or `--strict-warnings` escalates a warning. |
 
 ---
 
@@ -60,15 +60,25 @@ rupdf --font-dir ./corporate-fonts draw -r 150 -o page-%d.png doc.pdf
 ```
 
 - **Catch blank damaged recoveries automatically:** Add `--strict-warnings` in server or batch jobs so blank rescued pages fail loudly with exit code `3` instead of passing downstream.
-- **Avoid slow font scans on read-only containers:** Upgrade to `v0.1.0-beta.3`, which performs fast lazy per-family lookup and writes no cache files to `$HOME`. Only set `RUPDF_FONT_CACHE_PATH` if you explicitly want a persistent on-disk index.
+- **Avoid unnecessary system font lookups:** Upgrade to `v0.1.0-beta.4`, which maps common Office fonts (`Arial`, `Times New Roman`, `Courier New`, `Calibri`) directly to bundled Base 35 fonts. Text extraction skips OS font scans completely, and nothing is written to `$HOME`. Only set `RUPDF_FONT_CACHE_PATH` if you explicitly want a persistent on-disk index.
 
 ---
 
-## Linux: `GLIBC_2.35 not found` (or Older Distributions)
+## Linux Package Upgrades & `GLIBC_2.35 not found`
+
+### Upgrading Debian `.deb` from `v0.1.0-beta.2`
+
+Starting with `v0.1.0-beta.3`, package metadata uses tilde prerelease sorting (`0.1.0~beta.4`) so final `0.1.0` upgrades cleanly. Uploaded filenames use dots (`rupdf_0.1.0.beta.4_amd64.deb`, `rupdf-0.1.0.beta.4-1.x86_64.rpm`) to match `SHA256SUMS.txt`. Because `dpkg` sorts `0.1.0~beta.4` before the older `0.1.0-beta.2` label, upgrade once with `--allow-downgrades`:
+
+```bash
+sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.4_amd64.deb
+```
+
+### `GLIBC_2.35 not found` (Older Distributions & Alpine)
 
 **What it means.** Standard Linux desktop packages (`.deb`, `.rpm`, and `gnu` tarballs) target `glibc 2.35+` (Debian 12/13, Ubuntu 22.04+, RHEL 9/10). Older systems such as Debian 11, Ubuntu 20.04, Alpine Linux, or minimal scratch containers lack `glibc 2.35`.
 
-**How to fix it.** Download the self-contained static **`musl`** archive (`rupdf-v0.1.0-beta.3-linux-x86_64-musl.tar.gz` or `aarch64-musl`) from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases). It has zero dynamic library dependencies and runs on any Linux kernel.
+**How to fix it.** Download the self-contained static **`musl`** archive (`rupdf-v0.1.0-beta.4-linux-x86_64-musl.tar.gz` or `aarch64-musl`) from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases). It has zero dynamic library dependencies and runs on any Linux kernel.
 
 ---
 
@@ -81,7 +91,7 @@ rupdf --font-dir ./corporate-fonts draw -r 150 -o page-%d.png doc.pdf
 1. Verify the file's SHA-256 hash against `SHA256SUMS.txt` from the GitHub Release page:
 
 ```powershell
-Get-FileHash .\rupdf-v0.1.0-beta.3-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\rupdf-v0.1.0-beta.4-windows-x64.msi -Algorithm SHA256
 ```
 
 2. If the hash matches `SHA256SUMS.txt`, select **More info**, then **Run anyway** (or build from source with `cargo install --path crates/cli`).
@@ -104,7 +114,7 @@ Never run `pip install rupdf`. That name on PyPI belongs to an unrelated project
 
 ### .NET: `dotnet add package RuPDF` Reports "No Stable Versions"
 
-Because `0.1.0-beta.3` is a prerelease NuGet package, `dotnet add package` ignores it unless `--prerelease` is passed:
+Because `0.1.0-beta.4` is a prerelease NuGet package, `dotnet add package` ignores it unless `--prerelease` is passed:
 
 ```bash
 dotnet add package RuPDF --prerelease --source ./local-nupkgs
@@ -114,7 +124,7 @@ dotnet add package RuPDF --prerelease --source ./local-nupkgs
 
 ## Slow or Runaway Untrusted Files on Servers
 
-Hostile files with millions of tiny vector strokes or deeply stacked transparency groups can consume significant CPU time. Always guard server invocations with `--timeout` and `--strict-warnings`:
+Hostile files with millions of full-page crossing vector lines or deeply stacked transparency groups can still consume CPU time before resource budgets trip. Always guard server invocations with `--timeout` and `--strict-warnings`:
 
 ```bash
 rupdf --timeout 15 --strict-warnings draw -r 150 -o page-%d.png untrusted.pdf

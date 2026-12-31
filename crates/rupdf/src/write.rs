@@ -405,11 +405,29 @@ pub fn convert_document(
         }
         options.page_map = Some(map.into());
     }
+    let is_plain_text = matches!(format, OutputFormat::Text | OutputFormat::FlatText);
+    let skip_system_fonts = is_plain_text
+        && !option_is_set_truthy(&options.options, "accurate-bboxes")
+        && !option_is_set_truthy(&options.options, "accurate-ascenders")
+        && !option_is_set_truthy(&options.options, "accurate-side-bearings")
+        && !option_is_set_truthy(&options.options, "recover-text");
+    let skip_images_and_clips = is_plain_text
+        && !option_is_set_truthy(&options.options, "preserve-images")
+        && !option_is_set_truthy(&options.options, "vectors")
+        && !option_is_set_truthy(&options.options, "fuzzy-vectors")
+        && !option_is_set_truthy(&options.options, "table-hunt")
+        && !option_is_set_truthy(&options.options, "clip")
+        && options.options.get("clip-rect").is_none()
+        && !option_is_set_truthy(&options.options, "collect-styles")
+        && !option_is_set_truthy(&options.options, "recover-text");
+
     let mut writer = create_writer(format, options, sink)?;
     writer.set_info(&document_info_from(document));
 
     let mut page_opts = DisplayOptions::default();
     page_opts.cancel = cancel.clone();
+    page_opts.skip_system_fonts = skip_system_fonts;
+    page_opts.skip_images_and_clips = skip_images_and_clips;
     let indices: Vec<usize> = match pages {
         Some(selected) => selected.to_vec(),
         None => (0..total).collect(),
@@ -477,6 +495,16 @@ pub fn convert_document_to_pdf(
     let mut out = convert_document_pages(document, pages, out, options)?;
     out.flush()?;
     Ok(())
+}
+
+fn option_is_set_truthy(options: &Options, name: &str) -> bool {
+    let Some(value) = options.get(name) else {
+        return false;
+    };
+    !matches!(
+        value.to_ascii_lowercase().as_str(),
+        "false" | "no" | "off" | "disable" | "0"
+    )
 }
 
 fn document_info_from(document: &Document) -> DocumentInfo {

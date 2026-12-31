@@ -26,8 +26,9 @@ use crate::commands::draw::{
 };
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    OpenOptionFlags, RunIo, TargetFormat, build_open_options, is_avif_file, is_null_output,
-    is_stext_backed_format, merged_resource_dirs, page_options_with_form_limit,
+    OpenOptionFlags, RunIo, TargetFormat, build_open_options, extract_pdf_text_page_direct,
+    is_avif_file, is_null_output, is_stext_backed_format, merged_resource_dirs,
+    page_options_for_stext_format, page_options_for_text, page_options_with_form_limit,
     parse_reading_order_arg, resolve_max_form_expansions, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
@@ -223,14 +224,14 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             stext_opts.reading_order = order;
         }
         let cancel = doc.cancel_token().clone();
-        let page_opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
+        let page_opts = page_options_for_text(cancel.clone(), max_form_expansions);
         let mut text_pages = Vec::with_capacity(selected.len());
         for &page_idx in &selected {
-            let tp = if max_form_expansions.is_some() {
+            let tp = if let Some(pdf) = doc.as_pdf() {
+                extract_pdf_text_page_direct(pdf, page_idx, &page_opts, &stext_opts, &cancel)?.0
+            } else {
                 let list = doc.page(page_idx)?.display_list_with(&page_opts)?;
                 TextPage::from_display_list(&list, &stext_opts, &cancel)?
-            } else {
-                doc.page(page_idx)?.text_with(&stext_opts, &cancel)?
             };
             text_pages.push(tp);
         }
@@ -411,6 +412,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     convert_document_with_form_limit(
                         &doc,
                         fmt,
+                        &joined,
                         writer_opts,
                         sink,
                         &selected,
@@ -468,6 +470,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     convert_document_with_form_limit(
                         &doc,
                         fmt,
+                        &joined,
                         writer_opts,
                         sink,
                         &selected,
@@ -493,8 +496,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         record_convert_warning(io, &mut warnings, w)?;
     }
     if doc_repaired {
-        let page_opts =
+        let mut page_opts =
             page_options_with_form_limit(doc.cancel_token().clone(), max_form_expansions);
+        page_opts.skip_system_fonts = true;
         for &page_idx in &selected {
             if let Ok(page) = doc.page(page_idx)
                 && let Ok(list) = page.display_list_with(&page_opts)
@@ -532,16 +536,22 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 fn convert_document_with_form_limit(
     doc: &Document,
     fmt: OutputFormat,
+    joined_opts: &str,
     writer_opts: WriterOptions,
     sink: Sink,
     selected: &[usize],
     max_form_expansions: Option<usize>,
 ) -> CliResult<()> {
-    if max_form_expansions.is_none() {
+    if max_form_expansions.is_none() && !is_stext_backed_format(fmt) {
         convert_document(doc, fmt, writer_opts, sink, Some(selected))?;
         return Ok(());
     }
-    let page_opts = page_options_with_form_limit(doc.cancel_token().clone(), max_form_expansions);
+    let page_opts = page_options_for_stext_format(
+        fmt,
+        joined_opts,
+        doc.cancel_token().clone(),
+        max_form_expansions,
+    );
     let mut writer = rupdf::create_writer(fmt, writer_opts, sink)?;
     for &page_idx in selected {
         let page = doc.page(page_idx)?;

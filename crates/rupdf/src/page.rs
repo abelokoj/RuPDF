@@ -383,7 +383,10 @@ impl Page {
             return Ok(Arc::clone(cached));
         }
         let list = self.document.display_list_for(self.index, &effective)?;
-        if matches_default_budgets && !effective.skip_system_fonts {
+        if matches_default_budgets
+            && !effective.skip_system_fonts
+            && !effective.skip_images_and_clips
+        {
             let _ = self.cached_default_list.set(Arc::clone(&list));
         }
         Ok(list)
@@ -453,8 +456,9 @@ impl Page {
     /// Extracts structured text from this page with an explicit [`CancelToken`].
     ///
     /// Populates interpretation-time Form `XObject`, event, and character budgets from the
-    /// document's [`Limits`] and `options.tuning` before building the [`DisplayList`], and skips
-    /// host system-font discovery when PDF metrics and Unicode maps suffice.
+    /// document's [`Limits`] and `options.tuning` before building the [`DisplayList`], skips
+    /// host system-font discovery when PDF metrics and Unicode maps suffice, and skips image,
+    /// vector, and clip processing when plain text extraction does not request them.
     ///
     /// # Errors
     ///
@@ -469,6 +473,14 @@ impl Page {
         page_opts.skip_system_fonts = !options.accurate_bboxes
             && !options.accurate_ascenders
             && !options.accurate_side_bearings
+            && !options.recover_text;
+        page_opts.skip_images_and_clips = !options.preserve_images
+            && !options.vectors
+            && !options.fuzzy_vectors
+            && !options.table_hunt
+            && !options.clip
+            && options.clip_rect.is_none()
+            && !options.collect_styles
             && !options.recover_text;
         if options.tuning.max_characters > 0 {
             page_opts.max_chars = Some(
@@ -658,12 +670,10 @@ fn resolve_budget(requested: Option<usize>, default_val: usize, doc_cap: usize) 
 fn budgets_from_limits(limits: Limits) -> (usize, usize, usize, usize) {
     let flat_form_expansions =
         (limits.max_decoded_stream / 512).clamp(1_024, DEFAULT_MAX_FORM_EXPANSIONS);
-    let nested_form_expansions = limits
-        .max_depth
-        .saturating_mul(16)
-        .clamp(16, DEFAULT_MAX_NESTED_FORM_EXPANSIONS);
-    let event_budget = (limits.max_decoded_stream / 256).clamp(1_024, DEFAULT_MAX_EVENTS);
-    let char_budget = (limits.max_decoded_stream / 256).clamp(1_024, DEFAULT_MAX_CHARS);
+    let nested_form_expansions =
+        (limits.max_decoded_stream / 512).clamp(1_024, DEFAULT_MAX_NESTED_FORM_EXPANSIONS);
+    let event_budget = (limits.max_decoded_stream / 32).clamp(1_024, DEFAULT_MAX_EVENTS);
+    let char_budget = (limits.max_decoded_stream / 64).clamp(1_024, DEFAULT_MAX_CHARS);
     (
         flat_form_expansions,
         nested_form_expansions,

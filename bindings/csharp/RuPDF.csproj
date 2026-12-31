@@ -11,7 +11,7 @@
     <RootNamespace>RuPDF</RootNamespace>
     <AssemblyName>RuPDF</AssemblyName>
     <PackageId>RuPDF</PackageId>
-    <Version>0.1.0-beta.3</Version>
+    <Version>0.1.0-beta.4</Version>
     <RuPDFReleaseDate Condition="'$(RuPDFReleaseDate)' == ''">2026-12-30</RuPDFReleaseDate>
     <Authors>abelokoj</Authors>
     <Description>Pure-Rust multi-format document engine (.NET 8 bindings for PDF, XPS, SVG, EPUB, HTML, Office, Barcodes, and OCR)</Description>

@@ -1169,6 +1169,11 @@ impl StateStack {
         }
     }
 
+    /// Whether [`Self::save`] will push onto the stack rather than silently ignoring the save.
+    pub(super) const fn can_save(&self) -> bool {
+        self.saved.len() < MAX_SAVED && self.ignored == 0
+    }
+
     /// `q`
     pub(super) fn save(&mut self) {
         if self.saved.len() < MAX_SAVED {

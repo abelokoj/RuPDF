@@ -42,10 +42,24 @@ pub(crate) fn is_hyphen(c: char) -> bool {
 
 /// Returns `true` when a word is broken between a line ending in `end` and one starting with
 /// `start`. The hyphen itself is the last character of `end`.
+///
+/// Explicit soft hyphens (`U+00AD`) always join after any letter; ASCII/Unicode hyphens require
+/// at least two preceding letters so compound single-letter prefixes (`x-axis`, `e-mail`,
+/// `p-value`) keep their hyphen.
 pub(crate) fn is_broken_word(mut end: impl DoubleEndedIterator<Item = char>, start: char) -> bool {
-    end.next_back().is_some_and(is_hyphen)
-        && end.next_back().is_some_and(char::is_alphabetic)
-        && start.is_lowercase()
+    let Some(last) = end.next_back() else {
+        return false;
+    };
+    if !is_hyphen(last) || !start.is_lowercase() {
+        return false;
+    }
+    let Some(prev) = end.next_back() else {
+        return false;
+    };
+    if !prev.is_alphabetic() {
+        return false;
+    }
+    last == '\u{AD}' || end.next_back().is_some_and(char::is_alphabetic)
 }
 
 /// Letters of a ligature character.
@@ -180,6 +194,8 @@ mod tests {
     #[test]
     fn broken_words() {
         assert!(is_broken_word("exam-".chars(), 'p'));
+        assert!(is_broken_word("e\u{AD}".chars(), 'm'));
+        assert!(!is_broken_word("x-".chars(), 'a'));
         assert!(!is_broken_word("1990-".chars(), 'p'));
         assert!(!is_broken_word("exam-".chars(), 'P'));
         assert!(!is_broken_word("exam".chars(), 'p'));

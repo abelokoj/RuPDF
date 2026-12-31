@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-beta.3)'
+        description: 'Release tag name (e.g. v0.1.0-beta.4)'
         type: string
         required: true
-        default: 'v0.1.0-beta.3'
+        default: 'v0.1.0-beta.4'
       draft:
         description: 'Create as a private Draft Release'
         type: boolean
@@ -39,6 +39,7 @@ jobs:
       build_version: ${{ steps.meta.outputs.build_version }}
       deb_version: ${{ steps.meta.outputs.deb_version }}
       rpm_version: ${{ steps.meta.outputs.rpm_version }}
+      asset_linux_version: ${{ steps.meta.outputs.asset_linux_version }}
       msi_version: ${{ steps.meta.outputs.msi_version }}
       release_date: ${{ steps.meta.outputs.release_date }}
       is_draft: ${{ steps.meta.outputs.is_draft }}
@@ -71,9 +72,16 @@ jobs:
             exit 1
           fi
 
-          # T-08: Debian and RPM sort '~' strictly before empty string so 0.1.0~beta.3 < 0.1.0.
+          # T-08 / U-05: Debian and RPM sort '~' strictly before empty string so 0.1.0~beta.4 < 0.1.0.
           DEB_VERSION="$(printf '%s' "${BUILD_VERSION}" | sed 's/-/~/; s/-/./g')"
           RPM_VERSION="${DEB_VERSION}"
+          # U-05: Replace '~' with '.' in uploaded filenames so GitHub Releases never rewrites them
+          # and SHA256SUMS.txt matches downloaded asset names 100% verbatim.
+          ASSET_LINUX_VERSION="$(printf '%s' "${DEB_VERSION}" | tr '~' '.')"
+          if [[ "${ASSET_LINUX_VERSION}" == *~* ]]; then
+            echo "Invalid asset_linux_version '${ASSET_LINUX_VERSION}': must not contain '~'" >&2
+            exit 1
+          fi
           if [[ "${BUILD_VERSION}" == *-* ]]; then
             dpkg --compare-versions "${DEB_VERSION}" lt "${SEMVER}"
           fi
@@ -94,6 +102,7 @@ jobs:
           echo "build_version=${BUILD_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "deb_version=${DEB_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "rpm_version=${RPM_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "asset_linux_version=${ASSET_LINUX_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "msi_version=${MSI_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "release_date=${RELEASE_DATE}" >> "${GITHUB_OUTPUT}"
           echo "is_draft=${IS_DRAFT}" >> "${GITHUB_OUTPUT}"
@@ -104,7 +113,8 @@ jobs:
             echo "- Tag: \`${TAG}\`"
             echo "- Build Version: \`${BUILD_VERSION}\`"
             echo "- Semver: \`${SEMVER}\`"
-            echo "- DEB / RPM Version: \`${DEB_VERSION}\`"
+            echo "- DEB / RPM Internal Version: \`${DEB_VERSION}\`"
+            echo "- DEB / RPM Filename Version: \`${ASSET_LINUX_VERSION}\`"
             echo "- MSI Version: \`${MSI_VERSION}\`"
             echo "- Release Date (UTC): \`${RELEASE_DATE}\`"
             echo "- Draft: \`${IS_DRAFT}\`"
@@ -882,6 +892,7 @@ jobs:
           VER: ${{ needs.prepare.outputs.semver }}
           DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
           RPM_VERSION: ${{ needs.prepare.outputs.rpm_version }}
+          ASSET_LINUX_VERSION: ${{ needs.prepare.outputs.asset_linux_version }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           TARGET: ${{ matrix.target }}
@@ -962,7 +973,7 @@ jobs:
           EOF
             chmod 0755 "${DEB_STAGE}/DEBIAN"
             chmod 0644 "${DEB_STAGE}/DEBIAN/control"
-            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${DEB_VERSION}_${DEB_ARCH}.deb"
+            dpkg-deb --root-owner-group --build "${DEB_STAGE}" "out/rupdf_${ASSET_LINUX_VERSION}_${DEB_ARCH}.deb"
 
             if [ "${WITH_VIEWER}" = "true" ]; then
               VIEWER_DEB="stage/deb-viewer"
@@ -992,7 +1003,7 @@ jobs:
           EOF
               chmod 0755 "${VIEWER_DEB}/DEBIAN"
               chmod 0644 "${VIEWER_DEB}/DEBIAN/control"
-              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${DEB_VERSION}_${DEB_ARCH}.deb"
+              dpkg-deb --root-owner-group --build "${VIEWER_DEB}" "out/rupdf-viewer_${ASSET_LINUX_VERSION}_${DEB_ARCH}.deb"
             fi
           fi
 
@@ -1009,14 +1020,22 @@ jobs:
               --define "_iconfile ${PWD}/assets/logo.svg" \
               --define "_licensefile ${PWD}/LICENSE" \
               --define "_has_viewer ${HAS_VIEWER}"
-            find stage/rpmbuild/RPMS -name '*.rpm' -exec cp -v {} out/ \;
-            for rpm_file in out/*.rpm; do
-              rpm_ver=$(rpm -qp --qf '%{VERSION}' "${rpm_file}")
+            while IFS= read -r -d '' rpm_src; do
+              rpm_base="$(basename "${rpm_src}")"
+              rpm_dest="out/$(printf '%s' "${rpm_base}" | tr '~' '.')"
+              cp -v "${rpm_src}" "${rpm_dest}"
+              rpm_ver=$(rpm -qp --qf '%{VERSION}' "${rpm_dest}")
               if [ "${rpm_ver}" != "${RPM_VERSION}" ]; then
-                echo "ERROR: ${rpm_file} Version='${rpm_ver}', expected '${RPM_VERSION}'" >&2
+                echo "ERROR: ${rpm_dest} Version='${rpm_ver}', expected '${RPM_VERSION}'" >&2
                 exit 1
               fi
-            done
+            done < <(find stage/rpmbuild/RPMS -name '*.rpm' -print0)
+          fi
+
+          TILDE_OUT=$(find out -maxdepth 1 -type f -name '*~*')
+          if [ -n "${TILDE_OUT}" ]; then
+            echo "ERROR: Linux release filenames must not contain '~': ${TILDE_OUT}" >&2
+            exit 1
           fi
 
           if [ "${WITH_C_JAVA}" = "true" ]; then
@@ -1613,12 +1632,13 @@ jobs:
           name: release-python-linux-x86_64
           path: smoke-assets/python
 
-      - name: Smoke-test Linux CLI tarball and .deb on clean Debian 12 (S-02, T-08)
+      - name: Smoke-test Linux CLI tarball and .deb on clean Debian 12 (S-02, T-08, U-05)
         shell: bash
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           SEMVER: ${{ needs.prepare.outputs.semver }}
           DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
+          ASSET_LINUX_VERSION: ${{ needs.prepare.outputs.asset_linux_version }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
         run: |
@@ -1628,6 +1648,7 @@ jobs:
             -e "TAG=${TAG}" \
             -e "SEMVER=${SEMVER}" \
             -e "DEB_VERSION=${DEB_VERSION}" \
+            -e "ASSET_LINUX_VERSION=${ASSET_LINUX_VERSION}" \
             -e "BUILD_VERSION=${BUILD_VERSION}" \
             -e "RELEASE_DATE=${RELEASE_DATE}" \
             debian:12-slim bash -euo pipefail -c '
@@ -1658,7 +1679,9 @@ jobs:
               /tmp/cli-tar/rupdf-raster -o /tmp/work/page.png /tmp/work/sample.pdf
               test -s /tmp/work/page.png
 
-              dpkg -i "/assets/rupdf_${DEB_VERSION}_amd64.deb"
+              DEB_FILE="/assets/rupdf_${ASSET_LINUX_VERSION}_amd64.deb"
+              test -f "${DEB_FILE}"
+              dpkg -i "${DEB_FILE}"
               INSTALLED_VER=$(dpkg-query -W -f="\${Version}" rupdf)
               test "${INSTALLED_VER}" = "${DEB_VERSION}"
               if [[ "${BUILD_VERSION}" == *-* ]]; then
@@ -1666,7 +1689,7 @@ jobs:
               fi
               /usr/bin/rupdf --version | grep -Fq "${BUILD_VERSION}"
               /usr/bin/rupdf-raster --version
-              echo "Debian 12 CLI tarball + .deb smoke OK (${INSTALLED_VER})"
+              echo "Debian 12 CLI tarball + .deb smoke OK (file=$(basename "${DEB_FILE}"), dpkg=${INSTALLED_VER})"
             '
 
       - name: Smoke-test @rupdf/wasm tarball in clean Node 22 consumer (S-03)
@@ -1848,6 +1871,8 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - name: Download all release artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -1855,19 +1880,84 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate and strictly verify SHA256SUMS.txt and README asset names (U-05)
         shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
         run: |
           set -euo pipefail
           find dist -mindepth 2 -type f -exec mv -t dist {} +
           find dist -mindepth 1 -type d -empty -delete
+
+          TILDE_FILES=$(find dist -maxdepth 1 -type f -name '*~*')
+          if [ -n "${TILDE_FILES}" ]; then
+            echo "ERROR: Release asset filenames must not contain '~' (GitHub rewrites '~' to '.'):" >&2
+            echo "${TILDE_FILES}" >&2
+            exit 1
+          fi
+
           (
             cd dist
             LC_ALL=C find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
               | sort \
               | xargs -r sha256sum > SHA256SUMS.txt
+            sha256sum -c --strict SHA256SUMS.txt
           )
           test -s dist/SHA256SUMS.txt
+
+          python3 - << 'PYEOF'
+          import fnmatch, os, pathlib, re, sys
+
+          tag = os.environ["TAG"]
+          build_version = os.environ["BUILD_VERSION"]
+          dist_dir = pathlib.Path("dist")
+          dist_files = sorted(p.name for p in dist_dir.iterdir() if p.is_file())
+          dist_set = set(dist_files)
+
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          code_spans = re.findall(r"`([^`]+)`", readme)
+          asset_re = re.compile(
+              r"^[A-Za-z0-9][A-Za-z0-9._*~-]*\.(?:deb|rpm|tar\.gz|zip|msi|dmg|whl|nupkg|jar|aar)$"
+          )
+          referenced = []
+          seen = set()
+          for span in code_spans:
+              for raw_tok in span.split():
+                  tok = raw_tok[2:] if raw_tok.startswith("./") else raw_tok
+                  tok = tok.rstrip(".,:;()")
+                  if "<" in tok or ">" in tok or "/" in tok:
+                      continue
+                  if asset_re.match(tok) and tok not in seen:
+                      seen.add(tok)
+                      referenced.append(tok)
+
+          if not referenced:
+              sys.exit("ERROR: Expected README.md to list release asset filenames, found none")
+
+          tilde_refs = [ref for ref in referenced if "~" in ref]
+          if tilde_refs:
+              sys.exit(f"ERROR: README.md references filenames containing '~': {tilde_refs}")
+
+          missing = []
+          for ref in referenced:
+              if "*" in ref:
+                  if not any(fnmatch.fnmatchcase(f, ref) for f in dist_files):
+                      missing.append(ref)
+              elif ref not in dist_set:
+                  missing.append(ref)
+
+          if missing:
+              sys.exit(
+                  f"ERROR: README.md references release asset(s) missing from dist/ for {tag} ({build_version}): {missing}\n"
+                  f"Available dist/ files ({len(dist_files)}): {dist_files}"
+              )
+
+          print(f"Verified all {len(referenced)} README.md release asset reference(s) exist verbatim in dist/:")
+          for ref in referenced:
+              print(f"  OK  {ref}")
+          PYEOF
+
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
@@ -1878,6 +1968,7 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
           DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
+          ASSET_LINUX_VERSION: ${{ needs.prepare.outputs.asset_linux_version }}
           RELEASE_DATE: ${{ needs.prepare.outputs.release_date }}
           IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
           IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
@@ -1919,9 +2010,10 @@ jobs:
             - Dedicated GUI Viewer: \`RuPDF-Viewer-${TAG}-macos-<arch>.dmg\`
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-macos-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-macos-<arch>.tar.gz\`
           - **Linux** (built on Ubuntu 22.04 / glibc 2.35+ for Debian 12/13, Ubuntu 22.04+, RHEL 9/10; plus static musl x86_64 & aarch64, 32-bit i686, 32-bit ARMv7):
-            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_${DEB_VERSION}_<arch>.deb\`, and \`rupdf-*.rpm\`
-            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_${DEB_VERSION}_<arch>.deb\`, and \`rupdf-viewer-*.rpm\` (includes Folded-Forge SVG desktop icon)
+            - CLI & MCP Server: \`rupdf-${TAG}-linux-<arch>.tar.gz\`, \`rupdf_${ASSET_LINUX_VERSION}_<arch>.deb\` (internal \`dpkg\` version \`${DEB_VERSION}\`), and \`rupdf-${ASSET_LINUX_VERSION}-1.<arch>.rpm\`
+            - Dedicated GUI Viewer: \`rupdf-viewer-${TAG}-linux-<arch>.tar.gz\`, \`rupdf-viewer_${ASSET_LINUX_VERSION}_<arch>.deb\`, and \`rupdf-viewer-${ASSET_LINUX_VERSION}-1.<arch>.rpm\` (includes Folded-Forge SVG desktop icon)
             - C/C++ SDKs: shared \`rupdf-c-sdk-${TAG}-linux-<arch>.tar.gz\` and separate static \`rupdf-c-static-${TAG}-linux-<arch>.tar.gz\`
+            - **Upgrading a \`.deb\` from \`v0.1.0-beta.2\`:** Run \`sudo apt install --allow-downgrades ./rupdf_${ASSET_LINUX_VERSION}_amd64.deb\` once (or \`arm64\`). Package numbering moved to \`~beta.N\` so \`0.1.0\` final upgrades cleanly.
 
           ## Mobile SDKs
           - **Apple (iOS, iOS Simulator, macOS)**: \`rupdf-${TAG}-apple-xcframework.zip\` (size-optimized Swift Package archive)
@@ -1934,7 +2026,27 @@ jobs:
           - **Java (JVM)**: Self-extracting JAR (\`rupdf-java-${BUILD_VERSION}.jar\`), Java-only sources JAR, Javadoc JAR, and multi-platform JNI native archive
 
           ## Verification & Checksums
-          All Linux CLI/DEB, \`@rupdf/wasm\`, Java JAR, and \`pyrupdf\` artifacts passed automated clean-container consumer smoke tests on Debian 12, Node 22, Java 17, and Python 3.12 prior to publication. Verify downloaded files against \`SHA256SUMS.txt\`.
+          All Linux CLI/DEB, \`@rupdf/wasm\`, Java JAR, and \`pyrupdf\` artifacts passed automated clean-container consumer smoke tests on Debian 12, Node 22, Java 17, and Python 3.12 prior to publication. Every uploaded filename matches \`SHA256SUMS.txt\` verbatim (verified with \`sha256sum -c --strict SHA256SUMS.txt\`).
           EOF
 
           gh release create "${TAG}" "${FLAGS[@]}" --notes-file /tmp/release-notes.txt dist/*
+
+          UPLOADED_ASSETS=$(gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' | sort)
+          UPLOADED_ASSETS="${UPLOADED_ASSETS}" python3 - << 'PYEOF'
+          import os, pathlib, sys
+
+          uploaded = {line.strip() for line in os.environ["UPLOADED_ASSETS"].splitlines() if line.strip()}
+          expected = []
+          for line in pathlib.Path("dist/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              parts = line.split(None, 1)
+              if len(parts) == 2:
+                  expected.append(parts[1].lstrip("*"))
+          if not expected:
+              sys.exit("ERROR: dist/SHA256SUMS.txt contained no entries")
+          missing = [name for name in expected if name not in uploaded]
+          if missing:
+              sys.exit(f"ERROR: Uploaded GitHub Release assets do not match SHA256SUMS.txt verbatim: {missing}")
+          if "SHA256SUMS.txt" not in uploaded:
+              sys.exit("ERROR: SHA256SUMS.txt missing from uploaded GitHub Release assets")
+          print(f"Post-publish verify OK: all {len(expected)} SHA256SUMS.txt entries match uploaded GitHub Release assets verbatim.")
+          PYEOF

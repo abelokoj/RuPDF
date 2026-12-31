@@ -98,7 +98,7 @@ hide:
 
     ---
 
-    In the 30 December 2026 audit (`v0.1.0-beta.2`), RuPDF ran `9.90 s` per-file on 40 mixed PDFs and `19.8 s` on 1,200 book pages. It also reached `2.69 s` on 8 threads, `97.98%` web text recall, and `0` crashes across 5,200 damaged PDFs. Version `v0.1.0-beta.3` fixes the `beta.2` CMYK tint, plot limit, and redaction findings.
+    In the 30 December 2026 audit (`v0.1.0-beta.3`), RuPDF achieved `0 / 2,252` standalone visual outliers across 1,509 files, including `0 / 355` unseen GovDocs1 pages. It reached `19.1 s` / `14.5 s` on books, `2.63 s` on 8 threads, and `0` crashes across 4,400 newly damaged PDFs. Version `v0.1.0-beta.4` adds packed 1-bit scans, zero-scan text speed, nested paper plot support, and complete attachment redaction.
 
     [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md) · [:octicons-arrow-right-24: Known Limits](reference/known-limits.md)
 

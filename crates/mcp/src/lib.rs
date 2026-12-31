@@ -22,7 +22,7 @@ use rupdf_codec::image::encode::png;
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::ColorSpaceKind;
 use rupdf_core::{CancelToken, Point, Quad, Rect};
-use rupdf_display::MetadataKey;
+use rupdf_display::{DEFAULT_MAX_EVENTS, MetadataKey, PageOptions};
 use rupdf_ocr::{LayoutClassifier, extract_charts_from_display_list, extract_key_value_pairs};
 use rupdf_output::{
     ChunkBoundary, ChunkOptions, ExactHtmlOptions, extract_rag_chunks, write_alto_v4,
@@ -1309,6 +1309,19 @@ impl McpServer {
         let (_, doc) = self.open_document(args)?;
         let pages_idx = self.select_pages(args, doc.page_count())?;
         let cancel = CancelToken::new();
+        let mut page_opts = PageOptions::default();
+        page_opts.cancel = cancel.clone();
+        page_opts.skip_system_fonts = true;
+        if let Some(limit) = args
+            .get("max_form_expansions")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+        {
+            page_opts.max_form_expansions = Some(limit);
+            page_opts.max_nested_form_expansions = Some(limit);
+            page_opts.max_events = Some(limit.saturating_mul(10).max(DEFAULT_MAX_EVENTS));
+        }
         let classifier = LayoutClassifier::new();
         let stext_opts = StextOptions {
             structured: true,
@@ -1321,7 +1334,7 @@ impl McpServer {
                 .page(page_idx)
                 .map_err(|err| McpError::Document(err.to_string()))?;
             let list = page
-                .display_list()
+                .display_list_with(&page_opts)
                 .map_err(|err| McpError::Document(err.to_string()))?;
             let tp = TextPage::from_display_list(&list, &stext_opts, &cancel)
                 .map_err(|err| McpError::Document(err.to_string()))?;

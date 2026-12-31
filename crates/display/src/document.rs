@@ -90,19 +90,21 @@ pub const DEFAULT_MAX_FORM_EXPANSIONS: usize = 1_000_000;
 /// Default upper bound on nested Form `XObject` expansions (a Form `XObject` invoked inside
 /// another active Form `XObject`) while interpreting a single page.
 ///
-/// Stops exponential nested-Form bombs cleanly in milliseconds without blocking flat top-level
-/// repeated symbols.
-pub const DEFAULT_MAX_NESTED_FORM_EXPANSIONS: usize = 4_096;
+/// Matches [`DEFAULT_MAX_FORM_EXPANSIONS`] so scientific scatter plots and maps embedded inside
+/// `LaTeX` or Typst outer Form `XObject` wrappers render cleanly, while amplified multi-level
+/// recursive bombs remain bounded separately.
+pub const DEFAULT_MAX_NESTED_FORM_EXPANSIONS: usize = 1_000_000;
 
 /// Default upper bound on display events produced while interpreting a single page.
 ///
-/// Bounds memory growth in [`DisplayList`] and streaming devices on pathological content streams.
-pub const DEFAULT_MAX_EVENTS: usize = 2_000_000;
+/// Generous enough for million-point plots while bounding memory growth in [`DisplayList`] and
+/// streaming devices on pathological content streams.
+pub const DEFAULT_MAX_EVENTS: usize = 10_000_000;
 
 /// Default upper bound on characters emitted while interpreting a single page.
 ///
 /// Matches the default per-page character ceiling enforced during text extraction.
-pub const DEFAULT_MAX_CHARS: usize = 2_000_000;
+pub const DEFAULT_MAX_CHARS: usize = 5_000_000;
 
 /// Settings for [`PagedDocument::display_list`].
 #[derive(Debug, Clone)]
@@ -136,6 +138,12 @@ pub struct PageOptions {
     ///
     /// Useful for text extraction, which rarely needs fallback glyph outlines. Defaults to `false`.
     pub skip_system_fonts: bool,
+    /// Skips image `XObject`s, inline images, shadings, vector fills/strokes, and clipping paths
+    /// when interpreting a page solely for text extraction.
+    ///
+    /// Form `XObject`s, graphics-state transforms, and text operators remain active so extracted
+    /// character positions stay exact while avoiding unnecessary non-text work. Defaults to `false`.
+    pub skip_images_and_clips: bool,
 }
 
 impl Default for PageOptions {
@@ -149,6 +157,7 @@ impl Default for PageOptions {
             max_events: Some(DEFAULT_MAX_EVENTS),
             max_chars: Some(DEFAULT_MAX_CHARS),
             skip_system_fonts: false,
+            skip_images_and_clips: false,
         }
     }
 }
@@ -412,9 +421,12 @@ mod tests {
             Some(DEFAULT_MAX_NESTED_FORM_EXPANSIONS)
         );
         assert_eq!(DEFAULT_MAX_FORM_EXPANSIONS, 1_000_000);
-        assert_eq!(DEFAULT_MAX_NESTED_FORM_EXPANSIONS, 4_096);
+        assert_eq!(DEFAULT_MAX_NESTED_FORM_EXPANSIONS, 1_000_000);
+        assert_eq!(DEFAULT_MAX_EVENTS, 10_000_000);
+        assert_eq!(DEFAULT_MAX_CHARS, 5_000_000);
         assert_eq!(opts.max_events, Some(DEFAULT_MAX_EVENTS));
         assert_eq!(opts.max_chars, Some(DEFAULT_MAX_CHARS));
         assert!(!opts.skip_system_fonts);
+        assert!(!opts.skip_images_and_clips);
     }
 }

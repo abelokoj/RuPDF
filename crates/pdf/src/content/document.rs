@@ -1021,4 +1021,433 @@ mod tests {
             .expect("skip_system_fonts decodes normally");
         assert!(!list.is_empty());
     }
+
+    /// Builds a scatter plot with `points` leaf markers wrapped inside `wrapper_depth` outer Form
+    /// `XObject`s (`0` = standalone, `1` = LaTeX `\includegraphics` / Typst figure, `2` = subfigure).
+    fn build_nested_scatter_plot_doc(points: usize, wrapper_depth: usize) -> PdfDocument {
+        let mut edit = Edit::new(&File::empty());
+        let mut marker_dict = Dict::new();
+        marker_dict.set("Type", Object::name("XObject"));
+        marker_dict.set("Subtype", Object::name("Form"));
+        marker_dict.set(
+            "BBox",
+            vec![
+                Object::Int(-3),
+                Object::Int(-3),
+                Object::Int(3),
+                Object::Int(3),
+            ],
+        );
+        // Include an empty `/Resources << >>` as matplotlib/LaTeX/Typst commonly emit.
+        marker_dict.set("Resources", Dict::new());
+        let marker_ref = edit.add(Stream::new(marker_dict, b"-2 -2 4 4 re f".to_vec()));
+
+        use std::io::Write as _;
+        let mut plot_bytes = Vec::with_capacity(points * 24);
+        for i in 0..points {
+            let x = (i % 200) as f32;
+            let y = ((i / 200) % 200) as f32;
+            let _ = writeln!(plot_bytes, "q 1 0 0 1 {x} {y} cm /M Do Q");
+        }
+
+        let mut plot_xobjs = Dict::new();
+        plot_xobjs.set("M", marker_ref);
+        let mut plot_res = Dict::new();
+        plot_res.set("XObject", plot_xobjs);
+
+        if wrapper_depth == 0 {
+            let content_ref = edit.add(Stream::new(Dict::new(), plot_bytes));
+            let mut page = Dict::new();
+            page.set(
+                "MediaBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(300),
+                    Object::Int(300),
+                ],
+            );
+            page.set("Resources", plot_res);
+            page.set("Contents", content_ref);
+            edit.insert_page(0, page).expect("inserts page");
+            return PdfDocument::from(edit.commit());
+        }
+
+        let mut inner_form = Dict::new();
+        inner_form.set("Type", Object::name("XObject"));
+        inner_form.set("Subtype", Object::name("Form"));
+        inner_form.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(300),
+                Object::Int(300),
+            ],
+        );
+        inner_form.set("Resources", plot_res);
+        let mut current_ref = edit.add(Stream::new(inner_form, plot_bytes));
+
+        for _ in 1..wrapper_depth {
+            let mut xobjs = Dict::new();
+            xobjs.set("Sub", current_ref);
+            let mut res = Dict::new();
+            res.set("XObject", xobjs);
+            let mut outer_form = Dict::new();
+            outer_form.set("Type", Object::name("XObject"));
+            outer_form.set("Subtype", Object::name("Form"));
+            outer_form.set(
+                "BBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(300),
+                    Object::Int(300),
+                ],
+            );
+            outer_form.set("Resources", res);
+            current_ref = edit.add(Stream::new(outer_form, b"/Sub Do".to_vec()));
+        }
+
+        let mut page_xobjs = Dict::new();
+        page_xobjs.set("Fig", current_ref);
+        let mut page_res = Dict::new();
+        page_res.set("XObject", page_xobjs);
+        let content_ref = edit.add(Stream::new(Dict::new(), b"/Fig Do".to_vec()));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(300),
+                Object::Int(300),
+            ],
+        );
+        page.set("Resources", page_res);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("inserts page");
+        PdfDocument::from(edit.commit())
+    }
+
+    #[test]
+    fn plots_inside_latex_and_typst_outer_forms_render_cleanly() {
+        let opts = PageOptions::default();
+        for &(points, depth) in &[(5_000, 0), (5_000, 1), (5_000, 2), (20_000, 1), (20_000, 2)] {
+            let doc = build_nested_scatter_plot_doc(points, depth);
+            let mut dev = CountingDevice(0);
+            doc.interpret_into(0, &opts, &mut dev)
+                .unwrap_or_else(|err| {
+                    panic!("scatter plot ({points} points, depth {depth}) failed: {err:?}")
+                });
+            assert!(
+                dev.0 >= points,
+                "expected at least {points} events for depth {depth}, got {}",
+                dev.0
+            );
+        }
+    }
+
+    #[test]
+    fn exponential_and_two_level_multiplicative_form_bombs_abort_fast() {
+        // 1. 4^10 (> 1,000,000) exponential bomb in ~2 KB.
+        let mut edit = Edit::new(&File::empty());
+        let mut leaf_dict = Dict::new();
+        leaf_dict.set("Type", Object::name("XObject"));
+        leaf_dict.set("Subtype", Object::name("Form"));
+        leaf_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(10),
+            ],
+        );
+        let mut child_ref = edit.add(Stream::new(leaf_dict, b"0 0 1 1 re f".to_vec()));
+        for _ in 0..10 {
+            let mut xobjs = Dict::new();
+            xobjs.set("X", child_ref);
+            let mut res = Dict::new();
+            res.set("XObject", xobjs);
+            let mut form = Dict::new();
+            form.set("Type", Object::name("XObject"));
+            form.set("Subtype", Object::name("Form"));
+            form.set(
+                "BBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(100),
+                    Object::Int(100),
+                ],
+            );
+            form.set("Resources", res);
+            child_ref = edit.add(Stream::new(form, b"/X Do /X Do /X Do /X Do".to_vec()));
+        }
+        let mut page_xobjs = Dict::new();
+        page_xobjs.set("X", child_ref);
+        let mut page_res = Dict::new();
+        page_res.set("XObject", page_xobjs);
+        let content_ref = edit.add(Stream::new(Dict::new(), b"/X Do".to_vec()));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", page_res);
+        page.set("Contents", content_ref);
+        edit.insert_page(0, page).expect("inserts page");
+        let exp_doc = PdfDocument::from(edit.commit());
+
+        let err = exp_doc
+            .display_list(0, &PageOptions::default())
+            .expect_err("4^10 exponential form bomb must abort");
+        assert!(
+            matches!(err, PageError::LimitExceeded(msg) if msg.contains("nested form")),
+            "expected nested form limit error, got {err:?}"
+        );
+
+        // 2. 2-level multiplicative bomb: Page -> 200x F1 -> 200x F2 = 40,000 amplified expansions.
+        let mut edit2 = Edit::new(&File::empty());
+        let mut f2_dict = Dict::new();
+        f2_dict.set("Type", Object::name("XObject"));
+        f2_dict.set("Subtype", Object::name("Form"));
+        f2_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(10),
+            ],
+        );
+        let f2_ref = edit2.add(Stream::new(f2_dict, b"0 0 1 1 re f".to_vec()));
+
+        let mut f1_xobjs = Dict::new();
+        f1_xobjs.set("F2", f2_ref);
+        let mut f1_res = Dict::new();
+        f1_res.set("XObject", f1_xobjs);
+        let mut f1_dict = Dict::new();
+        f1_dict.set("Type", Object::name("XObject"));
+        f1_dict.set("Subtype", Object::name("Form"));
+        f1_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(100),
+            ],
+        );
+        f1_dict.set("Resources", f1_res);
+        let f1_ref = edit2.add(Stream::new(f1_dict, b"/F2 Do\n".repeat(200)));
+
+        let mut p2_xobjs = Dict::new();
+        p2_xobjs.set("F1", f1_ref);
+        let mut p2_res = Dict::new();
+        p2_res.set("XObject", p2_xobjs);
+        let p2_content = edit2.add(Stream::new(Dict::new(), b"/F1 Do\n".repeat(200)));
+        let mut page2 = Dict::new();
+        page2.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page2.set("Resources", p2_res);
+        page2.set("Contents", p2_content);
+        edit2.insert_page(0, page2).expect("inserts page");
+        let mult_doc = PdfDocument::from(edit2.commit());
+
+        let err2 = mult_doc
+            .display_list(0, &PageOptions::default())
+            .expect_err("200x200 multiplicative form bomb must abort");
+        assert!(
+            matches!(err2, PageError::LimitExceeded(msg) if msg.contains("nested form")),
+            "expected nested form limit error, got {err2:?}"
+        );
+    }
+
+    #[test]
+    fn leaf_form_bbox_clip_elision_preserves_clipping_when_needed() {
+        let build_marker = |ops: &[u8]| -> Arc<DisplayList> {
+            let mut edit = Edit::new(&File::empty());
+            let mut form = Dict::new();
+            form.set("Type", Object::name("XObject"));
+            form.set("Subtype", Object::name("Form"));
+            form.set(
+                "BBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(10),
+                    Object::Int(10),
+                ],
+            );
+            let form_ref = edit.add(Stream::new(form, ops.to_vec()));
+            let mut xobjs = Dict::new();
+            xobjs.set("M", form_ref);
+            let mut res = Dict::new();
+            res.set("XObject", xobjs);
+            let content = edit.add(Stream::new(Dict::new(), b"/M Do".to_vec()));
+            let mut page = Dict::new();
+            page.set(
+                "MediaBox",
+                vec![
+                    Object::Int(0),
+                    Object::Int(0),
+                    Object::Int(100),
+                    Object::Int(100),
+                ],
+            );
+            page.set("Resources", res);
+            page.set("Contents", content);
+            edit.insert_page(0, page).expect("page");
+            PdfDocument::from(edit.commit())
+                .display_list(0, &PageOptions::default())
+                .expect("display list")
+        };
+
+        // Fill strictly inside BBox [0 0 10 10]: redundant clip elided.
+        let inside_fill = build_marker(b"1 1 8 8 re f");
+        assert!(
+            !inside_fill
+                .events()
+                .any(|e| matches!(e, Event::ClipPath { .. })),
+            "fill strictly inside BBox should elide redundant ClipPath"
+        );
+        assert!(
+            inside_fill
+                .events()
+                .any(|e| matches!(e, Event::FillPath { .. })),
+            "fill must still be emitted"
+        );
+
+        // Fill extending outside BBox [0 0 10 10]: clip MUST be preserved.
+        let outside_fill = build_marker(b"-5 -5 20 20 re f");
+        assert!(
+            outside_fill
+                .events()
+                .any(|e| matches!(e, Event::ClipPath { .. })),
+            "fill extending outside BBox must preserve ClipPath"
+        );
+
+        // Stroke inside BBox [0 0 10 10]: stroke width can exceed BBox, so clip MUST be preserved.
+        let inside_stroke = build_marker(b"0 0 10 10 re S");
+        assert!(
+            inside_stroke
+                .events()
+                .any(|e| matches!(e, Event::ClipPath { .. })),
+            "stroked path must preserve BBox ClipPath"
+        );
+    }
+
+    #[test]
+    fn skip_images_and_clips_omits_non_text_events_while_preserving_form_text() {
+        let mut edit = Edit::new(&File::empty());
+        let mut font = Dict::new();
+        font.set("Type", Object::name("Font"));
+        font.set("Subtype", Object::name("Type1"));
+        font.set("BaseFont", Object::name("Helvetica"));
+        font.set("Encoding", Object::name("WinAnsiEncoding"));
+        let font_ref = edit.add(font);
+
+        let mut img_dict = Dict::new();
+        img_dict.set("Type", Object::name("XObject"));
+        img_dict.set("Subtype", Object::name("Image"));
+        img_dict.set("Width", 2);
+        img_dict.set("Height", 2);
+        img_dict.set("BitsPerComponent", 8);
+        img_dict.set("ColorSpace", Object::name("DeviceGray"));
+        let img_ref = edit.add(Stream::new(img_dict, vec![0, 255, 255, 0]));
+
+        let mut form_fonts = Dict::new();
+        form_fonts.set("F1", font_ref);
+        let mut form_res = Dict::new();
+        form_res.set("Font", form_fonts);
+        let mut form_dict = Dict::new();
+        form_dict.set("Type", Object::name("XObject"));
+        form_dict.set("Subtype", Object::name("Form"));
+        form_dict.set(
+            "BBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(100),
+                Object::Int(100),
+            ],
+        );
+        form_dict.set("Resources", form_res);
+        let form_ref = edit.add(Stream::new(
+            form_dict,
+            b"0 0 50 50 re f BT /F1 12 Tf 5 5 Td (FormText) Tj ET".to_vec(),
+        ));
+
+        let mut fonts = Dict::new();
+        fonts.set("F1", font_ref);
+        let mut xobjs = Dict::new();
+        xobjs.set("Im0", img_ref);
+        xobjs.set("Fm0", form_ref);
+        let mut res = Dict::new();
+        res.set("Font", fonts);
+        res.set("XObject", xobjs);
+
+        let content = edit.add(Stream::new(
+            Dict::new(),
+            b"0 0 100 100 re W n 10 10 20 20 re f /Im0 Do /Fm0 Do \
+              BT /F1 12 Tf 10 50 Td (PageText) Tj ET"
+                .to_vec(),
+        ));
+        let mut page = Dict::new();
+        page.set(
+            "MediaBox",
+            vec![
+                Object::Int(0),
+                Object::Int(0),
+                Object::Int(200),
+                Object::Int(200),
+            ],
+        );
+        page.set("Resources", res);
+        page.set("Contents", content);
+        edit.insert_page(0, page).expect("page");
+        let doc = PdfDocument::from(edit.commit());
+
+        let mut opts = PageOptions::default();
+        opts.skip_images_and_clips = true;
+        opts.skip_system_fonts = true;
+        let list = doc
+            .display_list(0, &opts)
+            .expect("display list with skip_images_and_clips");
+
+        let text_events = list
+            .events()
+            .filter(|e| matches!(e, Event::FillText { .. }))
+            .count();
+        assert_eq!(
+            text_events, 2,
+            "both FormText and PageText must be preserved under skip_images_and_clips"
+        );
+        assert!(
+            !list.events().any(|e| matches!(
+                e,
+                Event::FillImage { .. }
+                    | Event::FillStencil { .. }
+                    | Event::FillPath { .. }
+                    | Event::StrokePath { .. }
+                    | Event::ClipPath { .. }
+                    | Event::FillShading { .. }
+            )),
+            "images, vector paths, and clips must be omitted under skip_images_and_clips"
+        );
+    }
 }

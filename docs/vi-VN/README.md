@@ -12,7 +12,7 @@
 
 **RuPDF đọc, dựng hình, sửa, ký số và xóa ẩn tệp PDF.** Công cụ cũng chuyển Office, sách điện tử, đồ họa vector và ảnh sang hơn 35 định dạng. Mọi tính năng chạy ngoại tuyến bằng Rust thuần không cần C/C++, gồm CLI, trình xem desktop, WebViewer, MCP và sáu bộ binding.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.3-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.3"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.4-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.4"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
@@ -23,38 +23,38 @@
 
 <a href="#download">Tải xuống</a> · <a href="#quickstart">Bắt đầu nhanh</a> · <a href="#features">Tính năng</a> · <a href="#independent-benchmarks">Hiệu năng</a> · <a href="#cli-and-sdks">SDK</a> · <a href="#security-and-safety">Bảo mật</a> · <a href="#build-it-yourself">Biên dịch</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.3-168349?style=for-the-badge&logo=github&logoColor=white" alt="Tải v0.1.0-beta.3"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.4-168349?style=for-the-badge&logo=github&logoColor=white" alt="Tải v0.1.0-beta.4"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="Đọc tài liệu"></a>
 
 </div>
 
 ---
 
-> **Trạng thái Beta (`v0.1.0-beta.3`):** Sẵn sàng thử nghiệm, dựng hình, chuyển đổi và trích xuất văn bản. Với chứng nhận PDF/A có giá trị pháp lý, hãy chạy thêm [`veraPDF`](https://verapdf.org/). Xem [Giới hạn đã biết](../reference/known-limits.md), [Khắc phục sự cố](../guides/troubleshooting.md) và [`CHANGELOG.md`](../../CHANGELOG.md). Tài liệu tại **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (bản gương tại [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
+> **Trạng thái Beta (`v0.1.0-beta.4`):** Sẵn sàng thử nghiệm, dựng hình, chuyển đổi và trích xuất văn bản. Với chứng nhận PDF/A có giá trị pháp lý, hãy chạy thêm [`veraPDF`](https://verapdf.org/). Xem [Giới hạn đã biết](../reference/known-limits.md), [Khắc phục sự cố](../guides/troubleshooting.md) và [`CHANGELOG.md`](../../CHANGELOG.md). Tài liệu tại **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (bản gương tại [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
 
 <a id="download"></a><a id="install"></a>
 
 ## 📥 Tôi nên tải tệp nào?
 
-Tải gói **`v0.1.0-beta.3`** đã kiểm chứng và `SHA256SUMS.txt` tại **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.3)** (crates.io, PyPI, npm, NuGet và Maven Central chưa mở trong giai đoạn beta):
+Tải gói **`v0.1.0-beta.4`** đã kiểm chứng và `SHA256SUMS.txt` tại **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.4)** (crates.io, PyPI, npm, NuGet và Maven Central chưa mở trong giai đoạn beta):
 
-| Mục tiêu của bạn | Chọn tệp này (`v0.1.0-beta.3`) | Bước tiếp theo |
+| Mục tiêu của bạn | Chọn tệp này (`v0.1.0-beta.4`) | Bước tiếp theo |
 |---|---|---|
-| **Trình xem Windows** | `RuPDF-Viewer-v0.1.0-beta.3-windows-x64.msi` | Chạy bộ cài (cũng có `x86` và `arm64`) |
-| **Dòng lệnh Windows** | `rupdf-v0.1.0-beta.3-windows-x64.msi` | Cài đặt rồi mở terminal chạy `rupdf --version` |
-| **Trình xem macOS** | `RuPDF-Viewer-v0.1.0-beta.3-macos-universal.dmg` | Mở `.dmg` và kéo `RuPDF Viewer` vào Applications |
-| **Dòng lệnh macOS** | `rupdf-v0.1.0-beta.3-macos-universal.tar.gz` | Giải nén và thêm `rupdf` vào `PATH` |
-| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0~beta.3_amd64.deb` | Chạy `sudo apt install ./rupdf_0.1.0~beta.3_amd64.deb` |
-| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0~beta.3-1.x86_64.rpm` | Chạy `sudo dnf install ./rupdf-0.1.0~beta.3-1.x86_64.rpm` |
-| **Linux cũ / Alpine / container** | `rupdf-v0.1.0-beta.3-linux-x86_64-musl.tar.gz` | Giải nén và chạy ngay (không cần thư viện động) |
-| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b3-cp39-abi3-*.whl` đúng hệ điều hành | Chạy `pip install --find-links . pyrupdf --pre` (**không** cài `rupdf`) |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.3.nupkg` | Chạy `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.3.jar` | Thêm vào classpath (tự giải nén và lưu đệm JNI) |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.3-android.aar` | Đặt vào `app/libs/` (đóng gói đủ 4 ABI) |
-| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.3-apple-xcframework.zip` | Giải nén và thêm làm gói Swift Package cục bộ |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.3.tar.gz` | Giải nén rồi chạy `npm install` với tarball đi kèm |
+| **Trình xem Windows** | `RuPDF-Viewer-v0.1.0-beta.4-windows-x64.msi` | Chạy bộ cài (cũng có `x86` và `arm64`) |
+| **Dòng lệnh Windows** | `rupdf-v0.1.0-beta.4-windows-x64.msi` | Cài đặt rồi mở terminal chạy `rupdf --version` |
+| **Trình xem macOS** | `RuPDF-Viewer-v0.1.0-beta.4-macos-universal.dmg` | Mở `.dmg` và kéo `RuPDF Viewer` vào Applications |
+| **Dòng lệnh macOS** | `rupdf-v0.1.0-beta.4-macos-universal.tar.gz` | Giải nén và thêm `rupdf` vào `PATH` |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.4_amd64.deb` | Chạy `sudo apt install ./rupdf_0.1.0.beta.4_amd64.deb` (có cả `arm64`) |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.4-1.x86_64.rpm` | Chạy `sudo dnf install ./rupdf-0.1.0.beta.4-1.x86_64.rpm` (có cả `aarch64`) |
+| **Linux cũ / Alpine / container** | `rupdf-v0.1.0-beta.4-linux-x86_64-musl.tar.gz` | Giải nén và chạy ngay (không cần thư viện động) |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b4-cp39-abi3-*.whl` đúng hệ điều hành | Chạy `pip install --find-links . pyrupdf --pre` (**không** cài `rupdf`) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.4.nupkg` | Chạy `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.4.jar` | Thêm vào classpath (tự giải nén và lưu đệm JNI) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.4-android.aar` | Đặt vào `app/libs/` (đóng gói đủ 4 ABI) |
+| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.4-apple-xcframework.zip` | Giải nén và thêm làm gói Swift Package cục bộ |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.4.tar.gz` | Giải nén rồi chạy `npm install` với tarball đi kèm |
 
-Xem [Hướng dẫn cài đặt](../getting-started/installation.md) cho SDK C/C++, feature Cargo và mẫu trình quản lý gói.
+Nâng cấp gói `.deb` từ `v0.1.0-beta.2` cần chạy một lần `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.4_amd64.deb`. Siêu dữ liệu gói dùng `0.1.0~beta.4` để bản chính thức `0.1.0` nâng cấp trơn tru. Xem [Hướng dẫn cài đặt](../getting-started/installation.md) cho SDK C/C++, feature Cargo và mẫu trình quản lý gói.
 
 <a id="quickstart"></a>
 
@@ -67,7 +67,7 @@ rupdf draw -r 150 -o page-%d.png report.pdf
 # Trích xuất văn bản theo thứ tự đọc hoặc Markdown
 rupdf draw -F txt -o report.txt report.pdf
 
-# Xóa ẩn PII và tệp đính kèm vĩnh viễn (tự quét lại đầu ra trước khi thoát 0)
+# Xóa ẩn PII và toàn bộ tệp đính kèm vĩnh viễn (tự quét lại đầu ra trước khi thoát 0)
 rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
 ```
 
@@ -77,35 +77,39 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ## ✨ Những gì RuPDF cung cấp
 
+<p align="center">
+  <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="Xem trước trình xem desktop GPU RuPDF hiển thị tài liệu PDF khoa học có biểu đồ phân tán vector" width="880"></a>
+</p>
+
 | Nhóm | Điểm nổi bật |
 |---|---|
 | 🖼️ **Dựng hình & Trình xem** | Trình raster thuần Rust, quản lý màu ICC v2/v4, in đè CMYK, truyền dải 600+ DPI (`rupdf raster`), trình xem GPU (`rupdf-viewer`) và WebViewer không framework (`apps/webviewer/`). |
 | 🔄 **29+ Đầu vào sang 35+ Đầu ra** | Mở PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, DOC/XLS/PPT cũ, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu, OFD, truyện tranh và 15+ codec ảnh. Xuất PDF, EPS, SVG, ảnh, in ấn, Markdown, Office hoặc EPUB với `--preset <archive\|print\|web\|rag\|editable>`. |
 | ✍️ **Sửa, Biểu mẫu & Ký số** | Sửa bất biến theo snapshot, AcroForm, `multifill` CSV/JSON, XFDF/FDF, dấu và số Bates gỡ được, PDF/A (`1b`–`4f`), PDF/UA, PDF/X, hóa đơn Factur-X/ZUGFeRD và ký SHA-256 PAdES / Ed25519. |
 | 🔍 **Văn bản, Bảng, OCR & RAG** | Trích xuất thứ tự đọc theo trang (`--order <auto\|stream\|layout\|visual\|tags>`), bảng 5 chiến lược, phân đoạn RAG (`rupdf chunks`), tìm trigram và tìm mờ, OCR ngoại tuyến (`ocrs`/`rten`) và 21 mã vạch. |
-| 🔐 **Xóa ẩn thật & An toàn** | Xóa luồng nội dung, điểm ảnh, đích liên kết, biểu mẫu dạng luồng, tên OCG, nhãn trang, siêu dữ liệu JPEG và quét lại sau lưu. Áp dụng `#![forbid(unsafe_code)]`, `--timeout` và `--strict-warnings`. |
+| 🔐 **Xóa ẩn thật & An toàn** | Xóa luồng nội dung, điểm ảnh, đích liên kết, biểu mẫu luồng, tên OCG, nhãn trang, siêu dữ liệu JPEG và toàn bộ tệp đính kèm, rồi bắt buộc kiểm tra chuỗi, tên PDF không chuẩn và luồng sau khi lưu. Áp dụng `#![forbid(unsafe_code)]`, `--timeout` và `--strict-warnings`. |
 | 🧩 **Crate mô-đun, MCP & SDK** | Crate `rupdf` (7 feature Cargo), crate Office `ruoffice`, CLI 43 lệnh con, máy chủ MCP 11 công cụ (`rupdf-mcp`), cùng C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift và `@rupdf/wasm`. |
 
 ---
 
 <a id="independent-benchmarks"></a>
 
-## 📊 Hiệu năng độc lập (`v0.1.0-beta.2`, 30/12/2026)
+## 📊 Hiệu năng độc lập (`v0.1.0-beta.3`, 30/12/2026)
 
-Đợt kiểm toán ngày 30/12/2026 đo trực tiếp gói **`v0.1.0-beta.2`** (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI không nén, đơn luồng trừ khi ghi chú). Xem [Benchmarks & Verification](../benchmarks/index.md) và [Giới hạn đã biết](../reference/known-limits.md) để biết chi tiết.
+Đợt kiểm toán ngày 30/12/2026 đo trực tiếp gói **`v0.1.0-beta.3`** (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI không nén, đơn luồng trừ khi ghi chú). Xem [Benchmarks & Verification](../benchmarks/index.md) cho bảng đầy đủ và nâng cấp `v0.1.0-beta.4`, cùng [Giới hạn đã biết](../reference/known-limits.md).
 
-| Hạng mục đo | RuPDF `beta.2` | MuPDF `1.28.7` | PDFium `162.0` | Ghi chú & Cập nhật `v0.1.0-beta.3` |
+| Hạng mục đo | RuPDF `beta.3` | MuPDF `1.28.7` | PDFium `162.0` | Ghi chú & Cập nhật `v0.1.0-beta.4` |
 |---|---|---|---|---|
-| **12 cuốn sách dài** (1,200 trang, xử lý) | **`19.8 s`** | `23.4 s` | `23.2 s` | Tổng nhanh nhất (`beta.1` `22.4 s`, hayro `34.4 s`). Từng cuốn ngang MuPDF (tỷ lệ `0.98`) |
-| **40 tệp hỗn hợp, chỉ xử lý** (&le;8 trang) | `9.65 s` | `10.17 s` | **`9.08 s`** | Nhanh hơn `beta.1` (`10.94 s`) `12%`. Ba bộ máy dẫn đầu gần như ngang nhau |
-| **40 tệp hỗn hợp, 1 lần chạy/tệp** (CLI) | **`9.90 s`** | `10.36 s` | `11.49 s` | Tỷ lệ mỗi tệp đạt `0.77` so với PDFium và `1.05` so với MuPDF |
-| **Đa luồng** (300 trang, 8 luồng, chỉ CLI) | **`2.69 s`** | `8.51 s` | Đơn luồng | 1 luồng `7.29 s` so với MuPDF `10.2 s`. Thư viện C MuPDF có thể tự song song trang |
-| **Khởi động** (trang trắng / phông PDF chuẩn) | `6 ms` / `9.5 ms` | `5 ms` / `12.5 ms` | **`2.7 ms`** / `82 ms` | `beta.3` bỏ độ trễ quét đĩa lạnh với phông hệ thống thiếu khác (`T-06`) |
-| **Văn bản web** (254 tệp, từ / có thứ tự) | **`97.98%`** / `92.02%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | Cao nhất trong 10 công cụ về số từ (tập này định hướng `beta.2`). `beta.3` cải thiện thứ tự (`T-11`) |
-| **PDF bị hỏng** (5,200 tệp lỗi mới) | **`0` crash / `0` treo** (mở `4,521`) | `0` crash (`2` tệp &gt;15 s) | `0` crash (`4` tệp &gt;15 s) | Poppler `3` crash, hayro `1,001` crash. `36%` tệp chỉ RuPDF mở dựng trang trắng kèm cảnh báo |
-| **Độ chính xác ảnh** (711 mới / 572 cũ) | `1.59%` / `0.42%` *(lỗi CMYK)* | `1.64%` / `0.41%` | `0.00%` / `0.21%` | Cả 15 trang lệch mới ở `beta.2` do tông CMYK nhạt (`beta.1` là `0`). Đã sửa ở `beta.3` (`T-02`) |
-| **PDF/A & PDF/UA** (toàn bộ `veraPDF`) | `965/1,333` PDF/A (`72%`), `79/240` PDF/UA | — | — | Báo nhầm PDF/A `8%`. `beta.3` thêm tự kiểm tra chuyển đổi, phông `/AP` và quy tắc chính (`T-04`, `T-05`) |
-| **Chữ ký & Xóa ẩn** | **`21/21`** chữ ký, `34/39` mục cũ | — | — | Ngang `pyHanko 0.38.2`. `beta.3` bịt 3 rò rỉ mới (`T-03`) và nâng trần biểu đồ phẳng lên 1 triệu (`T-01`) |
+| **Độ chính xác ảnh** (1,509 tệp, 2,252 kiểm tra) | **`0 / 2,252` (`0.00%`)** | `24 / 2,303` | `3 / 2,294` | `0 / 355` trên 226 tệp GovDocs1 mới (đồng hạng nhất với Xpdf, 0 suy giảm so với `beta.2`) |
+| **Sách dài** (12 cũ / 10 mới, 1 lần chạy/tệp) | **`19.1 s`** / **`14.5 s`** | `21.8 s` / `22.4 s` | `22.8 s` / `19.6 s` | Tổng nhanh nhất (hayro `32.8 s` / `26.1 s`). Chỉ xử lý đạt `18.9 s` / `14.2 s` |
+| **Tệp hỗn hợp** (40 cũ / 40 mới, 1 lần chạy/tệp) | **`9.8 s`** / **`9.4 s`** | `10.1 s` / `10.2 s` | `11.4 s` / `10.2 s` | Chỉ xử lý PDFium `8.9 s` / `7.7 s`, RuPDF `9.3 s` / `8.5 s`, MuPDF `9.9 s` / `10.0 s`. `beta.4` nối luồng quét 1-bit nén (`U-08`) và đường vẽ 1:1/vector |
+| **Đa luồng** (300 trang, 8 luồng, CLI) | **`2.63 s`** | `8.89 s` | Đơn luồng | 1 luồng `7.15 s` so với MuPDF `10.2 s`. `beta.4` thêm chia việc động và phân dải trang đơn |
+| **Tốc độ văn bản** (40 cũ / 40 mới) | `2.39 s` / `2.86 s` | `2.19 s` / **`1.80 s`** | `4.06 s` / `3.73 s` | `beta.3` vẫn dò phông hệ thống khi trích chữ (`U-07`). `beta.4` bật `skip_system_fonts`, `skip_images_and_clips` và bí danh Base 35 |
+| **Văn bản web** (254 tệp, từ / thứ tự) | **`97.98%`** / `93.58%` | `97.11%` / `97.93%` | `97.85%` / **`98.22%`** | `--order stream` đạt `95.86%` (`beta.4` tinh chỉnh cột/dòng và nối dấu gạch nối, `U-10`) |
+| **PDF bị hỏng** (4,400 tệp lỗi mới) | **`0` crash / `0` treo** (mở `3,835`) | `0` crash (`1` tệp &gt;15 s) | `0` crash (`2` tệp &gt;15 s) | hayro `805` crash, Poppler `10` tệp &gt;15 s. `39%` tệp chỉ RuPDF mở dựng trang trắng kèm cảnh báo |
+| **Màu in ấn** (500 ô CMYK, CIE76) | TB `2.8` | TB **`0.2`** | TB `0.7` | Giảm từ `5.8` của `beta.2` (Poppler `5.0`). `beta.4` nâng cấp lên bảng tra CMYK 4D hướng tới `< 1.0` |
+| **PDF/A & PDF/UA** (toàn bộ `veraPDF`) | `1,026/1,333` PDF/A (`77%`), `119/240` PDF/UA | — | — | Báo nhầm PDF/A `6%`, **`10/10`** tệp chuyển và ký hiển thị đạt `veraPDF`. `beta.4` bổ sung 7 kiểm tra chuyển đổi và quy tắc chính (`U-03`, `U-09`) |
+| **Chữ ký, Xóa ẩn & Biểu đồ** | **`18/18`** chữ ký, `35/39` mục cũ | — | — | `beta.4` xóa mọi tệp đính kèm với `--scrub-attachments` (`U-04`), quét toàn bộ tên PDF không chuẩn (`U-06`) và sửa biểu đồ trong LaTeX/Typst (`U-01`) |
 
 ---
 
@@ -119,11 +123,11 @@ Trong giai đoạn beta các crate chưa lên crates.io, nên hãy dùng thẻ p
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
 # Bản tối giản chỉ PDF:
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4", default-features = false, features = ["pdf"] }
 # Crate gọn nhẹ chỉ Office (không cần JS, OCR hay mã vạch):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.3" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.4" }
 ```
 
 ```rust
@@ -169,7 +173,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS & WebViewer** | `cd apps/webviewer && npm install && npm start` | [Tài liệu WASM & TS](../reference/wasm-typescript.md) |
 | **C11 & C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [Tài liệu C, C++ & C#](../reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [Tài liệu C, C++ & C#](../reference/c-cpp-csharp.md) |
-| **Java, Android & iOS** | `rupdf-java-0.1.0-beta.3.jar`, `rupdf-v0.1.0-beta.3-android.aar`, `RuPDF.xcframework` | [Java, Android & iOS](../reference/java-android.md) |
+| **Java, Android & iOS** | `rupdf-java-0.1.0-beta.4.jar`, `rupdf-v0.1.0-beta.4-android.aar`, `RuPDF.xcframework` | [Java, Android & iOS](../reference/java-android.md) |
 | **Chuyển từ công cụ khác** | Bảng đối chiếu CLI và API song song | [Từ MuPDF](../migration/from-mupdf.md) · [Từ PDFium, Poppler & qpdf](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---
@@ -179,8 +183,8 @@ const pngBytes = pix.asPNG();
 ## 🔒 Bảo mật & An toàn
 
 - **Bộ máy 100% Rust an toàn.** Cả 20 crate bắt buộc `#![forbid(unsafe_code)]`, còn `cargo deny` cấm `cc`, `cmake` và `bindgen` trên lõi, CLI, MCP và WebAssembly.
-- **Tài nguyên có trần và cảnh báo nghiêm ngặt.** Giới hạn `Limits`, trần Form XObject phẳng (`1,000,000`) và lồng nhau (`4,096`), `--timeout <secs>`, `--max-form-expansions` cùng `--strict-warnings` bảo vệ máy chủ.
-- **Xóa ẩn được kiểm chứng và báo cáo riêng tư.** `rupdf redact` xóa nội dung, điểm ảnh, đích liên kết, biểu mẫu luồng, tên OCG, nhãn trang, chú thích JPEG và `--scrub-attachments`, rồi mở quét lại trước khi thoát `0`. Báo lỗi bảo mật qua [`SECURITY.md`](../../SECURITY.md) và xem [Mô hình Bảo mật](../reference/security-and-safety.md).
+- **Tài nguyên có trần và cảnh báo nghiêm ngặt.** Giới hạn `Limits`, trần Form XObject phẳng và lồng nhau (`1,000,000`) cùng chốt đệ quy lũy thừa `4,096`, `--timeout <secs>`, `--max-form-expansions` cùng `--strict-warnings` bảo vệ máy chủ.
+- **Xóa ẩn được kiểm chứng và báo cáo riêng tư.** `rupdf redact` xóa nội dung, điểm ảnh, đích liên kết, biểu mẫu luồng, tên OCG, nhãn trang, siêu dữ liệu JPEG và toàn bộ tệp đính kèm với `--scrub-attachments`. Trước khi thoát `0`, lệnh mở lại để kiểm tra chuỗi, tên PDF không chuẩn và luồng. Báo lỗi bảo mật qua [`SECURITY.md`](../../SECURITY.md) và xem [Mô hình Bảo mật](../reference/security-and-safety.md).
 
 ---
 

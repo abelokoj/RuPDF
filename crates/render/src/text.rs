@@ -205,7 +205,20 @@ pub(crate) fn blit_dense_rgb8_color(
         let dst_off = (dst_y0 + row) * target.stride + dst_x0;
         let covs = &alpha[src_off..src_off + span_w];
         let pixels = &mut samples[dst_off..dst_off + row_bytes];
-        for (p, &cov) in pixels.as_chunks_mut::<3>().0.iter_mut().zip(covs) {
+        let (px_blocks, px_tail) = pixels.as_chunks_mut::<12>();
+        let (cov_blocks, cov_tail) = covs.as_chunks::<4>();
+        for (block, &c) in px_blocks.iter_mut().zip(cov_blocks) {
+            if u32::from_ne_bytes(c) == 0 {
+                continue;
+            }
+            for (p, cov) in block.as_chunks_mut::<3>().0.iter_mut().zip(c) {
+                let inv = 255 - cov;
+                p[0] = r.mul(cov).saturating_add(p[0].mul(inv));
+                p[1] = g.mul(cov).saturating_add(p[1].mul(inv));
+                p[2] = b.mul(cov).saturating_add(p[2].mul(inv));
+            }
+        }
+        for (p, &cov) in px_tail.as_chunks_mut::<3>().0.iter_mut().zip(cov_tail) {
             let inv = 255 - cov;
             p[0] = r.mul(cov).saturating_add(p[0].mul(inv));
             p[1] = g.mul(cov).saturating_add(p[1].mul(inv));

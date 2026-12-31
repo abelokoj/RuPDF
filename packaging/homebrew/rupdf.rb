@@ -3,7 +3,7 @@
 class Rupdf < Formula
   desc "Pure-Rust multi-format document engine CLI and MCP server"
   homepage "https://github.com/abelokoj/RuPDF"
-  version "0.1.0-beta.3"
+  version "0.1.0-beta.4"
   license "AGPL-3.0-or-later"
 
   on_macos do

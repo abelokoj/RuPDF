@@ -11,14 +11,18 @@ use rupdf::{NotesPlacement, OfficeOptions, TrackedChanges};
 use rupdf_codec::image::{AlphaMode, ImageData, SampleModel};
 use rupdf_color::{ColorSpace, ColorSpaceKind, IccProfile};
 use rupdf_core::{CancelToken, ColorRgba8, Limits};
-use rupdf_display::{Layout, PageOptions, PageParts, Usage};
+use rupdf_display::{
+    DEFAULT_MAX_EVENTS, Device, DeviceError, Event, Layout, PageError, PageOptions, PageParts,
+    Usage,
+};
 use rupdf_font::cmap::{BundledCMaps, CMapSource};
 use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::OcrOutputFormat;
 use rupdf_output::OutputFormat;
+use rupdf_pdf::PdfDocument;
 use rupdf_pdf::resource::LoaderOptions;
 use rupdf_render::{AlphaChannel, Depth, Pixmap, Samples};
-use rupdf_stext::ReadingOrder;
+use rupdf_stext::{ReadingOrder, StextOptions, TextDevice, TextPage};
 
 use crate::args::ParsedArgs;
 use crate::error::{CliError, CliResult};
@@ -271,7 +275,8 @@ pub(crate) fn resolve_max_form_expansions(
     }
 }
 
-/// Builds [`PageOptions`] configured with `cancel` and an optional `--max-form-expansions` cap.
+/// Builds [`PageOptions`] configured with `cancel` and an optional `--max-form-expansions` cap
+/// applied to both flat and nested Form `XObject` limits (with a scaled page-event ceiling).
 #[must_use]
 pub(crate) fn page_options_with_form_limit(
     cancel: CancelToken,
@@ -283,20 +288,190 @@ pub(crate) fn page_options_with_form_limit(
     page_opts.cancel = cancel;
     if let Some(limit) = max_form_expansions {
         page_opts.max_form_expansions = Some(limit);
+        page_opts.max_nested_form_expansions = Some(limit);
+        page_opts.max_events = Some(limit.saturating_mul(10).max(DEFAULT_MAX_EVENTS));
     }
     page_opts
+}
+
+/// Builds [`PageOptions`] tuned for pure-text extraction (`skip_system_fonts = true`,
+/// `skip_images_and_clips = true`) with an optional `--max-form-expansions` cap.
+#[must_use]
+pub(crate) fn page_options_for_text(
+    cancel: CancelToken,
+    max_form_expansions: Option<usize>,
+) -> PageOptions {
+    let mut page_opts = page_options_with_form_limit(cancel, max_form_expansions);
+    page_opts.skip_system_fonts = true;
+    page_opts.skip_images_and_clips = true;
+    page_opts
+}
+
+/// Returns `true` when `fmt` produces pure text or structured text without embedded images or
+/// vector paths by default.
+#[must_use]
+pub(crate) const fn is_pure_text_format(fmt: OutputFormat) -> bool {
+    matches!(
+        fmt,
+        OutputFormat::Text
+            | OutputFormat::FlatText
+            | OutputFormat::StextXml
+            | OutputFormat::StextJson
+    )
+}
+
+/// Builds [`PageOptions`] for `fmt`, enabling `skip_system_fonts` on all `rupdf-stext`-backed
+/// formats and `skip_images_and_clips` on pure-text formats unless `extra_writer_opts` explicitly
+/// requests outline- or graphics-dependent extraction flags.
+#[must_use]
+pub(crate) fn page_options_for_stext_format(
+    fmt: OutputFormat,
+    extra_writer_opts: &str,
+    cancel: CancelToken,
+    max_form_expansions: Option<usize>,
+) -> PageOptions {
+    let mut page_opts = page_options_with_form_limit(cancel, max_form_expansions);
+    if is_stext_backed_format(fmt) && !stext_opts_need_font_outlines(extra_writer_opts) {
+        page_opts.skip_system_fonts = true;
+    }
+    if is_pure_text_format(fmt) && !stext_opts_need_graphics(extra_writer_opts) {
+        page_opts.skip_images_and_clips = true;
+    }
+    page_opts
+}
+
+fn option_flag_enabled(extra_writer_opts: &str, keys: &[&str]) -> bool {
+    for raw_token in extra_writer_opts.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let (name, val) = match token.split_once('=') {
+            Some((k, v)) => (k.trim(), Some(v.trim())),
+            None => (token, None),
+        };
+        if keys.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+            let disabled = val.is_some_and(|v| {
+                v.eq_ignore_ascii_case("no")
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off")
+                    || v == "0"
+            });
+            if !disabled {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn stext_opts_need_font_outlines(extra_writer_opts: &str) -> bool {
+    option_flag_enabled(
+        extra_writer_opts,
+        &[
+            "accurate-bboxes",
+            "accurate-ascenders",
+            "accurate-side-bearings",
+            "recover-text",
+        ],
+    )
+}
+
+fn stext_opts_need_graphics(extra_writer_opts: &str) -> bool {
+    option_flag_enabled(
+        extra_writer_opts,
+        &[
+            "preserve-images",
+            "vectors",
+            "fuzzy-vectors",
+            "collect-styles",
+            "table-hunt",
+            "clip",
+        ],
+    )
+}
+
+struct CountingTextDevice {
+    inner: TextDevice,
+    events: usize,
+    device_limit_hit: bool,
+}
+
+impl Device for CountingTextDevice {
+    fn event(&mut self, event: &Event) -> Result<(), DeviceError> {
+        self.events = self.events.saturating_add(1);
+        match self.inner.event(event) {
+            Ok(()) => Ok(()),
+            Err(DeviceError::LimitExceeded(what)) => {
+                self.device_limit_hit = true;
+                Err(DeviceError::LimitExceeded(what))
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Streams a `PDF` page directly into [`TextDevice`] without materializing an intermediate
+/// [`rupdf_display::DisplayList`], returning `(TextPage, event_count)`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] if the page cannot be read, hits an interpreter resource limit, or is
+/// cancelled.
+pub(crate) fn extract_pdf_text_page_direct(
+    pdf: &PdfDocument,
+    page_idx: usize,
+    page_opts: &PageOptions,
+    stext_opts: &StextOptions,
+    cancel: &CancelToken,
+) -> CliResult<(TextPage, usize)> {
+    let file = pdf.file();
+    let page = file.page(page_idx)?;
+    let bounds = page.geometry(file).bounds();
+    let mut dev = CountingTextDevice {
+        inner: TextDevice::new(bounds, stext_opts.clone()).with_cancel(cancel.clone()),
+        events: 0,
+        device_limit_hit: false,
+    };
+    match pdf.interpret_into(page_idx, page_opts, &mut dev) {
+        Ok(()) => {}
+        Err(PageError::Document(_)) if dev.device_limit_hit => {}
+        Err(PageError::Cancelled) => return Err(CliError::Device(DeviceError::Cancelled)),
+        Err(PageError::LimitExceeded(what)) => {
+            return Err(CliError::Device(DeviceError::LimitExceeded(what)));
+        }
+        Err(err) => {
+            return Err(CliError::runtime(format!(
+                "page {} failed: {err}",
+                page_idx + 1
+            )));
+        }
+    }
+    let events = dev.events;
+    let text_page = dev.inner.into_page()?;
+    Ok((text_page, events))
 }
 
 /// Returns an actionable user hint when `error_text` indicates a resource or Form `XObject` cap.
 #[must_use]
 pub(crate) fn limit_exceeded_hint(error_text: &str) -> Option<&'static str> {
-    if error_text.contains("nested form XObject expansions") {
+    if error_text.contains("nested form XObject")
+        || error_text.contains("amplified form XObject")
+        || error_text.contains("recursive form XObject")
+    {
         Some(
-            "this page exceeded the nested Form XObject expansion limit (deeply nested or recursive Form XObjects). Verify the file is safe; flat repeated symbols allow 1,000,000 expansions by default and can be raised with --max-form-expansions <N>.",
+            "this page exceeded the nested or amplified Form XObject expansion limit (deeply nested or exponentially repeated Form XObjects). Verify the file is safe; pass --max-form-expansions <N> to raise both flat and nested Form XObject limits (and scale the page event budget).",
         )
     } else if error_text.contains("form XObject expansions") {
         Some(
-            "pass --max-form-expansions <N> (for example --max-form-expansions 2000000) to raise the per-page Form XObject expansion limit for dense plots, maps, or CAD drawings.",
+            "pass --max-form-expansions <N> (for example --max-form-expansions 2000000) to raise both flat and nested per-page Form XObject expansion limits (and scale the page event budget) for dense plots, maps, or CAD drawings.",
+        )
+    } else if error_text.contains("display-list events")
+        || error_text.contains("drawing events")
+        || error_text.contains("page events")
+    {
+        Some(
+            "pass --max-form-expansions <N> (for example --max-form-expansions 2000000) to scale the per-page display-list event budget alongside Form XObject limits for very dense plots or CAD drawings.",
         )
     } else if error_text.contains("limit exceeded")
         && (error_text.contains("bitmap")
@@ -951,6 +1126,134 @@ pub(crate) fn is_pixmap_blank(pixmap: &Pixmap) -> bool {
                 }
             }
             true
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beta4_u01_page_options_sets_both_flat_and_nested_and_scales_events() {
+        let cancel = CancelToken::new();
+
+        let default_opts = page_options_with_form_limit(cancel.clone(), None);
+        assert!(!default_opts.skip_system_fonts);
+        assert!(!default_opts.skip_images_and_clips);
+
+        let small = page_options_with_form_limit(cancel.clone(), Some(3));
+        assert_eq!(small.max_form_expansions, Some(3));
+        assert_eq!(small.max_nested_form_expansions, Some(3));
+        assert_eq!(small.max_events, Some(DEFAULT_MAX_EVENTS));
+
+        let large = page_options_with_form_limit(cancel, Some(2_000_000));
+        assert_eq!(large.max_form_expansions, Some(2_000_000));
+        assert_eq!(large.max_nested_form_expansions, Some(2_000_000));
+        assert_eq!(large.max_events, Some(20_000_000));
+
+        for msg in [
+            "limit exceeded: form XObject expansions",
+            "limit exceeded: nested form XObject expansions",
+            "limit exceeded: amplified form XObject expansions",
+            "limit exceeded: page display-list events",
+            "limit exceeded: drawing events per page",
+        ] {
+            let hint = limit_exceeded_hint(msg).expect("expected actionable hint");
+            assert!(
+                hint.contains("--max-form-expansions"),
+                "hint for {msg:?} must mention --max-form-expansions: {hint}"
+            );
+        }
+        assert!(
+            limit_exceeded_hint("limit exceeded: bitmap allocation")
+                .expect("bitmap hint")
+                .contains("-m <bytes>")
+        );
+        assert!(limit_exceeded_hint("file not found").is_none());
+    }
+
+    #[test]
+    fn beta4_u07_text_page_options_skip_system_fonts_and_images_and_clips() {
+        let cancel = CancelToken::new();
+
+        let text_opts = page_options_for_text(cancel.clone(), Some(500_000));
+        assert!(text_opts.skip_system_fonts);
+        assert!(text_opts.skip_images_and_clips);
+        assert_eq!(text_opts.max_form_expansions, Some(500_000));
+        assert_eq!(text_opts.max_nested_form_expansions, Some(500_000));
+        assert_eq!(text_opts.max_events, Some(DEFAULT_MAX_EVENTS));
+
+        for pure_fmt in [
+            OutputFormat::Text,
+            OutputFormat::FlatText,
+            OutputFormat::StextXml,
+            OutputFormat::StextJson,
+        ] {
+            let opts = page_options_for_stext_format(pure_fmt, "", cancel.clone(), None);
+            assert!(
+                opts.skip_system_fonts,
+                "{pure_fmt:?} must set skip_system_fonts"
+            );
+            assert!(
+                opts.skip_images_and_clips,
+                "{pure_fmt:?} must set skip_images_and_clips"
+            );
+        }
+
+        // Rich stext formats skip host system fonts while preserving images/tables.
+        for rich_fmt in [
+            OutputFormat::Markdown,
+            OutputFormat::Html,
+            OutputFormat::Xhtml,
+            OutputFormat::Csv,
+            OutputFormat::Docx,
+            OutputFormat::Xlsx,
+        ] {
+            let opts = page_options_for_stext_format(rich_fmt, "", cancel.clone(), None);
+            assert!(
+                opts.skip_system_fonts,
+                "{rich_fmt:?} must set skip_system_fonts"
+            );
+            assert!(
+                !opts.skip_images_and_clips,
+                "{rich_fmt:?} must preserve images/rules"
+            );
+        }
+
+        // Explicit `-O` graphics/outline flags override skipping cleanly.
+        let with_images = page_options_for_stext_format(
+            OutputFormat::StextJson,
+            "preserve-images=yes",
+            cancel.clone(),
+            None,
+        );
+        assert!(with_images.skip_system_fonts);
+        assert!(!with_images.skip_images_and_clips);
+
+        let without_images = page_options_for_stext_format(
+            OutputFormat::StextJson,
+            "preserve-images=no",
+            cancel.clone(),
+            None,
+        );
+        assert!(without_images.skip_system_fonts);
+        assert!(without_images.skip_images_and_clips);
+
+        let with_outlines = page_options_for_stext_format(
+            OutputFormat::Text,
+            "accurate-bboxes=yes",
+            cancel.clone(),
+            None,
+        );
+        assert!(!with_outlines.skip_system_fonts);
+        assert!(with_outlines.skip_images_and_clips);
+
+        // Raster and vector outputs never skip system fonts or images/clips.
+        for visual_fmt in [OutputFormat::Png, OutputFormat::Pdf, OutputFormat::Svg] {
+            let opts = page_options_for_stext_format(visual_fmt, "", cancel.clone(), None);
+            assert!(!opts.skip_system_fonts);
+            assert!(!opts.skip_images_and_clips);
         }
     }
 }

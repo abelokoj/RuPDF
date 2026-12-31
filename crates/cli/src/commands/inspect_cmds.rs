@@ -23,8 +23,9 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     DirCMapSource, OpenOptionFlags, RunIo, apply_parsed_resource_dirs, build_open_options,
-    hex_lower, merged_resource_dirs, page_options_with_form_limit, parse_reading_order_arg,
-    resolve_max_form_expansions, write_output_bytes,
+    extract_pdf_text_page_direct, hex_lower, merged_resource_dirs, page_options_for_text,
+    page_options_with_form_limit, parse_reading_order_arg, resolve_max_form_expansions,
+    write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -579,7 +580,7 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             None => (0..page_count).collect(),
         };
         let cancel = shared_cancel.clone();
-        let page_opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
+        let page_opts = page_options_for_text(cancel.clone(), max_form_expansions);
 
         let (candidate_pages, cached_pages): (Vec<usize>, BTreeMap<usize, TextPage>) =
             if let Some(ref idx_target) = index_arg
@@ -615,9 +616,20 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     let extracted: Vec<(usize, TextPage)> = all_indices
                         .par_iter()
                         .map(|&p_idx| -> CliResult<(usize, TextPage)> {
-                            let page = doc.page(p_idx)?;
-                            let list = page.display_list_with(&page_opts)?;
-                            let tp = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
+                            let tp = if let Some(pdf) = doc.as_pdf() {
+                                extract_pdf_text_page_direct(
+                                    pdf,
+                                    p_idx,
+                                    &page_opts,
+                                    &stext_opts,
+                                    &cancel,
+                                )?
+                                .0
+                            } else {
+                                let page = doc.page(p_idx)?;
+                                let list = page.display_list_with(&page_opts)?;
+                                TextPage::from_display_list(&list, &stext_opts, &cancel)?
+                            };
                             Ok((p_idx, tp))
                         })
                         .collect::<CliResult<Vec<_>>>()?;
@@ -748,9 +760,14 @@ pub(crate) fn run_grep(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 if let Some(cached) = cached_pages.get(&page_index) {
                     return Ok(collect_page_hits(page_index, cached));
                 }
-                let page = doc.page(page_index)?;
-                let list = page.display_list_with(&page_opts)?;
-                let text_page = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
+                let text_page = if let Some(pdf) = doc.as_pdf() {
+                    extract_pdf_text_page_direct(pdf, page_index, &page_opts, &stext_opts, &cancel)?
+                        .0
+                } else {
+                    let page = doc.page(page_index)?;
+                    let list = page.display_list_with(&page_opts)?;
+                    TextPage::from_display_list(&list, &stext_opts, &cancel)?
+                };
                 Ok(collect_page_hits(page_index, &text_page))
             })
             .collect::<CliResult<Vec<_>>>()?;

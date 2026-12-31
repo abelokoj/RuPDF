@@ -12,7 +12,7 @@ use rupdf_font::encoding::{
 use rupdf_font::{CmapTable, Font, GlyphId, WritingMode, standard_font_name};
 
 use super::super::loader::Scope;
-use super::program::{Descriptor, Program};
+use super::program::{Descriptor, Program, bundled_alias_standard14};
 use super::{
     CharCode, FontKind, PdfFont, Type3Font, base_font, best_text, detect_legacy_cjk_simple_font,
     fit, is_readable, normalize_readable_text, raw_base_font, to_unicode,
@@ -132,12 +132,13 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         },
         None => {
             if scope.loader().skip_system_fonts() {
-                let metrics_suffice = (widths.is_stated() || standard.is_none())
-                    && (to_unicode.is_some() || has_encoding || standard.is_some());
+                let alias = standard.or_else(|| bundled_alias_standard14(&name, false, false));
+                let metrics_suffice = (widths.is_stated() || alias.is_none())
+                    && (to_unicode.is_some() || has_encoding || alias.is_some());
                 Finder::Substitute(if metrics_suffice {
                     None
                 } else {
-                    standard.and_then(|s| scope.loader().fonts().standard14(s))
+                    alias.and_then(|s| scope.loader().fonts().standard14_without_system(s))
                 })
             } else {
                 Finder::Substitute(descriptor.substitute(scope, &name, 'a', None))
@@ -244,11 +245,16 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
             is_space: code == b' ',
         }
     });
-    let codes: Vec<CharCode> = codes.collect();
-    let cost = descriptor.cost() + codes.len() * size_of::<CharCode>();
+    let codes: Box<[CharCode; 256]> = codes
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("0..=255 yields exactly 256 entries");
+    let widths_256: Box<[f32; 256]> = Box::new(std::array::from_fn(|i| codes[i].width));
+    let cost = descriptor.cost() + 256 * (size_of::<CharCode>() + size_of::<f32>());
     let kind = FontKind::Simple {
         font: font.cloned(),
         codes,
+        widths: widths_256,
     };
     let font = PdfFont {
         name,
@@ -339,7 +345,11 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
         .map(|[x0, y0, x1, y1]| Rect::new(x0, y0, x1, y1))
         .map(|bounds| matrix.transform_rect(bounds))
         .filter(|bounds| !bounds.is_empty());
-    let cost = descriptor.cost() + codes.len() * size_of::<CharCode>();
+    let codes: Box<[CharCode; 256]> = codes
+        .try_into()
+        .expect("0..=255 yields exactly 256 entries");
+    let widths_256: Box<[f32; 256]> = Box::new(std::array::from_fn(|i| codes[i].width));
+    let cost = descriptor.cost() + 256 * (size_of::<CharCode>() + size_of::<f32>());
     let font = Type3Font {
         matrix,
         resources: scope.get(dict, "Resources").as_dict().cloned(),
@@ -350,7 +360,11 @@ pub(super) fn load_type3(scope: &Scope<'_>, dict: &Dict) -> (PdfFont, usize) {
     let font = PdfFont {
         name,
         writing_mode: WritingMode::Horizontal,
-        kind: FontKind::Type3 { font, codes },
+        kind: FontKind::Type3 {
+            font,
+            codes,
+            widths: widths_256,
+        },
     };
     (font, cost)
 }

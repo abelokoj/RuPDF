@@ -6,7 +6,9 @@ use rupdf_core::{CancelToken, DocumentFormat, Matrix, Path, Rect};
 use rupdf_display::{DisplayList, Event, FillRule, PageError, PageOptions, PagedDocument, Paint};
 use rupdf_output::{OutputFormat, WriterOptions};
 
-use crate::{ConversionPreset, Document, OpenOptions, RenderConfig, Sink, create_writer};
+use crate::{
+    ConversionPreset, Document, OpenOptions, RenderConfig, Sink, convert_document, create_writer,
+};
 
 struct SinglePageStub(Arc<DisplayList>);
 
@@ -159,8 +161,7 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
     });
 
     let mut limits = Limits::default();
-    limits.max_depth = 8; // -> 8 * 16 = 128 nested form expansions
-    limits.max_decoded_stream = 512 * 1024; // -> 1024 flat form expansions, 2048 events/chars
+    limits.max_decoded_stream = 512 * 1024; // -> 1,024 flat/nested forms, 16,384 events, 8,192 chars
     let open_opts = OpenOptions {
         limits,
         ..OpenOptions::default()
@@ -169,58 +170,80 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
     let doc = Document::from_paged_document(Arc::clone(&rec) as Arc<dyn PagedDocument>, &open_opts);
     let page = doc.page(0).expect("page 0");
 
-    // 1. Plain text extraction sets `skip_system_fonts = true` and enforces document + tuning budgets.
+    // 1. Plain text extraction sets both `skip_system_fonts` and `skip_images_and_clips` and
+    // enforces document + tuning budgets.
     let mut stext = StextOptions::default();
     stext.tuning.max_characters = 1_500;
     let _ = page.text(&stext).expect("text");
 
-    // 2. Subsequent `display_list()` must NOT reuse the skip_system_fonts text pass, and must apply limits.
+    // 2. Semantic extraction (images/tables/styles/clips) keeps `skip_images_and_clips = false`
+    // and must NOT reuse the plain-text pass.
+    let _ = page.text(&StextOptions::semantic()).expect("semantic text");
+
+    // 3. Subsequent `display_list()` must NOT reuse either text pass, and must apply limits.
     let _ = page.display_list().expect("display_list");
 
-    // 3. Text extraction with `accurate_bboxes = true` keeps `skip_system_fonts = false`.
-    let mut accurate = StextOptions {
+    // 4. Text extraction with `accurate_bboxes = true` on a fresh `Page` keeps
+    // `skip_system_fonts = false` while setting `skip_images_and_clips = true`, and must NOT
+    // poison `cached_default_list` for a subsequent `display_list()` call.
+    let accurate_page = doc.page(0).expect("fresh page 0");
+    let accurate = StextOptions {
         accurate_bboxes: true,
         ..StextOptions::default()
     };
-    accurate.tuning.max_characters = 900;
-    let _ = page.text(&accurate).expect("accurate text");
+    let _ = accurate_page.text(&accurate).expect("accurate text");
+    let _ = accurate_page
+        .display_list()
+        .expect("display_list after accurate text");
 
-    // 4. Caller-raised `max_form_expansions` / `max_nested_form_expansions` must NOT be clamped down.
+    // 5. Caller-raised budgets must NOT be clamped down by `Limits`.
     let mut raised = PageOptions::default();
     raised.max_form_expansions = Some(2_500_000);
-    raised.max_nested_form_expansions = Some(8_192);
+    raised.max_nested_form_expansions = Some(2_500_000);
+    raised.max_events = Some(20_000_000);
     let _ = page.display_list_with(&raised).expect("raised limits");
 
-    // 5. Explicitly disabling the cap via `None` is preserved verbatim.
+    // 6. Explicitly disabling the cap via `None` is preserved verbatim.
     let mut unlimited = PageOptions::default();
     unlimited.max_form_expansions = None;
     let _ = page.display_list_with(&unlimited).expect("unlimited forms");
 
     let recorded = rec.seen.lock().expect("recording lock");
-    assert_eq!(recorded.len(), 5, "expected 5 interpretation calls");
+    assert_eq!(recorded.len(), 7, "expected 7 interpretation calls");
 
     assert!(recorded[0].skip_system_fonts);
+    assert!(recorded[0].skip_images_and_clips);
     assert_eq!(recorded[0].max_form_expansions, Some(1_024));
-    assert_eq!(recorded[0].max_nested_form_expansions, Some(128));
-    assert_eq!(recorded[0].max_events, Some(2_048));
+    assert_eq!(recorded[0].max_nested_form_expansions, Some(1_024));
+    assert_eq!(recorded[0].max_events, Some(16_384));
     assert_eq!(recorded[0].max_chars, Some(1_500));
 
-    assert!(!recorded[1].skip_system_fonts);
-    assert_eq!(recorded[1].max_form_expansions, Some(1_024));
-    assert_eq!(recorded[1].max_nested_form_expansions, Some(128));
-    assert_eq!(recorded[1].max_events, Some(2_048));
-    assert_eq!(recorded[1].max_chars, Some(2_048));
+    assert!(recorded[1].skip_system_fonts);
+    assert!(!recorded[1].skip_images_and_clips);
+    assert_eq!(recorded[1].max_chars, Some(8_192));
 
     assert!(!recorded[2].skip_system_fonts);
-    assert_eq!(recorded[2].max_chars, Some(900));
+    assert!(!recorded[2].skip_images_and_clips);
+    assert_eq!(recorded[2].max_form_expansions, Some(1_024));
+    assert_eq!(recorded[2].max_nested_form_expansions, Some(1_024));
+    assert_eq!(recorded[2].max_events, Some(16_384));
+    assert_eq!(recorded[2].max_chars, Some(8_192));
 
-    assert_eq!(recorded[3].max_form_expansions, Some(2_500_000));
-    assert_eq!(recorded[3].max_nested_form_expansions, Some(8_192));
+    assert!(!recorded[3].skip_system_fonts);
+    assert!(recorded[3].skip_images_and_clips);
 
-    assert_eq!(recorded[4].max_form_expansions, None);
+    assert!(!recorded[4].skip_system_fonts);
+    assert!(!recorded[4].skip_images_and_clips);
+
+    assert_eq!(recorded[5].max_form_expansions, Some(2_500_000));
+    assert_eq!(recorded[5].max_nested_form_expansions, Some(2_500_000));
+    assert_eq!(recorded[5].max_events, Some(20_000_000));
+
+    assert_eq!(recorded[6].max_form_expansions, None);
     drop(recorded);
 
-    // 6. Default `Limits` allows 1,000,000 flat symbols while capping nested forms at 4,096.
+    // 7. Default `Limits` preserves the full raised defaults (1,000,000 flat/nested, 10,000,000
+    // events, 5,000,000 chars), and `convert_document` enables text fast paths for plain Text.
     let default_rec = Arc::new(RecordingDoc {
         list: Arc::new(DisplayList::builder(Rect::new(0.0, 0.0, 100.0, 100.0)).finish()),
         seen: Mutex::new(Vec::new()),
@@ -234,8 +257,28 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
         .expect("default page 0")
         .display_list()
         .expect("default display_list");
+    let (txt_sink, _txt_buf) = Sink::memory();
+    convert_document(
+        &default_doc,
+        OutputFormat::Text,
+        WriterOptions::default(),
+        txt_sink,
+        None,
+    )
+    .expect("plain text conversion");
+    let (img_txt_sink, _img_txt_buf) = Sink::memory();
+    convert_document(
+        &default_doc,
+        OutputFormat::Text,
+        WriterOptions::parse("preserve-images=yes").expect("opts"),
+        img_txt_sink,
+        None,
+    )
+    .expect("image-preserving text conversion");
     let default_seen = default_rec.seen.lock().expect("default recording lock");
-    assert_eq!(default_seen.len(), 1);
+    assert_eq!(default_seen.len(), 3);
+    assert!(!default_seen[0].skip_system_fonts);
+    assert!(!default_seen[0].skip_images_and_clips);
     assert_eq!(
         default_seen[0].max_form_expansions,
         Some(rupdf_display::DEFAULT_MAX_FORM_EXPANSIONS)
@@ -244,6 +287,18 @@ fn page_enforces_interpretation_budgets_and_text_skip_system_fonts() {
         default_seen[0].max_nested_form_expansions,
         Some(rupdf_display::DEFAULT_MAX_NESTED_FORM_EXPANSIONS)
     );
+    assert_eq!(
+        default_seen[0].max_events,
+        Some(rupdf_display::DEFAULT_MAX_EVENTS)
+    );
+    assert_eq!(
+        default_seen[0].max_chars,
+        Some(rupdf_display::DEFAULT_MAX_CHARS)
+    );
+    assert!(default_seen[1].skip_system_fonts);
+    assert!(default_seen[1].skip_images_and_clips);
+    assert!(default_seen[2].skip_system_fonts);
+    assert!(!default_seen[2].skip_images_and_clips);
 }
 
 #[test]
@@ -1190,6 +1245,119 @@ mod pdf_tests {
             "expected at least {symbol_count} display events, got {}",
             list.len()
         );
+    }
+
+    #[test]
+    fn nested_20k_form_xobject_scatter_plot_succeeds_under_default_limits() {
+        let symbol_count = 20_000_usize;
+        let build_wrapped_scatter = |wrapper_levels: usize| -> Vec<u8> {
+            let mut pdf = b"%PDF-1.7\n".to_vec();
+            let mut offsets: Vec<usize> = Vec::new();
+            let push_obj = |out: &mut Vec<u8>, offs: &mut Vec<usize>, num: usize, body: &str| {
+                offs.push(out.len());
+                out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+            };
+
+            push_obj(
+                &mut pdf,
+                &mut offsets,
+                1,
+                "<< /Type /Catalog /Pages 2 0 R >>",
+            );
+            push_obj(
+                &mut pdf,
+                &mut offsets,
+                2,
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            );
+            push_obj(
+                &mut pdf,
+                &mut offsets,
+                3,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /W0 5 0 R >> >> /Contents 4 0 R >>",
+            );
+            let page_stream = "/W0 Do\n";
+            push_obj(
+                &mut pdf,
+                &mut offsets,
+                4,
+                &format!(
+                    "<< /Length {} >>\nstream\n{page_stream}endstream",
+                    page_stream.len()
+                ),
+            );
+
+            let leaf_obj = 5 + wrapper_levels;
+            for level in 0..wrapper_levels {
+                let obj_num = 5 + level;
+                let (res, body) = if level + 1 < wrapper_levels {
+                    let next = level + 1;
+                    (
+                        format!("<< /XObject << /W{next} {} 0 R >> >>", 5 + next),
+                        format!("/W{next} Do\n"),
+                    )
+                } else {
+                    (
+                        format!("<< /XObject << /Dot {leaf_obj} 0 R >> >>"),
+                        "/Dot Do\n".repeat(symbol_count),
+                    )
+                };
+                push_obj(
+                    &mut pdf,
+                    &mut offsets,
+                    obj_num,
+                    &format!(
+                        "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources {res} /Length {} >>\nstream\n{body}endstream",
+                        body.len()
+                    ),
+                );
+            }
+
+            let dot_stream = "0 0 1 1 re f\n";
+            push_obj(
+                &mut pdf,
+                &mut offsets,
+                leaf_obj,
+                &format!(
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 2 2] /Length {} >>\nstream\n{dot_stream}endstream",
+                    dot_stream.len()
+                ),
+            );
+
+            let xref_pos = pdf.len();
+            pdf.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+            pdf.extend_from_slice(b"0000000000 65535 f \n");
+            for off in &offsets {
+                pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                    offsets.len() + 1
+                )
+                .as_bytes(),
+            );
+            pdf
+        };
+
+        for wrapper_levels in [1_usize, 2_usize] {
+            let doc = Document::from_bytes(
+                Arc::from(build_wrapped_scatter(wrapper_levels)),
+                None,
+                &test_open_options(),
+            )
+            .expect("wrapped scatter PDF opens");
+            let list = doc
+                .page(0)
+                .expect("page 0")
+                .display_list()
+                .expect("nested 20k scatter plot succeeds under default limits");
+            assert!(
+                list.len() >= symbol_count,
+                "levels={wrapper_levels}: expected at least {symbol_count} events, got {}",
+                list.len()
+            );
+        }
     }
 }
 

@@ -44,7 +44,7 @@ impl TableOptions {
 }
 
 /// Options for [`TextDevice`](crate::TextDevice).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StextOptions {
     /// Keeps images as blocks.
     pub preserve_images: bool,
@@ -99,6 +99,39 @@ pub struct StextOptions {
     pub tuning: Tuning,
     /// Resource bounds respected during extraction.
     pub limits: Limits,
+}
+
+impl Default for StextOptions {
+    fn default() -> Self {
+        Self {
+            preserve_images: false,
+            preserve_ligatures: false,
+            preserve_spans: false,
+            preserve_whitespace: false,
+            inhibit_spaces: false,
+            paragraph_break: false,
+            dehyphenate: true,
+            ignore_actual_text: false,
+            use_code_for_unknown: false,
+            use_glyph_for_unknown: false,
+            recover_text: false,
+            accurate_bboxes: false,
+            accurate_ascenders: false,
+            accurate_side_bearings: false,
+            collect_styles: false,
+            clip: false,
+            clip_rect: None,
+            structured: false,
+            vectors: false,
+            fuzzy_vectors: false,
+            segment: false,
+            table_hunt: false,
+            tables: TableOptions::default(),
+            reading_order: ReadingOrder::default(),
+            tuning: Tuning::default(),
+            limits: Limits::default(),
+        }
+    }
 }
 
 impl StextOptions {
@@ -159,7 +192,7 @@ impl StextOptions {
             preserve_whitespace: flag("preserve-whitespace")?,
             inhibit_spaces: flag("inhibit-spaces")?,
             paragraph_break: flag("paragraph-break")?,
-            dehyphenate: flag("dehyphenate")?,
+            dehyphenate: options.take_bool("dehyphenate")?.unwrap_or(true),
             ignore_actual_text: flag("ignore-actualtext")?,
             use_code_for_unknown: flag("use-cid-for-unknown-unicode")?,
             use_glyph_for_unknown: flag("use-gid-for-unknown-unicode")?,

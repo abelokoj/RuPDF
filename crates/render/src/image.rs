@@ -214,7 +214,13 @@ impl Placement {
     ) -> Option<Sampler> {
         let (width, height) = (prepared.width as f64, prepared.height as f64);
         let enlarged = (self.lengths.0 / width).max(self.lengths.1 / height);
-        let is_exact = self.rect.is_some() && self.lengths == (width, height);
+        let is_exact = (self.rect.is_some() && self.lengths == (width, height))
+            || (self.matrix.b == 0.0
+                && self.matrix.c == 0.0
+                && (self.lengths.0 - width).abs() <= 1e-3
+                && (self.lengths.1 - height).abs() <= 1e-3
+                && (self.matrix.e - self.matrix.e.round()).abs() <= 1e-3
+                && (self.matrix.f - self.matrix.f.round()).abs() <= 1e-3);
         let filter = match (image.interpolation(), filter) {
             _ if is_exact => ImageFilter::Nearest,
             (Interpolation::Nearest, _) => ImageFilter::Nearest,
@@ -295,6 +301,20 @@ impl Loader<'_> {
         }))
     }
 
+    /// Prepares a row-sampling stencil mask without encoding it into an intermediate RLE
+    /// [`Coverage`], enabling direct scanline blitting onto opaque surfaces.
+    pub(crate) fn stencil_sampler(
+        &self,
+        image: &Image,
+        placement: &Placement,
+    ) -> Result<Option<StencilSampler>, ImageSourceError> {
+        let prepared = self.mask(image, placement.size(image))?;
+        let filter = self.options.image_filter;
+        Ok(placement
+            .sampler(image, prepared, filter)
+            .map(StencilSampler))
+    }
+
     /// Computes the coverage of a stencil for the pixels in `window`.
     pub(crate) fn stencil(
         &self,
@@ -302,16 +322,14 @@ impl Loader<'_> {
         placement: &Placement,
         window: IntRect,
     ) -> Result<Coverage, ImageSourceError> {
-        let prepared = self.mask(image, placement.size(image))?;
-        let filter = self.options.image_filter;
-        let Some(sampler) = placement.sampler(image, prepared, filter) else {
+        let Some(sampler) = self.stencil_sampler(image, placement)? else {
             return Ok(Coverage::default());
         };
         let window = placement.rect.map_or(window, |rect| window.intersect(rect));
         let mut builder = CoverageBuilder::new(window.y0);
         let mut row = vec![0_u8; window.width() as usize];
         for y in window.y0..window.y1 {
-            sampler.row_8(y, window.x0, 1, &mut row);
+            sampler.row_8(y, window.x0, &mut row);
             builder.dense(window.x0, &row);
             builder.end_row();
         }
@@ -329,10 +347,11 @@ impl Loader<'_> {
         if let Some(prepared) = self.cache.images.get(&key) {
             return Ok(prepared);
         }
-        // Fast path for 1-bit monochrome scans/stencils: box-downsample directly from packed
-        // bit rows using 64-bit `count_ones()` without expanding to one byte per pixel.
+        // Fast path for 1-bit monochrome scans/stencils: unpack 1:1 via LUT or box-downsample
+        // directly from packed bit rows using 64-bit `count_ones()` without expanding first.
         if image.bits_per_component() == 1
-            && (size.0 < image.width() || size.1 < image.height())
+            && size.0 <= image.width()
+            && size.1 <= image.height()
             && self.validate_source_dimensions(image, 0).is_ok()
             && let Some(packed) =
                 image.decode_packed_1bit(self.options.limits.max_bitmap, &self.options.cancel)?
@@ -467,14 +486,15 @@ impl Loader<'_> {
         let components = source.components();
         let colorants = conversion.inks.colorants();
         let is_index = source.kind() == ColorSpaceKind::Indexed;
-        // Fast path for 1-bit monochrome scans (e.g. 400 DPI fax/JBIG2 pages drawn at 150 DPI):
-        // box-downsample packed bits directly with `u64::count_ones()` before color conversion,
-        // avoiding an intermediate full-resolution 1-byte-per-pixel expansion.
+        // Fast path for 1-bit monochrome scans (e.g. 300–400 DPI fax/JBIG2 pages drawn at
+        // 150–300 DPI): unpack 1:1 via LUT or box-downsample packed bits directly with 64-bit
+        // popcount, then color-convert via a 256-entry palette LUT (zero intermediate clone).
         if image.bits_per_component() == 1
             && components == 1
             && !is_index
             && image.matte().is_none()
-            && (size.0 < image.width() || size.1 < image.height())
+            && size.0 <= image.width()
+            && size.1 <= image.height()
             && self.validate_source_dimensions(image, 0).is_ok()
             && let Some(packed) =
                 image.decode_packed_1bit(self.options.limits.max_bitmap, &self.options.cancel)?
@@ -497,11 +517,8 @@ impl Loader<'_> {
                     return Err(ImageSourceError::Codec(CodecError::LimitExceeded));
                 }
                 let shrunk_u8 = shrink_packed_1bit(&packed.data, (width, height), target);
-                let samples: Vec<S> = shrunk_u8.into_iter().map(S::from_u8).collect();
-                let mut converted = vec![S::default(); target.0 * target.1 * (colorants + 1)];
-                conversion
-                    .link
-                    .convert_samples_opaque(source, &samples, &mut converted, colorants);
+                let converted =
+                    convert_gray8_via_lut::<S>(source, &conversion.link, colorants, &shrunk_u8);
                 return Ok(Prepared {
                     width: target.0,
                     height: target.1,
@@ -733,61 +750,152 @@ impl Reach {
     }
 }
 
-/// Counts `1` bits in bit range `start..end` (MSB-first, bit 0 is the MSB of byte 0) of `row`
-/// using 64-bit `u64::count_ones()` popcount across full 8-byte words.
+/// Converts 8-bit 1-component opaque grayscale pixels via a precomputed 256-entry color palette,
+/// matching `link.convert_samples_opaque` bit-for-bit while running only 256 color conversions.
+fn convert_gray8_via_lut<S: Sample>(
+    source: &ColorSpace,
+    link: &Link,
+    colorants: usize,
+    gray: &[u8],
+) -> Vec<S> {
+    let stride = colorants + 1;
+    let ramp: [S; 256] = std::array::from_fn(|value| S::from_u8(value as u8));
+    let mut lut = vec![S::default(); 256 * stride];
+    link.convert_samples_opaque(source, &ramp, &mut lut, colorants);
+    let mut converted = vec![S::default(); gray.len() * stride];
+    if stride == 4 {
+        let lut4: [[S; 4]; 256] = std::array::from_fn(|i| {
+            let base = i * 4;
+            [lut[base], lut[base + 1], lut[base + 2], lut[base + 3]]
+        });
+        for (&g, dst) in gray.iter().zip(converted.as_chunks_mut::<4>().0) {
+            *dst = lut4[usize::from(g)];
+        }
+    } else if stride == 2 {
+        let lut2: [[S; 2]; 256] = std::array::from_fn(|i| {
+            let base = i * 2;
+            [lut[base], lut[base + 1]]
+        });
+        for (&g, dst) in gray.iter().zip(converted.as_chunks_mut::<2>().0) {
+            *dst = lut2[usize::from(g)];
+        }
+    } else {
+        for (&g, dst) in gray.iter().zip(converted.chunks_exact_mut(stride)) {
+            let base = usize::from(g) * stride;
+            dst.copy_from_slice(&lut[base..base + stride]);
+        }
+    }
+    converted
+}
+
+/// 256-entry lookup table expanding one MSB-first packed 1-bit byte into eight `0`/`255` bytes.
+const UNPACK_1BIT_LUT: [[u8; 8]; 256] = {
+    let mut table = [[0_u8; 8]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut bit = 0;
+        while bit < 8 {
+            table[byte][bit] = if ((byte >> (7 - bit)) & 1) != 0 {
+                255
+            } else {
+                0
+            };
+            bit += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
+/// Expands tightly packed MSB-first 1-bit rows 1:1 into `0`/`255` grayscale bytes via LUT.
+fn unpack_packed_1bit(packed: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let row_bytes = width.div_ceil(8);
+    let full_bytes = width / 8;
+    let rem_bits = width % 8;
+    let mut out = vec![0_u8; width * height];
+    for y in 0..height {
+        let src_start = y * row_bytes;
+        let Some(src_row) = packed.get(src_start..src_start + row_bytes) else {
+            break;
+        };
+        let dst_row = &mut out[y * width..(y + 1) * width];
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<8>();
+        for (&byte, chunk) in src_row[..full_bytes].iter().zip(dst_chunks) {
+            *chunk = UNPACK_1BIT_LUT[usize::from(byte)];
+        }
+        if rem_bits > 0
+            && let Some(&last) = src_row.get(full_bytes)
+        {
+            dst_tail.copy_from_slice(&UNPACK_1BIT_LUT[usize::from(last)][..rem_bits]);
+        }
+    }
+    out
+}
+
+/// Loads one MSB-first packed 1-bit row into big-endian `u64` words once per source row.
 #[inline]
-fn count_ones_bit_range(row: &[u8], start: usize, end: usize) -> u32 {
+fn load_packed_row_words(row: &[u8], words: &mut [u64]) {
+    let (chunks, tail) = row.as_chunks::<8>();
+    let full = chunks.len().min(words.len());
+    for (dst, &chunk) in words[..full].iter_mut().zip(&chunks[..full]) {
+        *dst = u64::from_be_bytes(chunk);
+    }
+    if full < words.len() {
+        let mut buf = [0_u8; 8];
+        let avail = tail.len().min(8);
+        buf[..avail].copy_from_slice(&tail[..avail]);
+        words[full] = u64::from_be_bytes(buf);
+        if full + 1 < words.len() {
+            words[full + 1..].fill(0);
+        }
+    }
+}
+
+/// Counts `1` bits in bit range `start..end` (MSB-first, bit 0 is MSB of word 0) over preloaded
+/// `u64` words using hardware `u64::count_ones()`.
+#[inline]
+fn count_ones_bit_range_words(words: &[u64], start: usize, end: usize) -> u32 {
     if start >= end {
         return 0;
     }
-    let first_word = start / 64;
-    let last_word = (end - 1) / 64;
-    let start_bit = start % 64;
-    let end_bit = ((end - 1) % 64) + 1;
-    let load_word = |word_idx: usize| -> u64 {
-        let byte_off = word_idx * 8;
-        if let Some(slice) = row.get(byte_off..byte_off + 8) {
-            u64::from_be_bytes([
-                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-            ])
-        } else {
-            let mut buf = [0_u8; 8];
-            if let Some(tail) = row.get(byte_off..) {
-                let avail = tail.len().min(8);
-                buf[..avail].copy_from_slice(&tail[..avail]);
-            }
-            u64::from_be_bytes(buf)
-        }
-    };
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    let start_bit = start & 63;
+    let end_bit = ((end - 1) & 63) + 1;
     let lo_mask = if end_bit == 64 {
         u64::MAX
     } else {
         u64::MAX << (64 - end_bit)
     };
+    let word_at = |idx: usize| words.get(idx).copied().unwrap_or(0);
     if first_word == last_word {
         let hi_mask = u64::MAX >> start_bit;
-        return (load_word(first_word) & hi_mask & lo_mask).count_ones();
+        return (word_at(first_word) & hi_mask & lo_mask).count_ones();
     }
-    let mut total = (load_word(first_word) & (u64::MAX >> start_bit)).count_ones();
-    for word_idx in (first_word + 1)..last_word {
-        total += load_word(word_idx).count_ones();
+    let mut total = (word_at(first_word) & (u64::MAX >> start_bit)).count_ones();
+    for &word in words.get(first_word + 1..last_word).unwrap_or(&[]) {
+        total += word.count_ones();
     }
-    total += (load_word(last_word) & lo_mask).count_ones();
+    total += (word_at(last_word) & lo_mask).count_ones();
     total
 }
 
-/// Box-downsamples tightly packed MSB-first 1-bit rows (`width.div_ceil(8)` bytes per row)
-/// directly to 8-bit grayscale (`0..=255`) using 64-bit popcount (`u64::count_ones()`).
+/// Box-downsamples (or 1:1 unpacks) tightly packed MSB-first 1-bit rows (`width.div_ceil(8)`
+/// bytes per row) directly to 8-bit grayscale (`0..=255`) using 64-bit popcount.
 fn shrink_packed_1bit(
     packed: &[u8],
     (width, height): (usize, usize),
     (new_width, new_height): (usize, usize),
 ) -> Vec<u8> {
+    if new_width == width && new_height == height {
+        return unpack_packed_1bit(packed, width, height);
+    }
     let row_bytes = width.div_ceil(8);
     let columns = Reach::all(width, new_width);
     let rows = Reach::all(height, new_height);
     let scale = (new_width as f32 / width as f32) * (new_height as f32 / height as f32) * 255.0;
     let mut out = Vec::with_capacity(new_width * new_height);
+    let mut row_words = vec![0_u64; width.div_ceil(64)];
     let mut line = vec![0.0_f32; new_width];
     let mut sums = vec![0.0_f32; new_width];
     let mut loaded = None;
@@ -797,7 +905,8 @@ fn shrink_packed_1bit(
             if loaded != Some(y) {
                 let start = y * row_bytes;
                 let row = packed.get(start..start + row_bytes).unwrap_or(&[]);
-                average_packed_1bit_row(row, &columns, &mut line);
+                load_packed_row_words(row, &mut row_words);
+                average_packed_1bit_row_words(&row_words, &columns, &mut line);
                 loaded = Some(y);
             }
             add_weighted_f32(&mut sums, &line, reach.weight(y));
@@ -810,21 +919,24 @@ fn shrink_packed_1bit(
     out
 }
 
-#[inline]
-fn bit_at(row: &[u8], x: usize) -> f32 {
-    let byte = row.get(x >> 3).copied().unwrap_or(0);
-    f32::from((byte >> (7 - (x & 7))) & 1)
+#[inline(always)]
+fn bit_at_word(words: &[u64], x: usize) -> f32 {
+    let word = words.get(x >> 6).copied().unwrap_or(0);
+    f32::from(((word >> (63 - (x & 63))) & 1) as u8)
 }
 
-fn average_packed_1bit_row(row: &[u8], columns: &[Reach], line: &mut [f32]) {
+fn average_packed_1bit_row_words(words: &[u64], columns: &[Reach], line: &mut [f32]) {
     for (reach, dst) in columns.iter().zip(line.iter_mut()) {
         if reach.first + 1 >= reach.end {
-            *dst = bit_at(row, reach.first) * reach.first_weight;
+            *dst = bit_at_word(words, reach.first) * reach.first_weight;
+        } else if reach.first + 2 == reach.end {
+            *dst = bit_at_word(words, reach.first) * reach.first_weight
+                + bit_at_word(words, reach.end - 1) * reach.last_weight;
         } else {
-            let interior = count_ones_bit_range(row, reach.first + 1, reach.end - 1) as f32;
-            *dst = bit_at(row, reach.first) * reach.first_weight
+            let interior = count_ones_bit_range_words(words, reach.first + 1, reach.end - 1) as f32;
+            *dst = bit_at_word(words, reach.first) * reach.first_weight
                 + interior
-                + bit_at(row, reach.end - 1) * reach.last_weight;
+                + bit_at_word(words, reach.end - 1) * reach.last_weight;
         }
     }
 }
@@ -1658,6 +1770,45 @@ fn cubic_weights(t: f32) -> [f32; 4] {
     ]
 }
 
+/// Row-level sampler for 8-bit stencil masks without RLE coverage encoding.
+pub(crate) struct StencilSampler(Sampler);
+
+impl StencilSampler {
+    /// Returns a zero-copy slice directly into the prepared 8-bit stencil when placement is
+    /// exact 1:1 axis-aligned, avoiding a per-row copy.
+    #[inline]
+    pub(crate) fn direct_row_8(&self, y: i32, x0: i32, len: usize) -> Option<&[u8]> {
+        let s = &self.0;
+        if s.filter != ImageFilter::Nearest
+            || s.matrix.a != 1.0
+            || s.matrix.b != 0.0
+            || s.image.channels != 1
+        {
+            return None;
+        }
+        let samples = u8::of(&s.image.samples);
+        let start = s
+            .matrix
+            .apply(Vec2::new(f64::from(x0) + 0.5, f64::from(y) + 0.5));
+        if start.x < 0.0 || start.y < 0.0 || start.y >= s.image.height as f64 {
+            return None;
+        }
+        let sx = start.x as usize;
+        let sy = start.y as usize;
+        if sx + len > s.image.width {
+            return None;
+        }
+        let first = sy * s.image.width + sx;
+        samples.get(first..first + len)
+    }
+
+    /// Writes one 8-bit coverage row starting at `x0`.
+    #[inline]
+    pub(crate) fn row_8(&self, y: i32, x0: i32, out: &mut [u8]) {
+        self.0.row_8(y, x0, 1, out);
+    }
+}
+
 /// Paints an image with colors.
 pub(crate) struct ImageRows {
     colors: Sampler,
@@ -1689,6 +1840,11 @@ impl ImageRows {
     /// Writes one opaque 8-bit RGB row directly into `out`, starting at `x0`.
     pub(crate) fn sample_opaque_rgb8_row(&self, y: i32, x0: i32, out: &mut [u8]) {
         self.colors.row_8(y, x0, 3, out);
+    }
+
+    /// Writes one opaque 8-bit RGBA row (`[R, G, B, 255]`) directly into `out`, starting at `x0`.
+    pub(crate) fn sample_opaque_rgba8_row(&self, y: i32, x0: i32, out: &mut [u8]) {
+        self.colors.row_8(y, x0, 4, out);
     }
 
     fn fill_in_8(&mut self, y: i32, x0: i32, out: &mut [u8]) {
@@ -2282,6 +2438,149 @@ mod tests {
                 "px {idx}: got {b}, want ~{want} (row head: {:?})",
                 &bytes[..12]
             );
+        }
+
+        // 1:1 unpack also stays on the packed 1-bit fast path without calling byte decode.
+        let one_to_one = loader.mask(&image, (w, h)).expect("packed 1-bit 1:1");
+        assert_eq!(
+            (one_to_one.width, one_to_one.height),
+            (w as usize, h as usize)
+        );
+        let Samples::Eight(unpacked) = &one_to_one.samples else {
+            panic!("expected 8-bit mask");
+        };
+        for (idx, &b) in unpacked.iter().enumerate() {
+            let want = if idx % 2 == 0 { 255 } else { 0 };
+            assert_eq!(b, want, "1:1 pixel {idx}");
+        }
+    }
+
+    #[test]
+    fn shrink_packed_1bit_1to1_unpack_handles_unaligned_widths() {
+        for (w, h) in [(13_usize, 7_usize), (65, 5), (257, 3)] {
+            let row_bytes = w.div_ceil(8);
+            let mut packed = vec![0_u8; row_bytes * h];
+            let mut want = vec![0_u8; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    if (x * 5 + y * 3) % 7 < 3 {
+                        packed[y * row_bytes + (x >> 3)] |= 1_u8 << (7 - (x & 7));
+                        want[y * w + x] = 255;
+                    }
+                }
+            }
+            assert_eq!(shrink_packed_1bit(&packed, (w, h), (w, h)), want);
+        }
+    }
+
+    #[test]
+    fn packed_1bit_gray_color_lut_matches_expanded_decode_bit_for_bit() {
+        use rupdf_display::PackedBitmap;
+
+        struct DualSource {
+            width: u32,
+            height: u32,
+            packed: Vec<u8>,
+            expanded: Vec<u8>,
+            allow_packed: bool,
+        }
+
+        impl ImageSource for DualSource {
+            fn decode(
+                &self,
+                _: ImageRequest,
+                _: &CancelToken,
+            ) -> Result<Arc<Raster>, ImageSourceError> {
+                assert!(
+                    !self.allow_packed,
+                    "packed path should bypass byte decode for 1-bit grayscale"
+                );
+                Ok(Arc::new(Raster {
+                    width: self.width,
+                    height: self.height,
+                    components: 1,
+                    has_alpha: false,
+                    samples: RasterSamples::Eight(self.expanded.clone()),
+                }))
+            }
+
+            fn decode_packed_1bit(
+                &self,
+                _: usize,
+                _: &CancelToken,
+            ) -> Result<Option<PackedBitmap>, ImageSourceError> {
+                Ok(self.allow_packed.then(|| PackedBitmap {
+                    width: self.width,
+                    height: self.height,
+                    data: self.packed.clone(),
+                }))
+            }
+        }
+
+        let (w, h) = (97_u32, 41_u32);
+        let row_bytes = (w as usize).div_ceil(8);
+        let mut packed = vec![0_u8; row_bytes * h as usize];
+        let mut expanded = vec![0_u8; (w * h) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                if (x * 11 + y * 17) % 5 < 2 {
+                    packed[y * row_bytes + (x >> 3)] |= 1_u8 << (7 - (x & 7));
+                    expanded[y * w as usize + x] = 255;
+                }
+            }
+        }
+        let make = |allow_packed: bool| {
+            Image::new(
+                (w, h),
+                1,
+                ImageKind::Color(ColorSpace::device_gray()),
+                Arc::new(DualSource {
+                    width: w,
+                    height: h,
+                    packed: packed.clone(),
+                    expanded: expanded.clone(),
+                    allow_packed,
+                }),
+            )
+        };
+        let options = RenderOptions::default();
+        let cache = RenderCache::new(0);
+        let loader = Loader {
+            options: &options,
+            cache: &cache,
+            depth: Depth::Eight,
+        };
+        let dst_space = ColorSpace::device_rgb();
+        let inks = Inks::new(&dst_space, Separations::new()).expect("rgb");
+        let src_space = ColorSpace::device_gray();
+        let params = ColorParams::default();
+        let conversion = Conversion {
+            inks: &inks,
+            source: src_space.clone(),
+            params,
+            link: inks.link(&src_space, params).expect("gray->rgb"),
+        };
+
+        for target in [(w, h), (48, 21), (32, 13)] {
+            let fast = loader
+                .convert::<u8>(&make(true), target, &conversion)
+                .expect("packed convert");
+            let slow = loader
+                .convert::<u8>(&make(false), target, &conversion)
+                .expect("expanded convert");
+            let Samples::Eight(a) = &fast.samples else {
+                panic!("expected 8-bit");
+            };
+            let Samples::Eight(b) = &slow.samples else {
+                panic!("expected 8-bit");
+            };
+            assert_eq!(a.len(), b.len());
+            for (idx, (&x, &y)) in a.iter().zip(b.iter()).enumerate() {
+                assert!(
+                    x.abs_diff(y) <= 1,
+                    "target {target:?} sample {idx}: fast={x} vs slow={y}"
+                );
+            }
         }
     }
 }

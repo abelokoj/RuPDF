@@ -246,12 +246,41 @@ fn split_rows(mut runs: Vec<Run>, is_vertical: bool, tuning: &Tuning) -> Vec<Vec
         let mut best: Option<(f32, usize)> = None;
         for (index, row) in rows.iter().enumerate().rev().take(MAX_COMPARED) {
             let smaller = row.size.min(run.size);
-            if row.size.max(run.size) >= tuning.drop_cap_size * smaller {
+            let larger = row.size.max(run.size);
+            let row_chars: usize = row.runs.iter().map(|r| r.chars.len()).sum();
+            let is_drop_cap = larger >= tuning.drop_cap_size * smaller && {
+                let (large_len, small_len, large_v, small_v) = if row.size >= run.size {
+                    (row_chars, run.chars.len(), row.v, run.v)
+                } else {
+                    (run.chars.len(), row_chars, run.v, row.v)
+                };
+                // A genuine drop cap is a huge 1–2 char initial sitting below a multi-char line,
+                // or an extreme display-size contrast (>= 3.5x). Small 4–6 pt superscripts and
+                // subscripts next to 10–12 pt prose remain eligible to join their host line.
+                larger >= 3.5 * smaller
+                    || (large_len <= 2 && small_len >= 3 && large_v >= small_v + 0.5 * smaller)
+            };
+            if is_drop_cap {
                 continue;
             }
             let height = (BODY_ABOVE + BODY_BELOW) * smaller;
             let share = shared(body(row.v, row.size), body(run.v, run.size)) / height;
-            if share >= tuning.row_overlap && best.is_none_or(|(known, _)| share > known) {
+            let script_overlap = !is_vertical && smaller <= tuning.script_size * larger && {
+                let (small_v, small_len, main_v) = if run.size < row.size {
+                    (run.v, run.chars.len(), row.v)
+                } else {
+                    (row.v, row_chars, run.v)
+                };
+                small_len <= 8
+                    && small_v >= main_v - 0.85 * larger
+                    && small_v <= main_v + 0.45 * larger
+            };
+            let min_share = if script_overlap {
+                0.25_f32.min(tuning.row_overlap)
+            } else {
+                tuning.row_overlap
+            };
+            if share >= min_share && best.is_none_or(|(known, _)| share > known) {
                 best = Some((share, index));
             }
         }

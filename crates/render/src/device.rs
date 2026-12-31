@@ -9,11 +9,11 @@ use rupdf_color::{
     ColorError, ColorParams, ColorSpace, ComponentMask, Converter, DefaultColorSpaces, Overprint,
     Separations,
 };
-use rupdf_core::{IntRect, Matrix, Path, Point, Rect};
+use rupdf_core::{IntRect, Matrix, Path, PathSegment, Point, Rect};
 use rupdf_display::{
     BlendMode, Device, DeviceError, DisplayList, Event, FillRule, Group, Image, ImageFit,
-    ImageSourceError, Mask, MaskKind, Paint, RenderHints, ReplayOptions, Shading, ShadingKind,
-    StrokeStyle,
+    ImageSourceError, LineCap, LineJoin, Mask, MaskKind, Paint, RenderHints, ReplayOptions,
+    Shading, ShadingKind, StrokeStyle,
 };
 
 use crate::cache::{FontKey, GlyphL1, RenderCache};
@@ -30,7 +30,7 @@ use crate::pixmap::MAX_COLORANTS;
 use crate::raster::{AntiAliasing, Cell, DENSE_MAX_PIXELS, Rasterizer, UNIT, shade_value, steps};
 use crate::sample::Sample;
 use crate::shading::{ColorPipe, ShadingRows};
-use crate::stroke::{StrokeSettings, stroke_path};
+use crate::stroke::{StrokeSettings, is_even as is_even_scale, max_scale, stroke_path};
 use crate::text::{Glyphs, Rgb8Target, blit_dense_rgb8_black, blit_dense_rgb8_color};
 use crate::{AlphaChannel, Depth, Pixmap, PixmapError};
 
@@ -40,6 +40,16 @@ const MAX_WARNINGS: usize = 1000;
 const ON_PIXEL: f32 = 1.0 / 4096.0;
 /// Maximum zeroed isolated-group pixmaps kept ready for reuse on one device.
 const MAX_RECYCLED_PIXMAPS: usize = 4;
+/// Cumulative per-page edge/cell rasterization work budget.
+///
+/// Generous enough that real 1M-point scatter plots (~10M–20M units), CAD maps, and 1,500-command
+/// database reports (~2M units) never approach it, while 2M full-page crossing-line `DoS` floods
+/// abort cleanly in well under 4 s.
+const MAX_PAGE_RASTER_WORK: u64 = 200_000_000;
+/// Consecutive identical opaque anti-aliased overdraws kept before deduplicating as saturated.
+const OPAQUE_REPEAT_SATURATION: u32 = 16;
+/// Maximum path segment count compared by value for consecutive opaque draw deduplication.
+const MAX_DEDUP_SEGMENTS: usize = 16;
 
 /// What all devices that draw one page have in common.
 #[derive(Debug)]
@@ -120,6 +130,49 @@ struct LinkSlot {
     inks: Arc<Inks>,
     params: ColorParams,
     link: Link,
+}
+
+/// Kind of path draw remembered for consecutive identical opaque draw deduplication.
+#[derive(Debug, PartialEq)]
+enum LastDrawKind {
+    Fill(FillRule),
+    Stroke(StrokeStyle),
+}
+
+/// Borrowed view of [`LastDrawKind`] so cache hits avoid cloning [`StrokeStyle`].
+#[derive(Clone, Copy)]
+enum DrawKindRef<'a> {
+    Fill(FillRule),
+    Stroke(&'a StrokeStyle),
+}
+
+impl LastDrawKind {
+    fn matches(&self, other: DrawKindRef<'_>) -> bool {
+        match (self, other) {
+            (Self::Fill(a), DrawKindRef::Fill(b)) => *a == b,
+            (Self::Stroke(a), DrawKindRef::Stroke(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn from_ref(other: DrawKindRef<'_>) -> Self {
+        match other {
+            DrawKindRef::Fill(rule) => Self::Fill(rule),
+            DrawKindRef::Stroke(style) => Self::Stroke(style.clone()),
+        }
+    }
+}
+
+/// Signature of the most recent consecutive opaque path draw on a plain 8-bit surface.
+#[derive(Debug)]
+struct LastOpaqueDraw {
+    path: Arc<Path>,
+    transform: Matrix,
+    kind: LastDrawKind,
+    color: [u8; MAX_COLORANTS + 1],
+    color_len: usize,
+    written: ComponentMask,
+    repeats: u32,
 }
 
 /// Reusable per-thread scratch buffers and L1 glyph cache shared across consecutive renders.
@@ -204,6 +257,10 @@ pub struct RasterDevice {
     recycled_pixmaps: Vec<Pixmap>,
     /// Number of [`GroupScope::Pending`] entries currently on [`Self::scopes`].
     pending_groups: usize,
+    /// Cumulative edge/cell rasterization work performed on this page.
+    raster_work: u64,
+    /// Most recent consecutive opaque path draw, for O(1) deduplication of hostile repeat floods.
+    last_opaque_draw: Option<LastOpaqueDraw>,
 }
 
 impl RasterDevice {
@@ -247,6 +304,8 @@ impl RasterDevice {
             nesting: 0,
             recycled_pixmaps: Vec::new(),
             pending_groups: 0,
+            raster_work: 0,
+            last_opaque_draw: None,
         }
     }
 
@@ -258,6 +317,7 @@ impl RasterDevice {
             programs: self.programs.clone(),
             is_cut: Arc::clone(&self.is_cut),
             nesting: self.nesting,
+            raster_work: self.raster_work,
             ..Self::with_layer(Arc::clone(&self.shared), layer)
         }
     }
@@ -554,7 +614,146 @@ impl RasterDevice {
         self.paint(object, area, &mut Source::Solid(solid), mixing);
     }
 
+    fn remaining_raster_work(&self) -> u64 {
+        MAX_PAGE_RASTER_WORK.saturating_sub(self.raster_work)
+    }
+
+    fn charge_raster_work(&mut self, units: u64) -> Result<(), DeviceError> {
+        self.raster_work = self.raster_work.saturating_add(units);
+        if self.raster_work > MAX_PAGE_RASTER_WORK {
+            return Err(DeviceError::LimitExceeded("page drawing complexity"));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when an identical consecutive opaque draw has already saturated every pixel
+    /// it touches and can be skipped in `O(1)`.
+    fn is_redundant_opaque_draw(
+        &mut self,
+        path: &Arc<Path>,
+        transform: Matrix,
+        kind: DrawKindRef<'_>,
+        solid: &Solid,
+    ) -> bool {
+        let color = solid.pixel_8();
+        if self.pending_groups > 0
+            || !self.layer.is_plain_surface()
+            || self.layer.depth() != Depth::Eight
+            || color.len() > MAX_COLORANTS + 1
+            || color.last().copied() != Some(255)
+        {
+            self.last_opaque_draw = None;
+            return false;
+        }
+        if let Some(prev) = &mut self.last_opaque_draw
+            && prev.transform == transform
+            && prev.written == solid.written
+            && prev.color_len == color.len()
+            && prev.color[..prev.color_len] == *color
+            && prev.kind.matches(kind)
+            && (Arc::ptr_eq(&prev.path, path)
+                || (prev.path.segments().len() <= MAX_DEDUP_SEGMENTS
+                    && prev.path.segments() == path.segments()))
+        {
+            prev.repeats = prev.repeats.saturating_add(1);
+            let binary_aa = !matches!(
+                self.shared.options.anti_aliasing,
+                AntiAliasing::Full | AntiAliasing::Bits(_)
+            );
+            return binary_aa || prev.repeats > OPAQUE_REPEAT_SATURATION;
+        }
+        let mut stored = [0_u8; MAX_COLORANTS + 1];
+        stored[..color.len()].copy_from_slice(color);
+        self.last_opaque_draw = Some(LastOpaqueDraw {
+            path: Arc::clone(path),
+            transform,
+            kind: LastDrawKind::from_ref(kind),
+            color: stored,
+            color_len: color.len(),
+            written: solid.written,
+            repeats: 1,
+        });
+        false
+    }
+
     fn paint_solid_uniform(&mut self, solid: &Solid, area: IntRect, cover: u8) {
+        if cover == 0 {
+            return;
+        }
+        if self.clip.is_unmasked()
+            && self.layer.is_plain_surface()
+            && self.layer.depth() == Depth::Eight
+            && self.layer.pixmap.channels() == 3
+            && self.layer.inks.colorants() == 3
+        {
+            let all = ComponentMask::first(3);
+            let color = solid.pixel_8();
+            if solid.written.bits() & all.bits() == all.bits() && color.len() == 4 {
+                let alpha = color[3];
+                if alpha == 0 {
+                    return;
+                }
+                let dst = area.intersect(self.clip.area).intersect(self.layer.area());
+                if dst.is_empty() {
+                    return;
+                }
+                let pix_area = self.layer.pixmap.area();
+                let stride = self.layer.pixmap.stride();
+                if let Some(samples) = self.layer.pixmap.samples_8_mut() {
+                    let x_off = dst.x0.abs_diff(pix_area.x0) as usize * 3;
+                    let row_bytes = dst.width() as usize * 3;
+                    let (r, g, b) = (
+                        color[0].mul(cover),
+                        color[1].mul(cover),
+                        color[2].mul(cover),
+                    );
+                    let kept = 255 - alpha.mul(cover);
+                    if kept == 0 {
+                        if r == g && g == b {
+                            for y in dst.y0..dst.y1 {
+                                let start = y.abs_diff(pix_area.y0) as usize * stride + x_off;
+                                if let Some(row) = samples.get_mut(start..start + row_bytes) {
+                                    row.fill(r);
+                                }
+                            }
+                        } else {
+                            let tile: [u8; 48] = [
+                                r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r,
+                                g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b, r, g,
+                                b, r, g, b,
+                            ];
+                            for y in dst.y0..dst.y1 {
+                                let start = y.abs_diff(pix_area.y0) as usize * stride + x_off;
+                                if let Some(row) = samples.get_mut(start..start + row_bytes) {
+                                    let (blocks, tail) = row.as_chunks_mut::<48>();
+                                    for block in blocks {
+                                        *block = tile;
+                                    }
+                                    for p in tail.as_chunks_mut::<3>().0 {
+                                        p[0] = r;
+                                        p[1] = g;
+                                        p[2] = b;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for y in dst.y0..dst.y1 {
+                            let start = y.abs_diff(pix_area.y0) as usize * stride + x_off;
+                            if let Some(row) = samples.get_mut(start..start + row_bytes) {
+                                for p in row.as_chunks_mut::<3>().0 {
+                                    p[0] = r.saturating_add(p[0].mul(kept));
+                                    p[1] = g.saturating_add(p[1].mul(kept));
+                                    p[2] = b.saturating_add(p[2].mul(kept));
+                                }
+                            }
+                        }
+                    }
+                    self.layer.mark_dirty(dst);
+                    return;
+                }
+            }
+        }
         let mixing = Mixing {
             mode: BlendMode::Normal,
             written: solid.written,
@@ -572,13 +771,15 @@ impl RasterDevice {
     pub(crate) fn rasterizer_reusing(&mut self, window: IntRect, mode: AntiAliasing) -> Rasterizer {
         let options = &self.shared.options;
         let cells = mem::take(&mut self.cells);
-        Rasterizer::with_cells(
+        let mut rasterizer = Rasterizer::with_cells(
             window,
             mode,
             options.tolerance(),
             options.limits.max_bitmap,
             cells,
-        )
+        );
+        rasterizer.set_work_budget(self.remaining_raster_work());
+        rasterizer
     }
 
     pub(crate) fn finish_rasterizer(
@@ -586,17 +787,22 @@ impl RasterDevice {
         rasterizer: Rasterizer,
         rule: FillRule,
     ) -> Result<Coverage, DeviceError> {
+        let work = rasterizer.work_units();
         let (result, cells) = rasterizer.finish_reuse(rule);
         if cells.capacity() <= 65_536 {
             self.cells = cells;
         }
-        result
+        let coverage = result?;
+        self.charge_raster_work(work)?;
+        Ok(coverage)
     }
 
     pub(crate) fn rasterizer_dense(&mut self, window: IntRect, mode: AntiAliasing) -> Rasterizer {
         let tolerance = self.shared.options.tolerance();
         let dense_cells = mem::take(&mut self.dense_cells);
-        Rasterizer::with_dense(window, mode, tolerance, dense_cells)
+        let mut rasterizer = Rasterizer::with_dense(window, mode, tolerance, dense_cells);
+        rasterizer.set_work_budget(self.remaining_raster_work());
+        rasterizer
     }
 
     pub(crate) fn finish_dense_alpha(
@@ -604,6 +810,7 @@ impl RasterDevice {
         rasterizer: Rasterizer,
         rule: FillRule,
     ) -> (IntRect, Box<[u8]>) {
+        self.raster_work = self.raster_work.saturating_add(rasterizer.work_units());
         let (area, alpha, dense_cells) = rasterizer.finish_dense_alpha(rule, &mut self.dense_alpha);
         if dense_cells.capacity() <= 16_384 {
             self.dense_cells = dense_cells;
@@ -611,12 +818,22 @@ impl RasterDevice {
         (area, alpha)
     }
 
-    fn finish_dense_into(&mut self, rasterizer: Rasterizer, rule: FillRule) -> IntRect {
+    fn finish_dense_into(
+        &mut self,
+        rasterizer: Rasterizer,
+        rule: FillRule,
+    ) -> Result<IntRect, DeviceError> {
+        let work = rasterizer.work_units();
+        let overflowed = rasterizer.is_work_overflowed();
         let (area, dense_cells) = rasterizer.finish_dense_into(rule, &mut self.dense_alpha);
         if dense_cells.capacity() <= 16_384 {
             self.dense_cells = dense_cells;
         }
-        area
+        if overflowed {
+            return Err(DeviceError::LimitExceeded("page drawing complexity"));
+        }
+        self.charge_raster_work(work)?;
+        Ok(area)
     }
 
     fn paint_dense_solid(&mut self, solid: &Solid, area: IntRect, alpha: &[u8]) {
@@ -725,8 +942,7 @@ impl RasterDevice {
         transform: Matrix,
         solid: &Solid,
     ) -> Result<bool, DeviceError> {
-        let mode = self.shared.options.anti_aliasing;
-        if mode == AntiAliasing::AnyPartOfPixel || !transform.is_finite() {
+        if !transform.is_finite() {
             return Ok(false);
         }
         let is_axis_aligned = (transform.b == 0.0 && transform.c == 0.0)
@@ -742,6 +958,23 @@ impl RasterDevice {
         let p1 = affine.apply_point(Point::new(local.x1, local.y1));
         let (x0, x1) = (p0.x.min(p1.x), p0.x.max(p1.x));
         let (y0, y1) = (p0.y.min(p1.y), p0.y.max(p1.y));
+        self.fill_axis_aligned_rect_coords(x0, y0, x1, y1, rule, solid)
+    }
+
+    /// Analytical fast path painting the device-space axis-aligned rectangle `[x0, x1] x [y0, y1]`.
+    fn fill_axis_aligned_rect_coords(
+        &mut self,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        rule: FillRule,
+        solid: &Solid,
+    ) -> Result<bool, DeviceError> {
+        let mode = self.shared.options.anti_aliasing;
+        if mode == AntiAliasing::AnyPartOfPixel {
+            return Ok(false);
+        }
         if ![x0, x1, y0, y1]
             .iter()
             .all(|v| v.is_finite() && v.abs() < 1e8)
@@ -751,6 +984,8 @@ impl RasterDevice {
         if x0 >= x1 || y0 >= y1 {
             return Ok(true);
         }
+        let edge_work = ((x1 - x0) + (y1 - y0)).ceil().max(1.0) as u64;
+        self.charge_raster_work(edge_work)?;
         let clip = self.clip.area;
         if x1 <= f64::from(clip.x0)
             || x0 >= f64::from(clip.x1)
@@ -768,7 +1003,7 @@ impl RasterDevice {
             };
             if !area.intersect(clip).is_empty() {
                 self.materialize_pending_groups()?;
-                self.paint_solid(solid, None, area);
+                self.paint_solid_uniform(solid, area, 255);
             }
             return Ok(true);
         }
@@ -818,6 +1053,198 @@ impl RasterDevice {
             paint_band(iy1 - 1, iy1, steps(y1 - f64::from(iy1 - 1)));
         }
         Ok(true)
+    }
+
+    /// Analytical fast path for a single un-dashed 2-point axis-aligned horizontal or vertical
+    /// stroked rule with `Butt` or `Square` caps (e.g. table borders and report rules).
+    ///
+    /// Matches `stroke_path` bit-for-bit, including thin-line snapping (`style.adjust`) and
+    /// `min_line_width`, without allocating a stroker outline or RLE coverage mask.
+    fn stroke_axis_aligned_line_fast(
+        &mut self,
+        path: &Path,
+        style: &StrokeStyle,
+        transform: Matrix,
+        solid: &Solid,
+    ) -> Result<bool, DeviceError> {
+        let mode = self.shared.options.anti_aliasing;
+        if mode == AntiAliasing::AnyPartOfPixel
+            || !style.dashes.is_empty()
+            || !matches!(style.start_cap, LineCap::Butt | LineCap::Square)
+            || !matches!(style.end_cap, LineCap::Butt | LineCap::Square)
+            || !transform.is_finite()
+        {
+            return Ok(false);
+        }
+        let is_axis_aligned = (transform.b == 0.0 && transform.c == 0.0)
+            || (transform.a == 0.0 && transform.d == 0.0);
+        if !is_axis_aligned {
+            return Ok(false);
+        }
+        let [PathSegment::MoveTo(p0), PathSegment::LineTo(p1)] = path.segments() else {
+            return Ok(false);
+        };
+        let affine = Affine::from(transform);
+        let q0 = affine.apply_point(*p0);
+        let q1 = affine.apply_point(*p1);
+        if !(q0.x.is_finite() && q0.y.is_finite() && q1.x.is_finite() && q1.y.is_finite()) {
+            return Ok(false);
+        }
+        let is_horiz = q0.y == q1.y && (q0.x - q1.x).abs() >= 1e-3;
+        let is_vert = q0.x == q1.x && (q0.y - q1.y).abs() >= 1e-3;
+        if !is_horiz && !is_vert {
+            return Ok(false);
+        }
+        let settings = self.stroke_settings();
+        let average = affine.determinant().abs().sqrt();
+        let width = f64::from(style.width).abs();
+        let pixels = if width * average > 0.0 {
+            (width * average).max(settings.min_width)
+        } else if width > 0.0 {
+            settings.min_width.max(0.0)
+        } else {
+            1.0
+        };
+        let adjusted = style.adjust && is_even_scale(&affine);
+        let too_thin = width * average < pixels;
+        let in_pixels = too_thin || adjusted || affine.invert().is_none();
+        let (dx_scale, dy_scale) = if transform.b == 0.0 && transform.c == 0.0 {
+            (affine.a.abs(), affine.d.abs())
+        } else {
+            (affine.c.abs(), affine.b.abs())
+        };
+        let (half_n, half_c) = if in_pixels {
+            let px_w = if adjusted {
+                pixels.round().max(1.0)
+            } else {
+                pixels
+            };
+            let half = px_w * 0.5;
+            (half, half)
+        } else {
+            let half_user = width * 0.5;
+            if is_horiz {
+                (half_user * dy_scale, half_user * dx_scale)
+            } else {
+                (half_user * dx_scale, half_user * dy_scale)
+            }
+        };
+        if !(half_n > 0.0 && half_n.is_finite() && half_c.is_finite()) {
+            return Ok(true);
+        }
+        let snap_coord = |v: f64| -> f64 {
+            if !adjusted {
+                return v;
+            }
+            let is_odd = (half_n * 2.0).round() % 2.0 == 1.0;
+            if is_odd { v.floor() + 0.5 } else { v.round() }
+        };
+        let cap_ext = |cap: LineCap| match cap {
+            LineCap::Square => half_c,
+            _ => 0.0,
+        };
+        let (x0, y0, x1, y1) = if is_horiz {
+            let y = snap_coord(q0.y);
+            let (xa, xb) = if q0.x <= q1.x {
+                (
+                    q0.x - cap_ext(style.start_cap),
+                    q1.x + cap_ext(style.end_cap),
+                )
+            } else {
+                (
+                    q1.x - cap_ext(style.end_cap),
+                    q0.x + cap_ext(style.start_cap),
+                )
+            };
+            (xa, y - half_n, xb, y + half_n)
+        } else {
+            let x = snap_coord(q0.x);
+            let (ya, yb) = if q0.y <= q1.y {
+                (
+                    q0.y - cap_ext(style.start_cap),
+                    q1.y + cap_ext(style.end_cap),
+                )
+            } else {
+                (
+                    q1.y - cap_ext(style.end_cap),
+                    q0.y + cap_ext(style.start_cap),
+                )
+            };
+            (x - half_n, ya, x + half_n, yb)
+        };
+        self.fill_axis_aligned_rect_coords(x0, y0, x1, y1, FillRule::NonZero, solid)
+    }
+
+    fn stroke_path_event(
+        &mut self,
+        path: &Arc<Path>,
+        style: &StrokeStyle,
+        transform: Matrix,
+        paint: &Paint,
+    ) -> Result<(), DeviceError> {
+        let Some(solid) = self.solid(paint) else {
+            return Ok(());
+        };
+        if self.is_redundant_opaque_draw(path, transform, DrawKindRef::Stroke(style), &solid) {
+            return Ok(());
+        }
+        if self.stroke_axis_aligned_line_fast(path, style, transform, &solid)? {
+            return Ok(());
+        }
+        let mode = self.shared.options.anti_aliasing;
+        if mode != AntiAliasing::AnyPartOfPixel && transform.is_finite() {
+            let cb = path.control_bounds();
+            if cb.is_valid() {
+                let affine = Affine::from(transform);
+                let largest = max_scale(&affine);
+                let half_px = (f64::from(style.width).abs() * largest * 0.5)
+                    .max(f64::from(self.shared.options.min_line_width).max(1.0) * 0.5);
+                let miter = match style.join {
+                    LineJoin::Miter | LineJoin::MiterClip => f64::from(style.miter_limit).max(1.0),
+                    _ => 1.5,
+                };
+                let pad = (half_px * miter + 2.0) as f32;
+                let mapped = transform.transform_rect(cb);
+                if pad.is_finite()
+                    && mapped.x0.is_finite()
+                    && mapped.y0.is_finite()
+                    && mapped.x1.is_finite()
+                    && mapped.y1.is_finite()
+                {
+                    let window = mapped
+                        .inset(-pad, -pad)
+                        .round_out()
+                        .intersect(self.clip.area);
+                    if window.is_empty() {
+                        return Ok(());
+                    }
+                    if (window.width() as usize)
+                        .checked_mul(window.height() as usize)
+                        .is_some_and(|n| n <= DENSE_MAX_PIXELS)
+                    {
+                        let settings = self.stroke_settings();
+                        let mut rasterizer = self.rasterizer_dense(window, mode);
+                        stroke_path(&mut rasterizer, path, style, &affine, settings);
+                        let area = self.finish_dense_into(rasterizer, FillRule::NonZero)?;
+                        if !area.is_empty() {
+                            self.materialize_pending_groups()?;
+                            let alpha = mem::take(&mut self.dense_alpha);
+                            self.paint_dense_solid(&solid, area, &alpha);
+                            if alpha.capacity() <= 8_192 {
+                                self.dense_alpha = alpha;
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let shape = self.stroke_shape(path, style, transform)?;
+        if !shape.area().is_empty() {
+            self.materialize_pending_groups()?;
+            self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+        }
+        Ok(())
     }
 
     fn path_shape(
@@ -874,7 +1301,7 @@ impl RasterDevice {
 
     fn fill_path(
         &mut self,
-        path: &Path,
+        path: &Arc<Path>,
         rule: FillRule,
         transform: Matrix,
         paint: &Paint,
@@ -882,10 +1309,15 @@ impl RasterDevice {
         let Some(solid) = self.solid(paint) else {
             return Ok(());
         };
+        if self.is_redundant_opaque_draw(path, transform, DrawKindRef::Fill(rule), &solid) {
+            return Ok(());
+        }
         if let Some(area) = self.whole_pixels(path, transform) {
+            let edge_work = (area.width() as u64).saturating_add(area.height() as u64);
+            self.charge_raster_work(edge_work.max(1))?;
             if !area.intersect(self.clip.area).is_empty() {
                 self.materialize_pending_groups()?;
-                self.paint_solid(&solid, None, area);
+                self.paint_solid_uniform(&solid, area, 255);
             }
             return Ok(());
         }
@@ -915,7 +1347,7 @@ impl RasterDevice {
                     {
                         let mut rasterizer = self.rasterizer_dense(window, mode);
                         rasterizer.path(path, &Affine::from(transform));
-                        let area = self.finish_dense_into(rasterizer, rule);
+                        let area = self.finish_dense_into(rasterizer, rule)?;
                         if !area.is_empty() {
                             self.materialize_pending_groups()?;
                             let alpha = mem::take(&mut self.dense_alpha);
@@ -1048,11 +1480,12 @@ impl RasterDevice {
         };
         self.materialize_pending_groups()?;
         let all_rgb = ComponentMask::first(3);
+        let dst_channels = self.layer.pixmap.channels();
         if let Some(rect) = placement.rect
             && self.clip.is_unmasked()
             && self.layer.is_plain_surface()
             && self.layer.depth() == Depth::Eight
-            && self.layer.pixmap.channels() == 3
+            && matches!(dst_channels, 3 | 4)
             && self.layer.inks.colorants() == 3
             && written.bits() & all_rgb.bits() == all_rgb.bits()
             && rows.is_opaque_rgb8()
@@ -1062,12 +1495,21 @@ impl RasterDevice {
                 let area = self.layer.pixmap.area();
                 let stride = self.layer.pixmap.stride();
                 if let Some(samples) = self.layer.pixmap.samples_8_mut() {
-                    let x_off = dst.x0.abs_diff(area.x0) as usize * 3;
-                    let row_bytes = dst.width() as usize * 3;
-                    for y in dst.y0..dst.y1 {
-                        let start = y.abs_diff(area.y0) as usize * stride + x_off;
-                        if let Some(out) = samples.get_mut(start..start + row_bytes) {
-                            rows.sample_opaque_rgb8_row(y, dst.x0, out);
+                    let x_off = dst.x0.abs_diff(area.x0) as usize * dst_channels;
+                    let row_bytes = dst.width() as usize * dst_channels;
+                    if dst_channels == 3 {
+                        for y in dst.y0..dst.y1 {
+                            let start = y.abs_diff(area.y0) as usize * stride + x_off;
+                            if let Some(out) = samples.get_mut(start..start + row_bytes) {
+                                rows.sample_opaque_rgb8_row(y, dst.x0, out);
+                            }
+                        }
+                    } else {
+                        for y in dst.y0..dst.y1 {
+                            let start = y.abs_diff(area.y0) as usize * stride + x_off;
+                            if let Some(out) = samples.get_mut(start..start + row_bytes) {
+                                rows.sample_opaque_rgba8_row(y, dst.x0, out);
+                            }
                         }
                     }
                     self.layer.mark_dirty(dst);
@@ -1086,6 +1528,94 @@ impl RasterDevice {
             &mut Source::Rows(&mut rows),
             mixing,
         );
+        Ok(())
+    }
+
+    /// Paints a stencil directly onto an unmasked plain opaque RGB8 surface without encoding an
+    /// intermediate RLE [`Coverage`], falling back to the general coverage path otherwise.
+    fn fill_stencil(
+        &mut self,
+        image: &Image,
+        transform: Matrix,
+        paint: &Paint,
+    ) -> Result<(), DeviceError> {
+        let Some(solid) = self.solid(paint) else {
+            return Ok(());
+        };
+        let fit = self.image_fit();
+        let Some(placement) = self.placement(transform, fit) else {
+            return Ok(());
+        };
+        let all_rgb = ComponentMask::first(3);
+        let color = solid.pixel_8();
+        if let Some(rect) = placement.rect
+            && self.clip.is_unmasked()
+            && self.pending_groups == 0
+            && self.layer.is_plain_surface()
+            && self.layer.depth() == Depth::Eight
+            && self.layer.pixmap.channels() == 3
+            && self.layer.inks.colorants() == 3
+            && solid.written.bits() & all_rgb.bits() == all_rgb.bits()
+            && color.len() == 4
+            && color[3] == 255
+        {
+            let dst = rect.intersect(self.clip.area).intersect(self.layer.area());
+            if dst.is_empty() {
+                return Ok(());
+            }
+            let loader = Loader {
+                options: &self.shared.options,
+                cache: &self.shared.cache,
+                depth: Depth::Eight,
+            };
+            let sampler = match loader.stencil_sampler(image, &placement) {
+                Ok(Some(sampler)) => sampler,
+                Ok(None) => return Ok(()),
+                Err(error) => return self.skip_image(error),
+            };
+            let rgb = [color[0], color[1], color[2]];
+            let is_black = rgb == [0, 0, 0];
+            let target = Rgb8Target {
+                area: self.layer.pixmap.area(),
+                stride: self.layer.pixmap.stride(),
+                clip: dst,
+            };
+            let width = dst.width() as usize;
+            let mut row_buf = mem::take(&mut self.dense_alpha);
+            if let Some(samples) = self.layer.pixmap.samples_8_mut() {
+                for y in dst.y0..dst.y1 {
+                    let row_rect = IntRect::new(dst.x0, y, dst.x1, y + 1);
+                    if let Some(direct) = sampler.direct_row_8(y, dst.x0, width) {
+                        if is_black {
+                            blit_dense_rgb8_black(samples, target, row_rect, direct, (0, 0));
+                        } else {
+                            blit_dense_rgb8_color(samples, target, row_rect, direct, (0, 0), rgb);
+                        }
+                    } else {
+                        if row_buf.len() < width {
+                            row_buf.resize(width, 0);
+                        }
+                        let row = &mut row_buf[..width];
+                        sampler.row_8(y, dst.x0, row);
+                        if is_black {
+                            blit_dense_rgb8_black(samples, target, row_rect, row, (0, 0));
+                        } else {
+                            blit_dense_rgb8_color(samples, target, row_rect, row, (0, 0), rgb);
+                        }
+                    }
+                }
+                self.layer.mark_dirty(dst);
+            }
+            if row_buf.capacity() <= 8_192 {
+                self.dense_alpha = row_buf;
+            }
+            return Ok(());
+        }
+        let shape = self.stencil_shape(image, transform)?;
+        if !shape.area().is_empty() {
+            self.materialize_pending_groups()?;
+            self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+        }
         Ok(())
     }
 
@@ -1430,6 +1960,9 @@ impl RasterDevice {
             Some(matrix) => transform.concat(matrix),
             None => transform,
         };
+        if !matches!(event, Event::FillPath { .. } | Event::StrokePath { .. }) {
+            self.last_opaque_draw = None;
+        }
         match event {
             Event::FillPath {
                 path,
@@ -1442,15 +1975,7 @@ impl RasterDevice {
                 style,
                 transform,
                 paint,
-            } => {
-                if let Some(solid) = self.solid(paint) {
-                    let shape = self.stroke_shape(path, style, map(*transform))?;
-                    if !shape.area().is_empty() {
-                        self.materialize_pending_groups()?;
-                        self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
-                    }
-                }
-            }
+            } => self.stroke_path_event(path, style, map(*transform), paint)?,
             Event::ClipPath {
                 path,
                 rule,
@@ -1532,15 +2057,7 @@ impl RasterDevice {
                 image,
                 transform,
                 paint,
-            } => {
-                if let Some(solid) = self.solid(paint) {
-                    let shape = self.stencil_shape(image, map(*transform))?;
-                    if !shape.area().is_empty() {
-                        self.materialize_pending_groups()?;
-                        self.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
-                    }
-                }
-            }
+            } => self.fill_stencil(image, map(*transform), paint)?,
             Event::ClipStencil { image, transform } => {
                 let transform = map(*transform);
                 self.clip_to(|device| device.stencil_shape(image, transform))?;
@@ -2296,5 +2813,337 @@ mod tests {
             "expected ~191 gray from 0.5 * 0.5 black over white, got {px:?}"
         );
         assert_eq!(&out.row_8(6).expect("row 6")[18..21], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn direct_opaque_rgba8_image_blit_matches_general_compositing_bit_for_bit() {
+        use crate::coverage::CoverageBuilder;
+
+        let (src_w, src_h) = (6_u32, 4_u32);
+        let mut rgb = Vec::with_capacity((src_w * src_h * 3) as usize);
+        for y in 0..src_h {
+            for x in 0..src_w {
+                rgb.push(((x * 37 + y * 13 + 7) % 256) as u8);
+                rgb.push(((x * 19 + y * 47 + 83) % 256) as u8);
+                rgb.push(((x * 29 + y * 11 + 173) % 256) as u8);
+            }
+        }
+        let image = Image::new(
+            (src_w, src_h),
+            8,
+            ImageKind::Color(ColorSpace::device_rgb()),
+            Arc::new(RawRgbImage {
+                width: src_w,
+                height: src_h,
+                has_alpha: false,
+                samples: rgb,
+            }),
+        );
+        let area = IntRect::new(0, 0, 12, 8);
+        let mut full_builder = CoverageBuilder::new(area.y0);
+        let full_row = vec![255_u8; area.width() as usize];
+        for _ in area.y0..area.y1 {
+            full_builder.dense(area.x0, &full_row);
+            full_builder.end_row();
+        }
+        let full_shape = full_builder.finish();
+        let transform = Matrix::new(6.0, 0.0, 0.0, -4.0, 2.0, 6.0);
+
+        let render = |force_general: bool| -> Pixmap {
+            let format =
+                PixelFormat::new(ColorSpace::device_rgb()).with_alpha(AlphaChannel::Premultiplied);
+            let mut pixmap = Pixmap::new(area, format, 1 << 16).expect("rgba8 pixmap");
+            pixmap.clear(Background::Paper);
+            let mut device =
+                RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+            if force_general {
+                device.clip.intersect_shape(full_shape.clone());
+            }
+            device
+                .event(&Event::FillImage {
+                    image: image.clone(),
+                    transform,
+                    alpha: 1.0,
+                    params: ColorParams::default(),
+                })
+                .expect("draw rgba8 image");
+            device.finish().expect("finish");
+            device.into_pixmap()
+        };
+
+        assert_eq!(render(false).samples(), render(true).samples());
+    }
+
+    #[test]
+    fn direct_stencil_rgb8_fast_path_matches_general_coverage_path_bit_for_bit() {
+        use crate::coverage::CoverageBuilder;
+
+        let mask = Arc::new(Stored(Ok(vec![255, 0, 128, 64])));
+        let image = Image::new((4, 1), 8, ImageKind::Stencil, mask);
+        let area = IntRect::new(0, 0, 10, 4);
+        let mut full_builder = CoverageBuilder::new(area.y0);
+        let full_row = vec![255_u8; area.width() as usize];
+        for _ in area.y0..area.y1 {
+            full_builder.dense(area.x0, &full_row);
+            full_builder.end_row();
+        }
+        let full_shape = full_builder.finish();
+
+        for (paint, transform) in [
+            (
+                Paint::rgb(0.0, 0.0, 0.0),
+                Matrix::new(4.0, 0.0, 0.0, -1.0, 1.0, 2.0),
+            ),
+            (
+                Paint::rgb(0.2, 0.5, 0.8),
+                Matrix::new(8.0, 0.0, 0.0, -2.0, 1.0, 3.0),
+            ),
+        ] {
+            let render = |force_general: bool| -> Pixmap {
+                let mut pixmap =
+                    Pixmap::new(area, PixelFormat::new(ColorSpace::device_rgb()), 1 << 16)
+                        .expect("rgb8 pixmap");
+                pixmap.clear(Background::Paper);
+                let mut device =
+                    RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+                if force_general {
+                    device.clip.intersect_shape(full_shape.clone());
+                }
+                device
+                    .event(&Event::FillStencil {
+                        image: image.clone(),
+                        transform,
+                        paint: paint.clone(),
+                    })
+                    .expect("fill stencil");
+                device.finish().expect("finish");
+                device.into_pixmap()
+            };
+            assert_eq!(
+                render(false).samples(),
+                render(true).samples(),
+                "direct stencil fast path diverged for transform={transform:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stroke_axis_aligned_line_fast_matches_general_stroker_bit_for_bit() {
+        let area = IntRect::new(0, 0, 24, 24);
+        let cases = [
+            // Horizontal fractional rule, Butt cap
+            (
+                Point::new(2.25, 6.3),
+                Point::new(19.75, 6.3),
+                StrokeStyle {
+                    width: 1.5,
+                    start_cap: LineCap::Butt,
+                    end_cap: LineCap::Butt,
+                    ..StrokeStyle::default()
+                },
+                Matrix::IDENTITY,
+                Paint::rgb(0.1, 0.2, 0.3),
+            ),
+            // Vertical rule, Square cap, reversed direction, translucent paint
+            (
+                Point::new(11.4, 20.2),
+                Point::new(11.4, 3.7),
+                StrokeStyle {
+                    width: 2.25,
+                    start_cap: LineCap::Square,
+                    end_cap: LineCap::Square,
+                    ..StrokeStyle::default()
+                },
+                Matrix::IDENTITY,
+                Paint::rgb(0.8, 0.1, 0.1).with_alpha(0.5),
+            ),
+            // Hairline (width 0.0) with stroke adjustment enabled
+            (
+                Point::new(1.5, 14.2),
+                Point::new(22.5, 14.2),
+                StrokeStyle {
+                    width: 0.0,
+                    adjust: true,
+                    ..StrokeStyle::default()
+                },
+                Matrix::IDENTITY,
+                Paint::rgb(0.0, 0.0, 0.0),
+            ),
+            // 90-degree rotated non-uniform axis-aligned transform with Square caps
+            (
+                Point::new(4.0, 1.0),
+                Point::new(4.0, 7.0),
+                StrokeStyle {
+                    width: 1.0,
+                    start_cap: LineCap::Square,
+                    end_cap: LineCap::Butt,
+                    ..StrokeStyle::default()
+                },
+                Matrix::new(0.0, 2.0, 3.0, 0.0, 1.0, 2.0),
+                Paint::rgb(0.0, 0.4, 0.0),
+            ),
+        ];
+
+        for (p0, p1, style, transform, paint) in cases {
+            let mut path = Path::new();
+            path.move_to(p0).line_to(p1);
+            let path = Arc::new(path);
+
+            let mut fast_pixmap =
+                Pixmap::new(area, PixelFormat::new(ColorSpace::device_rgb()), 1 << 16)
+                    .expect("pixmap");
+            fast_pixmap.clear(Background::Paper);
+            let mut fast_dev =
+                RasterDevice::new(fast_pixmap, RenderOptions::default()).expect("same format");
+            fast_dev
+                .event(&Event::StrokePath {
+                    path: Arc::clone(&path),
+                    style: style.clone(),
+                    transform,
+                    paint: paint.clone(),
+                })
+                .expect("fast stroke");
+            fast_dev.finish().expect("finish");
+
+            let mut ref_pixmap =
+                Pixmap::new(area, PixelFormat::new(ColorSpace::device_rgb()), 1 << 16)
+                    .expect("pixmap");
+            ref_pixmap.clear(Background::Paper);
+            let mut ref_dev =
+                RasterDevice::new(ref_pixmap, RenderOptions::default()).expect("same format");
+            let solid = ref_dev.solid(&paint).expect("visible paint");
+            let shape = ref_dev
+                .stroke_shape(&path, &style, transform)
+                .expect("general stroke");
+            ref_dev.paint_solid(&solid, Some(Placed::new(&shape)), shape.area());
+            ref_dev.finish().expect("finish");
+
+            assert_eq!(
+                fast_dev.into_pixmap().samples(),
+                ref_dev.into_pixmap().samples(),
+                "axis-aligned stroke fast path diverged for ({p0:?} -> {p1:?}, {style:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn scatter_plot_100k_points_renders_cleanly_within_budget() {
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 200, 200),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            1 << 20,
+        )
+        .expect("200x200 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        let mut dot = Path::new();
+        dot.rect(Rect::new(0.0, 0.0, 1.5, 1.5));
+        let dot = Arc::new(dot);
+        let paint = Paint::rgb(0.1, 0.3, 0.7);
+        for i in 0..100_000_u32 {
+            let x = ((i * 73) % 198) as f32;
+            let y = ((i * 137) % 198) as f32;
+            device
+                .event(&Event::FillPath {
+                    path: Arc::clone(&dot),
+                    rule: FillRule::NonZero,
+                    transform: Matrix::translate(x, y),
+                    paint: paint.clone(),
+                })
+                .expect("100k-point scatter plot must fit comfortably within page budget");
+        }
+        device.finish().expect("finish");
+        assert!(device.raster_work < MAX_PAGE_RASTER_WORK / 10);
+    }
+
+    #[test]
+    fn hostile_crossing_line_floods_deduplicate_or_abort_cleanly() {
+        // 1. Consecutive identical opaque crossing lines deduplicate in O(1) after saturation.
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 64, 64),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            1 << 20,
+        )
+        .expect("64x64 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        let mut diag = Path::new();
+        diag.move_to(Point::new(0.0, 0.0))
+            .line_to(Point::new(64.0, 64.0));
+        let diag = Arc::new(diag);
+        let style = StrokeStyle::default();
+        let paint = Paint::rgb(0.0, 0.0, 0.0);
+        for _ in 0..200_000 {
+            device
+                .event(&Event::StrokePath {
+                    path: Arc::clone(&diag),
+                    style: style.clone(),
+                    transform: Matrix::IDENTITY,
+                    paint: paint.clone(),
+                })
+                .expect("identical opaque repeats must deduplicate cleanly");
+        }
+        device.finish().expect("finish");
+
+        // 2. Distinct crossing-line flood exceeding page work budget aborts cleanly with
+        //    `DeviceError::LimitExceeded` instead of hanging for minutes.
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 1024, 1024),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            8 << 20,
+        )
+        .expect("1024x1024 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        // Start near the budget ceiling to verify exact abort behavior in milliseconds.
+        device.raster_work = MAX_PAGE_RASTER_WORK - 50_000;
+        let mut aborted = false;
+        for i in 0..200 {
+            let mut path = Path::new();
+            let offset = (i as f32) * 0.5;
+            path.move_to(Point::new(0.0, offset))
+                .line_to(Point::new(1024.0, 1024.0 - offset));
+            match device.event(&Event::StrokePath {
+                path: Arc::new(path),
+                style: style.clone(),
+                transform: Matrix::IDENTITY,
+                paint: paint.clone(),
+            }) {
+                Ok(()) => {}
+                Err(DeviceError::LimitExceeded(_)) => {
+                    aborted = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(aborted, "distinct crossing-line flood must abort cleanly");
+
+        // 3. Single giant path containing many crossing lines aborts mid-path cleanly too.
+        let mut pixmap = Pixmap::new(
+            IntRect::new(0, 0, 1024, 1024),
+            PixelFormat::new(ColorSpace::device_rgb()),
+            8 << 20,
+        )
+        .expect("1024x1024 pixmap");
+        pixmap.clear(Background::Paper);
+        let mut device = RasterDevice::new(pixmap, RenderOptions::default()).expect("same format");
+        device.raster_work = MAX_PAGE_RASTER_WORK - 50_000;
+        let mut giant = Path::new();
+        for i in 0..200 {
+            let offset = (i as f32) * 0.5;
+            giant
+                .move_to(Point::new(0.0, offset))
+                .line_to(Point::new(1024.0, 1024.0 - offset));
+        }
+        let err = device
+            .event(&Event::StrokePath {
+                path: Arc::new(giant),
+                style,
+                transform: Matrix::IDENTITY,
+                paint,
+            })
+            .expect_err("giant crossing-line path must abort cleanly mid-path");
+        assert!(matches!(err, DeviceError::LimitExceeded(_)));
     }
 }

@@ -176,6 +176,8 @@ enum RowStart {
 struct RowDecoder<'a> {
     bits: Bits<'a>,
     columns: u32,
+    /// Cached reference to the run-length lookup tables to avoid per-run `LazyLock` loads.
+    run_codes: &'static [Vec<(u16, u8)>; 2],
     /// Changes of the row above, all below `columns`.
     reference: Vec<u32>,
     /// Changes of the row being read.
@@ -184,11 +186,13 @@ struct RowDecoder<'a> {
 
 impl<'a> RowDecoder<'a> {
     fn new(data: &'a [u8], columns: u32) -> Self {
+        let cap = (columns as usize / 8).clamp(16, 512);
         Self {
             bits: Bits::new(data),
             columns,
-            reference: Vec::new(),
-            current: Vec::new(),
+            run_codes: &RUN_CODES.decode,
+            reference: Vec::with_capacity(cap),
+            current: Vec::with_capacity(cap),
         }
     }
 
@@ -203,8 +207,16 @@ impl<'a> RowDecoder<'a> {
     }
 
     /// Consumes an end-of-line code, with any number of zeros before it, if one comes next.
+    #[inline]
     fn row_start(&mut self) -> RowStart {
         const ZEROS: usize = END_OF_LINE.length as usize - 1;
+        if self.bits.remaining() == 0 {
+            return RowStart::OnlyPadding;
+        }
+        // Any 1-bit in the first 11 bits rules out both EOL (11 zeros + 1) and all-zero padding.
+        if self.bits.peek(END_OF_LINE.length - 1) != 0 {
+            return RowStart::Row;
+        }
         let mut ahead = self.bits.clone();
         let mut zeros = 0;
         while ahead.remaining() > 0 {
@@ -243,6 +255,7 @@ impl<'a> RowDecoder<'a> {
         }
     }
 
+    #[inline(always)]
     fn mode(&mut self) -> Result<Mode, BadCode> {
         let (mode, length) = match self.bits.peek(7) {
             0b100_0000.. => (Mode::Vertical(0), 1),
@@ -264,8 +277,9 @@ impl<'a> RowDecoder<'a> {
     }
 
     /// Reads one run length: any number of make-up codes, then a terminating code.
+    #[inline]
     fn run(&mut self) -> Result<u32, BadCode> {
-        let table = &RUN_CODES.decode[self.current.len() % 2];
+        let table = &self.run_codes[self.current.len() & 1];
         let mut total = 0_u32;
         loop {
             let next = self.bits.peek(LONGEST_CODE) as usize;
@@ -377,6 +391,7 @@ impl<'a> RowDecoder<'a> {
 
 /// The first place at or after `place - 1` in `changes` that lies beyond `position` and starts a
 /// run of the color opposite to `color`: 0 for white, 1 for black.
+#[inline(always)]
 fn next_opposite(changes: &[u32], place: usize, position: Option<u32>, color: usize) -> usize {
     // A vertical mode can move back by up to 3 pixels, but by no more than one change.
     let mut place = place.saturating_sub(1);
@@ -413,7 +428,17 @@ pub(crate) fn decode(data: &[u8], params: &CcittParams, limit: usize) -> Decoded
     }
     let row_bytes = params.columns.div_ceil(8) as usize;
     let mut rows = RowDecoder::new(data, params.columns);
-    let mut out = Vec::new();
+    // Preallocate conservatively from declared rows without letting untrusted headers over-allocate.
+    let cap_budget = data.len().saturating_mul(64).clamp(65_536, 16 << 20);
+    let initial_cap = if params.rows > 0 {
+        (params.rows as usize)
+            .saturating_mul(row_bytes)
+            .min(limit)
+            .min(cap_budget)
+    } else {
+        data.len().saturating_mul(8).min(limit).min(cap_budget)
+    };
+    let mut out = Vec::with_capacity(initial_cap);
     let mut damaged_rows = 0_u64;
     // In mixed Group 3, two-dimensional rows are useless after damage, until a 1-D row.
     let mut lost_reference = false;
@@ -458,7 +483,12 @@ pub(crate) fn decode(data: &[u8], params: &CcittParams, limit: usize) -> Decoded
         error.get_or_insert(CodecError::Corrupt("damaged fax rows"));
     }
     if !params.black_is_1 {
-        for byte in &mut out {
+        let (chunks, rem) = out.as_chunks_mut::<8>();
+        for chunk in chunks {
+            let word = u64::from_ne_bytes(*chunk);
+            *chunk = (!word).to_ne_bytes();
+        }
+        for byte in rem {
             *byte = !*byte;
         }
     }
@@ -518,7 +548,10 @@ pub(crate) fn decode_mmr(
     height: u32,
 ) -> (Vec<u8>, usize, Option<CodecError>) {
     let mut rows = RowDecoder::new(data, width);
-    let mut out = Vec::new();
+    let row_bytes = width.div_ceil(8) as usize;
+    let cap_budget = data.len().saturating_mul(64).clamp(65_536, 16 << 20);
+    let initial_cap = (height as usize).saturating_mul(row_bytes).min(cap_budget);
+    let mut out = Vec::with_capacity(initial_cap);
     let mut error = None;
     for _ in 0..height {
         let result = rows.read_row(Dimensions::Two, &mut out);

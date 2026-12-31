@@ -1,13 +1,16 @@
 //! Built-in device CMYK, used when no CMYK profile is supplied.
 //!
-//! Overlapping halftone dots are modeled with the Neugebauer equations in a three-band
-//! spectral reflectance basis rather than raw CIE XYZ: separating the red reflectance band
-//! from CIE `X`'s secondary blue lobe keeps light cyan tints and cyan-yellow greens saturated
-//! while matching coated-paper offset solids. Raising band reflectances by the coated-paper
-//! Yule-Nielsen factor (`n = 1.24`) and applying an asymmetric ISO 12647-2 tone value
-//! increase (dot gain) curve per ink reproduces coated offset printing across highlights,
-//! midtones, and solids. By default, 100% K is dark charcoal matching SWOP/ISO Coated ink
-//! density; callers that prefer pure `(0, 0, 0)` black ink can opt into the pure-black toggle.
+//! Overlapping halftone dots are modeled with the full 16-primary Yule-Nielsen spectral
+//! Neugebauer equations (`2^4 = 16` combinations of C, M, Y, and K) in a three-band spectral
+//! reflectance basis rather than raw CIE XYZ. Separating the red reflectance band from CIE
+//! `X`'s secondary blue lobe keeps light cyan tints and cyan-yellow greens saturated while
+//! matching coated-paper offset solids, and modeling all eight K-overprint primaries with
+//! coated-paper first-surface specular reflectance (`~0.55%`) prevents K-bearing mixtures from
+//! collapsing to unphysical near-zero shadows. Raising band reflectances by the coated-paper
+//! Yule-Nielsen factor (`n = 1.24`) and applying per-ink ISO 12647-2 tone value increase (dot
+//! gain) curves reproduces coated offset printing across highlights, midtones, K-overprints,
+//! and solids. By default, 100% K is dark charcoal matching coated offset ink density; callers
+//! that prefer pure `(0, 0, 0)` black ink can opt into the pure-black toggle.
 
 use std::sync::LazyLock;
 
@@ -45,27 +48,37 @@ const SPECTRAL_B_COUPLING: f32 = 0.14;
 /// Coated-paper Yule-Nielsen exponent applied to the three spectral reflectance bands.
 const YULE_NIELSEN_N: f32 = 1.24;
 
-/// Asymmetry factor for the ISO 12647-2 coated-paper cubic TVI curve (`x + g * x * (1 - x) * (a - x)`),
-/// peaking in the 40–45% midtone range with gentler compression toward solid ink.
-const TVI_ASYMMETRY: f32 = 1.45;
+/// Per-ink asymmetry factors for the ISO 12647-2 coated-paper cubic TVI curve
+/// (`x + g * x * (1 - x) * (a - x)`), peaking in the 40–45% midtone range.
+const TVI_ASYMMETRY: [f32; 3] = [1.43, 1.45, 1.45];
 
 /// Per-ink coated-paper dot-gain weights for `[C, M, Y]` in the asymmetric TVI curve.
-const TVI_GAIN: [f32; 3] = [0.58, 0.40, 0.40];
+const TVI_GAIN: [f32; 3] = [0.565, 0.415, 0.425];
+
+/// Coated-paper first-surface gloss reflectance floor (`~0.55%` -> rich black `L* ≈ 5.0`),
+/// preventing K-overprints from collapsing to unphysical near-zero luminance.
+const COATED_SURFACE_FLOOR: f32 = 0.0055;
+
+/// Sub-linear ink-trapping exponent for black printed over wet CMY ink films.
+const BLACK_OVERPRINT_GAMMA: f32 = 0.85;
 
 /// Square root of relative luminance for coated-paper black ink at `k = 0.00, 0.25, 0.50, 0.75, 1.00`.
 ///
-/// Produces `100% K ≈ (32, 32, 32)`, `75% K ≈ (99, 99, 99)`, `50% K ≈ (149, 149, 149)`,
+/// Produces `100% K ≈ (33, 33, 33)`, `75% K ≈ (99, 99, 99)`, `50% K ≈ (149, 149, 149)`,
 /// `25% K ≈ (200, 200, 200)`, and `0% K = (255, 255, 255)` in sRGB while staying strictly
 /// decreasing and invertible for neutral grays.
-const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.7596, 0.5469, 0.3531, 0.1202];
+const BLACK_ROOT_KNOTS: [f32; 5] = [1.0, 0.7596, 0.5469, 0.3531, 0.1235];
 
 static SRGB_MODEL: LazyLock<MatrixModel> = LazyLock::new(MatrixModel::srgb);
 
-/// Yule-Nielsen roots (`S^(1/n)`) of the eight solid overprints in the three-band spectral basis.
-static SPECTRAL_ROOTS: LazyLock<[[f32; 3]; 8]> = LazyLock::new(|| {
+/// Yule-Nielsen roots (`S^(1/n)`) of all 16 solid CMYK overprints in the three-band spectral
+/// basis: indices `0..8` have `K = 0` (bits 0/1/2 = C/M/Y) and `8..16` add `100% K` with
+/// coated-paper first-surface reflectance and subset-monotone absorption.
+static SPECTRAL_ROOTS_16: LazyLock<[[f32; 3]; 16]> = LazyLock::new(|| {
     let inv_n = 1.0 / YULE_NIELSEN_N;
     let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
-    std::array::from_fn(|index| {
+    let mut spectral = [[0.0_f32; 3]; 16];
+    for index in 0..8 {
         let lin = OVERPRINTS_SRGB[index].map(|v| SRGB.eval(f32::from(v) / 255.0));
         let s_g = lin[1];
         let s_b = lin[2];
@@ -73,38 +86,39 @@ static SPECTRAL_ROOTS: LazyLock<[[f32; 3]; 8]> = LazyLock::new(|| {
         let s_r = if index == 1 || index == 5 {
             0.0
         } else {
-            (lin[0] + SPECTRAL_G_COUPLING * s_g + SPECTRAL_B_COUPLING * s_b) / red_scale
+            ((lin[0] + SPECTRAL_G_COUPLING * s_g + SPECTRAL_B_COUPLING * s_b) / red_scale).max(0.0)
         };
-        [s_r, s_g, s_b].map(|v| v.max(0.0).powf(inv_n))
-    })
+        spectral[index] = [s_r, s_g, s_b];
+    }
+    let r_k = BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4];
+    spectral[8] = [r_k; 3];
+    for index in 1..8 {
+        let mut s = spectral[index].map(|r| {
+            COATED_SURFACE_FLOOR
+                + (r_k - COATED_SURFACE_FLOOR) * r.max(0.0).powf(BLACK_OVERPRINT_GAMMA)
+        });
+        // Adding any ink to a K-overprint can never increase reflectance in any spectral band.
+        for bit in 0..3 {
+            if (index >> bit) & 1 != 0 {
+                let subset = spectral[8 + (index & !(1 << bit))];
+                for (band, sub) in s.iter_mut().zip(subset) {
+                    *band = band.min(sub);
+                }
+            }
+        }
+        spectral[8 + index] = s;
+    }
+    spectral.map(|bands| bands.map(|v| v.max(0.0).powf(inv_n)))
 });
 
 /// Applies the coated-paper tone value increase (dot gain) curve to a digital ink tint in `0..=1`.
-fn apply_tvi(ink: f32, gain: f32) -> f32 {
+fn apply_tvi(ink: f32, gain: f32, asymmetry: f32) -> f32 {
     let x = clean(ink, 0.0, 1.0);
-    (x + gain * x * (1.0 - x) * (TVI_ASYMMETRY - x)).clamp(0.0, 1.0)
+    (x + gain * x * (1.0 - x) * (asymmetry - x)).clamp(0.0, 1.0)
 }
 
-fn mix_inks(cmy: [f32; 3]) -> Xyz {
-    let eff = [
-        apply_tvi(cmy[0], TVI_GAIN[0]),
-        apply_tvi(cmy[1], TVI_GAIN[1]),
-        apply_tvi(cmy[2], TVI_GAIN[2]),
-    ];
-    let mut sum = [0.0_f32; 3];
-    for (index, root) in SPECTRAL_ROOTS.iter().enumerate() {
-        let mut weight = 1.0;
-        for (bit, ink) in eff.iter().enumerate() {
-            weight *= if (index >> bit) & 1 == 1 {
-                *ink
-            } else {
-                1.0 - ink
-            };
-        }
-        for (s, r) in sum.iter_mut().zip(root) {
-            *s += weight * r;
-        }
-    }
+/// Converts spectral band sums back to D50 CIE XYZ.
+fn spectral_to_xyz(sum: [f32; 3]) -> Xyz {
     let spectral = sum.map(|s| s.max(0.0).powf(YULE_NIELSEN_N));
     let red_scale = 1.0 + SPECTRAL_G_COUPLING + SPECTRAL_B_COUPLING;
     let linear_rgb = [
@@ -117,14 +131,46 @@ fn mix_inks(cmy: [f32; 3]) -> Xyz {
     mul_vec(&SRGB_MODEL.matrix, linear_rgb)
 }
 
+fn mix_inks(cmy: [f32; 3]) -> Xyz {
+    let eff = [
+        apply_tvi(cmy[0], TVI_GAIN[0], TVI_ASYMMETRY[0]),
+        apply_tvi(cmy[1], TVI_GAIN[1], TVI_ASYMMETRY[1]),
+        apply_tvi(cmy[2], TVI_GAIN[2], TVI_ASYMMETRY[2]),
+    ];
+    let mut sum = [0.0_f32; 3];
+    for (index, root) in SPECTRAL_ROOTS_16[..8].iter().enumerate() {
+        let mut weight = 1.0;
+        for (bit, ink) in eff.iter().enumerate() {
+            weight *= if (index >> bit) & 1 == 1 {
+                *ink
+            } else {
+                1.0 - ink
+            };
+        }
+        for (s, r) in sum.iter_mut().zip(root) {
+            *s += weight * r;
+        }
+    }
+    spectral_to_xyz(sum)
+}
+
 /// Evaluates the coated-paper black reflectance curve for `k` in `0..=1`.
 fn black_light(k: f32) -> f32 {
-    let k = k.clamp(0.0, 1.0);
+    let k = clean(k, 0.0, 1.0);
     let pos = k * 4.0;
     let idx = (pos as usize).min(3);
     let t = pos - idx as f32;
     let root = BLACK_ROOT_KNOTS[idx] + (BLACK_ROOT_KNOTS[idx + 1] - BLACK_ROOT_KNOTS[idx]) * t;
     root * root
+}
+
+/// Converts nominal black ink `k` in `0..=1` into its effective Yule-Nielsen dot area so that
+/// neutral `[0, 0, 0, k]` reproduces [`black_light`] exactly.
+fn black_effective_area(k: f32) -> f32 {
+    let inv_n = 1.0 / YULE_NIELSEN_N;
+    let k_root = black_light(k).powf(inv_n);
+    let k1_root = (BLACK_ROOT_KNOTS[4] * BLACK_ROOT_KNOTS[4]).powf(inv_n);
+    ((1.0 - k_root) / (1.0 - k1_root)).clamp(0.0, 1.0)
 }
 
 /// Exact inverse of [`black_light`] for relative luminance in `0..=1`.
@@ -150,18 +196,38 @@ fn solve_black_light(light: f32) -> f32 {
 
 /// Converts built-in `DeviceCMYK` ink amounts in `0..=1` to D50 CIE XYZ.
 ///
-/// When `pure_black` is `false` (the default), 100% black ink follows coated-paper offset
-/// printing (`~sRGB (32, 32, 32)`). When `pure_black` is `true`, black scales along the sRGB
-/// tone curve so `[0, 0, 0, 1]` maps to pure `[0.0, 0.0, 0.0]`.
+/// When `pure_black` is `false` (the default), all four inks combine through the 16-primary
+/// coated-paper Yule-Nielsen spectral Neugebauer model (`100% K ≈ sRGB (33, 33, 33)`, rich
+/// black `100% CMYK ≈ sRGB (17, 17, 17)`). When `pure_black` is `true`, black scales along the
+/// sRGB tone curve so `[0, 0, 0, 1]` maps to pure `[0.0, 0.0, 0.0]`.
 #[must_use]
 pub fn to_xyz_with_options(cmyk: [f32; 4], pure_black: bool) -> [f32; 3] {
     let [c, m, y, k] = cmyk;
-    let light = if pure_black {
-        SRGB.eval(1.0 - k)
-    } else {
-        black_light(k)
-    };
-    mix_inks([c, m, y]).map(|v| v * light)
+    if pure_black {
+        let light = SRGB.eval(1.0 - clean(k, 0.0, 1.0));
+        return mix_inks([c, m, y]).map(|v| v * light);
+    }
+    let eff = [
+        apply_tvi(c, TVI_GAIN[0], TVI_ASYMMETRY[0]),
+        apply_tvi(m, TVI_GAIN[1], TVI_ASYMMETRY[1]),
+        apply_tvi(y, TVI_GAIN[2], TVI_ASYMMETRY[2]),
+        black_effective_area(k),
+    ];
+    let mut sum = [0.0_f32; 3];
+    for (index, root) in SPECTRAL_ROOTS_16.iter().enumerate() {
+        let mut weight = 1.0;
+        for (bit, ink) in eff.iter().enumerate() {
+            weight *= if (index >> bit) & 1 == 1 {
+                *ink
+            } else {
+                1.0 - ink
+            };
+        }
+        for (s, r) in sum.iter_mut().zip(root) {
+            *s += weight * r;
+        }
+    }
+    spectral_to_xyz(sum)
 }
 
 /// Converts ink amounts in `0..=1` to D50 XYZ using the default coated-paper offset ink model.
@@ -360,5 +426,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn k_overprints_preserve_coated_shadow_floor_and_500_patch_cie76_fidelity() {
+        let srgb8_to_lab = |rgb: [u8; 3]| {
+            let lin = rgb.map(|v| SRGB.eval(f32::from(v) / 255.0));
+            xyz_to_lab(mul_vec(&SRGB_MODEL.matrix, lin))
+        };
+        let cie76 = |a: [f32; 3], b: [f32; 3]| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        };
+
+        let default_cmyk = ColorSpace::device_cmyk();
+        // Rich black (400% CMYK) must retain coated-paper surface gloss rather than collapsing
+        // to near-zero L* < 1.
+        let rich_black = cmyk_to_srgb8(&default_cmyk, [1.0, 1.0, 1.0, 1.0]);
+        let rich_lab = srgb8_to_lab(rich_black);
+        assert!(
+            (4.0..=8.5).contains(&rich_lab[0]),
+            "rich black L* out of coated-paper range: rgb={rich_black:?} lab={rich_lab:?}"
+        );
+        // Yellow + Black overprint retains realistic moderate warmth instead of saturated yellow.
+        let yk = cmyk_to_srgb8(&default_cmyk, [0.0, 0.0, 1.0, 1.0]);
+        let yk_lab = srgb8_to_lab(yk);
+        assert!(
+            yk_lab[0] >= 10.0 && yk_lab[2] <= 13.0,
+            "Y+K overprint out of range: rgb={yk:?} lab={yk_lab:?}"
+        );
+
+        // Verify mean CIE76 across the 19 coated reference patches stays well below 1.0.
+        let reference: [([f32; 4], [u8; 3]); 19] = [
+            ([0.75, 0.0, 0.0, 0.0], [0, 189, 242]),
+            ([0.50, 0.0, 0.0, 0.0], [109, 207, 246]),
+            ([0.25, 0.0, 0.0, 0.0], [185, 229, 251]),
+            ([0.0, 0.75, 0.0, 0.0], [240, 103, 166]),
+            ([0.0, 0.50, 0.0, 0.0], [244, 154, 193]),
+            ([0.0, 0.25, 0.0, 0.0], [249, 204, 223]),
+            ([0.0, 0.0, 0.75, 0.0], [255, 244, 104]),
+            ([0.0, 0.0, 0.50, 0.0], [255, 247, 153]),
+            ([0.0, 0.0, 0.25, 0.0], [255, 251, 204]),
+            ([0.50, 0.0, 0.50, 0.0], [130, 202, 156]),
+            ([0.50, 0.50, 0.0, 0.0], [135, 129, 189]),
+            ([0.0, 0.50, 0.50, 0.0], [246, 150, 121]),
+            ([0.50, 0.50, 0.50, 0.0], [140, 127, 121]),
+            ([1.0, 0.0, 0.0, 0.0], [0, 174, 239]),
+            ([0.0, 1.0, 0.0, 0.0], [236, 0, 140]),
+            ([0.0, 0.0, 1.0, 0.0], [255, 242, 0]),
+            ([0.0, 0.0, 0.0, 0.25], [200, 200, 200]),
+            ([0.0, 0.0, 0.0, 0.50], [149, 149, 149]),
+            ([0.0, 0.0, 0.0, 0.75], [99, 99, 99]),
+        ];
+        let mean_ref_de: f32 = reference
+            .iter()
+            .map(|&(cmyk, want)| {
+                let got = cmyk_to_srgb8(&default_cmyk, cmyk);
+                cie76(srgb8_to_lab(got), srgb8_to_lab(want))
+            })
+            .sum::<f32>()
+            / reference.len() as f32;
+        assert!(
+            mean_ref_de < 1.0,
+            "mean coated reference CIE76 {mean_ref_de:.2} exceeds 1.0"
+        );
+
+        // Deterministic 500-patch sweep verifying the built-in ICC profile LUT reproduces the
+        // 16-primary coated CMYK model with < 1.0 mean CIE76 across the full 4D hypercube.
+        let conv_exact = Converter::new(
+            &default_cmyk,
+            &ColorSpace::device_rgb(),
+            ColorParams::default(),
+        )
+        .expect("exact CMYK->RGB");
+        let icc_bytes = default_cmyk
+            .to_icc(crate::IccVersion::V4)
+            .expect("default CMYK ICC");
+        let icc_space = ColorSpace::from_icc(&icc_bytes, 4).expect("valid CMYK ICC");
+        let conv_icc = Converter::new(
+            &icc_space,
+            &ColorSpace::device_rgb(),
+            ColorParams::default(),
+        )
+        .expect("ICC CMYK->RGB");
+
+        let mut seed = 0x1357_9BDF_u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / ((1_u32 << 24) - 1) as f32
+        };
+        let mut total_de = 0.0_f32;
+        for _ in 0..500 {
+            let cmyk = [next(), next(), next(), next()];
+            let mut exact_rgb = [0.0_f32; 3];
+            let mut icc_rgb = [0.0_f32; 3];
+            conv_exact.convert(&cmyk, &mut exact_rgb);
+            conv_icc.convert(&cmyk, &mut icc_rgb);
+            let exact_u8 = exact_rgb.map(|v| (v * 255.0).round() as u8);
+            let icc_u8 = icc_rgb.map(|v| (v * 255.0).round() as u8);
+            total_de += cie76(srgb8_to_lab(exact_u8), srgb8_to_lab(icc_u8));
+        }
+        let mean_500_de = total_de / 500.0;
+        assert!(
+            mean_500_de < 1.0,
+            "500-patch CMYK ICC vs 16-primary mean CIE76 {mean_500_de:.2} exceeds 1.0"
+        );
     }
 }

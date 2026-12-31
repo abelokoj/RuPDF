@@ -35,10 +35,11 @@ pub struct PdfFont {
 
 #[derive(Debug)]
 enum FontKind {
-    /// A font with one-byte codes, listed in order.
+    /// A font with one-byte codes, stored in fixed 256-entry tables for O(1) lookup.
     Simple {
         font: Option<Font>,
-        codes: Vec<CharCode>,
+        codes: Box<[CharCode; 256]>,
+        widths: Box<[f32; 256]>,
     },
     /// A non-embedded legacy CJK simple font (`/TrueType` or `/Type1`) whose strings carry
     /// 1-byte ASCII (`< 0x80`) and multi-byte legacy CJK codes (`GB18030`/`GBK`, `Big5`,
@@ -52,7 +53,8 @@ enum FontKind {
     Composite(CompositeFont),
     Type3 {
         font: Type3Font,
-        codes: Vec<CharCode>,
+        codes: Box<[CharCode; 256]>,
+        widths: Box<[f32; 256]>,
     },
 }
 
@@ -96,6 +98,21 @@ impl PdfFont {
         }
     }
 
+    /// Returns the horizontal advance width (in em) for a single-byte code from the 256-entry
+    /// direct array cache, or `None` for composite fonts.
+    #[must_use]
+    pub fn single_byte_width(&self, code: u8) -> Option<f32> {
+        match &self.kind {
+            FontKind::Simple { widths, .. } | FontKind::Type3 { widths, .. } => {
+                Some(widths[usize::from(code)])
+            }
+            FontKind::LegacyCjkSimple { ascii, .. } => {
+                ascii.get(usize::from(code)).map(|c| c.width)
+            }
+            FontKind::Composite(_) => None,
+        }
+    }
+
     /// Splits a string shown with this font into its characters.
     pub fn decode<'a>(&'a self, text: &'a [u8]) -> impl Iterator<Item = CharCode> + 'a {
         let mut rest = text;
@@ -103,7 +120,7 @@ impl PdfFont {
             let first = *rest.first()?;
             let character = match &self.kind {
                 FontKind::Simple { codes, .. } | FontKind::Type3 { codes, .. } => {
-                    codes.get(usize::from(first))?.clone()
+                    codes[usize::from(first)].clone()
                 }
                 FontKind::LegacyCjkSimple {
                     font,
@@ -119,17 +136,14 @@ impl PdfFont {
     }
 
     /// Calls `visit` with each decoded character of `text`, borrowing cached [`CharCode`] entries
-    /// directly and holding at most one read lock per string for composite fonts.
+    /// directly and using lock-free 256-entry tables for single-byte and low-CID codes.
     ///
     /// `visit` must not call back into methods on the same [`PdfFont`] that acquire a write lock.
     pub fn for_each_code(&self, text: &[u8], mut visit: impl FnMut(&CharCode)) {
         match &self.kind {
             FontKind::Simple { codes, .. } | FontKind::Type3 { codes, .. } => {
                 for &byte in text {
-                    let Some(character) = codes.get(usize::from(byte)) else {
-                        break;
-                    };
-                    visit(character);
+                    visit(&codes[usize::from(byte)]);
                 }
             }
             FontKind::LegacyCjkSimple {
@@ -999,5 +1013,80 @@ mod tests {
         let font = loader.font(&object("<< >>")).expect("a font");
         assert!(font.font().is_none());
         assert_eq!(font.decode(b"A").count(), 1);
+    }
+
+    #[test]
+    fn windows_office_and_linux_aliases_resolve_from_bundled_without_system_fonts() {
+        use crate::resource::{Loader, LoaderOptions};
+        use crate::syntax::File;
+
+        // Bundled-only FontLibrary (no `.with_system_fonts()`): EVERY standard/Office/Linux alias
+        // must still resolve to a bundled Base35 font with zero OS font discovery.
+        let bundled_loader = Loader::new(File::empty(), LoaderOptions::default());
+        let aliases = [
+            "Arial",
+            "ArialMT",
+            "Arial-BoldMT",
+            "Arial-ItalicMT",
+            "Arial-BoldItalicMT",
+            "ABCDEF+Arial,Bold",
+            "TimesNewRoman",
+            "TimesNewRomanPSMT",
+            "TimesNewRomanPS-BoldMT",
+            "CourierNew",
+            "CourierNewPSMT",
+            "Calibri",
+            "Calibri-Bold",
+            "Cambria",
+            "Cambria-Italic",
+            "Verdana",
+            "Georgia",
+            "Tahoma",
+            "TrebuchetMS",
+            "Helvetica",
+            "Symbol",
+            "ZapfDingbats",
+            "LiberationSans",
+            "LiberationSerif-Bold",
+            "LiberationMono",
+            "DejaVuSans",
+            "DejaVuSerif",
+            "DejaVuSansMono",
+            "NimbusSans-Regular",
+            "NimbusRoman-Bold",
+            "NimbusMonoPS-Regular",
+        ];
+        for name in aliases {
+            let dict = object(&format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding >>"
+            ));
+            let font = bundled_loader
+                .font(&dict)
+                .unwrap_or_else(|err| panic!("failed to load alias {name}: {err}"));
+            assert!(
+                font.font().is_some(),
+                "alias {name} must resolve to a bundled Base35 font without OS font lookup"
+            );
+            let ch = font.decode(b"A").next().expect("decoded A");
+            assert_eq!(
+                font.single_byte_width(b'A'),
+                Some(ch.width),
+                "256-entry width cache must match decoded width for {name}"
+            );
+        }
+
+        // `skip_system_fonts(true)` decodes text and widths without requiring any font program
+        // when `/Widths` and `/Encoding` are stated.
+        let skip_loader = bundled_loader.with_skip_system_fonts(true);
+        let custom_dict = object(
+            "<< /Type /Font /Subtype /TrueType /BaseFont /ExoticUninstalledCorpFont \
+                /Encoding /WinAnsiEncoding /FirstChar 65 /LastChar 66 /Widths [720 680] >>",
+        );
+        let custom = skip_loader
+            .font(&custom_dict)
+            .expect("loads without system fonts");
+        assert!(custom.font().is_none());
+        assert_eq!(custom.single_byte_width(b'A'), Some(0.72));
+        assert_eq!(custom.single_byte_width(b'B'), Some(0.68));
     }
 }

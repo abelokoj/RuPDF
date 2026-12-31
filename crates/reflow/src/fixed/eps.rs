@@ -49,6 +49,12 @@ const MAX_STRINGS: usize = 16_384;
 /// Maximum total string bytes allocated in one `EPS` execution (further capped by `Limits`).
 const MAX_STRING_BYTES_CAP: usize = 4 * 1024 * 1024;
 
+/// Maximum filtered stream objects allocated in one `EPS` execution.
+const MAX_STREAMS: usize = 65_536;
+
+/// Maximum total path segments retained across saved graphics states.
+const MAX_GSTACK_SEGMENTS: usize = 1_000_000;
+
 /// Maximum tokens stored in one inline procedure literal `{ ... }`.
 const MAX_PROC_TOKENS: usize = 4_096;
 
@@ -333,6 +339,9 @@ struct Lexer<'a> {
     data: &'a [u8],
     pos: usize,
     max_depth: usize,
+    /// `true` when `pos` sits immediately after a word token whose terminating delimiter has not
+    /// yet been consumed (used for PostScript `currentfile` positioning).
+    at_token_delim: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -341,10 +350,12 @@ impl<'a> Lexer<'a> {
             data,
             pos: 0,
             max_depth,
+            at_token_delim: false,
         }
     }
 
     fn skip_ws_and_comments(&mut self) {
+        self.at_token_delim = false;
         while let Some(&b) = self.data.get(self.pos) {
             if b.is_ascii_whitespace() || b == 0 {
                 self.pos += 1;
@@ -445,6 +456,7 @@ impl<'a> Lexer<'a> {
             }
             self.pos += 1;
         }
+        self.at_token_delim = true;
         String::from_utf8_lossy(&self.data[start..self.pos]).into_owned()
     }
 
@@ -556,89 +568,93 @@ impl<'a> Lexer<'a> {
         Err(ReflowError::Corrupt("unterminated EPS ASCII85 string"))
     }
 
-    /// Reads inline filtered image data up to the filter's EOD marker (`~>` for `ASCII85`, `>` for
-    /// `ASCIIHex`) and runs the filter chain in order.
-    fn read_filtered_stream(
+    /// Reads one inline filtered stream directly from `currentfile` up to the filter's EOD marker
+    /// (`~>` for `ASCII85Decode`, `>` for `ASCIIHexDecode`, `0x80` for `RunLengthDecode`, or
+    /// `EODCount`/`EODString` for `SubFileDecode`) and decodes it.
+    fn read_single_filtered_stream(
         &mut self,
-        filters: &[ImageFilterKind],
-        expected_len: usize,
+        filter: &ImageFilterKind,
         limit: usize,
     ) -> Result<Vec<u8>, ReflowError> {
-        // Consume optional spaces and one newline separator immediately after `image`.
-        while matches!(self.data.get(self.pos), Some(b' ' | b'\t')) {
-            self.pos += 1;
-        }
-        if self.data.get(self.pos) == Some(&b'\r') {
-            self.pos += 1;
-        }
-        if self.data.get(self.pos) == Some(&b'\n') {
-            self.pos += 1;
-        }
-
-        let Some(first) = filters.first() else {
-            return self.read_raw_bytes(expected_len, limit);
-        };
-        let raw_slice = match first {
+        self.consume_single_token_delimiter();
+        match filter {
             ImageFilterKind::Ascii85 => {
+                while matches!(self.data.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    self.pos += 1;
+                }
                 let start = self.pos;
                 let mut found = None;
                 while self.pos + 1 < self.data.len() {
                     if self.data[self.pos] == b'~' && self.data[self.pos + 1] == b'>' {
                         let end = self.pos + 2;
                         self.pos = end;
+                        self.at_token_delim = false;
                         found = Some(&self.data[start..end]);
                         break;
                     }
                     self.pos += 1;
                 }
-                found.ok_or(ReflowError::Corrupt(
+                let raw = found.ok_or(ReflowError::Corrupt(
                     "unterminated EPS ASCII85 image stream",
-                ))?
+                ))?;
+                decode_codec_filter(raw, &Filter::Ascii85, limit)
             }
             ImageFilterKind::AsciiHex => {
+                while matches!(self.data.get(self.pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    self.pos += 1;
+                }
                 let start = self.pos;
                 let mut found = None;
                 while self.pos < self.data.len() {
                     if self.data[self.pos] == b'>' {
                         let end = self.pos + 1;
                         self.pos = end;
+                        self.at_token_delim = false;
                         found = Some(&self.data[start..end]);
                         break;
                     }
                     self.pos += 1;
                 }
-                found.ok_or(ReflowError::Corrupt(
+                let raw = found.ok_or(ReflowError::Corrupt(
                     "unterminated EPS ASCIIHex image stream",
-                ))?
+                ))?;
+                decode_codec_filter(raw, &Filter::AsciiHex, limit)
             }
-            ImageFilterKind::Flate | ImageFilterKind::RunLength => {
-                return Err(ReflowError::unsupported(
-                    "binary-only inline image stream without ASCII filter",
-                ));
+            ImageFilterKind::RunLength => {
+                let consumed = scan_rle_stream_len(&self.data[self.pos..]);
+                let raw = &self.data[self.pos..self.pos + consumed];
+                self.pos += consumed;
+                self.at_token_delim = false;
+                decode_codec_filter(raw, &Filter::RunLength, limit)
             }
-        };
-
-        let mut buf = raw_slice.to_vec();
-        for kind in filters {
-            let filter = match kind {
-                ImageFilterKind::Ascii85 => Filter::Ascii85,
-                ImageFilterKind::AsciiHex => Filter::AsciiHex,
-                ImageFilterKind::Flate => Filter::Flate(Predictor::default()),
-                ImageFilterKind::RunLength => Filter::RunLength,
-            };
-            let decoded = decode_filter(&buf, &filter, limit);
-            if matches!(decoded.error, Some(CodecError::LimitExceeded)) {
-                return Err(ReflowError::LimitExceeded("EPS image stream"));
+            ImageFilterKind::SubFile {
+                eod_count,
+                eod_string,
+            } => {
+                let (payload_end, consumed) =
+                    scan_subfile_slice(&self.data[self.pos..], *eod_count, eod_string, limit)?;
+                let out = self.data[self.pos..self.pos + payload_end].to_vec();
+                self.pos += consumed;
+                self.at_token_delim = false;
+                Ok(out)
             }
-            buf = decoded.data;
+            ImageFilterKind::Flate(_) | ImageFilterKind::Lzw { .. } => {
+                Err(ReflowError::unsupported(
+                    "binary-only inline FlateDecode/LZWDecode stream without ASCII or SubFile filter",
+                ))
+            }
         }
-        Ok(buf)
     }
 
-    fn read_inline_hex(&mut self, byte_count: usize, limit: usize) -> Result<Vec<u8>, ReflowError> {
+    fn read_inline_hex_available(
+        &mut self,
+        byte_count: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, ReflowError> {
         if byte_count > limit {
             return Err(ReflowError::LimitExceeded("EPS image data"));
         }
+        self.at_token_delim = false;
         let mut out = Vec::with_capacity(byte_count);
         let mut hi: Option<u8> = None;
         while out.len() < byte_count {
@@ -655,11 +671,9 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             self.pos += 1;
-            if b.is_ascii_whitespace() {
-                continue;
-            }
+            // Per PostScript PLRM §8.2 (`readhexstring`), non-hex characters are ignored.
             let Some(val) = hex_nibble(b) else {
-                return Err(ReflowError::Corrupt("invalid hex digit in EPS image data"));
+                continue;
             };
             if let Some(first) = hi.take() {
                 out.push((first << 4) | val);
@@ -667,24 +681,49 @@ impl<'a> Lexer<'a> {
                 hi = Some(val);
             }
         }
+        if out.len() < byte_count
+            && let Some(first) = hi.take()
+        {
+            out.push(first << 4);
+        }
+        Ok(out)
+    }
+
+    fn read_inline_hex(&mut self, byte_count: usize, limit: usize) -> Result<Vec<u8>, ReflowError> {
+        let mut out = self.read_inline_hex_available(byte_count, limit)?;
         out.resize(byte_count, 0);
+        Ok(out)
+    }
+
+    fn read_raw_bytes_available(
+        &mut self,
+        byte_count: usize,
+        limit: usize,
+    ) -> Result<Vec<u8>, ReflowError> {
+        if byte_count > limit {
+            return Err(ReflowError::LimitExceeded("EPS image data"));
+        }
+        self.at_token_delim = false;
+        let end = self.pos.saturating_add(byte_count).min(self.data.len());
+        let out = self.data[self.pos..end].to_vec();
+        self.pos = end;
         Ok(out)
     }
 
     fn read_raw_bytes(&mut self, byte_count: usize, limit: usize) -> Result<Vec<u8>, ReflowError> {
-        if byte_count > limit {
-            return Err(ReflowError::LimitExceeded("EPS image data"));
-        }
-        let end = self.pos.saturating_add(byte_count).min(self.data.len());
-        let mut out = self.data[self.pos..end].to_vec();
-        self.pos = end;
+        let mut out = self.read_raw_bytes_available(byte_count, limit)?;
         out.resize(byte_count, 0);
         Ok(out)
     }
 
-    /// Consumes the single whitespace delimiter that terminated the preceding token
+    /// Consumes the single whitespace delimiter that terminated the preceding word token
     /// (`\r\n`, `\n`, `\r`, ` `, or `\t`), matching PostScript `currentfile` stream positioning.
+    /// Idempotent until the next word token is read.
     fn consume_single_token_delimiter(&mut self) {
+        if !self.at_token_delim {
+            return;
+        }
+        self.at_token_delim = false;
         match self.data.get(self.pos) {
             Some(b'\r') => {
                 self.pos += 1;
@@ -700,6 +739,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn read_line_into(&mut self, max_len: usize) -> (Vec<u8>, bool) {
+        self.at_token_delim = false;
         let mut out = Vec::new();
         while let Some(&b) = self.data.get(self.pos) {
             self.pos += 1;
@@ -755,12 +795,39 @@ fn parse_ps_number(word: &str) -> Option<f64> {
 // Interpreter State & Bounded Arenas
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ImageFilterKind {
     Ascii85,
     AsciiHex,
-    Flate,
+    Flate(Predictor),
+    Lzw {
+        early_change: bool,
+        predictor: Predictor,
+    },
     RunLength,
+    SubFile {
+        eod_count: usize,
+        eod_string: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StreamId(usize);
+
+#[derive(Debug, Clone)]
+enum StreamSource {
+    CurrentFile,
+    Bytes(Vec<u8>),
+    Parent(StreamId),
+}
+
+#[derive(Debug, Clone)]
+struct FilteredStream {
+    source: StreamSource,
+    filter: ImageFilterKind,
+    decoded: Option<Vec<u8>>,
+    cursor: usize,
+    closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -872,7 +939,8 @@ enum PsValue {
     Dict(DictId),
     Proc(Vec<Token>),
     Font(FontSpec),
-    CurrentFile(Vec<ImageFilterKind>),
+    CurrentFile,
+    FilterStream(StreamId),
 }
 
 impl PsValue {
@@ -925,7 +993,7 @@ impl PsValue {
             Self::Array(_) | Self::Proc(_) => "arraytype",
             Self::Dict(_) => "dicttype",
             Self::Font(_) => "fonttype",
-            Self::CurrentFile(_) => "filetype",
+            Self::CurrentFile | Self::FilterStream(_) => "filetype",
         }
     }
 
@@ -950,6 +1018,11 @@ struct GState {
     resolved_alt: (DeviceColorMode, [f32; 4]),
     stroke: StrokeStyle,
     font: Option<FontSpec>,
+    /// Current path in device/page space (coordinates transformed at construction time per
+    /// PostScript PLRM §4.4).
+    path: Path,
+    /// Current point in device/page space.
+    current_point: Option<Point>,
     clip_depth: usize,
     flatness: f32,
     overprint: bool,
@@ -967,6 +1040,8 @@ impl GState {
             resolved_alt: (DeviceColorMode::Gray, [0.0, 0.0, 0.0, 0.0]),
             stroke: StrokeStyle::default(),
             font: None,
+            path: Path::new(),
+            current_point: None,
             clip_depth: 0,
             flatness: 1.0,
             overprint: false,
@@ -997,6 +1072,7 @@ struct Interpreter<'a> {
     base_ctm: Matrix,
     state: GState,
     gstack: Vec<GState>,
+    gstack_segments: usize,
     ostack: Vec<PsValue>,
     dstack: Vec<DictId>,
     dicts: Vec<BTreeMap<String, PsValue>>,
@@ -1005,11 +1081,10 @@ struct Interpreter<'a> {
     total_array_elems: usize,
     strings: Vec<Vec<u8>>,
     total_string_bytes: usize,
+    streams: Vec<FilteredStream>,
     defined_fonts: BTreeMap<String, FontSpec>,
     global_alloc: bool,
     packing: bool,
-    path: Path,
-    current_point: Option<Point>,
     total_clips: usize,
     builder: DisplayListBuilder,
     finished: bool,
@@ -1053,6 +1128,7 @@ fn interpret_eps(
         base_ctm,
         state: GState::new(base_ctm),
         gstack: Vec::new(),
+        gstack_segments: 0,
         ostack: Vec::new(),
         dstack: vec![SYSTEM_DICT_ID, USER_DICT_ID],
         dicts,
@@ -1061,15 +1137,15 @@ fn interpret_eps(
         total_array_elems: 0,
         strings: Vec::new(),
         total_string_bytes: 0,
+        streams: Vec::new(),
         defined_fonts: BTreeMap::new(),
         global_alloc: false,
         packing: false,
-        path: Path::new(),
-        current_point: None,
         total_clips: 0,
         builder: DisplayList::builder(page_bounds),
         finished: false,
     };
+    interp.init_system_dict()?;
 
     let mut lexer = Lexer::new(ps, max_gstack.min(32));
     while !interp.finished {
@@ -1289,6 +1365,7 @@ fn is_builtin_operator(op: &str) -> bool {
             | "cvr"
             | "cvn"
             | "cvs"
+            | "cvrs"
             | "search"
             | "anchorsearch"
             | "token"
@@ -1340,6 +1417,7 @@ fn is_builtin_operator(op: &str) -> bool {
             | "filter"
             | "closefile"
             | "flushfile"
+            | "read"
             | "readstring"
             | "readhexstring"
             | "readline"
@@ -1347,6 +1425,40 @@ fn is_builtin_operator(op: &str) -> bool {
 }
 
 impl Interpreter<'_> {
+    fn init_system_dict(&mut self) -> Result<(), ReflowError> {
+        let version_str = self.alloc_string(b"3010".to_vec())?;
+        let product_str = self.alloc_string(b"RuPDF".to_vec())?;
+        let entries: [(&str, PsValue); 14] = [
+            ("languagelevel", PsValue::Number(3.0)),
+            ("revision", PsValue::Number(1.0)),
+            ("serialnumber", PsValue::Number(0.0)),
+            ("true", PsValue::Bool(true)),
+            ("false", PsValue::Bool(false)),
+            ("null", PsValue::Null),
+            ("systemdict", PsValue::Dict(SYSTEM_DICT_ID)),
+            ("userdict", PsValue::Dict(USER_DICT_ID)),
+            ("globaldict", PsValue::Dict(GLOBAL_DICT_ID)),
+            ("statusdict", PsValue::Dict(STATUS_DICT_ID)),
+            ("errordict", PsValue::Dict(ERROR_DICT_ID)),
+            ("FontDirectory", PsValue::Dict(FONT_DICT_ID)),
+            ("version", PsValue::String(version_str)),
+            ("product", PsValue::String(product_str)),
+        ];
+        for (key, value) in entries {
+            self.dict_insert(SYSTEM_DICT_ID, key.to_owned(), value)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_stream(&mut self, stream: FilteredStream) -> Result<StreamId, ReflowError> {
+        if self.streams.len() >= MAX_STREAMS {
+            return Err(ReflowError::LimitExceeded("EPS stream count"));
+        }
+        let id = StreamId(self.streams.len());
+        self.streams.push(stream);
+        Ok(id)
+    }
+
     fn tick(&mut self) -> Result<(), ReflowError> {
         self.steps += 1;
         if self.steps > self.max_steps {
@@ -1720,62 +1832,65 @@ impl Interpreter<'_> {
         proc_depth: usize,
     ) -> Result<Flow, ReflowError> {
         match op {
-            // --- Path construction ---
+            // --- Path construction (stored in device/page space per PLRM §4.4) ---
             "newpath" => {
-                self.path = Path::new();
-                self.current_point = None;
+                self.state.path = Path::new();
+                self.state.current_point = None;
             }
             "moveto" => {
-                let p = self.pop_point()?;
-                self.path.move_to(p);
-                self.current_point = Some(p);
+                let p = self.state.ctm.transform_point(self.pop_point()?);
+                self.state.path.move_to(p);
+                self.state.current_point = Some(p);
             }
             "rmoveto" => {
-                let d = self.pop_point()?;
+                let d = self.state.ctm.transform_vector(self.pop_point()?);
                 let cur = self
+                    .state
                     .current_point
                     .ok_or(ReflowError::Corrupt("rmoveto without current point"))?;
                 let next = Point::new(cur.x + d.x, cur.y + d.y);
-                self.path.move_to(next);
-                self.current_point = Some(next);
+                self.state.path.move_to(next);
+                self.state.current_point = Some(next);
             }
             "lineto" => {
-                let p = self.pop_point()?;
-                self.path.line_to(p);
-                self.current_point = Some(p);
+                let p = self.state.ctm.transform_point(self.pop_point()?);
+                self.state.path.line_to(p);
+                self.state.current_point = Some(p);
             }
             "rlineto" => {
-                let d = self.pop_point()?;
+                let d = self.state.ctm.transform_vector(self.pop_point()?);
                 let cur = self
+                    .state
                     .current_point
                     .ok_or(ReflowError::Corrupt("rlineto without current point"))?;
                 let next = Point::new(cur.x + d.x, cur.y + d.y);
-                self.path.line_to(next);
-                self.current_point = Some(next);
+                self.state.path.line_to(next);
+                self.state.current_point = Some(next);
             }
             "curveto" => {
-                let end = self.pop_point()?;
-                let c2 = self.pop_point()?;
-                let c1 = self.pop_point()?;
-                self.path.curve_to(c1, c2, end);
-                self.current_point = Some(end);
+                let end = self.state.ctm.transform_point(self.pop_point()?);
+                let c2 = self.state.ctm.transform_point(self.pop_point()?);
+                let c1 = self.state.ctm.transform_point(self.pop_point()?);
+                self.state.path.curve_to(c1, c2, end);
+                self.state.current_point = Some(end);
             }
             "rcurveto" => {
-                let de = self.pop_point()?;
-                let d2 = self.pop_point()?;
-                let d1 = self.pop_point()?;
+                let de = self.state.ctm.transform_vector(self.pop_point()?);
+                let d2 = self.state.ctm.transform_vector(self.pop_point()?);
+                let d1 = self.state.ctm.transform_vector(self.pop_point()?);
                 let cur = self
+                    .state
                     .current_point
                     .ok_or(ReflowError::Corrupt("rcurveto without current point"))?;
                 let c1 = Point::new(cur.x + d1.x, cur.y + d1.y);
                 let c2 = Point::new(cur.x + d2.x, cur.y + d2.y);
                 let end = Point::new(cur.x + de.x, cur.y + de.y);
-                self.path.curve_to(c1, c2, end);
-                self.current_point = Some(end);
+                self.state.path.curve_to(c1, c2, end);
+                self.state.current_point = Some(end);
             }
             "closepath" => {
-                self.path.close();
-                self.current_point = self.path.current_point();
+                self.state.path.close();
+                self.state.current_point = self.state.path.current_point();
             }
             "arc" => self.op_arc(ArcDirection::CounterClockwise)?,
             "arcn" => self.op_arc(ArcDirection::Clockwise)?,
@@ -1819,17 +1934,31 @@ impl Interpreter<'_> {
                 self.total_clips += 1;
             }
             "currentpoint" => {
-                let cur = self
+                let cur_dev = self
+                    .state
                     .current_point
                     .ok_or(ReflowError::Corrupt("currentpoint without current point"))?;
+                let inv = self
+                    .state
+                    .ctm
+                    .invert()
+                    .ok_or(ReflowError::Corrupt("non-invertible CTM in currentpoint"))?;
+                let cur = inv.transform_point(cur_dev);
                 self.push(PsValue::Number(f64::from(cur.x)))?;
                 self.push(PsValue::Number(f64::from(cur.y)))?;
             }
             "pathbbox" => {
-                let b = self.path.bounds();
+                let inv = self
+                    .state
+                    .ctm
+                    .invert()
+                    .ok_or(ReflowError::Corrupt("non-invertible CTM in pathbbox"))?;
+                let user_path = self.state.path.transformed(inv);
+                let b = user_path.bounds();
                 let rect = if b.is_valid() {
                     b
-                } else if let Some(cur) = self.current_point {
+                } else if let Some(cur_dev) = self.state.current_point {
+                    let cur = inv.transform_point(cur_dev);
                     Rect::new(cur.x, cur.y, cur.x, cur.y)
                 } else {
                     return Err(ReflowError::Corrupt("pathbbox on empty path"));
@@ -1841,79 +1970,82 @@ impl Interpreter<'_> {
             }
             "flattenpath" | "strokepath" | "reversepath" => {}
             "clippath" => {
-                let rect = self
-                    .state
-                    .ctm
-                    .invert()
-                    .map_or(self.page_bounds, |inv| inv.transform_rect(self.page_bounds));
-                self.path = Path::new();
-                self.path.rect(rect);
-                self.current_point = self.path.current_point();
+                self.state.path = Path::new();
+                self.state.path.rect(self.page_bounds);
+                self.state.current_point = self.state.path.current_point();
             }
 
             // --- Painting ---
             "fill" => {
-                if !self.path.is_empty() {
-                    let path = std::mem::take(&mut self.path);
+                if !self.state.path.is_empty() {
+                    let path = std::mem::take(&mut self.state.path);
                     if !self.state.is_none_colorant() {
                         self.emit_event(Event::FillPath {
                             path: Arc::new(path),
                             rule: FillRule::NonZero,
-                            transform: self.state.ctm,
+                            transform: Matrix::IDENTITY,
                             paint: self.state.paint.clone(),
                         })?;
                     }
                 }
-                self.current_point = None;
+                self.state.current_point = None;
             }
             "eofill" => {
-                if !self.path.is_empty() {
-                    let path = std::mem::take(&mut self.path);
+                if !self.state.path.is_empty() {
+                    let path = std::mem::take(&mut self.state.path);
                     if !self.state.is_none_colorant() {
                         self.emit_event(Event::FillPath {
                             path: Arc::new(path),
                             rule: FillRule::EvenOdd,
-                            transform: self.state.ctm,
+                            transform: Matrix::IDENTITY,
                             paint: self.state.paint.clone(),
                         })?;
                     }
                 }
-                self.current_point = None;
+                self.state.current_point = None;
             }
             "stroke" => {
-                if !self.path.is_empty() {
-                    let path = std::mem::take(&mut self.path);
+                if !self.state.path.is_empty() {
+                    let path_dev = std::mem::take(&mut self.state.path);
                     if !self.state.is_none_colorant() {
+                        // Map vertices through `ctm^-1` and paint with `transform = ctm` so
+                        // vertices remain fixed in device space while stroke width, pen
+                        // anisotropy, and dashes reflect the paint-time CTM per PLRM §4.5.2.
+                        let (path, transform) = if let Some(inv) = self.state.ctm.invert() {
+                            (path_dev.transformed(inv), self.state.ctm)
+                        } else {
+                            (path_dev, Matrix::IDENTITY)
+                        };
                         self.emit_event(Event::StrokePath {
                             path: Arc::new(path),
                             style: Arc::new(self.state.stroke.clone()),
-                            transform: self.state.ctm,
+                            transform,
                             paint: self.state.paint.clone(),
                         })?;
                     }
                 }
-                self.current_point = None;
+                self.state.current_point = None;
             }
 
             // --- Clipping (preserves current path per PostScript PLRM) ---
             "clip" => {
-                if !self.path.is_empty() {
-                    let path = Arc::new(self.path.clone());
+                if !self.state.path.is_empty() {
+                    let path = Arc::new(self.state.path.clone());
                     self.emit_event(Event::ClipPath {
                         path,
                         rule: FillRule::NonZero,
-                        transform: self.state.ctm,
+                        transform: Matrix::IDENTITY,
                     })?;
                     self.total_clips += 1;
                 }
             }
             "eoclip" => {
-                if !self.path.is_empty() {
-                    let path = Arc::new(self.path.clone());
+                if !self.state.path.is_empty() {
+                    let path = Arc::new(self.state.path.clone());
                     self.emit_event(Event::ClipPath {
                         path,
                         rule: FillRule::EvenOdd,
-                        transform: self.state.ctm,
+                        transform: Matrix::IDENTITY,
                     })?;
                     self.total_clips += 1;
                 }
@@ -2127,8 +2259,6 @@ impl Interpreter<'_> {
             "initgraphics" => {
                 self.pop_clips_to(0);
                 self.state = GState::new(self.base_ctm);
-                self.path = Path::new();
-                self.current_point = None;
             }
             "initclip" => self.pop_clips_to(0),
             "matrix" => {
@@ -2384,11 +2514,12 @@ impl Interpreter<'_> {
                 };
                 let bytes = self.string_bytes(slice)?.to_vec();
                 let (wx, wy) = self.measure_string(&bytes);
-                if let Some(cur) = self.current_point {
-                    let end = Point::new(cur.x + wx, cur.y + wy);
-                    self.path.move_to(cur);
-                    self.path.line_to(end);
-                    self.current_point = Some(end);
+                if let Some(cur) = self.state.current_point {
+                    let d_dev = self.state.ctm.transform_vector(Point::new(wx, wy));
+                    let end = Point::new(cur.x + d_dev.x, cur.y + d_dev.y);
+                    self.state.path.move_to(cur);
+                    self.state.path.line_to(end);
+                    self.state.current_point = Some(end);
                 }
             }
             "stringwidth" => {
@@ -2758,6 +2889,36 @@ impl Interpreter<'_> {
                     len: raw.len(),
                 }))?;
             }
+            "cvrs" => {
+                let PsValue::String(dst) = self.pop()? else {
+                    return Err(ReflowError::Corrupt("expected destination string for cvrs"));
+                };
+                let radix = self
+                    .pop()?
+                    .as_i64()
+                    .ok_or(ReflowError::Corrupt("expected integer radix for cvrs"))?;
+                if !(2..=36).contains(&radix) {
+                    return Err(ReflowError::Corrupt("invalid radix for cvrs"));
+                }
+                let num = self.pop_f64()?;
+                let rendered = if radix == 10 {
+                    self.format_ps_value(&PsValue::Number(num))?
+                } else {
+                    let bits = (num.trunc() as i64 as i32) as u32;
+                    format_radix_u32(bits, radix as u32)
+                };
+                let raw = rendered.as_bytes();
+                if raw.len() > dst.len {
+                    return Err(ReflowError::Corrupt("cvrs destination string too small"));
+                }
+                let buf = self.string_bytes_mut(dst)?;
+                buf[..raw.len()].copy_from_slice(raw);
+                self.push(PsValue::String(StringSlice {
+                    id: dst.id,
+                    start: dst.start,
+                    len: raw.len(),
+                }))?;
+            }
             "search" => self.op_search(false)?,
             "anchorsearch" => self.op_search(true)?,
             "token" => self.op_token(lexer)?,
@@ -2987,52 +3148,49 @@ impl Interpreter<'_> {
             "setpacking" => {
                 self.packing = self.pop_bool()?;
             }
-            "currentfile" => self.push(PsValue::CurrentFile(Vec::new()))?,
-            "closefile" | "flushfile" => {
-                let _ = self.pop()?;
+            "currentfile" => self.push(PsValue::CurrentFile)?,
+            "closefile" => {
+                if let PsValue::FilterStream(id) = self.pop()?
+                    && let Some(stream) = self.streams.get_mut(id.0)
+                {
+                    stream.closed = true;
+                    stream.decoded = Some(Vec::new());
+                    stream.cursor = 0;
+                }
+            }
+            "flushfile" => {
+                if let PsValue::FilterStream(id) = self.pop()? {
+                    let needs_decode = self
+                        .streams
+                        .get(id.0)
+                        .is_some_and(|s| !s.closed && s.decoded.is_none());
+                    if needs_decode && lexer.is_some() {
+                        let _ = self.ensure_stream_decoded(id, lexer, 0);
+                    }
+                    if let Some(stream) = self.streams.get_mut(id.0) {
+                        if let Some(buf) = stream.decoded.as_mut() {
+                            buf.clear();
+                            buf.shrink_to_fit();
+                        }
+                        stream.cursor = 0;
+                    }
+                }
             }
             "status" => match self.pop()? {
-                PsValue::CurrentFile(_) => self.push(PsValue::Bool(false))?,
+                PsValue::CurrentFile => self.push(PsValue::Bool(false))?,
+                PsValue::FilterStream(id) => {
+                    let open = self.streams.get(id.0).is_some_and(|s| !s.closed);
+                    self.push(PsValue::Bool(open))?;
+                }
                 _ => {
                     return Err(ReflowError::unsupported("EPS operator 'status'"));
                 }
             },
+            "read" => self.op_read_byte(lexer)?,
             "readstring" => self.op_read_stream(lexer, false)?,
             "readhexstring" => self.op_read_stream(lexer, true)?,
             "readline" => self.op_readline(lexer)?,
-            "filter" => {
-                let name_val = self.pop()?;
-                let PsValue::Name(filter_name) = name_val else {
-                    return Err(ReflowError::unsupported("EPS filter target"));
-                };
-                let kind = match filter_name.as_str() {
-                    "ASCII85Decode" => ImageFilterKind::Ascii85,
-                    "ASCIIHexDecode" => ImageFilterKind::AsciiHex,
-                    "FlateDecode" => ImageFilterKind::Flate,
-                    "RunLengthDecode" => ImageFilterKind::RunLength,
-                    _ => {
-                        return Err(ReflowError::unsupported(format!(
-                            "EPS filter '{filter_name}'"
-                        )));
-                    }
-                };
-                // Skip optional filter parameter dictionary if placed before filter name.
-                let mut src = self.pop()?;
-                if matches!(src, PsValue::Dict(_)) {
-                    src = self.pop()?;
-                }
-                match src {
-                    PsValue::CurrentFile(mut chain) => {
-                        chain.push(kind);
-                        self.push(PsValue::CurrentFile(chain))?;
-                    }
-                    _ => {
-                        return Err(ReflowError::unsupported(
-                            "EPS filter on non-currentfile source",
-                        ));
-                    }
-                }
-            }
+            "filter" => self.op_filter()?,
 
             // --- Safe graphics-parameter state & benign no-ops ---
             "setflat" => {
@@ -3722,11 +3880,39 @@ impl Interpreter<'_> {
                     self.push(PsValue::Bool(false))
                 }
             }
-            PsValue::CurrentFile(_) => {
+            PsValue::CurrentFile => {
                 let Some(lex) = lexer else {
                     return self.push(PsValue::Bool(false));
                 };
                 if let Some(tok) = lex.next_token(0)? {
+                    let val = self.token_to_ps_value(tok)?;
+                    self.push(val)?;
+                    self.push(PsValue::Bool(true))
+                } else {
+                    self.push(PsValue::Bool(false))
+                }
+            }
+            PsValue::FilterStream(id) => {
+                self.ensure_stream_decoded(id, lexer, 0)?;
+                let (tok, new_cursor) = {
+                    let stream = self
+                        .streams
+                        .get(id.0)
+                        .ok_or(ReflowError::Corrupt("invalid EPS stream handle"))?;
+                    if stream.closed {
+                        (None, stream.cursor)
+                    } else {
+                        let buf = stream.decoded.as_deref().unwrap_or(&[]);
+                        let start = stream.cursor.min(buf.len());
+                        let mut sub = Lexer::new(&buf[start..], self.max_gstack.min(32));
+                        let tok = sub.next_token(0)?;
+                        (tok, start + sub.pos)
+                    }
+                };
+                if let Some(stream) = self.streams.get_mut(id.0) {
+                    stream.cursor = new_cursor;
+                }
+                if let Some(tok) = tok {
                     let val = self.token_to_ps_value(tok)?;
                     self.push(val)?;
                     self.push(PsValue::Bool(true))
@@ -3752,6 +3938,270 @@ impl Interpreter<'_> {
         }
     }
 
+    fn pop_filter_dict_and_source(&mut self) -> Result<(Option<DictId>, PsValue), ReflowError> {
+        let next = self.pop()?;
+        if let PsValue::Dict(id) = next {
+            Ok((Some(id), self.pop()?))
+        } else {
+            Ok((None, next))
+        }
+    }
+
+    fn parse_predictor_dict(&self, id: DictId) -> Predictor {
+        let kind = self
+            .dict_get(id, "Predictor")
+            .and_then(|v| v.as_usize())
+            .and_then(|v| u8::try_from(v).ok())
+            .unwrap_or(1);
+        let colors = self
+            .dict_get(id, "Colors")
+            .and_then(|v| v.as_usize())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1);
+        let bits_per_component = self
+            .dict_get(id, "BitsPerComponent")
+            .and_then(|v| v.as_usize())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| matches!(v, 1 | 2 | 4 | 8 | 16))
+            .unwrap_or(8);
+        let columns = self
+            .dict_get(id, "Columns")
+            .and_then(|v| v.as_usize())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(1);
+        Predictor {
+            kind,
+            colors,
+            bits_per_component,
+            columns,
+        }
+    }
+
+    fn op_filter(&mut self) -> Result<(), ReflowError> {
+        let name_val = self.pop()?;
+        let PsValue::Name(filter_name) = name_val else {
+            return Err(ReflowError::unsupported("EPS filter target"));
+        };
+        let (kind, src) = match filter_name.as_str() {
+            "ASCII85Decode" => {
+                let (_, src) = self.pop_filter_dict_and_source()?;
+                (ImageFilterKind::Ascii85, src)
+            }
+            "ASCIIHexDecode" => {
+                let (_, src) = self.pop_filter_dict_and_source()?;
+                (ImageFilterKind::AsciiHex, src)
+            }
+            "RunLengthDecode" => {
+                let (_, src) = self.pop_filter_dict_and_source()?;
+                (ImageFilterKind::RunLength, src)
+            }
+            "FlateDecode" => {
+                let (dict_id, src) = self.pop_filter_dict_and_source()?;
+                let predictor = dict_id
+                    .map(|id| self.parse_predictor_dict(id))
+                    .unwrap_or_default();
+                (ImageFilterKind::Flate(predictor), src)
+            }
+            "LZWDecode" => {
+                let (dict_id, src) = self.pop_filter_dict_and_source()?;
+                let predictor = dict_id
+                    .map(|id| self.parse_predictor_dict(id))
+                    .unwrap_or_default();
+                let early_change = dict_id
+                    .and_then(|id| self.dict_get(id, "EarlyChange"))
+                    .and_then(|v| v.as_i64())
+                    .is_none_or(|v| v != 0);
+                (
+                    ImageFilterKind::Lzw {
+                        early_change,
+                        predictor,
+                    },
+                    src,
+                )
+            }
+            "SubFileDecode" => match self.pop()? {
+                PsValue::Dict(id) => {
+                    let eod_count = self
+                        .dict_get(id, "EODCount")
+                        .and_then(|v| v.as_usize())
+                        .unwrap_or(1);
+                    let eod_string = match self.dict_get(id, "EODString") {
+                        Some(PsValue::String(slice)) => self.string_bytes(slice)?.to_vec(),
+                        _ => Vec::new(),
+                    };
+                    let src = self.pop()?;
+                    (
+                        ImageFilterKind::SubFile {
+                            eod_count,
+                            eod_string,
+                        },
+                        src,
+                    )
+                }
+                PsValue::String(slice) => {
+                    let eod_string = self.string_bytes(slice)?.to_vec();
+                    let eod_count = self.pop()?.as_usize().ok_or(ReflowError::Corrupt(
+                        "expected EODCount integer for SubFileDecode",
+                    ))?;
+                    let src = self.pop()?;
+                    (
+                        ImageFilterKind::SubFile {
+                            eod_count,
+                            eod_string,
+                        },
+                        src,
+                    )
+                }
+                _ => {
+                    return Err(ReflowError::Corrupt(
+                        "expected EODString or parameter dict for SubFileDecode",
+                    ));
+                }
+            },
+            _ => {
+                return Err(ReflowError::unsupported(format!(
+                    "EPS filter '{filter_name}'"
+                )));
+            }
+        };
+        let source = match src {
+            PsValue::CurrentFile => StreamSource::CurrentFile,
+            PsValue::FilterStream(id) => StreamSource::Parent(id),
+            PsValue::String(slice) => StreamSource::Bytes(self.string_bytes(slice)?.to_vec()),
+            _ => {
+                return Err(ReflowError::unsupported(
+                    "EPS filter on unsupported data source",
+                ));
+            }
+        };
+        let id = self.alloc_stream(FilteredStream {
+            source,
+            filter: kind,
+            decoded: None,
+            cursor: 0,
+            closed: false,
+        })?;
+        self.push(PsValue::FilterStream(id))
+    }
+
+    fn ensure_stream_decoded(
+        &mut self,
+        id: StreamId,
+        lexer: Option<&mut Lexer<'_>>,
+        depth: usize,
+    ) -> Result<(), ReflowError> {
+        if depth >= self.max_proc_depth {
+            return Err(ReflowError::LimitExceeded("EPS filter chain depth"));
+        }
+        let (source, filter) = {
+            let stream = self
+                .streams
+                .get(id.0)
+                .ok_or(ReflowError::Corrupt("invalid EPS stream handle"))?;
+            if stream.decoded.is_some() || stream.closed {
+                return Ok(());
+            }
+            (stream.source.clone(), stream.filter.clone())
+        };
+        let limit = self.limits.max_decoded_stream;
+        let decoded = match source {
+            StreamSource::CurrentFile => {
+                let lex = lexer.ok_or_else(|| {
+                    ReflowError::unsupported("inline filtered stream without active input stream")
+                })?;
+                lex.read_single_filtered_stream(&filter, limit)?
+            }
+            StreamSource::Bytes(raw) => decode_one_filter_from_slice(&raw, &filter, limit)?.0,
+            StreamSource::Parent(parent_id) => {
+                self.ensure_stream_decoded(parent_id, lexer, depth + 1)?;
+                let (out, consumed) = {
+                    let parent = self
+                        .streams
+                        .get(parent_id.0)
+                        .ok_or(ReflowError::Corrupt("invalid EPS parent stream handle"))?;
+                    let buf = parent.decoded.as_deref().unwrap_or(&[]);
+                    let start = parent.cursor.min(buf.len());
+                    decode_one_filter_from_slice(&buf[start..], &filter, limit)?
+                };
+                if let Some(parent) = self.streams.get_mut(parent_id.0) {
+                    parent.cursor = parent.cursor.saturating_add(consumed);
+                }
+                out
+            }
+        };
+        if let Some(stream) = self.streams.get_mut(id.0) {
+            stream.decoded = Some(decoded);
+            stream.cursor = 0;
+        }
+        Ok(())
+    }
+
+    fn read_from_filter_stream(
+        &mut self,
+        id: StreamId,
+        max_bytes: usize,
+        hex: bool,
+        lexer: Option<&mut Lexer<'_>>,
+    ) -> Result<Vec<u8>, ReflowError> {
+        self.ensure_stream_decoded(id, lexer, 0)?;
+        let stream = self
+            .streams
+            .get_mut(id.0)
+            .ok_or(ReflowError::Corrupt("invalid EPS stream handle"))?;
+        if stream.closed {
+            return Ok(Vec::new());
+        }
+        let Some(buf) = stream.decoded.as_mut() else {
+            return Ok(Vec::new());
+        };
+        let start = stream.cursor.min(buf.len());
+        let out = if hex {
+            let (decoded, consumed) = read_hex_bytes_from_slice(&buf[start..], max_bytes);
+            stream.cursor = start + consumed;
+            decoded
+        } else {
+            let take = max_bytes.min(buf.len() - start);
+            let slice = buf[start..start + take].to_vec();
+            stream.cursor = start + take;
+            slice
+        };
+        if stream.cursor >= buf.len() && matches!(stream.source, StreamSource::Parent(_)) {
+            buf.clear();
+            buf.shrink_to_fit();
+            stream.cursor = 0;
+        }
+        Ok(out)
+    }
+
+    fn op_read_byte(&mut self, lexer: Option<&mut Lexer<'_>>) -> Result<(), ReflowError> {
+        match self.pop()? {
+            PsValue::CurrentFile => {
+                let lex = lexer
+                    .ok_or_else(|| ReflowError::unsupported("inline read without active stream"))?;
+                lex.consume_single_token_delimiter();
+                if let Some(&b) = lex.data.get(lex.pos) {
+                    lex.pos += 1;
+                    self.push(PsValue::Number(f64::from(b)))?;
+                    self.push(PsValue::Bool(true))
+                } else {
+                    self.push(PsValue::Bool(false))
+                }
+            }
+            PsValue::FilterStream(id) => {
+                let bytes = self.read_from_filter_stream(id, 1, false, lexer)?;
+                if let Some(&b) = bytes.first() {
+                    self.push(PsValue::Number(f64::from(b)))?;
+                    self.push(PsValue::Bool(true))
+                } else {
+                    self.push(PsValue::Bool(false))
+                }
+            }
+            _ => Err(ReflowError::unsupported("read on non-file source")),
+        }
+    }
+
     fn op_read_stream(
         &mut self,
         lexer: Option<&mut Lexer<'_>>,
@@ -3760,15 +4210,20 @@ impl Interpreter<'_> {
         let PsValue::String(dst) = self.pop()? else {
             return Err(ReflowError::Corrupt("expected string for readstring"));
         };
-        let PsValue::CurrentFile(_) = self.pop()? else {
-            return Err(ReflowError::unsupported("readstring on non-currentfile"));
-        };
-        let lex = lexer
-            .ok_or_else(|| ReflowError::unsupported("inline readstring without active stream"))?;
-        let data = if hex {
-            lex.read_inline_hex(dst.len, self.limits.max_decoded_stream)?
-        } else {
-            lex.read_raw_bytes(dst.len, self.limits.max_decoded_stream)?
+        let data = match self.pop()? {
+            PsValue::CurrentFile => {
+                let lex = lexer.ok_or_else(|| {
+                    ReflowError::unsupported("inline readstring without active stream")
+                })?;
+                if hex {
+                    lex.read_inline_hex_available(dst.len, self.limits.max_decoded_stream)?
+                } else {
+                    lex.consume_single_token_delimiter();
+                    lex.read_raw_bytes_available(dst.len, self.limits.max_decoded_stream)?
+                }
+            }
+            PsValue::FilterStream(id) => self.read_from_filter_stream(id, dst.len, hex, lexer)?,
+            _ => return Err(ReflowError::unsupported("readstring on non-file source")),
         };
         let read_len = data.len().min(dst.len);
         let full = read_len == dst.len;
@@ -3786,12 +4241,52 @@ impl Interpreter<'_> {
         let PsValue::String(dst) = self.pop()? else {
             return Err(ReflowError::Corrupt("expected string for readline"));
         };
-        let PsValue::CurrentFile(_) = self.pop()? else {
-            return Err(ReflowError::unsupported("readline on non-currentfile"));
+        let (line, ok) = match self.pop()? {
+            PsValue::CurrentFile => {
+                let lex = lexer.ok_or_else(|| {
+                    ReflowError::unsupported("inline readline without active stream")
+                })?;
+                lex.consume_single_token_delimiter();
+                lex.read_line_into(dst.len)
+            }
+            PsValue::FilterStream(id) => {
+                self.ensure_stream_decoded(id, lexer, 0)?;
+                let stream = self
+                    .streams
+                    .get_mut(id.0)
+                    .ok_or(ReflowError::Corrupt("invalid EPS stream handle"))?;
+                if stream.closed {
+                    (Vec::new(), false)
+                } else if let Some(buf) = stream.decoded.as_ref() {
+                    let start = stream.cursor.min(buf.len());
+                    let mut pos = start;
+                    let mut out = Vec::new();
+                    let mut found_eol = false;
+                    while let Some(&b) = buf.get(pos) {
+                        pos += 1;
+                        if b == b'\n' {
+                            found_eol = true;
+                            break;
+                        }
+                        if b == b'\r' {
+                            if buf.get(pos) == Some(&b'\n') {
+                                pos += 1;
+                            }
+                            found_eol = true;
+                            break;
+                        }
+                        if out.len() < dst.len {
+                            out.push(b);
+                        }
+                    }
+                    stream.cursor = pos;
+                    (out, found_eol)
+                } else {
+                    (Vec::new(), false)
+                }
+            }
+            _ => return Err(ReflowError::unsupported("readline on non-file source")),
         };
-        let lex = lexer
-            .ok_or_else(|| ReflowError::unsupported("inline readline without active stream"))?;
-        let (line, ok) = lex.read_line_into(dst.len);
         let len = line.len().min(dst.len);
         let buf = self.string_bytes_mut(dst)?;
         buf[..len].copy_from_slice(&line[..len]);
@@ -3807,7 +4302,9 @@ impl Interpreter<'_> {
         Ok(match (a, b) {
             (PsValue::Number(x), PsValue::Number(y)) => x == y,
             (PsValue::Bool(x), PsValue::Bool(y)) => x == y,
-            (PsValue::Null, PsValue::Null) | (PsValue::Mark, PsValue::Mark) => true,
+            (PsValue::Null, PsValue::Null)
+            | (PsValue::Mark, PsValue::Mark)
+            | (PsValue::CurrentFile, PsValue::CurrentFile) => true,
             (PsValue::Name(x) | PsValue::ExecName(x), PsValue::Name(y) | PsValue::ExecName(y)) => {
                 x == y
             }
@@ -3821,6 +4318,7 @@ impl Interpreter<'_> {
             }
             (PsValue::Dict(x), PsValue::Dict(y)) => x == y,
             (PsValue::Array(x), PsValue::Array(y)) => x == y,
+            (PsValue::FilterStream(x), PsValue::FilterStream(y)) => x == y,
             _ => false,
         })
     }
@@ -3832,6 +4330,15 @@ impl Interpreter<'_> {
                 .ok_or(ReflowError::Corrupt("NaN in EPS comparison")),
             (PsValue::String(x), PsValue::String(y)) => {
                 Ok(self.string_bytes(*x)?.cmp(self.string_bytes(*y)?))
+            }
+            (PsValue::Name(x) | PsValue::ExecName(x), PsValue::Name(y) | PsValue::ExecName(y)) => {
+                Ok(x.as_bytes().cmp(y.as_bytes()))
+            }
+            (PsValue::Name(x) | PsValue::ExecName(x), PsValue::String(y)) => {
+                Ok(x.as_bytes().cmp(self.string_bytes(*y)?))
+            }
+            (PsValue::String(x), PsValue::Name(y) | PsValue::ExecName(y)) => {
+                Ok(self.string_bytes(*x)?.cmp(y.as_bytes()))
             }
             _ => Err(ReflowError::Corrupt("incomparable operands in EPS")),
         }
@@ -3862,6 +4369,13 @@ impl Interpreter<'_> {
         if self.gstack.len() >= self.max_gstack {
             return Err(ReflowError::LimitExceeded("EPS graphics state stack"));
         }
+        let segs = self.state.path.segments().len();
+        let new_total = self
+            .gstack_segments
+            .checked_add(segs)
+            .filter(|&n| n <= MAX_GSTACK_SEGMENTS)
+            .ok_or(ReflowError::LimitExceeded("EPS saved path segments"))?;
+        self.gstack_segments = new_total;
         let mut saved = self.state.clone();
         saved.clip_depth = self.total_clips;
         self.gstack.push(saved);
@@ -3870,6 +4384,9 @@ impl Interpreter<'_> {
 
     fn pop_gstate(&mut self) {
         if let Some(saved) = self.gstack.pop() {
+            self.gstack_segments = self
+                .gstack_segments
+                .saturating_sub(saved.path.segments().len());
             self.pop_clips_to(saved.clip_depth);
             self.state = saved;
         }
@@ -3943,9 +4460,16 @@ impl Interpreter<'_> {
         let x2 = f64::from(self.pop_f32()?);
         let y1 = f64::from(self.pop_f32()?);
         let x1 = f64::from(self.pop_f32()?);
-        let cur = self
+        let cur_dev = self
+            .state
             .current_point
             .ok_or(ReflowError::Corrupt("arct without current point"))?;
+        let inv = self
+            .state
+            .ctm
+            .invert()
+            .ok_or(ReflowError::Corrupt("non-invertible CTM in arct"))?;
+        let cur = inv.transform_point(cur_dev);
         if r < 0.0 || !r.is_finite() {
             return Err(ReflowError::Corrupt("invalid arct radius"));
         }
@@ -3958,9 +4482,12 @@ impl Interpreter<'_> {
         let len1 = dx1.hypot(dy1);
         let len2 = dx2.hypot(dy2);
         if r == 0.0 || len1 < 1e-9 || len2 < 1e-9 {
-            let p1 = Point::new(x1 as f32, y1 as f32);
-            self.path.line_to(p1);
-            self.current_point = Some(p1);
+            let p1 = self
+                .state
+                .ctm
+                .transform_point(Point::new(x1 as f32, y1 as f32));
+            self.state.path.line_to(p1);
+            self.state.current_point = Some(p1);
             if push_tangents {
                 for v in [x1, y1, x1, y1] {
                     self.push(PsValue::Number(v))?;
@@ -3974,9 +4501,12 @@ impl Interpreter<'_> {
         let uy2 = dy2 / len2;
         let cross = ux1 * uy2 - uy1 * ux2;
         if cross.abs() < 1e-9 {
-            let p1 = Point::new(x1 as f32, y1 as f32);
-            self.path.line_to(p1);
-            self.current_point = Some(p1);
+            let p1 = self
+                .state
+                .ctm
+                .transform_point(Point::new(x1 as f32, y1 as f32));
+            self.state.path.line_to(p1);
+            self.state.current_point = Some(p1);
             if push_tangents {
                 for v in [x1, y1, x1, y1] {
                     self.push(PsValue::Number(v))?;
@@ -4019,11 +4549,15 @@ impl Interpreter<'_> {
 
     fn append_arc(&mut self, xc: f64, yc: f64, r: f64, a1: f64, a2: f64) {
         let r1 = a1.to_radians();
-        let start = Point::new((xc + r * r1.cos()) as f32, (yc + r * r1.sin()) as f32);
-        if self.current_point.is_some() {
-            self.path.line_to(start);
+        let ctm = self.state.ctm;
+        let start = ctm.transform_point(Point::new(
+            (xc + r * r1.cos()) as f32,
+            (yc + r * r1.sin()) as f32,
+        ));
+        if self.state.current_point.is_some() {
+            self.state.path.line_to(start);
         } else {
-            self.path.move_to(start);
+            self.state.path.move_to(start);
         }
 
         let sweep = (a2 - a1).clamp(-1440.0, 1440.0).to_radians();
@@ -4037,20 +4571,21 @@ impl Interpreter<'_> {
                 let t1 = t0 + dt;
                 let (s0, c0) = t0.sin_cos();
                 let (s1, c1) = t1.sin_cos();
-                let p1 = Point::new(
+                let p1 = ctm.transform_point(Point::new(
                     (xc + r * (c0 - k * s0)) as f32,
                     (yc + r * (s0 + k * c0)) as f32,
-                );
-                let p2 = Point::new(
+                ));
+                let p2 = ctm.transform_point(Point::new(
                     (xc + r * (c1 + k * s1)) as f32,
                     (yc + r * (s1 - k * c1)) as f32,
-                );
-                let end = Point::new((xc + r * c1) as f32, (yc + r * s1) as f32);
-                self.path.curve_to(p1, p2, end);
+                ));
+                let end =
+                    ctm.transform_point(Point::new((xc + r * c1) as f32, (yc + r * s1) as f32));
+                self.state.path.curve_to(p1, p2, end);
             }
-            self.current_point = self.path.current_point();
+            self.state.current_point = self.state.path.current_point();
         } else {
-            self.current_point = Some(start);
+            self.state.current_point = Some(start);
         }
     }
 
@@ -4076,7 +4611,7 @@ impl Interpreter<'_> {
         extra_shift: Point,
         width_override: Option<(u32, Point)>,
     ) -> Result<(), ReflowError> {
-        let Some(cur) = self.current_point else {
+        let Some(cur) = self.state.current_point else {
             return Err(ReflowError::Corrupt("show without current point"));
         };
         let Some(spec) = self.state.font.clone() else {
@@ -4089,9 +4624,15 @@ impl Interpreter<'_> {
                 .warn(format!("EPS font {:?} unavailable", spec.name));
             return Ok(());
         };
+        let linear_ctm = Matrix {
+            e: 0.0,
+            f: 0.0,
+            ..self.state.ctm
+        };
+        let span_matrix = spec.matrix.concat(linear_ctm);
         let mut span = TextSpan::new(
             TextFont::Font(font.clone()),
-            spec.matrix,
+            span_matrix,
             WritingMode::Horizontal,
         );
         let mut cursor = cur;
@@ -4110,16 +4651,17 @@ impl Interpreter<'_> {
                 dx += shift.x;
                 dy += shift.y;
             }
-            cursor = Point::new(cursor.x + dx, cursor.y + dy);
+            let dev_delta = self.state.ctm.transform_vector(Point::new(dx, dy));
+            cursor = Point::new(cursor.x + dev_delta.x, cursor.y + dev_delta.y);
         }
         if !span.glyphs.is_empty() && !self.state.is_none_colorant() {
             self.emit_event(Event::FillText {
                 text: Arc::new(Text { spans: vec![span] }),
-                transform: self.state.ctm,
+                transform: Matrix::IDENTITY,
                 paint: self.state.paint.clone(),
             })?;
         }
-        self.current_point = Some(cursor);
+        self.state.current_point = Some(cursor);
         Ok(())
     }
 
@@ -4137,7 +4679,7 @@ impl Interpreter<'_> {
                 .collect(),
             _ => Vec::new(),
         };
-        let Some(cur) = self.current_point else {
+        let Some(cur) = self.state.current_point else {
             return Err(ReflowError::Corrupt("xyshow without current point"));
         };
         let Some(spec) = self.state.font.clone() else {
@@ -4146,9 +4688,15 @@ impl Interpreter<'_> {
         let Some(font) = self.resolve_font(&spec.name) else {
             return Ok(());
         };
+        let linear_ctm = Matrix {
+            e: 0.0,
+            f: 0.0,
+            ..self.state.ctm
+        };
+        let span_matrix = spec.matrix.concat(linear_ctm);
         let mut span = TextSpan::new(
             TextFont::Font(font.clone()),
-            spec.matrix,
+            span_matrix,
             WritingMode::Horizontal,
         );
         let mut cursor = cur;
@@ -4166,16 +4714,17 @@ impl Interpreter<'_> {
                     disps.get(idx * 2 + 1).copied().unwrap_or(0.0),
                 ),
             };
-            cursor = Point::new(cursor.x + dx, cursor.y + dy);
+            let dev_delta = self.state.ctm.transform_vector(Point::new(dx, dy));
+            cursor = Point::new(cursor.x + dev_delta.x, cursor.y + dev_delta.y);
         }
         if !span.glyphs.is_empty() && !self.state.is_none_colorant() {
             self.emit_event(Event::FillText {
                 text: Arc::new(Text { spans: vec![span] }),
-                transform: self.state.ctm,
+                transform: Matrix::IDENTITY,
                 paint: self.state.paint.clone(),
             })?;
         }
-        self.current_point = Some(cursor);
+        self.state.current_point = Some(cursor);
         Ok(())
     }
 
@@ -4710,7 +5259,8 @@ impl Interpreter<'_> {
             .filter(|&n| n <= self.limits.max_decoded_stream)
             .ok_or(ReflowError::LimitExceeded("EPS image stream"))?;
 
-        let raw = self.read_single_image_source(source, raw_needed, lexer, proc_depth)?;
+        let raw =
+            self.read_single_image_source(source, row_bytes, raw_needed, lexer, proc_depth)?;
         let mut samples = unpack_image_samples(&raw, width, height, comps, bpc, decoded_bytes);
         let Some(inv) = image_matrix.invert() else {
             return Ok(());
@@ -4891,8 +5441,13 @@ impl Interpreter<'_> {
             .filter(|&n| n <= self.limits.max_decoded_stream)
             .ok_or(ReflowError::LimitExceeded("EPS image stream"))?;
 
-        let planes =
-            self.read_multi_channel_planes(sources, plane_bytes_needed, lexer, proc_depth)?;
+        let planes = self.read_multi_channel_planes(
+            sources,
+            plane_row_bytes,
+            plane_bytes_needed,
+            lexer,
+            proc_depth,
+        )?;
         let Some(inv) = image_matrix.invert() else {
             return Ok(());
         };
@@ -4924,9 +5479,44 @@ impl Interpreter<'_> {
         })
     }
 
+    /// Returns `Some(true)` for a plain `{ currentfile ... readhexstring pop }` proc and
+    /// `Some(false)` for `{ currentfile ... readstring pop }`, avoiding per-row string allocations
+    /// while refusing to bypass procs that use `filter`, variables, or custom logic.
+    fn is_simple_currentfile_read_proc(&self, tokens: &[Token]) -> Option<bool> {
+        if tokens.len() < 3 || tokens.len() > 5 {
+            return None;
+        }
+        if !matches!(tokens.first(), Some(Token::Operator(op)) if op == "currentfile") {
+            return None;
+        }
+        if !matches!(self.lookup_dstack("currentfile"), Some((SYSTEM_DICT_ID, _))) {
+            return None;
+        }
+        if tokens
+            .iter()
+            .any(|t| matches!(t, Token::Operator(op) if op == "filter"))
+        {
+            return None;
+        }
+        if tokens
+            .iter()
+            .any(|t| matches!(t, Token::Operator(op) if op == "readhexstring"))
+        {
+            return Some(true);
+        }
+        if tokens
+            .iter()
+            .any(|t| matches!(t, Token::Operator(op) if op == "readstring"))
+        {
+            return Some(false);
+        }
+        None
+    }
+
     fn read_single_image_source(
         &mut self,
         source: &PsValue,
+        row_bytes: usize,
         raw_needed: usize,
         lexer: Option<&mut Lexer<'_>>,
         proc_depth: usize,
@@ -4937,12 +5527,15 @@ impl Interpreter<'_> {
                 out.resize(raw_needed, 0);
                 Ok(out)
             }
-            PsValue::CurrentFile(filters) => {
+            PsValue::CurrentFile => {
                 let lex = lexer.ok_or_else(|| {
                     ReflowError::unsupported("inline image data inside nested procedure")
                 })?;
-                let mut out =
-                    lex.read_filtered_stream(filters, raw_needed, self.limits.max_decoded_stream)?;
+                lex.consume_single_token_delimiter();
+                lex.read_raw_bytes(raw_needed, self.limits.max_decoded_stream)
+            }
+            PsValue::FilterStream(id) => {
+                let mut out = self.read_from_filter_stream(*id, raw_needed, false, lexer)?;
                 out.resize(raw_needed, 0);
                 Ok(out)
             }
@@ -4952,36 +5545,36 @@ impl Interpreter<'_> {
                     out.resize(raw_needed, 0);
                     return Ok(out);
                 }
-                let is_hex = tokens
-                    .iter()
-                    .any(|t| matches!(t, Token::Operator(op) if op == "readhexstring"));
-                let is_raw = tokens
-                    .iter()
-                    .any(|t| matches!(t, Token::Operator(op) if op == "readstring"));
-                if is_hex {
-                    let lex = lexer.ok_or_else(|| {
-                        ReflowError::unsupported("inline image data inside nested procedure")
-                    })?;
-                    lex.read_inline_hex(raw_needed, self.limits.max_decoded_stream)
-                } else if is_raw {
-                    let lex = lexer.ok_or_else(|| {
-                        ReflowError::unsupported("inline image data inside nested procedure")
-                    })?;
-                    lex.consume_single_token_delimiter();
-                    lex.read_raw_bytes(raw_needed, self.limits.max_decoded_stream)
-                } else {
-                    let mut planes = self.read_multi_channel_planes(
-                        std::slice::from_ref(source),
-                        raw_needed,
-                        lexer,
-                        proc_depth,
-                    )?;
-                    Ok(planes.pop().unwrap_or_else(|| vec![0_u8; raw_needed]))
+                match self.is_simple_currentfile_read_proc(tokens) {
+                    Some(true) => {
+                        let lex = lexer.ok_or_else(|| {
+                            ReflowError::unsupported("inline image data inside nested procedure")
+                        })?;
+                        lex.read_inline_hex(raw_needed, self.limits.max_decoded_stream)
+                    }
+                    Some(false) => {
+                        let lex = lexer.ok_or_else(|| {
+                            ReflowError::unsupported("inline image data inside nested procedure")
+                        })?;
+                        lex.consume_single_token_delimiter();
+                        lex.read_raw_bytes(raw_needed, self.limits.max_decoded_stream)
+                    }
+                    None => {
+                        let mut planes = self.read_multi_channel_planes(
+                            std::slice::from_ref(source),
+                            row_bytes,
+                            raw_needed,
+                            lexer,
+                            proc_depth,
+                        )?;
+                        Ok(planes.pop().unwrap_or_else(|| vec![0_u8; raw_needed]))
+                    }
                 }
             }
             PsValue::ExecName(_) | PsValue::Operator(_) => {
                 let mut planes = self.read_multi_channel_planes(
                     std::slice::from_ref(source),
+                    row_bytes,
                     raw_needed,
                     lexer,
                     proc_depth,
@@ -4995,6 +5588,7 @@ impl Interpreter<'_> {
     fn read_multi_channel_planes(
         &mut self,
         sources: &[PsValue],
+        plane_row_bytes: usize,
         plane_bytes_needed: usize,
         mut lexer: Option<&mut Lexer<'_>>,
         proc_depth: usize,
@@ -5004,13 +5598,19 @@ impl Interpreter<'_> {
             .collect();
         let mut done = vec![false; sources.len()];
 
-        let uses_stream_proc = sources.iter().any(|src| {
+        let uses_stream_source = sources.iter().any(|src| {
             matches!(
                 src,
                 PsValue::Proc(tokens) if !matches!(tokens.as_slice(), [Token::String(_)])
-            ) || matches!(src, PsValue::ExecName(_) | PsValue::Operator(_))
+            ) || matches!(
+                src,
+                PsValue::ExecName(_)
+                    | PsValue::Operator(_)
+                    | PsValue::CurrentFile
+                    | PsValue::FilterStream(_)
+            )
         });
-        if uses_stream_proc && let Some(lex) = lexer.as_deref_mut() {
+        if uses_stream_source && let Some(lex) = lexer.as_deref_mut() {
             lex.consume_single_token_delimiter();
         }
 
@@ -5035,21 +5635,38 @@ impl Interpreter<'_> {
                         done[c] = true;
                         made_progress = true;
                     }
-                    PsValue::CurrentFile(filters) => {
+                    PsValue::CurrentFile => {
                         let lex = lexer.as_deref_mut().ok_or_else(|| {
                             ReflowError::unsupported("inline image data inside nested procedure")
                         })?;
                         let remaining = plane_bytes_needed - planes[c].len();
-                        let decoded = lex.read_filtered_stream(
-                            filters,
-                            remaining,
-                            self.limits.max_decoded_stream,
-                        )?;
-                        let take = decoded.len().min(remaining);
-                        planes[c].extend_from_slice(&decoded[..take]);
-                        planes[c].resize(plane_bytes_needed, 0);
-                        done[c] = true;
-                        made_progress = true;
+                        let chunk = plane_row_bytes.max(1).min(remaining);
+                        let raw =
+                            lex.read_raw_bytes_available(chunk, self.limits.max_decoded_stream)?;
+                        if raw.is_empty() {
+                            done[c] = true;
+                        } else {
+                            planes[c].extend_from_slice(&raw);
+                            if planes[c].len() >= plane_bytes_needed {
+                                done[c] = true;
+                            }
+                            made_progress = true;
+                        }
+                    }
+                    PsValue::FilterStream(id) => {
+                        let remaining = plane_bytes_needed - planes[c].len();
+                        let chunk = plane_row_bytes.max(1).min(remaining);
+                        let bytes =
+                            self.read_from_filter_stream(*id, chunk, false, lexer.as_deref_mut())?;
+                        if bytes.is_empty() {
+                            done[c] = true;
+                        } else {
+                            planes[c].extend_from_slice(&bytes);
+                            if planes[c].len() >= plane_bytes_needed {
+                                done[c] = true;
+                            }
+                            made_progress = true;
+                        }
                     }
                     PsValue::Proc(tokens) => {
                         if let [Token::String(bytes)] = tokens.as_slice() {
@@ -5128,6 +5745,175 @@ impl Interpreter<'_> {
 enum ArcDirection {
     CounterClockwise,
     Clockwise,
+}
+
+fn format_radix_u32(mut val: u32, radix: u32) -> String {
+    const DIGITS: &[u8; 36] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    if val == 0 {
+        return "0".to_owned();
+    }
+    let mut digits = Vec::with_capacity(32);
+    while val > 0 {
+        digits.push(DIGITS[(val % radix) as usize]);
+        val /= radix;
+    }
+    digits.into_iter().rev().map(char::from).collect()
+}
+
+/// Returns the encoded byte length of one PostScript `RunLengthDecode` packet sequence up to and
+/// including its `0x80` EOD byte (or `data.len()` if truncated).
+fn scan_rle_stream_len(data: &[u8]) -> usize {
+    let mut pos = 0;
+    while let Some(&header) = data.get(pos) {
+        pos += 1;
+        if header == 128 {
+            return pos;
+        }
+        if header < 128 {
+            let literal_len = usize::from(header) + 1;
+            pos = pos.saturating_add(literal_len).min(data.len());
+        } else {
+            pos = pos.saturating_add(1).min(data.len());
+        }
+    }
+    data.len()
+}
+
+/// Finds `(payload_end, consumed_end)` for a PostScript `SubFileDecode` filter on `data`.
+fn scan_subfile_slice(
+    data: &[u8],
+    eod_count: usize,
+    eod_string: &[u8],
+    limit: usize,
+) -> Result<(usize, usize), ReflowError> {
+    if eod_string.is_empty() {
+        if eod_count > limit {
+            return Err(ReflowError::LimitExceeded("EPS SubFileDecode stream"));
+        }
+        let len = eod_count.min(data.len());
+        return Ok((len, len));
+    }
+    let target_hits = eod_count.max(1);
+    let needle_len = eod_string.len();
+    let mut hits = 0_usize;
+    let mut pos = 0_usize;
+    while pos + needle_len <= data.len() {
+        if &data[pos..pos + needle_len] == eod_string {
+            hits += 1;
+            if hits == target_hits {
+                if pos > limit {
+                    return Err(ReflowError::LimitExceeded("EPS SubFileDecode stream"));
+                }
+                return Ok((pos, pos + needle_len));
+            }
+            pos += needle_len;
+        } else {
+            pos += 1;
+        }
+    }
+    Err(ReflowError::Corrupt(
+        "unterminated EPS SubFileDecode stream",
+    ))
+}
+
+fn decode_codec_filter(
+    input: &[u8],
+    filter: &Filter,
+    limit: usize,
+) -> Result<Vec<u8>, ReflowError> {
+    let decoded = decode_filter(input, filter, limit);
+    match decoded.error {
+        Some(CodecError::LimitExceeded) => Err(ReflowError::LimitExceeded("EPS image stream")),
+        Some(CodecError::Unsupported(what)) => {
+            Err(ReflowError::unsupported(format!("EPS filter: {what}")))
+        }
+        _ => Ok(decoded.data),
+    }
+}
+
+/// Applies one `ImageFilterKind` to a slice from an in-memory string or upstream `FilteredStream`,
+/// returning `(decoded_bytes, source_bytes_consumed)`.
+fn decode_one_filter_from_slice(
+    input: &[u8],
+    filter: &ImageFilterKind,
+    limit: usize,
+) -> Result<(Vec<u8>, usize), ReflowError> {
+    match filter {
+        ImageFilterKind::Ascii85 => {
+            let consumed = input
+                .windows(2)
+                .position(|w| w == b"~>")
+                .map_or(input.len(), |i| i + 2);
+            let out = decode_codec_filter(&input[..consumed], &Filter::Ascii85, limit)?;
+            Ok((out, consumed))
+        }
+        ImageFilterKind::AsciiHex => {
+            let consumed = input
+                .iter()
+                .position(|&b| b == b'>')
+                .map_or(input.len(), |i| i + 1);
+            let out = decode_codec_filter(&input[..consumed], &Filter::AsciiHex, limit)?;
+            Ok((out, consumed))
+        }
+        ImageFilterKind::RunLength => {
+            let consumed = scan_rle_stream_len(input);
+            let out = decode_codec_filter(&input[..consumed], &Filter::RunLength, limit)?;
+            Ok((out, consumed))
+        }
+        ImageFilterKind::SubFile {
+            eod_count,
+            eod_string,
+        } => {
+            let (payload_end, consumed) = scan_subfile_slice(input, *eod_count, eod_string, limit)?;
+            Ok((input[..payload_end].to_vec(), consumed))
+        }
+        ImageFilterKind::Flate(predictor) => {
+            let out = decode_codec_filter(input, &Filter::Flate(*predictor), limit)?;
+            Ok((out, input.len()))
+        }
+        ImageFilterKind::Lzw {
+            early_change,
+            predictor,
+        } => {
+            let out = decode_codec_filter(
+                input,
+                &Filter::Lzw {
+                    early_change: *early_change,
+                    predictor: *predictor,
+                },
+                limit,
+            )?;
+            Ok((out, input.len()))
+        }
+    }
+}
+
+/// Decodes up to `max_bytes` hex bytes from `input` per PLRM §8.2 (`readhexstring` ignores non-hex
+/// characters), returning `(decoded_bytes, source_bytes_consumed)`.
+fn read_hex_bytes_from_slice(input: &[u8], max_bytes: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(max_bytes.min(input.len() / 2 + 1));
+    let mut hi: Option<u8> = None;
+    let mut pos = 0;
+    while out.len() < max_bytes {
+        let Some(&b) = input.get(pos) else {
+            break;
+        };
+        pos += 1;
+        let Some(val) = hex_nibble(b) else {
+            continue;
+        };
+        if let Some(first) = hi.take() {
+            out.push((first << 4) | val);
+        } else {
+            hi = Some(val);
+        }
+    }
+    if out.len() < max_bytes
+        && let Some(first) = hi.take()
+    {
+        out.push(first << 4);
+    }
+    (out, pos)
 }
 
 fn hsb_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
@@ -5877,5 +6663,386 @@ true 3 colorimage\n"
             open(Arc::from(&evil_img[..]), &opts),
             Err(ReflowError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn ctm_changes_after_moveto_preserve_device_space_paths_and_text() {
+        let opts = OpenOptions {
+            fonts: Arc::new(FontLibrary::bundled()),
+            ..OpenOptions::default()
+        };
+
+        // 1. Audit snippet #1: `10 40 moveto 2 2 scale (Hello) show` on 100x100 page.
+        //    `moveto` locks origin at page (10, 60); `2 2 scale` scales glyphs to 24pt
+        //    without shifting the start origin to (20, 20).
+        let s1 = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 100 100\n\
+/Helvetica 12 selectfont\n\
+10 40 moveto\n\
+2 2 scale\n\
+(Hello) show\n\
+showpage\n";
+        let doc1 = open(Arc::from(&s1[..]), &opts).expect("snippet 1 opens");
+        let list1 = doc1
+            .display_list(0, &PageOptions::default())
+            .expect("snippet 1 list");
+        let (text1, tf1) = list1
+            .events()
+            .find_map(|e| match e {
+                Event::FillText {
+                    text, transform, ..
+                } => Some((text, *transform)),
+                _ => None,
+            })
+            .expect("snippet 1 FillText");
+        assert_eq!(tf1, Matrix::IDENTITY);
+        let span1 = &text1.spans[0];
+        assert!((span1.matrix.a - 24.0).abs() < 1e-3);
+        assert!((span1.matrix.d - (-24.0)).abs() < 1e-3);
+        let g0 = &span1.glyphs[0];
+        let g1 = &span1.glyphs[1];
+        assert!(
+            (g0.origin.x - 10.0).abs() < 1e-3 && (g0.origin.y - 60.0).abs() < 1e-3,
+            "expected origin (10, 60), got {:?}",
+            g0.origin
+        );
+        let expected_x1 = 10.0 + g0.advance * 24.0;
+        assert!(
+            (g1.origin.x - expected_x1).abs() < 1e-2 && (g1.origin.y - 60.0).abs() < 1e-3,
+            "expected second glyph at ({expected_x1}, 60), got {:?}",
+            g1.origin
+        );
+
+        // 2. Audit snippet #2: `10 40 moveto 0 20 translate 50 0 rlineto stroke` on 100x100.
+        //    Also verifies `currentpoint` reflects the new user space `(10, 20)` right after
+        //    `0 20 translate`, while the stroked segment runs from page (10, 60) to (60, 60).
+        let s2 = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 100 100\n\
+newpath\n\
+10 40 moveto\n\
+0 20 translate\n\
+currentpoint 20 sub abs 0.01 lt exch 10 sub abs 0.01 lt and\n\
+{ 50 0 rlineto stroke } if\n\
+showpage\n";
+        let doc2 = open(Arc::from(&s2[..]), &opts).expect("snippet 2 opens");
+        let list2 = doc2
+            .display_list(0, &PageOptions::default())
+            .expect("snippet 2 list");
+        let (path2, tf2) = list2
+            .events()
+            .find_map(|e| match e {
+                Event::StrokePath {
+                    path, transform, ..
+                } => Some((path, *transform)),
+                _ => None,
+            })
+            .expect("snippet 2 StrokePath");
+        let dev_path2 = path2.transformed(tf2);
+        let b2 = dev_path2.bounds();
+        assert!(
+            (b2.x0 - 10.0).abs() < 1e-3
+                && (b2.x1 - 60.0).abs() < 1e-3
+                && (b2.y0 - 60.0).abs() < 1e-3
+                && (b2.y1 - 60.0).abs() < 1e-3,
+            "expected horizontal segment (10,60)-(60,60), got {b2:?}"
+        );
+
+        // 3. Audit snippet #3: `10 40 moveto 1 -1 scale (Label) show` on 100x100.
+        //    Origin stays at page (10, 60) instead of flipping off-page to (10, 140).
+        let s3 = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 100 100\n\
+/Helvetica 12 selectfont\n\
+10 40 moveto\n\
+1 -1 scale\n\
+(Label) show\n\
+showpage\n";
+        let doc3 = open(Arc::from(&s3[..]), &opts).expect("snippet 3 opens");
+        let list3 = doc3
+            .display_list(0, &PageOptions::default())
+            .expect("snippet 3 list");
+        let text3 = list3
+            .events()
+            .find_map(|e| match e {
+                Event::FillText { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("snippet 3 FillText");
+        let g3 = &text3.spans[0].glyphs[0];
+        assert!(
+            (g3.origin.x - 10.0).abs() < 1e-3 && (g3.origin.y - 60.0).abs() < 1e-3,
+            "expected origin (10, 60), got {:?}",
+            g3.origin
+        );
+        assert!((text3.spans[0].matrix.d - 12.0).abs() < 1e-3);
+
+        // 4. xfig pattern: y-down global canvas + `1 -1 scale` upright label + temporary
+        //    anisotropic `scale` for an ellipse restored before `stroke` + `gsave fill grestore stroke`.
+        let xfig = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 100 100\n\
+0 100 translate 1 -1 scale\n\
+/Helvetica 12 selectfont\n\
+gsave\n\
+  15 35 moveto\n\
+  1 -1 scale\n\
+  (Xfig OK) show\n\
+grestore\n\
+/sm matrix currentmatrix def\n\
+newpath\n\
+50 50 translate 2 0.5 scale\n\
+0 0 10 0 360 arc closepath\n\
+sm setmatrix\n\
+gsave 0.8 setgray fill grestore\n\
+0 setgray 1 setlinewidth stroke\n\
+showpage\n";
+        let doc4 = open(Arc::from(&xfig[..]), &opts).expect("xfig EPS opens");
+        let list4 = doc4
+            .display_list(0, &PageOptions::default())
+            .expect("xfig display list");
+        let xfig_text = list4
+            .events()
+            .find_map(|e| match e {
+                Event::FillText { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("xfig FillText");
+        assert!(
+            (xfig_text.spans[0].glyphs[0].origin.x - 15.0).abs() < 1e-3
+                && (xfig_text.spans[0].glyphs[0].origin.y - 35.0).abs() < 1e-3,
+            "expected xfig label at (15, 35), got {:?}",
+            xfig_text.spans[0].glyphs[0].origin
+        );
+        assert!(
+            (xfig_text.spans[0].matrix.d - (-12.0)).abs() < 1e-3,
+            "expected upright y-down text matrix d=-12, got {:?}",
+            xfig_text.spans[0].matrix
+        );
+        let fill_bounds = list4
+            .events()
+            .find_map(|e| match e {
+                Event::FillPath {
+                    path, transform, ..
+                } => Some(path.transformed(*transform).bounds()),
+                _ => None,
+            })
+            .expect("xfig saved FillPath");
+        assert!(
+            (fill_bounds.x0 - 30.0).abs() < 0.2
+                && (fill_bounds.x1 - 70.0).abs() < 0.2
+                && (fill_bounds.y0 - 45.0).abs() < 0.2
+                && (fill_bounds.y1 - 55.0).abs() < 0.2,
+            "expected 40x10 ellipse centered at (50,50), got {fill_bounds:?}"
+        );
+        let (stroke_path, stroke_tf) = list4
+            .events()
+            .find_map(|e| match e {
+                Event::StrokePath {
+                    path, transform, ..
+                } => Some((path, *transform)),
+                _ => None,
+            })
+            .expect("xfig restored StrokePath");
+        assert!(
+            (stroke_tf.a.abs() - 1.0).abs() < 1e-3 && (stroke_tf.d.abs() - 1.0).abs() < 1e-3,
+            "expected restored isotropic stroke CTM, got {stroke_tf:?}"
+        );
+        let stroke_bounds = stroke_path.transformed(stroke_tf).bounds();
+        assert!(
+            (stroke_bounds.x0 - 30.0).abs() < 0.2
+                && (stroke_bounds.x1 - 70.0).abs() < 0.2
+                && (stroke_bounds.y0 - 45.0).abs() < 0.2
+                && (stroke_bounds.y1 - 55.0).abs() < 0.2,
+            "expected stroked 40x10 ellipse at (50,50), got {stroke_bounds:?}"
+        );
+    }
+
+    #[test]
+    fn decodes_gimp_style_filtered_streams_and_all_supported_filters() {
+        use rupdf_codec::{encode_ascii_hex, encode_ascii85, encode_flate, encode_run_length};
+
+        let decode_first_image = |src: Vec<u8>| -> (u32, u32, u8, Vec<u8>) {
+            let doc = open(Arc::from(src), &OpenOptions::default()).expect("EPS opens");
+            let list = doc
+                .display_list(0, &PageOptions::default())
+                .expect("display list");
+            let img = list
+                .events()
+                .find_map(|e| match e {
+                    Event::FillImage { image, .. } => Some(image),
+                    _ => None,
+                })
+                .expect("expected FillImage");
+            let raster = img
+                .decode(
+                    ImageRequest {
+                        reduce: 0,
+                        limit: usize::MAX,
+                    },
+                    &CancelToken::new(),
+                )
+                .expect("decode image");
+            let RasterSamples::Eight(px) = &raster.samples else {
+                panic!("expected 8-bit samples");
+            };
+            (raster.width, raster.height, raster.components, px.clone())
+        };
+
+        // 1. GIMP 3-plane chained `ASCII85Decode` + `RunLengthDecode` `colorimage` (4x2, RGB 250,60,20).
+        let mut planar_rows = Vec::new();
+        for _row in 0..2 {
+            planar_rows.extend_from_slice(&[250_u8; 4]);
+            planar_rows.extend_from_slice(&[60_u8; 4]);
+            planar_rows.extend_from_slice(&[20_u8; 4]);
+        }
+        let encoded_gimp = encode_ascii85(&encode_run_length(&planar_rows));
+        let mut gimp_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%Creator: GIMP test\n\
+%%BoundingBox: 0 0 40 20\n\
+/rstr 4 string def /gstr 4 string def /bstr 4 string def\n\
+/InputFile currentfile /ASCII85Decode filter def\n\
+/RawData InputFile /RunLengthDecode filter def\n\
+4 2 8 [4 0 0 -2 0 2]\n\
+{ RawData rstr readstring pop }\n\
+{ RawData gstr readstring pop }\n\
+{ RawData bstr readstring pop }\n\
+true 3 colorimage\n"
+            .to_vec();
+        gimp_eps.extend_from_slice(&encoded_gimp);
+        gimp_eps.extend_from_slice(b"\nshowpage\n");
+        let (w, h, c, px) = decode_first_image(gimp_eps);
+        assert_eq!((w, h, c), (4, 2, 3));
+        assert_eq!(px, [250_u8, 60, 20].repeat(8));
+
+        // 2. GIMP per-row `RawData /RunLengthDecode filter` over a shared `ASCII85Decode` stream.
+        let mut multi_rle = Vec::new();
+        for _row in 0..2 {
+            multi_rle.extend_from_slice(&encode_run_length(&[250_u8; 4]));
+            multi_rle.extend_from_slice(&encode_run_length(&[60_u8; 4]));
+            multi_rle.extend_from_slice(&encode_run_length(&[20_u8; 4]));
+        }
+        let encoded_per_row = encode_ascii85(&multi_rle);
+        let mut gimp_per_row = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 40 20\n\
+/rstr 4 string def /gstr 4 string def /bstr 4 string def\n\
+/RawData currentfile /ASCII85Decode filter def\n\
+4 2 8 [4 0 0 -2 0 2]\n\
+{ RawData /RunLengthDecode filter rstr readstring pop }\n\
+{ RawData /RunLengthDecode filter gstr readstring pop }\n\
+{ RawData /RunLengthDecode filter bstr readstring pop }\n\
+true 3 colorimage\n"
+            .to_vec();
+        gimp_per_row.extend_from_slice(&encoded_per_row);
+        gimp_per_row.extend_from_slice(b"\nRawData flushfile RawData closefile showpage\n");
+        let (w2, h2, c2, px2) = decode_first_image(gimp_per_row);
+        assert_eq!((w2, h2, c2), (4, 2, 3));
+        assert_eq!(px2, [250_u8, 60, 20].repeat(8));
+
+        // 3. Single-channel `ASCII85Decode` + `RunLengthDecode` `image` with proc DataSource.
+        let gray_raw = [40_u8, 80, 120, 160, 200, 240];
+        let gray_encoded = encode_ascii85(&encode_run_length(&gray_raw));
+        let mut gray_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 30 20\n\
+/rowbuf 3 string def\n\
+/RawData currentfile /ASCII85Decode filter /RunLengthDecode filter def\n\
+3 2 8 [3 0 0 -2 0 2] { RawData rowbuf readstring pop } image\n"
+            .to_vec();
+        gray_eps.extend_from_slice(&gray_encoded);
+        gray_eps.extend_from_slice(b"\nshowpage\n");
+        let (wg, hg, cg, pxg) = decode_first_image(gray_eps);
+        assert_eq!((wg, hg, cg), (3, 2, 1));
+        assert_eq!(pxg, gray_raw);
+
+        // 4. Shared direct `FilterStream` (`ASCIIHexDecode` + `FlateDecode`) via `f dup dup true 3 colorimage`.
+        let flate_planes = [10_u8, 10, 120, 120, 230, 230];
+        let hex_flate = encode_ascii_hex(&encode_flate(&flate_planes, 6));
+        let mut flate_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 20 10\n\
+/f currentfile /ASCIIHexDecode filter /FlateDecode filter def\n\
+2 1 8 [2 0 0 -1 0 1] f dup dup true 3 colorimage\n"
+            .to_vec();
+        flate_eps.extend_from_slice(&hex_flate);
+        flate_eps.extend_from_slice(b"\nshowpage\n");
+        let (wf, hf, cf, pxf) = decode_first_image(flate_eps);
+        assert_eq!((wf, hf, cf), (2, 1, 3));
+        assert_eq!(pxf, [10_u8, 120, 230, 10, 120, 230]);
+
+        // 5. `SubFileDecode` (2-arg EODString) + `LZWDecode` (9-bit MSB-first [CLEAR, 0x41, 0x42, EOD]).
+        let lzw_ab = [0x80_u8, 0x10, 0x48, 0x50, 0x10];
+        let mut subfile_lzw_eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 20 10\n\
+/sf currentfile 0 (%%EndData) /SubFileDecode filter /LZWDecode filter def\n\
+2 1 8 [2 0 0 -1 0 1] sf image\n"
+            .to_vec();
+        subfile_lzw_eps.extend_from_slice(&lzw_ab);
+        subfile_lzw_eps.extend_from_slice(b"%%EndData\nshowpage\n");
+        let (wl, hl, cl, pxl) = decode_first_image(subfile_lzw_eps);
+        assert_eq!((wl, hl, cl), (2, 1, 1));
+        assert_eq!(pxl, [0x41, 0x42]);
+
+        // 6. Unsupported filter refuses honestly with `ReflowError::Unsupported` (never black square).
+        let bad_filter = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 10 10\n\
+/f currentfile /DCTDecode filter def\n";
+        assert!(matches!(
+            open(Arc::from(&bad_filter[..]), &OpenOptions::default()),
+            Err(ReflowError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn supports_cvrs_systemdict_level_check_and_plrm_readhexstring() {
+        let eps = b"%!PS-Adobe-3.0 EPSF-3.0\n\
+%%BoundingBox: 0 0 100 100\n\
+% systemdict /languagelevel get returns Number(3.0), not Operator\n\
+/languagelevel where { /languagelevel get } { 1 } ifelse 2 ge\n\
+{ 0 0 10 10 rectfill } if\n\
+% systemdict /version get returns String(\"3010\")\n\
+systemdict /version get (2015) ge\n\
+{ 10 0 10 10 rectfill } if\n\
+% Name vs String ordering in values_cmp\n\
+/alpha (beta) lt\n\
+{ 20 0 10 10 rectfill } if\n\
+% cvrs in bases 10, 16, and 2\n\
+/buf 32 string def\n\
+123 10 buf cvrs (123) eq { 30 0 10 10 rectfill } if\n\
+255 16 buf cvrs (FF) eq { 40 0 10 10 rectfill } if\n\
+10 2 buf cvrs (1010) eq { 50 0 10 10 rectfill } if\n\
+% String-source ASCIIHexDecode filter + `read` byte operator (0x48 = 72 = 'H')\n\
+(4865>) /ASCIIHexDecode filter read { 72 eq { 60 0 10 10 rectfill } if } if\n\
+% readhexstring ignores non-hex punctuation per PLRM Sec 8.2\n\
+1 1 8 [1 0 0 -1 0 1] { currentfile 3 string readhexstring pop } false 3 colorimage\n\
+AA-BB!CC\n\
+showpage\n";
+        let doc = open_eps(eps);
+        let list = doc
+            .display_list(0, &PageOptions::default())
+            .expect("display list");
+        let fills = list
+            .events()
+            .filter(|e| matches!(e, Event::FillPath { .. }))
+            .count();
+        assert_eq!(
+            fills, 7,
+            "all 7 languagelevel/version/cmp/cvrs/read checks must pass"
+        );
+        let img = list
+            .events()
+            .find_map(|e| match e {
+                Event::FillImage { image, .. } => Some(image),
+                _ => None,
+            })
+            .expect("expected hex FillImage");
+        let raster = img
+            .decode(
+                ImageRequest {
+                    reduce: 0,
+                    limit: usize::MAX,
+                },
+                &CancelToken::new(),
+            )
+            .expect("decode hex image");
+        let RasterSamples::Eight(px) = &raster.samples else {
+            panic!("expected 8-bit samples");
+        };
+        assert_eq!(px.as_slice(), &[0xAA, 0xBB, 0xCC]);
     }
 }

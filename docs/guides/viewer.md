@@ -4,6 +4,10 @@
 
 It opens every format RuPDF supports, including PDF, EPUB, MOBI, Office documents, SVG, comic archives, images, and remote HTTP/HTTPS URLs. A multi-tab interface provides bounded LRU tile caching, smooth zoom and pan, photo-preserving dark mode, interactive annotation, form, and redaction panels, SyncTeX support, and customizable JSON keymaps.
 
+<p align="center">
+  <img src="../assets/viewer-preview.svg" alt="RuPDF GPU Desktop Viewer preview displaying a scientific PDF with an embedded vector scatter plot" width="960">
+</p>
+
 ---
 
 ## Launching `rupdf-viewer`

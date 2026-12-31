@@ -14,31 +14,35 @@ impl<'a> Bits<'a> {
     }
 
     /// Bits left to read.
+    #[inline(always)]
     pub(crate) fn remaining(&self) -> usize {
         self.data.len() * 8 - self.pos
     }
 
     /// The next `n` bits, at most 32, without consuming them.
+    #[inline(always)]
     pub(crate) fn peek(&self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
-        let tail = self.data.get(self.pos / 8..).unwrap_or_default();
+        let tail = self.data.get(self.pos >> 3..).unwrap_or_default();
         let bytes = tail.first_chunk::<8>().copied().unwrap_or_else(|| {
             let mut padded = [0; 8];
             padded[..tail.len()].copy_from_slice(tail);
             padded
         });
-        let window = u64::from_be_bytes(bytes) << (self.pos % 8);
+        let window = u64::from_be_bytes(bytes) << (self.pos & 7);
         (window >> (64 - n.min(32))) as u32
     }
 
     /// Skips `n` bits, stopping at the end of the data.
+    #[inline(always)]
     pub(crate) fn skip(&mut self, n: usize) {
         self.pos += n.min(self.remaining());
     }
 
     /// Reads `n` bits, at most 32, or `None` when fewer are left.
+    #[inline(always)]
     pub(crate) fn read(&mut self, n: u32) -> Option<u32> {
         if self.remaining() < n as usize {
             return None;
@@ -49,6 +53,7 @@ impl<'a> Bits<'a> {
     }
 
     /// Moves forward to the next byte boundary, unless already on one.
+    #[inline(always)]
     pub(crate) fn align(&mut self) {
         self.pos = self.pos.next_multiple_of(8);
     }

@@ -4,7 +4,7 @@ use std::env;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default pre-release version when `RUPDF_BUILD_VERSION` is unset and `Cargo.toml` is `0.1.0`.
-const DEFAULT_PRERELEASE_VERSION: &str = "0.1.0-beta.3";
+const DEFAULT_PRERELEASE_VERSION: &str = "0.1.0-beta.4";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

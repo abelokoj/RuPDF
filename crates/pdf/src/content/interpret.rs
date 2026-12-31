@@ -23,10 +23,21 @@ use crate::syntax::{Dict, File, Name, Object, Stream};
 pub(super) const MAX_NESTING: usize = 32;
 
 /// Operations carried out for one page, including those of repeated forms.
-pub(super) const MAX_STEPS: usize = 20_000_000;
+pub(super) const MAX_STEPS: usize = 40_000_000;
 
-/// Events recorded for one page.
-const MAX_EVENTS: usize = 8_000_000;
+/// Hard ceiling on recorded events when [`PageOptions::max_events`] is `None`.
+const MAX_EVENTS: usize = 20_000_000;
+
+/// Default upper bound on amplified Form `XObject` expansions (a Form invoked while an ancestor
+/// Form on the call stack has already been entered two or more times on this page).
+///
+/// Stops exponential (`F0 -> 2x F1 -> ...`) and multiplicative (`200x F1 -> 200x F2`) bombs in
+/// milliseconds without blocking 1M-point scatter plots wrapped inside LaTeX or Typst outer Form
+/// `XObject`s (whose outer wrappers execute once and invoke leaf markers).
+const DEFAULT_MAX_AMPLIFIED_FORM_EXPANSIONS: usize = 4_096;
+
+/// Maximum distinct Form `XObject` metadata entries cached per page.
+const MAX_CACHED_FORM_META: usize = 8_192;
 
 /// Flat transparency groups permitted on one page before treating it as a resource bomb.
 /// Kept well above nested Form `XObject` expansion limits so legitimate multi-group pages
@@ -59,19 +70,51 @@ pub(super) enum Stop {
 pub(super) struct InterpretBudgets {
     pub(super) max_form_expansions: Option<usize>,
     pub(super) max_nested_form_expansions: Option<usize>,
+    pub(super) max_amplified_form_expansions: Option<usize>,
     pub(super) max_events: Option<usize>,
     pub(super) max_chars: Option<usize>,
+    pub(super) skip_images_and_clips: bool,
 }
 
 impl InterpretBudgets {
     pub(super) const fn from_options(options: &PageOptions) -> Self {
+        let max_amplified_form_expansions = match options.max_nested_form_expansions {
+            None => None,
+            Some(limit) if limit > rupdf_display::DEFAULT_MAX_NESTED_FORM_EXPANSIONS => Some(limit),
+            Some(limit) if limit < DEFAULT_MAX_AMPLIFIED_FORM_EXPANSIONS => Some(limit),
+            Some(_) => Some(DEFAULT_MAX_AMPLIFIED_FORM_EXPANSIONS),
+        };
         Self {
             max_form_expansions: options.max_form_expansions,
             max_nested_form_expansions: options.max_nested_form_expansions,
+            max_amplified_form_expansions,
             max_events: options.max_events,
             max_chars: options.max_chars,
+            skip_images_and_clips: options.skip_images_and_clips,
         }
     }
+}
+
+/// Cached per-page metadata for a Form `XObject` stream to keep repeated leaf marker invocations
+/// allocation-free in the hot loop.
+#[derive(Clone)]
+struct FormMeta {
+    matrix: Option<Matrix>,
+    own_resources: Option<Arc<Dict>>,
+    struct_parents: Option<i64>,
+    bbox: Option<Rect>,
+    bbox_path: Option<Arc<Path>>,
+    group: Option<Arc<Dict>>,
+    /// True when the Form has no own resources, no transparency group, no `/StructParents`, and
+    /// only safe leaf geometry/state ops (no child streams, text, marks, clips, or `q`/`Q`).
+    is_fast_leaf: bool,
+    /// True when every op is a fill-only path whose control points all lie inside `bbox`, making
+    /// the Form's `BBox` clip provably redundant.
+    bbox_clip_redundant: bool,
+    /// Pre-built single path when an `is_fast_leaf` Form has zero state changes and ends with one
+    /// `PaintPath` operator (the standard matplotlib/Typst/LaTeX scatter marker shape).
+    single_shape: Option<(Arc<Path>, PathPainting)>,
+    ops_len: usize,
 }
 
 /// Destination for emitted events: either an in-memory buffer or a live streaming [`Device`].
@@ -217,6 +260,7 @@ pub(super) struct Interpreter<'a, 'd> {
     /// The streams being drawn, outermost first.
     active: Vec<StreamKey>,
     contents: HashMap<StreamKey, Arc<[Operation]>>,
+    form_meta: HashMap<StreamKey, FormMeta>,
     /// Streams from outside the file, kept because their addresses serve as keys.
     kept_streams: Vec<Arc<Stream>>,
     kept_operations: usize,
@@ -226,7 +270,10 @@ pub(super) struct Interpreter<'a, 'd> {
     pub(super) budgets: InterpretBudgets,
     form_expansions: usize,
     nested_form_expansions: usize,
+    amplified_form_expansions: usize,
     form_depth: usize,
+    form_entry_counts: HashMap<StreamKey, usize>,
+    active_repeated_ancestors: usize,
     transparency_groups: usize,
     transparency_group_page_areas: f64,
     pub(super) chars: usize,
@@ -307,6 +354,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             stopped: None,
             active: Vec::new(),
             contents: HashMap::new(),
+            form_meta: HashMap::new(),
             kept_streams: Vec::new(),
             kept_operations: 0,
             unknown: HashSet::new(),
@@ -315,7 +363,10 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             budgets,
             form_expansions: 0,
             nested_form_expansions: 0,
+            amplified_form_expansions: 0,
             form_depth: 0,
+            form_entry_counts: HashMap::new(),
+            active_repeated_ancestors: 0,
             transparency_groups: 0,
             transparency_group_page_areas: 0.0,
             chars: 0,
@@ -402,15 +453,12 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             return;
         }
         self.recorded += 1;
-        if self
-            .budgets
-            .max_events
-            .is_some_and(|max| self.recorded > max)
-        {
-            self.stop(Stop::BudgetExceeded("page display-list events"));
-            return;
-        }
-        if self.recorded > MAX_EVENTS {
+        if let Some(max) = self.budgets.max_events {
+            if self.recorded > max {
+                self.stop(Stop::BudgetExceeded("page display-list events"));
+                return;
+            }
+        } else if self.recorded > MAX_EVENTS {
             self.stop(Stop::LimitExceeded);
             return;
         }
@@ -470,6 +518,19 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         self.stopped.is_none()
     }
 
+    /// Counts `count` pre-analyzed leaf operations in one step.
+    fn advance_steps(&mut self, count: usize) -> bool {
+        let prev = self.steps;
+        self.steps = self.steps.saturating_add(count.max(1));
+        if self.steps > MAX_STEPS {
+            self.stop(Stop::LimitExceeded);
+        }
+        if (prev / CANCEL_INTERVAL != self.steps / CANCEL_INTERVAL) && self.cancel.is_cancelled() {
+            self.stop(Stop::Cancelled);
+        }
+        self.stopped.is_none()
+    }
+
     /// Returns the operations of a form, pattern, or glyph.
     fn operations(&mut self, key: StreamKey, stream: &Stream) -> Arc<[Operation]> {
         if let Some(known) = self.contents.get(&key) {
@@ -492,6 +553,16 @@ impl<'a, 'd> Interpreter<'a, 'd> {
 
     /// Draws a stream in a frame of its own, clipped to `bbox`.
     pub(super) fn draw_stream(&mut self, stream: &Stream, frame: Frame, bbox: Option<Rect>) {
+        let bbox_path = bbox.map(rect_path);
+        self.draw_stream_with_clip(stream, frame, bbox_path);
+    }
+
+    fn draw_stream_with_clip(
+        &mut self,
+        stream: &Stream,
+        frame: Frame,
+        bbox_path: Option<Arc<Path>>,
+    ) {
         if self.stopped.is_some() {
             return;
         }
@@ -506,9 +577,15 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         let outer = mem::replace(&mut self.frame, frame);
         let ignored = mem::take(&mut self.tags.ignored);
         self.frame.outer_marks = self.tags.depth();
-        if let Some(bbox) = bbox {
+        if !self.budgets.skip_images_and_clips
+            && let Some(path) = bbox_path
+        {
             let transform = self.state().ctm;
-            self.push_clip(rect_clip(bbox, transform));
+            self.push_clip(Event::ClipPath {
+                path,
+                rule: FillRule::NonZero,
+                transform,
+            });
         }
         for operation in operations.iter() {
             if !self.proceed() {
@@ -592,8 +669,16 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             }
             Operation::Restore => self.restore(),
             Operation::PaintPath(painting) => self.paint_path(*painting),
-            Operation::Clip(rule) => self.frame.clip_rule = Some(*rule),
-            _ if operation.builds_path() => self.build_path(operation),
+            Operation::Clip(rule) => {
+                if !self.budgets.skip_images_and_clips {
+                    self.frame.clip_rule = Some(*rule);
+                }
+            }
+            _ if operation.builds_path() => {
+                if !self.budgets.skip_images_and_clips {
+                    self.build_path(operation);
+                }
+            }
             _ if operation.shows_text() => self.show_text(operation),
             Operation::BeginText => {
                 // The last text object may lack its end.
@@ -601,8 +686,16 @@ impl<'a, 'd> Interpreter<'a, 'd> {
                 self.apply(operation);
             }
             Operation::EndText => self.end_text(),
-            Operation::Shading(name) => self.paint_shading(name),
-            Operation::InlineImage(image) => self.draw_image(image),
+            Operation::Shading(name) => {
+                if !self.budgets.skip_images_and_clips {
+                    self.paint_shading(name);
+                }
+            }
+            Operation::InlineImage(image) => {
+                if !self.budgets.skip_images_and_clips {
+                    self.draw_image(image);
+                }
+            }
             Operation::XObject(name) => self.draw_object(name),
             Operation::BeginMarked { tag, properties } => {
                 self.begin_marked(tag, properties.as_ref());
@@ -684,6 +777,10 @@ impl<'a, 'd> Interpreter<'a, 'd> {
 
     fn paint_path(&mut self, painting: PathPainting) {
         self.end_text_group();
+        if self.budgets.skip_images_and_clips {
+            self.frame.clip_rule = None;
+            return;
+        }
         self.rebase_path();
         let mut path = mem::take(&mut self.frame.path);
         let clip = self.frame.clip_rule.take();
@@ -724,7 +821,11 @@ impl<'a, 'd> Interpreter<'a, 'd> {
         let depth = self.tags.depth();
         self.begin_object(&stream.dict);
         match read::name(self.file(), &stream.dict, "Subtype") {
-            Some(kind) if kind == "Image" => self.draw_image(&stream),
+            Some(kind) if kind == "Image" => {
+                if !self.budgets.skip_images_and_clips {
+                    self.draw_image(&stream);
+                }
+            }
             Some(kind) if kind == "PS" => {}
             // Some writers leave the subtype out.
             _ => self.draw_form(&stream),
@@ -748,6 +849,58 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             struct_parents: file.get(&stream.dict, "StructParents").as_int(),
             ..Frame::new(state, resources)
         }
+    }
+
+    /// Returns cached metadata (and parsed operations when needed) for a Form `XObject`.
+    fn get_or_build_form_meta(&mut self, key: StreamKey, stream: &Stream) -> FormMeta {
+        if let Some(meta) = self.form_meta.get(&key) {
+            return meta.clone();
+        }
+        let file = self.file();
+        let matrix = read::matrix(file, &stream.dict, "Matrix");
+        let own_resources = match file.get(&stream.dict, "Resources") {
+            Object::Dict(own) => Some(own),
+            _ => None,
+        };
+        let struct_parents = file.get(&stream.dict, "StructParents").as_int();
+        let bbox = read::rect(file, &stream.dict, "BBox");
+        let bbox_path = bbox.map(rect_path);
+        let group = transparency_group(file, stream);
+
+        let can_be_leaf = group.is_none()
+            && struct_parents.is_none()
+            && own_resources
+                .as_ref()
+                .is_none_or(|res| !res.contains_key("ColorSpace"));
+        let (is_fast_leaf, bbox_clip_redundant, single_shape, ops_len) = if can_be_leaf {
+            let ops = self.operations(key, stream);
+            let analyzed = analyze_leaf_form(&ops, bbox);
+            (
+                analyzed.is_fast_leaf,
+                analyzed.bbox_clip_redundant,
+                analyzed.single_shape,
+                ops.len(),
+            )
+        } else {
+            (false, false, None, 0)
+        };
+
+        let meta = FormMeta {
+            matrix,
+            own_resources,
+            struct_parents,
+            bbox,
+            bbox_path,
+            group,
+            is_fast_leaf,
+            bbox_clip_redundant,
+            single_shape,
+            ops_len,
+        };
+        if self.form_meta.len() < MAX_CACHED_FORM_META {
+            self.form_meta.insert(key, meta.clone());
+        }
+        meta
     }
 
     /// Draws a form in the current user space.
@@ -775,22 +928,161 @@ impl<'a, 'd> Interpreter<'a, 'd> {
                 return;
             }
         }
+        if self.active_repeated_ancestors > 0 {
+            self.amplified_form_expansions += 1;
+            if self
+                .budgets
+                .max_amplified_form_expansions
+                .is_some_and(|max| self.amplified_form_expansions > max)
+            {
+                self.stop(Stop::BudgetExceeded("nested form XObject expansions"));
+                return;
+            }
+        }
+
+        let key = stream_key(stream);
+        let entry_count = self.form_entry_counts.entry(key).or_insert(0);
+        *entry_count += 1;
+        let is_repeated = *entry_count >= 2;
+
+        let meta = self.get_or_build_form_meta(key, stream);
+        let default_cs_unchanged = meta.own_resources.is_none()
+            || (self.defaults.gray.is_none()
+                && self.defaults.rgb.is_none()
+                && self.defaults.cmyk.is_none());
+
+        // Ultra-fast path for repeated leaf marker Forms (e.g. matplotlib/Typst/LaTeX scatter
+        // markers): no transparency group, no child Forms, no default-color-space change, and a
+        // single fixed path with zero state mutations -> zero Frame/StateStack/Path allocations.
+        if default_cs_unchanged && let Some((path, painting)) = &meta.single_shape {
+            let limit = MAX_NESTING.min(self.loader.limits().max_depth);
+            if self.active.contains(&key) || self.active.len() >= limit {
+                self.warn(
+                    "a form, pattern, mask, or glyph contains itself or is nested too deeply",
+                );
+                return;
+            }
+            if !self.advance_steps(meta.ops_len) || self.budgets.skip_images_and_clips {
+                return;
+            }
+            if path.is_empty() {
+                return;
+            }
+            let transform = meta
+                .matrix
+                .map_or(self.state().ctm, |m| m.concat(self.state().ctm));
+            let need_clip = !meta.bbox_clip_redundant && meta.bbox_path.is_some();
+            self.close_mask();
+            if need_clip && let Some(bbox_path) = &meta.bbox_path {
+                self.end_text_group();
+                self.emit(Event::ClipPath {
+                    path: Arc::clone(bbox_path),
+                    rule: FillRule::NonZero,
+                    transform,
+                });
+            }
+            let fill = painting.fill().map(|rule| Shape::Path {
+                path: Arc::clone(path),
+                rule,
+            });
+            let stroke = painting.strokes().then(|| Shape::Stroke {
+                path: Arc::clone(path),
+                style: Arc::clone(&self.state().line),
+            });
+            self.paint_shapes(fill.as_ref(), stroke.as_ref(), transform);
+            self.close_mask();
+            if need_clip {
+                self.emit(Event::PopClip);
+            }
+            return;
+        }
+
+        // Fast path for state-changing leaf Forms (no own resources/default-CS change, group,
+        // text, marks, or child streams): reuse the existing Frame and StateStack capacity.
+        if default_cs_unchanged && meta.is_fast_leaf && self.frame.states.can_save() {
+            let limit = MAX_NESTING.min(self.loader.limits().max_depth);
+            if self.active.contains(&key) || self.active.len() >= limit {
+                self.warn(
+                    "a form, pattern, mask, or glyph contains itself or is nested too deeply",
+                );
+                return;
+            }
+            if self.budgets.skip_images_and_clips {
+                let _ = self.advance_steps(meta.ops_len);
+                return;
+            }
+            let operations = self.operations(key, stream);
+            self.close_mask();
+            self.frame.states.save();
+            if let Some(matrix) = meta.matrix {
+                self.frame.states.current.ctm = matrix.concat(self.frame.states.current.ctm);
+            }
+            let saved_path = mem::take(&mut self.frame.path);
+            let saved_path_ctm = self.frame.path_ctm;
+            let saved_clip_rule = self.frame.clip_rule.take();
+            let saved_base = self.frame.base;
+            self.frame.base = self.frame.states.current.ctm;
+            self.frame.path_ctm = self.frame.base;
+
+            if !meta.bbox_clip_redundant
+                && let Some(bbox_path) = &meta.bbox_path
+            {
+                let transform = self.state().ctm;
+                self.push_clip(Event::ClipPath {
+                    path: Arc::clone(bbox_path),
+                    rule: FillRule::NonZero,
+                    transform,
+                });
+            }
+            for operation in operations.iter() {
+                if !self.proceed() {
+                    break;
+                }
+                self.step(operation);
+            }
+            self.frame.path = saved_path;
+            self.frame.path_ctm = saved_path_ctm;
+            self.frame.clip_rule = saved_clip_rule;
+            self.frame.base = saved_base;
+            self.restore();
+            return;
+        }
+
         let file = self.file();
-        let mut frame = self.form_frame(stream, self.state().clone());
-        let bbox = read::rect(file, &stream.dict, "BBox");
-        let group = transparency_group(file, stream);
+        let mut state = self.state().clone();
+        if let Some(matrix) = meta.matrix {
+            state.ctm = matrix.concat(state.ctm);
+        }
+        state.clips = 0;
+        let resources = meta
+            .own_resources
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.frame.resources));
+        let mut frame = Frame {
+            colors: self.frame.colors,
+            struct_parents: meta.struct_parents,
+            ..Frame::new(state, resources)
+        };
         let defaults = self.enter_resources(&frame.resources);
 
-        let state = self.state();
-        let (alpha, blend_mode) = (state.fill_alpha, state.blend_mode);
-        let is_plain = alpha >= 1.0 && blend_mode == BlendMode::Normal && state.soft_mask.is_none();
+        let cur_state = self.state();
+        let (alpha, blend_mode) = (cur_state.fill_alpha, cur_state.blend_mode);
+        let is_plain =
+            alpha >= 1.0 && blend_mode == BlendMode::Normal && cur_state.soft_mask.is_none();
         let flag = |key: &str| {
-            let value = group.as_ref().map(|group| file.get(group, key));
+            let value = meta.group.as_ref().map(|group| file.get(group, key));
             value.and_then(|value| value.as_bool()) == Some(true)
         };
         let (isolated, knockout) = (flag("I"), flag("K"));
+        let clip_path = (!meta.bbox_clip_redundant)
+            .then(|| meta.bbox_path.clone())
+            .flatten();
+
         self.form_depth += 1;
-        if let Some(group) = &group
+        if is_repeated {
+            self.active_repeated_ancestors += 1;
+        }
+        if let Some(group) = &meta.group
             && !(is_plain && !isolated && !knockout)
         {
             let space = if isolated {
@@ -803,7 +1095,7 @@ impl<'a, 'd> Interpreter<'a, 'd> {
             self.sync_tags();
             self.sync_mask();
             self.begin_group(Group {
-                area: bbox.unwrap_or(Rect::INFINITE),
+                area: meta.bbox.unwrap_or(Rect::INFINITE),
                 transform,
                 space,
                 isolated,
@@ -812,13 +1104,16 @@ impl<'a, 'd> Interpreter<'a, 'd> {
                 alpha,
             });
             if self.stopped.is_none() {
-                self.draw_stream(stream, frame, bbox);
+                self.draw_stream_with_clip(stream, frame, clip_path);
                 self.emit(Event::EndGroup);
             }
         } else {
             // Each object of the form gets the mask by itself.
             self.close_mask();
-            self.draw_stream(stream, frame, bbox);
+            self.draw_stream_with_clip(stream, frame, clip_path);
+        }
+        if is_repeated {
+            self.active_repeated_ancestors = self.active_repeated_ancestors.saturating_sub(1);
         }
         self.form_depth = self.form_depth.saturating_sub(1);
         if let Some(defaults) = defaults {
@@ -895,11 +1190,151 @@ pub(super) fn transparency_group(file: &File, form: &Stream) -> Option<Arc<Dict>
     }
 }
 
-pub(super) fn rect_clip(area: Rect, transform: Matrix) -> Event {
+struct LeafFormAnalysis {
+    is_fast_leaf: bool,
+    bbox_clip_redundant: bool,
+    single_shape: Option<(Arc<Path>, PathPainting)>,
+}
+
+/// Classifies a resource-free, non-group Form `XObject`'s operations to enable allocation-free
+/// execution and provably-redundant `BBox` clip elision on repeated scatter-plot markers.
+fn analyze_leaf_form(ops: &[Operation], bbox: Option<Rect>) -> LeafFormAnalysis {
+    let valid_bbox = bbox.filter(|b| b.is_valid());
+    let mut is_fast_leaf = true;
+    let mut bbox_clip_redundant = valid_bbox.is_some();
+    let mut has_state_change = false;
+    let mut paint_count = 0_usize;
+    let mut single_painting: Option<PathPainting> = None;
+    let mut single_path = Path::new();
+    let mut single_path_ok = true;
+
+    let point_in_bbox = |p: Point| -> bool {
+        valid_bbox.is_some_and(|b| {
+            p.x.is_finite()
+                && p.y.is_finite()
+                && p.x >= b.x0
+                && p.x <= b.x1
+                && p.y >= b.y0
+                && p.y <= b.y1
+        })
+    };
+
+    for op in ops {
+        match op {
+            Operation::MoveTo(p) | Operation::LineTo(p) => {
+                if bbox_clip_redundant && !point_in_bbox(*p) {
+                    bbox_clip_redundant = false;
+                }
+                if single_path_ok && paint_count == 0 {
+                    extend_path(&mut single_path, op);
+                } else {
+                    single_path_ok = false;
+                }
+            }
+            Operation::CurveTo(p1, p2, p3) => {
+                if bbox_clip_redundant
+                    && !(point_in_bbox(*p1) && point_in_bbox(*p2) && point_in_bbox(*p3))
+                {
+                    bbox_clip_redundant = false;
+                }
+                if single_path_ok && paint_count == 0 {
+                    extend_path(&mut single_path, op);
+                } else {
+                    single_path_ok = false;
+                }
+            }
+            Operation::CurveFromCurrent(p1, p2) | Operation::CurveToFinal(p1, p2) => {
+                if bbox_clip_redundant && !(point_in_bbox(*p1) && point_in_bbox(*p2)) {
+                    bbox_clip_redundant = false;
+                }
+                if single_path_ok && paint_count == 0 {
+                    extend_path(&mut single_path, op);
+                } else {
+                    single_path_ok = false;
+                }
+            }
+            Operation::ClosePath => {
+                if single_path_ok && paint_count == 0 {
+                    single_path.close();
+                } else {
+                    single_path_ok = false;
+                }
+            }
+            Operation::Rectangle {
+                origin,
+                width,
+                height,
+            } => {
+                let opposite = Point::new(origin.x + width, origin.y + height);
+                if bbox_clip_redundant && !(point_in_bbox(*origin) && point_in_bbox(opposite)) {
+                    bbox_clip_redundant = false;
+                }
+                if single_path_ok && paint_count == 0 {
+                    extend_path(&mut single_path, op);
+                } else {
+                    single_path_ok = false;
+                }
+            }
+            Operation::PaintPath(painting) => {
+                if painting.strokes() {
+                    bbox_clip_redundant = false;
+                }
+                paint_count += 1;
+                if paint_count == 1 && single_path_ok {
+                    if painting.closes() {
+                        single_path.close();
+                    }
+                    single_painting = Some(*painting);
+                } else {
+                    single_path_ok = false;
+                }
+            }
+            Operation::Gray(_, _) | Operation::Rgb(_, _) | Operation::Cmyk(_, _) => {
+                has_state_change = true;
+                single_path_ok = false;
+            }
+            Operation::LineWidth(_)
+            | Operation::LineCap(_)
+            | Operation::LineJoin(_)
+            | Operation::MiterLimit(_)
+            | Operation::Dash { .. }
+            | Operation::Flatness(_)
+            | Operation::Concat(_) => {
+                has_state_change = true;
+                bbox_clip_redundant = false;
+                single_path_ok = false;
+            }
+            _ => {
+                is_fast_leaf = false;
+                bbox_clip_redundant = false;
+                single_path_ok = false;
+                break;
+            }
+        }
+    }
+
+    let single_shape = if is_fast_leaf && !has_state_change && single_path_ok && paint_count == 1 {
+        single_painting.map(|painting| (Arc::new(single_path), painting))
+    } else {
+        None
+    };
+
+    LeafFormAnalysis {
+        is_fast_leaf,
+        bbox_clip_redundant,
+        single_shape,
+    }
+}
+
+fn rect_path(area: Rect) -> Arc<Path> {
     let mut path = Path::new();
     path.rect(area);
+    Arc::new(path)
+}
+
+pub(super) fn rect_clip(area: Rect, transform: Matrix) -> Event {
     Event::ClipPath {
-        path: Arc::new(path),
+        path: rect_path(area),
         rule: FillRule::NonZero,
         transform,
     }

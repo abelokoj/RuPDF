@@ -153,41 +153,55 @@ pub fn preview_redaction_matches(
 
         let folded_space = build_folded_text(&extracted.text, false);
         let folded_dehyphen = build_folded_text(&extracted.text, true);
+        let folded_winansi_soft = build_winansi_soft_hyphen_folded(&extracted);
+        let folded_spaced = build_wide_spaced_folded(&extracted, false);
+        let folded_synthetic_spaced = build_wide_spaced_folded(&extracted, true);
 
         let mut seen_spans: HashSet<(usize, usize, String)> = HashSet::new();
         for query in &compiled {
             let mut orig_spans: Vec<(usize, usize)> = Vec::new();
+            let mut collect_from = |folded: &FoldedText| {
+                for (s, e) in query.find_spans(&folded.text) {
+                    if let Some(mapped) = folded.map_span(s, e) {
+                        orig_spans.push(mapped);
+                    }
+                }
+            };
             match &query.kind {
                 CompiledQueryKind::Literal(_) => {
-                    for (s, e) in query.find_spans(&folded_space.text) {
-                        if let Some(mapped) = folded_space.map_span(s, e) {
-                            orig_spans.push(mapped);
-                        }
+                    collect_from(&folded_space);
+                    collect_from(&folded_dehyphen);
+                    if let Some(f) = &folded_winansi_soft {
+                        collect_from(f);
                     }
-                    for (s, e) in query.find_spans(&folded_dehyphen.text) {
-                        if let Some(mapped) = folded_dehyphen.map_span(s, e) {
-                            orig_spans.push(mapped);
-                        }
+                    if let Some(f) = &folded_spaced {
+                        collect_from(f);
+                    }
+                    if let Some(f) = &folded_synthetic_spaced {
+                        collect_from(f);
                     }
                 }
                 CompiledQueryKind::Regex(_) => {
                     orig_spans.extend(query.find_spans(&extracted.text));
-                    for (s, e) in query.find_spans(&folded_space.text) {
-                        if let Some(mapped) = folded_space.map_span(s, e) {
-                            orig_spans.push(mapped);
-                        }
+                    collect_from(&folded_space);
+                    collect_from(&folded_dehyphen);
+                    if let Some(f) = &folded_winansi_soft {
+                        collect_from(f);
                     }
-                    for (s, e) in query.find_spans(&folded_dehyphen.text) {
-                        if let Some(mapped) = folded_dehyphen.map_span(s, e) {
-                            orig_spans.push(mapped);
-                        }
+                    if let Some(f) = &folded_spaced {
+                        collect_from(f);
+                    }
+                    if let Some(f) = &folded_synthetic_spaced {
+                        collect_from(f);
                     }
                 }
                 CompiledQueryKind::Pii(_) => {
-                    for (s, e) in query.find_spans(&folded_space.text) {
-                        if let Some(mapped) = folded_space.map_span(s, e) {
-                            orig_spans.push(mapped);
-                        }
+                    collect_from(&folded_space);
+                    if let Some(f) = &folded_winansi_soft {
+                        collect_from(f);
+                    }
+                    if let Some(f) = &folded_spaced {
+                        collect_from(f);
                     }
                 }
             }
@@ -254,6 +268,18 @@ pub fn redact_by_queries(
             }
         }
     }
+    if options.scrub_metadata || options.scrub_structure {
+        for query in queries {
+            if let RedactionQuery::Literal(lit) = query {
+                let trimmed = lit.trim();
+                if !trimmed.is_empty()
+                    && !effective_options.extra_terms.iter().any(|t| t == trimmed)
+                {
+                    effective_options.extra_terms.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
 
     let (redacted_file, report) = redact(file, loader, &areas, &effective_options, cancel)?;
     Ok((redacted_file, matches, report))
@@ -263,6 +289,9 @@ struct PositionedChar {
     byte_start: usize,
     byte_end: usize,
     rect: Option<Rect>,
+    /// True when this character originated from `WinAnsi` single-byte code `0xAD` (`sfthyphen`),
+    /// which font encodings decode as `'-'` (`U+002D`) for rendering.
+    is_winansi_soft_hyphen: bool,
 }
 
 struct ExtractedPageText {
@@ -290,6 +319,7 @@ fn extract_page_chars(
                 byte_start: start,
                 byte_end: self.text.len(),
                 rect: None,
+                is_winansi_soft_hyphen: false,
             });
         }
     }
@@ -313,6 +343,14 @@ fn extract_page_chars(
                     if glyph_text.is_empty() {
                         return;
                     }
+                    let is_winansi_soft_hyphen =
+                        code.code == 0xAD && code.len == 1 && glyph_text == "-";
+                    let is_ignorable_glyph = glyph_text.chars().all(is_ignorable_search_char);
+                    let prev_was_ignorable = self
+                        .text
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_ignorable_search_char);
                     let advance = match (mode, &code.vertical) {
                         (WritingMode::Vertical, Some(v)) => v.advance,
                         _ => code.width,
@@ -335,7 +373,9 @@ fn extract_page_chars(
                             if !self.text.ends_with('\n') {
                                 self.push_separator('\n');
                             }
-                        } else if dx > ref_h * 0.22
+                        } else if !is_ignorable_glyph
+                            && !prev_was_ignorable
+                            && dx > ref_h * 0.22
                             && !self.text.ends_with(|c: char| c.is_whitespace())
                             && !glyph_text.starts_with(char::is_whitespace)
                         {
@@ -360,6 +400,7 @@ fn extract_page_chars(
                             byte_start: start,
                             byte_end: self.text.len(),
                             rect: Some(rect),
+                            is_winansi_soft_hyphen,
                         });
                     }
                     self.last_end = Some(end_pt);
@@ -515,15 +556,22 @@ const fn is_horizontal_space(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\u{00A0}' | '\u{2007}' | '\u{202F}')
 }
 
+const fn is_ignorable_search_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' | '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'
+    )
+}
+
 fn normalize_literal_needle(needle: &str) -> String {
     let folded = build_folded_text(needle, true);
     folded.text.trim().to_lowercase()
 }
 
 /// Builds a normalized search projection over `raw` that maps NBSP and line breaks to single
-/// spaces, strips soft hyphens (`U+00AD`), expands common Latin ligatures (`U+FB00..=U+FB06`),
-/// and optionally joins line-end hard hyphens (`<alpha>-\n<alpha>`), while preserving exact
-/// byte-span mappings back to `raw`.
+/// spaces, strips soft hyphens (`U+00AD`) and zero-width format characters, expands common Latin
+/// ligatures (`U+FB00..=U+FB06`), and optionally joins line-end hard hyphens (`<alpha>-\n<alpha>`),
+/// while preserving exact byte-span mappings back to `raw`.
 fn build_folded_text(raw: &str, join_hard_hyphens: bool) -> FoldedText {
     let chars: Vec<(usize, usize, char)> = raw
         .char_indices()
@@ -538,8 +586,9 @@ fn build_folded_text(raw: &str, join_hard_hyphens: bool) -> FoldedText {
     while i < chars.len() {
         let (orig_start, orig_end, ch) = chars[i];
 
-        // Soft hyphen (U+00AD): always drop; if followed by a line break, drop the break too.
-        if ch == '\u{00AD}' {
+        // Soft hyphen (U+00AD) and zero-width format chars: always drop; if followed by a line
+        // break, drop the break too.
+        if is_ignorable_search_char(ch) {
             let mut end_byte = orig_end;
             let mut k = i + 1;
             while k < chars.len() && is_horizontal_space(chars[k].2) {
@@ -621,6 +670,327 @@ fn build_folded_text(raw: &str, join_hard_hyphens: bool) -> FoldedText {
     }
 
     FoldedText { text, spans }
+}
+
+fn char_at(extracted: &ExtractedPageText, pos: &PositionedChar) -> Option<char> {
+    extracted
+        .text
+        .get(pos.byte_start..pos.byte_end)
+        .and_then(|s| s.chars().next())
+}
+
+/// Builds a folded projection treating `WinAnsi` `0xAD` (`sfthyphen`) glyphs as soft hyphens so
+/// words split with `WinAnsi` `\255` match without breaking literal hard-hyphen (`0x2D`) searches.
+fn build_winansi_soft_hyphen_folded(extracted: &ExtractedPageText) -> Option<FoldedText> {
+    if !extracted.chars.iter().any(|c| c.is_winansi_soft_hyphen) {
+        return None;
+    }
+    let chars = &extracted.chars;
+    let mut text = String::with_capacity(extracted.text.len());
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    let mut last_was_space = false;
+
+    while i < chars.len() {
+        let cur = &chars[i];
+        let Some(ch) = char_at(extracted, cur) else {
+            i += 1;
+            continue;
+        };
+        if cur.is_winansi_soft_hyphen || is_ignorable_search_char(ch) {
+            let mut end_byte = cur.byte_end;
+            let mut k = i + 1;
+            while k < chars.len() && char_at(extracted, &chars[k]).is_some_and(is_horizontal_space)
+            {
+                k += 1;
+            }
+            if k < chars.len() && char_at(extracted, &chars[k]) == Some('\n') {
+                end_byte = chars[k].byte_end;
+                k += 1;
+                while k < chars.len()
+                    && char_at(extracted, &chars[k]).is_some_and(is_horizontal_space)
+                {
+                    end_byte = chars[k].byte_end;
+                    k += 1;
+                }
+                i = k;
+            } else {
+                i += 1;
+            }
+            if let Some(last) = spans.last_mut() {
+                last.3 = last.3.max(end_byte);
+            }
+            continue;
+        }
+        if let Some(expanded) = expand_latin_ligature(ch) {
+            for exp_ch in expanded.chars() {
+                let ns = text.len();
+                text.push(exp_ch);
+                spans.push((ns, text.len(), cur.byte_start, cur.byte_end));
+            }
+            last_was_space = false;
+            i += 1;
+            continue;
+        }
+        if is_foldable_space(ch) {
+            if last_was_space {
+                if let Some(last) = spans.last_mut() {
+                    last.3 = last.3.max(cur.byte_end);
+                }
+            } else {
+                let ns = text.len();
+                text.push(' ');
+                spans.push((ns, text.len(), cur.byte_start, cur.byte_end));
+                last_was_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        let ns = text.len();
+        text.push(ch);
+        spans.push((ns, text.len(), cur.byte_start, cur.byte_end));
+        last_was_space = false;
+        i += 1;
+    }
+
+    Some(FoldedText { text, spans })
+}
+
+struct LineToken {
+    start_idx: usize,
+    end_idx: usize,
+    visible_len: usize,
+    x0: f32,
+    x1: f32,
+    has_rect: bool,
+    preceded_by_synthetic_only: bool,
+}
+
+fn collect_line_tokens(
+    extracted: &ExtractedPageText,
+    line_start: usize,
+    line_end: usize,
+) -> Vec<LineToken> {
+    let mut tokens: Vec<LineToken> = Vec::new();
+    let mut current: Option<LineToken> = None;
+    let mut sep_has_literal_space = false;
+
+    for idx in line_start..line_end {
+        let pos = &extracted.chars[idx];
+        let Some(ch) = char_at(extracted, pos) else {
+            continue;
+        };
+        if is_horizontal_space(ch) {
+            if let Some(tok) = current.take() {
+                tokens.push(tok);
+            }
+            if pos.rect.is_some() {
+                sep_has_literal_space = true;
+            }
+            continue;
+        }
+        if is_ignorable_search_char(ch) || pos.is_winansi_soft_hyphen {
+            if let Some(tok) = &mut current {
+                tok.end_idx = idx + 1;
+            }
+            continue;
+        }
+        let added_len = expand_latin_ligature(ch).map_or(1, str::len);
+        match &mut current {
+            Some(tok) => {
+                tok.end_idx = idx + 1;
+                tok.visible_len += added_len;
+                if let Some(r) = pos.rect {
+                    if tok.has_rect {
+                        tok.x0 = tok.x0.min(r.x0);
+                        tok.x1 = tok.x1.max(r.x1);
+                    } else {
+                        tok.x0 = r.x0;
+                        tok.x1 = r.x1;
+                        tok.has_rect = true;
+                    }
+                }
+            }
+            None => {
+                let (x0, x1, has_rect) = pos.rect.map_or((0.0, 0.0, false), |r| (r.x0, r.x1, true));
+                current = Some(LineToken {
+                    start_idx: idx,
+                    end_idx: idx + 1,
+                    visible_len: added_len,
+                    x0,
+                    x1,
+                    has_rect,
+                    preceded_by_synthetic_only: !sep_has_literal_space,
+                });
+                sep_has_literal_space = false;
+            }
+        }
+    }
+    if let Some(tok) = current {
+        tokens.push(tok);
+    }
+    tokens
+}
+
+fn mark_wide_spaced_joins(
+    tokens: &[LineToken],
+    synthetic_only_allow_pairs: bool,
+) -> (Vec<bool>, bool) {
+    let mut join_after = vec![false; tokens.len()];
+    let mut any_joined = false;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        let (run_end, gap_mult, step_mult) = if synthetic_only_allow_pairs {
+            if tokens[i].visible_len > 2 {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < tokens.len()
+                && tokens[j].visible_len <= 2
+                && tokens[j].preceded_by_synthetic_only
+            {
+                j += 1;
+            }
+            let single_count = tokens[i..j].iter().filter(|t| t.visible_len == 1).count();
+            if j - i < 3 || single_count < 2 {
+                i = j;
+                continue;
+            }
+            (j, 2.2_f32, 1.85_f32)
+        } else {
+            if tokens[i].visible_len != 1 {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < tokens.len() && tokens[j].visible_len == 1 {
+                j += 1;
+            }
+            if j - i < 3 {
+                i = j;
+                continue;
+            }
+            (j, 1.9_f32, 1.65_f32)
+        };
+
+        let mut gaps: Vec<f32> = Vec::new();
+        let mut steps: Vec<f32> = Vec::new();
+        for pair in tokens[i..run_end].windows(2) {
+            if pair[0].has_rect && pair[1].has_rect {
+                let gap = pair[1].x0 - pair[0].x1;
+                let step = pair[1].x0 - pair[0].x0;
+                if gap > 0.0 {
+                    gaps.push(gap);
+                }
+                if step > 0.0 {
+                    steps.push(step);
+                }
+            }
+        }
+        gaps.sort_by(f32::total_cmp);
+        steps.sort_by(f32::total_cmp);
+        let base_gap = gaps.get(gaps.len() / 3).copied().unwrap_or(0.0).max(2.0);
+        let base_step = steps.get(steps.len() / 3).copied().unwrap_or(0.0).max(2.0);
+
+        let has_synthetic_intra = !synthetic_only_allow_pairs
+            && tokens[i + 1..run_end]
+                .iter()
+                .any(|t| t.preceded_by_synthetic_only);
+
+        for k in i..run_end.saturating_sub(1) {
+            let explicit_word_space =
+                has_synthetic_intra && !tokens[k + 1].preceded_by_synthetic_only;
+            let is_word_gap = explicit_word_space
+                || (run_end - i >= 4
+                    && tokens[k].has_rect
+                    && tokens[k + 1].has_rect
+                    && (tokens[k + 1].x0 - tokens[k].x1) > base_gap * gap_mult
+                    && (tokens[k + 1].x0 - tokens[k].x1) > 4.0
+                    && (tokens[k + 1].x0 - tokens[k].x0) > base_step * step_mult);
+            if !is_word_gap {
+                join_after[k] = true;
+                any_joined = true;
+            }
+        }
+        i = run_end;
+    }
+
+    (join_after, any_joined)
+}
+
+/// Normalizes wide letter-spaced runs within each line (such as `S  E  C  R  E  T` produced by
+/// large `Tc`, `TJ` kerning, `Td` steps, or literal spaces) into contiguous words while preserving
+/// exact original byte-span mappings back to `extracted.text` for tight glyph-box redaction.
+fn build_wide_spaced_folded(
+    extracted: &ExtractedPageText,
+    synthetic_only_allow_pairs: bool,
+) -> Option<FoldedText> {
+    let chars = &extracted.chars;
+    let mut text = String::with_capacity(extracted.text.len());
+    let mut spans: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(chars.len());
+    let mut any_joined = false;
+
+    let mut line_start = 0usize;
+    while line_start < chars.len() {
+        let mut line_end = line_start;
+        while line_end < chars.len() && char_at(extracted, &chars[line_end]) != Some('\n') {
+            line_end += 1;
+        }
+        let tokens = collect_line_tokens(extracted, line_start, line_end);
+        let (join_after, line_joined) = mark_wide_spaced_joins(&tokens, synthetic_only_allow_pairs);
+        if line_joined {
+            any_joined = true;
+        }
+
+        if !tokens.is_empty() {
+            if !text.is_empty() && !text.ends_with(' ') {
+                let sep_byte = line_start
+                    .checked_sub(1)
+                    .and_then(|idx| chars.get(idx))
+                    .map_or((0, 0), |c| (c.byte_start, c.byte_end));
+                let ns = text.len();
+                text.push(' ');
+                spans.push((ns, text.len(), sep_byte.0, sep_byte.1));
+            }
+            for (t_idx, tok) in tokens.iter().enumerate() {
+                for pos in &chars[tok.start_idx..tok.end_idx] {
+                    let Some(ch) = char_at(extracted, pos) else {
+                        continue;
+                    };
+                    if is_ignorable_search_char(ch) || pos.is_winansi_soft_hyphen {
+                        if let Some(last) = spans.last_mut() {
+                            last.3 = last.3.max(pos.byte_end);
+                        }
+                        continue;
+                    }
+                    if let Some(expanded) = expand_latin_ligature(ch) {
+                        for exp_ch in expanded.chars() {
+                            let ns = text.len();
+                            text.push(exp_ch);
+                            spans.push((ns, text.len(), pos.byte_start, pos.byte_end));
+                        }
+                    } else {
+                        let ns = text.len();
+                        text.push(ch);
+                        spans.push((ns, text.len(), pos.byte_start, pos.byte_end));
+                    }
+                }
+                if t_idx + 1 < tokens.len() && !join_after[t_idx] {
+                    let sep_start = chars[tok.end_idx.saturating_sub(1)].byte_end;
+                    let sep_end = chars[tokens[t_idx + 1].start_idx].byte_start;
+                    let ns = text.len();
+                    text.push(' ');
+                    spans.push((ns, text.len(), sep_start, sep_end));
+                }
+            }
+        }
+
+        line_start = (line_end + 1).min(chars.len());
+    }
+
+    any_joined.then_some(FoldedText { text, spans })
 }
 
 fn find_literal_case_insensitive(haystack: &str, needle_lower: &str) -> Vec<(usize, usize)> {
@@ -2706,7 +3076,8 @@ mod tests {
     use rupdf_font::cmap::NoCMaps;
 
     use super::*;
-    use crate::protect::testing::{page_file, page_text};
+    use crate::protect::testing::{page_file, page_text, stream};
+    use crate::protect::verify_redacted_bytes;
     use crate::resource::LoaderOptions;
 
     fn test_loader(file: &File) -> Loader {
@@ -2946,5 +3317,158 @@ mod tests {
         assert_eq!(re.find_all("xx ababab yy"), vec![(3, 9)]);
         assert_eq!(re.find_all("xx abab yy"), vec![(3, 7)]);
         assert!(re.find_all("xx ab yy").is_empty());
+    }
+
+    #[test]
+    fn redacts_wide_letter_spacing_via_tc_tj_td_and_literal_spaces_without_false_positives() {
+        let font = "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj\n";
+        let cases = [
+            ("Tc", "BT /F1 12 Tf 10 Tc 10 60 Td (SECRET) Tj ET"),
+            (
+                "TJ",
+                "BT /F1 12 Tf 10 60 Td [(S) -900 (E) -900 (C) -900 (R) -900 (E) -900 (T)] TJ ET",
+            ),
+            (
+                "Td",
+                "BT /F1 12 Tf 10 60 Td (S) Tj 18 0 Td (E) Tj 18 0 Td (C) Tj 18 0 Td (R) Tj 18 0 Td (E) Tj 18 0 Td (T) Tj ET",
+            ),
+            (
+                "literal_spaces",
+                "BT /F1 12 Tf 10 60 Td (Keep S  E  C  R  E  T done) Tj ET",
+            ),
+        ];
+
+        for (label, content) in cases {
+            let file = page_file("/Resources << /Font << /F1 5 0 R >> >>", content, font);
+            let loader = test_loader(&file);
+            let queries = vec![RedactionQuery::Literal("SECRET".to_owned())];
+            let (clean, hits, report) = redact_by_queries(
+                &file,
+                &loader,
+                &queries,
+                &RedactOptions::default(),
+                &CancelToken::default(),
+            )
+            .expect("redacts wide-spaced secret");
+            assert_eq!(hits.len(), 1, "case {label}: expected 1 hit, got {hits:?}");
+            assert!(
+                report.removed_glyphs >= 6,
+                "case {label}: expected all 6 glyphs removed, got {}",
+                report.removed_glyphs
+            );
+            verify_redacted_bytes(clean.source(), &["SECRET".to_owned()])
+                .expect("post-save verification must pass");
+            if label == "literal_spaces" {
+                let remaining = page_text(&clean, 0);
+                assert!(
+                    remaining.contains("Keep") && remaining.contains("done"),
+                    "surrounding words must survive: {remaining}"
+                );
+            }
+        }
+
+        // Multi-word wide-spaced phrase ("TOP SECRET" with wider word gap) matches cleanly.
+        let multi = page_file(
+            "/Resources << /Font << /F1 5 0 R >> >>",
+            "BT /F1 12 Tf 10 Tc 10 60 Td (TOP SECRET) Tj ET",
+            font,
+        );
+        let multi_loader = test_loader(&multi);
+        let multi_hits = preview_redaction_matches(
+            &multi,
+            &multi_loader,
+            &[RedactionQuery::Literal("TOP SECRET".to_owned())],
+            &CancelToken::default(),
+        )
+        .expect("previews multi-word wide-spaced phrase");
+        assert_eq!(multi_hits.len(), 1, "multi_hits: {multi_hits:?}");
+
+        // Normal prose with short words must NOT falsely glue across literal spaces.
+        let prose = page_file(
+            "/Resources << /Font << /F1 5 0 R >> >>",
+            "BT /F1 12 Tf 10 60 Td (I am a cat) Tj ET",
+            font,
+        );
+        let prose_loader = test_loader(&prose);
+        let false_hits = preview_redaction_matches(
+            &prose,
+            &prose_loader,
+            &[RedactionQuery::Literal("iama".to_owned())],
+            &CancelToken::default(),
+        )
+        .expect("previews prose");
+        assert!(
+            false_hits.is_empty(),
+            "normal prose must not glue words: {false_hits:?}"
+        );
+    }
+
+    #[test]
+    fn redacts_soft_hyphen_u00ad_winansi_0xad_and_zwsp_in_words() {
+        // 1. Unicode U+00AD via ToUnicode CMap (mid-word AND across line break) plus U+200B ZWSP.
+        let cmap = "1 begincodespacerange <00> <ff> endcodespacerange \
+                    2 beginbfchar <01> <00AD> <02> <200B> endbfchar";
+        let cmap_stream = stream("", cmap);
+        let extra = format!(
+            "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >> endobj \
+             6 0 obj {cmap_stream} endobj"
+        );
+        let cases = [
+            (
+                "u00ad_inline",
+                "BT /F1 12 Tf 10 70 Td (Keep SEC\\001RET safe) Tj ET",
+            ),
+            (
+                "u00ad_line_break",
+                "BT /F1 12 Tf 10 70 Td (SEC\\001) Tj 0 -18 Td (RET) Tj ET",
+            ),
+            (
+                "u200b_zwsp",
+                "BT /F1 12 Tf 10 70 Td (Keep SEC\\002RET safe) Tj ET",
+            ),
+        ];
+        for (label, content) in cases {
+            let file = page_file("/Resources << /Font << /F1 5 0 R >> >>", content, &extra);
+            let loader = test_loader(&file);
+            let (clean, hits, report) = redact_by_queries(
+                &file,
+                &loader,
+                &[RedactionQuery::Literal("SECRET".to_owned())],
+                &RedactOptions::default(),
+                &CancelToken::default(),
+            )
+            .expect("redacts soft-hyphenated word");
+            assert_eq!(hits.len(), 1, "case {label}: expected 1 hit, got {hits:?}");
+            assert!(
+                report.removed_glyphs >= 7,
+                "case {label}: expected all glyphs incl. soft hyphen removed, got {}",
+                report.removed_glyphs
+            );
+            verify_redacted_bytes(clean.source(), &["SECRET".to_owned()])
+                .expect("post-save verification must pass");
+        }
+
+        // 2. WinAnsi byte 0xAD (\255, sfthyphen) without ToUnicode.
+        let winansi_font = "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj\n";
+        let winansi_file = page_file(
+            "/Resources << /Font << /F1 5 0 R >> >>",
+            "BT /F1 12 Tf 10 70 Td (Keep SEC\\255RET safe) Tj ET",
+            winansi_font,
+        );
+        let winansi_loader = test_loader(&winansi_file);
+        let (clean, hits, report) = redact_by_queries(
+            &winansi_file,
+            &winansi_loader,
+            &[RedactionQuery::Literal("SECRET".to_owned())],
+            &RedactOptions::default(),
+            &CancelToken::default(),
+        )
+        .expect("redacts WinAnsi 0xAD soft hyphen");
+        assert_eq!(hits.len(), 1, "expected WinAnsi 0xAD hit: {hits:?}");
+        assert!(report.removed_glyphs >= 7);
+        let remaining = page_text(&clean, 0);
+        assert!(remaining.contains("Keep") && remaining.contains("safe"));
+        verify_redacted_bytes(clean.source(), &["SECRET".to_owned()])
+            .expect("WinAnsi 0xAD redaction must pass verification");
     }
 }

@@ -2,7 +2,7 @@
 //! (ISO 32000-2, 9.7).
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use rupdf_core::Point;
 use rupdf_core::text::{self, Encoding};
@@ -49,6 +49,10 @@ pub(super) struct CompositeFont {
     has_explicit_dw: bool,
     /// Advance, then the origin, for vertical writing.
     vertical: Option<(Metrics<3>, [f32; 2])>,
+    /// Lock-free 256-entry direct-indexed cache for low codes (`0..256`) of byte length `fast_len`
+    /// (`2` for `Identity-H`/`Identity-V`, `1` otherwise), avoiding `RwLock` + `HashMap` on ASCII.
+    fast_low: Box<[OnceLock<CharCode>; 256]>,
+    fast_len: u8,
     /// Finding the text of a character can be slow, so each is only looked up once.
     remembered: RwLock<HashMap<(u32, usize), CharCode>>,
 }
@@ -200,6 +204,17 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
         (Metrics::read(scope, inner, "W2"), default)
     });
     let explicit_dw = scope.number(inner, "DW");
+    let fast_len = if matches!(
+        codes,
+        Codes::CMap {
+            is_identity_two_byte: true,
+            ..
+        }
+    ) {
+        2
+    } else {
+        1
+    };
     let composite = CompositeFont {
         font,
         is_embedded,
@@ -213,6 +228,12 @@ pub(super) fn load(scope: &Scope<'_>, dict: &Dict) -> Result<(PdfFont, usize), R
         has_explicit_dw: explicit_dw.is_some(),
         vertical,
         cid_to_glyph,
+        fast_low: (0..256)
+            .map(|_| OnceLock::new())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("0..256 yields exactly 256 entries"),
+        fast_len,
         remembered: RwLock::default(),
     };
     let cost = cost
@@ -561,6 +582,14 @@ impl CompositeFont {
     /// Reads the first character of a string that is not empty.
     pub(super) fn next(&self, bytes: &[u8]) -> CharCode {
         let (raw_code, raw_len) = self.codes.next_raw(bytes);
+        if raw_len == usize::from(self.fast_len) && raw_code < 256 {
+            return self.fast_low[raw_code as usize]
+                .get_or_init(|| {
+                    let code = self.codes.resolve(bytes, raw_code, raw_len);
+                    self.character(&code)
+                })
+                .clone();
+        }
         let key = (raw_code, raw_len);
         let known = self.remembered.read().expect("lock poisoned");
         if let Some(character) = known.get(&key) {
@@ -576,15 +605,30 @@ impl CompositeFont {
         character
     }
 
-    /// Decodes every character in `bytes`, holding at most one read lock per string on cache hits.
+    /// Decodes every character in `bytes`, using the lock-free 256-entry fast table for low codes
+    /// and holding at most one read lock per string for higher `HashMap` hits.
     pub(super) fn for_each_code(&self, mut bytes: &[u8], mut visit: impl FnMut(&CharCode)) {
         if bytes.is_empty() {
             return;
         }
-        let mut guard = Some(self.remembered.read().expect("lock poisoned"));
+        let mut guard = None;
+        let fast_len = usize::from(self.fast_len);
         while !bytes.is_empty() {
             let (raw_code, raw_len) = self.codes.next_raw(bytes);
+            if raw_len == fast_len && raw_code < 256 {
+                let character = self.fast_low[raw_code as usize].get_or_init(|| {
+                    let code = self.codes.resolve(bytes, raw_code, raw_len);
+                    self.character(&code)
+                });
+                let step = character.len.max(1);
+                visit(character);
+                bytes = bytes.get(step..).unwrap_or_default();
+                continue;
+            }
             let key = (raw_code, raw_len);
+            if guard.is_none() {
+                guard = Some(self.remembered.read().expect("lock poisoned"));
+            }
             if let Some(character) = guard.as_ref().and_then(|known| known.get(&key)) {
                 let step = character.len.max(1);
                 visit(character);
@@ -603,9 +647,6 @@ impl CompositeFont {
             let step = character.len.max(1);
             visit(&character);
             bytes = bytes.get(step..).unwrap_or_default();
-            if !bytes.is_empty() {
-                guard = Some(self.remembered.read().expect("lock poisoned"));
-            }
         }
     }
 

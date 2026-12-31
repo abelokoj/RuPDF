@@ -5,6 +5,7 @@ use std::fs::{self, File as FsFile};
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
@@ -38,16 +39,21 @@ use rupdf_render::{
     Pixmap, RasterDevice, RenderOptions, RenderScratch, Renderer, Samples, Screen, Splitting,
     autowarp, deskew,
 };
+use rupdf_stext::{
+    ImageOutput, OutputFormat as StextFormat, OutputOptions as StextOutputOptions, ReadingOrder,
+    StextOptions, TextPage, TextWriter,
+};
 use serde_json::{Value, json};
 
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     OpenOptionFlags, ParsedColorSpace, RunIo, TargetFormat, build_open_options,
-    format_page_error_with_hint, hex_lower, is_avif_file, is_null_output, is_pixmap_blank,
-    is_stext_backed_format, merged_resource_dirs, page_options_with_form_limit, parse_byte_size,
-    parse_colorspace, parse_hex_rgb, parse_reading_order_arg, pixmap_image_header,
-    pixmap_into_image_data, resolve_max_form_expansions,
+    extract_pdf_text_page_direct, format_page_error_with_hint, hex_lower, is_avif_file,
+    is_null_output, is_pixmap_blank, is_stext_backed_format, merged_resource_dirs,
+    page_options_for_stext_format, page_options_with_form_limit, parse_byte_size, parse_colorspace,
+    parse_hex_rgb, parse_reading_order_arg, pixmap_image_header, pixmap_into_image_data,
+    resolve_max_form_expansions,
 };
 use crate::pages::parse_page_ranges;
 
@@ -332,6 +338,8 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         clip_filter,
         disable_icc,
         max_form_expansions,
+        skip_system_fonts: false,
+        skip_images_and_clips: false,
     };
 
     if let Some(sep_dir) = parsed.long_value("separations") {
@@ -652,14 +660,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             base_render_opts.cancel = doc.cancel_token().clone();
             let render_diagnostics = base_render_opts.diagnostics.clone();
 
-            type RendererCacheKey = ([u32; 6], Vec<String>);
             let base_renderer = Renderer::new(base_render_opts.clone());
-            let renderer_cache: Mutex<HashMap<RendererCacheKey, Renderer>> =
-                Mutex::new(HashMap::new());
 
             let get_renderer = |transform: Matrix,
                                 separations: Option<Separations>,
-                                spot_names: Vec<String>|
+                                spot_names: Vec<String>,
+                                local_cache: &mut HashMap<RendererCacheKey, Renderer>|
              -> Renderer {
                 let cache_key = (
                     [
@@ -673,12 +679,11 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     .map(f32::to_bits),
                     spot_names,
                 );
-                let mut cache = renderer_cache.lock().expect("renderer cache lock poisoned");
-                if let Some(existing) = cache.get(&cache_key) {
+                if let Some(existing) = local_cache.get(&cache_key) {
                     existing.clone()
                 } else {
-                    if cache.len() >= 16 {
-                        cache.clear();
+                    if local_cache.len() >= 16 {
+                        local_cache.clear();
                     }
                     let mut render_opts = base_render_opts.clone();
                     render_opts.transform = transform;
@@ -686,7 +691,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         render_opts.separations = seps;
                     }
                     let created = base_renderer.with_options_sharing_cache(render_opts);
-                    cache.insert(cache_key, created.clone());
+                    local_cache.insert(cache_key, created.clone());
                     created
                 }
             };
@@ -808,7 +813,9 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 ))
             };
 
-            let build_list_renderer = |list: &DisplayList| -> Renderer {
+            let build_list_renderer = |list: &DisplayList,
+                                       local_cache: &mut HashMap<RendererCacheKey, Renderer>|
+             -> Renderer {
                 let transform = compute_transform(
                     list.bounds(),
                     eff_dpi_x,
@@ -831,7 +838,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     (None, Vec::new())
                 };
 
-                get_renderer(transform, separations, spot_names)
+                get_renderer(transform, separations, spot_names, local_cache)
             };
 
             let render_with_list = |(seq, page_idx): (usize, usize),
@@ -839,7 +846,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                     t0: Instant,
                                     bufs: &mut WorkerBufs|
              -> CliResult<(usize, PageRenderOutcome)> {
-                let renderer = build_list_renderer(&list);
+                let renderer = build_list_renderer(&list, &mut bufs.renderers);
 
                 // Stream bands directly into band encoders when -B is requested without MD5 or
                 // full-page photo/spot post-processing.
@@ -956,7 +963,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                         let s = eff_dpi_x / 72.0;
                         Matrix::scale(s, s)
                     });
-                    let renderer = get_renderer(transform, None, Vec::new());
+                    let renderer = get_renderer(transform, None, Vec::new(), &mut bufs.renderers);
                     if no_display_list || renderer.is_single_tile(bounds) {
                         let page_opts = page_options_with_form_limit(
                             doc.cancel_token().clone(),
@@ -1077,7 +1084,16 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 };
 
             if use_parallel {
-                let scheduled = schedule_pages_heavy_first(&indexed_pages, &page_weights);
+                let median_weight = compute_median_weight(&page_weights);
+                let scheduled = if streaming_stdout {
+                    indexed_pages
+                        .iter()
+                        .zip(page_weights.iter())
+                        .map(|(&(seq, page_idx), &weight)| (seq, page_idx, weight))
+                        .collect()
+                } else {
+                    schedule_pages_heavy_first(&indexed_pages, &page_weights)
+                };
                 let spawn_count = if allow_band_split {
                     worker_count
                 } else {
@@ -1116,8 +1132,12 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                     band_idx,
                                     band_rect,
                                 } = task;
-                                let part_res =
-                                    render_band_slice(&job.renderer, &job.list, band_rect);
+                                let part_res = render_band_slice(
+                                    &job.renderer,
+                                    &job.list,
+                                    band_rect,
+                                    &mut bufs.scratch,
+                                );
                                 let finished = {
                                     let mut accum =
                                         job.completed.lock().expect("band job lock poisoned");
@@ -1143,27 +1163,34 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                     }
                                 };
                                 if let Some((bands, failed)) = finished {
-                                    let outcome_res =
-                                        match failed {
-                                            Some(err) => Err(err),
-                                            None => assemble_band_pixmaps(
-                                                job.full_area,
-                                                bands,
-                                                job.renderer.options().limits.max_bitmap,
+                                    let seq = job.seq;
+                                    let page_idx = job.page_idx;
+                                    let full_area = job.full_area;
+                                    let started = job.started;
+                                    let renderer = job.renderer.clone();
+                                    // Drop `Arc<BandPageJob>` (and its `DisplayList`) before
+                                    // assembling the full pixmap and encoding PNG/PPM output.
+                                    drop(job);
+                                    let outcome_res = match failed {
+                                        Some(err) => Err(err),
+                                        None => assemble_band_pixmaps(
+                                            full_area,
+                                            bands,
+                                            renderer.options().limits.max_bitmap,
+                                            &mut bufs.pixmap,
+                                        )
+                                        .and_then(|whole| {
+                                            finalize_pixmap_ref(
+                                                (seq, page_idx),
+                                                whole,
+                                                &renderer,
+                                                started,
                                                 &mut bufs.pixmap,
                                             )
-                                            .and_then(|whole| {
-                                                finalize_pixmap_ref(
-                                                    (job.seq, job.page_idx),
-                                                    whole,
-                                                    &job.renderer,
-                                                    job.started,
-                                                    &mut bufs.pixmap,
-                                                )
-                                                .map(|(_, out)| out)
-                                            }),
-                                        };
-                                    let _ = tx_out.send((job.seq, job.page_idx, outcome_res));
+                                            .map(|(_, out)| out)
+                                        }),
+                                    };
+                                    let _ = tx_out.send((seq, page_idx, outcome_res));
                                 }
                             };
 
@@ -1181,10 +1208,13 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                         if let Some((seq, page_idx, weight)) = st.pages.pop_front()
                                         {
                                             let remaining_pages = st.pages.len();
+                                            let is_outlier = allow_band_split
+                                                && is_heavy_outlier_page(weight, median_weight);
                                             let want_split = allow_band_split
-                                                && remaining_pages + 1 < spawn_count
-                                                && (weight >= BAND_SPLIT_MIN_WEIGHT
-                                                    || remaining_pages == 0);
+                                                && (is_outlier
+                                                    || (remaining_pages + 1 < spawn_count
+                                                        && (weight >= BAND_SPLIT_MIN_WEIGHT
+                                                            || remaining_pages == 0)));
                                             if want_split {
                                                 st.pending_splits += 1;
                                             }
@@ -1192,6 +1222,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                                 seq,
                                                 page_idx,
                                                 remaining_pages,
+                                                is_outlier,
                                                 want_split,
                                             };
                                         }
@@ -1210,6 +1241,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                         seq,
                                         page_idx,
                                         remaining_pages: _,
+                                        is_outlier: _,
                                         want_split: false,
                                     } => {
                                         let res = render_fn_ref((seq, page_idx), &mut bufs)
@@ -1222,6 +1254,7 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                         seq,
                                         page_idx,
                                         remaining_pages,
+                                        is_outlier,
                                         want_split: true,
                                     } => {
                                         let t0 = Instant::now();
@@ -1239,19 +1272,24 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                                                 continue;
                                             }
                                         };
-                                        let renderer = build_list_renderer_ref(&list);
+                                        let renderer =
+                                            build_list_renderer_ref(&list, &mut bufs.renderers);
                                         let full_area = renderer.area(&list);
                                         let num_bands = if !full_area.is_empty()
                                             && full_area.height() >= BAND_SPLIT_MIN_HEIGHT
                                             && list.len() >= BAND_SPLIT_MIN_EVENTS
                                         {
-                                            let free_threads = spawn_count
-                                                .saturating_sub(remaining_pages)
-                                                .clamp(2, MAX_BANDS_PER_PAGE);
+                                            let desired_bands = if is_outlier {
+                                                spawn_count.clamp(2, MAX_BANDS_PER_PAGE)
+                                            } else {
+                                                spawn_count
+                                                    .saturating_sub(remaining_pages)
+                                                    .clamp(2, MAX_BANDS_PER_PAGE)
+                                            };
                                             let max_by_height = (full_area.height()
                                                 / BAND_SPLIT_MIN_STRIP_HEIGHT)
                                                 as usize;
-                                            free_threads.clamp(1, max_by_height.max(1))
+                                            desired_bands.clamp(1, max_by_height.max(1))
                                         } else {
                                             1
                                         };
@@ -1480,230 +1518,465 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 .cloned();
             let total_selected = selected_pages.len();
 
-            enum CollectedBuf {
-                Facade(rupdf::SharedBuffer),
-                Output(rupdf_output::SharedBuffer),
-            }
-
-            let (mut shared_writer, mem_buf) = if per_page_pattern.is_some() {
-                (None, None)
-            } else if fmt == OutputFormat::Pdf {
-                let (sink, buf) = match output_path {
-                    Some(p) if is_null_output(p) => (rupdf::Sink::stream(std::io::sink()), None),
-                    Some("-") | None => {
-                        let (s, b) = rupdf::Sink::memory();
-                        (s, Some(CollectedBuf::Facade(b)))
-                    }
-                    Some(path) => (rupdf::Sink::path(PathBuf::from(path)), None),
-                };
-                (
-                    Some(rupdf::create_writer(fmt, writer_opts.clone(), sink)?),
-                    buf,
-                )
-            } else {
-                let (sink, buf) = match output_path {
-                    Some(p) if is_null_output(p) => (Sink::discard(), None),
-                    None if discard_raster => (Sink::discard(), None),
-                    Some("-") | None => {
-                        let (s, b) = Sink::memory();
-                        (s, Some(CollectedBuf::Output(b)))
-                    }
-                    Some(path) => (Sink::path(PathBuf::from(path)), None),
-                };
-                (Some(create_writer(fmt, writer_opts.clone(), sink)?), buf)
+            let stext_page_opts = page_options_for_stext_format(
+                fmt,
+                &merged_opts,
+                doc.cancel_token().clone(),
+                max_form_expansions,
+            );
+            let stream_load_cfg = PageLoadConfig {
+                skip_system_fonts: stext_page_opts.skip_system_fonts,
+                skip_images_and_clips: stext_page_opts.skip_images_and_clips,
+                ..load_cfg
             };
-            let mut written_seq = 0_usize;
-            let mut empty_pages: Vec<usize> = Vec::new();
-            let mut consume_stream_page = |page_idx: usize,
-                                           list_res: CliResult<Arc<DisplayList>>,
-                                           t0: Instant|
-             -> CliResult<()> {
-                let raw_list = match list_res {
-                    Ok(list) => list,
-                    Err(err) if ignore_errors => {
+
+            if extra_writer_opts.is_empty()
+                && per_page_pattern.is_none()
+                && let Some((stext_fmt, stext_opts)) =
+                    direct_text_format_config(fmt, reading_order, doc.limits())
+            {
+                let sink = match output_path {
+                    Some(p) if is_null_output(p) => TextOutputSink::Discard,
+                    Some("-") | None => TextOutputSink::Memory(Vec::new()),
+                    Some(path) => {
+                        let dest = PathBuf::from(path);
+                        if let Some(parent) = dest.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        TextOutputSink::File(BufWriter::with_capacity(
+                            64 * 1024,
+                            FsFile::create(&dest)?,
+                        ))
+                    }
+                };
+                let output_opts = StextOutputOptions {
+                    images: ImageOutput::default(),
+                    image_limit: doc.limits().max_bitmap,
+                    scale: 1.0,
+                    tuning: stext_opts.tuning,
+                };
+                let mut text_writer = TextWriter::new(sink, stext_fmt, output_opts)?;
+                let pdf_direct = custom_pdf.as_ref().or_else(|| doc.as_pdf());
+                let can_stream_text_pdf = pdf_direct.is_some()
+                    && page_box_name.is_none()
+                    && clip_rect.is_none()
+                    && clip_filter == ClipFilter::None
+                    && !disable_icc;
+                let cancel = doc.cancel_token();
+
+                let extract_one = |page_idx: usize| -> CliResult<(TextPage, usize)> {
+                    if can_stream_text_pdf && let Some(pdf) = pdf_direct {
+                        extract_pdf_text_page_direct(
+                            pdf,
+                            page_idx,
+                            &stext_page_opts,
+                            &stext_opts,
+                            cancel,
+                        )
+                    } else {
+                        let list =
+                            load_page_list(&doc, custom_pdf.as_ref(), page_idx, stream_load_cfg)?;
+                        let events = list.len();
+                        let tp = TextPage::from_display_list(&list, &stext_opts, cancel)?;
+                        drop(list);
+                        Ok((tp, events))
+                    }
+                };
+
+                let mut written_seq = 0_usize;
+                let mut empty_pages: Vec<usize> = Vec::new();
+                let mut consume_text_page = |page_idx: usize,
+                                             res: CliResult<(TextPage, usize)>,
+                                             elapsed_ms: f64|
+                 -> CliResult<()> {
+                    let (text_page, events) = match res {
+                        Ok(pair) => pair,
+                        Err(err) if ignore_errors => {
+                            record_draw_warning(
+                                io,
+                                &mut warnings,
+                                quiet,
+                                format_page_error_with_hint(page_idx, &err),
+                            )?;
+                            return Ok(());
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if events == 0 {
+                        empty_pages.push(page_idx);
+                    }
+                    for w in text_page.warnings() {
+                        record_draw_warning(io, &mut warnings, quiet, w.clone())?;
+                    }
+                    written_seq += 1;
+                    text_writer.write_page(&text_page, written_seq)?;
+                    drop(text_page);
+
+                    if !json_mode && !quiet {
+                        if show_timing {
+                            writeln!(io.stderr, "page {} {:.2}ms", page_idx + 1, elapsed_ms)?;
+                        }
+                        if show_memory {
+                            writeln!(io.stderr, "page {} {events} events", page_idx + 1)?;
+                        }
+                        if show_features {
+                            writeln!(io.stderr, "page {} vector", page_idx + 1)?;
+                        }
+                        if verbose {
+                            writeln!(io.stderr, "rendered page {}", page_idx + 1)?;
+                        }
+                    }
+                    page_reports.push(json!({
+                        "page": page_idx + 1,
+                        "events": events,
+                        "elapsed_ms": elapsed_ms,
+                        "output": Option::<String>::None,
+                    }));
+                    Ok(())
+                };
+
+                let text_workers = effective_worker_threads(threads);
+                if text_workers > 1 && selected_pages.len() > 1 && !parallel_interpret {
+                    let spawn_count = text_workers.min(selected_pages.len());
+                    let next_idx = AtomicUsize::new(0);
+                    let aborted = AtomicBool::new(false);
+                    std::thread::scope(|scope| -> CliResult<()> {
+                        let (tx, rx) =
+                            sync_channel::<DirectTextOutcome>(spawn_count.saturating_mul(2).max(2));
+                        let pages_slice = selected_pages.as_slice();
+                        let next_ref = &next_idx;
+                        let abort_ref = &aborted;
+                        let extract_ref = &extract_one;
+                        for _ in 0..spawn_count {
+                            let worker_tx = tx.clone();
+                            scope.spawn(move || {
+                                loop {
+                                    if abort_ref.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let seq = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    if seq >= pages_slice.len() {
+                                        break;
+                                    }
+                                    let page_idx = pages_slice[seq];
+                                    let t0 = Instant::now();
+                                    let res = extract_ref(page_idx);
+                                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    if worker_tx
+                                        .send(DirectTextOutcome {
+                                            seq,
+                                            page_idx,
+                                            res,
+                                            elapsed_ms,
+                                        })
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        drop(tx);
+
+                        let mut pending: BTreeMap<usize, DirectTextOutcome> = BTreeMap::new();
+                        let mut next_seq = 0_usize;
+                        let mut fatal_err: Option<CliError> = None;
+                        for outcome in rx {
+                            if fatal_err.is_some() {
+                                continue;
+                            }
+                            pending.insert(outcome.seq, outcome);
+                            while let Some(item) = pending.remove(&next_seq) {
+                                next_seq += 1;
+                                if let Err(err) =
+                                    consume_text_page(item.page_idx, item.res, item.elapsed_ms)
+                                {
+                                    aborted.store(true, Ordering::Relaxed);
+                                    fatal_err = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(err) = fatal_err {
+                            return Err(err);
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    for &page_idx in &selected_pages {
+                        let t0 = Instant::now();
+                        let res = extract_one(page_idx);
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        consume_text_page(page_idx, res, elapsed_ms)?;
+                    }
+                }
+
+                let finished_sink = text_writer.finish()?;
+                for warning in doc.take_warnings() {
+                    record_draw_warning(io, &mut warnings, quiet, warning)?;
+                }
+                if doc_repaired || is_avif_input || !warnings.is_empty() {
+                    for page_idx in empty_pages {
                         record_draw_warning(
                             io,
                             &mut warnings,
                             quiet,
-                            format_page_error_with_hint(page_idx, &err),
+                            format!(
+                                "page {} is blank/empty (unsupported decoder or damaged/empty page content)",
+                                page_idx + 1
+                            ),
                         )?;
-                        return Ok(());
                     }
-                    Err(err) => return Err(err),
-                };
-                if raw_list.is_empty() {
-                    empty_pages.push(page_idx);
                 }
-                let mut extras = PageExtras::default();
-                if format_uses_links(fmt) {
-                    extras.links = doc
-                        .page(page_idx)
-                        .and_then(|p| p.links())
-                        .unwrap_or_default();
+                match finished_sink {
+                    TextOutputSink::File(mut file) => file.flush()?,
+                    TextOutputSink::Memory(data) if !json_mode => {
+                        io.stdout.write_all(&data)?;
+                        io.stdout.flush()?;
+                    }
+                    TextOutputSink::Memory(_) | TextOutputSink::Discard => {}
                 }
-                let list = if apply_vector_page_transform {
-                    transform_vector_page(
-                        &raw_list,
-                        &mut extras.links,
-                        fit_width,
-                        fit_height,
-                        fit_exact,
-                        rotation,
+            } else {
+                enum CollectedBuf {
+                    Facade(rupdf::SharedBuffer),
+                    Output(rupdf_output::SharedBuffer),
+                }
+
+                let (mut shared_writer, mem_buf) = if per_page_pattern.is_some() {
+                    (None, None)
+                } else if fmt == OutputFormat::Pdf {
+                    let (sink, buf) = match output_path {
+                        Some(p) if is_null_output(p) => {
+                            (rupdf::Sink::stream(std::io::sink()), None)
+                        }
+                        Some("-") | None => {
+                            let (s, b) = rupdf::Sink::memory();
+                            (s, Some(CollectedBuf::Facade(b)))
+                        }
+                        Some(path) => (rupdf::Sink::path(PathBuf::from(path)), None),
+                    };
+                    (
+                        Some(rupdf::create_writer(fmt, writer_opts.clone(), sink)?),
+                        buf,
                     )
                 } else {
-                    raw_list
-                };
-                let written_path = if let Some((raw_out, ref pat)) = per_page_pattern {
-                    let dest =
-                        resolve_draw_page_path(pat, raw_out, written_seq, page_idx, total_selected);
-                    if let Some(parent) = dest.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let mut single_writer =
-                        create_writer(fmt, writer_opts.clone(), Sink::path(dest.clone()))?;
-                    if let Err(err) = single_writer.add_page_with(&list, &extras) {
-                        if ignore_errors {
-                            record_draw_warning(
-                                io,
-                                &mut warnings,
-                                quiet,
-                                format!("page {}: {err}", page_idx + 1),
-                            )?;
-                            return Ok(());
+                    let (sink, buf) = match output_path {
+                        Some(p) if is_null_output(p) => (Sink::discard(), None),
+                        None if discard_raster => (Sink::discard(), None),
+                        Some("-") | None => {
+                            let (s, b) = Sink::memory();
+                            (s, Some(CollectedBuf::Output(b)))
                         }
-                        return Err(err.into());
-                    }
-                    single_writer.finish()?;
-                    written_seq += 1;
-                    Some(dest.display().to_string())
-                } else {
-                    let Some(writer) = shared_writer.as_mut() else {
-                        return Err(CliError::runtime("missing output document writer"));
+                        Some(path) => (Sink::path(PathBuf::from(path)), None),
                     };
-                    if let Err(err) = writer.add_page_with(&list, &extras) {
-                        if ignore_errors {
+                    (Some(create_writer(fmt, writer_opts.clone(), sink)?), buf)
+                };
+                let mut written_seq = 0_usize;
+                let mut empty_pages: Vec<usize> = Vec::new();
+                let mut consume_stream_page = |page_idx: usize,
+                                               list_res: CliResult<Arc<DisplayList>>,
+                                               t0: Instant|
+                 -> CliResult<()> {
+                    let raw_list = match list_res {
+                        Ok(list) => list,
+                        Err(err) if ignore_errors => {
                             record_draw_warning(
                                 io,
                                 &mut warnings,
                                 quiet,
-                                format!("page {}: {err}", page_idx + 1),
+                                format_page_error_with_hint(page_idx, &err),
                             )?;
                             return Ok(());
                         }
-                        return Err(err.into());
+                        Err(err) => return Err(err),
+                    };
+                    if raw_list.is_empty() {
+                        empty_pages.push(page_idx);
                     }
-                    written_seq += 1;
-                    file_pattern.as_ref().map(|(raw_out, pat)| {
-                        resolve_draw_page_path(
+                    let mut extras = PageExtras::default();
+                    if format_uses_links(fmt) {
+                        extras.links = doc
+                            .page(page_idx)
+                            .and_then(|p| p.links())
+                            .unwrap_or_default();
+                    }
+                    let list = if apply_vector_page_transform {
+                        transform_vector_page(
+                            &raw_list,
+                            &mut extras.links,
+                            fit_width,
+                            fit_height,
+                            fit_exact,
+                            rotation,
+                        )
+                    } else {
+                        raw_list
+                    };
+                    let written_path = if let Some((raw_out, ref pat)) = per_page_pattern {
+                        let dest = resolve_draw_page_path(
                             pat,
                             raw_out,
-                            written_seq - 1,
+                            written_seq,
                             page_idx,
                             total_selected,
-                        )
-                        .display()
-                        .to_string()
-                    })
-                };
-                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                if !json_mode && !quiet {
-                    if show_timing {
-                        writeln!(io.stderr, "page {} {:.2}ms", page_idx + 1, elapsed_ms)?;
-                    }
-                    if show_memory {
-                        writeln!(io.stderr, "page {} {} events", page_idx + 1, list.len())?;
-                    }
-                    if show_features {
-                        writeln!(
-                            io.stderr,
-                            "page {} {}",
-                            page_idx + 1,
-                            if is_direct_raster_format(fmt) {
-                                if matches!(
-                                    colorspace.space.kind(),
-                                    ColorSpaceKind::Gray | ColorSpaceKind::CalGray
-                                ) {
-                                    "gray"
-                                } else {
-                                    "color"
-                                }
-                            } else {
-                                "vector"
+                        );
+                        if let Some(parent) = dest.parent()
+                            && !parent.as_os_str().is_empty()
+                        {
+                            fs::create_dir_all(parent)?;
+                        }
+                        let mut single_writer =
+                            create_writer(fmt, writer_opts.clone(), Sink::path(dest.clone()))?;
+                        if let Err(err) = single_writer.add_page_with(&list, &extras) {
+                            if ignore_errors {
+                                record_draw_warning(
+                                    io,
+                                    &mut warnings,
+                                    quiet,
+                                    format!("page {}: {err}", page_idx + 1),
+                                )?;
+                                return Ok(());
                             }
+                            return Err(err.into());
+                        }
+                        single_writer.finish()?;
+                        written_seq += 1;
+                        Some(dest.display().to_string())
+                    } else {
+                        let Some(writer) = shared_writer.as_mut() else {
+                            return Err(CliError::runtime("missing output document writer"));
+                        };
+                        if let Err(err) = writer.add_page_with(&list, &extras) {
+                            if ignore_errors {
+                                record_draw_warning(
+                                    io,
+                                    &mut warnings,
+                                    quiet,
+                                    format!("page {}: {err}", page_idx + 1),
+                                )?;
+                                return Ok(());
+                            }
+                            return Err(err.into());
+                        }
+                        written_seq += 1;
+                        file_pattern.as_ref().map(|(raw_out, pat)| {
+                            resolve_draw_page_path(
+                                pat,
+                                raw_out,
+                                written_seq - 1,
+                                page_idx,
+                                total_selected,
+                            )
+                            .display()
+                            .to_string()
+                        })
+                    };
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    if !json_mode && !quiet {
+                        if show_timing {
+                            writeln!(io.stderr, "page {} {:.2}ms", page_idx + 1, elapsed_ms)?;
+                        }
+                        if show_memory {
+                            writeln!(io.stderr, "page {} {} events", page_idx + 1, list.len())?;
+                        }
+                        if show_features {
+                            writeln!(
+                                io.stderr,
+                                "page {} {}",
+                                page_idx + 1,
+                                if is_direct_raster_format(fmt) {
+                                    if matches!(
+                                        colorspace.space.kind(),
+                                        ColorSpaceKind::Gray | ColorSpaceKind::CalGray
+                                    ) {
+                                        "gray"
+                                    } else {
+                                        "color"
+                                    }
+                                } else {
+                                    "vector"
+                                }
+                            )?;
+                        }
+                        if verbose {
+                            writeln!(io.stderr, "rendered page {}", page_idx + 1)?;
+                        }
+                    }
+                    page_reports.push(json!({
+                        "page": page_idx + 1,
+                        "events": list.len(),
+                        "elapsed_ms": elapsed_ms,
+                        "output": written_path,
+                    }));
+                    Ok(())
+                };
+
+                if parallel_interpret && selected_pages.len() > 1 {
+                    std::thread::scope(|scope| -> CliResult<()> {
+                        let (tx, rx) = sync_channel::<(usize, CliResult<Arc<DisplayList>>)>(1);
+                        let doc_ref = &doc;
+                        let custom_pdf_ref = custom_pdf.as_ref();
+                        let pages_slice = selected_pages.as_slice();
+                        scope.spawn(move || {
+                            for &page_idx in pages_slice {
+                                let res = load_page_list(
+                                    doc_ref,
+                                    custom_pdf_ref,
+                                    page_idx,
+                                    stream_load_cfg,
+                                );
+                                if tx.send((page_idx, res)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        for (page_idx, list_res) in rx {
+                            consume_stream_page(page_idx, list_res, Instant::now())?;
+                        }
+                        Ok(())
+                    })?;
+                } else {
+                    for &page_idx in &selected_pages {
+                        let t0 = Instant::now();
+                        let res =
+                            load_page_list(&doc, custom_pdf.as_ref(), page_idx, stream_load_cfg);
+                        consume_stream_page(page_idx, res, t0)?;
+                    }
+                }
+                if let Some(writer) = shared_writer {
+                    writer.finish()?;
+                }
+                for warning in writer_diagnostics.take() {
+                    record_draw_warning(io, &mut warnings, quiet, warning)?;
+                }
+                for warning in doc.take_warnings() {
+                    record_draw_warning(io, &mut warnings, quiet, warning)?;
+                }
+                if doc_repaired || is_avif_input || !warnings.is_empty() {
+                    for page_idx in empty_pages {
+                        record_draw_warning(
+                            io,
+                            &mut warnings,
+                            quiet,
+                            format!(
+                                "page {} is blank/empty (unsupported decoder or damaged/empty page content)",
+                                page_idx + 1
+                            ),
                         )?;
                     }
-                    if verbose {
-                        writeln!(io.stderr, "rendered page {}", page_idx + 1)?;
-                    }
                 }
-                page_reports.push(json!({
-                    "page": page_idx + 1,
-                    "events": list.len(),
-                    "elapsed_ms": elapsed_ms,
-                    "output": written_path,
-                }));
-                Ok(())
-            };
 
-            if parallel_interpret && selected_pages.len() > 1 {
-                std::thread::scope(|scope| -> CliResult<()> {
-                    let (tx, rx) = sync_channel::<(usize, CliResult<Arc<DisplayList>>)>(1);
-                    let doc_ref = &doc;
-                    let custom_pdf_ref = custom_pdf.as_ref();
-                    let pages_slice = selected_pages.as_slice();
-                    scope.spawn(move || {
-                        for &page_idx in pages_slice {
-                            let res = load_page_list(doc_ref, custom_pdf_ref, page_idx, load_cfg);
-                            if tx.send((page_idx, res)).is_err() {
-                                break;
-                            }
-                        }
-                    });
-                    for (page_idx, list_res) in rx {
-                        consume_stream_page(page_idx, list_res, Instant::now())?;
+                if let Some(buf) = mem_buf {
+                    let data = match buf {
+                        CollectedBuf::Facade(b) => b.take(),
+                        CollectedBuf::Output(b) => b.take(),
+                    };
+                    if !json_mode {
+                        io.stdout.write_all(&data)?;
+                        io.stdout.flush()?;
                     }
-                    Ok(())
-                })?;
-            } else {
-                for &page_idx in &selected_pages {
-                    let t0 = Instant::now();
-                    let res = load_page_list(&doc, custom_pdf.as_ref(), page_idx, load_cfg);
-                    consume_stream_page(page_idx, res, t0)?;
-                }
-            }
-            if let Some(writer) = shared_writer {
-                writer.finish()?;
-            }
-            for warning in writer_diagnostics.take() {
-                record_draw_warning(io, &mut warnings, quiet, warning)?;
-            }
-            for warning in doc.take_warnings() {
-                record_draw_warning(io, &mut warnings, quiet, warning)?;
-            }
-            if doc_repaired || is_avif_input || !warnings.is_empty() {
-                for page_idx in empty_pages {
-                    record_draw_warning(
-                        io,
-                        &mut warnings,
-                        quiet,
-                        format!(
-                            "page {} is blank/empty (unsupported decoder or damaged/empty page content)",
-                            page_idx + 1
-                        ),
-                    )?;
-                }
-            }
-
-            if let Some(buf) = mem_buf {
-                let data = match buf {
-                    CollectedBuf::Facade(b) => b.take(),
-                    CollectedBuf::Output(b) => b.take(),
-                };
-                if !json_mode {
-                    io.stdout.write_all(&data)?;
-                    io.stdout.flush()?;
                 }
             }
         }
@@ -1742,17 +2015,96 @@ const BAND_SPLIT_MIN_STRIP_HEIGHT: u32 = 64;
 const BAND_SPLIT_MIN_EVENTS: usize = 64;
 
 /// Minimum estimated `PDF` page content byte weight to treat a page as heavy for band splitting.
-const BAND_SPLIT_MIN_WEIGHT: usize = 8_192;
+const BAND_SPLIT_MIN_WEIGHT: usize = 4_096;
+
+/// Minimum estimated `PDF` page byte weight before an outlier page splits immediately into
+/// horizontal bands even when other pages remain in the queue.
+const BAND_SPLIT_OUTLIER_MIN_WEIGHT: usize = 32_768;
 
 /// Upper bound on parallel bands created for a single page.
 const MAX_BANDS_PER_PAGE: usize = 16;
 
-/// Per-worker reusable [`Pixmap`] and [`RenderScratch`] buffers (`P-5`), avoiding lock contention
-/// and per-page allocations across threads.
+type RendererCacheKey = ([u32; 6], Vec<String>);
+
+/// Per-worker reusable [`Pixmap`], [`RenderScratch`], and lock-free local [`Renderer`] cache
+/// (`P-5`), avoiding lock contention and per-page allocations across threads.
 #[derive(Default)]
 struct WorkerBufs {
     pixmap: Option<Pixmap>,
     scratch: RenderScratch,
+    renderers: HashMap<RendererCacheKey, Renderer>,
+}
+
+struct DirectTextOutcome {
+    seq: usize,
+    page_idx: usize,
+    res: CliResult<(TextPage, usize)>,
+    elapsed_ms: f64,
+}
+
+enum TextOutputSink {
+    File(BufWriter<FsFile>),
+    Memory(Vec<u8>),
+    Discard,
+}
+
+impl Write for TextOutputSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::File(file) => file.write(buf),
+            Self::Memory(vec) => {
+                vec.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            Self::Discard => Ok(buf.len()),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::File(file) => file.flush(),
+            Self::Memory(_) | Self::Discard => Ok(()),
+        }
+    }
+}
+
+fn direct_text_format_config(
+    fmt: OutputFormat,
+    reading_order: Option<(&str, ReadingOrder)>,
+    limits: Limits,
+) -> Option<(StextFormat, StextOptions)> {
+    let (stext_fmt, mut stext_opts) = match fmt {
+        OutputFormat::Text => (StextFormat::Text, StextOptions::default()),
+        OutputFormat::FlatText => (StextFormat::FlatText, StextOptions::default()),
+        OutputFormat::StextXml => (StextFormat::Xml, StextOptions::default()),
+        OutputFormat::StextJson => (StextFormat::Json, StextOptions::default()),
+        OutputFormat::Markdown => (StextFormat::Markdown, StextOptions::semantic()),
+        OutputFormat::Xhtml => (StextFormat::Xhtml, StextOptions::semantic()),
+        OutputFormat::Html => (
+            StextFormat::Html,
+            StextOptions {
+                preserve_images: true,
+                collect_styles: true,
+                clip: true,
+                ..StextOptions::default()
+            },
+        ),
+        OutputFormat::Csv => (
+            StextFormat::Csv,
+            StextOptions {
+                table_hunt: true,
+                dehyphenate: true,
+                clip: true,
+                ..StextOptions::default()
+            },
+        ),
+        _ => return None,
+    };
+    if let Some((_, order)) = reading_order {
+        stext_opts.reading_order = order;
+    }
+    stext_opts.limits = limits;
+    Some((stext_fmt, stext_opts))
 }
 
 type IndexedRenderOutcome = (usize, usize, Result<PageRenderOutcome, CliError>);
@@ -1793,6 +2145,7 @@ enum DrawClaim {
         seq: usize,
         page_idx: usize,
         remaining_pages: usize,
+        is_outlier: bool,
         want_split: bool,
     },
     Done,
@@ -1860,8 +2213,27 @@ fn estimate_pdf_page_weight(pdf: &PdfDocument, page_idx: usize) -> usize {
         && let Object::Dict(xobjects) = file.get(&resources, "XObject")
     {
         weight = weight.saturating_add(xobjects.len().saturating_mul(4_096));
+        for (_, val) in xobjects.iter().take(32) {
+            if let Object::Stream(stream) = file.resolve(val) {
+                weight = weight.saturating_add(stream.data.len());
+            }
+        }
     }
     weight
+}
+
+fn compute_median_weight(weights: &[usize]) -> usize {
+    if weights.is_empty() {
+        return 0;
+    }
+    let mut sorted = weights.to_vec();
+    sorted.sort_unstable();
+    sorted[sorted.len() / 2]
+}
+
+const fn is_heavy_outlier_page(weight: usize, median_weight: usize) -> bool {
+    weight >= BAND_SPLIT_OUTLIER_MIN_WEIGHT
+        && (median_weight == 0 || weight >= median_weight.saturating_mul(4))
 }
 
 /// Orders `(seq, page_idx)` entries heaviest-first by `weights`, breaking ties by ascending `seq`
@@ -1907,17 +2279,14 @@ fn render_band_slice(
     renderer: &Renderer,
     list: &DisplayList,
     band_rect: IntRect,
+    scratch: &mut RenderScratch,
 ) -> CliResult<Pixmap> {
     let mut band_opts = renderer.options().clone();
     band_opts.area = Some(band_rect);
     band_opts.splitting = Splitting::Whole;
     let band_renderer = renderer.with_options_sharing_cache(band_opts);
-    let mut band_pm: Option<Pixmap> = None;
-    band_renderer.render_bands(list, band_rect.height().max(1), |pm| {
-        band_pm = Some(pm);
-        Ok(())
-    })?;
-    band_pm.ok_or_else(|| CliError::runtime("band slice produced no pixels"))
+    let mut band_reuse = None;
+    Ok(band_renderer.render_reusing_with_scratch(list, scratch, &mut band_reuse)?)
 }
 
 fn assemble_band_pixmaps(
@@ -2079,6 +2448,8 @@ struct PageLoadConfig<'a> {
     clip_filter: ClipFilter,
     disable_icc: bool,
     max_form_expansions: Option<usize>,
+    skip_system_fonts: bool,
+    skip_images_and_clips: bool,
 }
 
 fn load_page_list(
@@ -2087,8 +2458,10 @@ fn load_page_list(
     page_idx: usize,
     cfg: PageLoadConfig<'_>,
 ) -> CliResult<Arc<DisplayList>> {
-    let page_opts =
+    let mut page_opts =
         page_options_with_form_limit(doc.cancel_token().clone(), cfg.max_form_expansions);
+    page_opts.skip_system_fonts = cfg.skip_system_fonts;
+    page_opts.skip_images_and_clips = cfg.skip_images_and_clips;
 
     let raw = match custom_pdf {
         Some(pdf) => pdf
@@ -4056,9 +4429,12 @@ mod tests {
         let whole = renderer.render(&list).expect("whole render");
 
         let area = renderer.area(&list);
+        let mut scratch = RenderScratch::default();
         let bands: Vec<Option<Pixmap>> = compute_horizontal_bands(area, 4)
             .into_iter()
-            .map(|r| Some(render_band_slice(&renderer, &list, r).expect("band render")))
+            .map(|r| {
+                Some(render_band_slice(&renderer, &list, r, &mut scratch).expect("band render"))
+            })
             .collect();
         let mut reuse = None;
         let assembled = assemble_band_pixmaps(
@@ -4070,5 +4446,12 @@ mod tests {
         .expect("assemble bands");
         assert_eq!(pixmap_md5(&assembled), pixmap_md5(&whole));
         assert!(assembled == whole);
+
+        // 4. Heavy outlier detection triggers immediate band splitting for giant pages without
+        //    splitting uniform-weight documents prematurely.
+        assert_eq!(compute_median_weight(&[2_000, 3_000, 200_000]), 3_000);
+        assert!(is_heavy_outlier_page(200_000, 3_000));
+        assert!(!is_heavy_outlier_page(6_000, 3_000));
+        assert!(!is_heavy_outlier_page(40_000, 30_000));
     }
 }

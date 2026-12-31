@@ -152,8 +152,9 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
             "Usage: {} redact [options] <input.pdf>\n\
              \n\
              Permanently redact text, regex matches, PII patterns, or rectangles from a PDF.\n\
-             Exits with code {EXIT_CHECK_FAILED} if 0 matches are found (without --allow-empty)\n\
-             or if uninspected attachments remain after redaction.\n\
+             Exits with code {EXIT_CHECK_FAILED} if 0 matches are found (without --allow-empty),\n\
+             if uninspected attachments remain, or if post-save verification detects surviving\n\
+             terms (including metadata, structure, attachments, or non-standard PDF names).\n\
              \n\
              Options:\n\
                --text <literal>           Case-insensitive text to redact (repeatable; normalizes\n\
@@ -162,8 +163,8 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
                --pii <list>               Comma-separated PII rules: email,card,ssn,phone,iban,ipv4,all\n\
                --rect <page:x0,y0,x1,y1>  Explicit 1-based page rectangle in points (repeatable)\n\
                --overlay <label>          Text drawn on top of black redaction boxes\n\
-               --scrub-attachments        Remove text attachments (UTF-8/UTF-16/Latin-1) and /AF\n\
-                                          files containing redacted terms\n\
+               --scrub-attachments        Remove all embedded files, /AF associated files, and\n\
+                                          /FileAttachment annotations (text, Office, ZIP, PDF, images)\n\
                --allow-empty              Allow exit code 0 when 0 matches are found\n\
                --preview                  Report matched regions without modifying the PDF\n\
                -o, --output <out.pdf>     Output PDF path (default: redacted.pdf)\n\
@@ -323,9 +324,9 @@ pub(crate) fn run_redact(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     let mut warnings = report.warnings.clone();
     if !report.uninspected_attachments.is_empty() {
         let hint = if scrub_attachments {
-            "binary or embedded PDF attachments require separate inspection"
+            "remove remaining attachment(s) explicitly with `rupdf attach --remove <name>` or inspect separately"
         } else {
-            "re-run with --scrub-attachments or inspect separately"
+            "re-run with --scrub-attachments to remove all attachments, or remove selectively with `rupdf attach --remove <name>`"
         };
         warnings.push(format!(
             "uninspected attachment(s) remain in {output_path} and may still contain sensitive data ({hint}): {}",
@@ -443,9 +444,9 @@ fn emit_redact_no_matches(
     ];
     if !uninspected.is_empty() {
         let hint = if scrub_attachments {
-            "binary or embedded PDF attachments require separate inspection"
+            "remove remaining attachment(s) with `rupdf attach --remove <name>` or inspect separately"
         } else {
-            "pass --scrub-attachments or inspect separately"
+            "re-run with --scrub-attachments to remove all attachments, or remove selectively with `rupdf attach --remove <name>`"
         };
         warnings.push(format!(
             "uninspected attachment(s) present in input and may contain sensitive data ({hint}): {}",
@@ -468,6 +469,8 @@ fn emit_redact_no_matches(
             "removed_images": 0,
             "removed_paths": 0,
             "removed_annotations": 0,
+            "scrubbed_structure_entries": 0,
+            "scrubbed_metadata_entries": 0,
             "removed_attachments": 0,
             "uninspected_attachments": uninspected,
             "warnings": warnings,
@@ -492,7 +495,7 @@ fn emit_redact_preview(
     let mut warnings = Vec::new();
     if !uninspected_attachments.is_empty() {
         let msg = format!(
-            "input contains attachment(s) not covered by page-content preview (pass --scrub-attachments when applying redactions): {}",
+            "input contains attachment(s) not covered by page-content preview (pass --scrub-attachments when applying redactions, or remove with `rupdf attach --remove <name>`): {}",
             uninspected_attachments.join(", ")
         );
         io.emit_warning(msg.clone())?;

@@ -160,7 +160,7 @@ pub(crate) fn stroke_path(
 }
 
 /// Exact largest singular value of the linear part of `m`.
-fn max_scale(m: &Affine) -> f64 {
+pub(crate) fn max_scale(m: &Affine) -> f64 {
     let det = m.determinant().abs();
     let sum_sq = m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d;
     if sum_sq.is_finite() && det.is_finite() && sum_sq < 1e300 {
@@ -173,7 +173,7 @@ fn max_scale(m: &Affine) -> f64 {
 }
 
 /// Whether the transform keeps right angles to the axes and scales both by the same factor.
-fn is_even(m: &Affine) -> bool {
+pub(crate) fn is_even(m: &Affine) -> bool {
     let largest = m.a.abs().max(m.b.abs()).max(m.c.abs()).max(m.d.abs());
     let small = |v: f64| v.abs() <= largest * 1e-6;
     let (x, y) = if small(m.b) && small(m.c) {

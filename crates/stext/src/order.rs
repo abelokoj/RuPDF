@@ -26,7 +26,7 @@ const FOOTNOTE_RULE_WIDTH: f32 = 0.6;
 const MAX_LEVEL: u8 = 6;
 /// Share of page height at the top and bottom excluded as running header/footer bands when
 /// deciding whether content-stream painting order is suitable.
-const STREAM_MARGIN_BAND: f32 = 0.08;
+const STREAM_MARGIN_BAND: f32 = 0.10;
 /// Maximum width (as a share of page width) for a marginal side-note excluded from jump counting.
 const STREAM_SIDENOTE_MAX_WIDTH: f32 = 0.18;
 /// Outer left/right margin zone (as a share of page width) for marginal side-notes.
@@ -127,6 +127,9 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
         }
     });
     let is_rtl = rtl_chars > ltr_chars;
+    if has_interleaved_body_columns(&body_lines, bounds, is_rtl) {
+        return false;
+    }
     let mut transitions = 0_usize;
     let mut backward_upward_jumps = 0_usize;
     let mut major_backward_jumps = 0_usize;
@@ -137,7 +140,7 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
         transitions += 1;
         let max_size = prev.size.max(curr.size).max(1.0);
         let dy = prev.v - curr.v;
-        if dy > 1.5 * max_size {
+        if dy > 2.5 * max_size {
             let forward_column = if is_rtl {
                 curr.u1 <= prev.u0 + 0.5 * max_size
             } else {
@@ -145,7 +148,7 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
             };
             if !forward_column {
                 backward_upward_jumps += 1;
-                if dy > 0.25 * page_height {
+                if dy > 0.22 * page_height {
                     major_backward_jumps += 1;
                 }
             }
@@ -155,8 +158,124 @@ pub(crate) fn prefer_stream_order(lines: &[RawLine], bounds: Rect) -> bool {
         return true;
     }
     let too_many_major = major_backward_jumps >= 2 && major_backward_jumps * 8 >= transitions;
-    let too_many_backward = backward_upward_jumps >= 2 && backward_upward_jumps * 7 >= transitions;
+    let too_many_backward = backward_upward_jumps >= 3 && backward_upward_jumps * 5 >= transitions;
     !(too_many_major || too_many_backward)
+}
+
+/// Returns `true` when `body_lines` form two or more dense prose columns separated by a consistent
+/// vertical gutter and content-stream order interleaves them row-by-row or paints a later column
+/// before an earlier one.
+fn has_interleaved_body_columns(body_lines: &[&RawLine], bounds: Rect, is_rtl: bool) -> bool {
+    const MIN_COL_LINES: usize = 4;
+    const MIN_COL_WIDTH_SHARE: f32 = 0.15;
+    const MAX_COL_WIDTH_SHARE: f32 = 0.58;
+    const MIN_COL_EM_WIDTH: f32 = 10.0;
+    const MIN_COL_HEIGHT_SHARE: f32 = 0.20;
+
+    if body_lines.len() < 2 * MIN_COL_LINES {
+        return false;
+    }
+    let page_width = bounds.width().max(1.0);
+    let page_height = bounds.height().max(1.0);
+    let mut sizes: Vec<f32> = body_lines
+        .iter()
+        .map(|l| l.size)
+        .filter(|s| *s > 0.0)
+        .collect();
+    if sizes.is_empty() {
+        return false;
+    }
+    let mid = sizes.len() / 2;
+    let body_size = *sizes.select_nth_unstable_by(mid, f32::total_cmp).1;
+    let min_w = (MIN_COL_WIDTH_SHARE * page_width).max(MIN_COL_EM_WIDTH * body_size);
+    let max_w = MAX_COL_WIDTH_SHARE * page_width;
+
+    // Build horizontal column spans from column-width prose lines only, excluding full-width
+    // spanning titles/abstracts and narrow table cells or side markers.
+    let mut cover = Cover::default();
+    let mut col_candidates: Vec<&RawLine> = Vec::new();
+    for &line in body_lines {
+        let width = (line.u1 - line.u0).max(0.0);
+        if width >= min_w && width <= max_w {
+            cover.add(
+                Span {
+                    start: line.u0,
+                    end: line.u1,
+                    lines: 1,
+                    width: width / body_size.max(1.0),
+                },
+                body_size,
+            );
+            col_candidates.push(line);
+        }
+    }
+    let cols: Vec<Span> =
+        cover.columns(|span| span.lines >= MIN_COL_LINES && span.line_width() >= MIN_COL_EM_WIDTH);
+    if cols.len() < 2 {
+        return false;
+    }
+    let mut valid_cols: Vec<Span> = Vec::new();
+    for col in cols {
+        let (mut min_v, mut max_v, mut count) = (f32::INFINITY, f32::NEG_INFINITY, 0_usize);
+        for &line in &col_candidates {
+            let center = f32::midpoint(line.u0, line.u1);
+            if center >= col.start && center <= col.end && line.u1 <= col.end + body_size {
+                min_v = min_v.min(line.v);
+                max_v = max_v.max(line.v);
+                count += 1;
+            }
+        }
+        if count >= MIN_COL_LINES && (max_v - min_v) >= MIN_COL_HEIGHT_SHARE * page_height {
+            valid_cols.push(col);
+        }
+    }
+    if valid_cols.len() < 2 {
+        return false;
+    }
+    if is_rtl {
+        valid_cols.reverse();
+    }
+
+    let mut seq: Vec<(usize, f32)> = Vec::with_capacity(body_lines.len());
+    for &line in body_lines {
+        let width = (line.u1 - line.u0).max(0.0);
+        if width > max_w {
+            continue;
+        }
+        let center = f32::midpoint(line.u0, line.u1);
+        if let Some(col_idx) = valid_cols.iter().position(|col| {
+            center >= col.start
+                && center <= col.end
+                && line.u0 >= col.start - body_size
+                && line.u1 <= col.end + body_size
+        }) {
+            seq.push((col_idx, line.v));
+        }
+    }
+    if seq.len() < 2 * MIN_COL_LINES {
+        return false;
+    }
+
+    let mut backward_switches = 0_usize;
+    let mut reversed_column_blocks = false;
+    let mut run_len = 1_usize;
+    for pair in seq.windows(2) {
+        let [(prev_col, prev_v), (curr_col, curr_v)] = *pair else {
+            continue;
+        };
+        if curr_col == prev_col {
+            run_len += 1;
+        } else {
+            if curr_col < prev_col {
+                backward_switches += 1;
+                if run_len >= 3 && prev_v - curr_v > 0.15 * page_height {
+                    reversed_column_blocks = true;
+                }
+            }
+            run_len = 1;
+        }
+    }
+    backward_switches >= 2 || reversed_column_blocks
 }
 
 /// A block during ordering.

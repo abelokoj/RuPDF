@@ -17,7 +17,7 @@ use rupdf::{
     Document, InsertTextOptions, OpenOptions, add_detected_web_links, insert_htmlbox, insert_image,
     insert_text,
 };
-use rupdf_core::{CancelToken, Matrix, Point, Rect};
+use rupdf_core::{Matrix, Point, Rect};
 use rupdf_display::{Destination, DestinationView};
 use rupdf_font::{Font, FontLibrary};
 use rupdf_ocr::{LayoutClassifier, extract_charts_from_display_list, extract_key_value_pairs};
@@ -49,7 +49,9 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::commands::assemble_cmds::extract_subaction;
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
-    RunIo, apply_parsed_resource_dirs, build_font_library, merged_resource_dirs, write_output_bytes,
+    RunIo, apply_parsed_resource_dirs, build_font_library, merged_resource_dirs,
+    page_options_for_text, page_options_with_form_limit, resolve_max_form_expansions,
+    write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -1574,6 +1576,7 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
             LongFlag::switch("charts"),
             LongFlag::switch("kv"),
             LongFlag::switch("mathml"),
+            LongFlag::value("max-form-expansions"),
             LongFlag::value("font-dir"),
             LongFlag::value("cmap-dir"),
         ],
@@ -1591,13 +1594,14 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
              key-value pair extraction, and MathML formula extraction.\n\
              \n\
              Options:\n\
-               --layout            Classify semantic layout blocks\n\
-               --charts            Extract vector bar/line/pie charts to tables\n\
-               --kv                Extract form/invoice key-value pairs\n\
-               --mathml            Extract tagged mathematical formulas as MathML\n\
-               -p, --password <pw> Password for encrypted PDFs\n\
-               -o, --output <file> Write output to file instead of stdout\n\
-               --json              Emit structured JSON report",
+               --layout                   Classify semantic layout blocks\n\
+               --charts                   Extract vector bar/line/pie charts to tables\n\
+               --kv                       Extract form/invoice key-value pairs\n\
+               --mathml                   Extract tagged mathematical formulas as MathML\n\
+               --max-form-expansions <N>  Override per-page Form XObject expansion limit (default: 1000000)\n\
+               -p, --password <pw>        Password for encrypted PDFs\n\
+               -o, --output <file>        Write output to file instead of stdout\n\
+               --json                     Emit structured JSON report",
             io.program
         )?;
         return Ok(());
@@ -1605,6 +1609,7 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     let input = &parsed.positionals()[0];
     let page_specs = &parsed.positionals()[1..];
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
     let explicit = parsed.has_long("layout")
         || parsed.has_long("charts")
         || parsed.has_long("kv")
@@ -1614,7 +1619,7 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     let do_kv = !explicit || parsed.has_long("kv");
     let do_mathml = !explicit || parsed.has_long("mathml");
 
-    let mut open_opts = OpenOptions::default();
+    let mut open_opts = OpenOptions::default().with_cancel(io.cancel_token());
     if let Some(pw) = parsed.value('p').or_else(|| parsed.long_value("password")) {
         open_opts = open_opts.with_password(pw);
     }
@@ -1626,7 +1631,14 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
         )));
     }
     let pages = parse_page_ranges(page_specs, doc.page_count())?;
-    let cancel = CancelToken::new();
+    let cancel = io.cancel_token();
+    let page_opts = if do_charts {
+        let mut opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
+        opts.skip_system_fonts = true;
+        opts
+    } else {
+        page_options_for_text(cancel.clone(), max_form_expansions)
+    };
     let classifier = LayoutClassifier::new();
     let stext_opts = StextOptions {
         structured: true,
@@ -1638,7 +1650,7 @@ pub(crate) fn run_intel(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
 
     for &page_idx in &pages {
         let page = doc.page(page_idx)?;
-        let list = page.display_list()?;
+        let list = page.display_list_with(&page_opts)?;
         let tp = TextPage::from_display_list(&list, &stext_opts, &cancel)?;
 
         let layout_blocks = if do_layout {

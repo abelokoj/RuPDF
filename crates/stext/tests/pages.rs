@@ -1156,3 +1156,258 @@ fn automatic_plain_text_switches_to_layout_when_stream_jumps_upward_repeatedly()
         ]
     );
 }
+
+#[test]
+fn two_column_academic_paper_with_spanning_title_and_abstract_reads_in_order() {
+    // Test both interleaved row-by-row painting and right-column-first painting on a classic
+    // 2-column scientific paper with spanning title, spanning abstract, and bottom footer.
+    for right_col_first in [false, true] {
+        let mut canvas = Canvas::new();
+        canvas.text(80.0, 60.0, 16.0, "Efficient Pure-Rust Document Analysis");
+        canvas.text(
+            80.0,
+            96.0,
+            10.0,
+            "Abstract: We evaluate streaming and layout reading order across diverse corpora.",
+        );
+        canvas.text(
+            80.0,
+            110.0,
+            10.0,
+            "Our method preserves full-width abstracts before descending each prose column.",
+        );
+        let rows = 16;
+        if right_col_first {
+            for r in 0..rows {
+                let y = 160.0 + r as f32 * 18.0;
+                canvas.text(
+                    315.0,
+                    y,
+                    10.0,
+                    &format!("Right column paragraph line number {r:02} body."),
+                );
+            }
+            for r in 0..rows {
+                let y = 160.0 + r as f32 * 18.0;
+                canvas.text(
+                    50.0,
+                    y,
+                    10.0,
+                    &format!("Left column paragraph line number {r:02} prose."),
+                );
+            }
+        } else {
+            for r in 0..rows {
+                let y = 160.0 + r as f32 * 18.0;
+                canvas.text(
+                    50.0,
+                    y,
+                    10.0,
+                    &format!("Left column paragraph line number {r:02} prose."),
+                );
+                canvas.text(
+                    315.0,
+                    y,
+                    10.0,
+                    &format!("Right column paragraph line number {r:02} body."),
+                );
+            }
+        }
+        canvas.text(290.0, 760.0, 9.0, "Page 1");
+
+        let page = canvas.page(&StextOptions::default());
+        let extracted = lines(&page);
+        assert!(
+            extracted[0].contains("Efficient Pure-Rust"),
+            "title must come first (right_col_first={right_col_first}): {extracted:?}"
+        );
+        let abstract_idx = extracted
+            .iter()
+            .position(|l| l.contains("Abstract:"))
+            .expect("abstract present");
+        let first_left = extracted
+            .iter()
+            .position(|l| l.starts_with("Left column"))
+            .expect("left col");
+        let last_left = extracted
+            .iter()
+            .rposition(|l| l.starts_with("Left column"))
+            .expect("last left");
+        let first_right = extracted
+            .iter()
+            .position(|l| l.starts_with("Right column"))
+            .expect("right col");
+        let footer_idx = extracted
+            .iter()
+            .position(|l| l.contains("Page 1"))
+            .expect("footer");
+        assert!(
+            abstract_idx < first_left && last_left < first_right && first_right < footer_idx,
+            "expected Title -> Abstract -> Left Col -> Right Col -> Footer \
+             (right_col_first={right_col_first}): {extracted:?}"
+        );
+    }
+}
+
+#[test]
+fn single_column_web_doc_with_table_and_minor_jitter_keeps_stream_order() {
+    let mut canvas = Canvas::new();
+    canvas.text(50.0, 40.0, 9.0, "Home / Docs / Pricing");
+    canvas.text(50.0, 100.0, 14.0, "Quarterly Summary");
+    canvas.text(
+        50.0,
+        122.0,
+        10.0,
+        "Revenue grew steadily across all regions during the fiscal quarter.",
+    );
+    // Embedded compact 3-column table painted row-by-row with a slight 18 pt inline jitter.
+    canvas.text(60.0, 170.0, 10.0, "Region");
+    canvas.text(200.0, 170.0, 10.0, "Units");
+    canvas.text(340.0, 170.0, 10.0, "Total");
+    canvas.text(60.0, 188.0, 10.0, "North");
+    canvas.text(200.0, 188.0, 10.0, "120");
+    canvas.text(340.0, 170.0 + 17.0, 10.0, "$4800");
+    canvas.text(60.0, 206.0, 10.0, "South");
+    canvas.text(200.0, 206.0, 10.0, "95");
+    canvas.text(340.0, 206.0, 10.0, "$3900");
+    canvas.text(
+        50.0,
+        245.0,
+        10.0,
+        "Closing note: figures reflect audited settlements.",
+    );
+    canvas.text(50.0, 760.0, 9.0, "Copyright 2026");
+
+    let page = canvas.page(&StextOptions::default());
+    let flat = page.flatten(&FlattenOptions::default());
+    let text = flat.as_str();
+    let idx = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("missing {needle:?} in {text:?}"))
+    };
+    assert!(idx("Quarterly Summary") < idx("Revenue grew"));
+    assert!(idx("Revenue grew") < idx("Region"));
+    assert!(idx("North") < idx("South"));
+    assert!(idx("South") < idx("Closing note"));
+}
+
+#[test]
+fn sidebar_and_body_layout_reads_body_before_callout_sidebar() {
+    let mut canvas = Canvas::new();
+    // Short callout sidebar (10 em wide, 4 rows) on the left beside a taller wide body column
+    // (30 em wide, 10 rows) on the right.
+    for row in 0..4 {
+        canvas.text(
+            40.0,
+            120.0 + row as f32 * 14.0,
+            10.0,
+            &format!("Note: sidebar tip {row:02}"),
+        );
+    }
+    for row in 0..10 {
+        canvas.text(
+            180.0,
+            120.0 + row as f32 * 14.0,
+            10.0,
+            &format!("Main body article paragraph line {row:02} with full column prose."),
+        );
+    }
+    let page = canvas.page(&StextOptions {
+        reading_order: ReadingOrder::Layout,
+        ..StextOptions::default()
+    });
+    let extracted = lines(&page);
+    let first_body = extracted
+        .iter()
+        .position(|l| l.starts_with("Main body"))
+        .expect("main body");
+    let first_tip = extracted
+        .iter()
+        .position(|l| l.starts_with("Note: sidebar"))
+        .expect("sidebar tip");
+    assert!(
+        first_body < first_tip,
+        "main body must precede narrow callout sidebar: {extracted:?}"
+    );
+}
+
+#[test]
+fn superscripts_and_subscripts_merge_inline_without_splitting_words() {
+    let mut canvas = Canvas::new();
+    // Tiny 4.5 pt superscript citation next to 10 pt body text (ratio 2.22 >= drop_cap_size 2.2).
+    canvas.text(50.0, 100.0, 10.0, "Method");
+    canvas.text(80.5, 95.5, 4.5, "1");
+    canvas.text(86.0, 100.0, 10.0, "converges");
+    // Chemical formula with deeper 6 pt subscript (`0.38 em` drop: `H_2O`).
+    canvas.text(50.0, 140.0, 10.0, "H");
+    canvas.text(55.0, 143.8, 6.0, "2");
+    canvas.text(58.0, 140.0, 10.0, "O");
+
+    let page = canvas.page(&StextOptions::default());
+    let extracted = lines(&page);
+    assert_eq!(
+        extracted.len(),
+        2,
+        "superscript and subscript must stay inline on their host lines: {extracted:?}"
+    );
+    assert!(
+        extracted[0].contains("Method")
+            && extracted[0].contains('1')
+            && extracted[0].contains("converges"),
+        "tiny superscript must not split line: {:?}",
+        extracted[0]
+    );
+    assert_eq!(extracted[1], "H2O");
+    let sub_char = page
+        .chars()
+        .iter()
+        .find(|ch| ch.c == '2')
+        .expect("subscript '2'");
+    assert!(
+        sub_char.style.contains(Style::SUBSCRIPT),
+        "lowered '2' in H2O should carry Style::SUBSCRIPT"
+    );
+    let sup_char = page
+        .chars()
+        .iter()
+        .find(|ch| ch.c == '1')
+        .expect("superscript '1'");
+    assert!(
+        sup_char.style.contains(Style::SUPERSCRIPT),
+        "raised '1' citation should carry Style::SUPERSCRIPT"
+    );
+}
+
+#[test]
+fn hyphenated_line_wraps_join_by_default_while_preserving_compound_prefixes() {
+    let mut canvas = Canvas::new();
+    canvas.text(50.0, 100.0, 10.0, "fast computa-");
+    canvas.text(50.0, 112.0, 10.0, "tional paper");
+    canvas.text(50.0, 140.0, 10.0, "along the x-");
+    canvas.text(50.0, 152.0, 10.0, "axis here");
+
+    let list = canvas.list.finish();
+    let default_page =
+        TextPage::from_display_list(&list, &StextOptions::default(), &CancelToken::new())
+            .expect("default page");
+    let default_txt = output(&default_page, OutputFormat::Text);
+    assert!(
+        default_txt.contains("computational"),
+        "default plain-text extraction must join hyphenated line wraps: {default_txt:?}"
+    );
+    assert!(
+        default_txt.contains("x-\naxis"),
+        "single-letter compound prefix must keep its hyphen: {default_txt:?}"
+    );
+
+    let (no_dehyphen, warnings) = StextOptions::parse("dehyphenate=no").expect("valid option");
+    assert!(warnings.is_empty());
+    assert!(!no_dehyphen.dehyphenate);
+    let raw_page = TextPage::from_display_list(&list, &no_dehyphen, &CancelToken::new())
+        .expect("non-dehyphenated page");
+    let raw_txt = output(&raw_page, OutputFormat::Text);
+    assert!(
+        raw_txt.contains("computa-\ntional"),
+        "dehyphenate=no must preserve raw line hyphens: {raw_txt:?}"
+    );
+}

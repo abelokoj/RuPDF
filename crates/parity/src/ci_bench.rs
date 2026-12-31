@@ -15,9 +15,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use rupdf::{Document, OpenOptions, RenderConfig, WriteOptions};
-use rupdf_codec::encode_flate;
-use rupdf_display::MetadataKey;
+use rupdf_codec::{encode_ccitt_g4, encode_flate};
+use rupdf_core::CancelToken;
+use rupdf_display::{Event, MetadataKey, PageError, PageOptions, PagedDocument};
 use rupdf_font::FontLibrary;
+use rupdf_pdf::PdfDocument;
 use rupdf_stext::StextOptions;
 
 use crate::cases::FILES;
@@ -182,6 +184,7 @@ fn run_with_options(root: &Path, options: &BenchOptions) -> Result<(), String> {
         .map_err(|err| format!("cannot create {}: {err}", work_dir.display()))?;
 
     let fixtures = prepare_fixtures(root, &work_dir)?;
+    verify_real_pdf_fast_paths(&fixtures)?;
     let rupdf_runner = detect_rupdf_runner(root);
     let mutool_bin = detect_mutool_binary();
     let pdfium_bin = program::detect_pdfium_binary();
@@ -439,10 +442,14 @@ fn detect_mutool_binary() -> Option<PathBuf> {
 fn prepare_fixtures(root: &Path, work_dir: &Path) -> Result<Vec<BenchFixture>, String> {
     let mut fixtures = Vec::new();
 
-    let synthetic: [(&str, Vec<u8>); 3] = [
+    let synthetic: [(&str, Vec<u8>); 7] = [
         ("synth-text-12p", build_text_benchmark_pdf(12)),
         ("synth-vector-8p", build_vector_benchmark_pdf(8)),
         ("synth-mixed-6p", build_mixed_benchmark_pdf(6)),
+        ("synth-scan-1bit-3p", build_scan_1bit_benchmark_pdf(3)),
+        ("synth-office-fonts-4p", build_office_fonts_benchmark_pdf(4)),
+        ("synth-db-report-3p", build_db_report_benchmark_pdf(3)),
+        ("synth-nested-plot-2p", build_nested_plot_benchmark_pdf()),
     ];
     for (name, bytes) in synthetic {
         let path = work_dir.join(format!("{name}.pdf"));
@@ -1040,6 +1047,397 @@ fn build_mixed_benchmark_pdf(page_count: usize) -> Vec<u8> {
     assemble_pdf(&objects, 1)
 }
 
+/// Builds a multi-page 1-bit CCITT Group 4 monochrome scan (`2000x2600` pixels per page) so
+/// 150 DPI rendering exercises `PdfImage::decode_packed_1bit` + packed box downsampling.
+fn build_scan_1bit_benchmark_pdf(page_count: usize) -> Vec<u8> {
+    const W: usize = 2000;
+    const H: usize = 2600;
+    let row_bytes = W.div_ceil(8);
+    let mut raw = vec![0x00_u8; row_bytes * H];
+    // Draw horizontal text-like scan bands (black = 1 in CCITT input when BlackIs1=false -> white
+    // background with black stripes).
+    for y in (120..H - 120).step_by(40) {
+        for dy in 0..6 {
+            let row = &mut raw[(y + dy) * row_bytes..(y + dy + 1) * row_bytes];
+            for (i, byte) in row.iter_mut().enumerate().take(row_bytes - 20).skip(20) {
+                *byte = if (i + dy) % 7 == 0 { 0x00 } else { 0xAA };
+            }
+        }
+    }
+    let ccitt = encode_ccitt_g4(&raw, W as u32, H as u32).expect("encode CCITT G4 scan");
+    let mut img_obj = format!(
+        "<< /Type /XObject /Subtype /Image /Width {W} /Height {H} /ColorSpace /DeviceGray \
+         /BitsPerComponent 1 /Filter /CCITTFaxDecode \
+         /DecodeParms << /K -1 /Columns {W} /Rows {H} /BlackIs1 false >> /Length {} >>\nstream\n",
+        ccitt.len()
+    )
+    .into_bytes();
+    img_obj.extend_from_slice(&ccitt);
+    img_obj.extend_from_slice(b"\nendstream");
+
+    let mut objects = Vec::with_capacity(3 + page_count * 2);
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let mut kids = String::new();
+    for page in 0..page_count {
+        let _ = write!(kids, "{} 0 R ", 4 + page * 2);
+    }
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
+    objects.push(img_obj);
+
+    for _ in 0..page_count {
+        let content_id = objects.len() + 2;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /XObject << /Scan 3 0 R >> >> /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        objects.push(compressed_stream_obj(b"q 612 0 0 792 0 0 cm /Scan Do Q\n"));
+    }
+    assemble_pdf(&objects, 1)
+}
+
+/// Builds a PDF referencing non-embedded Windows/Office fonts (`Arial`, `Arial-BoldMT`,
+/// `TimesNewRomanPSMT`, `CourierNewPSMT`, `Calibri`) to guard zero-OS-font-scan substitution.
+fn build_office_fonts_benchmark_pdf(page_count: usize) -> Vec<u8> {
+    let mut objects = Vec::with_capacity(7 + page_count * 2);
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let mut kids = String::new();
+    for page in 0..page_count {
+        let _ = write!(kids, "{} 0 R ", 8 + page * 2);
+    }
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
+    objects.push(
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Arial /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    objects.push(
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Arial-BoldMT /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    objects.push(
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /TimesNewRomanPSMT /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    objects.push(
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /CourierNewPSMT /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    objects.push(
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Calibri /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+
+    for page in 0..page_count {
+        let content_id = 9 + page * 2;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R /F4 6 0 R /F5 7 0 R >> >> \
+                 /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        let mut stream = String::new();
+        let _ = writeln!(
+            stream,
+            "BT /F2 15 Tf 54 740 Td (Office Font Alias Benchmark Page {}) Tj ET",
+            page + 1
+        );
+        stream.push_str("BT 54 714 Td 14 TL\n");
+        for row in 0..32_usize {
+            let font = match row % 4 {
+                0 => "F1",
+                1 => "F3",
+                2 => "F4",
+                _ => "F5",
+            };
+            let _ = writeln!(
+                stream,
+                "/{font} 10 Tf (Line {:02}: Non-embedded Arial/TimesNewRoman/CourierNew/Calibri sample.) Tj T*",
+                row + 1
+            );
+        }
+        stream.push_str("ET\n");
+        objects.push(compressed_stream_obj(stream.as_bytes()));
+    }
+    assemble_pdf(&objects, 1)
+}
+
+/// Builds an Oracle-style dense vector/table database report with ~1,500 drawing commands/page
+/// (axis-aligned solid cell fills, horizontal/vertical thin rules, and tabular cells).
+fn build_db_report_benchmark_pdf(page_count: usize) -> Vec<u8> {
+    let mut objects = Vec::with_capacity(3 + page_count * 2);
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let mut kids = String::new();
+    for page in 0..page_count {
+        let _ = write!(kids, "{} 0 R ", 4 + page * 2);
+    }
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
+    objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+
+    for page in 0..page_count {
+        let content_id = 5 + page * 2;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+            )
+            .into_bytes(),
+        );
+        let mut stream = String::with_capacity(64 * 1024);
+        let _ = writeln!(
+            stream,
+            "BT /F1 11 Tf 36 764 Td (Database Report Page {} - 1500 vector commands) Tj ET",
+            page + 1
+        );
+        // 50 rows x 10 columns = 500 cell fills + 500 horizontal borders + 500 vertical borders
+        // = 1,500 axis-aligned drawing commands per page.
+        stream.push_str("0.5 w 0.2 0.2 0.2 RG\n");
+        for row in 0..50_usize {
+            let y = 740.0 - (row as f32) * 14.0;
+            let shade = if row % 2 == 0 { "0.95" } else { "1.00" };
+            for col in 0..10_usize {
+                let x = 36.0 + (col as f32) * 54.0;
+                let _ = writeln!(
+                    stream,
+                    "{shade} {shade} {shade} rg {x:.1} {y:.1} 54.0 13.5 re f \
+                     {x:.1} {y:.1} m {:.1} {y:.1} l S \
+                     {x:.1} {y:.1} m {x:.1} {:.1} l S",
+                    x + 54.0,
+                    y + 13.5
+                );
+            }
+        }
+        objects.push(compressed_stream_obj(stream.as_bytes()));
+    }
+    assemble_pdf(&objects, 1)
+}
+
+/// Builds a 2-page nested scatter-plot PDF simulating LaTeX `\includegraphics` / Typst figures:
+/// - Page 1: 5,000-point scatter plot inside 1 outer Form `XObject`.
+/// - Page 2: 20,000-point scatter plot inside 2 outer Form `XObject`s (subfigure).
+fn build_nested_plot_benchmark_pdf() -> Vec<u8> {
+    let marker_ops = b"-1.5 -1.5 3 3 re f";
+    let marker_compressed = encode_flate(marker_ops, 6);
+    let mut marker_obj = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [-2 -2 2 2] /Resources << >> \
+         /Filter /FlateDecode /Length {} >>\nstream\n",
+        marker_compressed.len()
+    )
+    .into_bytes();
+    marker_obj.extend_from_slice(&marker_compressed);
+    marker_obj.extend_from_slice(b"\nendstream");
+
+    let build_plot_form = |points: usize, marker_id: usize| -> Vec<u8> {
+        let mut ops = String::with_capacity(points * 26);
+        ops.push_str("0.1 0.4 0.8 rg\n");
+        for i in 0..points {
+            let x = 36.0 + ((i * 73) % 540) as f32;
+            let y = 72.0 + ((i * 137) % 640) as f32;
+            let _ = writeln!(ops, "q 1 0 0 1 {x:.0} {y:.0} cm /M Do Q");
+        }
+        let compressed = encode_flate(ops.as_bytes(), 6);
+        let mut obj = format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+             /Resources << /XObject << /M {marker_id} 0 R >> >> \
+             /Filter /FlateDecode /Length {} >>\nstream\n",
+            compressed.len()
+        )
+        .into_bytes();
+        obj.extend_from_slice(&compressed);
+        obj.extend_from_slice(b"\nendstream");
+        obj
+    };
+
+    // Object layout:
+    // 1: Catalog, 2: Pages [8 0 R, 10 0 R], 3: Font, 4: Marker leaf Form,
+    // 5: 5k-point plot Form (depth 1),
+    // 6: 20k-point plot inner Form, 7: Subfigure outer Form wrapping 6 (depth 2),
+    // 8: Page 1, 9: Page 1 content, 10: Page 2, 11: Page 2 content.
+    let subfig_ops = b"/Plot Do";
+    let subfig_compressed = encode_flate(subfig_ops, 6);
+    let mut subfig_obj = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] \
+         /Resources << /XObject << /Plot 6 0 R >> >> \
+         /Filter /FlateDecode /Length {} >>\nstream\n",
+        subfig_compressed.len()
+    )
+    .into_bytes();
+    subfig_obj.extend_from_slice(&subfig_compressed);
+    subfig_obj.extend_from_slice(b"\nendstream");
+
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [8 0 R 10 0 R] /Count 2 >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        marker_obj,
+        build_plot_form(5_000, 4),
+        build_plot_form(20_000, 4),
+        subfig_obj,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 3 0 R >> /XObject << /Fig 5 0 R >> >> /Contents 9 0 R >>"
+            .to_vec(),
+        compressed_stream_obj(
+            b"BT /F1 12 Tf 36 756 Td (Figure 1: 5,000-point LaTeX/Typst nested plot) Tj ET\n/Fig Do\n",
+        ),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+          /Resources << /Font << /F1 3 0 R >> /XObject << /SubFig 7 0 R >> >> /Contents 11 0 R >>"
+            .to_vec(),
+        compressed_stream_obj(
+            b"BT /F1 12 Tf 36 756 Td (Figure 2: 20,000-point 2-level nested subfigure plot) Tj ET\n/SubFig Do\n",
+        ),
+    ];
+    assemble_pdf(&objects, 1)
+}
+
+/// Builds a ~2 KB exponential Form `XObject` bomb (`4^10 > 1,000,000` expansions) to verify the
+/// amplified nested-Form guard always aborts immediately.
+fn build_exponential_form_bomb_pdf() -> Vec<u8> {
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [14 0 R] /Count 1 >>".to_vec(),
+        // Object 3: leaf Form
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 12 >>\nstream\n0 0 1 1 re f\nendstream"
+            .to_vec(),
+    ];
+    // Objects 4..=13: 10 nesting levels each invoking previous level 4 times (4^10 expansions).
+    for level in 0..10_usize {
+        let child_id = 3 + level;
+        let body = b"/X Do /X Do /X Do /X Do";
+        objects.push(
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] \
+                 /Resources << /XObject << /X {child_id} 0 R >> >> /Length {} >>\nstream\n",
+                body.len()
+            )
+            .into_bytes()
+            .into_iter()
+            .chain(body.iter().copied())
+            .chain(b"\nendstream".iter().copied())
+            .collect(),
+        );
+    }
+    // Object 14: Page, Object 15: Page content invoking object 13.
+    objects.push(
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
+          /Resources << /XObject << /X 13 0 R >> >> /Contents 15 0 R >>"
+            .to_vec(),
+    );
+    objects.push(b"<< /Length 5 >>\nstream\n/X Do\nendstream".to_vec());
+    assemble_pdf(&objects, 1)
+}
+
+/// Programmatic real-PDF regression guards executed during `ci-bench` (Audit Sec 8.2 #6 & 8.4 #2):
+/// verifies that the packed 1-bit scan fast path actually runs on real PDFs, non-embedded Office
+/// fonts resolve with zero OS font discovery, dense DB reports and 1-/2-level nested scatter plots
+/// render cleanly, and 3 KB exponential nested Form bombs still abort immediately.
+fn verify_real_pdf_fast_paths(fixtures: &[BenchFixture]) -> Result<(), String> {
+    let find = |name: &str| -> Result<&Path, String> {
+        fixtures
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.path.as_path())
+            .ok_or_else(|| format!("missing benchmark fixture '{name}'"))
+    };
+    let cancel = CancelToken::new();
+
+    // (a) Real 1-bit CCITT scan PDF MUST take `PdfImage::decode_packed_1bit` fast path.
+    let scan_bytes =
+        fs::read(find("synth-scan-1bit-3p")?).map_err(|err| format!("read scan fixture: {err}"))?;
+    let scan_doc =
+        PdfDocument::from_bytes(&scan_bytes).map_err(|err| format!("open scan fixture: {err}"))?;
+    let scan_list = scan_doc
+        .display_list(0, &PageOptions::default())
+        .map_err(|err| format!("scan display list: {err}"))?;
+    let scan_img = scan_list
+        .events()
+        .find_map(|event| match event {
+            Event::FillImage { image, .. } => Some(image.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "synth-scan-1bit-3p page 0 emitted no FillImage event".to_owned())?;
+    let packed = scan_img
+        .decode_packed_1bit(16 << 20, &cancel)
+        .map_err(|err| format!("decode_packed_1bit failed on real scan PDF: {err}"))?
+        .ok_or_else(|| {
+            "synth-scan-1bit-3p returned None from decode_packed_1bit (fast path disconnected!)"
+                .to_owned()
+        })?;
+    if packed.width != 2000 || packed.height != 2600 {
+        return Err(format!(
+            "unexpected packed scan dimensions {}x{}",
+            packed.width, packed.height
+        ));
+    }
+
+    // (b) Real Office-font PDF (Arial/TimesNewRoman/CourierNew/Calibri) resolves with bundled-only
+    //     FontLibrary (zero OS font scan).
+    let office_bytes = fs::read(find("synth-office-fonts-4p")?)
+        .map_err(|err| format!("read office fixture: {err}"))?;
+    let office_doc = PdfDocument::from_bytes(&office_bytes)
+        .map_err(|err| format!("open office fixture: {err}"))?;
+    let office_list = office_doc
+        .display_list(0, &PageOptions::default())
+        .map_err(|err| format!("office display list: {err}"))?;
+    if !office_list
+        .events()
+        .any(|event| matches!(event, Event::FillText { .. }))
+    {
+        return Err("synth-office-fonts-4p produced no text events".to_owned());
+    }
+
+    // (c) Dense 1,500-command database report PDF emits >= 1,500 drawing events.
+    let db_bytes = fs::read(find("synth-db-report-3p")?)
+        .map_err(|err| format!("read db-report fixture: {err}"))?;
+    let db_doc = PdfDocument::from_bytes(&db_bytes)
+        .map_err(|err| format!("open db-report fixture: {err}"))?;
+    let db_list = db_doc
+        .display_list(0, &PageOptions::default())
+        .map_err(|err| format!("db-report display list: {err}"))?;
+    if db_list.events().len() < 1_500 {
+        return Err(format!(
+            "synth-db-report-3p emitted only {} events (expected >= 1500)",
+            db_list.events().len()
+        ));
+    }
+
+    // (d) 5,000-point (depth 1) & 20,000-point (depth 2) nested LaTeX/Typst scatter plots succeed,
+    //     while a 3 KB exponential Form bomb still aborts cleanly with LimitExceeded.
+    let plot_bytes = fs::read(find("synth-nested-plot-2p")?)
+        .map_err(|err| format!("read nested-plot fixture: {err}"))?;
+    let plot_doc = PdfDocument::from_bytes(&plot_bytes)
+        .map_err(|err| format!("open nested-plot fixture: {err}"))?;
+    let plot_p0 = plot_doc
+        .display_list(0, &PageOptions::default())
+        .map_err(|err| format!("5k nested plot failed: {err}"))?;
+    let plot_p1 = plot_doc
+        .display_list(1, &PageOptions::default())
+        .map_err(|err| format!("20k 2-level nested plot failed: {err}"))?;
+    if plot_p0.events().len() < 5_000 || plot_p1.events().len() < 20_000 {
+        return Err(format!(
+            "nested scatter plot event counts too low: p0={}, p1={}",
+            plot_p0.events().len(),
+            plot_p1.events().len()
+        ));
+    }
+
+    let bomb_bytes = build_exponential_form_bomb_pdf();
+    let bomb_doc =
+        PdfDocument::from_bytes(&bomb_bytes).map_err(|err| format!("open bomb PDF: {err}"))?;
+    match bomb_doc.display_list(0, &PageOptions::default()) {
+        Err(PageError::LimitExceeded(_)) => {}
+        other => {
+            return Err(format!(
+                "3 KB exponential Form bomb must abort with LimitExceeded, got {other:?}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,8 +1607,8 @@ mod tests {
         let tsv_content =
             fs::read_to_string(out_dir.join("ci-bench.tsv")).expect("ci-bench.tsv exists");
         let lines: Vec<&str> = tsv_content.lines().filter(|l| !l.is_empty()).collect();
-        // 1 header + 3 synthetic fixtures * 4 operations = 13 lines
-        assert_eq!(lines.len(), 13);
+        // 1 header + 7 synthetic fixtures * 4 operations = 29 lines
+        assert_eq!(lines.len(), 29);
         assert_eq!(
             lines[0],
             "fixture\toperation\trupdf_mode\truns\trupdf_median_ms\tmutool_median_ms\tratio_rupdf_over_mutool\tpdfium_median_ms\tratio_rupdf_over_pdfium"

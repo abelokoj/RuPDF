@@ -214,7 +214,9 @@ pub struct RedactOptions {
     pub scrub_structure: bool,
     /// Scrub redacted text from `/Info`, XMP `/Metadata`, `/Outlines`, and form values.
     pub scrub_metadata: bool,
-    /// Also remove or scrub attachments whose name or text contains redacted strings.
+    /// Remove all embedded attachments (`/Names /EmbeddedFiles`, `/AF`, `/FileAttachment`
+    /// annotations, and `/EF` streams) regardless of payload type (text, Office, archives, PDFs,
+    /// images, or other binary files).
     pub scrub_attachments: bool,
     /// Extra literal terms to scrub from structure/metadata/attachments and verify absent.
     pub extra_terms: Vec<String>,
@@ -263,12 +265,11 @@ pub struct RedactionReport {
     pub scrubbed_structure_entries: usize,
     /// Metadata, outline, or form entries scrubbed.
     pub scrubbed_metadata_entries: usize,
-    /// Attachments removed because they contained redacted terms.
+    /// Attachments removed when [`RedactOptions::scrub_attachments`] is enabled.
     pub removed_attachments: usize,
     /// Embedded files (`/Names /EmbeddedFiles`, `/AF` associated files on catalog/pages/objects,
-    /// and `/FileAttachment` annotations) that were not text-redacted (for example when
-    /// `scrub_attachments` is disabled, or binary/embedded PDF payloads that require separate
-    /// inspection).
+    /// and `/FileAttachment` annotations) still present in the output (for example when
+    /// `scrub_attachments` is disabled).
     pub uninspected_attachments: Vec<String>,
     /// Non-fatal warnings recorded during redaction (for example when an original image remains
     /// drawn by an unredacted page and therefore cannot be physically purged).
@@ -481,7 +482,8 @@ pub fn redact(
     }
 
     // 4. Scrub metadata (/Info, XMP, page/image /Metadata), JPEG image metadata markers,
-    // outlines, destinations/actions, OCG layer names, page labels, form fields, and JS.
+    // outlines, destinations/actions, /URI /Base, OCG layer names, page labels, signature
+    // metadata, article threads, collection schema/items, form fields, and JS.
     if options.scrub_metadata {
         let match_only_terms = if areas.is_empty() {
             Some(scrub_terms.as_slice())
@@ -492,14 +494,14 @@ pub fn redact(
             sanitize_jpeg_image_metadata(&mut edit, match_only_terms);
         if !scrub_terms.is_empty() {
             report.scrubbed_metadata_entries +=
-                scrub_metadata_and_navigation(&mut edit, &scrub_terms);
+                scrub_metadata_and_navigation(&mut edit, &scrub_terms, &mut report.warnings);
         }
     }
 
-    // 5. Scrub attachments on request.
-    let scrubbed_text_attachments = options.scrub_attachments && !scrub_terms.is_empty();
-    if scrubbed_text_attachments {
-        report.removed_attachments += scrub_attachments(&mut edit, &scrub_terms);
+    // 5. Remove ALL embedded attachments, associated files, and `/FileAttachment` annotations
+    // when requested (text, Office, archives, PDFs, images, or any other payload).
+    if options.scrub_attachments {
+        report.removed_attachments += remove_all_attachments(&mut edit);
     }
 
     // 6. Full clean rewrite without any earlier incremental revisions or unreachable objects.
@@ -530,8 +532,13 @@ pub fn redact(
     let clean =
         File::open_with_security(Arc::from(rewritten_bytes), &open_opts, committed.security())?;
 
-    report.uninspected_attachments =
-        collect_uninspected_attachments(&clean, scrubbed_text_attachments);
+    report.uninspected_attachments = collect_all_attachment_names(&clean);
+    if !report.uninspected_attachments.is_empty() {
+        let names = report.uninspected_attachments.join(", ");
+        report.warnings.push(format!(
+            "uninspected attachment(s) remain in the file ({names}); re-run with --scrub-attachments to remove all attachments, or remove individually with `rupdf attach --remove <name>`"
+        ));
+    }
 
     // 7. Post-redaction verification check.
     if options.verify_removed {
@@ -704,13 +711,53 @@ pub fn verify_text_absent(
         Ok(())
     };
 
-    // 1. Decoded text shown on every page (via content extraction).
+    // 1. Decoded text shown on every page (via content extraction), plus unknown page keys,
+    // resource names, and content-stream marked-content/resource names.
     for page_index in 0..file.page_count() {
         cancel.check()?;
         let page = file.page(page_index)?;
         let mut extracted = String::new();
         extract_page_text(file, loader, &page, &mut extracted)?;
         check_str(&format!("page {} content", page_index + 1), &extracted)?;
+        if let Some(despaced) = collapse_spaced_single_chars(&extracted) {
+            check_str(
+                &format!("page {} wide-spaced content", page_index + 1),
+                &despaced,
+            )?;
+        }
+
+        // Unknown page dictionary keys (anything outside standard ISO 32000-2 Table 30 page keys).
+        for (key, _) in page.dict().iter() {
+            let key_text = decode_name_text(key);
+            if !is_standard_page_key(&key_text) {
+                check_str(
+                    &format!("page {} dictionary key /{key_text}", page_index + 1),
+                    &key_text,
+                )?;
+            }
+        }
+
+        // Page `/Resources` names (including custom `/XObject` image/form names) and content
+        // stream names (including custom `BMC`/`BDC` marked-content tags).
+        let resources = read::page_resources(file, &page);
+        check_resources_names_absent(
+            file,
+            &resources,
+            &format!("page {} /Resources", page_index + 1),
+            &check_str,
+        )?;
+        if let Ok(content_bytes) = read::page_content(file, &page) {
+            let mut visited_forms = HashSet::new();
+            check_stream_names_absent(
+                file,
+                &content_bytes,
+                &resources,
+                &format!("page {} content", page_index + 1),
+                &mut visited_forms,
+                0,
+                &check_str,
+            )?;
+        }
 
         // Annotations on this page.
         for item in read::array(file, page.dict(), "Annots") {
@@ -744,15 +791,25 @@ pub fn verify_text_absent(
         }
     }
 
-    // 3. Info dictionary (excluding CreationDate/ModDate), XMP metadata (parsed values),
-    // page/image /Metadata, and document JavaScript.
+    // 3. Info dictionary (including custom /Info keys and excluding CreationDate/ModDate values),
+    // XMP metadata (parsed values), page/image /Metadata, and document JavaScript.
     if let Object::Dict(info) = file.get(file.trailer(), "Info") {
         for (key, value) in info.iter() {
+            let key_text = decode_name_text(key);
+            if !is_standard_info_key(&key_text) {
+                check_str(&format!("/Info key /{key_text}"), &key_text)?;
+            }
             if *key == "CreationDate" || *key == "ModDate" {
                 continue;
             }
-            if let Some(text) = file.resolve(value).as_string().map(PdfString::to_text) {
-                check_str(&format!("/Info /{key}"), &text)?;
+            let resolved = file.resolve(value);
+            if let Some(text) = resolved.as_string().map(PdfString::to_text) {
+                check_str(&format!("/Info /{key_text}"), &text)?;
+            } else if let Some(name) = resolved.as_name() {
+                let name_text = decode_name_text(name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("/Info /{key_text} name /{name_text}"), &name_text)?;
+                }
             }
         }
     }
@@ -784,16 +841,34 @@ pub fn verify_text_absent(
         check_outline_nodes(file, dict, &mut seen, &check_str)?;
     }
 
-    // 5. Structure tree ActualText / Alt / E / T.
+    // 5. Structure tree ActualText / Alt / E / T, custom `/S` tag types, and `/RoleMap`.
     let struct_root = file.get(&file.root(), "StructTreeRoot");
     if let Some(dict) = struct_root.as_dict() {
+        if let Object::Dict(role_map) = file.get(dict, "RoleMap") {
+            for (key, val) in role_map.iter() {
+                let k_text = decode_name_text(key);
+                if !is_standard_struct_type(&k_text) {
+                    check_str(&format!("structure /RoleMap key /{k_text}"), &k_text)?;
+                }
+                if let Some(v_name) = file.resolve(val).as_name() {
+                    let v_text = decode_name_text(v_name);
+                    if !is_standard_struct_type(&v_text) {
+                        check_str(&format!("structure /RoleMap value /{v_text}"), &v_text)?;
+                    }
+                }
+            }
+        }
         let mut seen = HashSet::new();
         check_struct_node(file, dict, &mut seen, 0, &check_str)?;
     }
 
-    // 5b. Destinations, link targets, actions, OCG layer names, and page label prefixes.
+    // 5b. Destinations, link targets, actions, /URI /Base, OCG layer names, page label prefixes,
+    // signature metadata, article threads, and collection schema/items.
     check_destinations_and_actions_absent(file, &check_str, cancel)?;
     check_ocg_and_page_labels_absent(file, &check_str, cancel)?;
+    check_signatures_absent(file, &check_str, cancel)?;
+    check_article_threads_absent(file, &check_str, cancel)?;
+    check_collection_absent(file, &check_str, cancel)?;
 
     // 6. Attachments (including `/Names /EmbeddedFiles`, `/Catalog /AF`, `/Page /AF`,
     // `/FileAttachment` annotations, and any other `/AF` / `/EF` embedded streams) if requested.
@@ -803,10 +878,12 @@ pub fn verify_text_absent(
         check_all_attachments_absent(file, &check_str, cancel)?;
     }
 
-    // 7. Indirect object auxiliary text/XML/embedded streams and raw image metadata/bytes. When
-    // `file` has uncommitted in-memory edits (`file.is_changed()`), restrict to reachable objects
-    // so replaced orphan objects waiting for garbage-collected compaction do not false-positive;
-    // on saved files, inspect every object (including unreachable dead/orphaned streams).
+    // 7. Indirect object auxiliary text/XML/embedded streams, non-standard PDF Names across all
+    // dictionaries/arrays, and raw image metadata/bytes. When `file` has uncommitted in-memory
+    // edits (`file.is_changed()`), restrict to reachable objects so replaced orphan objects
+    // waiting for garbage-collected compaction do not false-positive; on saved files, inspect
+    // every object (including unreachable dead/orphaned streams).
+    check_dict_names_absent(file.trailer(), "trailer", &check_str, 0)?;
     let ids_to_scan = if file.is_changed() {
         reachable_object_ids(file)
     } else {
@@ -821,6 +898,16 @@ pub fn verify_text_absent(
                 let obj_type = read::name(file, &stream.dict, "Type");
                 let is_embedded_file = obj_type.as_deref() == Some("EmbeddedFile")
                     || ef_stream_nums.contains(&id.number);
+                if !(is_embedded_file && attachments == AttachmentCheck::Skip)
+                    && !matches!(obj_type.as_deref(), Some("XRef" | "ObjStm"))
+                {
+                    check_dict_names_absent(
+                        &stream.dict,
+                        &format!("stream object {}", id.number),
+                        &check_str,
+                        0,
+                    )?;
+                }
                 if subtype.as_deref() == Some("Image") {
                     if let Object::Stream(img_xmp) = file.get(&stream.dict, "Metadata") {
                         let data = file.stream_bytes(&img_xmp).data;
@@ -864,19 +951,26 @@ pub fn verify_text_absent(
                 } else if content_stream_nums.contains(&id.number)
                     || subtype.as_deref() == Some("Form")
                 {
-                    scan_pdf_strings_in_bytes(&decoded.data, false, &place, &check_str)?;
+                    scan_pdf_strings_in_bytes(&decoded.data, false, true, &place, &check_str)?;
                 } else if !looks_like_binary_stream(&decoded.data) {
                     // Non-content auxiliary streams (such as stream-valued AcroForm /V, /DV, /RV,
                     // JavaScript streams, or custom text streams) are scanned as full UTF-8,
                     // UTF-16BE/LE, and Latin-1/Windows-1252 text as well as PDF string literals.
                     check_attachment_payload_absent(&place, &decoded.data, &check_str)?;
-                    scan_pdf_strings_in_bytes(&decoded.data, false, &place, &check_str)?;
+                    scan_pdf_strings_in_bytes(&decoded.data, false, true, &place, &check_str)?;
                 }
             }
             Object::Dict(dict) => {
-                if attachments == AttachmentCheck::Include
-                    && (dict.is_type("Filespec") || dict.contains_key("EF"))
-                {
+                let is_filespec = dict.is_type("Filespec") || dict.contains_key("EF");
+                if !(is_filespec && attachments == AttachmentCheck::Skip) {
+                    check_dict_names_absent(
+                        &dict,
+                        &format!("object {}", id.number),
+                        &check_str,
+                        0,
+                    )?;
+                }
+                if attachments == AttachmentCheck::Include && is_filespec {
                     for key in ["UF", "F", "Unix", "DOS", "Mac", "Desc"] {
                         if let Some(text) = read::text(file, &dict, key) {
                             check_str(&format!("filespec object {} /{key}", id.number), &text)?;
@@ -902,6 +996,23 @@ pub fn verify_text_absent(
                     &check_str,
                     0,
                 )?;
+            }
+            Object::Array(items) => {
+                check_array_names_absent(
+                    &items,
+                    &format!("array object {}", id.number),
+                    &check_str,
+                    0,
+                )?;
+            }
+            Object::Name(name) => {
+                let name_text = decode_name_text(&name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(
+                        &format!("name object {} /{name_text}", id.number),
+                        &name_text,
+                    )?;
+                }
             }
             _ => {}
         }
@@ -1001,7 +1112,7 @@ pub fn verify_redacted_bytes_with_options(
 /// arrays.
 #[must_use]
 pub fn collect_all_attachment_names(file: &File) -> Vec<String> {
-    collect_uninspected_attachments(file, false)
+    collect_attachment_names_impl(file)
 }
 
 fn verify_non_page_places_absent(
@@ -1024,7 +1135,7 @@ fn verify_non_page_places_absent(
         let folded = fold_for_search(text);
         let haystack = folded.as_str();
         for term in &folded_terms {
-            if contains_whole_word(haystack, term.as_str()) {
+            if haystack.contains(term.as_str()) {
                 return Err(ProtectError::TextRemains(format!("{place} ({term})")));
             }
         }
@@ -1048,13 +1159,20 @@ fn verify_non_page_places_absent(
         }
         check_destinations_and_actions_absent(file, &check_str, cancel)?;
         check_ocg_and_page_labels_absent(file, &check_str, cancel)?;
+        check_signatures_absent(file, &check_str, cancel)?;
+        check_article_threads_absent(file, &check_str, cancel)?;
+        check_collection_absent(file, &check_str, cancel)?;
         if let Object::Dict(info) = file.get(file.trailer(), "Info") {
             for (key, value) in info.iter() {
+                let key_text = decode_name_text(key);
+                if !is_standard_info_key(&key_text) {
+                    check_str(&format!("/Info key /{key_text}"), &key_text)?;
+                }
                 if *key == "CreationDate" || *key == "ModDate" {
                     continue;
                 }
                 if let Some(text) = file.resolve(value).as_string().map(PdfString::to_text) {
-                    check_str(&format!("/Info /{key}"), &text)?;
+                    check_str(&format!("/Info /{key_text}"), &text)?;
                 }
             }
         }
@@ -1347,6 +1465,1203 @@ fn decode_raw_stream_filters(payload: &[u8], filters: &[String]) -> Option<Vec<u
     Some(current)
 }
 
+/// Standard `/Info` dictionary keys (ISO 32000-2 Table 349).
+const STANDARD_INFO_KEYS: &[&str] = &[
+    "Author",
+    "CreationDate",
+    "Creator",
+    "Keywords",
+    "ModDate",
+    "Producer",
+    "Subject",
+    "Title",
+    "Trapped",
+];
+
+/// Standard `/Page` dictionary keys (ISO 32000-2 Table 30).
+const STANDARD_PAGE_KEYS: &[&str] = &[
+    "AA",
+    "AF",
+    "Annots",
+    "ArtBox",
+    "B",
+    "BleedBox",
+    "BoxColorInfo",
+    "Contents",
+    "CropBox",
+    "DPart",
+    "Dur",
+    "Group",
+    "ID",
+    "LastModified",
+    "MediaBox",
+    "Metadata",
+    "PZ",
+    "Parent",
+    "PieceInfo",
+    "PresSteps",
+    "Resources",
+    "Rotate",
+    "SeparationInfo",
+    "StructParents",
+    "Tabs",
+    "TemplateInstantiated",
+    "Thumb",
+    "Trans",
+    "TrimBox",
+    "Type",
+    "UserUnit",
+    "VP",
+];
+
+/// Standard structure element `/S` tag types (ISO 32000-1/2 §14.8.4).
+const STANDARD_STRUCT_TYPES: &[&str] = &[
+    "Annot",
+    "Art",
+    "Artifact",
+    "Aside",
+    "BibEntry",
+    "BlockQuote",
+    "Caption",
+    "Code",
+    "Div",
+    "Document",
+    "DocumentFragment",
+    "Em",
+    "FENote",
+    "Figure",
+    "Form",
+    "Formula",
+    "H",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "Index",
+    "L",
+    "LBody",
+    "LI",
+    "Lbl",
+    "Link",
+    "NonStruct",
+    "Note",
+    "P",
+    "Part",
+    "Private",
+    "Quote",
+    "RB",
+    "RP",
+    "RT",
+    "Reference",
+    "Ruby",
+    "Sect",
+    "Span",
+    "Strong",
+    "Sub",
+    "TBody",
+    "TD",
+    "TFoot",
+    "TH",
+    "THead",
+    "TOC",
+    "TOCI",
+    "TR",
+    "Table",
+    "Title",
+    "WP",
+    "WT",
+    "Warichu",
+];
+
+/// Additional standard `BMC`/`BDC` marked-content tags beyond [`STANDARD_STRUCT_TYPES`].
+const STANDARD_MARKED_CONTENT_TAGS: &[&str] = &[
+    "Background",
+    "Footer",
+    "Header",
+    "Layout",
+    "OC",
+    "Page",
+    "Pagination",
+    "ReversedChars",
+    "Tx",
+    "Watermark",
+];
+
+/// Standard `/XObject` resource names skipped during `XObject` name verification.
+const STANDARD_XOBJECT_NAMES: &[&str] = &["Form", "Image", "XObject"];
+
+/// Core ISO 32000-1/2 PDF specification keys, types, subtypes, encodings, filters, standard-14
+/// font names, blend modes, rendering intents, and structure tags. Strictly ASCII-sorted.
+const STANDARD_PDF_NAMES: &[&str] = &[
+    "A",
+    "A85",
+    "AA",
+    "AC",
+    "AESV2",
+    "AESV3",
+    "AF",
+    "AFRelationship",
+    "AHx",
+    "AP",
+    "AS",
+    "ASCII85Decode",
+    "ASCIIHexDecode",
+    "AbsoluteColorimetric",
+    "AcroForm",
+    "Action",
+    "ActualText",
+    "Adobe.PPKLite",
+    "Adobe.PPKMS",
+    "All",
+    "AllOff",
+    "AllOn",
+    "Alpha",
+    "Alt",
+    "Alternate",
+    "Alternates",
+    "Alternative",
+    "Annot",
+    "Annots",
+    "AntiAlias",
+    "Application",
+    "Art",
+    "ArtBox",
+    "Artifact",
+    "Ascent",
+    "Aside",
+    "Author",
+    "AvgWidth",
+    "B",
+    "BBox",
+    "BC",
+    "BE",
+    "BG",
+    "BG2",
+    "BI",
+    "BM",
+    "BPC",
+    "BS",
+    "BT",
+    "Background",
+    "Base",
+    "BaseEncoding",
+    "BaseFont",
+    "BaseState",
+    "BaseVersion",
+    "BibEntry",
+    "BitsPerComponent",
+    "BitsPerCoordinate",
+    "BitsPerFlag",
+    "BitsPerSample",
+    "BlackIs1",
+    "BlackPoint",
+    "BleedBox",
+    "BlockQuote",
+    "Border",
+    "Bounds",
+    "BoxColorInfo",
+    "BrotliDecode",
+    "Btn",
+    "ByteRange",
+    "C",
+    "C0",
+    "C1",
+    "CA",
+    "CCF",
+    "CCITTFaxDecode",
+    "CF",
+    "CFM",
+    "CI",
+    "CIDFontType0",
+    "CIDFontType0C",
+    "CIDFontType2",
+    "CIDInit",
+    "CIDSet",
+    "CIDSystemInfo",
+    "CIDToGIDMap",
+    "CL",
+    "CMYK",
+    "CO",
+    "CP",
+    "CS",
+    "CalGray",
+    "CalRGB",
+    "CapHeight",
+    "Caption",
+    "Caret",
+    "Catalog",
+    "Cert",
+    "Ch",
+    "CharProcs",
+    "CharSet",
+    "CheckSum",
+    "Circle",
+    "ClassMap",
+    "Code",
+    "Collection",
+    "CollectionField",
+    "CollectionItem",
+    "CollectionSchema",
+    "CollectionSort",
+    "CollectionSubitem",
+    "Color",
+    "ColorBurn",
+    "ColorDodge",
+    "ColorSpace",
+    "ColorTransform",
+    "Colorants",
+    "Colors",
+    "Columns",
+    "Compatible",
+    "Components",
+    "Configs",
+    "ContactInfo",
+    "Contents",
+    "Coords",
+    "Count",
+    "Courier",
+    "Courier-Bold",
+    "Courier-BoldOblique",
+    "Courier-Oblique",
+    "CreationDate",
+    "Creator",
+    "CropBox",
+    "Crypt",
+    "D",
+    "DA",
+    "DB",
+    "DC",
+    "DCT",
+    "DCTDecode",
+    "DOS",
+    "DP",
+    "DPart",
+    "DR",
+    "DS",
+    "DSS",
+    "DV",
+    "DW",
+    "DW2",
+    "DamagedRowsBeforeError",
+    "Darken",
+    "Data",
+    "Decode",
+    "DecodeParms",
+    "Default",
+    "DefaultCMYK",
+    "DefaultGray",
+    "DefaultRGB",
+    "Desc",
+    "DescendantFonts",
+    "Descent",
+    "Dest",
+    "DestOutputProfile",
+    "Dests",
+    "DeviceCMYK",
+    "DeviceGray",
+    "DeviceN",
+    "DeviceRGB",
+    "Difference",
+    "Differences",
+    "DigestMethod",
+    "Direction",
+    "Div",
+    "DocMDP",
+    "DocTimeStamp",
+    "Document",
+    "DocumentFragment",
+    "Domain",
+    "Duplex",
+    "Dur",
+    "E",
+    "EF",
+    "EFF",
+    "ETSI.CAdES.detached",
+    "ETSI.RFC3161",
+    "EarlyChange",
+    "Em",
+    "EmbeddedFile",
+    "EmbeddedFiles",
+    "Encode",
+    "EncodedByteAlign",
+    "Encoding",
+    "Encrypt",
+    "EncryptMetadata",
+    "EncryptedPayload",
+    "EndOfBlock",
+    "EndOfLine",
+    "Event",
+    "Exclusion",
+    "ExtGState",
+    "Extend",
+    "Extensions",
+    "F",
+    "FB",
+    "FD",
+    "FDecodeParms",
+    "FENote",
+    "FF",
+    "FFilter",
+    "FI",
+    "FL",
+    "FM",
+    "FO",
+    "FS",
+    "FT",
+    "False",
+    "Fdf",
+    "Ff",
+    "FieldMDP",
+    "Fields",
+    "Figure",
+    "FileAttachment",
+    "Filespec",
+    "Filter",
+    "First",
+    "FirstChar",
+    "Fit",
+    "FitB",
+    "FitBH",
+    "FitBV",
+    "FitH",
+    "FitR",
+    "FitV",
+    "Fl",
+    "Flags",
+    "FlateDecode",
+    "Font",
+    "FontBBox",
+    "FontDescriptor",
+    "FontFamily",
+    "FontFile",
+    "FontFile2",
+    "FontFile3",
+    "FontMatrix",
+    "FontName",
+    "FontStretch",
+    "FontWeight",
+    "Footer",
+    "Form",
+    "FormData",
+    "FormType",
+    "Formula",
+    "FreeText",
+    "FullScreen",
+    "Function",
+    "FunctionType",
+    "Functions",
+    "G",
+    "GTS_PDFA1",
+    "GTS_PDFX",
+    "Gamma",
+    "GoTo",
+    "GoTo3DView",
+    "GoToDp",
+    "GoToE",
+    "GoToR",
+    "Group",
+    "H",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+    "HT",
+    "HardLight",
+    "Header",
+    "Height",
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-BoldOblique",
+    "Helvetica-Oblique",
+    "Hide",
+    "Highlight",
+    "Hue",
+    "I",
+    "IC",
+    "ICCBased",
+    "ID",
+    "IDTree",
+    "IF",
+    "IM",
+    "IRT",
+    "IS",
+    "ISO_PDFE1",
+    "IT",
+    "Identity",
+    "Identity-H",
+    "Identity-V",
+    "Image",
+    "ImageB",
+    "ImageC",
+    "ImageI",
+    "ImageMask",
+    "ImportData",
+    "Index",
+    "Indexed",
+    "Info",
+    "Ink",
+    "InkList",
+    "Intent",
+    "Interpolate",
+    "ItalicAngle",
+    "JBIG2Decode",
+    "JBIG2Globals",
+    "JPXDecode",
+    "JS",
+    "JavaScript",
+    "K",
+    "KeyUsage",
+    "Keywords",
+    "Kids",
+    "L",
+    "L2R",
+    "LBody",
+    "LC",
+    "LE",
+    "LI",
+    "LJ",
+    "LL",
+    "LLE",
+    "LLO",
+    "LW",
+    "LZW",
+    "LZWDecode",
+    "Lab",
+    "Lang",
+    "Last",
+    "LastChar",
+    "LastModified",
+    "Launch",
+    "Layout",
+    "Lbl",
+    "Leading",
+    "Legal",
+    "Length",
+    "Length1",
+    "Length2",
+    "Length3",
+    "Lighten",
+    "Limits",
+    "Line",
+    "Link",
+    "ListMode",
+    "Location",
+    "Lock",
+    "Luminosity",
+    "M",
+    "MCID",
+    "MCR",
+    "MK",
+    "ML",
+    "MMType1",
+    "Mac",
+    "MacExpertEncoding",
+    "MacRomanEncoding",
+    "MarkInfo",
+    "Marked",
+    "Mask",
+    "Matrix",
+    "Matte",
+    "MaxLen",
+    "MaxWidth",
+    "MediaBox",
+    "Metadata",
+    "MissingWidth",
+    "MixingHints",
+    "ModDate",
+    "Movie",
+    "Multiply",
+    "N",
+    "NM",
+    "Name",
+    "Named",
+    "Names",
+    "NeedAppearances",
+    "NeedsRendering",
+    "NewWindow",
+    "Next",
+    "No",
+    "NonFullScreenPageMode",
+    "NonStruct",
+    "None",
+    "Normal",
+    "Note",
+    "Nums",
+    "O",
+    "OBJR",
+    "OC",
+    "OCG",
+    "OCGs",
+    "OCMD",
+    "OCProperties",
+    "OE",
+    "OFF",
+    "ON",
+    "OP",
+    "OPM",
+    "Obj",
+    "ObjStm",
+    "Off",
+    "On",
+    "OneColumn",
+    "Op",
+    "Open",
+    "OpenAction",
+    "OpenType",
+    "Opt",
+    "Order",
+    "Ordering",
+    "Outlines",
+    "OutputCondition",
+    "OutputConditionIdentifier",
+    "OutputIntent",
+    "OutputIntents",
+    "Overlay",
+    "OverlayText",
+    "P",
+    "PA",
+    "PDF",
+    "PDFDocEncoding",
+    "PI",
+    "PO",
+    "PV",
+    "PZ",
+    "Page",
+    "PageLabel",
+    "PageLabels",
+    "PageLayout",
+    "PageMode",
+    "Pages",
+    "Pagination",
+    "PaintType",
+    "Panose",
+    "Params",
+    "Parent",
+    "ParentTree",
+    "ParentTreeNextKey",
+    "Part",
+    "Pattern",
+    "PatternType",
+    "Perceptual",
+    "Perms",
+    "PieceInfo",
+    "PolyLine",
+    "Polygon",
+    "Popup",
+    "Predictor",
+    "PresSteps",
+    "Prev",
+    "Print",
+    "PrintArea",
+    "PrintClip",
+    "PrintScaling",
+    "PrinterMark",
+    "Private",
+    "ProcSet",
+    "Producer",
+    "Projection",
+    "Prop_Build",
+    "Properties",
+    "Q",
+    "QuadPoints",
+    "Quote",
+    "R",
+    "R2L",
+    "RB",
+    "RC",
+    "RD",
+    "RF",
+    "RI",
+    "RL",
+    "RM",
+    "RP",
+    "RT",
+    "RV",
+    "Range",
+    "Reason",
+    "Rect",
+    "Redact",
+    "Ref",
+    "Reference",
+    "Registry",
+    "RegistryName",
+    "RelativeColorimetric",
+    "Rendition",
+    "Repeat",
+    "ResetForm",
+    "Resources",
+    "ReversedChars",
+    "RichMedia",
+    "RichMediaExecute",
+    "RoleMap",
+    "Root",
+    "Rotate",
+    "Rows",
+    "RuRedactF",
+    "Ruby",
+    "RunLengthDecode",
+    "S",
+    "SA",
+    "SE",
+    "SF",
+    "SM",
+    "SMask",
+    "SMaskInData",
+    "SV",
+    "Saturation",
+    "Schema",
+    "Screen",
+    "Sect",
+    "Separation",
+    "SeparationInfo",
+    "SetOCGState",
+    "Shading",
+    "ShadingType",
+    "Sig",
+    "SigFlags",
+    "SigRef",
+    "SinglePage",
+    "Size",
+    "SoftLight",
+    "Solidities",
+    "Sort",
+    "Sound",
+    "Source",
+    "Span",
+    "Square",
+    "Squiggly",
+    "Stamp",
+    "Standard",
+    "StandardEncoding",
+    "State",
+    "StateModel",
+    "StemH",
+    "StemV",
+    "Stm",
+    "StmF",
+    "StrF",
+    "StrikeOut",
+    "Strong",
+    "StructElem",
+    "StructParent",
+    "StructParents",
+    "StructTreeRoot",
+    "Style",
+    "Sub",
+    "SubFilter",
+    "Subj",
+    "Subject",
+    "SubmitForm",
+    "Subtype",
+    "Supplement",
+    "Suspects",
+    "Symbol",
+    "T",
+    "TBody",
+    "TD",
+    "TFoot",
+    "TH",
+    "THead",
+    "TK",
+    "TM",
+    "TOC",
+    "TOCI",
+    "TR",
+    "TU",
+    "Table",
+    "Tabs",
+    "TemplateInstantiated",
+    "Templates",
+    "Text",
+    "Thread",
+    "Threads",
+    "Thumb",
+    "TilingType",
+    "Times-Bold",
+    "Times-BoldItalic",
+    "Times-Italic",
+    "Times-Roman",
+    "Title",
+    "ToUnicode",
+    "Toggle",
+    "Trans",
+    "TransformMethod",
+    "TransformParams",
+    "Transparency",
+    "TrapNet",
+    "Trapped",
+    "TrimBox",
+    "True",
+    "TrueType",
+    "TwoColumnLeft",
+    "TwoColumnRight",
+    "TwoPageLeft",
+    "TwoPageRight",
+    "Tx",
+    "Type",
+    "Type0",
+    "Type1",
+    "Type1C",
+    "Type3",
+    "U",
+    "UE",
+    "UF",
+    "URI",
+    "URL",
+    "Unchanged",
+    "Underline",
+    "Unix",
+    "Unknown",
+    "Unspecified",
+    "Usage",
+    "UseAttachments",
+    "UseNone",
+    "UseOC",
+    "UseOutlines",
+    "UseThumbs",
+    "UserProperties",
+    "UserUnit",
+    "V",
+    "V2",
+    "VE",
+    "VP",
+    "VRI",
+    "Version",
+    "VerticesPerRow",
+    "View",
+    "ViewArea",
+    "ViewClip",
+    "ViewerPreferences",
+    "W",
+    "W2",
+    "WC",
+    "WP",
+    "WT",
+    "Warichu",
+    "Watermark",
+    "WhitePoint",
+    "Widget",
+    "Width",
+    "Widths",
+    "WinAnsiEncoding",
+    "WritingMode",
+    "X",
+    "XFA",
+    "XHeight",
+    "XML",
+    "XObject",
+    "XRef",
+    "XRefStm",
+    "XStep",
+    "XYZ",
+    "YStep",
+    "Yes",
+    "ZapfDingbats",
+    "adbe.pkcs7.detached",
+    "adbe.pkcs7.sha1",
+    "adbe.x509.rsa_sha1",
+    "ca",
+    "op",
+];
+
+fn decode_name_text(name: &Name) -> String {
+    match std::str::from_utf8(name.as_bytes()) {
+        Ok(text) => text.to_owned(),
+        Err(_) => decode_windows_1252(name.as_bytes()),
+    }
+}
+
+fn is_standard_info_key(name: &str) -> bool {
+    STANDARD_INFO_KEYS.binary_search(&name).is_ok()
+}
+
+fn is_standard_page_key(name: &str) -> bool {
+    STANDARD_PAGE_KEYS.binary_search(&name).is_ok()
+}
+
+fn is_standard_struct_type(name: &str) -> bool {
+    STANDARD_STRUCT_TYPES.binary_search(&name).is_ok()
+}
+
+fn is_standard_marked_content_tag(name: &str) -> bool {
+    is_standard_struct_type(name) || STANDARD_MARKED_CONTENT_TAGS.binary_search(&name).is_ok()
+}
+
+fn is_standard_pdf_name(name: &str) -> bool {
+    if STANDARD_PDF_NAMES.binary_search(&name).is_ok() {
+        return true;
+    }
+    // Subsetted standard font names such as `ABCDEF+Helvetica`.
+    if name.len() > 7
+        && name.as_bytes()[6] == b'+'
+        && name.as_bytes()[..6].iter().all(u8::is_ascii_uppercase)
+    {
+        return STANDARD_PDF_NAMES.binary_search(&&name[7..]).is_ok();
+    }
+    false
+}
+
+/// Collapses runs of 3+ consecutive single-character whitespace-separated tokens (such as
+/// `S  E  C  R  E  T`) so post-redaction verification catches wide-spaced literal strings too.
+fn collapse_spaced_single_chars(text: &str) -> Option<String> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut any_joined = false;
+    let mut i = 0_usize;
+    while i < tokens.len() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if tokens[i].chars().count() == 1 {
+            let mut j = i + 1;
+            while j < tokens.len() && tokens[j].chars().count() == 1 {
+                j += 1;
+            }
+            if j - i >= 3 {
+                for tok in &tokens[i..j] {
+                    out.push_str(tok);
+                }
+                any_joined = true;
+                i = j;
+                continue;
+            }
+        }
+        out.push_str(tokens[i]);
+        i += 1;
+    }
+    any_joined.then_some(out)
+}
+
+fn check_resources_names_absent(
+    file: &File,
+    resources: &Dict,
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    for (category, skip_all_standard) in [
+        ("XObject", false),
+        ("Font", true),
+        ("Properties", true),
+        ("Pattern", true),
+        ("Shading", true),
+        ("ExtGState", true),
+        ("ColorSpace", true),
+    ] {
+        let sub = read::dict(file, resources, category);
+        for (key, _) in sub.iter() {
+            let key_text = decode_name_text(key);
+            let is_std = if skip_all_standard {
+                is_standard_pdf_name(&key_text)
+            } else {
+                STANDARD_XOBJECT_NAMES
+                    .binary_search(&key_text.as_str())
+                    .is_ok()
+            };
+            if !is_std {
+                check_str(&format!("{place} /{category} /{key_text}"), &key_text)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_stream_names_absent(
+    file: &File,
+    bytes: &[u8],
+    resources: &Arc<Dict>,
+    place: &str,
+    visited_forms: &mut HashSet<u32>,
+    depth: usize,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let fonts = read::dict(file, resources, "Font");
+    let xobjects = read::dict(file, resources, "XObject");
+    let patterns = read::dict(file, resources, "Pattern");
+    let extgstates = read::dict(file, resources, "ExtGState");
+
+    for op in OperationParser::new(bytes, file.limits().max_depth) {
+        match op {
+            Operation::BeginMarked { tag, properties }
+            | Operation::MarkPoint { tag, properties } => {
+                let tag_text = decode_name_text(&tag);
+                if !is_standard_marked_content_tag(&tag_text) {
+                    check_str(
+                        &format!("{place} marked-content tag /{tag_text}"),
+                        &tag_text,
+                    )?;
+                }
+                match properties {
+                    Some(Properties::Inline(dict)) => {
+                        check_dict_names_absent(
+                            &dict,
+                            &format!("{place} marked-content properties"),
+                            check_str,
+                            0,
+                        )?;
+                    }
+                    Some(Properties::Named(name)) => {
+                        let name_text = decode_name_text(&name);
+                        if !is_standard_pdf_name(&name_text) {
+                            check_str(
+                                &format!("{place} properties name /{name_text}"),
+                                &name_text,
+                            )?;
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Operation::XObject(name) => {
+                let name_text = decode_name_text(&name);
+                if STANDARD_XOBJECT_NAMES
+                    .binary_search(&name_text.as_str())
+                    .is_err()
+                {
+                    check_str(&format!("{place} XObject /{name_text}"), &name_text)?;
+                }
+                if let Some(obj) = xobjects.get_bytes(name.as_bytes()) {
+                    let ok = obj
+                        .as_reference()
+                        .is_none_or(|id| visited_forms.insert(id.number));
+                    if ok
+                        && let Object::Stream(stream) = file.resolve(obj)
+                        && read::name(file, &stream.dict, "Subtype").as_deref() == Some("Form")
+                    {
+                        let form_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => {
+                                check_resources_names_absent(
+                                    file,
+                                    &d,
+                                    &format!("{place} form /{name_text} /Resources"),
+                                    check_str,
+                                )?;
+                                d
+                            }
+                            _ => Arc::clone(resources),
+                        };
+                        let decoded = file.stream_bytes(&stream).data;
+                        check_stream_names_absent(
+                            file,
+                            &decoded,
+                            &form_res,
+                            &format!("{place} form /{name_text}"),
+                            visited_forms,
+                            depth + 1,
+                            check_str,
+                        )?;
+                    }
+                }
+            }
+            Operation::Font { name, .. } => {
+                let name_text = decode_name_text(&name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("{place} font /{name_text}"), &name_text)?;
+                }
+                if let Some(font_obj) = fonts.get_bytes(name.as_bytes())
+                    && let Object::Dict(font_dict) = file.resolve(font_obj)
+                    && read::name(file, &font_dict, "Subtype").as_deref() == Some("Type3")
+                    && let Object::Dict(procs) = file.get(&font_dict, "CharProcs")
+                {
+                    let font_res = match file.get(&font_dict, "Resources") {
+                        Object::Dict(d) => d,
+                        _ => Arc::clone(resources),
+                    };
+                    for (_, proc_val) in procs.iter() {
+                        let ok = proc_val
+                            .as_reference()
+                            .is_none_or(|id| visited_forms.insert(id.number));
+                        if ok && let Object::Stream(stream) = file.resolve(proc_val) {
+                            let decoded = file.stream_bytes(&stream).data;
+                            check_stream_names_absent(
+                                file,
+                                &decoded,
+                                &font_res,
+                                &format!("{place} Type3 glyph"),
+                                visited_forms,
+                                depth + 1,
+                                check_str,
+                            )?;
+                        }
+                    }
+                }
+            }
+            Operation::ExtGState(name) => {
+                let name_text = decode_name_text(&name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("{place} ExtGState /{name_text}"), &name_text)?;
+                }
+                if let Some(obj) = extgstates.get_bytes(name.as_bytes())
+                    && let Object::Dict(gs) = file.resolve(obj)
+                    && let Object::Dict(smask) = file.get(&gs, "SMask")
+                    && let Some(g_obj) = smask.get("G")
+                {
+                    let ok = g_obj
+                        .as_reference()
+                        .is_none_or(|id| visited_forms.insert(id.number));
+                    if ok && let Object::Stream(stream) = file.resolve(g_obj) {
+                        let g_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        let decoded = file.stream_bytes(&stream).data;
+                        check_stream_names_absent(
+                            file,
+                            &decoded,
+                            &g_res,
+                            &format!("{place} SMask"),
+                            visited_forms,
+                            depth + 1,
+                            check_str,
+                        )?;
+                    }
+                }
+            }
+            Operation::Shading(name)
+            | Operation::ColorSpace(_, name)
+            | Operation::RenderingIntent(name) => {
+                let name_text = decode_name_text(&name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("{place} name /{name_text}"), &name_text)?;
+                }
+            }
+            Operation::Color {
+                pattern: Some(name),
+                ..
+            } => {
+                let name_text = decode_name_text(&name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("{place} pattern /{name_text}"), &name_text)?;
+                }
+                if let Some(obj) = patterns.get_bytes(name.as_bytes()) {
+                    let ok = obj
+                        .as_reference()
+                        .is_none_or(|id| visited_forms.insert(id.number));
+                    if ok && let Object::Stream(stream) = file.resolve(obj) {
+                        let pat_res = match file.get(&stream.dict, "Resources") {
+                            Object::Dict(d) => d,
+                            _ => Arc::clone(resources),
+                        };
+                        let decoded = file.stream_bytes(&stream).data;
+                        check_stream_names_absent(
+                            file,
+                            &decoded,
+                            &pat_res,
+                            &format!("{place} pattern /{name_text}"),
+                            visited_forms,
+                            depth + 1,
+                            check_str,
+                        )?;
+                    }
+                }
+            }
+            Operation::InlineImage(stream) => {
+                check_dict_names_absent(
+                    &stream.dict,
+                    &format!("{place} inline image"),
+                    check_str,
+                    0,
+                )?;
+            }
+            Operation::Other { operator, operands } => {
+                let op_text = decode_name_text(&operator);
+                if !is_standard_pdf_name(&op_text) {
+                    check_str(&format!("{place} operator {op_text}"), &op_text)?;
+                }
+                check_array_names_absent(
+                    &operands,
+                    &format!("{place} operator operands"),
+                    check_str,
+                    0,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_dict_names_absent(
+    dict: &Dict,
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    depth: usize,
+) -> Result<(), ProtectError> {
+    if depth > 64 {
+        return Ok(());
+    }
+    for (key, value) in dict.iter() {
+        let key_text = decode_name_text(key);
+        if !is_standard_pdf_name(&key_text) {
+            check_str(&format!("{place} dictionary key /{key_text}"), &key_text)?;
+        }
+        match value {
+            Object::Name(name) => {
+                let name_text = decode_name_text(name);
+                if matches!(key_text.as_str(), "Dest" | "D") || !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("{place} /{key_text} /{name_text}"), &name_text)?;
+                }
+            }
+            Object::Dict(sub) => {
+                check_dict_names_absent(
+                    sub,
+                    &format!("{place} /{key_text}"),
+                    check_str,
+                    depth + 1,
+                )?;
+            }
+            Object::Array(items) => {
+                check_array_names_absent(
+                    items,
+                    &format!("{place} /{key_text}"),
+                    check_str,
+                    depth + 1,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_array_names_absent(
+    items: &[Object],
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    depth: usize,
+) -> Result<(), ProtectError> {
+    if depth > 64 {
+        return Ok(());
+    }
+    for item in items {
+        match item {
+            Object::Name(name) => {
+                let name_text = decode_name_text(name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(&format!("{place} /{name_text}"), &name_text)?;
+                }
+            }
+            Object::Dict(sub) => {
+                check_dict_names_absent(sub, place, check_str, depth + 1)?;
+            }
+            Object::Array(nested) => {
+                check_array_names_absent(nested, place, check_str, depth + 1)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn scan_raw_pdf_bytes(
     raw: &[u8],
     excluded_obj_nums: &[u32],
@@ -1359,6 +2674,7 @@ fn scan_raw_pdf_bytes(
     let mut prev_int1: Option<i64> = None;
     let mut prev_int2: Option<i64> = None;
     let mut last_dict_filters: Vec<String> = Vec::new();
+    let mut last_dict_skip_stream_names = false;
     let mut in_dict_depth = 0_usize;
     let mut in_filter_array = false;
     let mut last_dict_key: Option<String> = None;
@@ -1377,6 +2693,7 @@ fn scan_raw_pdf_bytes(
             Token::DictOpen => {
                 if in_dict_depth == 0 {
                     last_dict_filters.clear();
+                    last_dict_skip_stream_names = false;
                     in_filter_array = false;
                 }
                 in_dict_depth += 1;
@@ -1398,12 +2715,14 @@ fn scan_raw_pdf_bytes(
                 last_dict_key = None;
             }
             Token::Name(name) => {
-                let name_text = name.to_text().into_owned();
+                let name_text = decode_name_text(&name);
                 let skip = current_obj_num.is_some_and(|n| excluded_obj_nums.contains(&n));
-                // Check user-data PDF Name values such as `/Dest /secret` or `/D /secret` even in
-                // stale/dead revisions, without false-positiving on standard PDF dictionary keys.
-                if !skip && matches!(last_dict_key.as_deref(), Some("Dest" | "D")) {
-                    check_str("raw file bytes destination name", &name_text)?;
+                if !skip {
+                    if matches!(last_dict_key.as_deref(), Some("Dest" | "D")) {
+                        check_str("raw file bytes destination name", &name_text)?;
+                    } else if !is_standard_pdf_name(&name_text) {
+                        check_str("raw file bytes PDF name", &name_text)?;
+                    }
                 }
                 if in_dict_depth == 1 {
                     if in_filter_array {
@@ -1412,6 +2731,16 @@ fn scan_raw_pdf_bytes(
                         last_dict_filters.push(name_text);
                         last_dict_key = None;
                     } else {
+                        if (last_dict_key.as_deref() == Some("Subtype")
+                            && matches!(
+                                name_text.as_str(),
+                                "Image" | "Type1C" | "CIDFontType0C" | "OpenType"
+                            ))
+                            || (last_dict_key.as_deref() == Some("Type") && name_text == "XRef")
+                            || name_text == "Length1"
+                        {
+                            last_dict_skip_stream_names = true;
+                        }
                         last_dict_key = Some(name_text);
                     }
                 } else if in_dict_depth > 1 {
@@ -1443,6 +2772,7 @@ fn scan_raw_pdf_bytes(
                     }
                     current_obj_num = None;
                     last_dict_filters.clear();
+                    last_dict_skip_stream_names = false;
                     in_filter_array = false;
                 } else if matches!(kw, b"Tj" | b"TJ" | b"'" | b"\"") {
                     if !joined_strings.is_empty() {
@@ -1485,12 +2815,19 @@ fn scan_raw_pdf_bytes(
                                 check_str,
                             )?;
                         } else {
-                            scan_pdf_strings_in_bytes(&decoded, true, "raw file bytes", check_str)?;
+                            scan_pdf_strings_in_bytes(
+                                &decoded,
+                                true,
+                                !last_dict_skip_stream_names,
+                                "raw file bytes",
+                                check_str,
+                            )?;
                         }
                     }
                     let next_pos = (stream_start + rel_end + 9).min(raw.len());
                     lexer.seek(next_pos);
                     last_dict_filters.clear();
+                    last_dict_skip_stream_names = false;
                     in_filter_array = false;
                 }
                 prev_int1 = None;
@@ -1511,6 +2848,7 @@ fn scan_raw_pdf_bytes(
 fn scan_pdf_strings_in_bytes(
     data: &[u8],
     also_check_xml: bool,
+    scan_names: bool,
     place: &str,
     check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
 ) -> Result<(), ProtectError> {
@@ -1536,6 +2874,12 @@ fn scan_pdf_strings_in_bytes(
     loop {
         match sub.next_token() {
             Token::Eof => break,
+            Token::Name(name) if scan_names => {
+                let name_text = decode_name_text(&name);
+                if !is_standard_pdf_name(&name_text) {
+                    check_str(place, &name_text)?;
+                }
+            }
             Token::String(s) => {
                 let t = s.to_text();
                 check_str(place, &t)?;
@@ -3577,7 +4921,11 @@ fn scrub_struct_dict(
     (updated, modified)
 }
 
-fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
+fn scrub_metadata_and_navigation(
+    edit: &mut Edit,
+    terms: &[String],
+    warnings: &mut Vec<String>,
+) -> usize {
     let mut count = 0;
 
     // 1. Metadata (/Info and XMP together via metadata module).
@@ -3602,7 +4950,7 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
     let custom_keys: Vec<String> = meta
         .custom
         .iter()
-        .filter(|(_, v)| contains_any_term(v, terms))
+        .filter(|(k, v)| contains_any_term(k, terms) || contains_any_term(v, terms))
         .map(|(k, _)| k.clone())
         .collect();
     for key in custom_keys {
@@ -3821,6 +5169,13 @@ fn scrub_metadata_and_navigation(edit: &mut Edit, terms: &[String]) -> usize {
     // 4c. Optional-content (OCG) layer names and `/PageLabels` prefixes.
     count += scrub_ocg_layer_names(edit, terms);
     count += scrub_page_labels(edit, terms);
+
+    // 4d. Signature metadata (`/Reason`, `/Location`, `/ContactInfo`, `/Name`), article threads
+    // (`/Threads` -> `/I`), catalog `/URI /Base`, and `/Collection` schema/items (`/CI`).
+    count += scrub_signature_metadata(edit, terms, warnings);
+    count += scrub_article_threads(edit, terms);
+    count += scrub_catalog_uri_base(edit, terms);
+    count += scrub_collection_fields(edit, terms);
 
     // 5. Check or strip `/AcroForm /XFA` if any field was scrubbed or XFA contains a redacted term.
     let snap = edit.file().clone();
@@ -4941,6 +6296,11 @@ fn check_destinations_and_actions_absent(
     cancel: &CancelToken,
 ) -> Result<(), ProtectError> {
     let root = file.root();
+    if let Object::Dict(uri_dict) = file.get(&root, "URI")
+        && let Some(base) = read::text(file, &uri_dict, "Base")
+    {
+        check_str("catalog /URI /Base", &base)?;
+    }
     if let Object::Dict(dests) = file.get(&root, "Dests") {
         for (key, _) in dests.iter() {
             cancel.check()?;
@@ -5142,6 +6502,752 @@ fn check_page_labels_node_absent(
     Ok(())
 }
 
+const SIG_META_KEYS: [&str; 4] = ["Reason", "Location", "ContactInfo", "Name"];
+
+fn is_signature_dict(dict: &Dict) -> bool {
+    dict.is_type("Sig")
+        || dict.is_type("DocTimeStamp")
+        || (dict.contains_key("ByteRange") && dict.contains_key("Contents"))
+        || (dict.contains_key("Filter")
+            && !dict.contains_key("Length")
+            && (dict.contains_key("SubFilter")
+                || dict.contains_key("Reason")
+                || dict.contains_key("Location")
+                || dict.contains_key("ContactInfo")))
+}
+
+fn scrub_sig_dict_in_place(file: &File, dict: &Dict, terms: &[String]) -> (Dict, usize, bool) {
+    let mut updated = dict.clone();
+    let mut scrubbed = 0_usize;
+    for key in SIG_META_KEYS {
+        if let Some(text) = read::text(file, dict, key)
+            && contains_any_term(&text, terms)
+        {
+            updated.remove(key);
+            scrubbed += 1;
+        }
+    }
+    (updated, scrubbed, dict.contains_key("ByteRange"))
+}
+
+/// Scrubs matching terms from signature dictionary metadata (`/Reason`, `/Location`,
+/// `/ContactInfo`, `/Name`) across indirect `/Sig` objects and inline `/FT /Sig` field `/V`
+/// dictionaries, emitting a warning whenever a cryptographically signed (`/ByteRange`) object is
+/// modified.
+fn scrub_signature_metadata(
+    edit: &mut Edit,
+    terms: &[String],
+    warnings: &mut Vec<String>,
+) -> usize {
+    let mut count = 0_usize;
+    let snap = edit.file().clone();
+    for id in reachable_object_ids(&snap) {
+        let Object::Dict(dict) = snap.object(id) else {
+            continue;
+        };
+        if is_signature_dict(&dict) {
+            let (updated, scrubbed, has_byte_range) = scrub_sig_dict_in_place(&snap, &dict, terms);
+            if scrubbed > 0 {
+                edit.set(id, updated);
+                count += scrubbed;
+                if has_byte_range {
+                    warnings.push(format!(
+                        "scrubbed signature metadata in object {}; full redaction rewrite invalidates cryptographic signatures",
+                        id.number
+                    ));
+                }
+            }
+        } else if read::name(&snap, &dict, "FT").as_deref() == Some("Sig")
+            && let Some(Object::Dict(inline_sig)) = dict.get("V")
+        {
+            let (updated_sig, scrubbed, has_byte_range) =
+                scrub_sig_dict_in_place(&snap, inline_sig, terms);
+            if scrubbed > 0 {
+                let mut updated_field = Dict::clone(&dict);
+                updated_field.set("V", updated_sig);
+                edit.set(id, updated_field);
+                count += scrubbed;
+                if has_byte_range {
+                    warnings.push(format!(
+                        "scrubbed inline signature metadata in field object {}; full redaction rewrite invalidates cryptographic signatures",
+                        id.number
+                    ));
+                }
+            }
+        }
+    }
+    count
+}
+
+fn check_signatures_absent(
+    file: &File,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let ids = if file.is_changed() {
+        reachable_object_ids(file)
+    } else {
+        file.object_ids()
+    };
+    for id in ids {
+        cancel.check()?;
+        let Object::Dict(dict) = file.object(id) else {
+            continue;
+        };
+        if is_signature_dict(&dict) {
+            for key in SIG_META_KEYS {
+                if let Some(text) = read::text(file, &dict, key) {
+                    check_str(&format!("signature object {} /{key}", id.number), &text)?;
+                }
+            }
+        } else if read::name(file, &dict, "FT").as_deref() == Some("Sig")
+            && let Some(Object::Dict(inline_sig)) = dict.get("V")
+        {
+            for key in SIG_META_KEYS {
+                if let Some(text) = read::text(file, inline_sig, key) {
+                    check_str(
+                        &format!("signature field object {} /V /{key}", id.number),
+                        &text,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scrub_thread_info_dict(file: &File, info: &Dict, terms: &[String]) -> (Dict, usize) {
+    let mut updated = Dict::new();
+    let mut scrubbed = 0_usize;
+    for (key, val) in info.iter() {
+        if *key == "CreationDate" || *key == "ModDate" {
+            updated.insert(key.clone(), val.clone());
+            continue;
+        }
+        let key_text = decode_name_text(key);
+        let key_hit = !is_standard_info_key(&key_text) && contains_any_term(&key_text, terms);
+        let val_hit = file
+            .resolve(val)
+            .as_string()
+            .is_some_and(|s| contains_any_term(&s.to_text(), terms));
+        if key_hit {
+            scrubbed += 1;
+        } else if val_hit {
+            if *key == "Title" {
+                updated.insert(key.clone(), PdfString::from_text("[Redacted]").into());
+            }
+            scrubbed += 1;
+        } else {
+            updated.insert(key.clone(), val.clone());
+        }
+    }
+    (updated, scrubbed)
+}
+
+fn scrub_thread_dict(
+    edit: &mut Edit,
+    snap: &File,
+    dict: &Dict,
+    terms: &[String],
+    count: &mut usize,
+) -> (Dict, bool) {
+    let mut updated = dict.clone();
+    let mut modified = false;
+    if let Some(title) = read::text(snap, dict, "Title")
+        && contains_any_term(&title, terms)
+    {
+        updated.set("Title", PdfString::from_text("[Redacted]"));
+        modified = true;
+        *count += 1;
+    }
+    if let Some(info_entry) = dict.get("I") {
+        if let Some(info_ref) = info_entry.as_reference() {
+            if let Object::Dict(info_dict) = snap.object(info_ref) {
+                let (new_info, scrubbed) = scrub_thread_info_dict(snap, &info_dict, terms);
+                if scrubbed > 0 {
+                    edit.set(info_ref, new_info);
+                    *count += scrubbed;
+                }
+            }
+        } else if let Some(info_dict) = info_entry.as_dict() {
+            let (new_info, scrubbed) = scrub_thread_info_dict(snap, info_dict, terms);
+            if scrubbed > 0 {
+                updated.set("I", new_info);
+                modified = true;
+                *count += scrubbed;
+            }
+        }
+    }
+    (updated, modified)
+}
+
+/// Scrubs matching terms in article threads (`/Catalog /Threads` and indirect `/Type /Thread`
+/// objects), including `/I` thread information dictionaries (`/Title`, `/Author`, `/Subject`,
+/// `/Keywords`, etc.).
+fn scrub_article_threads(edit: &mut Edit, terms: &[String]) -> usize {
+    let mut count = 0_usize;
+    let mut seen_threads: HashSet<u32> = HashSet::new();
+    let snap = edit.file().clone();
+
+    if let Some(threads_entry) = snap.root().get("Threads").cloned() {
+        let threads_ref = threads_entry.as_reference();
+        if let Object::Array(threads) = snap.resolve(&threads_entry) {
+            let mut new_threads = Vec::with_capacity(threads.len());
+            let mut arr_changed = false;
+            for item in threads.iter() {
+                if let Some(tid) = item.as_reference() {
+                    if seen_threads.insert(tid.number)
+                        && let Object::Dict(tdict) = snap.object(tid)
+                    {
+                        let (upd, modified) =
+                            scrub_thread_dict(edit, &snap, &tdict, terms, &mut count);
+                        if modified {
+                            edit.set(tid, upd);
+                        }
+                    }
+                    new_threads.push(item.clone());
+                } else if let Object::Dict(tdict) = item {
+                    let (upd, modified) = scrub_thread_dict(edit, &snap, tdict, terms, &mut count);
+                    if modified {
+                        new_threads.push(upd.into());
+                        arr_changed = true;
+                    } else {
+                        new_threads.push(item.clone());
+                    }
+                } else {
+                    new_threads.push(item.clone());
+                }
+            }
+            if arr_changed {
+                match threads_ref {
+                    Some(id) => edit.set(id, new_threads),
+                    None => edit.update_root(|r| r.set("Threads", new_threads)),
+                }
+            }
+        }
+    }
+
+    let snap = edit.file().clone();
+    for id in reachable_object_ids(&snap) {
+        if !seen_threads.insert(id.number) {
+            continue;
+        }
+        if let Object::Dict(dict) = snap.object(id)
+            && dict.is_type("Thread")
+        {
+            let (upd, modified) = scrub_thread_dict(edit, &snap, &dict, terms, &mut count);
+            if modified {
+                edit.set(id, upd);
+            }
+        }
+    }
+
+    count
+}
+
+fn check_thread_dict_absent(
+    file: &File,
+    dict: &Dict,
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    if let Some(title) = read::text(file, dict, "Title") {
+        check_str(&format!("{place} /Title"), &title)?;
+    }
+    if let Object::Dict(info) = file.get(dict, "I") {
+        for (key, val) in info.iter() {
+            let key_text = decode_name_text(key);
+            if !is_standard_info_key(&key_text) {
+                check_str(&format!("{place} /I key /{key_text}"), &key_text)?;
+            }
+            if *key == "CreationDate" || *key == "ModDate" {
+                continue;
+            }
+            if let Some(text) = file.resolve(val).as_string().map(PdfString::to_text) {
+                check_str(&format!("{place} /I /{key_text}"), &text)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_article_threads_absent(
+    file: &File,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    let mut seen_threads: HashSet<u32> = HashSet::new();
+    for (idx, item) in read::array(file, &file.root(), "Threads")
+        .iter()
+        .enumerate()
+    {
+        cancel.check()?;
+        if let Some(id) = item.as_reference() {
+            seen_threads.insert(id.number);
+        }
+        if let Some(tdict) = file.resolve(item).as_dict() {
+            check_thread_dict_absent(
+                file,
+                tdict,
+                &format!("article thread {}", idx + 1),
+                check_str,
+            )?;
+        }
+    }
+    let ids = if file.is_changed() {
+        reachable_object_ids(file)
+    } else {
+        file.object_ids()
+    };
+    for id in ids {
+        cancel.check()?;
+        if !seen_threads.insert(id.number) {
+            continue;
+        }
+        if let Object::Dict(dict) = file.object(id)
+            && dict.is_type("Thread")
+        {
+            check_thread_dict_absent(
+                file,
+                &dict,
+                &format!("article thread object {}", id.number),
+                check_str,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Scrubs matching terms from the document catalog's `/URI << /Base (...) >>` entry.
+fn scrub_catalog_uri_base(edit: &mut Edit, terms: &[String]) -> usize {
+    let snap = edit.file().clone();
+    let Some(uri_entry) = snap.root().get("URI").cloned() else {
+        return 0;
+    };
+    let uri_ref = uri_entry.as_reference();
+    let resolved = snap.resolve(&uri_entry);
+    let Some(uri_dict) = resolved.as_dict() else {
+        return 0;
+    };
+    let Some(base) = read::text(&snap, uri_dict, "Base") else {
+        return 0;
+    };
+    if !contains_any_term(&base, terms) {
+        return 0;
+    }
+    let mut updated = uri_dict.clone();
+    updated.remove("Base");
+    if updated.is_empty() {
+        if let Some(id) = uri_ref {
+            edit.delete(id);
+        }
+        edit.update_root(|r| {
+            r.remove("URI");
+        });
+    } else {
+        match uri_ref {
+            Some(id) => edit.set(id, updated),
+            None => edit.update_root(|r| r.set("URI", updated)),
+        }
+    }
+    1
+}
+
+/// Scrubs matching terms in `/Catalog /Collection` (`/D`, `/Schema` field keys and `/N` display
+/// labels, `/Sort /S`) and all collection item (`/CI` / `/CollectionItem` / `/CollectionSubitem`)
+/// dictionaries.
+fn scrub_collection_fields(edit: &mut Edit, terms: &[String]) -> usize {
+    let mut count = 0_usize;
+    let mut renamed_keys: HashMap<String, String> = HashMap::new();
+    let mut next_field_id = 1_usize;
+
+    let mut alloc_neutral_key = |old: &str| -> String {
+        if let Some(existing) = renamed_keys.get(old) {
+            return existing.clone();
+        }
+        let fresh = format!("col_field_{next_field_id}");
+        next_field_id += 1;
+        renamed_keys.insert(old.to_owned(), fresh.clone());
+        fresh
+    };
+
+    // 1. `/Catalog /Collection`
+    let snap = edit.file().clone();
+    if let Some(col_entry) = snap.root().get("Collection").cloned() {
+        let col_ref = col_entry.as_reference();
+        if let Some(col_dict) = snap.resolve(&col_entry).as_dict() {
+            let mut new_col = col_dict.clone();
+            let mut col_changed = false;
+
+            if let Some(initial_doc) = read::text(&snap, col_dict, "D")
+                && contains_any_term(&initial_doc, terms)
+            {
+                new_col.remove("D");
+                col_changed = true;
+                count += 1;
+            }
+
+            if let Some(schema_entry) = col_dict.get("Schema").cloned() {
+                let schema_ref = schema_entry.as_reference();
+                if let Some(schema_dict) = snap.resolve(&schema_entry).as_dict() {
+                    let mut new_schema = Dict::new();
+                    let mut schema_changed = false;
+                    for (key, val) in schema_dict.iter() {
+                        if *key == "Type" {
+                            new_schema.insert(key.clone(), val.clone());
+                            continue;
+                        }
+                        let key_text = decode_name_text(key);
+                        let target_key = if contains_any_term(&key_text, terms) {
+                            schema_changed = true;
+                            count += 1;
+                            Name::new(alloc_neutral_key(&key_text))
+                        } else {
+                            key.clone()
+                        };
+                        let target_val = if let Some(fref) = val.as_reference() {
+                            if let Object::Dict(fdict) = snap.object(fref)
+                                && let Some(label) = read::text(&snap, &fdict, "N")
+                                && contains_any_term(&label, terms)
+                            {
+                                let mut upd_f = Dict::clone(&fdict);
+                                upd_f.set("N", PdfString::from_text("[Redacted]"));
+                                edit.set(fref, upd_f);
+                                count += 1;
+                            }
+                            val.clone()
+                        } else if let Object::Dict(fdict) = val {
+                            if let Some(label) = read::text(&snap, fdict, "N")
+                                && contains_any_term(&label, terms)
+                            {
+                                let mut upd_f = Dict::clone(fdict);
+                                upd_f.set("N", PdfString::from_text("[Redacted]"));
+                                schema_changed = true;
+                                count += 1;
+                                upd_f.into()
+                            } else {
+                                val.clone()
+                            }
+                        } else {
+                            val.clone()
+                        };
+                        new_schema.insert(target_key, target_val);
+                    }
+                    if schema_changed {
+                        match schema_ref {
+                            Some(id) => edit.set(id, new_schema),
+                            None => {
+                                new_col.set("Schema", new_schema);
+                                col_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(sort_entry) = col_dict.get("Sort").cloned() {
+                let sort_ref = sort_entry.as_reference();
+                if let Some(sort_dict) = snap.resolve(&sort_entry).as_dict()
+                    && let Some(s_val) = sort_dict.get("S")
+                {
+                    let mut new_sort = sort_dict.clone();
+                    let mut sort_changed = false;
+                    match snap.resolve(s_val) {
+                        Object::Name(name) => {
+                            let name_text = decode_name_text(&name);
+                            if let Some(neutral) = renamed_keys.get(&name_text) {
+                                new_sort.set("S", Object::name(neutral.clone()));
+                                sort_changed = true;
+                                count += 1;
+                            } else if contains_any_term(&name_text, terms) {
+                                new_sort.remove("S");
+                                sort_changed = true;
+                                count += 1;
+                            }
+                        }
+                        Object::Array(items) => {
+                            let mut kept: Vec<Object> = Vec::with_capacity(items.len());
+                            for item in items.iter() {
+                                if let Some(name) = snap.resolve(item).as_name() {
+                                    let name_text = decode_name_text(name);
+                                    if let Some(neutral) = renamed_keys.get(&name_text) {
+                                        kept.push(Object::name(neutral.clone()));
+                                        sort_changed = true;
+                                        count += 1;
+                                    } else if contains_any_term(&name_text, terms) {
+                                        sort_changed = true;
+                                        count += 1;
+                                    } else {
+                                        kept.push(item.clone());
+                                    }
+                                } else {
+                                    kept.push(item.clone());
+                                }
+                            }
+                            if sort_changed {
+                                if kept.is_empty() {
+                                    new_sort.remove("S");
+                                } else {
+                                    new_sort.set("S", kept);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if sort_changed {
+                        match sort_ref {
+                            Some(id) => edit.set(id, new_sort),
+                            None => {
+                                new_col.set("Sort", new_sort);
+                                col_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if col_changed {
+                match col_ref {
+                    Some(id) => edit.set(id, new_col),
+                    None => edit.update_root(|r| r.set("Collection", new_col)),
+                }
+            }
+        }
+    }
+
+    // 2. Collection item (`/CI` / `/Type /CollectionItem`) dictionaries on FileSpecs or standalone.
+    let snap = edit.file().clone();
+    let mut seen_ci: HashSet<u32> = HashSet::new();
+    for id in reachable_object_ids(&snap) {
+        let Object::Dict(dict) = snap.object(id) else {
+            continue;
+        };
+        if dict.is_type("CollectionItem") {
+            if seen_ci.insert(id.number) {
+                let (new_ci, modified) =
+                    scrub_ci_dict(edit, &snap, &dict, terms, &renamed_keys, &mut count);
+                if modified {
+                    edit.set(id, new_ci);
+                }
+            }
+        } else if let Some(ci_entry) = dict.get("CI") {
+            if let Some(ci_ref) = ci_entry.as_reference() {
+                if seen_ci.insert(ci_ref.number)
+                    && let Object::Dict(ci_dict) = snap.object(ci_ref)
+                {
+                    let (new_ci, modified) =
+                        scrub_ci_dict(edit, &snap, &ci_dict, terms, &renamed_keys, &mut count);
+                    if modified {
+                        edit.set(ci_ref, new_ci);
+                    }
+                }
+            } else if let Object::Dict(ci_dict) = ci_entry {
+                let (new_ci, modified) =
+                    scrub_ci_dict(edit, &snap, ci_dict, terms, &renamed_keys, &mut count);
+                if modified {
+                    let mut upd = Dict::clone(&dict);
+                    upd.set("CI", new_ci);
+                    edit.set(id, upd);
+                }
+            }
+        }
+    }
+
+    count
+}
+
+fn scrub_ci_dict(
+    edit: &mut Edit,
+    snap: &File,
+    ci_dict: &Dict,
+    terms: &[String],
+    renamed_keys: &HashMap<String, String>,
+    count: &mut usize,
+) -> (Dict, bool) {
+    let mut updated = Dict::new();
+    let mut modified = false;
+    for (key, val) in ci_dict.iter() {
+        if *key == "Type" {
+            updated.insert(key.clone(), val.clone());
+            continue;
+        }
+        let key_text = decode_name_text(key);
+        let target_key = if let Some(neutral) = renamed_keys.get(&key_text) {
+            modified = true;
+            *count += 1;
+            Name::new(neutral.clone())
+        } else if contains_any_term(&key_text, terms) {
+            modified = true;
+            *count += 1;
+            continue;
+        } else {
+            key.clone()
+        };
+
+        let resolved = snap.resolve(val);
+        match resolved {
+            Object::String(s) if contains_any_term(&s.to_text(), terms) => {
+                if let Some(vref) = val.as_reference() {
+                    edit.delete(vref);
+                }
+                modified = true;
+                *count += 1;
+            }
+            Object::Dict(sub) => {
+                let d_hit =
+                    read::text(snap, &sub, "D").is_some_and(|d| contains_any_term(&d, terms));
+                let p_hit =
+                    read::text(snap, &sub, "P").is_some_and(|p| contains_any_term(&p, terms));
+                if d_hit {
+                    if let Some(vref) = val.as_reference() {
+                        edit.delete(vref);
+                    }
+                    modified = true;
+                    *count += 1;
+                } else if p_hit {
+                    let mut upd_sub = Dict::clone(&sub);
+                    upd_sub.remove("P");
+                    *count += 1;
+                    if let Some(vref) = val.as_reference() {
+                        edit.set(vref, upd_sub);
+                        updated.insert(target_key, val.clone());
+                    } else {
+                        modified = true;
+                        updated.insert(target_key, upd_sub.into());
+                    }
+                } else {
+                    updated.insert(target_key, val.clone());
+                }
+            }
+            _ => {
+                updated.insert(target_key, val.clone());
+            }
+        }
+    }
+    (updated, modified)
+}
+
+fn check_ci_dict_absent(
+    file: &File,
+    ci_dict: &Dict,
+    place: &str,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+) -> Result<(), ProtectError> {
+    for (key, val) in ci_dict.iter() {
+        if *key == "Type" {
+            continue;
+        }
+        let key_text = decode_name_text(key);
+        if !is_standard_pdf_name(&key_text) {
+            check_str(&format!("{place} key /{key_text}"), &key_text)?;
+        }
+        match file.resolve(val) {
+            Object::String(s) => {
+                check_str(&format!("{place} /{key_text}"), &s.to_text())?;
+            }
+            Object::Dict(sub) => {
+                for sub_key in ["D", "P"] {
+                    if let Some(text) = read::text(file, &sub, sub_key) {
+                        check_str(&format!("{place} /{key_text} /{sub_key}"), &text)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn check_collection_absent(
+    file: &File,
+    check_str: &dyn Fn(&str, &str) -> Result<(), ProtectError>,
+    cancel: &CancelToken,
+) -> Result<(), ProtectError> {
+    if let Object::Dict(col) = file.get(&file.root(), "Collection") {
+        if let Some(initial) = read::text(file, &col, "D") {
+            check_str("catalog /Collection /D", &initial)?;
+        }
+        if let Object::Dict(schema) = file.get(&col, "Schema") {
+            for (key, val) in schema.iter() {
+                cancel.check()?;
+                if *key == "Type" {
+                    continue;
+                }
+                let key_text = decode_name_text(key);
+                if !is_standard_pdf_name(&key_text) {
+                    check_str(
+                        &format!("catalog /Collection /Schema key /{key_text}"),
+                        &key_text,
+                    )?;
+                }
+                if let Some(fdict) = file.resolve(val).as_dict()
+                    && let Some(label) = read::text(file, fdict, "N")
+                {
+                    check_str(
+                        &format!("catalog /Collection /Schema /{key_text} /N"),
+                        &label,
+                    )?;
+                }
+            }
+        }
+        if let Object::Dict(sort) = file.get(&col, "Sort") {
+            match file.get(&sort, "S") {
+                Object::Name(name) => {
+                    let name_text = decode_name_text(&name);
+                    if !is_standard_pdf_name(&name_text) {
+                        check_str("catalog /Collection /Sort /S", &name_text)?;
+                    }
+                }
+                Object::Array(items) => {
+                    for item in items.iter() {
+                        if let Some(name) = file.resolve(item).as_name() {
+                            let name_text = decode_name_text(name);
+                            if !is_standard_pdf_name(&name_text) {
+                                check_str("catalog /Collection /Sort /S", &name_text)?;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let ids = if file.is_changed() {
+        reachable_object_ids(file)
+    } else {
+        file.object_ids()
+    };
+    let mut seen_ci: HashSet<u32> = HashSet::new();
+    for id in ids {
+        cancel.check()?;
+        let Object::Dict(dict) = file.object(id) else {
+            continue;
+        };
+        if dict.is_type("CollectionItem") && seen_ci.insert(id.number) {
+            check_ci_dict_absent(
+                file,
+                &dict,
+                &format!("collection item object {}", id.number),
+                check_str,
+            )?;
+        } else if let Some(ci_entry) = dict.get("CI") {
+            let proceed = ci_entry
+                .as_reference()
+                .is_none_or(|cid| seen_ci.insert(cid.number));
+            if proceed && let Some(ci_dict) = file.resolve(ci_entry).as_dict() {
+                check_ci_dict_absent(
+                    file,
+                    ci_dict,
+                    &format!("object {} /CI", id.number),
+                    check_str,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Windows-1252 `0x80..=0x9F` code point table for legacy single-byte Latin-1 / CP1252 text.
 const WIN1252_EXTRA: [char; 32] = [
     '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
@@ -5220,114 +7326,6 @@ fn looks_like_binary_stream(bytes: &[u8]) -> bool {
         .filter(|&&b| b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B))
         .count();
     bad_ctrl > 0
-}
-
-fn is_known_binary_attachment(label: &str, spec: &FileSpec, bytes: &[u8]) -> bool {
-    if is_pdf_payload(label, spec, bytes) {
-        return true;
-    }
-    const BINARY_EXTS: &[&str] = &[
-        ".pdf", ".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".gz", ".tgz",
-        ".bz2", ".xz", ".zst", ".7z", ".rar", ".tar", ".png", ".jpg", ".jpeg", ".gif", ".webp",
-        ".bmp", ".tif", ".tiff", ".ico", ".mp3", ".mp4", ".wav", ".ogg", ".flac", ".avi", ".mov",
-        ".exe", ".dll", ".so", ".dylib", ".wasm", ".bin", ".class", ".jar", ".pyc", ".ttf", ".otf",
-        ".woff", ".woff2", ".doc", ".xls", ".ppt",
-    ];
-    for candidate in [label, spec.name.as_str()] {
-        let lower = candidate.to_ascii_lowercase();
-        if BINARY_EXTS.iter().any(|ext| lower.ends_with(ext)) {
-            return true;
-        }
-    }
-    if let Some(mime) = spec.mime_type.as_deref() {
-        let lower = mime.to_ascii_lowercase();
-        if lower.starts_with("image/")
-            || lower.starts_with("audio/")
-            || lower.starts_with("video/")
-            || lower.starts_with("font/")
-            || lower.starts_with("application/vnd.openxmlformats-")
-            || lower.starts_with("application/vnd.ms-")
-            || lower.starts_with("application/vnd.oasis.opendocument.")
-            || matches!(
-                lower.as_str(),
-                "application/pdf"
-                    | "application/zip"
-                    | "application/gzip"
-                    | "application/x-gzip"
-                    | "application/octet-stream"
-                    | "application/msword"
-            )
-        {
-            return true;
-        }
-    }
-    looks_like_binary_stream(bytes)
-}
-
-/// Decodes text attachment payloads encoded as UTF-8 (with optional BOM), UTF-16BE, UTF-16LE
-/// (with or without BOM), plain ASCII, or single-byte Latin-1 / Windows-1252 text, returning
-/// `None` for binary archives, images, or embedded PDF data.
-fn decode_attachment_text(
-    label: &str,
-    spec: &FileSpec,
-    bytes: &[u8],
-    has_decode_error: bool,
-) -> Option<String> {
-    if has_decode_error || is_known_binary_attachment(label, spec, bytes) {
-        return None;
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16_bytes(rest, true);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16_bytes(rest, false);
-    }
-    let utf8_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if !utf8_slice.contains(&0)
-        && let Ok(text) = std::str::from_utf8(utf8_slice)
-    {
-        return Some(text.to_owned());
-    }
-    // Heuristic for BOM-less UTF-16BE / UTF-16LE ASCII text payloads.
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) {
-        let pairs = bytes.as_chunks::<2>().0;
-        let sample_len = pairs.len().min(256);
-        let be_hits = pairs[..sample_len]
-            .iter()
-            .filter(|&&[hi, lo]| hi == 0 && (lo.is_ascii_graphic() || lo.is_ascii_whitespace()))
-            .count();
-        let le_hits = pairs[..sample_len]
-            .iter()
-            .filter(|&&[lo, hi]| hi == 0 && (lo.is_ascii_graphic() || lo.is_ascii_whitespace()))
-            .count();
-        if be_hits * 10 >= sample_len * 7
-            && let Some(text) = decode_utf16_bytes(bytes, true)
-        {
-            return Some(text);
-        }
-        if le_hits * 10 >= sample_len * 7
-            && let Some(text) = decode_utf16_bytes(bytes, false)
-        {
-            return Some(text);
-        }
-    }
-    // Printable single-byte Latin-1 / Windows-1252 text (already screened for binary headers/NULs).
-    Some(decode_windows_1252(bytes))
-}
-
-fn is_pdf_payload(label: &str, spec: &FileSpec, bytes: &[u8]) -> bool {
-    let lower_label = label.to_ascii_lowercase();
-    let lower_spec = spec.name.to_ascii_lowercase();
-    if lower_label.ends_with(".pdf")
-        || lower_spec.ends_with(".pdf")
-        || spec
-            .mime_type
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"))
-    {
-        return true;
-    }
-    trim_ascii_ws(bytes).starts_with(b"%PDF-")
 }
 
 /// Checks an embedded attachment payload (UTF-8, UTF-16BE/LE, XML, and raw ASCII) against
@@ -5496,189 +7494,221 @@ fn collect_filespec_ef_refs(file: &File, obj: &Object, out: &mut HashSet<ObjRef>
     }
 }
 
-fn filespec_matches_terms(
+fn collect_name_tree_node_refs(
     file: &File,
-    tree_name: Option<&str>,
-    spec: &FileSpec,
-    terms: &[String],
-) -> bool {
-    let label = tree_name.unwrap_or(spec.name.as_str());
-    let name_hit = tree_name.is_some_and(|n| contains_any_term(n, terms))
-        || contains_any_term(&spec.name, terms);
-    let desc_hit = spec
-        .description
-        .as_deref()
-        .is_some_and(|d| contains_any_term(d, terms));
-    let data_hit = spec
-        .data(file)
-        .and_then(|d| decode_attachment_text(label, spec, &d.data, d.error.is_some()))
-        .is_some_and(|text| contains_any_term(&text, terms));
-    name_hit || desc_hit || data_hit
+    entry: &Object,
+    out: &mut HashSet<ObjRef>,
+    depth: usize,
+) {
+    if depth > 64 {
+        return;
+    }
+    if let Some(id) = entry.as_reference()
+        && !out.insert(id)
+    {
+        return;
+    }
+    if let Some(dict) = file.resolve(entry).as_dict() {
+        for kid in read::array(file, dict, "Kids") {
+            collect_name_tree_node_refs(file, &kid, out, depth + 1);
+        }
+    }
 }
 
-fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
-    let file = edit.file().clone();
-    let mut matched_tree_names: Vec<String> = Vec::new();
-    let mut matched_spec_refs: HashSet<ObjRef> = HashSet::new();
-    let mut matched_ef_refs: HashSet<ObjRef> = HashSet::new();
+fn strip_nested_af_in_dict(
+    file: &File,
+    dict: &Dict,
+    spec_refs: &mut HashSet<ObjRef>,
+    ef_refs: &mut HashSet<ObjRef>,
+    aux_refs: &mut HashSet<ObjRef>,
+    inline_removed: &mut usize,
+    depth: usize,
+) -> (Dict, bool) {
+    if depth > 48 {
+        return (dict.clone(), false);
+    }
+    let mut updated = Dict::new();
+    let mut changed = false;
+    for (key, val) in dict.iter() {
+        if *key == "AF" {
+            if let Some(af_arr_ref) = val.as_reference() {
+                aux_refs.insert(af_arr_ref);
+            }
+            for item in read::array(file, dict, "AF") {
+                if let Some(id) = item.as_reference() {
+                    spec_refs.insert(id);
+                } else if !item.is_null() {
+                    *inline_removed += 1;
+                }
+                collect_filespec_ef_refs(file, &item, ef_refs);
+            }
+            changed = true;
+            continue;
+        }
+        match val {
+            Object::Dict(sub) => {
+                let (new_sub, sub_changed) = strip_nested_af_in_dict(
+                    file,
+                    sub,
+                    spec_refs,
+                    ef_refs,
+                    aux_refs,
+                    inline_removed,
+                    depth + 1,
+                );
+                if sub_changed {
+                    changed = true;
+                    updated.insert(key.clone(), new_sub.into());
+                } else {
+                    updated.insert(key.clone(), val.clone());
+                }
+            }
+            Object::Array(items) => {
+                let (new_items, arr_changed) = strip_nested_af_in_array(
+                    file,
+                    items,
+                    spec_refs,
+                    ef_refs,
+                    aux_refs,
+                    inline_removed,
+                    depth + 1,
+                );
+                if arr_changed {
+                    changed = true;
+                    updated.insert(key.clone(), new_items.into());
+                } else {
+                    updated.insert(key.clone(), val.clone());
+                }
+            }
+            _ => {
+                updated.insert(key.clone(), val.clone());
+            }
+        }
+    }
+    (updated, changed)
+}
+
+fn strip_nested_af_in_array(
+    file: &File,
+    items: &[Object],
+    spec_refs: &mut HashSet<ObjRef>,
+    ef_refs: &mut HashSet<ObjRef>,
+    aux_refs: &mut HashSet<ObjRef>,
+    inline_removed: &mut usize,
+    depth: usize,
+) -> (Vec<Object>, bool) {
+    if depth > 48 {
+        return (items.to_vec(), false);
+    }
+    let mut out = Vec::with_capacity(items.len());
+    let mut changed = false;
+    for item in items {
+        match item {
+            Object::Dict(sub) => {
+                let (new_sub, sub_changed) = strip_nested_af_in_dict(
+                    file,
+                    sub,
+                    spec_refs,
+                    ef_refs,
+                    aux_refs,
+                    inline_removed,
+                    depth + 1,
+                );
+                if sub_changed {
+                    changed = true;
+                    out.push(new_sub.into());
+                } else {
+                    out.push(item.clone());
+                }
+            }
+            Object::Array(nested) => {
+                let (new_nested, nested_changed) = strip_nested_af_in_array(
+                    file,
+                    nested,
+                    spec_refs,
+                    ef_refs,
+                    aux_refs,
+                    inline_removed,
+                    depth + 1,
+                );
+                if nested_changed {
+                    changed = true;
+                    out.push(new_nested.into());
+                } else {
+                    out.push(item.clone());
+                }
+            }
+            _ => out.push(item.clone()),
+        }
+    }
+    (out, changed)
+}
+
+/// Permanently removes ALL embedded attachments regardless of type (text, Office/Word, archives,
+/// PDFs, images, or arbitrary binary streams), unlinking `/Names /EmbeddedFiles`, catalog/page/
+/// structure/object `/AF` arrays, and `/FileAttachment` annotations, and deleting every underlying
+/// `/Filespec` dictionary and `/EF` embedded file stream so zero attachment bytes remain.
+fn remove_all_attachments(edit: &mut Edit) -> usize {
+    let snap = edit.file().clone();
+    let mut spec_refs: HashSet<ObjRef> = HashSet::new();
+    let mut linked_ef_refs: HashSet<ObjRef> = HashSet::new();
+    let mut orphan_ef_refs: HashSet<ObjRef> = HashSet::new();
+    let mut aux_refs: HashSet<ObjRef> = HashSet::new();
     let mut inline_removed: usize = 0;
 
-    let mut record_match = |obj: &Object| {
-        if let Some(id) = obj.as_reference() {
-            matched_spec_refs.insert(id);
-        }
-        collect_filespec_ef_refs(&file, obj, &mut matched_ef_refs);
-    };
-
-    // Pass 1: discover every matching Filespec across `/Names /EmbeddedFiles`, `/Catalog /AF`,
-    // every page `/AF`, every `/FileAttachment` annotation, any other object's `/AF`, and any
-    // standalone `/Filespec` object.
-    if let Object::Dict(names) = file.get(&file.root(), "Names") {
-        let ef_tree = file.get(&names, "EmbeddedFiles");
-        for (key, val) in read_name_tree(&file, &ef_tree) {
-            let key_str = key.to_text();
-            let hit = FileSpec::read(&file, &val)
-                .is_some_and(|spec| filespec_matches_terms(&file, Some(&key_str), &spec, terms))
-                || contains_any_term(&key_str, terms);
-            if hit {
-                matched_tree_names.push(key_str);
-                record_match(&val);
-            }
-        }
-    }
-
-    for item in read::array(&file, &file.root(), "AF") {
-        if let Some(spec) = FileSpec::read(&file, &item)
-            && filespec_matches_terms(&file, None, &spec, terms)
+    // 1. `/Catalog /Names /EmbeddedFiles` name tree (all entries, text or binary).
+    if let Some(names_entry) = snap.root().get("Names").cloned() {
+        let names_ref = names_entry.as_reference();
+        if let Some(names_dict) = snap.resolve(&names_entry).as_dict()
+            && let Some(ef_entry) = names_dict.get("EmbeddedFiles")
         {
-            record_match(&item);
-        }
-    }
-
-    for page_index in 0..file.page_count() {
-        let Ok(page) = file.page(page_index) else {
-            continue;
-        };
-        for item in read::array(&file, page.dict(), "AF") {
-            if let Some(spec) = FileSpec::read(&file, &item)
-                && filespec_matches_terms(&file, None, &spec, terms)
-            {
-                record_match(&item);
-            }
-        }
-        for item in read::array(&file, page.dict(), "Annots") {
-            let resolved = file.resolve(&item);
-            let Some(adict) = resolved.as_dict() else {
-                continue;
-            };
-            if read::name(&file, adict, "Subtype").as_deref() != Some("FileAttachment") {
-                continue;
-            }
-            if let Some(fs_obj) = adict.get("FS")
-                && let Some(spec) = FileSpec::read(&file, fs_obj)
-                && filespec_matches_terms(&file, None, &spec, terms)
-            {
-                record_match(fs_obj);
-            }
-        }
-    }
-
-    for id in file.object_ids() {
-        let obj = file.object(id);
-        let Some(dict) = obj.as_dict() else {
-            continue;
-        };
-        if dict.contains_key("AF") {
-            for item in read::array(&file, dict, "AF") {
-                if let Some(spec) = FileSpec::read(&file, &item)
-                    && filespec_matches_terms(&file, None, &spec, terms)
-                {
-                    record_match(&item);
+            collect_name_tree_node_refs(&snap, ef_entry, &mut aux_refs, 0);
+            for (_, val) in read_name_tree(&snap, ef_entry) {
+                if let Some(id) = val.as_reference() {
+                    spec_refs.insert(id);
+                } else if !val.is_null() {
+                    inline_removed += 1;
                 }
+                collect_filespec_ef_refs(&snap, &val, &mut linked_ef_refs);
             }
-        }
-        if (dict.is_type("Filespec") || dict.contains_key("EF"))
-            && let Some(spec) = FileSpec::read(&file, &Object::Reference(id))
-            && filespec_matches_terms(&file, None, &spec, terms)
-        {
-            record_match(&Object::Reference(id));
-        }
-    }
-
-    // Also include any `/Names /EmbeddedFiles` tree entry whose indirect Filespec matched via
-    // `/AF` or `/FileAttachment` under a different key name.
-    if let Object::Dict(names) = file.get(&file.root(), "Names") {
-        let ef_tree = file.get(&names, "EmbeddedFiles");
-        for (key, val) in read_name_tree(&file, &ef_tree) {
-            if let Some(id) = val.as_reference()
-                && matched_spec_refs.contains(&id)
-            {
-                let key_str = key.to_text();
-                if !matched_tree_names.contains(&key_str) {
-                    matched_tree_names.push(key_str);
+            let mut new_names = names_dict.clone();
+            new_names.remove("EmbeddedFiles");
+            if new_names.is_empty() {
+                if let Some(nid) = names_ref {
+                    aux_refs.insert(nid);
+                }
+                edit.update_root(|r| {
+                    r.remove("Names");
+                });
+            } else {
+                match names_ref {
+                    Some(nid) => edit.set(nid, new_names),
+                    None => edit.update_root(|r| r.set("Names", new_names)),
                 }
             }
         }
     }
 
-    // Pass 2: unlink every matched attachment from `/Names /EmbeddedFiles`, `/Catalog /AF`,
-    // every page `/AF`, every `/FileAttachment` annotation, and every other object's `/AF`.
-    let mut removed_tree_inline = 0_usize;
-    for name in &matched_tree_names {
-        let had_ref = file
-            .get(&file.root(), "Names")
-            .as_dict()
-            .map(|names| read_name_tree(&file, &file.get(names, "EmbeddedFiles")))
-            .into_iter()
-            .flatten()
-            .any(|(k, v)| k.to_text() == *name && v.as_reference().is_some());
-        if edit.remove_attachment(name) && !had_ref {
-            removed_tree_inline += 1;
-        }
-    }
-    inline_removed += removed_tree_inline;
-
-    let entry_matches = |snap: &File, item: &Object| -> bool {
-        if let Some(id) = item.as_reference()
-            && matched_spec_refs.contains(&id)
-        {
-            return true;
-        }
-        FileSpec::read(snap, item)
-            .is_some_and(|spec| filespec_matches_terms(snap, None, &spec, terms))
-    };
-
-    // Catalog `/AF`.
+    // 2. `/Catalog /AF` (and any inline `/AF` nested directly inside catalog).
     let snap = edit.file().clone();
-    let cat_af = read::array(&snap, &snap.root(), "AF");
-    if !cat_af.is_empty() {
-        let mut removed_here = false;
-        let kept: Vec<Object> = cat_af
-            .into_iter()
-            .filter(|item| {
-                if entry_matches(&snap, item) {
-                    removed_here = true;
-                    if item.as_reference().is_none() {
-                        inline_removed += 1;
-                    }
-                    false
-                } else {
-                    true
-                }
-            })
-            .collect();
-        if removed_here {
-            edit.update_root(|root| {
-                if kept.is_empty() {
-                    root.remove("AF");
-                } else {
-                    root.set("AF", kept);
-                }
-            });
+    let root_dict = snap.root();
+    let (new_root, root_changed) = strip_nested_af_in_dict(
+        &snap,
+        &root_dict,
+        &mut spec_refs,
+        &mut linked_ef_refs,
+        &mut aux_refs,
+        &mut inline_removed,
+        0,
+    );
+    if root_changed {
+        match snap.trailer().get("Root").and_then(Object::as_reference) {
+            Some(rid) => edit.set(rid, new_root),
+            None => edit.update_root(|r| *r = new_root),
         }
     }
 
-    // Per-page `/AF` and `/FileAttachment` annotations.
+    // 3. Per-page `/AF` and `/FileAttachment` annotations.
     let snap = edit.file().clone();
     for page_index in 0..snap.page_count() {
         let Ok(page) = snap.page(page_index) else {
@@ -5687,62 +7717,77 @@ fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
         let Some(page_id) = page.id() else {
             continue;
         };
-        let page_af = read::array(&snap, page.dict(), "AF");
-        if !page_af.is_empty() {
-            let mut removed_af = false;
-            let kept_af: Vec<Object> = page_af
-                .into_iter()
-                .filter(|item| {
-                    if entry_matches(&snap, item) {
-                        removed_af = true;
-                        if item.as_reference().is_none() {
-                            inline_removed += 1;
-                        }
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .collect();
-            if removed_af {
-                let _ = edit.update_dict(page_id, |d| {
-                    if kept_af.is_empty() {
-                        d.remove("AF");
-                    } else {
-                        d.set("AF", kept_af);
-                    }
-                });
+        if let Some(af_entry) = page.dict().get("AF") {
+            if let Some(af_ref) = af_entry.as_reference() {
+                aux_refs.insert(af_ref);
             }
+            for item in read::array(&snap, page.dict(), "AF") {
+                if let Some(id) = item.as_reference() {
+                    spec_refs.insert(id);
+                } else if !item.is_null() {
+                    inline_removed += 1;
+                }
+                collect_filespec_ef_refs(&snap, &item, &mut linked_ef_refs);
+            }
+            let _ = edit.update_dict(page_id, |d| {
+                d.remove("AF");
+            });
         }
 
         let annots = read::array(&snap, page.dict(), "Annots");
         if !annots.is_empty() {
-            let mut removed_annot = false;
-            let kept_annots: Vec<Object> = annots
-                .into_iter()
-                .filter(|item| {
-                    let resolved = snap.resolve(item);
-                    let Some(adict) = resolved.as_dict() else {
-                        return true;
-                    };
-                    if read::name(&snap, adict, "Subtype").as_deref() != Some("FileAttachment") {
-                        return true;
-                    }
-                    let Some(fs_obj) = adict.get("FS") else {
-                        return true;
-                    };
-                    if entry_matches(&snap, fs_obj) {
-                        removed_annot = true;
-                        if fs_obj.as_reference().is_none() {
-                            inline_removed += 1;
+            let mut removed_annot_nums: HashSet<u32> = HashSet::new();
+            let mut removed_any = false;
+            let mut kept_annots: Vec<Object> = Vec::with_capacity(annots.len());
+            for item in annots {
+                let resolved = snap.resolve(&item);
+                let is_file_annot = resolved
+                    .as_dict()
+                    .and_then(|adict| read::name(&snap, adict, "Subtype"))
+                    .as_deref()
+                    == Some("FileAttachment");
+                if is_file_annot {
+                    removed_any = true;
+                    if let Some(adict) = resolved.as_dict() {
+                        match adict.get("FS") {
+                            Some(fs_obj) => {
+                                if let Some(fs_id) = fs_obj.as_reference() {
+                                    spec_refs.insert(fs_id);
+                                } else if !fs_obj.is_null() {
+                                    inline_removed += 1;
+                                }
+                                collect_filespec_ef_refs(&snap, fs_obj, &mut linked_ef_refs);
+                            }
+                            None => {
+                                inline_removed += 1;
+                            }
                         }
-                        false
-                    } else {
-                        true
                     }
-                })
-                .collect();
-            if removed_annot {
+                    if let Some(aid) = item.as_reference() {
+                        removed_annot_nums.insert(aid.number);
+                        aux_refs.insert(aid);
+                    }
+                } else {
+                    kept_annots.push(item);
+                }
+            }
+            if removed_any {
+                if !removed_annot_nums.is_empty() {
+                    kept_annots.retain(|item| {
+                        let resolved = snap.resolve(item);
+                        let is_orphan_popup = resolved.as_dict().is_some_and(|adict| {
+                            read::name(&snap, adict, "Subtype").as_deref() == Some("Popup")
+                                && adict
+                                    .get("Parent")
+                                    .and_then(Object::as_reference)
+                                    .is_some_and(|p| removed_annot_nums.contains(&p.number))
+                        });
+                        if is_orphan_popup && let Some(pid) = item.as_reference() {
+                            aux_refs.insert(pid);
+                        }
+                        !is_orphan_popup
+                    });
+                }
                 let _ = edit.update_dict(page_id, |d| {
                     if kept_annots.is_empty() {
                         d.remove("Annots");
@@ -5754,96 +7799,105 @@ fn scrub_attachments(edit: &mut Edit, terms: &[String]) -> usize {
         }
     }
 
-    // Any remaining indirect dictionary or stream with `/AF`.
+    // 4. Every remaining indirect object: strip `/AF` (including nested inline dicts/arrays such
+    // as inline structure elements) and collect all standalone `/Filespec` dicts and
+    // `/Type /EmbeddedFile` streams.
     let snap = edit.file().clone();
     for id in snap.object_ids() {
         match snap.object(id) {
-            Object::Dict(dict) if dict.contains_key("AF") => {
-                let af = read::array(&snap, &dict, "AF");
-                if af.is_empty() {
-                    continue;
-                }
-                let mut removed_here = false;
-                let kept: Vec<Object> = af
-                    .into_iter()
-                    .filter(|item| {
-                        if entry_matches(&snap, item) {
-                            removed_here = true;
-                            if item.as_reference().is_none() {
-                                inline_removed += 1;
-                            }
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                if removed_here {
-                    let _ = edit.update_dict(id, |d| {
-                        if kept.is_empty() {
-                            d.remove("AF");
-                        } else {
-                            d.set("AF", kept);
-                        }
-                    });
+            Object::Dict(dict) => {
+                if dict.is_type("Filespec") || dict.contains_key("EF") {
+                    spec_refs.insert(id);
+                    collect_filespec_ef_refs(&snap, &Object::Reference(id), &mut linked_ef_refs);
+                } else {
+                    let (new_dict, changed) = strip_nested_af_in_dict(
+                        &snap,
+                        &dict,
+                        &mut spec_refs,
+                        &mut linked_ef_refs,
+                        &mut aux_refs,
+                        &mut inline_removed,
+                        0,
+                    );
+                    if changed {
+                        edit.set(id, new_dict);
+                    }
                 }
             }
-            Object::Stream(stream) if stream.dict.contains_key("AF") => {
-                let af = read::array(&snap, &stream.dict, "AF");
-                if af.is_empty() {
-                    continue;
-                }
-                let mut removed_here = false;
-                let kept: Vec<Object> = af
-                    .into_iter()
-                    .filter(|item| {
-                        if entry_matches(&snap, item) {
-                            removed_here = true;
-                            if item.as_reference().is_none() {
-                                inline_removed += 1;
-                            }
-                            false
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
-                if removed_here {
-                    let mut updated = Stream::clone(&stream);
-                    if kept.is_empty() {
-                        updated.dict.remove("AF");
-                    } else {
-                        updated.dict.set("AF", kept);
+            Object::Stream(stream) => {
+                if read::name(&snap, &stream.dict, "Type").as_deref() == Some("EmbeddedFile") {
+                    orphan_ef_refs.insert(id);
+                } else {
+                    let (new_dict, changed) = strip_nested_af_in_dict(
+                        &snap,
+                        &stream.dict,
+                        &mut spec_refs,
+                        &mut linked_ef_refs,
+                        &mut aux_refs,
+                        &mut inline_removed,
+                        0,
+                    );
+                    if changed {
+                        let mut updated = Stream::clone(&stream);
+                        updated.dict = new_dict;
+                        edit.set(id, updated);
                     }
-                    edit.set(id, updated);
                 }
             }
             _ => {}
         }
     }
 
-    // Pass 3: destructively nullify the underlying `/EF` stream objects and `/Filespec`
-    // dictionaries themselves so no stray or indirect reference can ever retain secret data.
-    for ef_ref in &matched_ef_refs {
-        edit.set(*ef_ref, Stream::new(Dict::new(), Vec::new()));
+    // 5. Destructively delete every `/EF` embedded file stream, `/Filespec` dictionary, and
+    // unlinked name-tree / annotation object so zero attachment payload bytes survive compaction.
+    let extra_orphan_efs = orphan_ef_refs.difference(&linked_ef_refs).count();
+    for ef_ref in linked_ef_refs.union(&orphan_ef_refs) {
+        edit.delete(*ef_ref);
     }
-    for fs_ref in &matched_spec_refs {
-        edit.set(*fs_ref, Dict::new());
+    for fs_ref in &spec_refs {
+        edit.delete(*fs_ref);
+    }
+    for aux_ref in &aux_refs {
+        edit.delete(*aux_ref);
     }
 
-    matched_spec_refs.len() + inline_removed
+    spec_refs.len() + inline_removed + extra_orphan_efs
 }
 
-fn is_binary_or_pdf_payload(
-    label: &str,
-    spec: &FileSpec,
-    bytes: &[u8],
-    has_decode_error: bool,
-) -> bool {
-    decode_attachment_text(label, spec, bytes, has_decode_error).is_none()
+fn collect_nested_af_names(
+    file: &File,
+    dict: &Dict,
+    place: &str,
+    inspect_entry: &mut dyn FnMut(&Object, String),
+    depth: usize,
+) {
+    if depth > 48 {
+        return;
+    }
+    for (key, val) in dict.iter() {
+        if *key == "AF" {
+            for (idx, item) in read::array(file, dict, "AF").iter().enumerate() {
+                inspect_entry(item, format!("{place}_af_{}", idx + 1));
+            }
+            continue;
+        }
+        match val {
+            Object::Dict(sub) => {
+                collect_nested_af_names(file, sub, place, inspect_entry, depth + 1);
+            }
+            Object::Array(items) => {
+                for item in items.iter() {
+                    if let Object::Dict(sub) = item {
+                        collect_nested_af_names(file, sub, place, inspect_entry, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
-fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool) -> Vec<String> {
+fn collect_attachment_names_impl(file: &File) -> Vec<String> {
     fn record_label(uninspected: &mut Vec<String>, label: String) {
         let display = if label.trim().is_empty() {
             "<unnamed attachment>".to_owned()
@@ -5872,19 +7926,7 @@ fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool)
                 } else {
                     fallback_label
                 };
-                let needs_report = if !scrubbed_text_attachments {
-                    true
-                } else {
-                    match spec.data(file) {
-                        None => true,
-                        Some(d) => {
-                            is_binary_or_pdf_payload(&label, &spec, &d.data, d.error.is_some())
-                        }
-                    }
-                };
-                if needs_report {
-                    record_label(&mut uninspected, label);
-                }
+                record_label(&mut uninspected, label);
             }
         }
     };
@@ -5897,10 +7939,8 @@ fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool)
         }
     }
 
-    // 2. `/Catalog /AF`
-    for (idx, item) in read::array(file, &file.root(), "AF").iter().enumerate() {
-        inspect_entry(item, format!("catalog_af_{}", idx + 1));
-    }
+    // 2. `/Catalog /AF` (and any inline nested `/AF` under catalog)
+    collect_nested_af_names(file, &file.root(), "catalog", &mut inspect_entry, 0);
 
     // 3. Per-page `/AF` and `/FileAttachment` annotations
     for page_index in 0..file.page_count() {
@@ -5928,18 +7968,19 @@ fn collect_uninspected_attachments(file: &File, scrubbed_text_attachments: bool)
         }
     }
 
-    // 4. Any other indirect object carrying `/AF`.
+    // 4. Any other indirect object carrying `/AF` (including nested inline dicts).
     for id in file.object_ids() {
         let obj = file.object(id);
         let Some(dict) = obj.as_dict() else {
             continue;
         };
-        if !dict.contains_key("AF") {
-            continue;
-        }
-        for (idx, item) in read::array(file, dict, "AF").iter().enumerate() {
-            inspect_entry(item, format!("object_{}_af_{}", id.number, idx + 1));
-        }
+        collect_nested_af_names(
+            file,
+            dict,
+            &format!("object_{}", id.number),
+            &mut inspect_entry,
+            0,
+        );
     }
 
     uninspected
@@ -6141,7 +8182,11 @@ fn decode_text_into(font: Option<&PdfFont>, bytes: &[u8], out: &mut String) {
     match font {
         Some(font) => {
             for code in font.decode(bytes) {
-                out.push_str(code.text.as_str());
+                if code.code == 0xAD && code.len == 1 && code.text.as_str() == "-" {
+                    out.push('\u{00AD}');
+                } else {
+                    out.push_str(code.text.as_str());
+                }
             }
         }
         None => {
@@ -6211,6 +8256,12 @@ fn check_struct_node(
     if depth >= MAX_STRUCT_DEPTH {
         return Ok(());
     }
+    if let Some(s_name) = file.get(dict, "S").as_name() {
+        let tag = decode_name_text(s_name);
+        if !is_standard_struct_type(&tag) {
+            check(&format!("structure /S /{tag}"), &tag)?;
+        }
+    }
     for key in ["ActualText", "Alt", "E", "T"] {
         if let Some(text) = read::text(file, dict, key) {
             check(&format!("structure /{key}"), &text)?;
@@ -6235,44 +8286,13 @@ fn check_struct_node(
     Ok(())
 }
 
-fn contains_whole_word(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let starts_alnum = needle.chars().next().is_some_and(char::is_alphanumeric);
-    let ends_alnum = needle.chars().last().is_some_and(char::is_alphanumeric);
-    let mut offset = 0;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        let end = start + needle.len();
-        let left_ok = !starts_alnum
-            || start == 0
-            || !haystack[..start]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_alphanumeric);
-        let right_ok = !ends_alnum
-            || end == haystack.len()
-            || !haystack[end..]
-                .chars()
-                .next()
-                .is_some_and(char::is_alphanumeric);
-        if left_ok && right_ok {
-            return true;
-        }
-        let step = haystack[start..].chars().next().map_or(1, char::len_utf8);
-        offset = start + step;
-    }
-    false
-}
-
 fn contains_any_term(text: &str, terms: &[String]) -> bool {
     let folded = fold_for_search(text);
     let hay = folded.as_str();
     terms.iter().any(|term| {
         let needle = fold_for_search(term);
         let needle = needle.as_str().trim();
-        !needle.is_empty() && contains_whole_word(hay, needle)
+        !needle.is_empty() && hay.contains(needle)
     })
 }
 
@@ -7565,7 +9585,7 @@ mod tests {
     }
 
     #[test]
-    fn redacts_shading_operators_and_reports_uninspected_embedded_attachments() {
+    fn redacts_shading_operators_and_handles_embedded_pdf_attachments() {
         let mut edit = Edit::new(&page_file(
             "/Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /BBox [10 10 90 90] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>",
             "q /Sh1 sh Q",
@@ -7579,28 +9599,72 @@ mod tests {
 
         let loader = test_loader(file.clone());
         let area = RedactionArea::rect(0, Rect::new(5.0, 5.0, 95.0, 95.0));
-        let opts = RedactOptions {
-            scrub_attachments: true,
+
+        // 1. With `scrub_attachments = false`, nested.pdf stays reported in
+        // `uninspected_attachments` and `warnings` includes the actionable CLI hint.
+        let keep_opts = RedactOptions {
+            scrub_attachments: false,
             extra_terms: vec!["SECRET".to_owned()],
             ..RedactOptions::default()
         };
-        let (clean, report) =
-            redact(&file, &loader, &[area], &opts, &CancelToken::default()).expect("redacts");
-
-        assert_eq!(report.removed_paths, 1, "expected shading op to be removed");
+        let (clean_keep, report_keep) = redact(
+            &file,
+            &loader,
+            std::slice::from_ref(&area),
+            &keep_opts,
+            &CancelToken::default(),
+        )
+        .expect("redacts keeping attachment");
+        assert_eq!(
+            report_keep.removed_paths, 1,
+            "expected shading op to be removed"
+        );
         assert!(
-            report
+            report_keep
                 .uninspected_attachments
                 .iter()
                 .any(|n| n == "nested.pdf"),
             "expected nested.pdf in uninspected_attachments, got {:?}",
-            report.uninspected_attachments
+            report_keep.uninspected_attachments
         );
-        let content = read::page_content(&clean, &clean.page(0).expect("page")).expect("content");
+        assert!(
+            report_keep
+                .warnings
+                .iter()
+                .any(|w| w.contains("rupdf attach --remove <name>")),
+            "expected actionable `rupdf attach --remove <name>` hint in warnings: {:?}",
+            report_keep.warnings
+        );
+        let content =
+            read::page_content(&clean_keep, &clean_keep.page(0).expect("page")).expect("content");
         assert!(
             !String::from_utf8_lossy(&content).contains("/Sh1 sh"),
             "shading operator must be stripped"
         );
+
+        // 2. With `scrub_attachments = true`, nested.pdf is completely removed with zero payload
+        // bytes surviving.
+        let scrub_opts = RedactOptions {
+            scrub_attachments: true,
+            extra_terms: vec!["SECRET".to_owned()],
+            ..RedactOptions::default()
+        };
+        let (clean_scrub, report_scrub) = redact(
+            &file,
+            &loader,
+            &[area],
+            &scrub_opts,
+            &CancelToken::default(),
+        )
+        .expect("redacts removing all attachments");
+        assert_eq!(report_scrub.removed_paths, 1);
+        assert_eq!(report_scrub.removed_attachments, 1);
+        assert!(
+            report_scrub.uninspected_attachments.is_empty(),
+            "expected zero uninspected attachments, got {:?}",
+            report_scrub.uninspected_attachments
+        );
+        assert!(collect_all_attachment_names(&clean_scrub).is_empty());
     }
 
     #[test]
@@ -8520,16 +10584,17 @@ mod tests {
     }
 
     #[test]
-    fn scrubs_latin1_text_attachment_while_keeping_binary_zip_and_pdf_uninspected() {
+    fn u04_scrub_attachments_removes_all_binary_and_text_types_and_warns_when_disabled() {
         let secret = "LATIN1_SECRET_3344";
         let base = page_file(
-            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+            "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>",
             &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
             "",
         );
         let mut edit = Edit::new(&base);
+        let page_id = edit.file().page(0).expect("page 0").id().expect("page id");
 
-        // 1. Latin-1 (ISO-8859-1 / Windows-1252) text attachment with non-UTF-8 byte 0xE9 ('é').
+        // 1. Latin-1 plain text attachment in /Names /EmbeddedFiles.
         let mut latin1_bytes = b"Confidentiel caf\xE9 ".to_vec();
         latin1_bytes.extend_from_slice(secret.as_bytes());
         latin1_bytes.push(b'\n');
@@ -8537,42 +10602,612 @@ mod tests {
         txt_spec.mime_type = Some("text/plain".to_owned());
         edit.attach_file(&txt_spec, &latin1_bytes);
 
-        // 2. Binary ZIP attachment (PK\x03\x04 magic) must stay classified as binary/uninspected.
-        let zip_bytes = b"PK\x03\x04\x14\x00\x00\x00\x08\x00dummyzipdata";
+        // 2. Word (.docx) attachment linked via /Names /EmbeddedFiles + /Catalog /AF.
+        let docx_payload = b"PK\x03\x04DOCX_MARKER_UNIQUE_PAYLOAD_8811";
+        let mut docx_spec = FileSpec::new("report.docx");
+        docx_spec.mime_type = Some(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document".to_owned(),
+        );
+        let docx_ref = edit.attach_file(&docx_spec, docx_payload);
+        edit.update_root(|root| root.set("AF", vec![Object::Reference(docx_ref)]));
+
+        // 3. Binary ZIP attachment linked via /Page /AF.
+        let zip_payload = b"PK\x03\x04ZIP_MARKER_UNIQUE_PAYLOAD_8822";
         let mut zip_spec = FileSpec::new("archive.zip");
         zip_spec.mime_type = Some("application/zip".to_owned());
-        edit.attach_file(&zip_spec, zip_bytes);
+        let zip_ref = edit.embed_file(&zip_spec, zip_payload);
+        edit.update_dict(page_id, |d| d.set("AF", vec![Object::Reference(zip_ref)]))
+            .expect("sets page AF");
+
+        // 4. Gzip attachment in /Names /EmbeddedFiles.
+        let gz_payload = b"\x1F\x8B\x08\x00GZIP_MARKER_UNIQUE_PAYLOAD_8833";
+        let mut gz_spec = FileSpec::new("data.gz");
+        gz_spec.mime_type = Some("application/gzip".to_owned());
+        edit.attach_file(&gz_spec, gz_payload);
+
+        // 5. Embedded PDF attachment in a /FileAttachment annotation outside the redacted box.
+        let pdf_payload = b"%PDF-1.7\n%EMBEDDED_PDF_MARKER_8844\n%%EOF\n";
+        let mut pdf_spec = FileSpec::new("nested.pdf");
+        pdf_spec.mime_type = Some("application/pdf".to_owned());
+        let pdf_ref = edit.embed_file(&pdf_spec, pdf_payload);
+        let mut fa_annot = Dict::new();
+        fa_annot.set("Type", Object::name("Annot"));
+        fa_annot.set("Subtype", Object::name("FileAttachment"));
+        fa_annot.set(
+            "Rect",
+            vec![
+                Object::Int(140),
+                Object::Int(2),
+                Object::Int(160),
+                Object::Int(14),
+            ],
+        );
+        fa_annot.set("FS", pdf_ref);
+        let fa_ref = edit.add(fa_annot);
+        edit.update_dict(page_id, |d| {
+            d.set("Annots", vec![Object::Reference(fa_ref)])
+        })
+        .expect("sets FileAttachment annot");
+
+        // 6. Harmless PNG attachment linked via a StructElem /AF array.
+        let png_payload = b"\x89PNG\r\n\x1A\nPNG_MARKER_UNIQUE_PAYLOAD_8855";
+        let mut png_spec = FileSpec::new("photo.png");
+        png_spec.mime_type = Some("image/png".to_owned());
+        let png_ref = edit.embed_file(&png_spec, png_payload);
+        let mut struct_elem = Dict::new();
+        struct_elem.set("Type", Object::name("StructElem"));
+        struct_elem.set("S", Object::name("Figure"));
+        struct_elem.set("AF", vec![Object::Reference(png_ref)]);
+        let struct_elem_ref = edit.add(struct_elem);
+        let mut struct_root = Dict::new();
+        struct_root.set("Type", Object::name("StructTreeRoot"));
+        struct_root.set("K", struct_elem_ref);
+        let struct_root_ref = edit.add(struct_root);
+        edit.update_root(|root| root.set("StructTreeRoot", struct_root_ref));
 
         let file = edit.commit();
         let loader = test_loader(file.clone());
         let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
-        let opts = RedactOptions {
+
+        // Part A: `scrub_attachments = false` keeps attachments, lists all 6 in
+        // `uninspected_attachments`, and warns with exact `rupdf attach --remove <name>` hint.
+        let keep_opts = RedactOptions {
+            default_overlay: None,
+            scrub_attachments: false,
+            extra_terms: vec![secret.to_owned()],
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (_kept, kept_report) = redact(
+            &file,
+            &loader,
+            std::slice::from_ref(&area),
+            &keep_opts,
+            &CancelToken::default(),
+        )
+        .expect("redacts with scrub_attachments=false");
+        for expected in [
+            "notes_latin1.txt",
+            "report.docx",
+            "archive.zip",
+            "data.gz",
+            "nested.pdf",
+            "photo.png",
+        ] {
+            assert!(
+                kept_report
+                    .uninspected_attachments
+                    .iter()
+                    .any(|n| n == expected),
+                "missing {expected} in uninspected_attachments: {:?}",
+                kept_report.uninspected_attachments
+            );
+        }
+        assert!(
+            kept_report
+                .warnings
+                .iter()
+                .any(|w| w.contains("rupdf attach --remove <name>")),
+            "expected `rupdf attach --remove <name>` hint in warnings: {:?}",
+            kept_report.warnings
+        );
+
+        // Part B: `scrub_attachments = true` removes ALL 6 attachments completely (text, docx,
+        // zip, gz, pdf, and harmless png) leaving zero uninspected attachments and zero payload
+        // bytes — even when `extra_terms` is empty!
+        let scrub_opts = RedactOptions {
             default_overlay: None,
             scrub_attachments: true,
+            extra_terms: Vec::new(),
+            verify_removed: true,
+            ..RedactOptions::default()
+        };
+        let (clean, scrub_report) = redact(
+            &file,
+            &loader,
+            &[area],
+            &scrub_opts,
+            &CancelToken::default(),
+        )
+        .expect("must remove all attachments cleanly");
+        assert_eq!(scrub_report.removed_attachments, 6);
+        assert!(
+            scrub_report.uninspected_attachments.is_empty(),
+            "expected zero uninspected attachments, got {:?}",
+            scrub_report.uninspected_attachments
+        );
+        assert!(collect_all_attachment_names(&clean).is_empty());
+        assert!(clean.get(&clean.root(), "AF").is_null());
+        assert!(
+            clean
+                .get(clean.page(0).expect("page 0").dict(), "AF")
+                .is_null()
+        );
+        assert!(
+            clean
+                .get(clean.page(0).expect("page 0").dict(), "Annots")
+                .is_null()
+        );
+        verify_redacted_bytes(clean.source(), &[secret.to_owned()])
+            .expect("post-save verification must pass");
+        for marker in [
+            b"DOCX_MARKER_UNIQUE_PAYLOAD_8811".as_slice(),
+            b"ZIP_MARKER_UNIQUE_PAYLOAD_8822",
+            b"GZIP_MARKER_UNIQUE_PAYLOAD_8833",
+            b"EMBEDDED_PDF_MARKER_8844",
+            b"PNG_MARKER_UNIQUE_PAYLOAD_8855",
+            secret.as_bytes(),
+        ] {
+            assert!(
+                !clean.source().windows(marker.len()).any(|w| w == marker),
+                "raw bytes must not retain attachment payload marker"
+            );
+        }
+        // Also verify no EmbeddedFile streams survive anywhere in object table.
+        for id in clean.object_ids() {
+            if let Object::Stream(stream) = clean.object(id) {
+                assert_ne!(
+                    read::name(&clean, &stream.dict, "Type").as_deref(),
+                    Some("EmbeddedFile"),
+                    "no EmbeddedFile stream may survive scrub_attachments=true"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn u06_verify_catches_all_five_name_hiding_places_and_relatives_without_spec_fps() {
+        // 0. Assert all binary-searched PDF spec name slices are strictly sorted (zero duplicates).
+        for (label, table) in [
+            ("STANDARD_INFO_KEYS", STANDARD_INFO_KEYS),
+            ("STANDARD_PAGE_KEYS", STANDARD_PAGE_KEYS),
+            ("STANDARD_STRUCT_TYPES", STANDARD_STRUCT_TYPES),
+            ("STANDARD_MARKED_CONTENT_TAGS", STANDARD_MARKED_CONTENT_TAGS),
+            ("STANDARD_XOBJECT_NAMES", STANDARD_XOBJECT_NAMES),
+            ("STANDARD_PDF_NAMES", STANDARD_PDF_NAMES),
+        ] {
+            for pair in table.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "{label} not strictly sorted: {:?} >= {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+
+        let secret = "CANARY_NAME_7741";
+        let terms = vec![secret.to_owned()];
+
+        // 1. Custom /Info dictionary key (plain and #XX hex-escaped).
+        {
+            let mut edit = Edit::new(&page_file("", "BT ET", ""));
+            let mut info = Dict::new();
+            info.insert(
+                Name::new(format!("User_{secret}")),
+                PdfString::from_text("harmless").into(),
+            );
+            let info_ref = edit.add(info);
+            edit.set_trailer_entry("Info", Some(info_ref.into()));
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "custom /Info key must be caught"
+            );
+        }
+
+        // 1b. Hex-escaped custom /Info key (`/#43#41NARY_NAME_7741`) in raw PDF syntax.
+        {
+            let raw_hex_pdf = b"%PDF-1.7\n\
+                1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+                2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1/MediaBox[0 0 100 100]>>endobj\n\
+                3 0 obj<</Type/Page/Parent 2 0 R/Contents 4 0 R>>endobj\n\
+                4 0 obj<</Length 0>>stream\n\nendstream endobj\n\
+                5 0 obj<</#43#41NARY_NAME_7741(ok)>>endobj\n\
+                trailer<</Root 1 0 R/Info 5 0 R>>\nstartxref\n0\n%%EOF\n";
+            assert!(
+                matches!(
+                    verify_redacted_bytes(raw_hex_pdf, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "hex-escaped custom /Info key must be caught"
+            );
+        }
+
+        // 2. Unknown key on a /Page dictionary.
+        {
+            let mut edit = Edit::new(&page_file("", "BT ET", ""));
+            let pid = edit.file().page(0).expect("p0").id().expect("pid");
+            edit.update_dict(pid, |d| {
+                d.insert(Name::new(format!("PageKey_{secret}")), Object::Int(1));
+            })
+            .expect("updates page");
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "unknown page key must be caught"
+            );
+        }
+
+        // 3. Custom structure tag type `/S` (and close relative `/RoleMap` key).
+        {
+            let mut edit = Edit::new(&page_file("", "BT ET", ""));
+            let mut elem = Dict::new();
+            elem.set("Type", Object::name("StructElem"));
+            elem.set("S", Object::name(format!("Tag_{secret}")));
+            let elem_ref = edit.add(elem);
+            let mut root_st = Dict::new();
+            root_st.set("Type", Object::name("StructTreeRoot"));
+            root_st.set("K", elem_ref);
+            let st_ref = edit.add(root_st);
+            edit.update_root(|r| r.set("StructTreeRoot", st_ref));
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "custom StructElem /S tag type must be caught"
+            );
+        }
+        {
+            let mut edit = Edit::new(&page_file("", "BT ET", ""));
+            let mut role_map = Dict::new();
+            role_map.set(&format!("Role_{secret}"), Object::name("P"));
+            let mut root_st = Dict::new();
+            root_st.set("Type", Object::name("StructTreeRoot"));
+            root_st.set("RoleMap", role_map);
+            let st_ref = edit.add(root_st);
+            edit.update_root(|r| r.set("StructTreeRoot", st_ref));
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "custom /RoleMap key must be caught"
+            );
+        }
+
+        // 4. Custom `/XObject` picture resource name (and close relative `/Properties` name).
+        {
+            let img = stream(
+                "/Type/XObject/Subtype/Image/Width 1/Height 1/BitsPerComponent 8/ColorSpace/DeviceGray",
+                "~",
+            );
+            let file = page_file(
+                &format!("/Resources<</XObject<</Pic_{secret} 5 0 R>>>>"),
+                &format!("q 10 0 0 10 0 0 cm /Pic_{secret} Do Q"),
+                &format!("5 0 obj{img}endobj"),
+            );
+            let bytes = write(&file, &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "custom /XObject picture name must be caught"
+            );
+        }
+
+        // 5. Custom `BMC` and `BDC` marked-content tags in page code (plain and hex-escaped).
+        for (label, content) in [
+            ("BMC", format!("/{secret}_Mark BMC EMC")),
+            ("BDC", format!("/Tag_{secret} <</MCID 0>> BDC EMC")),
+            (
+                "hex_BDC",
+                "/#43#41NARY_NAME_7741 <</MCID 0>> BDC EMC".to_owned(),
+            ),
+        ] {
+            let file = page_file("", &content, "");
+            let bytes = write(&file, &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "marked-content tag {label} must be caught"
+            );
+        }
+
+        // 6. Close relatives: unknown `/Catalog` key and `/Separation` colorant name in array.
+        {
+            let mut edit = Edit::new(&page_file("", "BT ET", ""));
+            edit.update_root(|r| {
+                r.insert(Name::new(format!("Cat_{secret}")), Object::Bool(true));
+            });
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "custom catalog key must be caught"
+            );
+        }
+        {
+            let mut edit = Edit::new(&page_file("", "BT ET", ""));
+            let sep_cs = vec![
+                Object::name("Separation"),
+                Object::name(format!("Spot_{secret}")),
+                Object::name("DeviceGray"),
+                Object::Int(0),
+            ];
+            let cs_ref = edit.add(sep_cs);
+            let pid = edit.file().page(0).expect("p0").id().expect("pid");
+            edit.update_dict(pid, |p| {
+                let mut cs_dict = Dict::new();
+                cs_dict.set("CS1", cs_ref);
+                let mut res = Dict::new();
+                res.set("ColorSpace", cs_dict);
+                p.set("Resources", res);
+            })
+            .expect("sets ColorSpace");
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            assert!(
+                matches!(
+                    verify_redacted_bytes(&bytes, &terms),
+                    Err(ProtectError::TextRemains(_))
+                ),
+                "custom /Separation colorant name must be caught"
+            );
+        }
+
+        // 7. Zero false positives when literally redacting standard PDF spec words on a clean
+        // tagged PDF.
+        {
+            let mut edit = Edit::new(&page_file(
+                "/Resources<</Font<</F1 5 0 R>>>>",
+                "/Artifact BMC BT /F1 12 Tf 10 50 Td (Safe text) Tj ET EMC",
+                "5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>endobj",
+            ));
+            let mut elem = Dict::new();
+            elem.set("Type", Object::name("StructElem"));
+            elem.set("S", Object::name("Table"));
+            let elem_ref = edit.add(elem);
+            let mut st = Dict::new();
+            st.set("Type", Object::name("StructTreeRoot"));
+            st.set("K", elem_ref);
+            let st_ref = edit.add(st);
+            edit.update_root(|r| r.set("StructTreeRoot", st_ref));
+            let bytes = write(&edit.commit(), &WriteOptions::default()).expect("writes");
+            let spec_terms: Vec<String> = [
+                "Page",
+                "Font",
+                "Document",
+                "Table",
+                "Helvetica",
+                "FlateDecode",
+                "Artifact",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            verify_redacted_bytes(&bytes, &spec_terms)
+                .expect("standard PDF spec names must never trigger false positives");
+        }
+    }
+
+    #[test]
+    fn u06_actively_scrubs_signatures_threads_uri_base_collections_and_plurals() {
+        let secret = "ZEBRA_SECRET";
+        let base = page_file(
+            "/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >>",
+            &format!("BT /F1 12 Tf 10 50 Td ({secret}) Tj ET"),
+            "",
+        );
+        let mut edit = Edit::new(&base);
+
+        // 1. Cryptographically signed `/Sig` dict with `/ByteRange` + `/Reason`, `/Location`,
+        // `/ContactInfo`, `/Name`, plus an inline unsigned `/Sig` field `/V`.
+        let mut sig_dict = Dict::new();
+        sig_dict.set("Type", Object::name("Sig"));
+        sig_dict.set("Filter", Object::name("Adobe.PPKLite"));
+        sig_dict.set("SubFilter", Object::name("adbe.pkcs7.detached"));
+        sig_dict.set(
+            "ByteRange",
+            vec![
+                Object::Int(0),
+                Object::Int(10),
+                Object::Int(20),
+                Object::Int(30),
+            ],
+        );
+        sig_dict.set("Contents", PdfString::new_hex(vec![0x30, 0x00]));
+        sig_dict.set(
+            "Reason",
+            PdfString::from_text(&format!("Approved {secret}")),
+        );
+        sig_dict.set("Location", PdfString::from_text(&format!("HQ {secret}")));
+        sig_dict.set(
+            "ContactInfo",
+            PdfString::from_text(&format!("{secret}@example.test")),
+        );
+        sig_dict.set("Name", PdfString::from_text(&format!("Signer {secret}")));
+        let sig_ref = edit.add(sig_dict);
+        let mut sig_field = Dict::new();
+        sig_field.set("FT", Object::name("Sig"));
+        sig_field.set("T", PdfString::from_text("Sig1"));
+        sig_field.set("V", sig_ref);
+        let sig_field_ref = edit.add(sig_field);
+
+        let mut inline_sig = Dict::new();
+        inline_sig.set("Type", Object::name("Sig"));
+        inline_sig.set("Reason", PdfString::from_text(&format!("Draft {secret}s")));
+        let mut sig_field2 = Dict::new();
+        sig_field2.set("FT", Object::name("Sig"));
+        sig_field2.set("T", PdfString::from_text("Sig2"));
+        sig_field2.set("V", inline_sig);
+        let sig_field2_ref = edit.add(sig_field2);
+
+        // Regular form field with plural value `"zebra_secrets"`.
+        let mut tx_field = Dict::new();
+        tx_field.set("FT", Object::name("Tx"));
+        tx_field.set("T", PdfString::from_text("Memo"));
+        tx_field.set("V", PdfString::from_text(&format!("All {secret}s stored")));
+        let tx_field_ref = edit.add(tx_field);
+
+        let mut acro = Dict::new();
+        acro.set(
+            "Fields",
+            vec![
+                Object::Reference(sig_field_ref),
+                Object::Reference(sig_field2_ref),
+                Object::Reference(tx_field_ref),
+            ],
+        );
+
+        // 2. Article threads (`/Threads` -> `/I` info dict with `/Title`, `/Author`, `/Subject`).
+        let mut thread_info = Dict::new();
+        thread_info.set("Title", PdfString::from_text(&format!("Article {secret}")));
+        thread_info.set("Author", PdfString::from_text(&format!("Dr. {secret}")));
+        thread_info.set("Subject", PdfString::from_text(&format!("Topic {secret}s")));
+        let thread_info_ref = edit.add(thread_info);
+        let mut thread = Dict::new();
+        thread.set("Type", Object::name("Thread"));
+        thread.set("I", thread_info_ref);
+        let thread_ref = edit.add(thread);
+
+        // 3. Catalog `/URI << /Base (...) >>`.
+        let mut uri_dict = Dict::new();
+        uri_dict.set(
+            "Base",
+            PdfString::from_text(&format!("https://intranet.test/{secret}/")),
+        );
+        let uri_ref = edit.add(uri_dict);
+
+        // 4. `/Collection` schema field display `/N`, custom schema key, `/Sort /S`, `/D`, and
+        // standalone `/CollectionItem` (`/CI`) + `/CollectionSubitem` `/P`.
+        let mut col_field = Dict::new();
+        col_field.set("Type", Object::name("CollectionField"));
+        col_field.set("Subtype", Object::name("S"));
+        col_field.set("N", PdfString::from_text(&format!("Column {secret}")));
+        let mut schema = Dict::new();
+        schema.set("Type", Object::name("CollectionSchema"));
+        schema.insert(Name::new(format!("Key_{secret}")), col_field.into());
+        let mut sort = Dict::new();
+        sort.set("Type", Object::name("CollectionSort"));
+        sort.set("S", Object::name(format!("Key_{secret}")));
+        let mut collection = Dict::new();
+        collection.set("Type", Object::name("Collection"));
+        collection.set("D", PdfString::from_text(&format!("{secret}.pdf")));
+        collection.set("Schema", schema);
+        collection.set("Sort", sort);
+
+        let mut subitem = Dict::new();
+        subitem.set("Type", Object::name("CollectionSubitem"));
+        subitem.set("D", PdfString::from_text("ok"));
+        subitem.set("P", PdfString::from_text(&format!("Prefix-{secret}")));
+        let mut ci = Dict::new();
+        ci.set("Type", Object::name("CollectionItem"));
+        ci.insert(
+            Name::new(format!("Key_{secret}")),
+            PdfString::from_text(&format!("Val {secret}")).into(),
+        );
+        ci.set("Sub", subitem);
+        let ci_ref = edit.add(ci);
+        let clean_spec = FileSpec::new("clean.txt");
+        let spec_ref = edit.attach_file(&clean_spec, b"harmless portfolio item");
+        edit.update_dict(spec_ref, |d| d.set("CI", ci_ref))
+            .expect("sets FileSpec /CI");
+
+        // 5. Plural/substring matches in `/Info /Title` (plus custom `/Info` key name),
+        // `/Outlines`, and `/StructTreeRoot /Alt`.
+        let mut info = Dict::new();
+        info.set(
+            "Title",
+            PdfString::from_text(&format!("The {secret}s file")),
+        );
+        info.insert(
+            Name::new(format!("Custom_{secret}")),
+            PdfString::from_text("harmless").into(),
+        );
+        let info_ref = edit.add(info);
+        edit.set_trailer_entry("Info", Some(info_ref.into()));
+
+        let mut outline_item = Dict::new();
+        outline_item.set("Title", PdfString::from_text(&format!("Chapter {secret}s")));
+        let mut outlines = Dict::new();
+        outlines.set("Type", Object::name("Outlines"));
+        outlines.set("First", outline_item);
+
+        let mut st_elem = Dict::new();
+        st_elem.set("Type", Object::name("StructElem"));
+        st_elem.set("S", Object::name("P"));
+        st_elem.set("Alt", PdfString::from_text(&format!("Many {secret}s")));
+        let mut st_root = Dict::new();
+        st_root.set("Type", Object::name("StructTreeRoot"));
+        st_root.set("K", st_elem);
+
+        edit.update_root(|root| {
+            root.set("AcroForm", acro);
+            root.set("Threads", vec![Object::Reference(thread_ref)]);
+            root.set("URI", uri_ref);
+            root.set("Collection", collection);
+            root.set("Outlines", outlines);
+            root.set("StructTreeRoot", st_root);
+        });
+
+        let file = edit.commit();
+        let before_bytes = write(&file, &WriteOptions::default()).expect("writes before");
+        assert!(matches!(
+            verify_redacted_bytes(&before_bytes, &[secret.to_owned()]),
+            Err(ProtectError::TextRemains(_))
+        ));
+
+        let loader = test_loader(file.clone());
+        let area = RedactionArea::rect(0, Rect::new(0.0, 20.0, 200.0, 75.0));
+        let opts = RedactOptions {
+            default_overlay: None,
             extra_terms: vec![secret.to_owned()],
             verify_removed: true,
             ..RedactOptions::default()
         };
         let (clean, report) = redact(&file, &loader, &[area], &opts, &CancelToken::default())
-            .expect("must scrub Latin-1 text attachment cleanly");
-        assert_eq!(report.removed_attachments, 1);
-        assert!(
-            !report
-                .uninspected_attachments
-                .iter()
-                .any(|n| n == "notes_latin1.txt"),
-            "Latin-1 text attachment must be scrubbed, not left uninspected: {:?}",
-            report.uninspected_attachments
-        );
+            .expect("must scrub signatures, threads, URI base, collections, and plurals");
+
         assert!(
             report
-                .uninspected_attachments
+                .warnings
                 .iter()
-                .any(|n| n == "archive.zip"),
-            "binary ZIP attachment must stay reported in uninspected_attachments: {:?}",
-            report.uninspected_attachments
+                .any(|w| w.contains("cryptographic signatures")),
+            "expected cryptographic signature invalidation warning, got {:?}",
+            report.warnings
         );
         verify_redacted_bytes(clean.source(), &[secret.to_owned()])
-            .expect("post-save verification must pass after Latin-1 attachment scrubbing");
+            .expect("all 7 previously-refused hiding places must pass post-save verification");
+        assert!(
+            !clean
+                .source()
+                .windows(secret.len())
+                .any(|w| w.eq_ignore_ascii_case(secret.as_bytes())),
+            "zero secret bytes may survive in rewritten PDF"
+        );
     }
 }

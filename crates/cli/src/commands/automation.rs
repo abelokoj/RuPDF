@@ -37,8 +37,9 @@ use serde_json::{Value, json};
 use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::error::{CliError, CliResult, EXIT_CHECK_FAILED, EXIT_OK};
 use crate::output_fmt::{
-    OpenOptionFlags, RunIo, build_loader_options, build_open_options, merged_resource_dirs,
-    parse_reading_order_arg, pixmap_to_image_data, write_output_bytes,
+    OpenOptionFlags, RunIo, build_loader_options, build_open_options, extract_pdf_text_page_direct,
+    merged_resource_dirs, page_options_for_text, page_options_with_form_limit,
+    parse_reading_order_arg, pixmap_to_image_data, resolve_max_form_expansions, write_output_bytes,
 };
 use crate::pages::parse_page_ranges;
 
@@ -881,6 +882,7 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
             LongFlag::switch("strip-headers"),
             LongFlag::value("clip"),
             LongFlag::value("order"),
+            LongFlag::value("max-form-expansions"),
             LongFlag::value("font-dir"),
             LongFlag::value("cmap-dir"),
         ],
@@ -894,15 +896,16 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
             "Usage: {} chunks [options] <document> [pages...]\n\
              \n\
              Options:\n\
-               -F / --format <fmt>   json (RAG chunks, default), tsv, bbox-layout, hocr, alto, exact-html\n\
-               --max-tokens <N>      Max estimated tokens per RAG chunk (default 512)\n\
-               --overlap <N>         Overlap tokens between consecutive chunks (default 64)\n\
-               --fixed-size          Pack chunks strictly by token count rather than heading boundaries\n\
-               --strip-headers       Detect and strip running headers and footers across pages\n\
-               --clip <x0,y0,x1,y1>  Restrict extraction to rectangle in points\n\
-               --order <mode>        Text reading order: auto, stream, layout, visual, tags\n\
-               -o <path>             Write output to file (defaults to stdout)\n\
-               -p <password>         Password for encrypted documents",
+               -F / --format <fmt>        json (RAG chunks, default), tsv, bbox-layout, hocr, alto, exact-html\n\
+               --max-tokens <N>           Max estimated tokens per RAG chunk (default 512)\n\
+               --overlap <N>              Overlap tokens between consecutive chunks (default 64)\n\
+               --fixed-size               Pack chunks strictly by token count rather than heading boundaries\n\
+               --strip-headers            Detect and strip running headers and footers across pages\n\
+               --clip <x0,y0,x1,y1>       Restrict extraction to rectangle in points\n\
+               --order <mode>             Text reading order: auto, stream, layout, visual, tags\n\
+               --max-form-expansions <N>  Override per-page Form XObject expansion limit (default: 1000000)\n\
+               -o <path>                  Write output to file (defaults to stdout)\n\
+               -p <password>              Password for encrypted documents",
             io.program
         )?;
         return Ok(EXIT_OK);
@@ -914,6 +917,13 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
         .long_value("order")
         .map(parse_reading_order_arg)
         .transpose()?;
+    let max_form_expansions = resolve_max_form_expansions(io, &parsed)?;
+    let format = parsed
+        .value('F')
+        .or_else(|| parsed.long_value("format"))
+        .unwrap_or("json")
+        .trim()
+        .to_ascii_lowercase();
 
     let font_dirs = merged_resource_dirs(&io.font_dirs, parsed.long_values("font-dir"));
     let cmap_dirs = merged_resource_dirs(&io.cmap_dirs, parsed.long_values("cmap-dir"));
@@ -943,9 +953,22 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
     }
 
     let cancel = io.cancel_token();
+    let page_opts = if matches!(format.as_str(), "exact-html" | "exact_html") {
+        let mut opts = page_options_with_form_limit(cancel.clone(), max_form_expansions);
+        opts.skip_system_fonts = true;
+        opts
+    } else {
+        page_options_for_text(cancel.clone(), max_form_expansions)
+    };
     let mut text_pages = Vec::with_capacity(selected.len());
     for page_idx in selected {
-        text_pages.push(doc.page(page_idx)?.text_with(&stext_opts, &cancel)?);
+        let tp = if let Some(pdf) = doc.as_pdf() {
+            extract_pdf_text_page_direct(pdf, page_idx, &page_opts, &stext_opts, &cancel)?.0
+        } else {
+            let list = doc.page(page_idx)?.display_list_with(&page_opts)?;
+            TextPage::from_display_list(&list, &stext_opts, &cancel)?
+        };
+        text_pages.push(tp);
     }
 
     if parsed.has_long("strip-headers") && text_pages.len() >= 2 {
@@ -955,13 +978,6 @@ pub(crate) fn run_chunks_cmd(args: &[String], io: &mut RunIo<'_>) -> CliResult<u
             .map(|p| strip_running_headers_footers(p, &margins))
             .collect();
     }
-
-    let format = parsed
-        .value('F')
-        .or_else(|| parsed.long_value("format"))
-        .unwrap_or("json")
-        .trim()
-        .to_ascii_lowercase();
 
     let mut out_bytes = Vec::new();
     match format.as_str() {
