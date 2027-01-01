@@ -9,19 +9,19 @@ RuPDF's `rupdf-pdf` crate is an independent pure-Rust implementation of **ISO 32
 RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and accessible **PDF/UA** (ISO 14289) profiles, plus **WTPDF** and custom declarative JSON compliance policies.
 
 !!! note "Built-In Validator Scope & Beta Writing Status"
-    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Checks cover glyph widths (`6.2.11.5`, `7.21.5`), XMP schemas (`6.6.2.3.1`), overprint and ICC profiles (`6.2.4.2`), and `/AP` appearances (`6.3.3`–`6.5.1`). They also cover `.notdef`, `/CIDSet`, xref and size limits (`6.1.4`, `6.1.7.2`, `6.1.13`), table span grids, and PDF/UA-1/UA-2 rules. PDF/A and PDF/UA **writing** remain in active beta (`v0.1.0-beta.5` wires full `StructureAttributes`, unkerned widths, and external `veraPDF 1.30.4` CI checks). Always verify critical archival or accessible files with external **[`veraPDF`](https://verapdf.org/)** (and a real screen reader or PAC for PDF/UA).
+    RuPDF's built-in validator checks structural syntax alongside PDF/A (`1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f`) and PDF/UA (`1`, `2`) rules. Checks cover glyph widths (`6.2.11.5`, `7.21.5`), XMP schemas (`6.6.2.3.1`, Clause `5`), overprint and ICC profiles (`6.2.4.2`), and `/AP` appearances (`6.3.3`–`6.5.1`). They also cover `.notdef`, `/CIDSet`/`/CharSet`, xref and size limits, table span grids, and PDF/UA-1/UA-2 rules. In `v0.1.0-beta.5` CI (`c06a98e`), RuPDF reached `89.27%` recall (`0` PDF/UA false positives) on 2,475 `veraPDF` files and `37/37` UA-1 plus `37/37` UA-2 writer passes in external `veraPDF 1.30.4`. Always verify critical archival or accessible files with external **[`veraPDF`](https://verapdf.org/)** (and a screen reader or PAC for PDF/UA).
 
 ### Supported Profiles
 
-| Standard | Validation Levels | Beta Conversion (`rupdf pdfa`) / Writer (`PdfWriter`) |
+| Standard | Validation Levels | Beta Conversion (`rupdf pdfa` / `pdfua`) & Writer (`PdfWriter`) |
 |---|---|---|
-| **PDF/A** | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f` (`--pdfa`), plus `3a`, `3u` (`--level`) | Beta conversion and `PdfWriter` (`1b`–`4f`). Verify critical archives with external `veraPDF`. |
-| **PDF/UA** | `1`, `2` (`--pdfua`) | Beta `PdfWriter` (`PdfUaLevel::Ua1` / `Ua2`), plus `rupdf tag --auto` assistive tagging *(requires human review and `veraPDF` / screen-reader checks)*. |
+| **PDF/A** | `1b`, `1a`, `2b`, `2u`, `2a`, `3b`, `4`, `4e`, `4f` (`--pdfa`), plus `3a`, `3u` (`--level`) | Beta conversion (`rupdf pdfa`) and `PdfWriter` (`1b`–`4f`) with atomic staging. Verify critical archives with external `veraPDF`. |
+| **PDF/UA** | `1`, `2` (`--pdfua`) | Beta `PdfWriter` (`PdfUaLevel::Ua1` / `Ua2`), plus `rupdf pdfua` and `rupdf tag --auto` assistive remediation *(requires human alt-text review and `veraPDF` / screen-reader checks)*. |
 | **WTPDF** | `wtpdf`, `wtpdf-reuse` (`--level`) | Structural tag tree & metadata remediation |
 | **Custom Policy** | `--policy <rules.json>` (`check_policy`) | Declarative organizational checks |
 
-!!! warning "Human Review Required After `rupdf tag --auto`"
-    Automated tagging cannot invent meaningful descriptions for photographs, charts, or diagrams. Starting in `v0.1.0-beta.5`, `rupdf tag --auto` never invents `"Figure"` alt text and marks decorative lines and borders as `/Artifact`. It tags detected tables and links, keeps monotonic heading levels, and flags missing picture descriptions for human review (`rupdf tag --set-alt` or `--report` / `--answers`). Verify finished accessible PDFs with `veraPDF`, PAC, and a screen reader such as NVDA.
+!!! warning "Human Review Required After `rupdf tag --auto` and `rupdf pdfua`"
+    Automated tagging cannot invent meaningful descriptions for photographs, charts, or diagrams. Starting in `v0.1.0-beta.5`, `rupdf tag --auto` and `rupdf pdfua` never invent `"Figure"` alt text and mark decorative lines and borders as `/Artifact`. They tag detected tables and links, keep monotonic heading levels, and write missing picture items to `--report todo.json`. After a human fills in descriptions or marks decorative items (`mark_artifact: true`), `rupdf pdfua --answers todo.json` applies them and stamps `pdfuaid` only when zero open items remain. Verify finished files with `veraPDF`, PAC, and a screen reader such as NVDA.
 
 ### CLI Usage
 
@@ -35,9 +35,13 @@ rupdf validate --fix-metadata -o synced.pdf report.pdf
 # Convert an existing PDF to PDF/A-2b with custom ICC profile and report
 rupdf pdfa --level 2b --title "Annual Report" --lang en-US -o archive.pdf report.pdf
 
-# Auto-tag an untagged PDF and edit structure /Alt attributes
-rupdf tag --auto --lang en-US -o tagged.pdf untagged.pdf
-rupdf tag --dump tagged.pdf
+# Guided PDF/UA remediation workflow (exits 3 with todo.json if human alt text is needed)
+rupdf pdfua --level 1 --lang en-US --title "Annual Report" \
+  --report todo.json -o tagged.pdf untagged.pdf
+rupdf pdfua --level 1 --answers todo.json -o accessible.pdf tagged.pdf
+
+# Inspect or manually edit tags (merge, split, resize, stamp, redact, sign, encrypt keep tags)
+rupdf tag --dump accessible.pdf
 ```
 
 ### Rust API
@@ -85,7 +89,7 @@ RuPDF implements pure-Rust cryptographic signing and verification (ISO 32000-2 �
 - **Secure defaults:** New signatures default to **SHA-256** (`PAdES B-B`). Legacy SHA-1 signatures are verified with a warning and **refused** for creating new signatures. Visible signature widgets (`--visible`) embed a subsetted font into `/AP /N` so signing a PDF/A-2b file preserves PDF/A-2b conformance. Signing with an expired or not-yet-valid certificate emits a structured warning (and exits `3` when `--strict-warnings` is active).
 - **Profiles (`--level`):** `cms`, `b-b` (default), `b-t` (RFC 3161 timestamp), `b-lt` (`/DSS` validation data), and `b-lta` (long-term archival document timestamp).
 - **Algorithms & Signers:** PKCS#12 (`.pfx`/`.p12`) RSA/ECDSA, PureEdDSA **Ed25519** (`--ed25519`), or pluggable external HSM/KMS signing helpers (`--external-signer`).
-- **Verification & Trust Anchors:** Verify byte-range coverage, certificate chains against PEM roots (`--ca`) or EU Trusted Lists / LOTL XML (`--lotl`), offline CRL/OCSP files (`--crl`, `--ocsp-response`), or opt-in live AIA/OCSP/CRL fetches (`--aia`, `--revocation`).
+- **Verification & Trust Anchors.** Verify byte-range coverage and certificate chains against PEM roots (`--ca`) or EU Trusted Lists (`--lotl`). Supply offline CRL/OCSP files (`--crl`, `--ocsp-response`) or opt into live fetches (`--aia`, `--revocation`).
 - **DocMDP & ISO/TS 32004 `/MAC`:** Apply DocMDP certification levels (`--certify 1|2|3`) and embed/verify ISO/TS 32004 integrity MAC codes (`--mac-embed`, `--mac-verify`).
 
 ```bash
@@ -120,7 +124,7 @@ RuPDF reads and writes all standard PDF encryption revisions plus modern PDF 2.0
     `aes-256-gcm` (ISO/TS 32003) is a newer PDF 2.0 extension that many established third-party PDF engines (including `qpdf`, PDFium, and MuPDF) cannot open yet. Use **`-E aes-256`** (or pass `-U`/`-O` without `-E`, which defaults safely to `aes-256`) whenever files must open across arbitrary viewers.
 
 ```bash
-# Encrypt with AES-256 (R6), separate user/owner passwords, and print-only permissions
+# Encrypt with AES-256 (R6), separate passwords, and print-only permissions (keeps screen-reader access)
 rupdf clean -E aes-256 -U "reader123" -O "owner456" -P print \
   contract.pdf protected.pdf
 

@@ -86,10 +86,10 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 |---|---|
 | 🖼️ **렌더링 및 뷰어** | 순수 Rust 소프트웨어 래스터라이저, ICC v2/v4 색상 관리, CMYK 오버프린트, 600+ DPI 밴드 스트리밍(`rupdf raster`), 네이티브 GPU 데스크톱 뷰어(`rupdf-viewer`), 무-프레임워크 WebViewer(`apps/webviewer/`). |
 | 🔄 **29+ 입력을 35+ 출력으로** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, 레거시 DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu(`IW44`/`TXTz`/`DIRM`, `JB2` 미지원), OFD, 만화, 15+ 이미지 코덱 지원. `--preset <archive\|print\|web\|rag\|editable>`로 PDF, EPS, SVG, 이미지, 인쇄 스트림, Markdown, Office, EPUB 내보내기. |
-| ✍️ **편집, 폼 및 서명** | 불변 스냅샷 편집, AcroForm, CSV/JSON `multifill`, XFDF/FDF, 제거 가능한 스탬프 및 Bates 번호, PDF/A(`1b`–`4f`) 및 PDF/UA(`1`/`2`) 검증과 베타 쓰기, PDF/X, Factur-X/ZUGFeRD 송장, SHA-256 PAdES / Ed25519 서명. |
+| ✍️ **편집, 폼 및 서명** | 불변 스냅샷 편집, 태그 보존 `merge`/`split`/`resize`, AcroForm, `multifill`, XFDF/FDF, 스탬프 및 Bates 번호, PDF/A(`1b`–`4f`) 및 PDF/UA(`1`/`2`) 검증과 베타 쓰기(`rupdf pdfua`), PDF/X, Factur-X/ZUGFeRD, SHA-256 PAdES / Ed25519 서명. |
 | 🔍 **텍스트, 표, OCR 및 RAG** | 페이지별 읽기 순서 추출(`--order <auto\|stream\|layout\|visual\|tags>`, `--keep-hyphens`), 5전략 표 탐지, 제목 계층 RAG 청킹(`rupdf chunks`), 트라이그램 및 퍼지 검색, 오프라인 순수 Rust OCR(`ocrs`/`rten`), 21종 바코드. |
 | 🔐 **진짜 마스킹 및 보안 강화** | 콘텐츠 스트림, 픽셀, 링크 대상, 스트림 폼, OCG, 페이지 레이블, JPEG 메타데이터 및 모든 첨부 파일을 제거하고 문자열, 비표준 PDF 이름, 스트림을 저장 후 필수 검증합니다. 워크스페이스 전역 `#![forbid(unsafe_code)]`, `--timeout`, `--strict-warnings`. |
-| 🧩 **모듈형 크레이트, MCP 및 SDK** | 통합 `rupdf` 크레이트(7개 가산 Cargo 피처), 경량 `ruoffice` 크레이트, 43개 하위 명령 CLI, 11개 도구 샌드박스 MCP(`rupdf-mcp`), C11, C++20, .NET 8, Python(`pyrupdf`), Java/Android, iOS/Swift, `@rupdf/wasm`. |
+| 🧩 **모듈형 크레이트, MCP 및 SDK** | 통합 `rupdf` 크레이트(7개 가산 Cargo 피처), 경량 `ruoffice` 크레이트, 44개 하위 명령 CLI(`rupdf`, `pdfua` 및 `raster` 포함), 11개 도구 샌드박스 MCP(`rupdf-mcp`), C11, C++20, .NET 8, Python(`pyrupdf`), Java/Android, iOS/Swift, `@rupdf/wasm`. |
 
 ---
 
@@ -108,9 +108,9 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 | **시각 정확도** (미공개 233 / 기존 1,283파일) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 미공개 GovDocs1 이상치 0건. 기존 집합 1건은 `Arial Black`을 정확히 굵게 그림 |
 | **텍스트 정확도** (웹 254 / 논문 15, 단어 및 순서) | `97.67%` / `93.57%` 및 `95.47%` / `96.51%` | `97.11%` / `97.93%` 및 `94.13%` / `98.17%` | `97.85%` / **`98.22%`** 및 `94.28%` / `98.06%` | 논문 순서 `93.75%`에서 `96.51%`로 상승. `beta.5`에서 `--keep-hyphens`(`V-19`) 및 태그 우선 정렬(`U-10`) 추가 |
 | **손상된 PDF** (신규 무작위 손상 3,800개) | **`0` 크래시 / `0` 멈춤** (`3,339` 열림) | `0` 크래시 (`2`개 &gt;15 s) | `0` 크래시 (`1`개 &gt;15 s) | `88%` 열림 (hayro `708` 크래시, Poppler `1` 크래시). RuPDF만 연 파일 중 `42%`는 경고와 함께 빈 페이지 |
-| **마스킹 및 서명** (63곳 / 18서명) | **`0` 유출** (`54` 제거, `9` 거부), **`18/18`** 서명 | — | — | 기존 45 + 신규 18곳 유출 제로. `beta.5`에서 `clean -S` CFF 서브셋 수정 (`V-17`) |
-| **인쇄 색상** (CMYK 500패치, CIE76) | 평균 `4.0` (`beta.3` `2.8`) | 평균 **`0.2`** | 평균 `0.7` | 0% 블랙 개선 (`1.7`→`1.5`), 진한 블랙 후퇴 (`V-18`). `beta.5`에서 흑점 보정과 500패치 외부 CI 검증 추가 |
-| **PDF/A & PDF/UA** (전체 `veraPDF` 코퍼스) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5`에서 약 200배 빠른 PDF 쓰기(`V-03`), 굵게/기울임(`V-02`), ODS(`V-07`), 넓은 표(`V-08`), DjVu(`V-01`), PDF/UA 쓰기·태그 보존 수정(`V-04`–`V-06`, `V-11`) |
+| **마스킹 및 서명** (63곳 / 18서명) | **`0` 유출** (`54` 제거, `9` 거부), **`18/18`** 서명 | — | — | 기존 45 + 신규 18곳 유출 제로. `beta.5` CI에서 `mutool` 및 `pdftoppm` 기준 `clean -S` CFF 픽셀 차이 `0.0000%` 검증 (`V-17`) |
+| **인쇄 색상** (CMYK 500패치, CIE76) | 평균 `4.0` (`beta.3` `2.8`) | 평균 **`0.2`** | 평균 `0.7` | `beta.4`에서 진한 `K` 후퇴 (`V-18`). `beta.5` CI에서 `mutool` 및 `pdfium` 대비 평균 **`1.418`** (`K=100%`에서 `1.210`) 측정 |
+| **PDF/A & PDF/UA** (전체 `veraPDF` 코퍼스) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` CI에서 **`89.27%`** (`1,348 TP / 37 FP`, PDF/UA 오탐 `0`), UA-1 **`37/37`** 및 UA-2 **`37/37`** 작성 통과, `DjVuLibre` MAE **`0.00`** 달성 |
 
 ---
 

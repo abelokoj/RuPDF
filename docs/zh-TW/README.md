@@ -86,10 +86,10 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 |---|---|
 | 🖼️ **轉譯與檢視** | 純 Rust 軟體光柵化器、ICC v2/v4 色彩管理、CMYK 疊印、600+ DPI 分帶串流輸出（`rupdf raster`）、原生 GPU 桌面閱讀器（`rupdf-viewer`）與零框架瀏覽器 WebViewer（`apps/webviewer/`）。 |
 | 🔄 **29+ 輸入轉 35+ 輸出** | 支援 PDF 1.0–2.0、EPS、DOCX/XLSX/PPTX、ODT/ODS/ODP、舊版 DOC/XLS/PPT、HWPX、EPUB、MOBI/AZW3、FB2、CHM、RTF、EML、HTML、Markdown、XPS、SVG、DjVu（`IW44`/`TXTz`/`DIRM`，不支援 `JB2`）、OFD、漫畫與 15+ 影像編解碼。透過 `--preset <archive\|print\|web\|rag\|editable>` 匯出 PDF、EPS、SVG、影像、列印串流、Markdown、Office 或 EPUB。 |
-| ✍️ **編輯、表單與簽章** | 不可變快照編輯、AcroForm 表單、CSV/JSON `multifill` 批次填入、XFDF/FDF、可移除印記與 Bates 編號、PDF/A（`1b`–`4f`）與 PDF/UA（`1`/`2`）驗證與 Beta 寫入、PDF/X、Factur-X/ZUGFeRD 電子發票與 SHA-256 PAdES / Ed25519 簽章。 |
+| ✍️ **編輯、表單與簽章** | 不可變快照編輯、保留標籤的 `merge`/`split`/`resize`、AcroForm 表單、`multifill`、XFDF/FDF、印記與 Bates 編號、PDF/A（`1b`–`4f`）與 PDF/UA（`1`/`2`）驗證及 Beta 寫入（`rupdf pdfua`）、PDF/X、Factur-X/ZUGFeRD 與 SHA-256 PAdES / Ed25519 簽章。 |
 | 🔍 **文字、表格、OCR 與 RAG** | 逐頁閱讀順序擷取（`--order <auto\|stream\|layout\|visual\|tags>`、`--keep-hyphens`）、5 策略表格偵測、標題感知 RAG 切分（`rupdf chunks`）、三元組與模糊搜尋、離線純 Rust OCR（`ocrs`/`rten`）及 21 種條碼制式。 |
 | 🔐 **真正脫敏與安全防護** | 清除內容串流、點陣像素、連結目標、串流表單、OCG 圖層名、頁碼標籤、JPEG 中繼資料與全部附件，並強制進行涵蓋字串、非標準 PDF 名稱與串流的存檔後驗證。全工作區 `#![forbid(unsafe_code)]`、`--timeout` 與 `--strict-warnings`。 |
-| 🧩 **模組化 Crate、MCP 與 SDK** | 統一 `rupdf` Crate（7 個可疊加 Cargo 功能）、輕量 `ruoffice` Office Crate、43 子命令 CLI、11 工具沙箱化 MCP 伺服器（`rupdf-mcp`），以及 C11、C++20、.NET 8、Python（`pyrupdf`）、Java/Android、iOS/Swift 與 `@rupdf/wasm`。 |
+| 🧩 **模組化 Crate、MCP 與 SDK** | 統一 `rupdf` Crate（7 個可疊加 Cargo 功能）、輕量 `ruoffice` Office Crate、44 子命令 CLI（`rupdf`，含 `pdfua` 與 `raster`）、11 工具沙箱化 MCP 伺服器（`rupdf-mcp`），以及 C11、C++20、.NET 8、Python（`pyrupdf`）、Java/Android、iOS/Swift 與 `@rupdf/wasm`。 |
 
 ---
 
@@ -108,9 +108,9 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 | **視覺準確度**（233 未見 / 1,283 既有檔） | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 未見 GovDocs1 零異常。既有集唯一差異為準確繪粗 `Arial Black` |
 | **文字準確度**（254 網頁 / 15 論文，詞數與順序） | `97.67%` / `93.57%` 與 `95.47%` / `96.51%` | `97.11%` / `97.93%` 與 `94.13%` / `98.17%` | `97.85%` / **`98.22%`** 與 `94.28%` / `98.06%` | 論文順序由 `93.75%` 升至 `96.51%`。`beta.5` 新增 `--keep-hyphens`（`V-19`）與標籤感知排序（`U-10`） |
 | **毀損 PDF**（3,800 份新毀損檔案） | **`0` 崩潰 / `0` 卡死**（開啟 `3,339`） | `0` 崩潰（`2` 份 &gt;15 s） | `0` 崩潰（`1` 份 &gt;15 s） | 開啟率 `88%`（hayro `708` 次崩潰，Poppler `1` 次崩潰）。僅 RuPDF 開啟的檔案中 `42%` 呈空白並附警告 |
-| **脫敏與簽章**（63 處隱藏位 / 18 份簽章） | **`0` 外洩**（`54` 清除，`9` 拒絕），**`18/18`** 簽章 | — | — | 涵蓋 45 舊 + 18 新測試零外洩。`beta.5` 修復 `clean -S` CFF 字型子集化（`V-17`） |
-| **印刷色彩**（500 塊 CMYK 色塊，CIE76） | 平均 `4.0`（`beta.3` `2.8`） | 平均 **`0.2`** | 平均 `0.7` | 0% 黑墨改善（`1.7` 降至 `1.5`），高黑墨偏亮（`V-18`）。`beta.5` 套用黑點補償並加入 500 色塊外部 CI 檢查 |
-| **PDF/A & PDF/UA**（完整 `veraPDF` 語料） | **`1,162/1,333`** PDF/A（`87%`），`140/240` PDF/UA | — | — | `beta.5` 實現約 200 倍 PDF 寫入加速（`V-03`）、粗斜體保留（`V-02`）、ODS（`V-07`）、寬表分頁（`V-08`）、DjVu（`V-01`）及 PDF/UA 寫入與標籤修復（`V-04`–`V-06`、`V-11`） |
+| **脫敏與簽章**（63 處隱藏位 / 18 份簽章） | **`0` 外洩**（`54` 清除，`9` 拒絕），**`18/18`** 簽章 | — | — | 涵蓋 45 舊 + 18 新測試零外洩。`beta.5` CI 於 `mutool` 與 `pdftoppm` 驗證 `clean -S` CFF 像素差異 `0.0000%`（`V-17`） |
+| **印刷色彩**（500 塊 CMYK 色塊，CIE76） | 平均 `4.0`（`beta.3` `2.8`） | 平均 **`0.2`** | 平均 `0.7` | `beta.4` 高黑墨回退（`V-18`）。`beta.5` CI 相對 `mutool` 與 `pdfium` 實測平均 **`1.418`**（`K=100%` 為 `1.210`） |
+| **PDF/A & PDF/UA**（完整 `veraPDF` 語料） | **`1,162/1,333`** PDF/A（`87%`），`140/240` PDF/UA | — | — | `beta.5` CI 達 **`89.27%`**（`1,348 TP / 37 FP`，PDF/UA 零誤報）、UA-1 **`37/37`** 與 UA-2 **`37/37`** 寫入通過，且 `DjVuLibre` MAE 為 **`0.00`** |
 
 ---
 

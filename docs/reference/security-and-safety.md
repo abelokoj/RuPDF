@@ -47,7 +47,8 @@ Adversarial documents frequently attempt denial-of-service via zip bombs, recurs
 - **Pure-Rust cryptography:** AES-128-CBC, AES-256-CBC (R6), AES-256-GCM (ISO/TS 32003), SHA-256/384/512, RSA, ECDSA, and PureEdDSA Ed25519 run in safe Rust (`rupdf-codec` + `rupdf-pdf`). PKCS#7/CMS, PKCS#12, X.509 `/PubSec`, and ISO/TS 32004 `/MAC` use the same pure-Rust stack.
 - **SHA-256 signing default:** New PDF digital signatures always default to SHA-256 (`PAdES B-B`). SHA-1 is refused for new signatures and flagged with warnings during verification.
 - **Credential hygiene:** Passwords in `OpenOptions` and `ViewerConfig` are redacted in `Debug` output. C# marshaling zeroes password buffers with `Marshal.ZeroFreeCoTaskMemUTF8`.
-- **Permissions API:** `Document::permissions()` exposes standard ISO 32000-2 access flags (`print`, `copy`, `modify`, `annotate`, `forms`, `accessibility`, `assemble`, `print_hq`).
+- **Permissions API & PDF/UA accessibility:** `Document::permissions()` exposes standard ISO 32000-2 access flags (`print`, `copy`, `modify`, `annotate`, `forms`, `accessibility`, `assemble`, `print_hq`). In `v0.1.0-beta.5`, `rupdf clean -P print` (and `Security::create` with `Permissions::ACCESSIBILITY`) preserves screen-reader access on restricted tagged PDFs.
+- **Atomic file writes:** CLI write commands (`redact`, `clean`, `merge`, `pdfa`, `pdfua`, `tag`, `sign`) stage output to a sibling temporary file before atomic rename, refusing to leave partial or unverified outputs on disk.
 
 ---
 

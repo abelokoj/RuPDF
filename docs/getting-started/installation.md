@@ -110,7 +110,7 @@ Build and install workspace binaries directly with Cargo:
 
     This installs:
 
-    - **`rupdf`.** 43-subcommand Swiss Army knife for rendering, conversion, editing, signing, redaction, validation, OCR, barcodes, RAG chunking, and JS automation. It also supports **multicall dispatch**, invoking banded printer rasterization via `rupdf raster <args...>` or a `rupdf-raster` symlink/shim to eliminate duplicate binary size in release packages.
+    - **`rupdf`.** 44-subcommand Swiss Army knife for rendering, conversion, editing, signing, redaction, validation, PDF/UA remediation, OCR, barcodes, RAG chunking, and JS automation. It also supports **multicall dispatch**, invoking banded printer rasterization via `rupdf raster <args...>` or a `rupdf-raster` symlink/shim to eliminate duplicate binary size in release packages.
     - **`rupdf-raster`.** Standalone streaming/banded printer rasterizer (`PWG`, `URF`, `PCL`, `PCLm`, `PS`, `TIFF`, `PNG`, `PSD`, `PNM`).
 
 === "Desktop Viewer (`rupdf-viewer`)"

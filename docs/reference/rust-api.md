@@ -201,6 +201,13 @@ Configures opening documents from disk (`Document::open_with`) or memory (`Docum
 - **`reflow_document(&doc, &Layout, &OpenOptions)` &amp; `reflow_document_with(..., &ReflowOptions)`.** Converts fixed-layout documents into reflowable HTML `Book`s (`ReflowMode::PerPage` or `Continuous`).
 - **`insert_text`, `insert_htmlbox`, `insert_image`, `add_detected_web_links`.** High-level immutable PDF editing helpers in `rupdf`.
 
+### Structure Attributes, Fonts & Tag-Preserving APIs (`v0.1.0-beta.5`)
+
+- **Structure events (`rupdf-display`, re-exported by `rupdf_pdf::writer::structure`).** `Event::BeginStructure` carries `attrs: Option<Box<StructureAttributes>>` alongside `role`, `name`, and `index`. `StructureAttributes` exposes `/Alt`, `/ActualText`, `/E`, `/T`, `/Lang`, `/ID`, `TableScope` (`Row`, `Column`, `Both`), `row_span`, `col_span`, `headers`, `table_summary`, `ListNumbering`, `math_ml`, and `is_artifact`.
+- **Fast font checks & Type 1 preservation (`rupdf-font`).** `Font::has_bytes(&self) -> bool` checks embedded byte availability in `O(1)` without copying font data. `Face::Type1` retains original program bytes so `PdfWriter` embeds `/Subtype /Type1` `/FontFile` streams rather than Type 3 outline fallbacks.
+- **Honest auto-tagging (`rupdf_pdf::interactive::tag_editor`).** `AutoTagOptions::default_figure_alt: Option<String>` defaults to `None` (never fabricating `"Figure"` alt text). `AutoTagReport` reports `tables`, `links`, `artifacts`, `figures_missing_alt`, and `warnings`.
+- **Tag-preserving PDF edits (`rupdf-pdf`).** `rupdf_pdf::syntax::merge_files`, `Edit::delete_page`, `Edit::rearrange_pages`, `resize_pages`, stamps/Bates, `redact`, visible signatures, and `convert_to_pdfa` preserve `/StructTreeRoot`, `/ParentTree`, `/RoleMap`, `/IDTree` (disambiguating colliding `/ID` values), and `/MarkInfo`. `Security::create` keeps `Permissions::ACCESSIBILITY` enabled per ISO 14289-1.
+
 ### Barcode Format Helper (`rupdf::barcode`)
 
 Every one of the 21 symbologies in `BarcodeFormat::ALL` exposes:

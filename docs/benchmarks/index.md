@@ -2,28 +2,28 @@
 
 RuPDF reports two distinct sets of measurements so you can evaluate real-world behavior without cold-start distortion or corpus overfitting:
 
-1. **[Independent Audit Benchmarks (31 December 2026, `v0.1.0-beta.4`)](#independent-audit-benchmarks-31-december-2026).** Measured on published `v0.1.0-beta.4` binaries (`a30bea4`) across **233 unseen government PDFs**, **1,283 earlier PDFs**, **80 mixed files**, **22 long documents**, **3,800 newly damaged files**, and **200 Office files**. The audit also tested **10 books in up to 9 formats**, **435 PDF/UA files**, **37 PDF/UA writer elements**, **120 tagged files**, **80 new PDF/A files**, and **63 redaction tests**.
-2. **[Continuous CI Regression & External-Judge Gates](#continuous-ci-regression-external-judge-gates).** Automated checks run on every push to `main`. External judges test `veraPDF 1.30.4` 37-element PDF/UA writing, `DjVuLibre` decoding, `mutool`/`pdftoppm` `clean -S` CFF subsetting, and 500-patch CMYK accuracy. Core gates also run the 1,017-PDF wild-corpus check, 2,475-file `veraPDF` ratchet, `ci-bench`, `qpdf`, `pdfsig`, fuzz-smoke, soak, and consumer smoke tests.
+1. **[Independent Audit Benchmarks (31 December 2026, `v0.1.0-beta.4`)](#independent-audit-benchmarks-31-december-2026).** Measured on published `v0.1.0-beta.4` binaries (`a30bea4`) across **233 unseen government PDFs**, **1,283 earlier PDFs**, **80 mixed files**, and **22 long documents**. The audit also tested **3,800 newly damaged files**, **200 Office files**, **10 books in up to 9 formats**, and **63 redaction tests**. Standards coverage included **435 PDF/UA files**, **37 PDF/UA writer elements**, **120 tagged files**, and **80 new PDF/A files**.
+2. **[Continuous CI Regression & External-Judge Gates (`v0.1.0-beta.5`, `c06a98e`)](#continuous-ci-regression-external-judge-gates).** Automated checks run on every push to `main`. External judges test `veraPDF 1.30.4` 37-element PDF/UA writing, `DjVuLibre` decoding, `mutool`/`pdftoppm` `clean -S` CFF subsetting, and 500-patch CMYK accuracy. Core gates also run the 1,017-PDF wild-corpus check, 2,475-file `veraPDF` ratchet, `ci-bench`, `qpdf`, `pdfsig`, fuzz-smoke, soak, and consumer smoke tests.
 
 !!! info "Benchmark Freshness & Separation of `v0.1.0-beta.5` Changes"
-    Every measured table below reports the published **`v0.1.0-beta.4`** release tested in the fifth independent audit on 31 December 2026 (side by side with `v0.1.0-beta.3` on the same machine). All absolute timings are higher than in earlier reports across every tool, so compare only inside each table. Fixes implemented in **`v0.1.0-beta.5`** are separated clearly in [What `v0.1.0-beta.5` Changes](#what-v010-beta5-changes-pending-independent-re-audit) and are not claimed as independently audited timings yet.
+    Every measured audit table below reports the published **`v0.1.0-beta.4`** release tested on 31 December 2026 (side by side with `v0.1.0-beta.3`). All absolute timings are higher than in earlier reports across every tool, so compare only inside each table. Fixes and verified CI gate results from **`v0.1.0-beta.5`** (`c06a98e`) are clearly separated in [What `v0.1.0-beta.5` Changes](#what-v010-beta5-changes-verified-in-ci-pending-independent-re-audit) and are not claimed as independently audited timings yet.
 
 <div class="rupdf-stats">
   <div class="rupdf-stat-card">
     <span class="rupdf-stat-value">8.6 s &middot; 22.0 s</span>
-    <span class="rupdf-stat-label"><strong><code>beta.4</code> #1 drawing speed:</strong> <code>8.6 s</code> on 40 new PDFs (MuPDF <code>11.6 s</code>, PDFium <code>13.4 s</code>) and <code>22.0 s</code> on 10 new books (MuPDF <code>25.5 s</code>).</span>
+    <span class="rupdf-stat-label"><strong><code>beta.4</code> #1 drawing speed.</strong> <code>8.6 s</code> on 40 new PDFs (MuPDF <code>11.6 s</code>, PDFium <code>13.4 s</code>) and <code>22.0 s</code> on 10 new books (MuPDF <code>25.5 s</code>).</span>
   </div>
   <div class="rupdf-stat-card">
     <span class="rupdf-stat-value">0.89 s &middot; 2.7 s</span>
-    <span class="rupdf-stat-label"><strong><code>beta.4</code> text &amp; threads:</strong> <code>0.89 s</code> text on 40 new PDFs (<code>1.50 s</code> single-thread vs MuPDF <code>1.51 s</code>) and <code>2.7 s</code> on 8 threads vs MuPDF CLI <code>12.8 s</code>.</span>
+    <span class="rupdf-stat-label"><strong><code>beta.4</code> text &amp; threads.</strong> <code>0.89 s</code> text on 40 new PDFs (<code>1.50 s</code> single-thread vs MuPDF <code>1.51 s</code>) and <code>2.7 s</code> on 8 threads vs MuPDF CLI <code>12.8 s</code>.</span>
   </div>
   <div class="rupdf-stat-card">
-    <span class="rupdf-stat-value">0 / 404 &middot; 0 / 63</span>
-    <span class="rupdf-stat-label"><strong><code>beta.4</code> accuracy &amp; redaction:</strong> <code>0</code> unseen GovDocs1 visual outliers, <code>0</code> leaks across 63 redaction tests, and <code>0</code> crashes on 3,800 damaged PDFs (<code>88%</code> opened).</span>
+    <span class="rupdf-stat-value">37/37 &middot; 89.3%</span>
+    <span class="rupdf-stat-label"><strong><code>beta.5</code> CI PDF/UA &amp; PDF/A.</strong> <code>37/37</code> UA-1 and <code>37/37</code> UA-2 writer pass in external <code>veraPDF</code>, plus <code>89.27%</code> recall (<code>0</code> PDF/UA FP) across 2,475 files.</span>
   </div>
   <div class="rupdf-stat-card">
-    <span class="rupdf-stat-value">1,162 / 1,333</span>
-    <span class="rupdf-stat-label"><strong><code>beta.4</code> PDF/A &amp; RAM:</strong> <code>87%</code> full <code>veraPDF</code> PDF/A recall (<code>6%</code> FP), <code>98/156</code> PDF/UA-1, and peak mixed-file RAM cut from <code>156 MB</code> to <code>92 MB</code>.</span>
+    <span class="rupdf-stat-value">1.418 &middot; 0.00</span>
+    <span class="rupdf-stat-label"><strong><code>beta.5</code> CI color &amp; DjVu.</strong> <code>1.418</code> CMYK 500-patch CIE76 (<code>1.210</code> at <code>K=100%</code>), <code>0.0000%</code> CFF subset diff, and <code>0.00</code> MAE on <code>DjVuLibre</code>.</span>
   </div>
 </div>
 
@@ -133,7 +133,7 @@ A page check counts against a tool only when all other judges agree with each ot
 | **All 500 patches** | **`2.8`** | `4.0` | `beta.5` applies coated-paper BPC and an external 500-patch CI check |
 
 !!! warning "Correction on `beta.4` CMYK Documentation (`F-01`, `V-18`)"
-    Earlier `beta.4` notes mistakenly described a 4D LUT replacing the 16-corner model with a `< 1.0` target. The shipped `beta.4` code still used the 16-corner model with `COATED_SURFACE_FLOOR`, and its unit test compared RuPDF against an ICC profile derived from RuPDF itself. In `v0.1.0-beta.5`, dark `K` inks apply ISO 18619 Black Point Compensation so rich black maps cleanly to `(0, 0, 0)`, guarded by an external 500-patch CI check against `mutool` and `pdfium`.
+    Earlier `beta.4` notes mistakenly described a 4D LUT replacing the 16-corner model with a `< 1.0` target. The shipped `beta.4` code used the 16-primary model with `COATED_SURFACE_FLOOR`, and its unit test compared RuPDF against its own derived ICC profile. In `v0.1.0-beta.5`, press-space 16-primary Yule-Nielsen modeling adds K-C-M-Y wet-ink trapping and post-mix ISO 18619 BPC. External CI (`c06a98e`) measured **`1.418`** mean CIE76 across 500 patches against `mutool` and `pdfium` (`1.414` at `K=0%`, `1.433` at `K=25%`, `1.614` at `K=50%`, and **`1.210`** at `K=100%`).
 
 ---
 
@@ -179,14 +179,14 @@ A page check counts against a tool only when all other judges agree with each ot
 
 ---
 
-## What `v0.1.0-beta.5` Changes (Pending Independent Re-Audit)
+## What `v0.1.0-beta.5` Changes (Verified in CI, Pending Independent Re-Audit)
 
-The following fixes are implemented in `v0.1.0-beta.5` and covered by unit tests plus external-judge CI gates, but have **not** been independently re-audited yet:
+The following fixes shipped in `v0.1.0-beta.5` (`c06a98e`) and passed unit tests plus all four external-judge CI gates, though they have **not** been independently re-audited yet:
 
-1. **~200&times; faster PDF writing & exact font metrics (`V-03`, `V-04`, `V-02`).** Caches `ensure_cid_font` before checking `font.has_bytes()`, writes unkerned font advance widths into `/W`, preserves bold and italic for common names, and emits `2 Tr` / shear for synthetic styles.
-2. **Authentic DjVu v3 ZP-coder (`V-01`) & fast Office conversion (`V-07`, `V-08`, `V-10`, `V-14`, `V-16`).** Replaces the wrong DjVu probability table (verified against `DjVuLibre` in CI) and trims trailing empty `Default`-styled ODS cells. Also paginates wide spreadsheets, renders slide charts, footers, and numbers, resolves HWPX root paths, and caches word widths for long text/EPUB layout.
-3. **PDF/UA-1 & PDF/UA-2 writer, honest `tag --auto`, and tag-preserving edits (`V-05`, `V-06`, `V-11`, `V-20`).** Connects `StructureAttributes` on `Event::BeginStructure`, scopes soft-hyphen `ActualText` to inline hyphens, removes invented `"Figure"` alt text, carries tags through `merge`/`split`/`assemble`, and leaves no broken file on refusal.
-4. **CFF subsetting, coated CMYK BPC, installed Office fonts & `--keep-hyphens` (`V-17`, `V-18`, `V-09`, `V-19`).** Eliminates empty CFF strings (checked via `mutool`/`pdftoppm` in CI) and applies Black Point Compensation to dark CMYK inks (checked on 500 patches in CI). Prefers installed `Calibri`/`Cambria`/`Verdana`/`Georgia`/`Segoe UI` for drawing and adds `--keep-hyphens` to `draw` and `convert`.
+1. **~200&times; faster PDF writing & exact font metrics (`V-03`, `V-04`, `V-02`).** Caches `ensure_cid_font` before checking `font.has_bytes()` and writes unkerned font advance widths into `/W`. Preserves bold and italic for common names and emits `2 Tr` / shear for synthetic styles.
+2. **Authentic DjVu v3 ZP-coder (`V-01`) & fast Office conversion (`V-07`, `V-08`, `V-10`, `V-14`, `V-16`).** Replaces the wrong DjVu probability table (`0.00` MAE vs `ddjvu` in CI) and trims trailing empty `Default`-styled ODS cells. Paginates wide spreadsheets, renders inline SVG slide charts, footers, and numbers, resolves HWPX root paths, and caches word widths for long text/EPUB layout.
+3. **PDF/UA-1 & PDF/UA-2 writer, `rupdf pdfua`, honest `tag --auto`, and tag-preserving edits (`V-05`, `V-06`, `V-11`, `V-20`).** Connects `StructureAttributes` on `Event::BeginStructure` (`37/37` UA-1 and `37/37` UA-2 pass in external `veraPDF 1.30.4` CI) and scopes soft-hyphen `ActualText` to inline hyphens. Adds `rupdf pdfua` + `tag --report`/`--answers`, removes invented `"Figure"` alt text, preserves tags across `merge`/`split`/`assemble`/`stamp`/`redact`/`sign`/`encrypt`/`pdfa`, and writes atomically.
+4. **CFF subsetting, calibrated CMYK BPC, installed Office fonts & `--keep-hyphens` (`V-17`, `V-18`, `V-09`, `V-19`).** Empty CFF strings are eliminated (`0.0000%` diff on `mutool` and `pdftoppm` in CI). Press-space CMYK BPC brings mean CIE76 to `1.418` across 500 patches in CI. Installed `Calibri`/`Cambria`/`Verdana`/`Georgia`/`Segoe UI` fonts are preferred for drawing, and `--keep-hyphens` is available on `draw` and `convert`.
 
 ---
 
@@ -212,18 +212,18 @@ CI fetches **1,017 real-world PDFs** from five public open-source collections (`
 
 ### Gate B: CI Microbenchmark & Real-PDF Fast-Path Guards (`rupdf-parity ci-bench`)
 
-CI runs `rupdf-parity ci-bench` on small multi-page fixtures (150 DPI, 5 runs per cell, `--max-median-ratio 1.15`, `--max-single-ratio 2.5`). Real-PDF fixtures guard a 1-bit scan (`decode_packed_1bit`) and an unembedded `Arial`/`TimesNewRoman` PDF (zero OS font scan). They also guard a 1,500-command dense vector report and nested LaTeX/Typst plots alongside the 3 KB bomb.
+CI runs `rupdf-parity ci-bench` on 10 multi-page fixtures in RAM-backed `/dev/shm` with cyclic engine rotation (150 DPI, 5 runs/cell, `--max-median-ratio 1.15`, `--max-single-ratio 2.5`). Real-PDF fixtures guard a 1-bit scan (`decode_packed_1bit`), an unembedded `Arial`/`TimesNewRoman` PDF, a 1,500-command dense vector report, and nested LaTeX/Typst plots alongside the 3 KB bomb. On `v0.1.0-beta.5` (`c06a98e`), CI measured `0.99×` MuPDF / `0.72×` PDFium overall (`text` `0.86×` / `0.77×`), and the 1,017-PDF Wild Corpus measured `0.71×` total draw vs MuPDF and `0.63×` vs PDFium (`0` bugs).
 
 ### Gate C: External-Judge Gates, `veraPDF` Ratchet, Fuzz & Release Asset Checks
 
-| CI Gate | Scope | External Judge / Mechanism |
+| CI Gate | Scope | Verified `v0.1.0-beta.5` (`c06a98e`) Result & Gate |
 |---|---|---|
-| **External `veraPDF 1.30.4` 37-Element PDF/UA Matrix** | All 37 HTML/Markdown page elements converted with `--pdfua 1` and `--pdfua 2` | Judged by external `veraPDF 1.30.4` via `rupdf-parity pdfua-writer-matrix --min-ua1 30 --min-ua2 30` in CI (`V-06`). |
-| **External `DjVuLibre` Real-File Decoding Gate** | Real `IW44` color photo, `TXTz` text layer, and multi-page `DIRM` DjVu files | Generated by `c44`, `djvused`, and `djvm`, verified verbatim on text and visually against `ddjvu` (`MAE <= 12.0`, `V-01`). |
-| **External `clean -S` CFF Pixel & 500-Patch CMYK Gates** | Subsetted CFF font PDFs and 500 coated CMYK patches | Runs `cff-subset-check --max-diff-pct 0.1` (`mutool`/`pdftoppm`) and `cmyk-500-check --max-mean-de 2.0 --max-k100-de 3.0` (`mutool`/`pdfium`) (`V-17`, `V-18`). |
-| **Full Public `veraPDF` Corpus Ratchet (`verapdf-accuracy`)** | Full 2,475-file [`veraPDF/veraPDF-corpus`](https://github.com/veraPDF/veraPDF-corpus) (`PDF_A-1b`, `PDF_A-2b`, `PDF_A-4`, `PDF_UA-1`, `PDF_UA-2`) | Enforces monotonic floors (`--min-tp 1250 --max-fp 45 --min-recall 0.825 --max-fp-rate 0.048`) locking in `beta.4`'s `1,263 TP / 41 FP / 83.64%` baseline. |
+| **External `veraPDF 1.30.4` 37-Element PDF/UA Matrix** | All 37 HTML/Markdown page elements converted with `--pdfua 1` and `--pdfua 2` | **`37 / 37` PDF/UA-1 (`100%`)** and **`37 / 37` PDF/UA-2 (`100%`)** PASS in external `veraPDF 1.30.4` (`pdfua-writer-matrix --min-ua1 30 --min-ua2 30`, `V-06`). |
+| **External `DjVuLibre` Real-File Decoding Gate** | Real `IW44` color photo, `TXTz` text layer, and multi-page `DIRM` DjVu files | Generated by `c44`, `djvused`, and `djvm`. Verified verbatim text and **`MAE = 0.00 / 255`** vs `ddjvu` on both pages (gate `MAE <= 12.0`, `V-01`). |
+| **External `clean -S` CFF Pixel & 500-Patch CMYK Gates** | Subsetted CFF font PDFs and 500 coated CMYK patches | `cff-subset-check` **`0.0000%` diff** on `mutool` and `pdftoppm` (`V-17`). `cmyk-500-check` **`1.418`** avg CIE76 (`K=100%`: **`1.210`**) vs `mutool` and `pdfium` (`V-18`). |
+| **Full Public `veraPDF` Corpus Ratchet (`verapdf-accuracy`)** | Full 2,475-file [`veraPDF/veraPDF-corpus`](https://github.com/veraPDF/veraPDF-corpus) (`PDF_A-1b`, `PDF_A-2b`, `PDF_A-4`, `PDF_UA-1`, `PDF_UA-2`) | **`1,348 TP / 37 FP`** (**`89.27%`** recall, **`97.33%`** prec, **`3.83%`** FP). **`PDF/UA-1` `91.67%` (`0` FP)**, **`PDF/UA-2` `90.48%` (`0` FP)**, `PDF/A-1b` `93.46%`, `PDF/A-2b` `89.98%` (`99.10%` prec). Gate `--min-tp 1250 --max-fp 45`. |
 | **External `veraPDF 2b` + Visible Signature & `pdfsig`** | `rupdf pdfa --level 2b` + `rupdf sign --visible` + PAdES SHA-256 | Verified with external `veraPDF --flavour 2b` and Poppler `pdfsig` (`Signature is Valid.`). |
-| **Structural & Linearization Validation (`qpdf`)** | Output of `bake`, `clean`, `clean -l`, `clean-gz`, `merge`, `poster`, `trim` | `qpdf --check` &amp; `qpdf --check-linearization` automated in CI. |
+| **Structural & Linearization Validation (`qpdf`)** | Output of `bake`, `clean`, `clean -l`, `clean-gz`, `merge`, `poster`, `trim` | `qpdf --check` &amp; `qpdf --check-linearization` automated in CI (`241/241` PASS). |
 | **53-File SHA-256 Parity, Fuzz-Smoke & Multi-Format Soak** | 53 external files + 2,500 fuzz iterations across 13 parsers + 1,000 mixed docs | **`0` panics, `0` timeouts, `0` broken valid docs**. |
 | **Binding, Docs & Release Filename Verification** | C11, C++20, Python (`pyrupdf`), Java JAR, `@rupdf/wasm`, Debian 12 smoke tests, strict `SHA256SUMS.txt` and `README.md` checks | Verifies every documented asset name (`0` `~` filenames) and end-user package on every CI and release run. |
 
@@ -233,8 +233,8 @@ CI runs `rupdf-parity ci-bench` on small multi-page fixtures (150 DPI, 5 runs pe
 
 RuPDF achieves C/C++-class rendering throughput under `#![forbid(unsafe_code)]` via safe-Rust optimizations across `rupdf-render`, `rupdf-color`, `rupdf-font`, `rupdf-pdf`, and `rupdf-cli`:
 
-1. **Row-bucketed rasterizer & axis-aligned vector fast paths.** Buckets edge cells per scanline row, fast-paths axis-aligned solid rectangles, horizontal/vertical thin rules, and sub-2px short segments, skips clipped-out outlines, and reuses scratch buffers across draw commands.
-2. **Packed 1-bit bitmap downsampling & direct 1:1 image blits.** Wired to `PdfImage::decode_packed_1bit`, downsampling packed 1-bit scans via `u64::count_ones()` without 7&times; byte expansion, bypassing resampling on 1:1 axis-aligned blits, and precomputing repeating tiling patterns.
-3. **Lazy dirty-rect transparency layers & clipped shading meshes.** Allocates transparency backing buffers lazily on first non-empty draw, composites only painted bounding boxes, and clips oversized Gouraud/Coons/Tensor triangles to the page before scanline filling.
-4. **Calibrated coated-paper CMYK & two-tier font resolution.** Evaluates coated-paper CMYK through a calibrated colorimetric model with ISO 18619 Black Point Compensation and caches ICC conversions. Base 14 aliases resolve without OS scans, installed Office fonts take priority when drawing, and nothing is written to `$HOME` by default.
-5. **Dynamic work-stealing & banded single-page threading.** Gives each worker thread a reusable `Pixmap` buffer, schedules pages dynamically via atomic work-stealing, splits heavy single pages into parallel bands, and streams finished pages in order.
+1. **Row-bucketed rasterizer & axis-aligned vector fast paths.** Buckets edge cells per scanline row and fast-paths axis-aligned solid rectangles, thin rules, and sub-2px segments. Skips clipped-out outlines and reuses scratch buffers across draw commands.
+2. **Packed 1-bit bitmap downsampling & direct 1:1 image blits.** Wired to `PdfImage::decode_packed_1bit`, downsampling packed 1-bit scans via `u64::count_ones()` without 8&times; byte expansion. Bypasses resampling on 1:1 axis-aligned blits and precomputes repeating tiling patterns.
+3. **Lazy dirty-rect transparency layers & clipped shading meshes.** Allocates transparency backing buffers lazily on first non-empty draw and composites only painted bounding boxes. Clips oversized Gouraud, Coons, and Tensor triangles to the page before scanline filling.
+4. **Calibrated coated-paper CMYK & two-tier font resolution.** Evaluates coated-paper CMYK via press-space 16-primary Yule-Nielsen modeling with post-mix ISO 18619 BPC and caches ICC conversions. Base 14 aliases resolve without OS scans, installed Office fonts take priority when drawing, and nothing is written to `$HOME` by default.
+5. **Dynamic work-stealing & banded single-page threading.** Gives each worker thread a reusable `Pixmap` buffer and schedules pages dynamically via atomic work-stealing. Splits heavy single pages into parallel bands and streams finished pages in order.

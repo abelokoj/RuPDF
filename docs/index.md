@@ -18,7 +18,7 @@ hide:
   <span class="rupdf-badge rupdf-badge--accent">#![forbid(unsafe_code)]</span>
   <span class="rupdf-badge">Zero C/C++ Engine Deps</span>
   <span class="rupdf-badge">20 Workspace Crates</span>
-  <span class="rupdf-badge">43 CLI Commands</span>
+  <span class="rupdf-badge">44 CLI Commands</span>
   <span class="rupdf-badge">29+ Inputs &rarr; 35+ Outputs</span>
   <span class="rupdf-badge">Rust 2024 &middot; MSRV 1.93</span>
 </div>
@@ -41,8 +41,8 @@ hide:
     <span class="rupdf-stat-label">Input formats (incl. EPS &amp; Office) &amp; output writers (raster, print, PDF, EPS, Office, RAG)</span>
   </div>
   <div class="rupdf-stat-card">
-    <span class="rupdf-stat-value">43 CLI</span>
-    <span class="rupdf-stat-label">Multicall <code>rupdf</code> CLI (incl. <code>rupdf raster</code>) plus <code>rupdf-viewer</code>, <code>apps/webviewer</code> &amp; <code>rupdf-mcp</code></span>
+    <span class="rupdf-stat-value">44 CLI</span>
+    <span class="rupdf-stat-label">Multicall <code>rupdf</code> CLI (incl. <code>raster</code> &amp; <code>pdfua</code>) plus <code>rupdf-viewer</code>, <code>apps/webviewer</code> &amp; <code>rupdf-mcp</code></span>
   </div>
   <div class="rupdf-stat-card">
     <span class="rupdf-stat-value">6+ Langs</span>
@@ -74,7 +74,7 @@ hide:
 
     ---
 
-    Ship a single self-contained multicall `rupdf` binary with 43 subcommands (including `rupdf raster`), `rupdf-viewer` (`wgpu` + `winit` + `accesskit`) for native GPU viewing, and `rupdf-mcp` for sandboxed AI agent tooling.
+    Ship a single self-contained multicall `rupdf` binary with 44 subcommands (including `rupdf raster` and `rupdf pdfua`), `rupdf-viewer` (`wgpu` + `winit` + `accesskit`) for native GPU viewing, and `rupdf-mcp` for sandboxed AI agent tooling.
 
     [:octicons-arrow-right-24: CLI Reference](guides/cli.md)
 
@@ -98,7 +98,7 @@ hide:
 
     ---
 
-    In the 31 December 2026 audit (`v0.1.0-beta.4`), RuPDF ranked first in every speed chart (`8.6 s` mixed, `22.0 s` books, `0.89 s` text, `2.7 s` 8-thread). It achieved `0 / 404` unseen visual outliers, `0` crashes on 3,800 damaged PDFs, and `0` redaction leaks across 63 tests. Version `v0.1.0-beta.5` repairs PDF writing speed, bold/italic styles, DjVu, ODS, wide spreadsheets, CFF subsetting, and PDF/UA writing.
+    In the 31 December 2026 audit (`v0.1.0-beta.4`), RuPDF ranked first in every speed chart (`8.6 s` mixed, `22.0 s` books, `0.89 s` text, `2.7 s` 8-thread). It achieved `0 / 404` unseen visual outliers, `0` crashes on 3,800 damaged PDFs, and `0` redaction leaks across 63 tests. In CI external-judge gates for `v0.1.0-beta.5`, PDF/UA-1 and PDF/UA-2 writing pass `37 / 37` `veraPDF` checks, CFF subsetting reaches `0.0000%` pixel diff, and CMYK CIE76 averages `1.42`.
 
     [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md) · [:octicons-arrow-right-24: Known Limits](reference/known-limits.md)
 

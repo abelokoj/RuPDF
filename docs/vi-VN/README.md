@@ -86,10 +86,10 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 |---|---|
 | 🖼️ **Dựng hình & Trình xem** | Trình raster thuần Rust, quản lý màu ICC v2/v4, in đè CMYK, truyền dải 600+ DPI (`rupdf raster`), trình xem GPU (`rupdf-viewer`) và WebViewer không framework (`apps/webviewer/`). |
 | 🔄 **29+ Đầu vào sang 35+ Đầu ra** | Mở PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, DOC/XLS/PPT cũ, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu (`IW44`/`TXTz`/`DIRM`, chưa hỗ trợ `JB2`), OFD, truyện tranh và 15+ codec ảnh. Xuất PDF, EPS, SVG, ảnh, in ấn, Markdown, Office hoặc EPUB với `--preset <archive\|print\|web\|rag\|editable>`. |
-| ✍️ **Sửa, Biểu mẫu & Ký số** | Sửa bất biến theo snapshot, AcroForm, `multifill` CSV/JSON, XFDF/FDF, dấu và số Bates gỡ được, kiểm tra và ghi beta PDF/A (`1b`–`4f`) & PDF/UA (`1`/`2`), PDF/X, hóa đơn Factur-X/ZUGFeRD và ký SHA-256 PAdES / Ed25519. |
+| ✍️ **Sửa, Biểu mẫu & Ký số** | Sửa bất biến theo snapshot, `merge`/`split`/`resize` giữ thẻ, AcroForm, `multifill`, XFDF/FDF, dấu và số Bates, kiểm tra và ghi beta PDF/A (`1b`–`4f`) & PDF/UA (`1`/`2`, `rupdf pdfua`), PDF/X, Factur-X/ZUGFeRD và ký SHA-256 PAdES / Ed25519. |
 | 🔍 **Văn bản, Bảng, OCR & RAG** | Trích xuất thứ tự đọc theo trang (`--order <auto\|stream\|layout\|visual\|tags>`, `--keep-hyphens`), bảng 5 chiến lược, phân đoạn RAG (`rupdf chunks`), tìm trigram và tìm mờ, OCR ngoại tuyến (`ocrs`/`rten`) và 21 mã vạch. |
 | 🔐 **Xóa ẩn thật & An toàn** | Xóa luồng nội dung, điểm ảnh, đích liên kết, biểu mẫu luồng, tên OCG, nhãn trang, siêu dữ liệu JPEG và toàn bộ tệp đính kèm, rồi bắt buộc kiểm tra chuỗi, tên PDF không chuẩn và luồng sau khi lưu. Áp dụng `#![forbid(unsafe_code)]`, `--timeout` và `--strict-warnings`. |
-| 🧩 **Crate mô-đun, MCP & SDK** | Crate `rupdf` (7 feature Cargo), crate Office `ruoffice`, CLI 43 lệnh con, máy chủ MCP 11 công cụ (`rupdf-mcp`), cùng C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift và `@rupdf/wasm`. |
+| 🧩 **Crate mô-đun, MCP & SDK** | Crate `rupdf` (7 feature Cargo), crate Office `ruoffice`, CLI 44 lệnh con (`rupdf`, gồm `pdfua` & `raster`), máy chủ MCP 11 công cụ (`rupdf-mcp`), cùng C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift và `@rupdf/wasm`. |
 
 ---
 
@@ -108,9 +108,9 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 | **Độ chính xác ảnh** (233 mới / 1,283 cũ) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 0 trang lệch trên GovDocs1 mới. Điểm khác duy nhất ở tập cũ do vẽ đậm đúng `Arial Black` |
 | **Độ chính xác chữ** (254 web / 15 bài báo, từ & thứ tự) | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | Thứ tự bài báo tăng từ `93.75%` lên `96.51%`. `beta.5` thêm `--keep-hyphens` (`V-19`) và ưu tiên thẻ (`U-10`) |
 | **PDF bị hỏng** (3,800 tệp lỗi mới) | **`0` crash / `0` treo** (mở `3,339`) | `0` crash (`2` tệp &gt;15 s) | `0` crash (`1` tệp &gt;15 s) | Mở `88%` (hayro `708` crash, Poppler `1` crash). `42%` tệp chỉ RuPDF mở dựng trang trắng kèm cảnh báo |
-| **Xóa ẩn & Chữ ký** (63 vị trí / 18 chữ ký) | **`0` rò rỉ** (`54` sạch, `9` từ chối), **`18/18`** chữ ký | — | — | Không rò rỉ trên 45 mục cũ + 18 mục mới. `beta.5` sửa tập con phông CFF ở `clean -S` (`V-17`) |
-| **Màu in ấn** (500 ô CMYK, CIE76) | TB `4.0` (`beta.3` `2.8`) | TB **`0.2`** | TB `0.7` | 0% đen cải thiện (`1.7` xuống `1.5`), đen đậm lùi (`V-18`). `beta.5` thêm bù điểm đen BPC và kiểm tra CI 500 ô |
-| **PDF/A & PDF/UA** (toàn bộ `veraPDF`) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` sửa ghi PDF nhanh ~200 lần (`V-03`), đậm/nghiêng (`V-02`), ODS (`V-07`), bảng rộng (`V-08`), DjVu (`V-01`) và ghi/giữ thẻ PDF/UA (`V-04`–`V-06`, `V-11`) |
+| **Xóa ẩn & Chữ ký** (63 vị trí / 18 chữ ký) | **`0` rò rỉ** (`54` sạch, `9` từ chối), **`18/18`** chữ ký | — | — | Không rò rỉ trên 45 mục cũ + 18 mục mới. CI `beta.5` xác nhận sai khác pixel `0.0000%` cho `clean -S` CFF trên `mutool` và `pdftoppm` (`V-17`) |
+| **Màu in ấn** (500 ô CMYK, CIE76) | TB `4.0` (`beta.3` `2.8`) | TB **`0.2`** | TB `0.7` | Đen đậm `K` lùi ở `beta.4` (`V-18`). CI `beta.5` đo TB **`1.418`** (`1.210` ở `K=100%`) so với `mutool` và `pdfium` |
+| **PDF/A & PDF/UA** (toàn bộ `veraPDF`) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | CI `beta.5` đạt **`89.27%`** (`1,348 TP / 37 FP`, `0` FP cho PDF/UA), đạt **`37/37`** ghi UA-1 và **`37/37`** UA-2, cùng **`0.00`** MAE `DjVuLibre` |
 
 ---
 
@@ -185,7 +185,7 @@ const pngBytes = pix.asPNG();
 
 - **Bộ máy 100% Rust an toàn.** Cả 20 crate bắt buộc `#![forbid(unsafe_code)]`, còn `cargo deny` cấm `cc`, `cmake` và `bindgen` trên lõi, CLI, MCP và WebAssembly.
 - **Tài nguyên có trần và cảnh báo nghiêm ngặt.** Giới hạn `Limits`, trần Form XObject phẳng và lồng nhau (`1,000,000`) cùng chốt đệ quy lũy thừa `4,096`, `--timeout <secs>`, `--max-form-expansions` cùng `--strict-warnings` bảo vệ máy chủ.
-- **Xóa ẩn được kiểm chứng và báo cáo riêng tư.** `rupdf redact` xóa nội dung, điểm ảnh, đích liên kết, biểu mẫu luồng, tên OCG, nhãn trang, siêu dữ liệu JPEG và toàn bộ tệp đính kèm với `--scrub-attachments`. Trước khi thoát `0`, lệnh mở lại để kiểm tra chuỗi, tên PDF không chuẩn và luồng. Báo lỗi bảo mật qua [`SECURITY.md`](../../SECURITY.md) và xem [Mô hình Bảo mật](../reference/security-and-safety.md).
+- **Xóa ẩn được kiểm chứng và báo cáo riêng tư.** `rupdf redact` xóa luồng nội dung, điểm ảnh, đích liên kết, biểu mẫu luồng và tên OCG. Lệnh cũng xóa nhãn trang, siêu dữ liệu JPEG và toàn bộ tệp đính kèm với `--scrub-attachments`. Trước khi thoát `0`, lệnh mở lại để kiểm tra chuỗi, tên PDF không chuẩn và luồng. Báo lỗi bảo mật qua [`SECURITY.md`](../../SECURITY.md) và xem [Mô hình Bảo mật](../reference/security-and-safety.md).
 
 ---
 

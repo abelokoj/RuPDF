@@ -221,6 +221,6 @@ When opening a password-protected PDF without providing a password upfront, RuPD
 ## Where to Go Next
 
 - Browse every supported input & output format in [Supported Formats](supported-formats.md).
-- Learn all 43 CLI commands in the [CLI & Rasterizer Guide](../guides/cli.md).
+- Learn all 44 CLI commands in the [CLI & Rasterizer Guide](../guides/cli.md).
 - Build production pipelines with the [Cookbook](../cookbook/index.md).
 - Connect AI assistants via the [MCP Server Guide](../guides/mcp-server.md).

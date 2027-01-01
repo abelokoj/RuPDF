@@ -1,6 +1,6 @@
 # Text Extraction, Tables, OCR, Document Intelligence & RAG
 
-RuPDF's `rupdf-stext`, `rupdf-output`, and `rupdf-ocr` crates turn visually laid-out pages into clean reading-order text, scored tables, heading-contextualized RAG chunks, searchable OCR PDFs, and structured intelligence (layout blocks, charts, key-value pairs, and MathML).
+RuPDF's `rupdf-stext`, `rupdf-output`, and `rupdf-ocr` crates turn visually laid-out pages into clean reading-order text, scored tables, and heading-contextualized RAG chunks. They also produce searchable OCR PDFs and structured intelligence, including layout blocks, charts, key-value pairs, and MathML.
 
 ---
 

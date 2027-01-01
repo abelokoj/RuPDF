@@ -32,7 +32,7 @@ rupdf --max-form-expansions 2000000 draw -r 150 -o page-%d.png map.pdf
 rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf secret.pdf
 ```
 
-3. **Post-save verification detected a surviving term (exit code `1`).** After writing the file, RuPDF re-opens the output and scans every string, every non-standard PDF Name across dictionaries, arrays, and content streams, decoded indirect streams, and raw image streams. If a redacted term still appears, RuPDF deletes the output file and fails with **exit code `1`** (refused). Inspect the stderr report to see where the term survived (for example, inside text drawn as vector paths, which requires `--rect` redaction).
+3. **Post-save verification detected a surviving term (exit code `1`).** After writing the file, RuPDF re-opens the output and scans every string, decoded indirect stream, and raw image stream. It also checks every non-standard PDF Name across dictionaries, arrays, and content streams. If a redacted term still appears, RuPDF deletes the output file and fails with **exit code `1`** (refused). Inspect the stderr report to see where the term survived (for example, inside text drawn as vector paths, which requires `--rect` redaction).
 
 ---
 

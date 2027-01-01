@@ -86,10 +86,10 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 |---|---|
 | 🖼️ **Görüntüleme ve Çizim** | Saf Rust yazılım rasterleştiricisi, ICC v2/v4 renk yönetimi, CMYK üst baskı, 600+ DPI şeritli akış (`rupdf raster`), yerel GPU masaüstü görüntüleyici (`rupdf-viewer`) ve çerçevesiz tarayıcı WebViewer (`apps/webviewer/`). |
 | 🔄 **29+ Girdiden 35+ Çıktıya** | PDF 1.0–2.0, EPS, DOCX/XLSX/PPTX, ODT/ODS/ODP, eski DOC/XLS/PPT, HWPX, EPUB, MOBI/AZW3, FB2, CHM, RTF, EML, HTML, Markdown, XPS, SVG, DjVu (`IW44`/`TXTz`/`DIRM`, `JB2` desteklenmez), OFD, çizgi roman ve 15+ görüntü kod çözücüsünü açın. `--preset <archive\|print\|web\|rag\|editable>` ile PDF, EPS, SVG, görüntü, baskı akışı, Markdown, Office veya EPUB olarak dışa aktarın. |
-| ✍️ **Düzenleme, Formlar ve İmzalama** | Değişmez anlık görüntü düzenleme, AcroForms, CSV/JSON `multifill`, XFDF/FDF, kaldırılabilir damgalar ve Bates numaralandırma, PDF/A (`1b`–`4f`) ve PDF/UA (`1`/`2`) doğrulama ile beta yazma, PDF/X, Factur-X/ZUGFeRD faturaları ve SHA-256 PAdES / Ed25519 imzalama. |
+| ✍️ **Düzenleme, Formlar ve İmzalama** | Değişmez anlık görüntü düzenleme, etiket koruyan `merge`/`split`/`resize`, AcroForms, `multifill`, XFDF/FDF, damgalar ve Bates numaralandırma, PDF/A (`1b`–`4f`) ve PDF/UA (`1`/`2`, `rupdf pdfua`) doğrulama ile beta yazma, PDF/X, Factur-X/ZUGFeRD ve SHA-256 PAdES / Ed25519 imzalama. |
 | 🔍 **Metin, Tablo, OCR ve RAG** | Sayfa bazlı okuma sırası metin çıkarma (`--order <auto\|stream\|layout\|visual\|tags>`, `--keep-hyphens`), 5 stratejili tablo algılama, başlık duyarlı RAG parçaları (`rupdf chunks`), trigram ve bulanık arama, çevrimdışı Saf Rust OCR (`ocrs`/`rten`) ve 21 barkod türü. |
 | 🔐 **Gerçek Redaksiyon ve Sağlamlaştırma** | İçerik akışı, piksel, bağlantı hedefi, akış formu, OCG, sayfa etiketi, JPEG üstverisi ve tam ek temizliği ile dizeler, standart dışı PDF adları ve akışlar genelinde kayıt sonrası zorunlu doğrulama. Çalışma alanı genelinde `#![forbid(unsafe_code)]`, `--timeout` ve `--strict-warnings`. |
-| 🧩 **Modüler Crate'ler, MCP ve SDK'lar** | Birleşik `rupdf` crate'i (7 eklenebilir Cargo özelliği), yalın `ruoffice` Office crate'i, 43 alt komutlu CLI, 11 araçlı izole MCP sunucusu (`rupdf-mcp`) ile C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift ve `@rupdf/wasm`. |
+| 🧩 **Modüler Crate'ler, MCP ve SDK'lar** | Birleşik `rupdf` crate'i (7 eklenebilir Cargo özelliği), yalın `ruoffice` Office crate'i, 44 alt komutlu CLI (`rupdf`, `pdfua` ve `raster` dahil), 11 araçlı izole MCP sunucusu (`rupdf-mcp`) ile C11, C++20, .NET 8, Python (`pyrupdf`), Java/Android, iOS/Swift ve `@rupdf/wasm`. |
 
 ---
 
@@ -108,9 +108,9 @@ Bağımsız bir denetim 31 Aralık 2026'da yayımlanan **`v0.1.0-beta.4`** ikili
 | **Görsel doğruluk** (233 görülmemiş / 1,283 önceki) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | `0` görülmemiş GovDocs1 aykırısı. Önceki tek fark `Arial Black` yazı tipini doğru biçimde kalın çizdi |
 | **Metin doğruluğu** (254 web / 15 makale, kelime ve sıra) | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | Makale sırası `93.75%`'ten `96.51%`'e çıktı. `beta.5` `--keep-hyphens` (`V-19`) ve etiket duyarlı web sırası (`U-10`) ekler |
 | **Bozuk PDF'ler** (3,800 yeni bozulmuş dosya) | **`0` çökme / `0` takılma** (`3,339` açıldı) | `0` çökme (`2` &gt;15 s) | `0` çökme (`1` &gt;15 s) | `88%` açıldı (hayro `708` çökme, Poppler `1` çökme). Yalnızca RuPDF'in açtıklarının `42%`'si uyarılarla boş çizildi |
-| **Redaksiyon ve İmzalar** (63 gizleme yeri / 18 imza) | **`0` sızıntı** (`54` temiz, `9` reddedildi), **`18/18`** imza | — | — | 45 eski ve 18 yeni yerde sıfır sızıntı. `beta.5`, `clean -S` CFF alt kümelemesini düzeltir (`V-17`) |
-| **Baskı renkleri** (500 CMYK örneği, CIE76) | ort. `4.0` (`beta.3` `2.8`) | ort. **`0.2`** | ort. `0.7` | `0%`-siyah iyileşti (`1.7`'den `1.5`'e), koyu `K` geriledi (`V-18`). `beta.5` kuşe BPC ve 500 örneklik harici CI denetimi ekler |
-| **PDF/A ve PDF/UA** (tam `veraPDF` derlemi) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` ~200&times; daha hızlı PDF yazımı (`V-03`), kalın/italik (`V-02`), ODS (`V-07`), geniş sayfalar (`V-08`), DjVu (`V-01`) ve PDF/UA yazma/etiketlemeyi (`V-04`–`V-06`, `V-11`) düzeltir |
+| **Redaksiyon ve İmzalar** (63 gizleme yeri / 18 imza) | **`0` sızıntı** (`54` temiz, `9` reddedildi), **`18/18`** imza | — | — | 45 eski ve 18 yeni yerde sıfır sızıntı. `beta.5` CI, `mutool` ve `pdftoppm` üzerinde `clean -S` CFF için `0.0000%` piksel farkını doğrular (`V-17`) |
+| **Baskı renkleri** (500 CMYK örneği, CIE76) | ort. `4.0` (`beta.3` `2.8`) | ort. **`0.2`** | ort. `0.7` | Koyu `K` `beta.4`'te geriledi (`V-18`). `beta.5` CI, `mutool` ve `pdfium` karşısında ort. **`1.418`** (`K=100%`'de `1.210`) ölçer |
+| **PDF/A ve PDF/UA** (tam `veraPDF` derlemi) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` CI **`89.27%`** (`1,348 TP / 37 FP`, `0` PDF/UA FP), **`37/37`** UA-1 ve **`37/37`** UA-2 yazıcı geçişi ile **`0.00`** MAE `DjVuLibre` sonucuna ulaşır |
 
 ---
 

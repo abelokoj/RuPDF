@@ -1,6 +1,6 @@
 # Reflow, HTML Stories, Templates & XFA Forms
 
-RuPDF's `rupdf-reflow` crate powers both **reading reflowable formats** (EPUB, MOBI/KF8, FB2, CHM, RTF, Markdown, HTML/XHTML, Office suites) and **creating paginated PDFs and documents** from HTML/CSS via `Story`, Mustache templates, and XFA forms.
+RuPDF's `rupdf-reflow` crate handles **reading reflowable formats**, including EPUB, MOBI/KF8, FB2, CHM, RTF, Markdown, HTML/XHTML, and Office suites. It also **creates paginated PDFs and documents** from HTML/CSS via `Story`, Mustache templates, and XFA forms.
 
 ---
 

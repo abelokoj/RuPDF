@@ -86,10 +86,10 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 |---|---|
 | 🖼️ **レンダリング & ビューア** | 純 Rust ソフトウェアラスタライザー、ICC v2/v4 カラーマネジメント、CMYK オーバープリント、600+ DPI バンドストリーミング（`rupdf raster`）、ネイティブ GPU デスクトップビューア（`rupdf-viewer`）、ゼロフレームワーク WebViewer（`apps/webviewer/`）。 |
 | 🔄 **29+ 入力から 35+ 出力** | PDF 1.0–2.0・EPS・DOCX/XLSX/PPTX・ODT/ODS/ODP・旧 DOC/XLS/PPT・HWPX・EPUB・MOBI/AZW3・FB2・CHM・RTF・EML・HTML・Markdown・XPS・SVG・DjVu（`IW44`/`TXTz`/`DIRM`、`JB2` 非対応）・OFD・コミック・15+ 画像コーデックに対応。`--preset <archive\|print\|web\|rag\|editable>` で PDF・EPS・SVG・画像・印刷ストリーム・Markdown・Office・EPUB へ出力。 |
-| ✍️ **編集・フォーム・署名** | 不変スナップショット編集、AcroForm、CSV/JSON `multifill`、XFDF/FDF、着脱可能スタンプ・Bates 番号、PDF/A（`1b`–`4f`）・PDF/UA（`1`/`2`）検証およびベータ出力、PDF/X、Factur-X/ZUGFeRD 電子請求書、SHA-256 PAdES / Ed25519 署名。 |
+| ✍️ **編集・フォーム・署名** | 不変スナップショット編集、タグ保持 `merge`/`split`/`resize`、AcroForm、`multifill`、XFDF/FDF、スタンプ・Bates 番号、PDF/A（`1b`–`4f`）・PDF/UA（`1`/`2`）検証とベータ出力（`rupdf pdfua`）、PDF/X、Factur-X/ZUGFeRD、SHA-256 PAdES / Ed25519 署名。 |
 | 🔍 **テキスト・表・OCR・RAG** | ページ別読み順テキスト抽出（`--order <auto\|stream\|layout\|visual\|tags>`、`--keep-hyphens`）、5 戦略表検出、見出し階層付き RAG チャンク（`rupdf chunks`）、トライグラム & ファジー検索、オフライン純 Rust OCR（`ocrs`/`rten`）、21 種バーコード。 |
 | 🔐 **真の墨消し & セキュリティ** | コンテンツストリーム・画素・リンク先・ストリームフォーム・OCG・ページラベル・JPEG メタデータ・全添付ファイルを除去し、文字列・非標準 PDF 名・ストリームの保存後再検証を強制。全クレート `#![forbid(unsafe_code)]`、`--timeout`、`--strict-warnings`。 |
-| 🧩 **モジュールクレート・MCP・SDK** | 統一 `rupdf` クレート（7 加算 Cargo 機能）、軽量 `ruoffice` クレート、43 サブコマンド CLI、11 ツールサンドボックス MCP（`rupdf-mcp`）、C11・C++20・.NET 8・Python（`pyrupdf`）・Java/Android・iOS/Swift・`@rupdf/wasm`。 |
+| 🧩 **モジュールクレート・MCP・SDK** | 統一 `rupdf` クレート（7 加算 Cargo 機能）、軽量 `ruoffice` クレート、44 サブコマンド CLI（`rupdf`、`pdfua`・`raster` 含む）、11 ツールサンドボックス MCP（`rupdf-mcp`）、C11・C++20・.NET 8・Python（`pyrupdf`）・Java/Android・iOS/Swift・`@rupdf/wasm`。 |
 
 ---
 
@@ -108,9 +108,9 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 | **視覚正確性**（未見 233 / 既知 1,283 件） | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 未見 GovDocs1 外れ値ゼロ。既知集の 1 件は `Arial Black` を正しく太字描画 |
 | **テキスト精度**（Web 254 / 論文 15、単語と順序） | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | 論文順序が `93.75%` から `96.51%` へ向上。`beta.5` で `--keep-hyphens`（`V-19`）とタグ優先順序（`U-10`）を追加 |
 | **破損 PDF**（新規ランダム破損 3,800 件） | **`0` クラッシュ / `0` ハング**（`3,339` 読込） | `0` クラッシュ（`2` 件 &gt;15 s） | `0` クラッシュ（`1` 件 &gt;15 s） | `88%` 読込（hayro `708` 墜落、Poppler `1` 墜落）。単独読込の `42%` は警告付き白紙 |
-| **墨消し & 電子署名**（63 箇所 / 18 署名） | **`0` 漏洩**（`54` 除去、`9` 拒否）、**`18/18`** 署名 | — | — | 旧 45 + 新 18 箇所で漏洩ゼロ。`beta.5` で `clean -S` の CFF サブセット化を修正（`V-17`） |
-| **印刷色差**（CMYK 500 パッチ、CIE76） | 平均 `4.0`（`beta.3` `2.8`） | 平均 **`0.2`** | 平均 `0.7` | 黒 0% は改善（`1.7`→`1.5`）、高黒インクが後退（`V-18`）。`beta.5` で黒点補正と 500 パッチ外部 CI 検証を追加 |
-| **PDF/A & PDF/UA**（全 `veraPDF` コーパス） | **`1,162/1,333`** PDF/A（`87%`）、`140/240` PDF/UA | — | — | `beta.5` で PDF 書出約 200 倍高速化（`V-03`）、太字・斜体（`V-02`）、ODS（`V-07`）、幅広表（`V-08`）、DjVu（`V-01`）、PDF/UA 出力・タグ保持を修正（`V-04`–`V-06`、`V-11`） |
+| **墨消し & 電子署名**（63 箇所 / 18 署名） | **`0` 漏洩**（`54` 除去、`9` 拒否）、**`18/18`** 署名 | — | — | 旧 45 + 新 18 箇所で漏洩ゼロ。`beta.5` CI は `mutool`・`pdftoppm` で `clean -S` CFF 画素差 `0.0000%` を確認（`V-17`） |
+| **印刷色差**（CMYK 500 パッチ、CIE76） | 平均 `4.0`（`beta.3` `2.8`） | 平均 **`0.2`** | 平均 `0.7` | `beta.4` で高黒インクが後退（`V-18`）。`beta.5` CI は `mutool`・`pdfium` に対し平均 **`1.418`**（`K=100%` で `1.210`）を計測 |
+| **PDF/A & PDF/UA**（全 `veraPDF` コーパス） | **`1,162/1,333`** PDF/A（`87%`）、`140/240` PDF/UA | — | — | `beta.5` CI は **`89.27%`**（`1,348 TP / 37 FP`、PDF/UA 誤検出ゼロ）、UA-1 **`37/37`**・UA-2 **`37/37`** 書出合格、`DjVuLibre` MAE **`0.00`** を達成 |
 
 ---
 

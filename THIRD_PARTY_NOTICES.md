@@ -50,7 +50,7 @@ RuPDF is built in pure Rust (`#![forbid(unsafe_code)]`) with zero C/C++ codec, f
 | `pollster` | `Apache-2.0 OR MIT OR Zlib` | Minimal async executor for `wgpu` initialization (`rupdf-viewer`) |
 | `rfd` | `MIT` | Native file open/save dialogs (`rupdf-viewer`) |
 | `rustls`, `rustls-pure`, `ureq` | `Apache-2.0 OR MIT OR ISC` | Pure-Rust HTTPS client for progressive HTTP loading and LTV verification (`rupdf-viewer`, `rupdf-cli`) |
-| `wgpu`, `winit` | `Apache-2.0 OR MIT` | Cross-platform GPU rendering and windowing (`rupdf-viewer`; Linux Wayland backend uses `wayland-backend` permitted in `deny.toml`) |
+| `wgpu`, `winit` | `Apache-2.0 OR MIT` | Cross-platform GPU rendering and windowing (`rupdf-viewer`). On Linux, the Wayland backend uses `wayland-backend`, which is permitted in `deny.toml` |
 | `rxing` (dev-dependency only) | `Apache-2.0` | Cross-verification oracle in `rupdf-barcode` unit tests |
 
 ## Language Binding Tooling
@@ -62,7 +62,7 @@ RuPDF is built in pure Rust (`#![forbid(unsafe_code)]`) with zero C/C++ codec, f
 
 ## Bundled Fonts, CMaps, Glyph Lists & Public Test Fixtures
 
-- **URW Base 35 Standard PDF Fonts (`crates/font/assets/*.otf.deflate`, `LICENSE-URW`):** `NimbusRoman`, `NimbusSans`, `NimbusMonoPS`, `StandardSymbolsPS`, and `D050000L` are distributed under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) with the Font Exception** permitting embedding in PostScript/PDF documents regardless of the document's license.
-- **Predefined CJK CMap Resources (`crates/font/assets/cmaps.deflate`, `LICENSE-CMAP`):** Derived from `adobe-type-tools/cmap-resources`, licensed under the **3-Clause BSD License** (`Copyright 1990-2023 Adobe. All rights reserved.`; full notice in `crates/font/assets/LICENSE-CMAP`).
+- **URW Base 35 Standard PDF Fonts (`crates/font/assets/*.otf.deflate`, `LICENSE-URW`):** `NimbusRoman`, `NimbusSans`, `NimbusMonoPS`, `StandardSymbolsPS`, and `D050000L` are distributed under **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`) with the Font Exception**. This exception permits embedding in PostScript and PDF documents regardless of the document's license.
+- **Predefined CJK CMap Resources (`crates/font/assets/cmaps.deflate`, `LICENSE-CMAP`):** Derived from `adobe-type-tools/cmap-resources`, licensed under the **3-Clause BSD License** (`Copyright 1990-2023 Adobe. All rights reserved.`). See `crates/font/assets/LICENSE-CMAP` for the full notice.
 - **Adobe Glyph List (`crates/font/src/encoding/glyphlist.txt`, `zapfdingbats.txt`):** Licensed under the **3-Clause BSD License** (`Copyright 1997, 1998, 2002, 2007, 2010 Adobe Systems Incorporated`).
-- External test fixtures fetched by `cargo xtask fetch-corpus` are downloaded from public, permissively licensed upstream test suites and verified by pinned SHA-256 digests in `parity/external_corpus.tsv`; they are not shipped inside published crate artifacts.
+- External test fixtures fetched by `cargo xtask fetch-corpus` are downloaded from public, permissively licensed upstream test suites and verified by pinned SHA-256 digests in `parity/external_corpus.tsv`. They are not shipped inside published crate artifacts.

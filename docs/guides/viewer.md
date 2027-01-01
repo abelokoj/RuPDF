@@ -1,6 +1,6 @@
 # Native Desktop Viewer (`rupdf-viewer`)
 
-**`rupdf-viewer`** is RuPDF's cross-platform, 100% pure-Rust desktop document viewer built on **`wgpu`** (GPU presentation), **`winit`** (native windowing & HiDPI), and **`accesskit`** (native screen-reader accessibility trees on Windows UIA, macOS NSAccessibility, and Linux AT-SPI).
+**`rupdf-viewer`** is RuPDF's cross-platform, 100% pure-Rust desktop document viewer. It builds on **`wgpu`** for GPU presentation, **`winit`** for native windowing and HiDPI, and **`accesskit`** for screen-reader accessibility trees on Windows UIA, macOS NSAccessibility, and Linux AT-SPI.
 
 It opens every format RuPDF supports, including PDF, EPUB, MOBI, Office documents, SVG, comic archives, images, and remote HTTP/HTTPS URLs. A multi-tab interface provides bounded LRU tile caching, smooth zoom and pan, photo-preserving dark mode, interactive annotation, form, and redaction panels, SyncTeX support, and customizable JSON keymaps.
 
@@ -73,7 +73,7 @@ rupdf-viewer [OPTIONS] --tabs <doc1> <doc2> ...
 - **Progressive HTTP/HTTPS Streaming (`HttpRangeSource`).** Opens linearized remote PDFs directly from `http://` or `https://` URLs via pure-Rust `ureq` + `rustls` + `rustls-pure` HTTP `Range` requests, rendering page 1 before the full file finishes downloading.
 
 ### Accessibility, Printing & Media
-- **Configurable OS Printing (`Ctrl+P` / `PrintOptions`).** Supports selecting printer name, page range, copy count, duplex mode, orientation, and fit-to-page, passing structured print options through to platform print spoolers (`lp`/`lpr` on Unix/macOS and Windows print APIs).
+- **Configurable OS Printing (`Ctrl+P` / `PrintOptions`).** Supports selecting printer name, page range, copy count, duplex mode, orientation, and fit-to-page. Structured print options are passed directly to platform print spoolers (`lp`/`lpr` on Unix/macOS and Windows print APIs).
 - **AccessKit Screen-Reader Tree (`AccessibilityTreeBuilder`).** Exposes document pages, semantic text blocks, links, and interactive controls to OS screen readers.
 - **Alt-Text Inspector (`Ctrl+Shift+A`)**, **Read Aloud (`Ctrl+Shift+R`)**, **On-Demand Viewer OCR**, and **Embedded Media Panel (`Ctrl+Shift+E`)**.
 - **Standalone Desktop Installers.** Shipped separately from the CLI in [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) (`RuPDF-Viewer-*.msi`/`.zip` on Windows, `RuPDF-Viewer-*.dmg` on macOS, `rupdf-viewer-*.tar.gz` on Linux).

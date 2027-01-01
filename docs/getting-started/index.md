@@ -55,7 +55,7 @@ Most Rust users depend on the top-level **`rupdf`** umbrella crate, which expose
 | `rupdf-ocr` | Execution | Pure-Rust OCR (`ocrs` + `rten` `.rten` models, Safetensors neural runtime, selective OCR, deskew/binarization, `ocr.*` outputs) + document intelligence (layout, charts, key-value) |
 | **`rupdf`** | **Umbrella API** | Unified `Send + Sync` facade (`Document`, `Page`, `RenderConfig`, `OpenOptions`, `ConversionPreset`, `create_writer`, `convert_document`, `compare_documents`, `validate_pdf`, `reflow_document`) with modular Cargo feature flags |
 | **`ruoffice`** | **Office Facade** | Lean `Send + Sync` pure-Rust Office facade (`OfficeDocument`, `OfficePage`, `OfficeFormat`, templates, optional `pdf-export`) for DOCX/XLSX/PPTX/ODT/ODS/ODP/HWPX/DOC/XLS/PPT without JS, OCR, or barcode dependencies |
-| `rupdf-cli` | Application | Multicall `rupdf` (43 subcommands including `rupdf raster` + JS host) and `rupdf-raster` (banded printer rasterizer) binaries |
+| `rupdf-cli` | Application | Multicall `rupdf` (44 subcommands including `rupdf raster`, `rupdf pdfua`, and JS host) and `rupdf-raster` (banded printer rasterizer) binaries |
 | `rupdf-mcp` | Application | `rupdf-mcp` JSON-RPC 2.0 stdio Model Context Protocol server (11 tools, `AllowedRoot` sandboxing) |
 | `rupdf-viewer` | Application | `rupdf-viewer` cross-platform GPU desktop viewer (`wgpu` + `winit` + `accesskit`) |
 | `rupdf-parity` | Verification | Differential testing, wild-corpus harness, veraPDF &amp; linearization gates, API coverage ledger, CI benchmarks |
