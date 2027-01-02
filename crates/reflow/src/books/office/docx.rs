@@ -14,8 +14,9 @@ use super::super::markup::{
 use super::super::math::omml_to_mathml;
 use super::super::package::{Package, Relationships, related};
 use super::{
-    MAX_DEPTH, Theme, alpha_label, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt,
-    format_rgb, half_pt, ooxml_metadata, parse_hex_rgb, roman, twips_to_pt,
+    MAX_DEPTH, Theme, alpha_label, alt_attribute, apply_shade, apply_tint, attr_local, attr_rel_id,
+    emu_to_pt, format_rgb, half_pt, ooxml_alt_attribute, ooxml_metadata, parse_hex_rgb, roman,
+    twips_to_pt,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -3052,22 +3053,19 @@ impl RenderCtx<'_> {
             }
         });
 
-        let top_alt = container
-            .child("docPr")
-            .and_then(|d| attr_local(d, "descr").or_else(|| attr_local(d, "name")))
-            .unwrap_or("");
+        let top_alt = ooxml_alt_attribute(container.child("docPr"));
 
         if let Some(gd) = container
             .child("graphic")
             .and_then(|g| g.child("graphicData"))
         {
-            self.render_graphic_data(gd, top_extent, float_side, top_alt, path, out, depth + 1);
+            self.render_graphic_data(gd, top_extent, float_side, &top_alt, path, out, depth + 1);
         } else {
             self.render_drawing_subtree(
                 container,
                 top_extent,
                 float_side,
-                top_alt,
+                &top_alt,
                 path,
                 out,
                 depth + 1,
@@ -3210,11 +3208,13 @@ impl RenderCtx<'_> {
                 }
                 "pic" => {
                     let own_ext = shape_xfrm_extent(child).or(inherited_extent);
-                    let alt = child
-                        .child("nvPicPr")
-                        .and_then(|n| n.child("cNvPr"))
-                        .and_then(|c| attr_local(c, "descr").or_else(|| attr_local(c, "name")))
-                        .unwrap_or(alt_fallback);
+                    let own_alt =
+                        ooxml_alt_attribute(child.child("nvPicPr").and_then(|n| n.child("cNvPr")));
+                    let alt = if own_alt.is_empty() {
+                        alt_fallback
+                    } else {
+                        &own_alt
+                    };
                     if let Some(blip) = child
                         .child("blipFill")
                         .and_then(|b| b.child("blip"))
@@ -3315,12 +3315,11 @@ impl RenderCtx<'_> {
                                 css.set("height", Pt(h));
                             }
                         }
-                        let alt = attr_local(child, "title").unwrap_or("");
+                        let alt = alt_attribute(attr_local(child, "title"));
                         let _ = write!(
                             out,
-                            "<img src=\"{}\" alt=\"{}\"{}/>",
+                            "<img src=\"{}\"{alt}{}/>",
                             escape_attribute(&address(&rel.target)),
-                            escape_attribute(alt),
                             css.attribute()
                         );
                     }

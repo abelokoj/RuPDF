@@ -16,7 +16,7 @@ use rupdf_display::{MetadataKey, PagedDocument};
 use super::super::markup::{self, Pt, push_text};
 use super::sheet_layout::{
     SheetOrientation, SheetPrintSetup, column_range_label, estimate_col_width_pt, paper_size_pt,
-    plan_sheet_layout,
+    plan_sheet_layout, push_run_over,
 };
 use super::{
     MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHEETS, MAX_SLIDES,
@@ -97,7 +97,75 @@ pub fn open_rtf(
     if let Some(author) = parsed.author {
         builder = builder.metadata(MetadataKey::Author, author);
     }
+    if let Some(lang) = parsed.language {
+        builder = builder.metadata(MetadataKey::Language, lang);
+    }
     Ok(Arc::new(builder.build(options)))
+}
+
+/// Maps common Windows Language IDs (LCIDs) used in RTF `\deflang` and legacy `.doc` FIB headers
+/// to BCP 47 language tags.
+const fn windows_lcid_to_bcp47(lcid: u16) -> Option<&'static str> {
+    Some(match lcid {
+        1025 => "ar-SA",
+        1028 => "zh-TW",
+        1029 => "cs-CZ",
+        1030 => "da-DK",
+        1031 => "de-DE",
+        1032 => "el-GR",
+        1033 => "en-US",
+        1035 => "fi-FI",
+        1036 => "fr-FR",
+        1037 => "he-IL",
+        1038 => "hu-HU",
+        1040 => "it-IT",
+        1041 => "ja-JP",
+        1042 => "ko-KR",
+        1043 => "nl-NL",
+        1044 => "nb-NO",
+        1045 => "pl-PL",
+        1046 => "pt-BR",
+        1048 => "ro-RO",
+        1049 => "ru-RU",
+        1053 => "sv-SE",
+        1054 => "th-TH",
+        1055 => "tr-TR",
+        1058 => "uk-UA",
+        1066 => "vi-VN",
+        1081 => "hi-IN",
+        2052 => "zh-CN",
+        2055 => "de-CH",
+        2057 => "en-GB",
+        2058 => "es-MX",
+        2070 => "pt-PT",
+        3079 => "de-AT",
+        3081 => "en-AU",
+        3082 => "es-ES",
+        3084 => "fr-CA",
+        4105 => "en-CA",
+        _ => return None,
+    })
+}
+
+/// Returns whether a short cell value looks like a numeric/currency literal that should not wrap
+/// mid-number in spreadsheet tables.
+fn is_short_numeric_cell(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 {
+        return false;
+    }
+    let mut has_digit = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+        } else if !matches!(
+            ch,
+            '+' | '-' | '.' | ',' | '%' | '$' | '€' | '£' | '¥' | '(' | ')' | ' '
+        ) {
+            return false;
+        }
+    }
+    has_digit
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,11 +204,14 @@ struct RtfParsed {
     body_html: String,
     title: Option<String>,
     author: Option<String>,
+    language: Option<String>,
 }
 
 fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
     let mut stack: Vec<RtfState> = vec![RtfState::default()];
     let mut codepage = Encoding::Windows1252;
+    let mut deflang: Option<&'static str> = None;
+    let mut first_lang: Option<&'static str> = None;
     let mut skip_chars = 0_usize;
     let mut pending_hex: Vec<u8> = Vec::new();
     let mut pending_high_surrogate: Option<u16> = None;
@@ -346,6 +417,20 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
                     b"ansicpg" => {
                         if let Some(cp) = param {
                             codepage = rtf_codepage(cp);
+                        }
+                    }
+                    b"deflang" => {
+                        if let Some(lcid) = param.and_then(|v| u16::try_from(v).ok())
+                            && let Some(tag) = windows_lcid_to_bcp47(lcid)
+                        {
+                            deflang = Some(tag);
+                        }
+                    }
+                    b"lang" if first_lang.is_none() => {
+                        if let Some(lcid) = param.and_then(|v| u16::try_from(v).ok())
+                            && let Some(tag) = windows_lcid_to_bcp47(lcid)
+                        {
+                            first_lang = Some(tag);
                         }
                     }
                     b"fonttbl"
@@ -711,6 +796,7 @@ fn parse_rtf(bytes: &[u8]) -> Result<RtfParsed, ReflowError> {
         body_html: out,
         title: clean_opt(title_buf),
         author: clean_opt(author_buf),
+        language: deflang.or(first_lang).map(str::to_owned),
     })
 }
 
@@ -1374,15 +1460,18 @@ pub fn open_legacy_doc(
         "0Table"
     };
 
+    let lid = u16_le(&word_doc, 0x0006).unwrap_or(0);
     let extracted = extract_word_text(&word_doc, &archive, table_name, limit)?;
     let body_html = word_text_to_html(&extracted.text, &extracted.para_flags);
     let html = markup::document("", None, "", &body_html);
     let mut source = HtmlSource::xhtml(html, "doc/0.xhtml");
     source.css.push(LEGACY_OFFICE_STYLE.to_owned());
 
-    let book = Book::builder(DocumentFormat::Doc)
-        .chapter(Chapter::new(source))
-        .build(options);
+    let mut builder = Book::builder(DocumentFormat::Doc).chapter(Chapter::new(source));
+    if let Some(lang) = windows_lcid_to_bcp47(lid) {
+        builder = builder.metadata(MetadataKey::Language, lang.to_owned());
+    }
+    let book = builder.build(options);
     Ok(Arc::new(book))
 }
 
@@ -1991,6 +2080,10 @@ pub fn open_legacy_xls(
 
     let mut chapters = Vec::with_capacity(sheets.len());
     for (idx, sheet) in sheets.iter().enumerate() {
+        // Workbooks often have unused sheets, which would only give blank pages.
+        if sheet.cells.is_empty() && sheets.iter().any(|sheet| !sheet.cells.is_empty()) {
+            continue;
+        }
         let mut body = String::new();
         body.push_str("<h2 class=\"sheet-title\">");
         push_text(&mut body, &sheet.name);
@@ -2099,16 +2192,43 @@ pub fn open_legacy_xls(
                         break;
                     }
                     body.push_str("<tr>");
-                    for &vi in &band.vis_indices {
+                    for (bi, &vi) in band.vis_indices.iter().enumerate() {
                         if emitted_cells >= MAX_CELLS || body.len() >= MAX_CHAPTER_HTML_BYTES {
                             truncated_emit = true;
                             break;
                         }
                         emitted_cells += 1;
                         let c = visible_cols[vi];
-                        body.push_str("<td>");
                         if let Some(val) = sheet.cells.get(&(r, c)) {
-                            push_text(&mut body, val);
+                            let is_num = is_short_numeric_cell(val);
+                            if is_num {
+                                body.push_str("<td style=\"text-align:right;white-space:nowrap;\">");
+                            } else {
+                                body.push_str("<td>");
+                            }
+                            let empty_after = if is_num {
+                                0
+                            } else {
+                                band.vis_indices[bi + 1..]
+                                    .iter()
+                                    .take_while(|&&next| {
+                                        sheet
+                                            .cells
+                                            .get(&(r, visible_cols[next]))
+                                            .is_none_or(|text| text.trim().is_empty())
+                                    })
+                                    .count()
+                            };
+                            if empty_after > 0 {
+                                let mut text = String::new();
+                                push_text(&mut text, val);
+                                let widths = &band.widths_pt[bi..=bi + empty_after];
+                                push_run_over(&mut body, widths, &text);
+                            } else {
+                                push_text(&mut body, val);
+                            }
+                        } else {
+                            body.push_str("<td>");
                         }
                         body.push_str("</td>");
                     }

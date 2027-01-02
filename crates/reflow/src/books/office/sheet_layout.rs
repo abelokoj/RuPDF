@@ -11,6 +11,8 @@ use super::alpha_label;
 const DEFAULT_PAPER_PT: (f32, f32) = (595.0, 842.0);
 /// Default page margin in points.
 const DEFAULT_MARGIN_PT: f32 = 36.0;
+/// Space left and right of the text in a cell, together.
+const CELL_PADDING_PT: f32 = 8.0;
 /// Minimum automatic font/width scale before splitting columns across horizontal page bands.
 const MIN_AUTO_SCALE: f32 = 0.60;
 /// Minimum allowed scale when a sheet explicitly requests `fitToWidth`.
@@ -138,6 +140,24 @@ pub(super) fn estimate_col_width_pt(explicit_pt: Option<f32>, max_chars: usize) 
     } else {
         (max_chars as f32 * 5.2 + 10.0).clamp(28.0, 220.0)
     }
+}
+
+/// Writes cell text that may run over the empty cells after it, as spreadsheet programs show it.
+///
+/// `widths_pt` has the column of the text and the empty columns after it. The outer box has the
+/// width of the first column, so that the text does not make this column wider.
+pub(super) fn push_run_over(html: &mut String, widths_pt: &[f32], text: &str) {
+    let inner = |width: f32| Pt((width - CELL_PADDING_PT).max(1.0));
+    let (own, free) = (
+        widths_pt.first().copied().unwrap_or(0.0),
+        widths_pt.iter().sum(),
+    );
+    let _ = write!(
+        html,
+        "<div style=\"width:{}\"><div style=\"width:{}\">{text}</div></div>",
+        inner(own),
+        inner(free)
+    );
 }
 
 /// Formats a human-readable column range label such as `"Columns I-O"` or `"Column A"`.
@@ -541,5 +561,13 @@ mod tests {
                 .any(|w| w.contains("fitToWidth=1") && w.contains("band")),
             "expected diagnostic warning for extreme fitToWidth"
         );
+    }
+
+    #[test]
+    fn text_over_empty_cells_keeps_its_column_width() {
+        let mut html = String::new();
+        push_run_over(&mut html, &[40.0, 60.0], "text");
+        assert!(html.starts_with("<div style=\"width:32"), "{html}");
+        assert!(html.contains("<div style=\"width:92"), "{html}");
     }
 }

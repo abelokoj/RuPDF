@@ -14,7 +14,7 @@ pub mod xlsx;
 
 use std::collections::HashMap;
 
-use rupdf_core::xml::Node;
+use rupdf_core::xml::{Node, escape_attribute};
 use rupdf_display::MetadataKey;
 
 use super::markup::squeeze;
@@ -69,6 +69,47 @@ pub(super) fn attr_rel_id(node: Node<'_>) -> Option<&str> {
     node.attr_ns(OOXML_REL_NS, "id")
         .or_else(|| node.attr("r:id"))
         .or_else(|| attr_local(node, "id"))
+}
+
+/// Writes the `alt` attribute of a picture from the description by the author.
+///
+/// Without a description there is no attribute. PDF/UA output then asks for one, where an empty
+/// attribute would hide the picture from screen readers.
+pub(super) fn alt_attribute(description: Option<&str>) -> String {
+    description
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map_or_else(String::new, |text| {
+            format!(" alt=\"{}\"", escape_attribute(text))
+        })
+}
+
+/// Writes the `alt` attribute of an OOXML picture from its `cNvPr` or `docPr` element.
+///
+/// The name ("Image1") is not a description. A picture marked as decorative gets an empty text.
+pub(super) fn ooxml_alt_attribute(properties: Option<Node<'_>>) -> String {
+    let is_decorative = properties
+        .and_then(|node| node.find("decorative"))
+        .and_then(|node| attr_local(node, "val"))
+        .is_some_and(|value| value == "1" || value == "true");
+    if is_decorative {
+        return " alt=\"\"".to_owned();
+    }
+    alt_attribute(properties.and_then(|node| attr_local(node, "descr")))
+}
+
+/// Writes the `alt` attribute of an `OpenDocument` picture from `draw:decorative`, `svg:desc`,
+/// or `svg:title`.
+pub(super) fn odf_alt_attribute(frame: Node<'_>) -> String {
+    if attr_local(frame, "decorative").is_some_and(|v| v == "true" || v == "1") {
+        return " alt=\"\"".to_owned();
+    }
+    let text = ["desc", "title"]
+        .into_iter()
+        .filter_map(|name| frame.child(name))
+        .map(|node| squeeze(&node.text()))
+        .find(|text| !text.is_empty());
+    alt_attribute(text.as_deref())
 }
 
 /// Converts OOXML twips (1/20 pt) to points.
@@ -146,6 +187,23 @@ pub(super) fn ooxml_metadata(package: &Package) -> Vec<(MetadataKey, String)> {
     out
 }
 
+/// Reads the language of the default text style, where `LibreOffice` keeps the document language.
+fn odf_default_language(package: &Package) -> Option<String> {
+    let doc = package.xml("styles.xml")?;
+    doc.document_node()
+        .find_all("default-style")
+        .filter_map(|style| style.child("text-properties"))
+        .find_map(|properties| {
+            let language = attr_local(properties, "language").filter(|&l| l != "none")?;
+            Some(
+                match attr_local(properties, "country").filter(|&c| c != "none") {
+                    Some(country) => format!("{language}-{country}"),
+                    None => language.to_owned(),
+                },
+            )
+        })
+}
+
 /// Reads `OpenDocument` metadata from `meta.xml`.
 pub(super) fn odf_metadata(package: &Package) -> Vec<(MetadataKey, String)> {
     let mut out = Vec::new();
@@ -180,7 +238,10 @@ pub(super) fn odf_metadata(package: &Package) -> Vec<(MetadataKey, String)> {
             MetadataKey::Keywords,
             (!keywords.is_empty()).then(|| keywords.join(", ")),
         ),
-        (MetadataKey::Language, first("language")),
+        (
+            MetadataKey::Language,
+            first("language").or_else(|| odf_default_language(package)),
+        ),
         (MetadataKey::Creator, first("generator")),
         (MetadataKey::CreationDate, first("creation-date")),
         (MetadataKey::ModificationDate, first("date")),

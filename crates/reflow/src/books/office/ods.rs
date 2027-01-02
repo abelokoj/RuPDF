@@ -21,7 +21,7 @@ use super::sheet_layout::{
 };
 use super::{
     MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_REPEATS, MAX_ROWS, MAX_SHEETS,
-    attr_local, check_manifest_encryption, odf_metadata,
+    attr_local, check_manifest_encryption, odf_alt_attribute, odf_metadata,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -1693,9 +1693,10 @@ fn render_ods_draw_node(
             {
                 let path = normalize_name(href);
                 if package.archive.contains(&path) {
+                    let alt = odf_alt_attribute(node);
                     let _ = write!(
                         out,
-                        "<img src=\"{}\" alt=\"\"{}/>",
+                        "<img src=\"{}\"{alt}{}/>",
                         escape_attribute(&address(&path)),
                         size_css.attribute()
                     );

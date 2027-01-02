@@ -494,6 +494,15 @@ impl<W: Write> PdfWriter<W> {
 
         // Write structure tree first so PDF 2.0 / PDF/UA-2 `/SD` structure destinations can point
         // directly to the written `StructElem` objects in deferred links, outlines, and `/Dests`.
+        self.structure.complete_table_rows();
+        if self.options.conformance.and_then(|c| c.pdf_ua).is_some() {
+            let changed = self.structure.normalize_headings();
+            if changed > 0 {
+                self.resources.diagnostics().warn(format!(
+                    "changed the level of {changed} heading(s) so that no level is skipped"
+                ));
+            }
+        }
         self.structure.audit(&mut self.resources.conformance);
         let written_structure = self.structure.write(&mut self.target)?;
         let struct_root_ref = written_structure.as_ref().map(|(sr, _)| *sr);

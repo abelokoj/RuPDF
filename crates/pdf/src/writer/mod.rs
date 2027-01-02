@@ -54,6 +54,7 @@ pub use options::{
     Trapped, ViewerPreferences,
 };
 pub use pdfx::{ExtendedProfile, PdfXLevel, PdfXOptions, check_extended_conformance, prepare_pdfx};
+pub(crate) use structure::{HeadingLevels, heading_level};
 pub use structure::{
     ListNumbering, StructureAttributes, StructureBuilder, StructureNodeId, TableScope,
 };

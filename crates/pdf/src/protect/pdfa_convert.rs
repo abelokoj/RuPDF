@@ -16,7 +16,9 @@ use rupdf_codec::encode_flate;
 use rupdf_color::{IccProfile, IccSpace, IccVersion, ProfileModel, ProfileSpec, write_profile};
 use rupdf_core::Rect;
 use rupdf_font::cmap::{BundledCMaps, CMap};
-use rupdf_font::encoding::{BaseEncoding, Encoding, glyph_name_to_unicode_lenient};
+use rupdf_font::encoding::{
+    BaseEncoding, Encoding, glyph_name_to_unicode, glyph_name_to_unicode_lenient,
+};
 use rupdf_font::subset::{CffContainer, CffKeying, CmapPolicy, EmbedOptions, font_file};
 use rupdf_font::type1::Type1Font;
 use rupdf_font::{
@@ -601,6 +603,9 @@ pub fn convert_to_pdfa(
         fix_associated_files(&mut edit, &mut actions_taken);
     }
 
+    // 6b. Remove what no PDF/A level allows in a form, and complete every file specification.
+    repair_forms_and_file_specs(&mut edit, target);
+
     // 7. Ensure two-element trailer /ID.
     let has_id = edit
         .file()
@@ -652,6 +657,8 @@ pub fn convert_to_pdfa(
         raw[5..8].copy_from_slice(&ver_bytes.as_bytes()[..3]);
     }
     let converted_file = File::open(Arc::from(raw), &OpenOptions::default())?;
+    extra_blockers.extend(find_truetype_encoding_faults(&converted_file, target));
+    extra_blockers.extend(find_separation_conflicts(&converted_file, target));
 
     let remaining_violations = target.validate(&converted_file);
     let mut blockers: Vec<ConversionBlocker> = remaining_violations
@@ -3519,6 +3526,214 @@ fn normalize_bcp47_lang(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// Removes `PostScript` and OPI keys from forms (ISO 19005-1, 6.2.4 and 6.2.5; ISO 19005-2, 6.2.9),
+/// and gives every file specification with an embedded file the keys of ISO 19005-3, 6.8.
+fn repair_forms_and_file_specs(edit: &mut Edit, target: ExtendedPdfAProfile) {
+    let snap = edit.file().clone();
+    let mut associated = match snap.get(&snap.root(), "AF") {
+        Object::Array(files) => Vec::clone(&files),
+        _ => Vec::new(),
+    };
+    let known = associated.len();
+    for id in snap.object_ids().into_iter().take(MAX_WALK) {
+        match snap.object(id) {
+            Object::Stream(stream)
+                if snap
+                    .get(&stream.dict, "Subtype")
+                    .as_name()
+                    .is_some_and(|name| *name == "Form") =>
+            {
+                let mut updated = Stream::clone(&stream);
+                let mut is_changed = false;
+                for key in ["OPI", "PS", "Subtype2"] {
+                    is_changed |= updated.dict.remove(key).is_some();
+                }
+                if is_changed {
+                    edit.set(id, updated);
+                }
+            }
+            Object::Dict(dict)
+                if target.allows_arbitrary_attachments()
+                    && snap.get(&dict, "EF").as_dict().is_some() =>
+            {
+                let mut spec = Dict::clone(&dict);
+                let name = ["UF", "F"]
+                    .iter()
+                    .find_map(|key| snap.get(&dict, key).as_string().map(PdfString::to_text))
+                    .unwrap_or_else(|| "attachment".to_owned());
+                for key in ["F", "UF"] {
+                    if !spec.contains_key(key) {
+                        spec.set(key, PdfString::from_text(&name));
+                    }
+                }
+                if !spec.contains_key("AFRelationship") {
+                    spec.set("AFRelationship", Object::name("Unspecified"));
+                }
+                // The edit already holds the changes of `fix_associated_files` in `snap`.
+                edit.set(id, spec);
+                if !associated
+                    .iter()
+                    .any(|file| file.as_reference().is_some_and(|r| r.number == id.number))
+                {
+                    associated.push(Object::Reference(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    if associated.len() > known {
+        edit.update_root(|root| {
+            root.set("AF", associated);
+        });
+    }
+}
+
+/// Finds `TrueType` fonts whose encoding no PDF/A level allows.
+///
+/// Such a font needs a new encoding for its text, so the converter reports it.
+fn find_truetype_encoding_faults(
+    file: &File,
+    target: ExtendedPdfAProfile,
+) -> Vec<ConversionBlocker> {
+    const SYMBOLIC: i64 = 4;
+    let clause = if target.part() == 1 {
+        "6.3.7"
+    } else {
+        "6.2.11.6"
+    };
+    let mut found = Vec::new();
+    for id in file.object_ids().into_iter().take(MAX_WALK) {
+        let Object::Dict(font) = file.object(id) else {
+            continue;
+        };
+        let is_truetype = font.is_type("Font")
+            && file
+                .get(&font, "Subtype")
+                .as_name()
+                .is_some_and(|name| *name == "TrueType");
+        if !is_truetype {
+            continue;
+        }
+        let descriptor = file.get(&font, "FontDescriptor");
+        let flags = descriptor
+            .as_dict()
+            .and_then(|d| file.get(d, "Flags").as_int())
+            .unwrap_or(0);
+        let encoding = file.get(&font, "Encoding");
+        let has_unknown_name = encoding.as_dict().is_some_and(|encoding| {
+            file.get(encoding, "Differences")
+                .as_array()
+                .is_some_and(|items| {
+                    items.iter().filter_map(Object::as_name).any(|name| {
+                        let name = name.to_string();
+                        name != ".notdef" && glyph_name_to_unicode(&name).is_none()
+                    })
+                })
+        });
+        let character_maps = descriptor
+            .as_dict()
+            .and_then(|d| match file.get(d, "FontFile2") {
+                Object::Stream(program) => count_character_maps(&file.stream_bytes(&program).data),
+                _ => None,
+            });
+        let is_symbolic = flags & SYMBOLIC != 0;
+        let reason = if target.part() == 1 && is_symbolic && character_maps.is_some_and(|n| n != 1)
+        {
+            "a symbolic TrueType font has more than one character map, or none"
+        } else if is_symbolic && font.contains_key("Encoding") {
+            "a symbolic TrueType font has an Encoding entry"
+        } else if has_unknown_name {
+            "the encoding of a TrueType font uses names that are not in the Adobe Glyph List"
+        } else {
+            continue;
+        };
+        found.push(ConversionBlocker {
+            clause,
+            reason: reason.to_owned(),
+            object: Some(id),
+        });
+    }
+    found
+}
+
+/// Counts the character maps in a `TrueType` font program.
+fn count_character_maps(program: &[u8]) -> Option<u16> {
+    let u16_at = |at: usize| {
+        Some(u16::from_be_bytes(
+            program.get(at..at + 2)?.try_into().ok()?,
+        ))
+    };
+    let u32_at = |at: usize| {
+        Some(u32::from_be_bytes(
+            program.get(at..at + 4)?.try_into().ok()?,
+        ))
+    };
+    let tables = usize::from(u16_at(4)?);
+    let record = (0..tables)
+        .map(|table| 12 + table * 16)
+        .find(|&at| program.get(at..at + 4) == Some(b"cmap"))?;
+    u16_at(usize::try_from(u32_at(record + 8)?).ok()? + 2)
+}
+
+/// Finds spot colours that have one name but different definitions (ISO 19005-2, 6.2.4.4).
+fn find_separation_conflicts(file: &File, target: ExtendedPdfAProfile) -> Vec<ConversionBlocker> {
+    if target.part() == 1 {
+        return Vec::new();
+    }
+    let mut first: HashMap<Name, (Object, Object)> = HashMap::new();
+    let mut found = Vec::new();
+    let mut check_space = |space: &[Object], obj_id: Option<ObjRef>| {
+        let [kind, name, alternate, tint] = space else {
+            return;
+        };
+        if kind.as_name().is_none_or(|kind| *kind != "Separation") {
+            return;
+        }
+        let Some(name) = file.resolve(name).as_name().cloned() else {
+            return;
+        };
+        let definition = (file.resolve(alternate), file.resolve(tint));
+        match first.get(&name) {
+            Some(known) if *known != definition => found.push(ConversionBlocker {
+                clause: "6.2.4.4",
+                reason: format!("the spot colour {name} has more than one definition"),
+                object: obj_id,
+            }),
+            Some(_) => {}
+            None => {
+                first.insert(name, definition);
+            }
+        }
+    };
+    for id in file.object_ids().into_iter().take(MAX_WALK) {
+        match file.object(id) {
+            Object::Array(space) => check_space(space.as_slice(), Some(id)),
+            Object::Dict(dict) => {
+                if let Some(cs_dict) = file.get(&dict, "ColorSpace").as_dict() {
+                    for (_, cs_val) in cs_dict.iter() {
+                        if let Object::Array(space) = cs_val {
+                            check_space(space.as_slice(), Some(id));
+                        }
+                    }
+                }
+            }
+            Object::Stream(stream) => {
+                if let Some(res) = file.get(&stream.dict, "Resources").as_dict()
+                    && let Some(cs_dict) = file.get(res, "ColorSpace").as_dict()
+                {
+                    for (_, cs_val) in cs_dict.iter() {
+                        if let Object::Array(space) = cs_val {
+                            check_space(space.as_slice(), Some(id));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 fn fix_associated_files(edit: &mut Edit, actions_taken: &mut Vec<ConversionAction>) {
     let snap = edit.file().clone();
     let root = snap.root();
@@ -3819,6 +4034,13 @@ fn is_bad_subobject_metadata(
         return true;
     }
     let raw_xmp = snap.stream_bytes(&stream).data;
+    // No PDF/A level knows this property, which image editors write into pictures.
+    if raw_xmp
+        .windows(b"photoshop:History".len())
+        .any(|window| window == b"photoshop:History")
+    {
+        return true;
+    }
     !validate_xmp_for_pdfa(&raw_xmp, target.xmp_validation_level()).is_empty()
 }
 

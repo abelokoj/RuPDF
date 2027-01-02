@@ -16,7 +16,7 @@ use super::super::markup::{
 use super::super::package::Package;
 use super::{
     MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_REPEATS, MAX_ROWS, alpha_label,
-    attr_local, check_manifest_encryption, odf_metadata, roman,
+    attr_local, check_manifest_encryption, odf_alt_attribute, odf_metadata, roman,
 };
 use crate::fixed::geometry::numbers;
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
@@ -3477,9 +3477,10 @@ impl OdtRenderer<'_, '_> {
                 if let Some(h) = attr_local(frame, "height").and_then(length) {
                     img_css.set("height", Pt(h));
                 }
+                let alt = odf_alt_attribute(frame);
                 let _ = write!(
                     out,
-                    "<img src=\"{}\" alt=\"\"{}/>",
+                    "<img src=\"{}\"{alt}{}/>",
                     escape_attribute(&address(&path)),
                     img_css.attribute()
                 );

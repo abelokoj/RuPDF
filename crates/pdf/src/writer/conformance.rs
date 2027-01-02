@@ -138,6 +138,7 @@ pub(super) struct WriterConformanceState {
     pub(super) uses_icc_v4: bool,
     pub(super) unembedded_fonts: Vec<String>,
     pub(super) missing_unicode_glyphs: usize,
+    pub(super) private_use_glyphs: usize,
     pub(super) has_text: bool,
     pub(super) has_structure: bool,
     pub(super) has_untagged_content: bool,
@@ -457,6 +458,17 @@ impl WriterConformanceState {
                     format!(
                         "{} glyph(s) cannot be mapped to Unicode",
                         self.missing_unicode_glyphs
+                    ),
+                    None,
+                );
+            }
+            if pdf_ua == PdfUaLevel::Ua2 && self.private_use_glyphs > 0 {
+                report.push(
+                    std_name,
+                    "ISO 14289-2, 8.4.3",
+                    format!(
+                        "{} glyph(s) stand for private-use characters and need /ActualText",
+                        self.private_use_glyphs
                     ),
                     None,
                 );
@@ -4050,6 +4062,69 @@ fn tounicode_has_forbidden_codepoints(file: &File, dict: &Dict) -> bool {
     false
 }
 
+/// Returns whether a font's `/ToUnicode` CMap maps any glyph to a Unicode Private Use Area scalar
+/// (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, `U+100000..=U+10FFFD`), which ISO 14289-2 clause 8.4.3
+/// forbids unless covered by `/ActualText`.
+fn tounicode_has_private_use_codepoints(file: &File, dict: &Dict) -> bool {
+    let Object::Stream(stream) = file.get(dict, "ToUnicode") else {
+        return false;
+    };
+    let data = file.stream_bytes(&stream).data;
+    let Ok(text) = std::str::from_utf8(&data) else {
+        return false;
+    };
+    let mut in_bfchar = false;
+    let mut in_bfrange = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("beginbfchar") {
+            in_bfchar = true;
+            continue;
+        }
+        if trimmed == "endbfchar" {
+            in_bfchar = false;
+            continue;
+        }
+        if trimmed.ends_with("beginbfrange") {
+            in_bfrange = true;
+            continue;
+        }
+        if trimmed == "endbfrange" {
+            in_bfrange = false;
+            continue;
+        }
+        if !(in_bfchar || in_bfrange) {
+            continue;
+        }
+        let hex_tokens: Vec<&str> = trimmed
+            .split('<')
+            .skip(1)
+            .filter_map(|part| part.split('>').next())
+            .collect();
+        let dest_start = if in_bfchar { 1 } else { 2 };
+        for hex in hex_tokens.iter().skip(dest_start) {
+            let clean: String = hex.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            if clean.len() < 4 || !clean.len().is_multiple_of(4) {
+                continue;
+            }
+            for chunk in clean.as_bytes().chunks_exact(4) {
+                let Ok(s) = std::str::from_utf8(chunk) else {
+                    continue;
+                };
+                let Ok(unit) = u16::from_str_radix(s, 16) else {
+                    continue;
+                };
+                // BMP Private Use Area (`U+E000..=U+F8FF`) or UTF-16BE high surrogate for
+                // Supplementary Private Use Areas A/B (`U+F0000..=U+10FFFF` => `0xDB80..=0xDBFF`).
+                if (0xE000..=0xF8FF).contains(&unit) || (0xDB80..=0xDBFF).contains(&unit) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 struct EmbeddedProgram {
     font: Font,
     type1: Option<Type1Font>,
@@ -5098,6 +5173,18 @@ fn check_font_dict(
     let Some(subtype) = subtype.as_name() else {
         return;
     };
+    if pdf_ua == PdfUaLevel::Ua2
+        && !has_actual_text
+        && dict.contains_key("ToUnicode")
+        && tounicode_has_private_use_codepoints(file, dict)
+    {
+        report.push(
+            std_name,
+            "ISO 14289-2, 8.4.3",
+            "font /ToUnicode CMap maps glyphs to Unicode Private Use Area codepoints without /ActualText",
+            id,
+        );
+    }
     if *subtype == "Type3" {
         if pdf_a.requires_unicode() && !dict.contains_key("ToUnicode") {
             report.push(
@@ -6018,6 +6105,11 @@ fn check_pdf_ua_file(
 
     // Scope font embedding, widths, encoding, CMap, CIDSet/CharSet, .notdef, and Unicode checks to
     // fonts actually referenced in rendered content (excluding unused /AcroForm /DR fonts).
+    let font_ctx = UaFontCtx {
+        pdf_ua,
+        has_actual_text: struct_info.has_any_actual_text || !page_scan.mcids_with_alt.is_empty(),
+        std_name,
+    };
     let rendered_fonts = collect_rendered_fonts(file);
     for (idx, (owner, inline_dict)) in rendered_fonts.inline_dicts.iter().enumerate() {
         check_font_dict_pdfua(
@@ -6025,8 +6117,7 @@ fn check_pdf_ua_file(
             *owner,
             inline_dict,
             rendered_fonts.used_text.get(&FontKey::Inline(idx)),
-            pdf_ua,
-            std_name,
+            font_ctx,
             report,
         );
     }
@@ -6058,8 +6149,7 @@ fn check_pdf_ua_file(
                 Some(id),
                 dict,
                 rendered_fonts.used_text.get(&FontKey::Indirect(id.number)),
-                pdf_ua,
-                std_name,
+                font_ctx,
                 report,
             );
         }
@@ -6736,6 +6826,7 @@ struct PendingAltCheck {
 #[derive(Default)]
 struct StructTreeFindings {
     has_lang: bool,
+    has_any_actual_text: bool,
     link_alt_annots: HashSet<u32>,
     referenced_annots: HashSet<u32>,
     annot_context: HashMap<u32, AnnotStructContext>,
@@ -7825,6 +7916,19 @@ fn inspect_structure_tree(
         match resolved {
             Object::Int(mcid) => {
                 findings.referenced_mcids.insert((state.inherited_pg, mcid));
+                if pdf_ua == PdfUaLevel::Ua2
+                    && parent_role.as_deref() == Some("Document")
+                    && !state.in_artifact
+                    && !reported_bad_containment
+                {
+                    report.push(
+                        std_name,
+                        "ISO 14289-2, 8.2.5.2",
+                        "PDF/UA-2 content item must not appear directly under <Document> without an enclosing block element",
+                        id,
+                    );
+                    reported_bad_containment = true;
+                }
                 if state.in_artifact {
                     findings.artifact_mcids.insert((state.inherited_pg, mcid));
                 }
@@ -7923,6 +8027,9 @@ fn inspect_structure_tree(
                     .as_string()
                     .is_some_and(|s| !s.to_text().is_empty());
                 let has_own_actual_present = file.get(&dict, "ActualText").as_string().is_some();
+                if has_own_actual_present {
+                    findings.has_any_actual_text = true;
+                }
                 let has_own_actual_nonempty = file
                     .get(&dict, "ActualText")
                     .as_string()
@@ -8059,7 +8166,27 @@ fn inspect_structure_tree(
                                 _ => false,
                             }
                         } else {
-                            false
+                            // ISO 32005 Table 5 (PDF/UA-2): paragraph and heading elements cannot
+                            // contain block-level grouping, paragraph, heading, table, or list
+                            // elements directly.
+                            matches!(
+                                parent_role.as_deref(),
+                                Some("P" | "H1" | "H2" | "H3" | "H4" | "H5" | "H6")
+                            ) && matches!(
+                                std_role,
+                                "P" | "H1"
+                                    | "H2"
+                                    | "H3"
+                                    | "H4"
+                                    | "H5"
+                                    | "H6"
+                                    | "Div"
+                                    | "Sect"
+                                    | "Part"
+                                    | "Art"
+                                    | "Table"
+                                    | "L"
+                            )
                         };
                         if bad_child_parent || bad_parent_child {
                             report.push(
@@ -8754,15 +8881,26 @@ fn heading_level(role: Option<StructureRole>) -> Option<u8> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct UaFontCtx {
+    pdf_ua: PdfUaLevel,
+    has_actual_text: bool,
+    std_name: &'static str,
+}
+
 fn check_font_dict_pdfua(
     file: &File,
     id: Option<ObjRef>,
     dict: &Dict,
     used_texts: Option<&Vec<Vec<u8>>>,
-    pdf_ua: PdfUaLevel,
-    std_name: &'static str,
+    ctx: UaFontCtx,
     report: &mut ConformanceReport,
 ) {
+    let UaFontCtx {
+        pdf_ua,
+        has_actual_text,
+        std_name,
+    } = ctx;
     let csi_clause = if pdf_ua == PdfUaLevel::Ua2 {
         "ISO 14289-2, 8.4.5.3"
     } else {
@@ -8813,6 +8951,18 @@ fn check_font_dict_pdfua(
     let Some(subtype) = subtype.as_name() else {
         return;
     };
+    if pdf_ua == PdfUaLevel::Ua2
+        && !has_actual_text
+        && dict.contains_key("ToUnicode")
+        && tounicode_has_private_use_codepoints(file, dict)
+    {
+        report.push(
+            std_name,
+            "ISO 14289-2, 8.4.3",
+            "font /ToUnicode CMap maps glyphs to Unicode Private Use Area codepoints without /ActualText",
+            id,
+        );
+    }
     if *subtype == "Type0" {
         check_type0_cmap_rules(file, id, dict, std_name, csi_clause, cmap_clause, report);
         if let Some(texts) = used_texts {

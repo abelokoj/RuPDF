@@ -398,7 +398,10 @@ impl<'a, T: Target + ?Sized> PageDevice<'a, T> {
     /// frame stack (allowed on the root page and inside transparency groups, muted inside soft
     /// masks, tiling patterns, and Type 3 glyph streams).
     fn can_tag(&self) -> bool {
+        // A group that is drawn inside an artifact is part of the artifact (ISO 14289-1, 7.1).
+        let outer = self.frames.len().saturating_sub(1);
         !self.muted
+            && self.frames[..outer].iter().all(|f| f.artifact_depth == 0)
             && self
                 .frames
                 .iter()

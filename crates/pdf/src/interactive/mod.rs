@@ -76,7 +76,7 @@ pub use style::{
 };
 pub use tag_editor::{
     AutoTagOptions, AutoTagReport, TagChild, TagEditor, TagNode, TagNodeId, TagOverwritePolicy,
-    auto_tag_pdf,
+    auto_tag_pdf, upgrade_tags_to_pdf2,
 };
 
 const _: () = {

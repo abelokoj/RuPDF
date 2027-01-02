@@ -100,6 +100,11 @@ impl Options {
         })
     }
 
+    /// Gives the option `name` a value, and replaces an earlier one.
+    pub fn set(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.values.insert(name.into(), value.into());
+    }
+
     /// Returns the value of `name` without marking it as known. An option without a value gives `""`.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&str> {

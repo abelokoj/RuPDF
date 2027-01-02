@@ -17,7 +17,7 @@ use super::charts;
 use super::{
     MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHAPES, MAX_SLIDES, NotesPlacement, Theme, alpha_label,
     apply_lum, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt, format_rgb,
-    ooxml_metadata, parse_hex_rgb, preset_color, roman,
+    ooxml_alt_attribute, ooxml_metadata, parse_hex_rgb, preset_color, roman,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -2188,7 +2188,7 @@ fn render_shape(shape: Node<'_>, ctx: &ShapeCtx<'_>, xform: Transform, out: &mut
     // Picture-filled shape (`<p:sp><p:spPr><a:blipFill>`).
     let has_blip_fill = sp_pr
         .and_then(|s| s.child("blipFill"))
-        .is_some_and(|bf| render_blip_fill_layer(bf, rect, ctx, &mut bg_layer));
+        .is_some_and(|bf| render_blip_fill_layer(bf, DECORATIVE, rect, ctx, &mut bg_layer));
 
     let prst = sp_pr
         .and_then(|s| s.child("prstGeom"))
@@ -2317,8 +2317,13 @@ fn parse_src_rect_crop(blip_fill: Node<'_>) -> Option<(f32, f32, f32, f32)> {
     (l > 0.0001 || t > 0.0001 || r > 0.0001 || b > 0.0001).then_some((l, t, r, b))
 }
 
+/// `alt` attribute of the pictures that only fill a shape or a background.
+const DECORATIVE: &str = " alt=\"\"";
+
+/// Draws the picture of a `blipFill`. `alt` is the finished `alt` attribute.
 fn render_blip_fill_layer(
     blip_fill: Node<'_>,
+    alt: &str,
     rect: RectPt,
     ctx: &ShapeCtx<'_>,
     out: &mut String,
@@ -2360,13 +2365,13 @@ fn render_blip_fill_layer(
         let _ = write!(
             out,
             "<div style=\"position:absolute;left:0;top:0;width:100%;height:100%;overflow:hidden;{flip_css}\">\
-             <img src=\"{src}\" alt=\"\" style=\"position:absolute;left:{left_pct:.2}%;top:{top_pct:.2}%;width:{w_pct:.2}%;height:{h_pct:.2}%;max-width:none;display:block;\"/>\
+             <img src=\"{src}\"{alt} style=\"position:absolute;left:{left_pct:.2}%;top:{top_pct:.2}%;width:{w_pct:.2}%;height:{h_pct:.2}%;max-width:none;display:block;\"/>\
              </div>"
         );
     } else {
         let _ = write!(
             out,
-            "<img src=\"{src}\" alt=\"\" style=\"position:absolute;left:0;top:0;width:100%;height:100%;display:block;{flip_css}\"/>"
+            "<img src=\"{src}\"{alt} style=\"position:absolute;left:0;top:0;width:100%;height:100%;display:block;{flip_css}\"/>"
         );
     }
     true
@@ -2380,7 +2385,8 @@ fn render_picture(pic: Node<'_>, ctx: &ShapeCtx<'_>, xform: Transform, out: &mut
         return;
     };
     let mut layer = String::new();
-    if !render_blip_fill_layer(blip_fill, rect, ctx, &mut layer) {
+    let alt = ooxml_alt_attribute(pic.child("nvPicPr").and_then(|n| n.child("cNvPr")));
+    if !render_blip_fill_layer(blip_fill, &alt, rect, ctx, &mut layer) {
         return;
     }
     let mut css = Css::default();
@@ -3306,7 +3312,9 @@ fn render_chart(
         // Fall back to any embedded preview image inside the graphic frame when chart XML is absent.
         if let Some(bf) = frame.find("blipFill") {
             let mut layer = String::new();
-            if render_blip_fill_layer(bf, rect, ctx, &mut layer) {
+            let chart_alt =
+                ooxml_alt_attribute(frame.child("nvGraphicFramePr").and_then(|n| n.child("cNvPr")));
+            if render_blip_fill_layer(bf, &chart_alt, rect, ctx, &mut layer) {
                 let mut css = Css::default();
                 css.set("overflow", "hidden");
                 apply_rect_css(&mut css, rect);

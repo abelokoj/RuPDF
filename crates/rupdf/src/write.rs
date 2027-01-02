@@ -422,7 +422,7 @@ pub fn convert_document(
         && !option_is_set_truthy(&options.options, "recover-text");
 
     let mut writer = create_writer(format, options, sink)?;
-    writer.set_info(&document_info_from(document));
+    writer.set_info(&document_info(document));
 
     let mut page_opts = DisplayOptions::default();
     page_opts.cancel = cancel.clone();
@@ -507,7 +507,9 @@ fn option_is_set_truthy(options: &Options, name: &str) -> bool {
     )
 }
 
-fn document_info_from(document: &Document) -> DocumentInfo {
+/// Collects the title, author, language and other facts of `document` for a [`DocumentWriter`].
+#[must_use]
+pub fn document_info(document: &Document) -> DocumentInfo {
     let mut info = DocumentInfo::default();
     info.title = document.metadata(MetadataKey::Title);
     info.author = document.metadata(MetadataKey::Author);

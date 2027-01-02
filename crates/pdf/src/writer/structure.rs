@@ -90,6 +90,9 @@ struct ElementNode {
     kids: Vec<Kid>,
 }
 
+/// Marks the paragraphs that hold content without an element of its own.
+const CONTENT_PARAGRAPH: u32 = u32::MAX;
+
 /// Accumulates the logical structure tree of a tagged PDF document across pages.
 #[derive(Debug, Default)]
 pub struct StructureBuilder {
@@ -286,6 +289,32 @@ impl StructureBuilder {
 
         let parent = self.stack.last().map_or(root, |&(idx, _)| idx);
 
+        // PDF 2.0 allows no block in a paragraph or heading, and no run of text directly in the
+        // document (ISO 32005, Table 5).
+        let parent_role = self.enclosing_role(parent);
+        let is_text_block =
+            parent_role == Some(StructureRole::Paragraph) || heading_level(parent_role).is_some();
+        let pdf2_role = match eff_role {
+            Some(StructureRole::Paragraph | StructureRole::Div) if is_text_block => {
+                Some(StructureRole::Span)
+            }
+            Some(StructureRole::Span | StructureRole::Strong | StructureRole::Em)
+                if self.holds_blocks_only(parent) =>
+            {
+                Some(StructureRole::Paragraph)
+            }
+            // PDF 2.0 has another name for notes.
+            Some(StructureRole::Note) => Some(StructureRole::FeNote),
+            _ => None,
+        };
+        let eff_role = match pdf2_role.filter(|_| self.use_pdf2_ns) {
+            Some(role) => {
+                role.name().clone_into(&mut elem_name);
+                Some(role)
+            }
+            None => eff_role,
+        };
+
         // Avoid nesting a redundant top-level Document directly inside the synthetic Document root.
         if parent == 0
             && self.nodes[0].kids.is_empty()
@@ -411,6 +440,53 @@ impl StructureBuilder {
         }
     }
 
+    /// Returns the role of the closest element, from `idx` up, that is no plain group or text run.
+    fn enclosing_role(&self, idx: usize) -> Option<StructureRole> {
+        std::iter::successors(Some(idx), |&idx| self.nodes[idx].parent)
+            .filter_map(|idx| self.nodes[idx].role)
+            .find(|role| {
+                !matches!(
+                    role,
+                    StructureRole::Div
+                        | StructureRole::NonStruct
+                        | StructureRole::Span
+                        | StructureRole::Strong
+                        | StructureRole::Em
+                )
+            })
+    }
+
+    /// Returns whether `idx` is the document or a plain group directly in it.
+    fn holds_blocks_only(&self, idx: usize) -> bool {
+        matches!(
+            self.nodes[idx].role,
+            Some(StructureRole::Document | StructureRole::Div | StructureRole::NonStruct)
+        ) && self.enclosing_role(idx) == Some(StructureRole::Document)
+    }
+
+    /// Returns a `P` at the end of `document` for content that has no element of its own.
+    ///
+    /// PDF 2.0 allows no content directly in `Document` (ISO 32005, Table 5).
+    fn content_paragraph(&mut self, document: usize) -> usize {
+        if let Some(&Kid::Element(last)) = self.nodes[document].kids.last()
+            && self.nodes[last].source_index == CONTENT_PARAGRAPH
+        {
+            return last;
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(ElementNode {
+            name: "P".to_owned(),
+            role: Some(StructureRole::Paragraph),
+            parent: Some(document),
+            page_ref: None,
+            source_index: CONTENT_PARAGRAPH,
+            attrs: StructureAttributes::default(),
+            kids: Vec::new(),
+        });
+        self.nodes[document].kids.push(Kid::Element(idx));
+        idx
+    }
+
     /// Records a marked-content identifier (`MCID`) on `page_ref` (or inside Form `XObject`
     /// `stm_ref` when `Some`) under the current element and registers it in `/ParentTree`.
     pub(super) fn add_mcid_in_stream(
@@ -420,7 +496,10 @@ impl StructureBuilder {
         stm_ref: Option<ObjRef>,
         mcid: i64,
     ) -> Option<&str> {
-        let idx = self.current()?;
+        let mut idx = self.current()?;
+        if self.use_pdf2_ns && self.holds_blocks_only(idx) {
+            idx = self.content_paragraph(idx);
+        }
         let entries = self.page_parents.entry(stream_key).or_default();
         let slot = usize::try_from(mcid).ok()?;
         if entries.len() <= slot {
@@ -499,6 +578,135 @@ impl StructureBuilder {
         let key = self.alloc_object_key();
         self.object_parents.insert(key, link_idx);
         key
+    }
+
+    /// Renumbers headings so that they start at `H1` and never skip a level (ISO 14289-1, 7.4.2).
+    ///
+    /// The order and the nesting of the headings stay as they are. Returns the number of changes.
+    pub(super) fn normalize_headings(&mut self) -> usize {
+        let mut changed = 0;
+        let mut levels = HeadingLevels::default();
+        let mut pending = if self.nodes.is_empty() {
+            Vec::new()
+        } else {
+            vec![0]
+        };
+        while let Some(idx) = pending.pop() {
+            pending.extend(
+                self.nodes[idx]
+                    .kids
+                    .iter()
+                    .rev()
+                    .filter_map(|kid| match kid {
+                        Kid::Element(child) => Some(*child),
+                        _ => None,
+                    }),
+            );
+            let node = &mut self.nodes[idx];
+            let role = node.role.or_else(|| StructureRole::from_name(&node.name));
+            let Some(level) = heading_level(role) else {
+                continue;
+            };
+            let written = levels.next(level);
+            if written != level {
+                node.name = format!("H{written}");
+                node.role = StructureRole::from_name(&node.name);
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    /// Adds empty `TD` cells so that all rows of a table span the same number of columns, and cuts
+    /// row spans that reach below the last row (ISO 14289-1, 7.2; ISO 14289-2, 8.2.5.26).
+    pub(super) fn complete_table_rows(&mut self) {
+        const MAX_TABLE_COLS: usize = 1_024;
+        let tables: Vec<usize> = (0..self.nodes.len())
+            .filter(|&idx| self.nodes[idx].role == Some(StructureRole::Table))
+            .collect();
+        for table in tables {
+            let mut rows = Vec::new();
+            for group in self.element_kids(table) {
+                match self.nodes[group].role {
+                    Some(StructureRole::TableRow) => rows.push(group),
+                    Some(
+                        StructureRole::TableHead
+                        | StructureRole::TableBody
+                        | StructureRole::TableFoot,
+                    ) => rows.extend(
+                        self.element_kids(group)
+                            .into_iter()
+                            .filter(|&row| self.nodes[row].role == Some(StructureRole::TableRow)),
+                    ),
+                    _ => {}
+                }
+            }
+            // For each column, how many more rows a cell from above still covers.
+            let mut covered: Vec<u32> = Vec::new();
+            let mut used = Vec::with_capacity(rows.len());
+            for (number, &row) in rows.iter().enumerate() {
+                let rows_left = u32::try_from(rows.len() - number).unwrap_or(u32::MAX);
+                let mut filled: Vec<bool> = covered.iter().map(|&left| left > 0).collect();
+                for left in &mut covered {
+                    *left = left.saturating_sub(1);
+                }
+                let mut column = 0;
+                for cell in self.element_kids(row) {
+                    while filled.get(column).copied().unwrap_or(false) {
+                        column += 1;
+                    }
+                    let attrs = &mut self.nodes[cell].attrs;
+                    if attrs.row_span.is_some_and(|span| span > rows_left) {
+                        attrs.row_span = (rows_left > 1).then_some(rows_left);
+                    }
+                    let below = attrs.row_span.unwrap_or(1).max(1) - 1;
+                    let col_span =
+                        (attrs.col_span.unwrap_or(1).max(1) as usize).min(MAX_TABLE_COLS);
+                    let end = column.saturating_add(col_span).min(MAX_TABLE_COLS);
+                    if column >= end {
+                        break;
+                    }
+                    if filled.len() < end {
+                        filled.resize(end, false);
+                        covered.resize(end, 0);
+                    }
+                    filled[column..end].fill(true);
+                    for left in &mut covered[column..end] {
+                        *left = (*left).max(below);
+                    }
+                    column = end;
+                }
+                used.push(filled.iter().filter(|&&is_filled| is_filled).count());
+            }
+            let width = covered.len();
+            for (&row, used) in rows.iter().zip(used) {
+                for _ in used..width {
+                    let cell = self.nodes.len();
+                    self.nodes.push(ElementNode {
+                        name: StructureRole::TableData.name().to_owned(),
+                        role: Some(StructureRole::TableData),
+                        parent: Some(row),
+                        page_ref: self.nodes[row].page_ref,
+                        source_index: 0,
+                        attrs: StructureAttributes::default(),
+                        kids: Vec::new(),
+                    });
+                    self.nodes[row].kids.push(Kid::Element(cell));
+                }
+            }
+        }
+    }
+
+    /// Returns the structure elements directly inside an element.
+    fn element_kids(&self, idx: usize) -> Vec<usize> {
+        self.nodes[idx]
+            .kids
+            .iter()
+            .filter_map(|kid| match kid {
+                Kid::Element(child) => Some(*child),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Evaluates structure-tree conformance metrics into `state` before writing.
@@ -1212,7 +1420,26 @@ fn is_valid_sect_child(name: &str) -> bool {
     )
 }
 
-fn heading_level(role: Option<StructureRole>) -> Option<u8> {
+/// Turns the heading levels of a source into levels that start at 1 and never skip one.
+#[derive(Debug, Default)]
+pub(crate) struct HeadingLevels {
+    /// Open headings as `(level in the source, level written)`, from the outermost one.
+    open: Vec<(u8, u8)>,
+}
+
+impl HeadingLevels {
+    /// Returns the level (`1..=6`) to write for the next heading of the document.
+    pub(crate) fn next(&mut self, source: u8) -> u8 {
+        while self.open.last().is_some_and(|&(open, _)| open >= source) {
+            self.open.pop();
+        }
+        let written = self.open.last().map_or(1, |&(_, written)| (written + 1).min(6));
+        self.open.push((source, written));
+        written
+    }
+}
+
+pub(crate) fn heading_level(role: Option<StructureRole>) -> Option<u8> {
     match role? {
         StructureRole::H1 => Some(1),
         StructureRole::H2 => Some(2),
@@ -1221,5 +1448,63 @@ fn heading_level(role: Option<StructureRole>) -> Option<u8> {
         StructureRole::H5 => Some(5),
         StructureRole::H6 => Some(6),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(builder: &mut StructureBuilder, name: &str) -> usize {
+        builder
+            .begin_element(None, name, None, StructureAttributes::default())
+            .0
+    }
+
+    #[test]
+    fn headings_start_at_one_and_skip_no_level() {
+        let mut builder = StructureBuilder::new();
+        for name in ["H2", "H4", "H4", "H2"] {
+            element(&mut builder, name);
+            builder.end_element();
+        }
+        assert!(builder.normalize_headings() > 0);
+        let names: Vec<&str> = builder.nodes[1..].iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["H1", "H2", "H2", "H1"]);
+    }
+
+    #[test]
+    fn short_table_rows_get_empty_cells() {
+        let mut builder = StructureBuilder::new();
+        element(&mut builder, "Table");
+        let mut rows = Vec::new();
+        for cells in [3, 1] {
+            rows.push(element(&mut builder, "TR"));
+            for _ in 0..cells {
+                element(&mut builder, "TD");
+                builder.end_element();
+            }
+            builder.end_element();
+        }
+        builder.complete_table_rows();
+        let cells: Vec<usize> = rows
+            .iter()
+            .map(|&row| builder.nodes[row].kids.len())
+            .collect();
+        assert_eq!(cells, [3, 3]);
+    }
+
+    #[test]
+    fn pdf2_puts_loose_content_in_a_paragraph() {
+        let page = ObjRef::new(1, 0);
+        let mut builder = StructureBuilder::with_pdf2_namespace(true);
+        element(&mut builder, "Div");
+        let strong = element(&mut builder, "Strong");
+        assert_eq!(builder.nodes[strong].name, "P");
+        let inner = element(&mut builder, "P");
+        assert_eq!(builder.nodes[inner].name, "Span");
+        builder.end_element();
+        builder.end_element();
+        assert_eq!(builder.add_mcid_in_stream(0, page, None, 0), Some("P"));
     }
 }

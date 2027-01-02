@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rayon::prelude::*;
@@ -484,6 +485,8 @@ pub struct Book {
     reader: ReaderCss,
     /// The lock of a chapter is held while it is laid out, so that this happens once.
     layouts: Vec<Mutex<Option<Arc<ChapterLayout>>>>,
+    /// Lock-free per-chapter cached page counts encoded as `count + 1` (`0` means unknown).
+    chapter_counts: Vec<AtomicUsize>,
     pages: Cache<usize, PageContent>,
     /// Labels of a printed edition with the pages on which they start.
     labels: OnceLock<Vec<(usize, String)>>,
@@ -531,6 +534,7 @@ impl Book {
         Self {
             reader: ReaderCss::new(&layout.user_css, &shared.resources),
             layouts: shared.chapters.iter().map(|_| Mutex::new(None)).collect(),
+            chapter_counts: shared.chapters.iter().map(|_| AtomicUsize::new(0)).collect(),
             pages: Cache::new(shared.resources.limits.max_cache),
             labels: OnceLock::new(),
             explicit_cache,
@@ -632,7 +636,13 @@ impl Book {
     }
 
     fn cached_page_count(&self, chapter: usize) -> Option<usize> {
-        if let Some(known) = self
+        if let Some(slot) = self.chapter_counts.get(chapter) {
+            let encoded = slot.load(Ordering::Acquire);
+            if let Some(known) = encoded.checked_sub(1) {
+                return Some(known);
+            }
+        }
+        let found = if let Some(known) = self
             .layouts
             .get(chapter)?
             .lock()
@@ -640,27 +650,37 @@ impl Book {
             .as_ref()
             .map(|layout| layout.page_count())
         {
-            return Some(known);
-        }
-        let key = self.chapter_cache_key(chapter)?;
-        if let Some(cache) = &self.explicit_cache
-            && let Some(count) = cache.get(&key)
+            Some(known)
+        } else {
+            let key = self.chapter_cache_key(chapter)?;
+            if let Some(cache) = &self.explicit_cache
+                && let Some(count) = cache.get(&key)
+            {
+                Some(count)
+            } else if self
+                .shared
+                .uses_global_cache
+                .get(chapter)
+                .copied()
+                .unwrap_or(false)
+            {
+                LayoutCache::global().get(&key)
+            } else {
+                None
+            }
+        };
+        if let Some(count) = found
+            && let Some(slot) = self.chapter_counts.get(chapter)
         {
-            return Some(count);
+            slot.store(count.saturating_add(1), Ordering::Release);
         }
-        if self
-            .shared
-            .uses_global_cache
-            .get(chapter)
-            .copied()
-            .unwrap_or(false)
-        {
-            return LayoutCache::global().get(&key);
-        }
-        None
+        found
     }
 
     fn store_cached_page_count(&self, chapter: usize, page_count: usize) {
+        if let Some(slot) = self.chapter_counts.get(chapter) {
+            slot.store(page_count.saturating_add(1), Ordering::Release);
+        }
         let Some(key) = self.chapter_cache_key(chapter) else {
             return;
         };
@@ -762,6 +782,14 @@ impl Book {
         chapters: Range<usize>,
         cancel: &CancelToken,
     ) -> Result<Vec<usize>, Cancelled> {
+        // Fast path: answer from lock-free cached counts without launching Rayon tasks.
+        if let Some(all) = chapters
+            .clone()
+            .map(|c| self.cached_page_count(c))
+            .collect::<Option<Vec<usize>>>()
+        {
+            return Ok(all);
+        }
         let count = |chapter: usize| {
             cancel.check()?;
             if let Some(known) = self.cached_page_count(chapter) {
@@ -779,9 +807,22 @@ impl Book {
     /// Finds the chapter of a page and the number of the page in it.
     fn locate(&self, page: usize, cancel: &CancelToken) -> Result<(usize, usize), PageError> {
         let mut rest = page;
-        let (mut start, mut batch) = (0, 1);
-        while start < self.chapter_count() {
-            let end = (start + batch).min(self.chapter_count());
+        let chapter_count = self.chapter_count();
+        // Zero-allocation lock-free scan across all leading chapters whose counts are already known.
+        let mut start = 0;
+        while start < chapter_count {
+            let Some(count) = self.cached_page_count(start) else {
+                break;
+            };
+            if rest < count {
+                return Ok((start, rest));
+            }
+            rest -= count;
+            start += 1;
+        }
+        let mut batch = 1;
+        while start < chapter_count {
+            let end = (start + batch).min(chapter_count);
             for (index, count) in self.counts(start..end, cancel)?.into_iter().enumerate() {
                 if rest < count {
                     return Ok((start + index, rest));
@@ -2140,5 +2181,30 @@ mod tests {
                 && ul_lbl_lbody.contains(&(StructureRole::ListBody, 1)),
             "expected Lbl(0) and LBody(1): {ul_lbl_lbody:?}"
         );
+    }
+
+    #[test]
+    fn many_chapter_book_iterates_pages_without_parallel_cache_overhead() {
+        let mut builder = Book::builder(DocumentFormat::Epub);
+        for idx in 0..300 {
+            let html = format!(
+                "<html><body><h1>Chapter {}</h1><p>Paragraph text for chapter {}.</p></body></html>",
+                idx + 1,
+                idx + 1
+            );
+            builder = builder.chapter(Chapter::new(HtmlSource::new(
+                html,
+                format!("ch{idx:03}.xhtml"),
+            )));
+        }
+        let book = builder.build(&OpenOptions::default());
+        let cancel = CancelToken::new();
+        let total = book.page_count(&cancel).expect("count 300 chapters");
+        assert_eq!(total, 300);
+        for page in 0..total {
+            let (chap, own) = book.locate(page, &cancel).expect("locate cached chapter");
+            assert_eq!(chap, page);
+            assert_eq!(own, 0);
+        }
     }
 }

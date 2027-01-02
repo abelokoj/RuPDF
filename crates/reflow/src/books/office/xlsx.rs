@@ -13,12 +13,12 @@ use super::super::package::{Package, Relationships, related};
 use super::charts;
 use super::sheet_layout::{
     SheetOrientation, SheetPrintSetup, column_range_label, estimate_col_width_pt, paper_size_pt,
-    plan_sheet_layout,
+    plan_sheet_layout, push_run_over,
 };
 use super::{
     MAX_CELLS, MAX_CHAPTER_HTML_BYTES, MAX_COLS, MAX_DEPTH, MAX_MERGED_CELLS, MAX_ROWS, MAX_SHEETS,
     Theme, alpha_label, apply_shade, apply_tint, attr_local, attr_rel_id, emu_to_pt,
-    excel_serial_to_datetime, format_rgb, ooxml_metadata, parse_hex_rgb,
+    excel_serial_to_datetime, format_rgb, ooxml_alt_attribute, ooxml_metadata, parse_hex_rgb,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -97,6 +97,10 @@ const DEFAULT_INDEXED_COLORS: [[u8; 3]; 64] = [
     [0x33, 0x33, 0x99],
     [0x33, 0x33, 0x33],
 ];
+
+/// Empty styled cells further than this from the data do not make a sheet wider or taller.
+const MAX_STYLED_GAP_COLS: usize = 12;
+const MAX_STYLED_GAP_ROWS: usize = 12;
 
 /// Base style sheet for spreadsheet chapters.
 const BASE_CSS: &str = "body { font-family: \"Calibri\", sans-serif; font-size: 9.5pt; margin: 0; }
@@ -233,8 +237,10 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
         }
     }
 
-    let mut chapters = Vec::with_capacity(loaded_sheets.len());
-    let mut toc = Vec::with_capacity(loaded_sheets.len());
+    let sheet_count = loaded_sheets.len();
+    let mut has_content = false;
+    let mut chapters = Vec::with_capacity(sheet_count);
+    let mut toc = Vec::with_capacity(sheet_count);
 
     for ls in loaded_sheets {
         let Some(sheet_root) = ls.doc.root() else {
@@ -264,6 +270,14 @@ pub fn open(data: Arc<[u8]>, options: &OpenOptions) -> Result<Arc<dyn PagedDocum
         );
         // Drop the parsed worksheet XML document immediately after generating its HTML.
         drop(ls.doc);
+        // New workbooks often have unused sheets, which would only give blank pages.
+        let is_unused = !["<td", "<img", "<svg"]
+            .iter()
+            .any(|tag| body_html.contains(tag));
+        if is_unused && (has_content || ls.sheet_idx + 1 < sheet_count) {
+            continue;
+        }
+        has_content = true;
         let mut source = HtmlSource::xhtml(
             markup::document(
                 if doc_title.is_empty() {
@@ -683,6 +697,19 @@ impl WorkbookStyles {
         builtin_num_fmt(num_fmt_id)
     }
 
+    /// Returns whether an empty cell with this style shows anything: a colour or a border.
+    fn is_visible(&self, style_idx: Option<usize>) -> bool {
+        let Some(xf) = style_idx.and_then(|idx| self.xfs.get(idx)) else {
+            return false;
+        };
+        matches!(self.fills.get(xf.fill_id), Some(Some(_)))
+            || self.borders.get(xf.border_id).is_some_and(|border| {
+                [&border.top, &border.bottom, &border.left, &border.right]
+                    .into_iter()
+                    .any(Option::is_some)
+            })
+    }
+
     fn cell_css(&self, style_idx: Option<usize>, is_number: bool) -> Css {
         self.cell_css_scaled(style_idx, is_number, 1.0)
     }
@@ -692,6 +719,7 @@ impl WorkbookStyles {
         let Some(xf) = style_idx.and_then(|idx| self.xfs.get(idx)) else {
             if is_number {
                 css.set("text-align", "right");
+                css.set("white-space", "nowrap");
             }
             return css;
         };
@@ -989,9 +1017,8 @@ fn extract_anchor_objects(
             "pic" => {
                 let (pw, ph) = parse_xfrm_ext(child).unwrap_or((w, h));
                 let c_nv = child.child("nvPicPr").and_then(|n| n.child("cNvPr"));
-                let alt = c_nv
-                    .and_then(|c| attr_local(c, "descr").or_else(|| attr_local(c, "name")))
-                    .unwrap_or("");
+                let alt = ooxml_alt_attribute(c_nv);
+                let caption = c_nv.and_then(|c| attr_local(c, "descr")).unwrap_or("");
                 if let Some(blip) = child.child("blipFill").and_then(|b| b.child("blip"))
                     && let Some(rid) = attr_local(blip, "embed")
                     && let Some(rel) = dr_rels.get(rid)
@@ -999,9 +1026,8 @@ fn extract_anchor_objects(
                     && ctx.package.archive.contains(&rel.target)
                 {
                     let html = format!(
-                        "<img src=\"{}\" alt=\"{}\" style=\"width:{};height:{};max-width:none;display:block;\"/>",
+                        "<img src=\"{}\"{alt} style=\"width:{};height:{};max-width:none;display:block;\"/>",
                         escape_attribute(&address(&rel.target)),
-                        escape_attribute(alt),
                         Pt(pw.max(4.0)),
                         Pt(ph.max(4.0)),
                     );
@@ -1009,7 +1035,7 @@ fn extract_anchor_objects(
                         cell,
                         width_pt: pw.max(4.0),
                         height_pt: ph.max(4.0),
-                        caption: alt.to_owned(),
+                        caption: caption.to_owned(),
                         html,
                     });
                 }
@@ -1472,7 +1498,10 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
     let mut explicit_visible_rows: HashSet<usize> = HashSet::new();
     let mut cell_grid: BTreeMap<usize, HashMap<usize, CellData>> = BTreeMap::new();
     let mut max_populated_row: Option<usize> = None;
+    let mut styled_row: Option<usize> = None;
     let mut max_col = 0_usize;
+    // Column after the last empty cell that only has a colour or a border.
+    let mut styled_col = 0_usize;
     let mut total_cells = 0_usize;
     let mut truncated_rows = 0_usize;
     let mut truncated_cols = false;
@@ -1535,15 +1564,20 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                 let (content, is_number) = read_cell_value(c_node, style_idx, ctx);
                 let hyperlink = hyperlinks.remove(&(r_idx, c_idx));
                 if content.is_empty()
-                    && style_idx.is_none()
+                    && !ctx.styles.is_visible(style_idx)
                     && hyperlink.is_none()
                     && !is_merge_anchor
                 {
                     continue;
                 }
                 if !is_hidden && !hidden_cols.contains(&c_idx) {
-                    max_col = max_col.max(c_idx + 1);
-                    max_populated_row = Some(max_populated_row.map_or(r_idx, |m| m.max(r_idx)));
+                    if content.is_empty() && hyperlink.is_none() && !is_merge_anchor {
+                        styled_col = styled_col.max(c_idx + 1);
+                        styled_row = Some(styled_row.map_or(r_idx, |m| m.max(r_idx)));
+                    } else {
+                        max_col = max_col.max(c_idx + 1);
+                        max_populated_row = Some(max_populated_row.map_or(r_idx, |m| m.max(r_idx)));
+                    }
                 }
                 total_cells += 1;
                 if total_cells > MAX_CELLS {
@@ -1596,6 +1630,17 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
             cell_grid.entry(tr).or_default().entry(tc).or_default();
             max_col = max_col.max(tc + 1);
             max_populated_row = Some(max_populated_row.map_or(tr, |m| m.max(tr)));
+        }
+    }
+
+    // Some programs style whole rows or columns far past the data. Print such cells only near data.
+    if styled_col <= max_col + MAX_STYLED_GAP_COLS {
+        max_col = max_col.max(styled_col);
+    }
+    if let Some(sr) = styled_row {
+        let base_row = max_populated_row.unwrap_or(0);
+        if sr <= base_row.saturating_add(MAX_STYLED_GAP_ROWS) {
+            max_populated_row = Some(max_populated_row.map_or(sr, |m| m.max(sr)));
         }
     }
 
@@ -2050,6 +2095,26 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                         }
                         html.push('"');
                     }
+                    let wraps = cell
+                        .and_then(|cd| cd.style)
+                        .and_then(|idx| ctx.styles.xfs.get(idx))
+                        .is_some_and(|xf| xf.wrap_text);
+                    let has_text = cell.is_some_and(|cd| !cd.content.is_empty());
+                    let empty_after =
+                        if wraps || !has_text || band_merge_origins.contains_key(&(r_pos, bi)) {
+                            0
+                        } else {
+                            (bi + 1..band.vis_indices.len())
+                                .take_while(|&next| {
+                                    !band_covered.contains(&(r_pos, next))
+                                        && row_cells
+                                            .and_then(|rc| {
+                                                rc.get(&visible_cols[band.vis_indices[next]])
+                                            })
+                                            .is_none_or(|cd| cd.content.is_empty())
+                                })
+                                .count()
+                        };
                     if let Some(&(rowspan, colspan)) = band_merge_origins.get(&(r_pos, bi)) {
                         if colspan > 1 {
                             let _ = write!(html, " colspan=\"{colspan}\"");
@@ -2061,17 +2126,24 @@ fn render_sheet(root: Node<'_>, ctx: &SheetRenderCtx<'_>) -> (String, String) {
                     html.push('>');
                     if let Some(cd) = cell {
                         if !cd.content.is_empty() {
+                            let mut text = String::new();
                             if let Some(href) = &cd.hyperlink {
-                                let _ = write!(html, "<a href=\"{}\">", escape_attribute(href));
-                                cd.content.write_into(&mut html);
-                                html.push_str("</a>");
+                                let _ = write!(text, "<a href=\"{}\">", escape_attribute(href));
+                                cd.content.write_into(&mut text);
+                                text.push_str("</a>");
                             } else {
-                                cd.content.write_into(&mut html);
+                                cd.content.write_into(&mut text);
+                            }
+                            if empty_after > 0 {
+                                let widths = &band.widths_pt[bi..=bi + empty_after];
+                                push_run_over(&mut html, widths, &text);
+                            } else {
+                                html.push_str(&text);
                             }
                         }
                         if is_primary_occurrence {
                             for dr_html in &cd.drawings {
-                                html.push_str(dr_html);
+                                push_run_over(&mut html, &band.widths_pt[bi..=bi], dr_html);
                             }
                         }
                     }

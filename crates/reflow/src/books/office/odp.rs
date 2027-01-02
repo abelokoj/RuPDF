@@ -18,7 +18,7 @@ use super::odt::{
 };
 use super::{
     MAX_COLS, MAX_DEPTH, MAX_ROWS, MAX_SHAPES, MAX_SLIDES, NotesPlacement, attr_local,
-    check_manifest_encryption, odf_metadata,
+    check_manifest_encryption, odf_alt_attribute, odf_metadata,
 };
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
 use crate::{OpenOptions, ReflowError};
@@ -29,7 +29,7 @@ const MAX_SPACES: usize = 256;
 /// Base style sheet for `ODP` slide chapters.
 const SLIDE_CSS: &str = "html, body { margin: 0; padding: 0; font-family: sans-serif; font-size: 16pt; }
 div.slide { position: relative; overflow: hidden; box-sizing: border-box; background-color: #ffffff; }
-div.shape { position: absolute; box-sizing: border-box; overflow: hidden; padding: 3pt 5pt; }
+div.shape { position: absolute; box-sizing: border-box; overflow: visible; padding: 3pt 5pt; }
 div.shape p { margin: 0 0 4pt 0; }
 table.odp-table { border-collapse: collapse; width: 100%; height: 100%; table-layout: fixed; }
 table.odp-table td { border: 0.75pt solid #888; padding: 3pt 5pt; vertical-align: middle; font-size: 12pt; }
@@ -843,9 +843,10 @@ fn render_frame(
     {
         let path = normalize_name(href);
         if ctx.package.archive.contains(&path) {
+            let alt = odf_alt_attribute(frame);
             let _ = write!(
                 out,
-                "<div class=\"shape\"{}><img src=\"{}\" alt=\"\" style=\"width:100%;height:100%;display:block;\"/></div>",
+                "<div class=\"shape\"{}><img src=\"{}\"{alt} style=\"width:100%;height:100%;display:block;\"/></div>",
                 css.attribute(),
                 escape_attribute(&address(&path))
             );

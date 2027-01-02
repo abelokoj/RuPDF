@@ -20,14 +20,16 @@ use rupdf_display::StructureRole;
 
 use super::error::InteractiveError;
 use super::read;
+use crate::PdfDocument;
 use crate::content::{
     Operation, OperationParser, PathPainting, Properties, TextItem, write_operations,
 };
+use crate::resource::LoaderOptions;
 use crate::syntax::{
     Dict, Edit, File, Name, ObjRef, Object, Page, PdfString, Stream, decode_pdf_doc,
     read_name_tree, read_number_tree, write_name_tree, write_number_tree,
 };
-use crate::writer::XmpPacket;
+use crate::writer::{HeadingLevels, XmpPacket, heading_level};
 
 /// Maximum structure elements visited when reading an existing `/StructTreeRoot`.
 const MAX_TREE_NODES: usize = 100_000;
@@ -569,6 +571,29 @@ impl TagEditor {
             }
         }
         out
+    }
+
+    /// Renumbers headings so that they start at `H1` and never skip a level.
+    ///
+    /// Returns the number of changed headings.
+    pub fn normalize_headings(&mut self) -> usize {
+        let mut levels = HeadingLevels::default();
+        let changes: Vec<(TagNodeId, String)> = self
+            .preorder()
+            .into_iter()
+            .filter_map(|(_, node)| {
+                let level = heading_level(StructureRole::from_name(&node.role))?;
+                let written = levels.next(level);
+                (written != level).then(|| (node.id, format!("H{written}")))
+            })
+            .collect();
+        let changed = changes.len();
+        for (id, role) in changes {
+            if let Ok(node) = self.node_mut(id) {
+                node.role = role;
+            }
+        }
+        changed
     }
 
     /// Formats the structure tree as an indented plain-text outline for inspection.
@@ -1176,6 +1201,165 @@ pub struct AutoTagReport {
     pub skipped_already_tagged: bool,
 }
 
+/// Gives a tagged file what PDF/UA-2 asks for beyond PDF/UA-1.
+///
+/// The file becomes PDF 2.0 (ISO 14289-2, 6.1), its tags get the PDF 2.0 name space (8.2.5.2), and
+/// links and bookmarks inside the document also point at a tag (8.8).
+#[must_use]
+pub fn upgrade_tags_to_pdf2(file: &File) -> File {
+    let mut edit = Edit::new(file);
+    let root = file.root();
+    let Some(tree_id) = root.get("StructTreeRoot").and_then(Object::as_reference) else {
+        return file.clone();
+    };
+    edit.update_root(|root| {
+        root.set("Version", Object::name("2.0"));
+    });
+    // Reuse an existing PDF 2.0 standard structure namespace so repeated upgrades stay idempotent.
+    let existing_ns = file
+        .object(tree_id)
+        .as_dict()
+        .and_then(|tree| file.get(tree, "Namespaces").as_array().cloned())
+        .and_then(|spaces| {
+            spaces.iter().find_map(|entry| {
+                let ns_ref = entry.as_reference()?;
+                let ns_dict = file.object(ns_ref).as_dict()?;
+                let uri = file.get(ns_dict, "NS").as_string()?.to_text();
+                (uri == "http://iso.org/pdf2/ssn").then_some(ns_ref)
+            })
+        });
+    let (namespace, added_namespace) = if let Some(ns_ref) = existing_ns {
+        (ns_ref, false)
+    } else {
+        let mut ns = Dict::new();
+        ns.set("Type", Object::name("Namespace"));
+        ns.set("NS", PdfString::from_text("http://iso.org/pdf2/ssn"));
+        (edit.add(ns), true)
+    };
+
+    let page_numbers: HashMap<u32, usize> = (0..file.page_count())
+        .filter_map(|idx| Some((file.page(idx).ok()?.id()?.number, idx)))
+        .collect();
+    let mut first_tags: HashMap<usize, ObjRef> = HashMap::new();
+    let mut stack = Vec::new();
+    let mut seen = HashSet::new();
+    let mut ids = Vec::new();
+    if let Some(kids) = file
+        .object(tree_id)
+        .as_dict()
+        .and_then(|d| d.get("K").cloned())
+    {
+        stack.push(kids);
+    }
+    while let Some(kid) = stack.pop() {
+        if let Object::Array(items) = &kid {
+            stack.extend(items.iter().rev().cloned());
+            continue;
+        }
+        let Some(id) = kid.as_reference() else {
+            continue;
+        };
+        if !seen.insert(id) {
+            continue;
+        }
+        match file.object(id) {
+            Object::Array(items) => stack.extend(items.iter().rev().cloned()),
+            Object::Dict(dict) if dict.contains_key("S") => {
+                if let Some(page) = dict
+                    .get("Pg")
+                    .and_then(Object::as_reference)
+                    .and_then(|page| page_numbers.get(&page.number))
+                {
+                    first_tags.entry(*page).or_insert(id);
+                }
+                if let Some(kids) = dict.get("K") {
+                    stack.push(kids.clone());
+                }
+                ids.push(id);
+            }
+            _ => {}
+        }
+    }
+    for id in ids {
+        let Object::Dict(dict) = file.object(id) else {
+            continue;
+        };
+        let is_note = dict
+            .get("S")
+            .and_then(Object::as_name)
+            .is_some_and(|s| *s == "Note");
+        let missing_ns = !dict.contains_key("NS");
+        if !missing_ns && !is_note {
+            continue;
+        }
+        let mut dict = Dict::clone(&dict);
+        // PDF 2.0 has another name for notes.
+        if is_note {
+            dict.set("S", Object::name("FENote"));
+        }
+        if missing_ns {
+            dict.set("NS", namespace);
+        }
+        edit.set(id, dict);
+    }
+    if added_namespace && let Some(mut tree) = file.object(tree_id).as_dict().cloned() {
+        let mut spaces = match file.get(&tree, "Namespaces") {
+            Object::Array(items) => Vec::clone(&items),
+            _ => Vec::new(),
+        };
+        spaces.push(Object::Reference(namespace));
+        tree.set("Namespaces", spaces);
+        edit.set(tree_id, tree);
+    }
+
+    let document = PdfDocument::new(file.clone(), LoaderOptions::default());
+    for id in file.object_ids() {
+        let Object::Dict(dict) = file.object(id) else {
+            continue;
+        };
+        // Links and bookmarks have a `Dest`, or a `GoTo` action in `A`.
+        let is_link = file
+            .get(&dict, "Subtype")
+            .as_name()
+            .is_some_and(|name| *name == "Link");
+        if !is_link && !(dict.contains_key("Title") && dict.contains_key("Parent")) {
+            continue;
+        }
+        let action = file.get(&dict, "A").as_dict().cloned();
+        let goal = match &action {
+            Some(action)
+                if file
+                    .get(action, "S")
+                    .as_name()
+                    .is_some_and(|s| *s == "GoTo")
+                    && !action.contains_key("SD") =>
+            {
+                action.get("D").cloned()
+            }
+            Some(_) => None,
+            None => dict.get("Dest").cloned(),
+        };
+        let Some(goal) = goal else {
+            continue;
+        };
+        let Some(&tag) = document
+            .destination(&goal)
+            .and_then(|place| first_tags.get(&place.page))
+        else {
+            continue;
+        };
+        let mut action = action.unwrap_or_default();
+        action.set("S", Object::name("GoTo"));
+        action.set("D", goal);
+        action.set("SD", vec![Object::Reference(tag), Object::name("Fit")]);
+        let mut dict = Dict::clone(&dict);
+        dict.remove("Dest");
+        dict.set("A", Object::Dict(Arc::new(action)));
+        edit.set(id, dict);
+    }
+    edit.commit()
+}
+
 /// Automatically tags an untagged PDF using layout heuristics (monotonic headings `H1`..=`H6`,
 /// bullet/numbered lists `L`/`LI`, aligned tables `Table`/`TR`/`TH`/`TD`, link annotations via
 /// `Link` `/OBJR`, text runs for `P`, genuine raster images for `Figure`, and decorative vector
@@ -1224,6 +1408,24 @@ pub fn auto_tag_pdf(
 
     let body_size = median_font_size(&mut all_font_sizes).unwrap_or(11.0);
 
+    // Descriptions that people wrote are worth more than the old tags, so keep them.
+    let mut old_alts: HashMap<usize, HashMap<i64, String>> = HashMap::new();
+    if already_tagged {
+        for (_, node) in TagEditor::load(file).preorder() {
+            let Some(alt) = node.alt.as_ref().filter(|alt| !alt.trim().is_empty()) else {
+                continue;
+            };
+            for kid in &node.kids {
+                if let TagChild::Mcid { page, mcid } = *kid {
+                    old_alts
+                        .entry(page)
+                        .or_default()
+                        .insert(i64::from(mcid), alt.clone());
+                }
+            }
+        }
+    }
+
     // Phase 1: Parse each page into structured elements with positioned text runs.
     let mut parsed_pages: Vec<ParsedPage> = Vec::with_capacity(page_count);
     for (page_idx, ops) in page_ops.into_iter().enumerate() {
@@ -1232,6 +1434,7 @@ pub fn auto_tag_pdf(
         let mcid_prop_names = collect_mcid_property_names(file, &page);
         let parsed = parse_page_segments(
             &ops,
+            old_alts.get(&page_idx),
             page_boxes[page_idx],
             &xobject_kinds,
             &mcid_prop_names,
@@ -1292,6 +1495,7 @@ pub fn auto_tag_pdf(
         report.total_mcids += emitted.mcid_count;
 
         let mut active_list: Option<TagNodeId> = None;
+        let mut last_described: Option<(TagNodeId, &str)> = None;
         let mut emitted_tables: HashSet<usize> = HashSet::new();
 
         for item in &emitted.items {
@@ -1322,11 +1526,20 @@ pub fn auto_tag_pdf(
                     editor.set_page_mcids(node, Some(page_idx), vec![*mcid])?;
                     report.paragraphs += 1;
                 }
-                EmittedItem::Figure { mcid } => {
+                EmittedItem::Figure { mcid, alt: old_alt } => {
                     active_list = None;
+                    // The parts of a picture that the author described once stay one figure.
+                    if let Some((node, described)) = last_described
+                        && old_alt.as_deref() == Some(described)
+                        && let Ok(part) = i32::try_from(*mcid)
+                    {
+                        editor.add_mcid(node, page_idx, part)?;
+                        continue;
+                    }
                     let node = editor.add_child(doc_root, "Figure")?;
                     editor.set_page_mcids(node, Some(page_idx), vec![*mcid])?;
-                    if let Some(alt) = default_alt {
+                    last_described = old_alt.as_deref().map(|alt| (node, alt));
+                    if let Some(alt) = old_alt.as_deref().or(default_alt) {
                         editor.set_alt_text(node, Some(alt.to_owned()))?;
                     } else {
                         report.figures_missing_alt.push(node);
@@ -1522,7 +1735,10 @@ enum PageElem {
         saw_preserved_marked: bool,
         parts: Vec<TextBlockPart>,
     },
-    Figure(Operation),
+    Figure {
+        op: Operation,
+        alt: Option<String>,
+    },
     FormText {
         op: Operation,
         kind: DetectedKind,
@@ -1541,7 +1757,7 @@ enum EmittedItem {
     Heading { level: u8, mcid: i64 },
     Paragraph { mcid: i64 },
     ListItem { mcid: i64 },
-    Figure { mcid: i64 },
+    Figure { mcid: i64, alt: Option<String> },
     Table { table_idx: usize },
 }
 
@@ -1564,14 +1780,30 @@ enum XObjectTagKind {
 #[derive(Debug, Clone, Copy)]
 struct MarkedFrame {
     strip: bool,
+    /// Old number of this sequence, to find the description by the author.
+    old_mcid: Option<i64>,
     is_artifact: bool,
 }
 
-fn has_mcid_property(properties: Option<&Properties>, mcid_prop_names: &HashSet<Name>) -> bool {
+fn has_mcid_property(properties: Option<&Properties>, mcid_prop_map: &HashMap<Name, i64>) -> bool {
     match properties {
         Some(Properties::Inline(dict)) => dict.contains_key("MCID"),
-        Some(Properties::Named(name)) => mcid_prop_names.contains(name),
+        Some(Properties::Named(name)) => mcid_prop_map.contains_key(name),
         None => false,
+    }
+}
+
+fn mcid_from_properties(
+    properties: Option<&Properties>,
+    mcid_prop_map: &HashMap<Name, i64>,
+) -> Option<i64> {
+    match properties {
+        Some(Properties::Inline(dict)) => match dict.get("MCID") {
+            Some(Object::Int(mcid)) => Some(*mcid),
+            _ => None,
+        },
+        Some(Properties::Named(name)) => mcid_prop_map.get(name).copied(),
+        None => None,
     }
 }
 
@@ -1659,10 +1891,18 @@ struct ParseState<'a> {
     leading: f32,
     body_size: f32,
     options: &'a AutoTagOptions,
-    mcid_prop_names: &'a HashSet<Name>,
+    mcid_prop_names: &'a HashMap<Name, i64>,
     marked_stack: Vec<MarkedFrame>,
     artifact_depth: usize,
     runs: Vec<TextRunInfo>,
+}
+
+impl ParseState<'_> {
+    /// Returns the description that the old tags gave to the current content.
+    fn old_alt(&self, alts: Option<&HashMap<i64, String>>) -> Option<String> {
+        let mcid = self.marked_stack.iter().rev().find_map(|f| f.old_mcid)?;
+        alts?.get(&mcid).cloned()
+    }
 }
 
 fn parse_text_block(block_ops: &[Operation], state: &mut ParseState<'_>) -> PageElem {
@@ -1705,6 +1945,7 @@ fn parse_text_block(block_ops: &[Operation], state: &mut ParseState<'_>) -> Page
                 if has_mcid_property(properties.as_ref(), state.mcid_prop_names) {
                     state.marked_stack.push(MarkedFrame {
                         strip: true,
+                        old_mcid: mcid_from_properties(properties.as_ref(), state.mcid_prop_names),
                         is_artifact: false,
                     });
                 } else {
@@ -1719,6 +1960,7 @@ fn parse_text_block(block_ops: &[Operation], state: &mut ParseState<'_>) -> Page
                     let is_artifact = *tag == "Artifact";
                     state.marked_stack.push(MarkedFrame {
                         strip: false,
+                        old_mcid: None,
                         is_artifact,
                     });
                     if is_artifact {
@@ -1912,9 +2154,10 @@ fn parse_text_block(block_ops: &[Operation], state: &mut ParseState<'_>) -> Page
 
 fn parse_page_segments(
     ops: &[Operation],
+    old_alts: Option<&HashMap<i64, String>>,
     media_box: Rect,
     xobject_kinds: &HashMap<Name, XObjectTagKind>,
-    mcid_prop_names: &HashSet<Name>,
+    mcid_prop_names: &HashMap<Name, i64>,
     body_size: f32,
     options: &AutoTagOptions,
 ) -> ParsedPage {
@@ -1966,12 +2209,14 @@ fn parse_page_segments(
                 if has_mcid_property(properties.as_ref(), mcid_prop_names) {
                     state.marked_stack.push(MarkedFrame {
                         strip: true,
+                        old_mcid: mcid_from_properties(properties.as_ref(), mcid_prop_names),
                         is_artifact: false,
                     });
                 } else {
                     let is_artifact = *tag == "Artifact";
                     state.marked_stack.push(MarkedFrame {
                         strip: false,
+                        old_mcid: None,
                         is_artifact,
                     });
                     if is_artifact {
@@ -2014,7 +2259,10 @@ fn parse_page_segments(
             Operation::XObject(name) if state.artifact_depth == 0 => {
                 match xobject_kinds.get(name).copied() {
                     Some(XObjectTagKind::Image | XObjectTagKind::Form(DetectedKind::Figure)) => {
-                        elems.push(PageElem::Figure(ops[i].clone()));
+                        elems.push(PageElem::Figure {
+                            op: ops[i].clone(),
+                            alt: state.old_alt(old_alts),
+                        });
                     }
                     Some(XObjectTagKind::Form(kind)) => {
                         elems.push(PageElem::FormText {
@@ -2032,7 +2280,10 @@ fn parse_page_segments(
                 i += 1;
             }
             Operation::InlineImage(_) if state.artifact_depth == 0 => {
-                elems.push(PageElem::Figure(ops[i].clone()));
+                elems.push(PageElem::Figure {
+                    op: ops[i].clone(),
+                    alt: state.old_alt(old_alts),
+                });
                 i += 1;
             }
             Operation::Shading(_) if state.artifact_depth == 0 => {
@@ -2439,6 +2690,9 @@ fn normalize_document_headings(pages: &mut [ParsedPage]) {
     }
 }
 
+/// More pictures than this on one page are the parts of one drawing, so they become one figure.
+const MAX_FIGURES_PER_PAGE: usize = 20;
+
 struct EmitPageState {
     next_mcid: i64,
     artifacts: usize,
@@ -2456,16 +2710,57 @@ fn emit_tagged_page_operations(parsed: &ParsedPage, body_size: f32) -> EmittedPa
         table_cell_mcids: HashMap::new(),
     };
 
+    let figures = parsed
+        .elems
+        .iter()
+        .filter(|elem| matches!(elem, PageElem::Figure { .. }))
+        .count();
+    let join_figures = figures > MAX_FIGURES_PER_PAGE;
+    let mut in_figure = false;
+    let mut open_figure_alt: Option<&str> = None;
     for elem in &parsed.elems {
+        if in_figure {
+            match elem {
+                PageElem::Figure { op, alt }
+                    if alt.is_none() || alt.as_deref() == open_figure_alt =>
+                {
+                    emit.out.push(op.clone());
+                    continue;
+                }
+                PageElem::VectorArtifact(vops) => {
+                    emit.out.extend(vops.iter().cloned());
+                    continue;
+                }
+                PageElem::RawOp(op)
+                    if !matches!(op, Operation::BeginMarked { .. } | Operation::EndMarked) =>
+                {
+                    emit.out.push(op.clone());
+                    continue;
+                }
+                _ => {
+                    emit.out.push(Operation::EndMarked);
+                    in_figure = false;
+                    open_figure_alt = None;
+                }
+            }
+        }
         match elem {
             PageElem::RawOp(op) => emit.out.push(op.clone()),
-            PageElem::Figure(op) => {
+            PageElem::Figure { op, alt } => {
                 let mcid = emit.next_mcid;
                 emit.next_mcid += 1;
                 emit.out.push(make_bdc("Figure", mcid));
                 emit.out.push(op.clone());
-                emit.out.push(Operation::EndMarked);
-                emit.items.push(EmittedItem::Figure { mcid });
+                if join_figures {
+                    in_figure = true;
+                    open_figure_alt = alt.as_deref();
+                } else {
+                    emit.out.push(Operation::EndMarked);
+                }
+                emit.items.push(EmittedItem::Figure {
+                    mcid,
+                    alt: alt.clone(),
+                });
             }
             PageElem::FormText { op, kind } => {
                 let mcid = emit.next_mcid;
@@ -2479,7 +2774,9 @@ fn emit_tagged_page_operations(parsed: &ParsedPage, body_size: f32) -> EmittedPa
                     }
                     DetectedKind::Paragraph => emit.items.push(EmittedItem::Paragraph { mcid }),
                     DetectedKind::ListItem => emit.items.push(EmittedItem::ListItem { mcid }),
-                    DetectedKind::Figure => emit.items.push(EmittedItem::Figure { mcid }),
+                    DetectedKind::Figure => {
+                        emit.items.push(EmittedItem::Figure { mcid, alt: None });
+                    }
                 }
             }
             PageElem::VectorArtifact(vops) => {
@@ -2503,6 +2800,10 @@ fn emit_tagged_page_operations(parsed: &ParsedPage, body_size: f32) -> EmittedPa
                 );
             }
         }
+    }
+
+    if in_figure {
+        emit.out.push(Operation::EndMarked);
     }
 
     EmittedPage {
@@ -2922,8 +3223,8 @@ fn read_page_content(file: &File, page: &Page) -> Vec<u8> {
     out
 }
 
-fn collect_mcid_property_names(file: &File, page: &Page) -> HashSet<Name> {
-    let mut names = HashSet::new();
+fn collect_mcid_property_names(file: &File, page: &Page) -> HashMap<Name, i64> {
+    let mut names = HashMap::new();
     let Some(res_obj) = page.attribute("Resources") else {
         return names;
     };
@@ -2932,12 +3233,10 @@ fn collect_mcid_property_names(file: &File, page: &Page) -> HashSet<Name> {
     };
     if let Some(props) = file.get(&res, "Properties").as_dict() {
         for (name, val) in props.iter() {
-            if file
-                .resolve(val)
-                .as_dict()
-                .is_some_and(|d| d.contains_key("MCID"))
+            if let Some(dict) = file.resolve(val).as_dict()
+                && let Some(Object::Int(mcid)) = dict.get("MCID")
             {
-                names.insert(name.clone());
+                names.insert(name.clone(), *mcid);
             }
         }
     }
@@ -3644,5 +3943,31 @@ BT /F1 10 Tf 280 30 Td (Page 2 of 2) Tj ET";
         let (_, skipped_report) =
             auto_tag_pdf(&tagged, &AutoTagOptions::default()).expect("preserves");
         assert!(skipped_report.skipped_already_tagged);
+    }
+
+    #[test]
+    fn upgrade_to_pdf2_adds_the_name_space_idempotently() {
+        let file = make_untagged_pdf("BT /F1 24 Tf 72 700 Td (Hello) Tj ET");
+        let (tagged, _) = auto_tag_pdf(&file, &AutoTagOptions::default()).expect("auto-tags");
+        let upgraded = upgrade_tags_to_pdf2(&tagged);
+        let root = upgraded.root();
+        assert_eq!(upgraded.get(&root, "Version"), Object::name("2.0"));
+        let tree = upgraded.get(&root, "StructTreeRoot");
+        let ns_count = tree
+            .as_dict()
+            .and_then(|t| upgraded.get(t, "Namespaces").as_array().cloned())
+            .map_or(0, |a| a.len());
+        assert_eq!(ns_count, 1);
+
+        let upgraded_twice = upgrade_tags_to_pdf2(&upgraded);
+        let tree2 = upgraded_twice.get(&upgraded_twice.root(), "StructTreeRoot");
+        let ns_count2 = tree2
+            .as_dict()
+            .and_then(|t| upgraded_twice.get(t, "Namespaces").as_array().cloned())
+            .map_or(0, |a| a.len());
+        assert_eq!(
+            ns_count2, 1,
+            "repeated upgrade must not duplicate /Namespaces"
+        );
     }
 }

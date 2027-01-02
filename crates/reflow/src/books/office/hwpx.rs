@@ -13,8 +13,8 @@ use super::super::markup::{self, Css, Pt, address, font_family, push_text, squee
 use super::super::math::hwpx_eq_to_mathml;
 use super::super::package::Package;
 use super::{
-    MAX_COLS, MAX_DEPTH, MAX_ROWS, alpha_label, attr_local, check_manifest_encryption, format_rgb,
-    hwp_to_pt, parse_hex_rgb, roman,
+    MAX_COLS, MAX_DEPTH, MAX_ROWS, alpha_label, alt_attribute, attr_local,
+    check_manifest_encryption, format_rgb, hwp_to_pt, parse_hex_rgb, roman,
 };
 use crate::fixed::uri;
 use crate::html::{Book, Chapter, HtmlSource, PageSizing, TocEntry};
@@ -1497,7 +1497,10 @@ impl SectionRenderer<'_> {
                         *link_open = false;
                     }
                 }
-                "footNote" | "endNote" => {
+                // A field can hold a note of its own, such as a memo.
+                "footNote" | "endNote" | "fieldBegin"
+                    if !child.matches("fieldBegin") || child.child("subList").is_some() =>
+                {
                     let num = self.notes.len() + 1;
                     let id = format!("hwpx-note-{num}");
                     let mut note_html = String::new();
@@ -1548,9 +1551,15 @@ impl SectionRenderer<'_> {
                     css.set("height", Pt(hwp_to_pt(h)));
                 }
             }
+            // The program writes this comment itself, unless a person replaces it.
+            let comment = pic
+                .child("shapeComment")
+                .map(|node| squeeze(&node.text()))
+                .filter(|text| !text.starts_with("그림입니다"));
+            let alt = alt_attribute(comment.as_deref());
             let _ = write!(
                 out,
-                "<img src=\"{}\" alt=\"\"{}/>",
+                "<img src=\"{}\"{alt}{}/>",
                 escape_attribute(&address(path)),
                 css.attribute()
             );

@@ -30,6 +30,7 @@ use rupdf_pdf::PdfDocument;
 use rupdf_pdf::content::{Operation, OperationParser, Properties, page_usage, write_operations};
 use rupdf_pdf::interactive::{
     AutoTagOptions, TagChild, TagEditor, TagNodeId, TagOverwritePolicy, auto_tag_pdf,
+    upgrade_tags_to_pdf2,
 };
 use rupdf_pdf::protect::{
     ActionPolicy, AttachmentCheck, ExtendedPdfAProfile, IccRecolorOptions, PdfAConvertOptions,
@@ -1016,7 +1017,7 @@ fn apply_document_title_and_xmp(
     edit.commit()
 }
 
-fn parse_pdfua_level(raw: &str) -> CliResult<PdfUaLevel> {
+pub(crate) fn parse_pdfua_level(raw: &str) -> CliResult<PdfUaLevel> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "ua1" | "ua-1" | "pdfua-1" | "pdf/ua-1" => Ok(PdfUaLevel::Ua1),
         "2" | "ua2" | "ua-2" | "pdfua-2" | "pdf/ua-2" => Ok(PdfUaLevel::Ua2),
@@ -1604,7 +1605,7 @@ pub(crate) fn run_pdfua(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
     }
 
     let mut editor = TagEditor::load(&file);
-    let mut editor_dirty = false;
+    let mut editor_dirty = editor.normalize_headings() > 0;
     let mut answers_title: Option<String> = None;
     let mut answers_applied: Option<TagAnswersApplied> = None;
     if let Some(ans_path) = answers_path {
@@ -1637,6 +1638,10 @@ pub(crate) fn run_pdfua(args: &[String], io: &mut RunIo<'_>) -> CliResult<u8> {
         .or(answers_title);
     if let Some(ref title_text) = title_override {
         file = apply_document_title_and_xmp(&file, Some(title_text), None);
+    }
+
+    if target_level == PdfUaLevel::Ua2 {
+        file = upgrade_tags_to_pdf2(&file);
     }
 
     let missing_alt = collect_missing_alt_figures(&editor);

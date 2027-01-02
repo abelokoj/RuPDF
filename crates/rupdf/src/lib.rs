@@ -131,6 +131,7 @@ pub use reflow_bridge::{ReflowMode, ReflowOptions, reflow_document, reflow_docum
 pub use validate::{ValidationReport, validate_pdf, validate_pdf_detailed};
 pub use write::{
     ConversionPreset, Sink, convert_document, convert_document_with_preset, create_writer,
+    document_info,
 };
 #[cfg(feature = "pdf")]
 pub use write::{convert_document_to_pdf, create_pdf_writer};

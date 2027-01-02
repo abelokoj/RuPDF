@@ -1,10 +1,11 @@
 //! `rupdf convert` -- batch multi-format document conversion with task presets.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rupdf::{ConversionPreset, Document, Sink, convert_document};
 use rupdf_core::options::Options;
+use rupdf_display::MetadataKey;
 use rupdf_ocr::{
     LanguageSpec, OcrDocumentResult, OcrEngineKind, OcrOptions, OcrScope, OcrWriteOptions,
     ocr_display_list, ocr_document, write_ocr_output,
@@ -15,6 +16,7 @@ use rupdf_output::{
 use rupdf_pdf::protect::{ExtendedPdfAProfile, PdfAConvertOptions, convert_to_pdfa};
 use rupdf_pdf::syntax::write::{WriteOptions as PdfSyntaxWriteOptions, write as write_pdf_bytes};
 use rupdf_pdf::syntax::{File as PdfFile, OpenOptions as PdfOpenOptions};
+use rupdf_pdf::writer::{Conformance, check_conformance};
 use rupdf_stext::{StextOptions, TextPage};
 use serde_json::json;
 
@@ -22,6 +24,7 @@ use crate::args::{FlagSpec, LongFlag, ParsedArgs};
 use crate::commands::draw::{
     CliOcrEngineRequest, build_ocr_engine, load_optional_ocr_font, resolve_ocr_model_dirs,
 };
+use crate::commands::phase19_20_cmds::parse_pdfua_level;
 use crate::error::{CliError, CliResult};
 use crate::output_fmt::{
     AtomicOutputPath, OpenOptionFlags, RunIo, TargetFormat, build_open_options,
@@ -42,6 +45,8 @@ const CONVERT_LONG: &[LongFlag] = &[
     LongFlag::value("font"),
     LongFlag::value("pdfa"),
     LongFlag::value("pdfua"),
+    LongFlag::value("title"),
+    LongFlag::value("lang"),
     LongFlag::value("preset"),
     LongFlag::value("order"),
     LongFlag::switch("keep-hyphens"),
@@ -413,24 +418,68 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                 } else {
                     WriterOptions::from(Options::parse(&joined)?)
                 };
+                let cli_title = parsed
+                    .long_value("title")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let cli_lang = parsed
+                    .long_value("lang")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let mut pdf_ua = None;
+                if fmt == OutputFormat::Pdf {
+                    if let Some(title) = cli_title {
+                        writer_opts.options.set("title", title);
+                    }
+                    if let Some(lang) = cli_lang {
+                        writer_opts.options.set("language", lang);
+                    }
+                    pdf_ua = writer_opts
+                        .options
+                        .get("pdfua")
+                        .map(parse_pdfua_level)
+                        .transpose()?;
+                }
+                let has_doc_title = doc
+                    .metadata(MetadataKey::Title)
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if pdf_ua.is_some()
+                    && writer_opts.options.get("title").is_none()
+                    && !has_doc_title
+                    && let Some(stem) = Path::new(input_path).file_stem()
+                {
+                    let stem = stem.to_string_lossy();
+                    record_convert_warning(
+                        io,
+                        &mut warnings,
+                        format!("the document has no title; used {stem:?} (--title sets another)"),
+                    )?;
+                    writer_opts.options.set("title", stem);
+                }
                 writer_opts.limits = doc.limits();
                 writer_opts.cancel = doc.cancel_token().clone();
                 let writer_diagnostics = writer_opts.diagnostics.clone();
 
                 let linearize_web_pdf =
                     preset == Some(ConversionPreset::Web) && fmt == OutputFormat::Pdf;
-                let postprocess_pdf =
-                    fmt == OutputFormat::Pdf && (linearize_web_pdf || extended_pdfa.is_some());
+                let postprocess_pdf = fmt == OutputFormat::Pdf
+                    && (linearize_web_pdf || extended_pdfa.is_some() || pdf_ua.is_some());
                 if postprocess_pdf {
                     let (sink, mem_buf) = Sink::memory();
                     convert_document_with_form_limit(
                         &doc,
                         fmt,
-                        &joined,
                         writer_opts,
                         sink,
-                        &selected,
-                        max_form_expansions,
+                        &ConvertOverrides {
+                            joined_opts: &joined,
+                            selected: &selected,
+                            max_form_expansions,
+                            title: cli_title,
+                            lang: cli_lang,
+                        },
                     )?;
                     let raw_pdf: Arc<[u8]> = mem_buf.take().into();
                     let mut pdf_file = PdfFile::open(
@@ -456,6 +505,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                             )?;
                         }
                         pdf_file = converted;
+                    }
+                    // The writer checks only some of the rules, so check the finished file too.
+                    if let Some(level) = pdf_ua {
+                        let report = check_conformance(&pdf_file, Conformance::pdf_ua(level));
+                        if !report.is_conformant() {
+                            return Err(CliError::check_failed(format!(
+                                "no file written, because it would not be valid {report}"
+                            )));
+                        }
                     }
                     let write_opts = if linearize_web_pdf {
                         PdfSyntaxWriteOptions {
@@ -497,11 +555,15 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
                     convert_document_with_form_limit(
                         &doc,
                         fmt,
-                        &joined,
                         writer_opts,
                         sink,
-                        &selected,
-                        max_form_expansions,
+                        &ConvertOverrides {
+                            joined_opts: &joined,
+                            selected: &selected,
+                            max_form_expansions,
+                            title: cli_title,
+                            lang: cli_lang,
+                        },
                     )?;
                     if let Some(staging) = staged_output {
                         staging.commit()?;
@@ -563,27 +625,55 @@ pub(crate) fn run(args: &[String], io: &mut RunIo<'_>) -> CliResult<()> {
     Ok(())
 }
 
+struct ConvertOverrides<'a> {
+    joined_opts: &'a str,
+    selected: &'a [usize],
+    max_form_expansions: Option<usize>,
+    title: Option<&'a str>,
+    lang: Option<&'a str>,
+}
+
 fn convert_document_with_form_limit(
     doc: &Document,
     fmt: OutputFormat,
-    joined_opts: &str,
     writer_opts: WriterOptions,
     sink: Sink,
-    selected: &[usize],
-    max_form_expansions: Option<usize>,
+    ov: &ConvertOverrides<'_>,
 ) -> CliResult<()> {
-    if max_form_expansions.is_none() && !is_stext_backed_format(fmt) {
-        convert_document(doc, fmt, writer_opts, sink, Some(selected))?;
+    if ov.max_form_expansions.is_none()
+        && !is_stext_backed_format(fmt)
+        && ov.title.is_none()
+        && ov.lang.is_none()
+    {
+        convert_document(doc, fmt, writer_opts, sink, Some(ov.selected))?;
         return Ok(());
     }
     let page_opts = page_options_for_stext_format(
         fmt,
-        joined_opts,
+        ov.joined_opts,
         doc.cancel_token().clone(),
-        max_form_expansions,
+        ov.max_form_expansions,
     );
+    let mut info = rupdf::document_info(doc);
+    if let Some(title) = ov
+        .title
+        .or_else(|| writer_opts.options.get("title"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        info.title = Some(title.to_owned());
+    }
+    if let Some(lang) = ov
+        .lang
+        .or_else(|| writer_opts.options.get("language"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        info.language = Some(lang.to_owned());
+    }
     let mut writer = rupdf::create_writer(fmt, writer_opts, sink)?;
-    for &page_idx in selected {
+    writer.set_info(&info);
+    for &page_idx in ov.selected {
         let page = doc.page(page_idx)?;
         let list = page.display_list_with(&page_opts)?;
         let mut extras = PageExtras::default();
@@ -623,6 +713,8 @@ fn write_help(io: &mut RunIo<'_>) -> CliResult<()> {
            --template-ocr Explicitly run synthetic offline template OCR without .rten models\n\
            --pdfa <lvl>   PDF/A conformance level (1b, 1a, 2b, 2u, 2a, 3b, 3u, 3a, 4, 4e, 4f)\n\
            --pdfua <lvl>  PDF/UA conformance level (1, 2)\n\
+           --title <text> Document title for converted output\n\
+           --lang <tag>   Document language for converted output, such as en-US\n\
            --notes <m>    Office slide notes placement: after, slide, or omit\n\
            --tracked-changes <m>  Office tracked changes: accept, reject, or markup\n\
            --include-comments     Include Office document comments\n\

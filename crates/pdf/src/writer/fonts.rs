@@ -228,6 +228,11 @@ pub(super) struct FontStore {
     ocr_char_map: HashMap<char, (ObjRef, u8)>,
 }
 
+/// Returns whether `c` has no meaning outside its font.
+const fn is_private_use(c: char) -> bool {
+    matches!(c, '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}')
+}
+
 impl FontStore {
     /// Creates an empty font store.
     pub(super) fn new(subset_fonts: bool) -> Self {
@@ -323,7 +328,10 @@ impl FontStore {
         advance_em: f32,
         text: &str,
     ) -> Result<EncodedGlyph, WritePdfError> {
-        if let Some(idx) = self.ensure_cid_font(target, font, mode)?
+        // Conforming files must not show `.notdef` (ISO 14289-1, 7.21.8), so the box that stands for
+        // a missing character becomes a drawn glyph below.
+        if glyph != GlyphId::NOTDEF
+            && let Some(idx) = self.ensure_cid_font(target, font, mode)?
             && let Ok(gid16) = u16::try_from(glyph.0)
         {
             let entry = &mut self.cid_fonts[idx];
@@ -718,18 +726,41 @@ impl FontStore {
     ) -> Result<(), WritePdfError> {
         for entry in &self.cid_fonts {
             conformance.missing_unicode_glyphs += entry.unmapped_glyphs.len();
+            conformance.private_use_glyphs += entry
+                .to_unicode
+                .values()
+                .filter(|text| text.chars().any(is_private_use))
+                .count();
             write_cid_font(target, entry, self.subset_fonts, pdf_a)?;
         }
         for &font_id in &self.type1_group_order {
             if let Some(bucket_indices) = self.type1_groups.get(&font_id) {
                 for &b_idx in bucket_indices {
-                    conformance.missing_unicode_glyphs +=
-                        self.type1_buckets[b_idx].unmapped_glyphs.len();
+                    let bucket = &self.type1_buckets[b_idx];
+                    conformance.missing_unicode_glyphs += bucket.unmapped_glyphs.len();
+                    conformance.private_use_glyphs += bucket
+                        .glyphs
+                        .iter()
+                        .filter(|(_, g)| {
+                            g.text
+                                .as_deref()
+                                .is_some_and(|t| t.chars().any(is_private_use))
+                        })
+                        .count();
                 }
                 write_embedded_type1_group(target, &self.type1_buckets, bucket_indices)?;
             }
         }
         for bucket in &self.type3_buckets {
+            conformance.private_use_glyphs += bucket
+                .glyphs
+                .iter()
+                .filter(|(_, g)| {
+                    g.text
+                        .as_deref()
+                        .is_some_and(|t| t.chars().any(is_private_use))
+                })
+                .count();
             write_type3_font(target, bucket)?;
         }
         Ok(())
