@@ -1201,6 +1201,22 @@ pub struct AutoTagReport {
     pub skipped_already_tagged: bool,
 }
 
+/// Looks up an existing PDF 2.0 standard structure namespace in `/StructTreeRoot /Namespaces`.
+fn find_pdf2_namespace(file: &File, tree_id: ObjRef) -> Option<ObjRef> {
+    let tree_obj = file.object(tree_id);
+    let tree = tree_obj.as_dict()?;
+    let Object::Array(spaces) = file.get(tree, "Namespaces") else {
+        return None;
+    };
+    spaces.iter().find_map(|entry| {
+        let ns_ref = entry.as_reference()?;
+        let ns_obj = file.object(ns_ref);
+        let ns_dict = ns_obj.as_dict()?;
+        let uri = file.get(ns_dict, "NS").as_string()?.to_text();
+        (uri == "http://iso.org/pdf2/ssn").then_some(ns_ref)
+    })
+}
+
 /// Gives a tagged file what PDF/UA-2 asks for beyond PDF/UA-1.
 ///
 /// The file becomes PDF 2.0 (ISO 14289-2, 6.1), its tags get the PDF 2.0 name space (8.2.5.2), and
@@ -1216,19 +1232,7 @@ pub fn upgrade_tags_to_pdf2(file: &File) -> File {
         root.set("Version", Object::name("2.0"));
     });
     // Reuse an existing PDF 2.0 standard structure namespace so repeated upgrades stay idempotent.
-    let existing_ns = file
-        .object(tree_id)
-        .as_dict()
-        .and_then(|tree| match file.get(tree, "Namespaces") {
-            Object::Array(spaces) => spaces.iter().find_map(|entry| {
-                let ns_ref = entry.as_reference()?;
-                let ns_dict = file.object(ns_ref).as_dict()?;
-                let uri = file.get(ns_dict, "NS").as_string()?.to_text();
-                (uri == "http://iso.org/pdf2/ssn").then_some(ns_ref)
-            }),
-            _ => None,
-        });
-    let (namespace, added_namespace) = if let Some(ns_ref) = existing_ns {
+    let (namespace, added_namespace) = if let Some(ns_ref) = find_pdf2_namespace(file, tree_id) {
         (ns_ref, false)
     } else {
         let mut ns = Dict::new();
