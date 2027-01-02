@@ -4062,7 +4062,7 @@ fn tounicode_has_forbidden_codepoints(file: &File, dict: &Dict) -> bool {
     false
 }
 
-/// Returns whether a font's `/ToUnicode` CMap maps any glyph to a Unicode Private Use Area scalar
+/// Returns whether a font's `/ToUnicode` `CMap` maps any glyph to a Unicode Private Use Area scalar
 /// (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, `U+100000..=U+10FFFD`), which ISO 14289-2 clause 8.4.3
 /// forbids unless covered by `/ActualText`.
 fn tounicode_has_private_use_codepoints(file: &File, dict: &Dict) -> bool {
@@ -4107,7 +4107,7 @@ fn tounicode_has_private_use_codepoints(file: &File, dict: &Dict) -> bool {
             if clean.len() < 4 || !clean.len().is_multiple_of(4) {
                 continue;
             }
-            for chunk in clean.as_bytes().chunks_exact(4) {
+            for chunk in clean.as_bytes().as_chunks::<4>().0 {
                 let Ok(s) = std::str::from_utf8(chunk) else {
                     continue;
                 };

@@ -3957,18 +3957,22 @@ BT /F1 10 Tf 280 30 Td (Page 2 of 2) Tj ET";
         let root = upgraded.root();
         assert_eq!(upgraded.get(&root, "Version"), Object::name("2.0"));
         let tree = upgraded.get(&root, "StructTreeRoot");
-        let ns_count = tree
-            .as_dict()
-            .and_then(|t| upgraded.get(t, "Namespaces").as_array().cloned())
-            .map_or(0, |a| a.len());
+        let ns_count = tree.as_dict().map_or(0, |t| {
+            upgraded
+                .get(t, "Namespaces")
+                .as_array()
+                .map_or(0, <[Object]>::len)
+        });
         assert_eq!(ns_count, 1);
 
         let upgraded_twice = upgrade_tags_to_pdf2(&upgraded);
         let tree2 = upgraded_twice.get(&upgraded_twice.root(), "StructTreeRoot");
-        let ns_count2 = tree2
-            .as_dict()
-            .and_then(|t| upgraded_twice.get(t, "Namespaces").as_array().cloned())
-            .map_or(0, |a| a.len());
+        let ns_count2 = tree2.as_dict().map_or(0, |t| {
+            upgraded_twice
+                .get(t, "Namespaces")
+                .as_array()
+                .map_or(0, <[Object]>::len)
+        });
         assert_eq!(
             ns_count2, 1,
             "repeated upgrade must not duplicate /Namespaces"
