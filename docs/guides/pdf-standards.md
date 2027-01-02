@@ -21,7 +21,22 @@ RuPDF validates and converts documents toward archival **PDF/A** (ISO 19005) and
 | **Custom Policy** | `--policy <rules.json>` (`check_policy`) | Declarative organizational checks |
 
 !!! warning "Human Review Required After `rupdf tag --auto` and `rupdf pdfua`"
-    Automated tagging cannot invent meaningful descriptions for photographs, charts, or diagrams. Starting in `v0.1.0-beta.5`, `rupdf tag --auto` and `rupdf pdfua` never invent `"Figure"` alt text and mark decorative lines and borders as `/Artifact`. They tag detected tables and links, keep monotonic heading levels, and write missing picture items to `--report todo.json`. After a human fills in descriptions or marks decorative items (`mark_artifact: true`), `rupdf pdfua --answers todo.json` applies them and stamps `pdfuaid` only when zero open items remain. Verify finished files with `veraPDF`, PAC, and a screen reader such as NVDA.
+    Automated tagging cannot invent meaningful descriptions for photographs, charts, or diagrams. `rupdf tag --auto` and `rupdf pdfua` never invent `"Figure"` alt text and mark most decorative lines and borders as `/Artifact` (grouping pages with more than 20 fragmented drawings into one figure in `v0.1.0-beta.6`). They preserve existing author `/Alt` descriptions even under `--force`, tag detected tables and links, normalize heading levels (`H1`–`H6`), and write missing picture items to `--report todo.json`. After a human fills in descriptions or marks decorative items (`mark_artifact: true`), `rupdf pdfua --answers todo.json` applies them and stamps `pdfuaid` only when zero open items remain. Verify finished files with `veraPDF`, PAC, and a screen reader such as NVDA.
+
+### Make an Accessible PDF in Three Steps
+
+```bash
+# Step 1: Convert an Office, HTML, or e-book document directly toward PDF/UA-1 (or PDF/UA-2)
+# Refuses cleanly with exit code 3 if required alt descriptions or rules remain open.
+rupdf convert --pdfua 1 --title "Annual Report" --lang en-US -o report.pdf report.docx
+
+# Step 2: For existing PDFs (or files needing picture descriptions), export the open-items list
+rupdf pdfua --level 1 --title "Annual Report" --lang en-US \
+  --report todo.json -o tagged.pdf input.pdf
+
+# Step 3: Fill in each figure's "alt" (or "mark_artifact": true) in todo.json, then finalize
+rupdf pdfua --level 1 --answers todo.json -o accessible.pdf tagged.pdf
+```
 
 ### CLI Usage
 

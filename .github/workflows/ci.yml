@@ -309,7 +309,7 @@ jobs:
           mkdir -p target/jar-stage/META-INF/native/linux-x86_64 /tmp/java-smoke/tmpdir
           cp -R target/java-classes/org target/jar-stage/
           cp target/debug/librupdf_java.so target/jar-stage/META-INF/native/linux-x86_64/librupdf_java.so
-          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.5\n' > /tmp/java-smoke/MANIFEST.MF
+          printf 'Manifest-Version: 1.0\nImplementation-Version: 0.1.0-beta.6\n' > /tmp/java-smoke/MANIFEST.MF
           jar cfm /tmp/java-smoke/rupdf-java.jar /tmp/java-smoke/MANIFEST.MF -C target/jar-stage .
           cat << 'EOF' > /tmp/java-smoke/SmokeExample.java
           import java.nio.charset.StandardCharsets;

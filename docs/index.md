@@ -98,7 +98,7 @@ hide:
 
     ---
 
-    In the 31 December 2026 audit (`v0.1.0-beta.4`), RuPDF ranked first in every speed chart (`8.6 s` mixed, `22.0 s` books, `0.89 s` text, `2.7 s` 8-thread). It achieved `0 / 404` unseen visual outliers, `0` crashes on 3,800 damaged PDFs, and `0` redaction leaks across 63 tests. In CI external-judge gates for `v0.1.0-beta.5`, PDF/UA-1 and PDF/UA-2 writing pass `37 / 37` `veraPDF` checks, CFF subsetting reaches `0.0000%` pixel diff, and CMYK CIE76 averages `1.42`.
+    In the 1 January 2027 audit (`v0.1.0-beta.5`), RuPDF ranked first across 8 areas, including drawing speed (`5.4 s` new mixed, `0.78 s` text, `2.6 s` 8-thread), drawing accuracy (`0 / 430` unseen outliers), and damaged files (`5,025 / 5,800` opened, `0` crashes). CMYK accuracy reached `1.6` CIE76, `clean -S` matched MuPDF and Poppler dot-for-dot, and PDF/UA small-page writing reached `36/37` old and `55/62` unseen. Version `v0.1.0-beta.6` adds lock-free multi-chapter book pagination, honest `--pdfua` verification, real-document PDF/UA repairs, and Excel/ODP/HWPX fixes.
 
     [:octicons-arrow-right-24: Benchmarks & Verification](benchmarks/index.md) · [:octicons-arrow-right-24: Known Limits](reference/known-limits.md)
 

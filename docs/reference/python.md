@@ -13,7 +13,7 @@ The official Python distribution for RuPDF is **`pyrupdf`** (`bindings/python`, 
 
 | Function | Signature | Description |
 |---|---|---|
-| `pyrupdf.version()` | `() -> str` | Build version string (also `pyrupdf.__version__`, e.g. `0.1.0-beta.5`). |
+| `pyrupdf.version()` | `() -> str` | Build version string (also `pyrupdf.__version__`, e.g. `0.1.0-beta.6`). |
 | `pyrupdf.release_date()` | `() -> str` | UTC build/release date string (`YYYY-MM-DD`, also `pyrupdf.__release_date__`). |
 | `pyrupdf.open(...)` | `(path=None, *, stream=None, filetype=None, password=None, width=None, height=None, font_size=None, user_css=None, max_memory=None, cancel=None) -> Document` | Open a document from disk (`PathLike`), bytes (`stream`), or create an empty PDF if both are omitted. |
 | `pyrupdf.open_bytes(...)` | `(data, hint=None, *, password=None, cancel=None) -> Document` | Open a document directly from `bytes` with optional filename/extension/MIME hint. |

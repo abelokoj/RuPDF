@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 %global __os_install_post %{nil}
-%{!?_version:%global _version 0.1.0~beta.5}
-%{!?_build_version:%global _build_version 0.1.0-beta.5}
+%{!?_version:%global _version 0.1.0~beta.6}
+%{!?_build_version:%global _build_version 0.1.0-beta.6}
 %{!?_release_date:%global _release_date 2026-12-31}
 %{!?_has_viewer:%global _has_viewer 0}
 

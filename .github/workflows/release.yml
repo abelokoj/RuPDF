@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-beta.5)'
+        description: 'Release tag name (e.g. v0.1.0-beta.6)'
         type: string
         required: true
-        default: 'v0.1.0-beta.5'
+        default: 'v0.1.0-beta.6'
       draft:
         description: 'Create as a private Draft Release'
         type: boolean
@@ -72,7 +72,7 @@ jobs:
             exit 1
           fi
 
-          # T-08 / U-05: Debian and RPM sort '~' strictly before empty string so 0.1.0~beta.5 < 0.1.0.
+          # T-08 / U-05: Debian and RPM sort '~' strictly before empty string so 0.1.0~beta.6 < 0.1.0.
           DEB_VERSION="$(printf '%s' "${BUILD_VERSION}" | sed 's/-/~/; s/-/./g')"
           RPM_VERSION="${DEB_VERSION}"
           # U-05: Replace '~' with '.' in uploaded filenames so GitHub Releases never rewrites them

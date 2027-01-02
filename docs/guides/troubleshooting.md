@@ -60,7 +60,7 @@ rupdf --font-dir ./corporate-fonts draw -r 150 -o page-%d.png doc.pdf
 ```
 
 - **Catch blank damaged recoveries automatically:** Add `--strict-warnings` in server or batch jobs so blank rescued pages fail loudly with exit code `3` instead of passing downstream.
-- **Avoid unnecessary system font lookups while preserving installed Office fonts:** Upgrade to `v0.1.0-beta.5`. Base 14 aliases (`Arial`, `Times New Roman`, `Courier New`, `Helvetica`, `Symbol`) resolve from bundled Base 35 fonts without OS scans. Installed Office families (`Calibri`, `Cambria`, `Verdana`, `Georgia`, `Segoe UI`) are preferred when drawing or exporting PDF. Text extraction skips OS font scans completely, and nothing is written to `$HOME`. Only set `RUPDF_FONT_CACHE_PATH` if you explicitly want a persistent on-disk index.
+- **Avoid unnecessary system font lookups while preserving installed Office fonts:** Upgrade to `v0.1.0-beta.6`. Base 14 aliases (`Arial`, `Times New Roman`, `Courier New`, `Helvetica`, `Symbol`) resolve from bundled Base 35 fonts without OS scans. Installed Office families (`Calibri`, `Cambria`, `Verdana`, `Georgia`, `Segoe UI`) are preferred when drawing or exporting PDF. Text extraction skips OS font scans completely, and nothing is written to `$HOME`. Only set `RUPDF_FONT_CACHE_PATH` if you explicitly want a persistent on-disk index.
 
 ---
 
@@ -68,17 +68,17 @@ rupdf --font-dir ./corporate-fonts draw -r 150 -o page-%d.png doc.pdf
 
 ### Upgrading Debian `.deb` from `v0.1.0-beta.2`
 
-Starting with `v0.1.0-beta.3`, package metadata uses tilde prerelease sorting (`0.1.0~beta.5`) so final `0.1.0` upgrades cleanly. Uploaded filenames use dots (`rupdf_0.1.0.beta.5_amd64.deb`, `rupdf-0.1.0.beta.5-1.x86_64.rpm`) to match `SHA256SUMS.txt`. Because `dpkg` sorts `0.1.0~beta.5` before the older `0.1.0-beta.2` label, upgrade once with `--allow-downgrades`:
+Starting with `v0.1.0-beta.3`, package metadata uses tilde prerelease sorting (`0.1.0~beta.6`) so final `0.1.0` upgrades cleanly. Uploaded filenames use dots (`rupdf_0.1.0.beta.6_amd64.deb`, `rupdf-0.1.0.beta.6-1.x86_64.rpm`) to match `SHA256SUMS.txt`. Because `dpkg` sorts `0.1.0~beta.6` before the older `0.1.0-beta.2` label, upgrade once with `--allow-downgrades`:
 
 ```bash
-sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb
+sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.6_amd64.deb
 ```
 
 ### `GLIBC_2.35 not found` (Older Distributions & Alpine)
 
 **What it means.** Standard Linux desktop packages (`.deb`, `.rpm`, and `gnu` tarballs) target `glibc 2.35+` (Debian 12/13, Ubuntu 22.04+, RHEL 9/10). Older systems such as Debian 11, Ubuntu 20.04, Alpine Linux, or minimal scratch containers lack `glibc 2.35`.
 
-**How to fix it.** Download the self-contained static **`musl`** archive (`rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` or `aarch64-musl`) from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases). It has zero dynamic library dependencies and runs on any Linux kernel.
+**How to fix it.** Download the self-contained static **`musl`** archive (`rupdf-v0.1.0-beta.6-linux-x86_64-musl.tar.gz` or `aarch64-musl`) from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases). It has zero dynamic library dependencies and runs on any Linux kernel.
 
 ---
 
@@ -91,7 +91,7 @@ sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb
 1. Verify the file's SHA-256 hash against `SHA256SUMS.txt` from the GitHub Release page:
 
 ```powershell
-Get-FileHash .\rupdf-v0.1.0-beta.5-windows-x64.msi -Algorithm SHA256
+Get-FileHash .\rupdf-v0.1.0-beta.6-windows-x64.msi -Algorithm SHA256
 ```
 
 2. If the hash matches `SHA256SUMS.txt`, select **More info**, then **Run anyway** (or build from source with `cargo install --path crates/cli`).
@@ -114,7 +114,7 @@ Never run `pip install rupdf`. That name on PyPI belongs to an unrelated project
 
 ### .NET: `dotnet add package RuPDF` Reports "No Stable Versions"
 
-Because `0.1.0-beta.5` is a prerelease NuGet package, `dotnet add package` ignores it unless `--prerelease` is passed:
+Because `0.1.0-beta.6` is a prerelease NuGet package, `dotnet add package` ignores it unless `--prerelease` is passed:
 
 ```bash
 dotnet add package RuPDF --prerelease --source ./local-nupkgs

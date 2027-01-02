@@ -3,7 +3,7 @@
 cask "rupdf-viewer" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.1.0-beta.5"
+  version "0.1.0-beta.6"
   sha256 arm:   "REPLACE_WITH_MACOS_ARM64_DMG_SHA256",
          intel: "REPLACE_WITH_MACOS_X86_64_DMG_SHA256"
 

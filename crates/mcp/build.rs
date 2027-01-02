@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const BIN_NAME: &str = "rupdf-mcp";
 const FILE_DESCRIPTION: &str = "RuPDF MCP Server";
 const ORIGINAL_FILENAME: &str = "rupdf-mcp.exe";
-const DEFAULT_PRERELEASE_VERSION: &str = "0.1.0-beta.5";
+const DEFAULT_PRERELEASE_VERSION: &str = "0.1.0-beta.6";
 
 fn main() {
     println!("cargo:rerun-if-env-changed=RUPDF_BUILD_VERSION");

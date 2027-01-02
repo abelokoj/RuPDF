@@ -12,7 +12,7 @@
 
 **RuPDF পিডিএফ ফাইল পড়ে, রেন্ডার করে, সম্পাদনা করে, স্বাক্ষর করে এবং স্থায়ীভাবে রিড্যাক্ট করে।** এটি Office স্যুট, ই-বুক, ভেক্টর গ্রাফিক্স এবং ছবিকে ৩৫টির বেশি আউটপুট ফরম্যাটে রূপান্তরও করে। শূন্য C বা C++ ডিপেন্ডেন্সিসহ একটি একক Pure Rust ইঞ্জিনে সবকিছু অফলাইনে চলে CLI, ডেস্কটপ ভিউয়ার, ব্রাউজার WebViewer, MCP সার্ভার এবং ছয়টি ল্যাঙ্গুয়েজ বাইন্ডিং জুড়ে।
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="রিলিজ v0.1.0-beta.5"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.6-168349?style=flat-square&logo=github&logoColor=white" alt="রিলিজ v0.1.0-beta.6"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android এবং WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI অবস্থা"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code নিষিদ্ধ"></a>
@@ -23,14 +23,14 @@
 
 <a href="#download">ডাউনলোড</a> · <a href="#quickstart">কুইকস্টার্ট</a> · <a href="#features">বৈশিষ্ট্য</a> · <a href="#independent-benchmarks">বেঞ্চমার্ক</a> · <a href="#cli-and-sdks">SDKs</a> · <a href="#security-and-safety">নিরাপত্তা</a> · <a href="#build-it-yourself">বিল্ড</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.5 ডাউনলোড করুন"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.6-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.6 ডাউনলোড করুন"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="ডকুমেন্টেশন পড়ুন"></a>
 
 </div>
 
 ---
 
-> **বিটা অবস্থা (`v0.1.0-beta.5`):** মূল্যায়ন, PDF রেন্ডারিং, টেক্সট নিষ্কাশন, যাচাইকৃত রিড্যাকশন এবং নথি রূপান্তরের জন্য প্রস্তুত। PDF/A ও PDF/UA লেখা এখনো সক্রিয় বিটা পর্যায়ে রয়েছে, তাই গুরুত্বপূর্ণ আর্কাইভাল বা অভিগম্য ফাইল বাহ্যিক [`veraPDF`](https://verapdf.org/) দিয়ে যাচাই করুন (এবং PDF/UA-র জন্য স্ক্রিন রিডার বা PAC ব্যবহার করুন)। [পরিচিত সীমাবদ্ধতা](../reference/known-limits.md), [সমস্যা সমাধান](../guides/troubleshooting.md) এবং [`CHANGELOG.md`](../../CHANGELOG.md) পড়ুন। ডকুমেন্টেশন পাবেন **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** ঠিকানায় (মিরর ঠিকানা [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/))।
+> **বিটা অবস্থা (`v0.1.0-beta.6`):** মূল্যায়ন, PDF রেন্ডারিং, টেক্সট নিষ্কাশন, যাচাইকৃত রিড্যাকশন এবং নথি রূপান্তরের জন্য প্রস্তুত। PDF/A ও PDF/UA লেখা এখনো সক্রিয় বিটা পর্যায়ে রয়েছে, তাই গুরুত্বপূর্ণ আর্কাইভাল বা অভিগম্য ফাইল বাহ্যিক [`veraPDF`](https://verapdf.org/) দিয়ে যাচাই করুন (এবং PDF/UA-র জন্য স্ক্রিন রিডার বা PAC ব্যবহার করুন)। [পরিচিত সীমাবদ্ধতা](../reference/known-limits.md), [সমস্যা সমাধান](../guides/troubleshooting.md) এবং [`CHANGELOG.md`](../../CHANGELOG.md) পড়ুন। ডকুমেন্টেশন পাবেন **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** ঠিকানায় (মিরর ঠিকানা [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/))। লিঙ্ক করা বিস্তারিত ডকুমেন্টেশন গাইডগুলো ইংরেজিতে লেখা।
 
 <p align="center">
   <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="এম্বেড করা ভেক্টর স্ক্যাটার প্লটসহ একটি বৈজ্ঞানিক PDF প্রদর্শনকারী RuPDF নেটিভ GPU ডেস্কটপ ভিউয়ারের প্রিভিউ" width="900"></a>
@@ -41,25 +41,25 @@
 
 ## 📥 কোন ফাইলটি ডাউনলোড করবেন?
 
-**[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)** থেকে যাচাইকৃত **`v0.1.0-beta.5`** বাইনারি এবং `SHA256SUMS.txt` সংগ্রহ করুন (বিটা চলাকালীন crates.io, PyPI, npm, NuGet ও Maven Central রেজিস্ট্রিগুলো এখনো চালু হয়নি):
+**[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6)** থেকে যাচাইকৃত **`v0.1.0-beta.6`** বাইনারি এবং `SHA256SUMS.txt` সংগ্রহ করুন (বিটা চলাকালীন crates.io, PyPI, npm, NuGet ও Maven Central রেজিস্ট্রিগুলো এখনো চালু হয়নি):
 
-| আপনার লক্ষ্য | এই ফাইলটি নিন (`v0.1.0-beta.5`) | এরপর যা করবেন |
+| আপনার লক্ষ্য | এই ফাইলটি নিন (`v0.1.0-beta.6`) | এরপর যা করবেন |
 |---|---|---|
-| **Windows ডেস্কটপ ভিউয়ার** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | ইনস্টলার চালান (`x86` এবং `arm64` সংস্করণও আছে) |
-| **Windows কমান্ড লাইন** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | ইনস্টলার চালান, তারপর টার্মিনাল খুলে `rupdf --version` চালান |
-| **macOS ডেস্কটপ ভিউয়ার** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | `.dmg` খুলে `RuPDF Viewer` টেনে Applications-এ রাখুন |
-| **macOS কমান্ড লাইন** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | আনপ্যাক করে `rupdf` আপনার `PATH`-এ রাখুন |
-| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.5_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb` চালান (`arm64` সংস্করণও আছে) |
-| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm` চালান (`aarch64` সংস্করণও আছে) |
-| **পুরোনো Linux / Alpine / কন্টেইনার** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | আনপ্যাক করে সরাসরি চালান (কোনো ডায়নামিক লাইব্রেরি নির্ভরতা নেই) |
-| **Python 3.9+ (`pyrupdf`)** | আপনার OS-এর জন্য `pyrupdf-0.1.0b5-cp39-abi3-*.whl` | `pip install --find-links . pyrupdf --pre` চালান (`rupdf` ইনস্টল **করবেন না**) |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` চালান |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | classpath-এ যোগ করুন (সংযুক্ত JNI লাইব্রেরি স্বয়ংক্রিয়ভাবে এক্সট্র্যাক্ট ও ক্যাশ করে) |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | `app/libs/`-এ রাখুন (৪টি ABI-ই অন্তর্ভুক্ত) |
-| **Apple iOS ও macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | আনজিপ করে স্থানীয় Swift Package ডিপেন্ডেন্সি হিসেবে যোগ করুন |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | আনপ্যাক করে ভেতরের টারবলের ওপর `npm install` চালান |
+| **Windows ডেস্কটপ ভিউয়ার** | `RuPDF-Viewer-v0.1.0-beta.6-windows-x64.msi` | ইনস্টলার চালান (`x86` এবং `arm64` সংস্করণও আছে) |
+| **Windows কমান্ড লাইন** | `rupdf-v0.1.0-beta.6-windows-x64.msi` | ইনস্টলার চালান, তারপর টার্মিনাল খুলে `rupdf --version` চালান |
+| **macOS ডেস্কটপ ভিউয়ার** | `RuPDF-Viewer-v0.1.0-beta.6-macos-universal.dmg` | `.dmg` খুলে `RuPDF Viewer` টেনে Applications-এ রাখুন |
+| **macOS কমান্ড লাইন** | `rupdf-v0.1.0-beta.6-macos-universal.tar.gz` | আনপ্যাক করে `rupdf` আপনার `PATH`-এ রাখুন |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.6_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.6_amd64.deb` চালান (`arm64` সংস্করণও আছে) |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.6-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.6-1.x86_64.rpm` চালান (`aarch64` সংস্করণও আছে) |
+| **পুরোনো Linux / Alpine / কন্টেইনার** | `rupdf-v0.1.0-beta.6-linux-x86_64-musl.tar.gz` | আনপ্যাক করে সরাসরি চালান (কোনো ডায়নামিক লাইব্রেরি নির্ভরতা নেই) |
+| **Python 3.9+ (`pyrupdf`)** | আপনার OS-এর জন্য `pyrupdf-0.1.0b6-cp39-abi3-*.whl` | `pip install --find-links . pyrupdf --pre` চালান (`rupdf` ইনস্টল **করবেন না**) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.6.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` চালান |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.6.jar` | classpath-এ যোগ করুন (সংযুক্ত JNI লাইব্রেরি স্বয়ংক্রিয়ভাবে এক্সট্র্যাক্ট ও ক্যাশ করে) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.6-android.aar` | `app/libs/`-এ রাখুন (৪টি ABI-ই অন্তর্ভুক্ত) |
+| **Apple iOS ও macOS** | `rupdf-v0.1.0-beta.6-apple-xcframework.zip` | আনজিপ করে স্থানীয় Swift Package ডিপেন্ডেন্সি হিসেবে যোগ করুন |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.6.tar.gz` | আনপ্যাক করে ভেতরের টারবলের ওপর `npm install` চালান |
 
-`v0.1.0-beta.2` থেকে Debian `.deb` আপগ্রেড করতে একবার `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb` চালাতে হবে। প্যাকেজ মেটাডেটায় `0.1.0~beta.5` ব্যবহৃত হয়েছে যাতে চূড়ান্ত `0.1.0` নির্বিঘ্নে আপগ্রেড হয়। C/C++ SDK, Cargo ফিচার এবং প্যাকেজ-ম্যানেজার টেমপ্লেটের জন্য সম্পূর্ণ [ইনস্টলেশন গাইড](../getting-started/installation.md) দেখুন।
+`v0.1.0-beta.2` থেকে Debian `.deb` আপগ্রেড করতে একবার `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.6_amd64.deb` চালাতে হবে। প্যাকেজ মেটাডেটায় `0.1.0~beta.6` ব্যবহৃত হয়েছে যাতে চূড়ান্ত `0.1.0` নির্বিঘ্নে আপগ্রেড হয়। C/C++ SDK, Cargo ফিচার এবং প্যাকেজ-ম্যানেজার টেমপ্লেটের জন্য সম্পূর্ণ [ইনস্টলেশন গাইড](../getting-started/installation.md) দেখুন।
 
 <a id="quickstart"></a>
 
@@ -95,23 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 স্বাধীন বেঞ্চমার্ক (`v0.1.0-beta.4`, ৩১ ডিসেম্বর ২০২৬)
+## 📊 স্বাধীন বেঞ্চমার্ক (`v0.1.0-beta.5`, ১ জানুয়ারি ২০২৭)
 
-একটি স্বাধীন নিরীক্ষায় ৩১ ডিসেম্বর ২০২৬ তারিখে প্রকাশিত **`v0.1.0-beta.4`** বাইনারি পরিমাপ করা হয় (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, ভিন্নভাবে উল্লেখ না থাকলে আঁকার জন্য একক থ্রেড)। সম্পূর্ণ সারণি, রূপান্তর ও `v0.1.0-beta.5` সংশোধনের জন্য [বেঞ্চমার্ক ও যাচাইকরণ](../benchmarks/index.md) এবং সীমাবদ্ধতার জন্য [পরিচিত সীমাবদ্ধতা](../reference/known-limits.md) পড়ুন।
+১ জানুয়ারি ২০২৭-এ একটি স্বাধীন অডিটে প্রকাশিত **`v0.1.0-beta.5`** বাইনারি পরীক্ষা করা হয়েছে (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, উল্লেখ না থাকলে রেন্ডারিং এক থ্রেডে)। সম্পূর্ণ তালিকা ও `v0.1.0-beta.6` সংশোধনের জন্য [বেঞ্চমার্ক ও যাচাইকরণ](../benchmarks/index.md) এবং সীমাবদ্ধতার জন্য [পরিচিত সীমা](../reference/known-limits.md) দেখুন।
 
-| বেঞ্চমার্ক | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | মন্তব্য ও `v0.1.0-beta.5` হালনাগাদ |
+| বেঞ্চমার্ক | RuPDF `beta.5` | MuPDF `1.28.7` | PDFium `162.0` | নোট এবং `v0.1.0-beta.6` আপডেট |
 |---|---|---|---|---|
-| **মিশ্র ফাইল** (৪০ নতুন / ৪০ পরিচিত, ১ স্টার্ট/ফাইল) | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | ৮টি গতির কলামের সবগুলোতে #1 মোট সময়। শুধু কাজের মোট সময় `8.4 s` / `10.5 s` (hayro `13.3 s` / `13.8 s`) |
-| **দীর্ঘ নথি** (১০ নতুন / ১২ পরিচিত, ১ স্টার্ট/ফাইল) | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | শুধু কাজের মোট সময় `21.9 s` / `24.9 s` (hayro `33.1 s` / `40.4 s`)। স্ক্যান `beta.3`-এর তুলনায় ~2&times; দ্রুত |
-| **মাল্টি-থ্রেডেড** (৩০০ পৃষ্ঠা, ৮ থ্রেড, CLI) | **`2.7 s`** | `12.8 s` | একক-থ্রেড | ১-থ্রেডে `8.3 s` বনাম MuPDF `13.5 s`। ৪০টি নতুন ফাইলে সর্বোচ্চ RAM `156 MB` থেকে নেমে **`92 MB`** (স্বাভাবিক `28 MB`) |
-| **টেক্সট গতি** (৪০ নতুন / ৪০ পরিচিত ফাইল) | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | ডিফল্টভাবে মাল্টি-থ্রেডেড। একক-থ্রেড `-T 1` `1.50 s` বনাম MuPDF `1.51 s` (`beta.3` ছিল `2.16 s`) |
-| **দৃশ্যমান নির্ভুলতা** (২৩৩ অদেখা / ১,২৮৩ পূর্ববর্তী) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | অদেখা GovDocs1 ফাইলে `0` বিচ্যুতি। একমাত্র পূর্ববর্তী পার্থক্যটি `Arial Black` সঠিকভাবে গাঢ় এঁকেছে |
-| **টেক্সট নির্ভুলতা** (২৫৪ ওয়েব / ১৫ পেপার, শব্দ ও ক্রম) | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | পেপারের ক্রম `93.75%` থেকে বেড়ে `96.51%`। `beta.5` `--keep-hyphens` (`V-19`) ও ট্যাগ-সচেতন ওয়েব ক্রম (`U-10`) যোগ করে |
-| **ক্ষতিগ্রস্ত PDF** (৩,৮০০ নতুন ক্ষতিগ্রস্ত ফাইল) | **`0` ক্র্যাশ / `0` হ্যাং** (`3,339` খোলা) | `0` ক্র্যাশ (`2` &gt;15 s) | `0` ক্র্যাশ (`1` &gt;15 s) | `88%` খোলা হয়েছে (hayro `708` ক্র্যাশ, Poppler `1` ক্র্যাশ)। শুধু RuPDF-এ খোলা ফাইলের `42%` সতর্কতাসহ খালি রেন্ডার হয় |
-| **রিড্যাকশন ও স্বাক্ষর** (৬৩ গোপন স্থান / ১৮ স্বাক্ষর) | **`0` ফাঁস** (`54` পরিষ্কার, `9` প্রত্যাখ্যাত), **`18/18`** স্বাক্ষর | — | — | ৪৫টি পুরোনো ও ১৮টি নতুন স্থানে শূন্য ফাঁস। `beta.5` CI `mutool` ও `pdftoppm`-এ `clean -S` CFF-এর `0.0000%` পিক্সেল পার্থক্য যাচাই করে (`V-17`) |
-| **প্রিন্টিং রঙ** (৫০০ CMYK প্যাচ, CIE76) | গড় `4.0` (`beta.3` `2.8`) | গড় **`0.2`** | গড় `0.7` | `beta.4`-এ গাঢ় `K` পিছিয়েছে (`V-18`)। `beta.5` CI `mutool` ও `pdfium`-এর বিপরীতে গড় **`1.418`** (`K=100%`-এ `1.210`) পরিমাপ করে |
-| **PDF/A ও PDF/UA** (সম্পূর্ণ `veraPDF` কর্পাস) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` CI **`89.27%`** (`1,348 TP / 37 FP`, `0` PDF/UA FP), **`37/37`** UA-1 ও **`37/37`** UA-2 রাইটার পাস এবং **`0.00`** MAE `DjVuLibre` অর্জন করে |
-
+| **মিশ্র ফাইল** (৪০ নতুন / ৪০ পরিচিত, প্রতি ফাইলে ১ শুরু) | **`5.4 s`** / **`10.0 s`** | `7.4 s` / `11.0 s` | `9.0 s` / `13.4 s` | গতির সব ৮ কলামে শীর্ষে। শুধু কাজের সময় `5.2 s` / `9.7 s` (hayro `9.8 s` / `14.1 s`) |
+| **দীর্ঘ নথি** (১০ নতুন / ১২ পরিচিত, প্রতি ফাইলে ১ শুরু) | **`15.3 s`** / **`24.2 s`** | `15.9 s` / `25.4 s` | `19.8 s` / `30.8 s` | শুধু কাজের সময় `15.2 s` / `24.2 s` (hayro `23.5 s` / `37.6 s`) |
+| **মাল্টি-থ্রেড** (৩০০ পৃষ্ঠা, ৮ থ্রেড, CLI) | **`2.6 s`** | `9.8 s` | এক থ্রেড | ১ থ্রেড `8.3 s` বনাম MuPDF `14.5 s`। ৪০ নতুন ফাইলে RAM নেমেছে **`27 MB`** সাধারণ / **`49 MB`** সর্বোচ্চ |
+| **টেক্সট গতি** (৪০ নতুন / ৪০ পরিচিত ফাইল) | **`0.78 s`** / **`0.99 s`** | `1.40 s` / `2.28 s` | `3.00 s` / `4.32 s` | ডিফল্টে মাল্টি-থ্রেড। এক থ্রেড `-T 1` `1.31 s` বনাম MuPDF `1.42 s` |
+| **দৃশ্যমান নির্ভুলতা** (২৪১ অদেখা / ২,১৩৬ পূর্ববর্তী) | **`0 / 430`** / `0` রিগ্রেশন | `4 / 442` | `0 / 435` | অদেখা GovDocs1-এ `0` বিচ্যুতি (Poppler `17 / 453`), ২,১৩৬ আগের পৃষ্ঠায় `0` রিগ্রেশন |
+| **টেক্সট নির্ভুলতা** (২৫৪ ওয়েব / ১৫ পেপার, শব্দ ও ক্রম) | `97.66%` / `94.13%` ও `95.46%` / `96.55%` | `97.11%` / `97.93%` ও `94.13%` / `98.17%` | `97.85%` / **`98.22%`** ও `94.28%` / `98.06%` | `--keep-hyphens` ওয়েব শব্দে **`97.98%`** দেয় (ক্রম `94.16%`)। ওয়েব ক্রম `93.57%` থেকে `94.13%` হয়েছে |
+| **ক্ষতিগ্রস্ত PDF** (৫,৮০০ নতুন ক্ষতিগ্রস্ত ফাইল) | **`0` ক্র্যাশ / `0` হ্যাং** (`5,025` খুলেছে) | `0` ক্র্যাশ (`4` &gt;15 s) | `0` ক্র্যাশ (`4` &gt;15 s) | `87%` খুলেছে (hayro `1,115` ক্র্যাশ, Poppler `7` &gt;15 s)। কেবল RuPDF-এ খোলা `45%` ফাইল সতর্কতাসহ ফাঁকা |
+| **রিড্যাকশন ও স্বাক্ষর** (৬৩ স্থান / ১৮ স্বাক্ষর) | **`0` লিক** (`54` পরিষ্কার, `9` প্রত্যাখ্যাত), `17/18` স্বাক্ষর | — | — | ৬৩ স্থানে শূন্য লিক। `clean -S` CFF MuPDF ও Poppler-এ হুবহু মিলেছে। ১টি অতিরিক্ত ডেটাযুক্ত স্বাক্ষর কভারেজ নোটসহ গৃহীত (`pyHanko`-র মতো) |
+| **মুদ্রণ রঙ** (৫০০ CMYK প্যাচ, CIE76) | **`1.6`** গড় (`beta.4` `4.0`) | **`0.2`** গড় | `0.7` গড় | গড় `4.0` থেকে **`1.6`**-এ নেমেছে (Poppler `5.0`)। `beta.6` CI-তে `1.418` (`K=100%`-এ `1.210`) |
+| **PDF/A ও PDF/UA** (`veraPDF 1.30.4`) | **`143/156`** UA-1 ও **`76/84`** UA-2 (`0` FP), `1,168/1,333` PDF/A | — | — | ছোট পাতা `36/37` ও `55/62`, বাস্তব নথি `13/158` (`-O` সহ `57/158`)। `beta.6` `W-01`–`W-14` সমাধান করেছে (পুনঃঅডিট বাকি) |
 ---
 
 <a id="cli-and-sdks"></a>
@@ -124,11 +123,11 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6" }
 # Minimal PDF-only build:
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6", default-features = false, features = ["pdf"] }
 # Lean Office-only crate (no JS, OCR, or barcode deps):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6" }
 ```
 
 ```rust
@@ -174,7 +173,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS ও WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM ও TS রেফারেন্স](../reference/wasm-typescript.md) |
 | **C11 ও C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C, C++ ও C# রেফারেন্স](../reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C, C++ ও C# রেফারেন্স](../reference/c-cpp-csharp.md) |
-| **Java, Android ও iOS** | `rupdf-java-0.1.0-beta.5.jar`, `rupdf-v0.1.0-beta.5-android.aar`, `RuPDF.xcframework` | [Java, Android ও iOS](../reference/java-android.md) |
+| **Java, Android ও iOS** | `rupdf-java-0.1.0-beta.6.jar`, `rupdf-v0.1.0-beta.6-android.aar`, `RuPDF.xcframework` | [Java, Android ও iOS](../reference/java-android.md) |
 | **অন্যান্য টুল থেকে স্থানান্তর** | পাশাপাশি CLI এবং API তুলনা সারণি | [MuPDF থেকে](../migration/from-mupdf.md) · [PDFium, Poppler ও qpdf থেকে](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---

@@ -4,9 +4,28 @@ All notable changes to **RuPDF** are documented in this file. RuPDF is currently
 
 ---
 
+## `v0.1.0-beta.6` (2027-01-02)
+
+This release resolves all 14 code findings (`W-01`–`W-14`) and all 7 documentation items (`G-01`–`G-07`) from the sixth independent audit on 1 January 2027, plus updates `zbus` to `5.19.3` (`RUSTSEC-2026-0752`).
+
+### Fixes & Improvements
+
+- **Lock-free multi-chapter EPUB/CHM pagination (`W-01`, `W-13`).** Replaced per-page mutex scans and parallel cache rebuilds in `crates/reflow/src/html/book.rs` with lock-free per-chapter `AtomicUsize` page counts (`count + 1` encoding) and a zero-allocation `Book::locate()` fast path. Large multi-chapter books such as *War and Peace* (368 chapters) and CHM archives paginate in seconds without contention.
+- **PDF/UA-1 and PDF/UA-2 writing honesty, validation, and upgrades (`W-02`, `W-03`, `W-06`, `W-10`).** Wired post-write conformance verification into `rupdf convert --pdfua` so missing image alt text and non-conforming outputs fail cleanly instead of reporting success. Added Private Use Area glyph detection (`ISO 14289-2, 8.4.3`, guarded by `!has_actual_text`), ISO 32005 Table 5 block-in-`P`/`H1`–`H6` and direct-`Document` MCID checks, and `private_use_glyphs` across CID, Type 1, and Type 3 fonts. Added automatic title fallback, heading-level clamping (`H1`–`H6`), `windows_lcid_to_bcp47` for RTF and legacy `.doc` language metadata, `--title`/`--lang` forwarding for all formats, `MAX_TABLE_COLS` (`1,024`) table-completion guards, and artifact-frame gating. Made `upgrade_tags_to_pdf2` idempotent by reusing existing `http://iso.org/pdf2/ssn` namespaces while upgrading `/Note` to `/FENote`.
+- **Real image alt text across Office formats and honest `tag --auto` (`W-04`, `W-07`).** Preserved real author descriptions across DOCX, XLSX, PPTX, ODT, ODS, ODP, and HWPX. Marked decorative images (`draw:decorative="true"` or empty descriptions) as `/Artifact` and filtered placeholder names such as `"Image1"`, `"Picture 2"`, and Hancom `"그림입니다"`. Prevented `tag --auto` from fabricating `Figure` tags on table rules or decorations, broke merged `> 20`-figure groups at distinct author alt text, and preserved existing author `/Alt` values across `--force` and indirect `/Properties` MCIDs.
+- **Spreadsheet pagination, ODP slide text, HWPX tables, and PDF/A separation checks (`W-05`, `W-08`, `W-09`, `W-11`, `W-12`, `W-14`).** Capped empty styled gap rows and columns (`MAX_STYLED_GAP_ROWS = 12`, `MAX_STYLED_GAP_COLS = 12`) and skipped unused sheets. Added `white-space: nowrap` for numeric Excel cells so wide spreadsheets paginate cleanly without clipped numbers. Improved ODP list and text extraction, HWPX nested cell extraction, PDF/A `/Separation` conflict scanning (including inline `/ColorSpace` sub-dictionaries and Form XObjects), and Type 1/CFF subset fallback handling.
+- **Dependency security update (`RUSTSEC-2026-0752`).** Bumped `zbus` and `zbus_macros` in `Cargo.lock` from `5.19.2` to `5.19.3` so `cargo deny check` stays green.
+
+### Documentation
+
+- Closed `G-01`–`G-07` across all English docs, `README.md`, and all 17 localized READMEs. Added a 3-step PDF/UA workflow walkthrough (`G-01`), corrected `v0.1.0-beta.5` resolution wording (`G-02`), qualified PDF/UA beta scope (`G-03`), and documented open limits (`G-04`). Also added real-document PDF/UA numbers alongside small-page tests (`G-05`), removed stale wording (`G-06`), and added English-guide notices in all 17 localized READMEs (`G-07`).
+- Updated benchmark tables across `README.md`, `docs/benchmarks/index.md`, and localized READMEs to the 1 January 2027 `v0.1.0-beta.5` independent audit alongside verified `v0.1.0-beta.6` CI results, and bumped all release links and artifacts to `v0.1.0-beta.6`.
+
+---
+
 ## `v0.1.0-beta.5` (2026-12-31)
 
-This release resolves all 20 findings (`V-01`–`V-20`) and all 9 documentation items (`F-01`–`F-09`) from the fifth independent audit on 31 December 2026. It also adds four external-judge CI gates so RuPDF is never its own sole judge.
+This release resolves 13 of the 20 findings (`V-01`–`V-20`), improves 6 (`V-05`, `V-06`, `V-08`, `V-10`, `V-12`, `V-13`), and leaves `V-15` open for `v0.1.0-beta.6`. It closes all 9 documentation items (`F-01`–`F-09`) from the fifth independent audit on 31 December 2026 and adds four external-judge CI gates so RuPDF is never its own sole judge.
 
 ### Fixes & Improvements
 

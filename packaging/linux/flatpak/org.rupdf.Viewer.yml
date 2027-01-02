@@ -20,7 +20,7 @@ build-options:
   env:
     CARGO_HOME: /run/build/rupdf-viewer/cargo
     CARGO_PROFILE_RELEASE_PANIC: abort
-    RUPDF_BUILD_VERSION: 0.1.0-beta.5
+    RUPDF_BUILD_VERSION: 0.1.0-beta.6
     RUPDF_RELEASE_DATE: '2026-12-31'
 modules:
   - name: rupdf-viewer
@@ -35,4 +35,4 @@ modules:
     sources:
       - type: git
         url: https://github.com/abelokoj/RuPDF.git
-        tag: v0.1.0-beta.5
+        tag: v0.1.0-beta.6

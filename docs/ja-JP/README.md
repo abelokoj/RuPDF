@@ -12,7 +12,7 @@
 
 **RuPDF は PDF の閲覧・描画・編集・電子署名・墨消しを行う文書エンジンです。** Office 文書、電子書籍、ベクター図版、画像も 35+ 出力形式へ変換できます。C/C++ 依存ゼロの単一純 Rust エンジンでオフライン動作し、CLI、デスクトップビューア、ブラウザ WebViewer、MCP サーバー、6 言語バインディングを提供します。
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.5"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.6-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.6"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
@@ -23,14 +23,14 @@
 
 <a href="#download">ダウンロード</a> · <a href="#quickstart">クイックスタート</a> · <a href="#features">機能</a> · <a href="#independent-benchmarks">ベンチマーク</a> · <a href="#cli-and-sdks">SDK</a> · <a href="#security-and-safety">セキュリティ</a> · <a href="#build-it-yourself">ビルド</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.5 をダウンロード"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.6-168349?style=for-the-badge&logo=github&logoColor=white" alt="v0.1.0-beta.6 をダウンロード"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="ドキュメントを読む"></a>
 
 </div>
 
 ---
 
-> **ベータ版ステータス（`v0.1.0-beta.5`）：** 評価・PDF 描画・テキスト抽出・検証付き墨消し・文書変換に利用できます。PDF/A および PDF/UA の出力は引き続きベータ段階のため、重要なアーカイブやアクセシビリティ文書は外部の [`veraPDF`](https://verapdf.org/)（PDF/UA はスクリーンリーダーや PAC も併用）で検証してください。[既知の制限](../reference/known-limits.md)、[トラブルシューティング](../guides/troubleshooting.md)、[`CHANGELOG.md`](../../CHANGELOG.md) も参照してください。ドキュメントは **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)**（ミラーは [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)）で公開しています。
+> **ベータ版ステータス（`v0.1.0-beta.6`）：** 評価・PDF 描画・テキスト抽出・検証付き墨消し・文書変換に利用できます。PDF/A および PDF/UA の出力は引き続きベータ段階のため、重要なアーカイブやアクセシビリティ文書は外部の [`veraPDF`](https://verapdf.org/)（PDF/UA はスクリーンリーダーや PAC も併用）で検証してください。[既知の制限](../reference/known-limits.md)、[トラブルシューティング](../guides/troubleshooting.md)、[`CHANGELOG.md`](../../CHANGELOG.md) も参照してください。ドキュメントは **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)**（ミラーは [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)）で公開しています。 リンク先の詳細ドキュメントガイドは英語です。
 
 <p align="center">
   <a href="../guides/viewer.md"><img src="../assets/viewer-preview.svg" alt="RuPDF ネイティブ GPU デスクトップビューアのプレビュー（ベクター散布図を含む学術 PDF を表示）" width="900"></a>
@@ -41,25 +41,25 @@
 
 ## 📥 どのファイルをダウンロードすべきか？
 
-検証済み **`v0.1.0-beta.5`** バイナリと `SHA256SUMS.txt` を **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)** から入手してください（ベータ期間中は crates.io・PyPI・npm・NuGet・Maven Central 未公開）：
+検証済み **`v0.1.0-beta.6`** バイナリと `SHA256SUMS.txt` を **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6)** から入手してください（ベータ期間中は crates.io・PyPI・npm・NuGet・Maven Central 未公開）：
 
-| 用途 | 選ぶファイル（`v0.1.0-beta.5`） | 次の手順 |
+| 用途 | 選ぶファイル（`v0.1.0-beta.6`） | 次の手順 |
 |---|---|---|
-| **Windows デスクトップビューア** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | インストーラーを実行（`x86`・`arm64` も提供） |
-| **Windows コマンドライン** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | インストール後、端末で `rupdf --version` を実行 |
-| **macOS デスクトップビューア** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | `.dmg` を開き `RuPDF Viewer` を Applications へ配置 |
-| **macOS コマンドライン** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | 展開して `rupdf` を `PATH` に配置 |
-| **Linux（Debian / Ubuntu）** | `rupdf_0.1.0.beta.5_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb` を実行（`arm64` も提供） |
-| **Linux（Fedora / RHEL 9+）** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm` を実行（`aarch64` も提供） |
-| **旧 Linux / Alpine / コンテナ** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | 展開してそのまま実行（動的ライブラリ依存ゼロ） |
-| **Python 3.9+（`pyrupdf`）** | OS 向け `pyrupdf-0.1.0b5-cp39-abi3-*.whl` | フォルダ内で `pip install --find-links . pyrupdf --pre`（`rupdf` は**不可**） |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | クラスパスへ追加（同梱 JNI を自動展開・キャッシュ） |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | `app/libs/` へ配置（4 ABI すべて同梱） |
-| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | 展開してローカル Swift Package 依存に追加 |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | 展開し同梱 tarball へ `npm install` を実行 |
+| **Windows デスクトップビューア** | `RuPDF-Viewer-v0.1.0-beta.6-windows-x64.msi` | インストーラーを実行（`x86`・`arm64` も提供） |
+| **Windows コマンドライン** | `rupdf-v0.1.0-beta.6-windows-x64.msi` | インストール後、端末で `rupdf --version` を実行 |
+| **macOS デスクトップビューア** | `RuPDF-Viewer-v0.1.0-beta.6-macos-universal.dmg` | `.dmg` を開き `RuPDF Viewer` を Applications へ配置 |
+| **macOS コマンドライン** | `rupdf-v0.1.0-beta.6-macos-universal.tar.gz` | 展開して `rupdf` を `PATH` に配置 |
+| **Linux（Debian / Ubuntu）** | `rupdf_0.1.0.beta.6_amd64.deb` | `sudo apt install ./rupdf_0.1.0.beta.6_amd64.deb` を実行（`arm64` も提供） |
+| **Linux（Fedora / RHEL 9+）** | `rupdf-0.1.0.beta.6-1.x86_64.rpm` | `sudo dnf install ./rupdf-0.1.0.beta.6-1.x86_64.rpm` を実行（`aarch64` も提供） |
+| **旧 Linux / Alpine / コンテナ** | `rupdf-v0.1.0-beta.6-linux-x86_64-musl.tar.gz` | 展開してそのまま実行（動的ライブラリ依存ゼロ） |
+| **Python 3.9+（`pyrupdf`）** | OS 向け `pyrupdf-0.1.0b6-cp39-abi3-*.whl` | フォルダ内で `pip install --find-links . pyrupdf --pre`（`rupdf` は**不可**） |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.6.nupkg` | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.6.jar` | クラスパスへ追加（同梱 JNI を自動展開・キャッシュ） |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.6-android.aar` | `app/libs/` へ配置（4 ABI すべて同梱） |
+| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.6-apple-xcframework.zip` | 展開してローカル Swift Package 依存に追加 |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.6.tar.gz` | 展開し同梱 tarball へ `npm install` を実行 |
 
-`v0.1.0-beta.2` の Debian `.deb` から更新する際は一度だけ `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb` を実行してください。パッケージメタデータは `0.1.0~beta.5` を使用し、将来の正式版 `0.1.0` への更新に対応します。C/C++ SDK、Cargo フィーチャ、パッケージマネージャ設定は[インストールガイド](../getting-started/installation.md)を参照してください。
+`v0.1.0-beta.2` の Debian `.deb` から更新する際は一度だけ `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.6_amd64.deb` を実行してください。パッケージメタデータは `0.1.0~beta.6` を使用し、将来の正式版 `0.1.0` への更新に対応します。C/C++ SDK、Cargo フィーチャ、パッケージマネージャ設定は[インストールガイド](../getting-started/installation.md)を参照してください。
 
 <a id="quickstart"></a>
 
@@ -95,23 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 独立ベンチマーク（`v0.1.0-beta.4`、2026 年 12 月 31 日）
+## 📊 独立ベンチマーク（`v0.1.0-beta.5`、2027 年 1 月 1 日）
 
-独立監査が 2026 年 12 月 31 日に公開済み **`v0.1.0-beta.4`** バイナリを計測しました（AMD Ryzen 7 6800H、Ubuntu 26.04/WSL、150 DPI、描画は単一スレッド）。全データ表・変換結果・`v0.1.0-beta.5` 修正は[ベンチマークと検証](../benchmarks/index.md)を、留意点は[既知の制限](../reference/known-limits.md)をご覧ください。
+独立監査により、公開版 **`v0.1.0-beta.5`** バイナリが 2027 年 1 月 1 日に計測されました（AMD Ryzen 7 6800H、Ubuntu 26.04/WSL、150 DPI、特記なき限り描画は単一スレッド）。詳細な表と `v0.1.0-beta.6` の修正は [ベンチマークと検証](../benchmarks/index.md)、注意点は [既知の制限](../reference/known-limits.md) を参照してください。
 
-| ベンチマーク | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | 備考 & `v0.1.0-beta.5` 更新 |
+| ベンチマーク | RuPDF `beta.5` | MuPDF `1.28.7` | PDFium `162.0` | 備考・`v0.1.0-beta.6` 更新 |
 |---|---|---|---|---|
-| **混在ファイル**（新規 40 / 既知 40、1 起動/件） | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | 速度 8 列すべてで合計 1 位。純処理 `8.4 s` / `10.5 s`（hayro `13.3 s` / `13.8 s`） |
-| **長編文書**（新規 10 / 既知 12、1 起動/件） | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | 純処理 `21.9 s` / `24.9 s`（hayro `33.1 s` / `40.4 s`）。スキャンは `beta.3` 比約 2 倍高速 |
-| **マルチスレッド**（300 頁、8 スレッド、CLI） | **`2.7 s`** | `12.8 s` | シングルスレッド | 1 スレッド `8.3 s` vs MuPDF `13.5 s`。新規 40 件ピーク RAM が `156 MB` から **`92 MB`** へ減少（標準 `28 MB`） |
-| **テキスト速度**（新規 40 / 既知 40 件） | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | 既定マルチスレッド。単一スレッド `-T 1` は `1.50 s` vs MuPDF `1.51 s`（`beta.3` は `2.16 s`） |
-| **視覚正確性**（未見 233 / 既知 1,283 件） | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | 未見 GovDocs1 外れ値ゼロ。既知集の 1 件は `Arial Black` を正しく太字描画 |
-| **テキスト精度**（Web 254 / 論文 15、単語と順序） | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | 論文順序が `93.75%` から `96.51%` へ向上。`beta.5` で `--keep-hyphens`（`V-19`）とタグ優先順序（`U-10`）を追加 |
-| **破損 PDF**（新規ランダム破損 3,800 件） | **`0` クラッシュ / `0` ハング**（`3,339` 読込） | `0` クラッシュ（`2` 件 &gt;15 s） | `0` クラッシュ（`1` 件 &gt;15 s） | `88%` 読込（hayro `708` 墜落、Poppler `1` 墜落）。単独読込の `42%` は警告付き白紙 |
-| **墨消し & 電子署名**（63 箇所 / 18 署名） | **`0` 漏洩**（`54` 除去、`9` 拒否）、**`18/18`** 署名 | — | — | 旧 45 + 新 18 箇所で漏洩ゼロ。`beta.5` CI は `mutool`・`pdftoppm` で `clean -S` CFF 画素差 `0.0000%` を確認（`V-17`） |
-| **印刷色差**（CMYK 500 パッチ、CIE76） | 平均 `4.0`（`beta.3` `2.8`） | 平均 **`0.2`** | 平均 `0.7` | `beta.4` で高黒インクが後退（`V-18`）。`beta.5` CI は `mutool`・`pdfium` に対し平均 **`1.418`**（`K=100%` で `1.210`）を計測 |
-| **PDF/A & PDF/UA**（全 `veraPDF` コーパス） | **`1,162/1,333`** PDF/A（`87%`）、`140/240` PDF/UA | — | — | `beta.5` CI は **`89.27%`**（`1,348 TP / 37 FP`、PDF/UA 誤検出ゼロ）、UA-1 **`37/37`**・UA-2 **`37/37`** 書出合格、`DjVuLibre` MAE **`0.00`** を達成 |
-
+| **混在ファイル**（新規 40 / 既知 40、各起動） | **`5.4 s`** / **`10.0 s`** | `7.4 s` / `11.0 s` | `9.0 s` / `13.4 s` | 全 8 速度列で合計 1 位。純処理時間 `5.2 s` / `9.7 s`（hayro `9.8 s` / `14.1 s`） |
+| **長文ドキュメント**（新規 10 / 既知 12、各起動） | **`15.3 s`** / **`24.2 s`** | `15.9 s` / `25.4 s` | `19.8 s` / `30.8 s` | 純処理時間 `15.2 s` / `24.2 s`（hayro `23.5 s` / `37.6 s`） |
+| **マルチスレッド**（300 ページ、8 スレッド、CLI） | **`2.6 s`** | `9.8 s` | 単一スレッド | 1 スレッド `8.3 s` 対 MuPDF `14.5 s`。新規 40 件の RAM は **`27 MB`** 標準 / **`49 MB`** 最大へ低下 |
+| **テキスト抽出速度**（新規 40 / 既知 40） | **`0.78 s`** / **`0.99 s`** | `1.40 s` / `2.28 s` | `3.00 s` / `4.32 s` | 既定で並列実行。単一スレッド `-T 1` は `1.31 s` 対 MuPDF `1.42 s` |
+| **描画精度**（未知 241 / 既存 2,136 ページ） | **`0 / 430`** / 退行 `0` | `4 / 442` | `0 / 435` | 未知 GovDocs1 で外れ値 `0`（Poppler `17 / 453`）、既存 2,136 ページで退行 `0` |
+| **テキスト精度**（Web 254 / 論文 15、語彙と語順） | `97.66%` / `94.13%`・`95.46%` / `96.55%` | `97.11%` / `97.93%`・`94.13%` / `98.17%` | `97.85%` / **`98.22%`**・`94.28%` / `98.06%` | `--keep-hyphens` で Web 語彙 **`97.98%`**（語順 `94.16%`）。Web 語順も `93.57%` から `94.13%` へ向上 |
+| **破損 PDF**（新規破損 5,800 件） | **`0` クラッシュ / `0` ハング**（`5,025` 件読込） | `0` クラッシュ（`4` 件 &gt;15 s） | `0` クラッシュ（`4` 件 &gt;15 s） | `87%` を読込（hayro `1,115` クラッシュ、Poppler `7` 件 &gt;15 s）。RuPDF のみ読込のうち `45%` は警告付き白紙 |
+| **墨消しと署名**（63 箇所 / 18 署名） | **`0` 漏洩**（`54` 正常、`9` 拒否）、`17/18` 署名 | — | — | 63 箇所で漏洩ゼロ。`clean -S` CFF は MuPDF と Poppler で画素一致。末尾データ付加署名 1 件は範囲注記付きで受理（`pyHanko` と同様） |
+| **印刷色精度**（CMYK 500 パッチ、CIE76） | 平均 **`1.6`**（`beta.4` `4.0`） | 平均 **`0.2`** | 平均 `0.7` | 平均誤差が `4.0` から **`1.6`** へ改善（Poppler `5.0`）。`beta.6` CI は `1.418`（`K=100%` `1.210`）を維持 |
+| **PDF/A・PDF/UA**（`veraPDF 1.30.4`） | **`143/156`** UA-1・**`76/84`** UA-2（誤検知 `0`）、`1,168/1,333` PDF/A | — | — | 小型ページ `36/37`・`55/62`、実文書 `13/158`（`-O` 指定で `57/158`）。`beta.6` で `W-01`–`W-14` を修正（再監査待ち） |
 ---
 
 <a id="cli-and-sdks"></a>
@@ -124,11 +123,11 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6" }
 # 最小 PDF 専用ビルド：
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6", default-features = false, features = ["pdf"] }
 # 軽量 Office 専用クレート（JS・OCR・バーコード依存なし）：
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6" }
 ```
 
 ```rust
@@ -174,7 +173,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS & WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM & TS リファレンス](../reference/wasm-typescript.md) |
 | **C11 & C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C・C++・C# リファレンス](../reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C・C++・C# リファレンス](../reference/c-cpp-csharp.md) |
-| **Java・Android・iOS** | `rupdf-java-0.1.0-beta.5.jar`, `rupdf-v0.1.0-beta.5-android.aar`, `RuPDF.xcframework` | [Java・Android・iOS](../reference/java-android.md) |
+| **Java・Android・iOS** | `rupdf-java-0.1.0-beta.6.jar`, `rupdf-v0.1.0-beta.6-android.aar`, `RuPDF.xcframework` | [Java・Android・iOS](../reference/java-android.md) |
 | **他ツールからの移行** | CLI & API 対照表 | [MuPDF から移行](../migration/from-mupdf.md) · [PDFium / Poppler / qpdf から移行](../migration/from-pdfium-poppler-qpdf.md) |
 
 ---

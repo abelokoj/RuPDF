@@ -10,7 +10,7 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
     The release JAR bundles prebuilt native JNI libraries under `META-INF/native/<os>-<arch>/`. When you call `Context.init()` or open any document, RuPDF detects your OS and CPU architecture and extracts the matching native library once to `<java.io.tmpdir>/rupdf-native/<version>-<sha16>/<libname>` (for example `%TEMP%\rupdf-native\...` on Windows). Subsequent runs verify the cached file's size and SHA-256 digest and load it directly, so repeated JVM runs never leak duplicate 48 MB temp libraries. No `-Djava.library.path` flag is required when using the release JAR.
 
-    Maven Central coordinates are not published yet during beta. Place `rupdf-java-0.1.0-beta.5.jar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) in `libs/`, or build the JNI library locally from source:
+    Maven Central coordinates are not published yet during beta. Place `rupdf-java-0.1.0-beta.6.jar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases) in `libs/`, or build the JNI library locally from source:
 
     ```kotlin
     // Build the JNI library (`librupdf_java.{so,dylib}` / `rupdf_java.dll`) from Rust
@@ -18,7 +18,7 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
     dependencies {
         // Use the release JAR from GitHub Releases until Maven Central publication is enabled:
-        implementation(files("libs/rupdf-java-0.1.0-beta.5.jar"))
+        implementation(files("libs/rupdf-java-0.1.0-beta.6.jar"))
     }
 
     // Optional override when testing a locally compiled JNI binary:
@@ -31,11 +31,11 @@ RuPDF provides native bindings for **Desktop JVM** (`org.rupdf`, JDK 17+) and **
 
     The Android library module (`bindings/java/android/build.gradle.kts`) bundles size-optimized (`opt-level = "s"`) native JNI libraries (`librupdf_java.so`) under `src/main/jniLibs/<abi>/` for all **4 ABIs** (**`arm64-v8a`**, **`armeabi-v7a`**, **`x86_64`**, and **`x86`**). It also includes ProGuard/R8 keep rules (`consumer-rules.pro`) and targets Java 17 bytecode with `minSdk = 24`.
 
-    Maven Central coordinates (`org.rupdf.android:rupdf-android`) are **not published yet** during beta. Download `rupdf-v0.1.0-beta.5-android.aar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), place it in `app/libs/`, and depend on the local `.aar`:
+    Maven Central coordinates (`org.rupdf.android:rupdf-android`) are **not published yet** during beta. Download `rupdf-v0.1.0-beta.6-android.aar` from [GitHub Releases](https://github.com/abelokoj/RuPDF/releases), place it in `app/libs/`, and depend on the local `.aar`:
 
     ```kotlin
     dependencies {
-        implementation(files("libs/rupdf-v0.1.0-beta.5-android.aar"))
+        implementation(files("libs/rupdf-v0.1.0-beta.6-android.aar"))
     }
     ```
 
@@ -161,7 +161,7 @@ RuPDF ships an official Swift Package in `bindings/ios/` (`Package.swift`, Swift
 - **iOS Simulator:** fat universal binary (`aarch64-apple-ios-sim` + `x86_64-apple-ios`)
 - **macOS:** fat universal binary (`aarch64-apple-darwin` + `x86_64-apple-darwin`)
 
-Prebuilt archives (`rupdf-v0.1.0-beta.5-apple-xcframework.zip`) are published with every release on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases).
+Prebuilt archives (`rupdf-v0.1.0-beta.6-apple-xcframework.zip`) are published with every release on [GitHub Releases](https://github.com/abelokoj/RuPDF/releases).
 
 ### Core Swift API (`bindings/ios/Sources/RuPDF/RuPDF.swift`)
 

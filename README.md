@@ -12,7 +12,7 @@
 
 **RuPDF reads, draws, edits, signs, and redacts PDF files.** It also converts Office suites, e-books, vector graphics, and images into 35+ output formats. Everything runs offline in one pure-Rust engine with zero C or C++ dependencies across a CLI, a desktop viewer, a browser WebViewer, an MCP server, and six language bindings.
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.5-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.5"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6"><img src="https://img.shields.io/badge/Release-v0.1.0--beta.6-168349?style=flat-square&logo=github&logoColor=white" alt="Release v0.1.0-beta.6"></a>
 <a href="#download"><img src="https://img.shields.io/badge/Platforms-Windows_%7C_macOS_%7C_Linux_%7C_iOS_%7C_Android_%7C_WASM-2563EB?style=flat-square" alt="Windows, macOS, Linux, iOS, Android, and WASM"></a>
 <a href="https://github.com/abelokoj/RuPDF/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/abelokoj/RuPDF/ci.yml?branch=main&style=flat-square&label=CI&logo=githubactions&logoColor=white" alt="CI Status"></a>
 <a href="#security-and-safety"><img src="https://img.shields.io/badge/unsafe__code-forbid-10B981?style=flat-square" alt="unsafe_code forbid"></a>
@@ -23,14 +23,14 @@
 
 <a href="#download">Download</a> · <a href="#quickstart">Quickstart</a> · <a href="#features">Features</a> · <a href="#independent-benchmarks">Benchmarks</a> · <a href="#cli-and-sdks">SDKs</a> · <a href="#security-and-safety">Security</a> · <a href="#build-it-yourself">Build</a>
 
-<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.5-168349?style=for-the-badge&logo=github&logoColor=white" alt="Download v0.1.0-beta.5"></a>
+<a href="https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6"><img src="https://img.shields.io/badge/Download-v0.1.0--beta.6-168349?style=for-the-badge&logo=github&logoColor=white" alt="Download v0.1.0-beta.6"></a>
 <a href="https://abelokoj.github.io/RuPDF/"><img src="https://img.shields.io/badge/Read_Docs-abelokoj.github.io%2FRuPDF-1E293B?style=for-the-badge&logo=materialformkdocs&logoColor=white" alt="Read Documentation"></a>
 
 </div>
 
 ---
 
-> **Beta Status (`v0.1.0-beta.5`):** Ready for evaluation, PDF rendering, text extraction, verified redaction, and document conversion. PDF/A and PDF/UA writing remain in active beta, so verify critical archival or accessible files with external [`veraPDF`](https://verapdf.org/) (and a screen reader or PAC for PDF/UA). Read [Known Limits](docs/reference/known-limits.md), [Troubleshooting](docs/guides/troubleshooting.md), and [`CHANGELOG.md`](CHANGELOG.md). Docs live at **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (mirror at [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
+> **Beta Status (`v0.1.0-beta.6`):** Ready for evaluation, PDF rendering, text extraction, verified redaction, and document conversion. PDF/A and PDF/UA writing remain in active beta, so verify critical archival or accessible files with external [`veraPDF`](https://verapdf.org/) (and a screen reader or PAC for PDF/UA). Read [Known Limits](docs/reference/known-limits.md), [Troubleshooting](docs/guides/troubleshooting.md), and [`CHANGELOG.md`](CHANGELOG.md). Docs live at **[abelokoj.github.io/RuPDF](https://abelokoj.github.io/RuPDF/)** (mirror at [rupdf.readthedocs.io](https://rupdf.readthedocs.io/en/latest/)).
 
 <p align="center">
   <a href="docs/guides/viewer.md"><img src="docs/assets/viewer-preview.svg" alt="RuPDF Native GPU Desktop Viewer preview displaying a scientific PDF with an embedded vector scatter plot" width="900"></a>
@@ -41,25 +41,25 @@
 
 ## 📥 Which file should I download?
 
-Get verified **`v0.1.0-beta.5`** binaries and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.5)** (registries like crates.io, PyPI, npm, NuGet, and Maven Central are not live yet during beta):
+Get verified **`v0.1.0-beta.6`** binaries and `SHA256SUMS.txt` from **[GitHub Releases](https://github.com/abelokoj/RuPDF/releases/tag/v0.1.0-beta.6)** (registries like crates.io, PyPI, npm, NuGet, and Maven Central are not live yet during beta):
 
-| Your Goal | Take This File (`v0.1.0-beta.5`) | Then Do This |
+| Your Goal | Take This File (`v0.1.0-beta.6`) | Then Do This |
 |---|---|---|
-| **Windows desktop viewer** | `RuPDF-Viewer-v0.1.0-beta.5-windows-x64.msi` | Run the installer (also available for `x86` and `arm64`) |
-| **Windows command line** | `rupdf-v0.1.0-beta.5-windows-x64.msi` | Run the installer, then open a terminal and run `rupdf --version` |
-| **macOS desktop viewer** | `RuPDF-Viewer-v0.1.0-beta.5-macos-universal.dmg` | Open the `.dmg` and drag `RuPDF Viewer` to Applications |
-| **macOS command line** | `rupdf-v0.1.0-beta.5-macos-universal.tar.gz` | Extract and place `rupdf` on your `PATH` |
-| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.5_amd64.deb` | Run `sudo apt install ./rupdf_0.1.0.beta.5_amd64.deb` (also `arm64`) |
-| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.5-1.x86_64.rpm` | Run `sudo dnf install ./rupdf-0.1.0.beta.5-1.x86_64.rpm` (also `aarch64`) |
-| **Older Linux / Alpine / containers** | `rupdf-v0.1.0-beta.5-linux-x86_64-musl.tar.gz` | Extract and run directly (zero dynamic library dependencies) |
-| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b5-cp39-abi3-*.whl` for your OS | Run `pip install --find-links . pyrupdf --pre` (do **not** install `rupdf`) |
-| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.5.nupkg` | Run `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
-| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.5.jar` | Add to classpath (auto-extracts and caches bundled JNI libs) |
-| **Android (API 24+)** | `rupdf-v0.1.0-beta.5-android.aar` | Place in `app/libs/` (bundles all 4 ABIs) |
-| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.5-apple-xcframework.zip` | Unzip and add as a local Swift Package dependency |
-| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.5.tar.gz` | Unpack and run `npm install` against the included tarball |
+| **Windows desktop viewer** | `RuPDF-Viewer-v0.1.0-beta.6-windows-x64.msi` | Run the installer (also available for `x86` and `arm64`) |
+| **Windows command line** | `rupdf-v0.1.0-beta.6-windows-x64.msi` | Run the installer, then open a terminal and run `rupdf --version` |
+| **macOS desktop viewer** | `RuPDF-Viewer-v0.1.0-beta.6-macos-universal.dmg` | Open the `.dmg` and drag `RuPDF Viewer` to Applications |
+| **macOS command line** | `rupdf-v0.1.0-beta.6-macos-universal.tar.gz` | Extract and place `rupdf` on your `PATH` |
+| **Linux (Debian / Ubuntu)** | `rupdf_0.1.0.beta.6_amd64.deb` | Run `sudo apt install ./rupdf_0.1.0.beta.6_amd64.deb` (also `arm64`) |
+| **Linux (Fedora / RHEL 9+)** | `rupdf-0.1.0.beta.6-1.x86_64.rpm` | Run `sudo dnf install ./rupdf-0.1.0.beta.6-1.x86_64.rpm` (also `aarch64`) |
+| **Older Linux / Alpine / containers** | `rupdf-v0.1.0-beta.6-linux-x86_64-musl.tar.gz` | Extract and run directly (zero dynamic library dependencies) |
+| **Python 3.9+ (`pyrupdf`)** | `pyrupdf-0.1.0b6-cp39-abi3-*.whl` for your OS | Run `pip install --find-links . pyrupdf --pre` (do **not** install `rupdf`) |
+| **.NET 8 (C#)** | `RuPDF.0.1.0-beta.6.nupkg` | Run `dotnet add package RuPDF --prerelease --source ./local-nupkgs` |
+| **Java (JVM 17+)** | `rupdf-java-0.1.0-beta.6.jar` | Add to classpath (auto-extracts and caches bundled JNI libs) |
+| **Android (API 24+)** | `rupdf-v0.1.0-beta.6-android.aar` | Place in `app/libs/` (bundles all 4 ABIs) |
+| **Apple iOS & macOS** | `rupdf-v0.1.0-beta.6-apple-xcframework.zip` | Unzip and add as a local Swift Package dependency |
+| **WebAssembly / TypeScript** | `rupdf-wasm-v0.1.0-beta.6.tar.gz` | Unpack and run `npm install` against the included tarball |
 
-Upgrading a Debian `.deb` from `v0.1.0-beta.2` requires `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.5_amd64.deb` once. Package metadata uses `0.1.0~beta.5` so final `0.1.0` upgrades cleanly. See the full [Installation Guide](docs/getting-started/installation.md) for C/C++ SDKs, Cargo features, and package-manager templates.
+Upgrading a Debian `.deb` from `v0.1.0-beta.2` requires `sudo apt install --allow-downgrades ./rupdf_0.1.0.beta.6_amd64.deb` once. Package metadata uses `0.1.0~beta.6` so final `0.1.0` upgrades cleanly. See the full [Installation Guide](docs/getting-started/installation.md) for C/C++ SDKs, Cargo features, and package-manager templates.
 
 <a id="quickstart"></a>
 
@@ -95,22 +95,22 @@ rupdf redact --pii all --scrub-attachments --overlay "[REDACTED]" -o safe.pdf se
 
 <a id="independent-benchmarks"></a>
 
-## 📊 Independent Benchmarks (`v0.1.0-beta.4`, 31 December 2026)
+## 📊 Independent Benchmarks (`v0.1.0-beta.5`, 1 January 2027)
 
-An independent audit benchmarked the published **`v0.1.0-beta.4`** binaries on 31 December 2026 (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, single thread for drawing unless noted). Read [Benchmarks & Verification](docs/benchmarks/index.md) for full tables, conversions, and `v0.1.0-beta.5` fixes, and [Known Limits](docs/reference/known-limits.md) for caveats.
+An independent audit benchmarked the published **`v0.1.0-beta.5`** binaries on 1 January 2027 (AMD Ryzen 7 6800H, Ubuntu 26.04/WSL, 150 DPI, single thread for drawing unless noted). Read [Benchmarks & Verification](docs/benchmarks/index.md) for full tables, conversions, and `v0.1.0-beta.6` fixes, and [Known Limits](docs/reference/known-limits.md) for caveats.
 
-| Benchmark | RuPDF `beta.4` | MuPDF `1.28.7` | PDFium `162.0` | Notes & `v0.1.0-beta.5` Updates |
+| Benchmark | RuPDF `beta.5` | MuPDF `1.28.7` | PDFium `162.0` | Notes & `v0.1.0-beta.6` Updates |
 |---|---|---|---|---|
-| **Mixed files** (40 new / 40 known, 1 start/file) | **`8.6 s`** / **`10.7 s`** | `11.6 s` / `12.0 s` | `13.4 s` / `14.0 s` | #1 total in all 8 speed columns. Work-only totals `8.4 s` / `10.5 s` (hayro `13.3 s` / `13.8 s`) |
-| **Long documents** (10 new / 12 known, 1 start/file) | **`22.0 s`** / **`25.0 s`** | `25.5 s` / `31.7 s` | `46.2 s` / `33.0 s` | Work-only totals `21.9 s` / `24.9 s` (hayro `33.1 s` / `40.4 s`). Scans ~2&times; faster than `beta.3` |
-| **Multi-threaded** (300 pages, 8 threads, CLI) | **`2.7 s`** | `12.8 s` | Single-threaded | 1-thread `8.3 s` vs MuPDF `13.5 s`. Peak RAM on 40 new files dropped `156 MB` to **`92 MB`** (`28 MB` typical) |
-| **Text speed** (40 new / 40 known files) | **`0.89 s`** / **`0.90 s`** | `1.61 s` / `1.95 s` | `3.39 s` / `3.74 s` | Multi-threaded by default. Single-threaded `-T 1` `1.50 s` vs MuPDF `1.51 s` (`beta.3` was `2.16 s`) |
-| **Visual accuracy** (233 unseen / 1,283 earlier) | **`0 / 404`** / `1 / 1,902` | `1 / 407` / `25 / 1,955` | `0 / 416` / `3 / 1,939` | `0` unseen GovDocs1 outliers. The lone earlier difference drew `Arial Black` accurately heavy |
-| **Text accuracy** (254 web / 15 papers, words & order) | `97.67%` / `93.57%` & `95.47%` / `96.51%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | Papers rose from `93.75%` to `96.51%` order. `beta.5` adds `--keep-hyphens` (`V-19`) and tag-aware web ordering (`U-10`) |
-| **Damaged PDFs** (3,800 newly corrupted files) | **`0` crashes / `0` hangs** (`3,339` opened) | `0` crashes (`2` &gt;15 s) | `0` crashes (`1` &gt;15 s) | `88%` opened (hayro `708` crashes, Poppler `1` crash). `42%` of RuPDF-only opens rendered blank with warnings |
-| **Redaction & Signatures** (63 hiding places / 18 sigs) | **`0` leaks** (`54` clean, `9` refused), **`18/18`** sigs | — | — | Zero leaks across 45 old and 18 new places. `beta.5` CI verifies `0.0000%` `clean -S` CFF diff on `mutool` and `pdftoppm` (`V-17`) |
-| **Printing colors** (500 CMYK patches, CIE76) | `4.0` avg (`beta.3` `2.8`) | **`0.2`** avg | `0.7` avg | Dark `K` regressed in `beta.4` (`V-18`). `beta.5` CI measures **`1.418`** avg (`1.210` at `K=100%`) against `mutool` and `pdfium` |
-| **PDF/A & PDF/UA** (full `veraPDF` corpus) | **`1,162/1,333`** PDF/A (`87%`), `140/240` PDF/UA | — | — | `beta.5` CI hits **`89.27%`** (`1,348 TP / 37 FP`, `0` PDF/UA FP), **`37/37`** UA-1 & **`37/37`** UA-2 writer pass, and **`0.00`** MAE `DjVuLibre` |
+| **Mixed files** (40 new / 40 known, 1 start/file) | **`5.4 s`** / **`10.0 s`** | `7.4 s` / `11.0 s` | `9.0 s` / `13.4 s` | #1 total in all 8 speed columns. Work-only totals `5.2 s` / `9.7 s` (hayro `9.8 s` / `14.1 s`) |
+| **Long documents** (10 new / 12 known, 1 start/file) | **`15.3 s`** / **`24.2 s`** | `15.9 s` / `25.4 s` | `19.8 s` / `30.8 s` | Work-only totals `15.2 s` / `24.2 s` (hayro `23.5 s` / `37.6 s`) |
+| **Multi-threaded** (300 pages, 8 threads, CLI) | **`2.6 s`** | `9.8 s` | Single-threaded | 1-thread `8.3 s` vs MuPDF `14.5 s`. RAM on 40 new files dropped to **`27 MB`** typical / **`49 MB`** peak |
+| **Text speed** (40 new / 40 known files) | **`0.78 s`** / **`0.99 s`** | `1.40 s` / `2.28 s` | `3.00 s` / `4.32 s` | Multi-threaded by default. Single-threaded `-T 1` `1.31 s` vs MuPDF `1.42 s` |
+| **Visual accuracy** (241 unseen / 2,136 earlier) | **`0 / 430`** / `0` regressions | `4 / 442` | `0 / 435` | `0` unseen GovDocs1 outliers (Poppler `17 / 453`), `0` regressions across 2,136 earlier pages |
+| **Text accuracy** (254 web / 15 papers, words & order) | `97.66%` / `94.13%` & `95.46%` / `96.55%` | `97.11%` / `97.93%` & `94.13%` / `98.17%` | `97.85%` / **`98.22%`** & `94.28%` / `98.06%` | `--keep-hyphens` lifts web words to **`97.98%`** (`94.16%` order). `beta.5` web order rose from `93.57%` to `94.13%` |
+| **Damaged PDFs** (5,800 newly corrupted files) | **`0` crashes / `0` hangs** (`5,025` opened) | `0` crashes (`4` &gt;15 s) | `0` crashes (`4` &gt;15 s) | `87%` opened (hayro `1,115` crashes, Poppler `7` &gt;15 s). `45%` of RuPDF-only opens rendered blank with warnings |
+| **Redaction & Signatures** (63 places / 18 sigs) | **`0` leaks** (`54` clean, `9` refused), `17/18` sigs | — | — | Zero leaks across 63 hiding places. `clean -S` CFF renders dot-for-dot on MuPDF and Poppler. `1` appended-junk sig accepted with coverage note (matches `pyHanko`) |
+| **Printing colors** (500 CMYK patches, CIE76) | **`1.6`** avg (`beta.4` `4.0`) | **`0.2`** avg | `0.7` avg | Cut from `4.0` to **`1.6`** avg (Poppler `5.0`). `beta.6` CI holds `1.418` (`1.210` at `K=100%`) |
+| **PDF/A & PDF/UA** (`veraPDF 1.30.4`) | **`143/156`** UA-1 & **`76/84`** UA-2 (`0` FP), `1,168/1,333` PDF/A | — | — | Small pages `36/37` old & `55/62` unseen, real docs `13/158` (`57/158` with `-O`). `beta.6` fixes `W-01`–`W-14` (pending re-audit) |
 
 ---
 
@@ -124,11 +124,11 @@ Crates are not published to crates.io yet during beta, so depend on the pinned G
 
 ```toml
 [dependencies]
-rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
+rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6" }
 # Minimal PDF-only build:
-# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5", default-features = false, features = ["pdf"] }
+# rupdf = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6", default-features = false, features = ["pdf"] }
 # Lean Office-only crate (no JS, OCR, or barcode deps):
-# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.5" }
+# ruoffice = { git = "https://github.com/abelokoj/RuPDF", tag = "v0.1.0-beta.6" }
 ```
 
 ```rust
@@ -174,7 +174,7 @@ const pngBytes = pix.asPNG();
 | **WASM / TS & WebViewer** | `cd apps/webviewer && npm install && npm start` | [WASM & TS Reference](docs/reference/wasm-typescript.md) |
 | **C11 & C++20** | `cmake -S bindings/cpp -B bindings/cpp/build && cmake --build bindings/cpp/build` | [C, C++ & C# Reference](docs/reference/c-cpp-csharp.md) |
 | **.NET 8 (C#)** | `dotnet add package RuPDF --prerelease --source ./local-nupkgs` | [C, C++ & C# Reference](docs/reference/c-cpp-csharp.md) |
-| **Java, Android & iOS** | `rupdf-java-0.1.0-beta.5.jar`, `rupdf-v0.1.0-beta.5-android.aar`, `RuPDF.xcframework` | [Java, Android & iOS](docs/reference/java-android.md) |
+| **Java, Android & iOS** | `rupdf-java-0.1.0-beta.6.jar`, `rupdf-v0.1.0-beta.6-android.aar`, `RuPDF.xcframework` | [Java, Android & iOS](docs/reference/java-android.md) |
 | **Migrating from Other Tools** | Side-by-side CLI and API tables | [From MuPDF](docs/migration/from-mupdf.md) · [From PDFium, Poppler & qpdf](docs/migration/from-pdfium-poppler-qpdf.md) |
 
 ---
