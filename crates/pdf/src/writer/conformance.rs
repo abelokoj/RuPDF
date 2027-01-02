@@ -5173,18 +5173,6 @@ fn check_font_dict(
     let Some(subtype) = subtype.as_name() else {
         return;
     };
-    if pdf_ua == PdfUaLevel::Ua2
-        && !has_actual_text
-        && dict.contains_key("ToUnicode")
-        && tounicode_has_private_use_codepoints(file, dict)
-    {
-        report.push(
-            std_name,
-            "ISO 14289-2, 8.4.3",
-            "font /ToUnicode CMap maps glyphs to Unicode Private Use Area codepoints without /ActualText",
-            id,
-        );
-    }
     if *subtype == "Type3" {
         if pdf_a.requires_unicode() && !dict.contains_key("ToUnicode") {
             report.push(

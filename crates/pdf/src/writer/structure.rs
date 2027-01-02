@@ -1433,7 +1433,10 @@ impl HeadingLevels {
         while self.open.last().is_some_and(|&(open, _)| open >= source) {
             self.open.pop();
         }
-        let written = self.open.last().map_or(1, |&(_, written)| (written + 1).min(6));
+        let written = self
+            .open
+            .last()
+            .map_or(1, |&(_, written)| (written + 1).min(6));
         self.open.push((source, written));
         written
     }

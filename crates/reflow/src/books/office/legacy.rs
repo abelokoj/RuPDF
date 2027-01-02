@@ -2202,7 +2202,9 @@ pub fn open_legacy_xls(
                         if let Some(val) = sheet.cells.get(&(r, c)) {
                             let is_num = is_short_numeric_cell(val);
                             if is_num {
-                                body.push_str("<td style=\"text-align:right;white-space:nowrap;\">");
+                                body.push_str(
+                                    "<td style=\"text-align:right;white-space:nowrap;\">",
+                                );
                             } else {
                                 body.push_str("<td>");
                             }

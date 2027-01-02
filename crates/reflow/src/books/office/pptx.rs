@@ -3312,8 +3312,11 @@ fn render_chart(
         // Fall back to any embedded preview image inside the graphic frame when chart XML is absent.
         if let Some(bf) = frame.find("blipFill") {
             let mut layer = String::new();
-            let chart_alt =
-                ooxml_alt_attribute(frame.child("nvGraphicFramePr").and_then(|n| n.child("cNvPr")));
+            let chart_alt = ooxml_alt_attribute(
+                frame
+                    .child("nvGraphicFramePr")
+                    .and_then(|n| n.child("cNvPr")),
+            );
             if render_blip_fill_layer(bf, &chart_alt, rect, ctx, &mut layer) {
                 let mut css = Css::default();
                 css.set("overflow", "hidden");

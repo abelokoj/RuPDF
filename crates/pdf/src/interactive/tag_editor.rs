@@ -1219,14 +1219,14 @@ pub fn upgrade_tags_to_pdf2(file: &File) -> File {
     let existing_ns = file
         .object(tree_id)
         .as_dict()
-        .and_then(|tree| file.get(tree, "Namespaces").as_array().cloned())
-        .and_then(|spaces| {
-            spaces.iter().find_map(|entry| {
+        .and_then(|tree| match file.get(tree, "Namespaces") {
+            Object::Array(spaces) => spaces.iter().find_map(|entry| {
                 let ns_ref = entry.as_reference()?;
                 let ns_dict = file.object(ns_ref).as_dict()?;
                 let uri = file.get(ns_dict, "NS").as_string()?.to_text();
                 (uri == "http://iso.org/pdf2/ssn").then_some(ns_ref)
-            })
+            }),
+            _ => None,
         });
     let (namespace, added_namespace) = if let Some(ns_ref) = existing_ns {
         (ns_ref, false)

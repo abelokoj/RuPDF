@@ -534,7 +534,11 @@ impl Book {
         Self {
             reader: ReaderCss::new(&layout.user_css, &shared.resources),
             layouts: shared.chapters.iter().map(|_| Mutex::new(None)).collect(),
-            chapter_counts: shared.chapters.iter().map(|_| AtomicUsize::new(0)).collect(),
+            chapter_counts: shared
+                .chapters
+                .iter()
+                .map(|_| AtomicUsize::new(0))
+                .collect(),
             pages: Cache::new(shared.resources.limits.max_cache),
             labels: OnceLock::new(),
             explicit_cache,
